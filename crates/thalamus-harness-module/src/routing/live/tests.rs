@@ -15,6 +15,8 @@ enum Reply {
     Fail(Failure),
     Wait(Arc<tokio::sync::Notify>, Failure),
     Hang,
+    /// These bytes come back as the reply.
+    Bytes(Vec<u8>),
 }
 
 struct Fake {
@@ -89,6 +91,7 @@ impl Connection for Fake {
                 Err(error)
             }
             Some(Reply::Hang) => std::future::pending().await,
+            Some(Reply::Bytes(bytes)) => Ok(bytes),
             None => Ok(
                 json!({"result":{"account":{"account_id":"a","credential_id":"c"}}})
                     .to_string()
@@ -136,6 +139,10 @@ fn live(connections: Vec<Result<Arc<dyn Connection>, Failure>>) -> (Arc<Live>, A
 fn refused(code: &str) -> Failure {
     Failure::Refusal(json!({"code":code,"detail":{"until_ms":5000}}))
 }
+/// The daemon's refusal `code`, before routing's handler saw the call.
+fn daemon(code: &str) -> Failure {
+    Failure::Daemon(json!({"code":code,"detail":null}))
+}
 
 #[test]
 fn consumer_errors_preserve_refusals_and_distinguish_transport_failures() {
@@ -147,6 +154,19 @@ fn consumer_errors_preserve_refusals_and_distinguish_transport_failures() {
     assert!(
         matches!(failure(error), Failure::Refusal(body) if body == json!({"code":"account_hold","detail":{"until_ms":5000}}))
     );
+    // An error on the route carrying a code only the daemon answers with is the
+    // daemon's, even when it arrives the way the module's own errors do.
+    for code in DAEMON_ROUTE_CODES {
+        let error = CallError::Module(subc_protocol::ErrorBody {
+            code: (*code).into(),
+            message: "daemon".into(),
+            detail: None,
+        });
+        assert!(
+            matches!(failure(error), Failure::Daemon(body) if body["code"] == *code),
+            "{code}"
+        );
+    }
     let error = CallError::OutcomeUnknown(Box::new(std::io::Error::new(
         std::io::ErrorKind::ConnectionReset,
         "disconnected",
@@ -168,7 +188,8 @@ async fn provider_receives_attested_runner_route_without_scope_or_caller() {
     assert_eq!(
         live.call("router", "route.account_for", params.clone())
             .await
-            .unwrap_err()["detail"]["until_ms"],
+            .unwrap_err()
+            .into_refusal()["detail"]["until_ms"],
         5000
     );
     let requests = fake.requests.lock().unwrap();
@@ -233,7 +254,7 @@ async fn transport_failure_reconnects_and_rediscovers_without_retrying_the_call(
     assert_eq!(
         live.call("old-router", "route.account_for", json!({}))
             .await,
-        Err(Value::Null)
+        Err(CallFailure::Unreachable)
     );
     assert_eq!(connections.load(Ordering::SeqCst), 1);
     assert_eq!(live.discover().await.as_deref(), Ok("new-router"));
@@ -263,12 +284,48 @@ async fn application_refusals_keep_the_consumer_and_discovered_provider() {
         assert_eq!(
             live.call("router", "route.account_for", json!({}))
                 .await
-                .unwrap_err()["code"],
+                .unwrap_err()
+                .into_refusal()["code"],
             code
         );
     }
     assert_eq!(connections.load(Ordering::SeqCst), 1);
     assert_eq!(fake.discoveries.load(Ordering::SeqCst), 1);
+}
+
+/// A reply that came back but can't be read as a result is unreadable, never a
+/// refusal or a call nothing answered, and it keeps the consumer. A call no module could
+/// take is one nothing answered.
+#[tokio::test]
+async fn an_unreadable_reply_is_told_apart_from_one_that_never_came() {
+    let fake = Fake::new("router");
+    let (live, connections) = live(vec![Ok(fake.clone())]);
+    for reply in [
+        b"not json".to_vec(),
+        json!([1]).to_string().into_bytes(),
+        json!({"result":{},"extra":1}).to_string().into_bytes(),
+        json!({"error":{}}).to_string().into_bytes(),
+    ] {
+        fake.replies.lock().unwrap().push_back(Reply::Bytes(reply));
+        assert_eq!(
+            live.call("router", "route.account_observe", json!({}))
+                .await,
+            Err(CallFailure::Unreadable)
+        );
+    }
+    for failure in [
+        Failure::Unprovided,
+        Failure::Refusal(Value::Null),
+        Failure::Transport,
+    ] {
+        fake.replies.lock().unwrap().push_back(Reply::Fail(failure));
+        assert_eq!(
+            live.call("router", "route.account_observe", json!({}))
+                .await,
+            Err(CallFailure::Unreachable)
+        );
+    }
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -280,15 +337,37 @@ async fn unknown_module_rediscovers_without_reconnecting_or_clearing_a_newer_pro
         fake.replies
             .lock()
             .unwrap()
-            .push_back(Reply::Fail(refused("unknown_module")));
-        live.call("old-router", "route.account_for", json!({}))
-            .await
-            .unwrap_err();
+            .push_back(Reply::Fail(daemon("unknown_module")));
+        assert_eq!(
+            live.call("old-router", "route.account_for", json!({}))
+                .await,
+            Err(CallFailure::Daemon(
+                json!({"code":"unknown_module","detail":null})
+            ))
+        );
         *fake.module.lock().unwrap() = "new-router".into();
         assert_eq!(live.discover().await.as_deref(), Ok("new-router"));
     }
     assert_eq!(connections.load(Ordering::SeqCst), 1);
     assert_eq!(fake.discoveries.load(Ordering::SeqCst), 2);
+}
+
+/// A removed routing module is discovered again too: routing may be back under another
+/// id.
+#[tokio::test]
+async fn a_removed_module_is_discovered_again() {
+    let fake = Fake::new("old-router");
+    let (live, _) = live(vec![Ok(fake.clone())]);
+    assert_eq!(live.discover().await.as_deref(), Ok("old-router"));
+    fake.replies
+        .lock()
+        .unwrap()
+        .push_back(Reply::Fail(daemon("module_removed")));
+    live.call("old-router", "route.account_observe", json!({}))
+        .await
+        .unwrap_err();
+    *fake.module.lock().unwrap() = "new-router".into();
+    assert_eq!(live.discover().await.as_deref(), Ok("new-router"));
 }
 
 #[tokio::test]

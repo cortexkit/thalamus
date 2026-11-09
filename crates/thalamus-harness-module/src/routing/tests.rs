@@ -1,4 +1,22 @@
 use super::*;
+use std::collections::VecDeque;
+
+/// A store of its own for a test's routing outbox, in a fresh scratch folder.
+pub(crate) fn scratch_store(label: &str) -> Arc<cortexkit_store::SqliteStore> {
+    use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+    let path = crate::tests::scratch::scratch(label).join("store.db");
+    Arc::new(
+        crate::removals::open(&StorageDescriptor {
+            module_id: "routing-tests".into(),
+            storage_namespace: "routing-tests".into(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: path.display().to_string(),
+            },
+        })
+        .expect("a scratch store opens"),
+    )
+}
 
 pub(crate) struct Fake {
     pub calls: Mutex<Vec<(String, String, Value)>>,
@@ -8,7 +26,9 @@ pub(crate) struct Fake {
     pub unreachable: std::sync::atomic::AtomicBool,
     account_pending: std::sync::atomic::AtomicBool,
     observation_pending: std::sync::atomic::AtomicBool,
-    observation_answer: Mutex<Result<Value, Value>>,
+    /// How the next observations are answered, one each, before `observation_answer`.
+    observation_replies: Mutex<VecDeque<Result<Value, CallFailure>>>,
+    observation_answer: Mutex<Result<Value, CallFailure>>,
     changed: tokio::sync::Notify,
 }
 impl Fake {
@@ -22,6 +42,7 @@ impl Fake {
             unreachable: std::sync::atomic::AtomicBool::new(false),
             account_pending: std::sync::atomic::AtomicBool::new(false),
             observation_pending: std::sync::atomic::AtomicBool::new(false),
+            observation_replies: Mutex::new(VecDeque::new()),
             observation_answer: Mutex::new(Ok(json!({"observation":{"duplicate":false}}))),
             changed: tokio::sync::Notify::new(),
         })
@@ -60,7 +81,7 @@ impl Provider for Fake {
             .clone()
             .ok_or(Undiscovered::NoRouter)
     }
-    async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, Value> {
+    async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, CallFailure> {
         self.calls
             .lock()
             .unwrap()
@@ -70,12 +91,22 @@ impl Provider for Fake {
             if self.observation_pending.load(Ordering::Relaxed) {
                 return std::future::pending().await;
             }
+            if let Some(reply) = self.observation_replies.lock().unwrap().pop_front() {
+                return reply;
+            }
             self.observation_answer.lock().unwrap().clone()
         } else {
             if self.account_pending.load(Ordering::Relaxed) {
                 return std::future::pending().await;
             }
-            self.answer.lock().unwrap().clone()
+            // A stored refusal naming a code is routing's; null is a call nothing answered.
+            self.answer.lock().unwrap().clone().map_err(|refusal| {
+                if refusal["code"].is_string() {
+                    CallFailure::Refused(refusal)
+                } else {
+                    CallFailure::Unreachable
+                }
+            })
         }
     }
 }
@@ -258,7 +289,7 @@ async fn a_router_that_never_answers_is_unavailable() {
         async fn discover(&self) -> Result<String, Undiscovered> {
             std::future::pending().await
         }
-        async fn call(&self, _: &str, _: &str, _: Value) -> Result<Value, Value> {
+        async fn call(&self, _: &str, _: &str, _: Value) -> Result<Value, CallFailure> {
             unreachable!()
         }
     }
@@ -280,6 +311,14 @@ async fn served_maps_both_observations_preserves_headers_and_repeat_event_ids() 
         .await;
     let report = json!({"account_id":"a","credential_id":"c","outcome":"served","headers":{"Anthropic-Ratelimit-Future":"  raw ","X-Unknown":"UNCHANGED"}});
     relay.report("s", 7, &report);
+    // The same report again before routing has the first: the outbox already holds both
+    // observations under the same event ids, so neither is stored or sent twice.
+    relay.report("s", 7, &report);
+    assert_eq!(relay.snapshot()["observations"]["repeated"], 2);
+    fake.observations(2).await;
+    holding(&relay, 0).await;
+    // Once routing has them, the same report is sent again under the same event ids, and
+    // routing answers it as a duplicate.
     relay.report("s", 7, &report);
     let observations = fake.observations(4).await;
     assert_eq!(observations[0]["kind"], "admission_started");
@@ -548,7 +587,7 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
         json!({
             "account_for":{"total":0,"chosen":0,"hold":0,"no_router":0,"refused":0,"unavailable":0,"timeout":0,"malformed":0},
             "reports":{"total":0,"served":0,"exhausted":0,"ignored_no_admission":0,"ignored_account_mismatch":0,"ignored_run_ended":0,"ignored_auth_failed":0},
-            "observations":{"total":0,"sent":0,"failed":0,"dropped_queue_full":0},
+            "observations":{"total":0,"sent":0,"duplicate":0,"refused":0,"away":0,"parked":0,"repeated":0,"unstored":0,"held":0},
         })
     );
 
@@ -659,6 +698,7 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
     relay.run_finished("s", "r");
     relay.report("s", 10, &exhausted);
     fake.observations(5).await;
+    holding(&relay, 0).await;
     assert_eq!(
         relay.snapshot()["reports"],
         json!({
@@ -667,7 +707,7 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
     );
     assert_eq!(
         relay.snapshot()["observations"],
-        json!({"total":5,"sent":5,"failed":0,"dropped_queue_full":0})
+        json!({"total":5,"sent":5,"duplicate":0,"refused":0,"away":0,"parked":0,"repeated":0,"unstored":0,"held":0})
     );
 
     *fake.module.lock().unwrap() = Some("router".into());
@@ -675,15 +715,18 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
     relay
         .account_for("s", "r2", "anthropic", "opus", None, || 100)
         .await;
-    *fake.observation_answer.lock().unwrap() = Err(json!({"code":"unavailable"}));
+    *fake.observation_answer.lock().unwrap() =
+        Err(CallFailure::Refused(json!({"code":"unavailable"})));
     relay.report("s", 11, &exhausted);
     fake.observations(6).await;
+    holding(&relay, 0).await;
     assert_eq!(
         relay.snapshot()["observations"],
-        json!({"total":6,"sent":5,"failed":1,"dropped_queue_full":0})
+        json!({"total":6,"sent":5,"duplicate":0,"refused":1,"away":0,"parked":0,"repeated":0,"unstored":0,"held":0})
     );
 
-    // One blocked send leaves exactly 128 queue slots; the next observation is dropped.
+    // While one send waits on routing, every observation after it waits in the outbox,
+    // well past the ones the relay holds in memory, and none is dropped.
     fake.observation_pending.store(true, Ordering::Relaxed);
     relay.report("s", 12, &exhausted);
     fake.observations(7).await;
@@ -692,18 +735,21 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
     }
     assert_eq!(
         relay.snapshot()["observations"],
-        json!({"total":136,"sent":5,"failed":1,"dropped_queue_full":1})
+        json!({"total":136,"sent":5,"duplicate":0,"refused":1,"away":0,"parked":0,"repeated":0,"unstored":0,"held":130})
     );
+    // The waiting send times out, which is routing being away: the same observation is
+    // sent again after a pause, and then every one behind it.
     fake.observation_pending.store(false, Ordering::Relaxed);
-    *fake.observation_answer.lock().unwrap() = Ok(json!({}));
-    tokio::time::advance(TIMEOUT).await;
-    fake.observations(135).await;
+    *fake.observation_answer.lock().unwrap() =
+        Ok(json!({"observation":{"id":"o","duplicate":true,"bound":true,"effects":[]}}));
+    fake.observations(137).await;
+    holding(&relay, 0).await;
     assert_eq!(
         relay.snapshot(),
         json!({
             "account_for":{"total":12,"chosen":2,"hold":3,"no_router":3,"refused":1,"unavailable":0,"timeout":1,"malformed":2},
             "reports":{"total":141,"served":2,"exhausted":133,"ignored_no_admission":1,"ignored_account_mismatch":2,"ignored_run_ended":1,"ignored_auth_failed":1},
-            "observations":{"total":136,"sent":133,"failed":2,"dropped_queue_full":1},
+            "observations":{"total":136,"sent":135,"duplicate":130,"refused":1,"away":1,"parked":0,"repeated":0,"unstored":0,"held":0},
         })
     );
 }
@@ -728,12 +774,9 @@ impl RoutingLog {
     /// The warnings logged so far, each as its message and the event id it names; every
     /// one of them also names the observation's kind, which must be `kind`.
     fn warnings(&self, kind: &str) -> Vec<(String, String)> {
-        self.0
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(level, _)| *level == tracing::Level::WARN)
-            .map(|(_, fields)| {
+        self.at(tracing::Level::WARN)
+            .into_iter()
+            .map(|fields| {
                 assert_eq!(
                     fields.get("kind").map(String::as_str),
                     Some(kind),
@@ -743,10 +786,21 @@ impl RoutingLog {
             })
             .collect()
     }
+
+    /// Every line logged so far at `level`, as its fields by name.
+    fn at(&self, level: tracing::Level) -> Vec<std::collections::BTreeMap<String, String>> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(logged, _)| *logged == level)
+            .map(|(_, fields)| fields.clone())
+            .collect()
+    }
 }
 
 /// The event ids of the observations routing was sent so far, in the order it was sent
-/// them.
+/// them: one sent again appears again.
 fn sent_event_ids(fake: &Fake) -> Vec<String> {
     fake.calls
         .lock()
@@ -765,160 +819,733 @@ fn admission_id(fake: &Fake) -> String {
     params["admission_id"].as_str().unwrap().to_owned()
 }
 
-/// A stop sends every observation still queued, each once and in the order they were
-/// queued, before its drain returns, and returns as soon as the queue is empty instead
-/// of waiting out its bound. The queue then takes nothing more: an observation after
-/// the stop is logged by its event id.
+/// Waits, on the test's clock, until `done` holds.
+async fn until(mut done: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the relay got there within a minute");
+}
+
+/// Waits until the relay's outbox holds `held` rows.
+async fn holding(relay: &Relay, held: u64) {
+    until(|| relay.outbox.held() == held).await;
+}
+
+/// Every row the outbox table holds, in the order it was stored: its event id and why it
+/// is parked, if it is.
+fn stored(store: &cortexkit_store::SqliteStore) -> Vec<(String, Option<String>)> {
+    store
+        .with_read(|connection| {
+            connection
+                .prepare("SELECT event_id, parked FROM harness_runner_routing_outbox ORDER BY seq")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect()
+        })
+        .unwrap()
+}
+
+fn exhausted() -> Value {
+    json!({"account_id":"a","outcome":"exhausted","window":"5h"})
+}
+
+/// A relay on `store` asking `fake`, with an admission for session `s` and run `r`, and
+/// the event id of that admission's `account_limit_exhausted` report numbered `sequence`.
+async fn admitted(
+    fake: &Arc<Fake>,
+    store: &Arc<cortexkit_store::SqliteStore>,
+    parked: Option<ParkedSink>,
+) -> (Arc<Relay>, impl Fn(u64) -> String) {
+    let relay = Relay::open(fake.clone(), store.clone(), parked).unwrap();
+    relay
+        .account_for("s", "r", "anthropic", "opus", None, || 100)
+        .await;
+    let admission = admission_id(fake);
+    (relay, move |sequence: u64| {
+        format!("{admission}:{sequence}:account_limit_exhausted")
+    })
+}
+
+/// A health stand-in for the outbox's parked rows: everything it was told, in order.
+fn parked_sink() -> (ParkedSink, Arc<Mutex<Vec<Option<String>>>>) {
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let told = heard.clone();
+    (
+        Arc::new(move |reason: Option<String>| told.lock().unwrap().push(reason)),
+        heard,
+    )
+}
+
+/// The relay's observation counters with `sent`, `away` and the rest as named, and every
+/// other counter zero.
+fn observations(counts: Value) -> Value {
+    let mut all = json!({"total":0,"sent":0,"duplicate":0,"refused":0,"away":0,"parked":0,"repeated":0,"unstored":0,"held":0});
+    for (name, count) in counts.as_object().unwrap() {
+        assert!(all.get(name).is_some(), "no counter {name}");
+        all[name] = count.clone();
+    }
+    all
+}
+
+/// A stop sends every observation the outbox holds, each once and in the order they
+/// were stored, before its drain returns, and returns as soon as nothing is left instead
+/// of waiting out its bound. An observation made after the stop is still stored and
+/// logged by its event id, and the next start sends it.
 #[tokio::test(start_paused = true)]
 async fn a_stop_sends_every_queued_observation_in_order_before_it_returns() {
     let log = RoutingLog::default();
     let _capture = crate::test_tracing::enter(log.clone());
     let fake = Fake::new();
-    let relay = Relay::new(fake.clone());
-    relay
-        .account_for("s", "r", "anthropic", "opus", None, || 100)
-        .await;
-    let exhausted = json!({"account_id":"a","outcome":"exhausted","window":"5h"});
+    let store = scratch_store("routing-stop");
+    let (relay, id) = admitted(&fake, &store, None).await;
     for sequence in 1..=100 {
-        relay.report("s", sequence, &exhausted);
+        relay.report("s", sequence, &exhausted());
     }
     relay.run_finished("s", "r");
-    // The sending task hasn't run yet, so the stop finds all 101 still queued.
+    // The sending task hasn't run yet, so the stop finds all 101 still unsent.
     assert_eq!(sent_event_ids(&fake), Vec::<String>::new());
     let started = tokio::time::Instant::now();
     relay.drain(started + DRAIN_BUDGET).await;
     assert_eq!(started.elapsed(), Duration::ZERO);
     let admission = admission_id(&fake);
     let expected: Vec<String> = (1..=100)
-        .map(|sequence| format!("{admission}:{sequence}:account_limit_exhausted"))
+        .map(&id)
         .chain([format!("{admission}:end:run_finished")])
         .collect();
     assert_eq!(sent_event_ids(&fake), expected);
     assert_eq!(
         relay.snapshot()["observations"],
-        json!({"total":101,"sent":101,"failed":0,"dropped_queue_full":0})
+        observations(json!({"total":101,"sent":101}))
     );
     assert_eq!(log.warnings("run_finished"), vec![]);
 
     relay.fork_release("router", "fork-admission", "fork-run");
-    assert_eq!(
-        log.warnings("run_finished"),
-        vec![(
-            "account observation queue closed; observation dropped".to_owned(),
-            "fork-admission:end:run_finished".to_owned(),
-        )]
+    let after = "fork-admission:end:run_finished";
+    assert!(
+        log.at(tracing::Level::INFO).iter().any(|fields| {
+            fields.get("event_id").map(String::as_str) == Some(after)
+                && fields["message"].starts_with("account observation stored after the stop began")
+        }),
+        "{:?}",
+        log.at(tracing::Level::INFO)
     );
-    assert_eq!(
-        relay.snapshot()["observations"],
-        json!({"total":102,"sent":101,"failed":1,"dropped_queue_full":0})
-    );
+    assert_eq!(log.warnings("run_finished"), vec![]);
+    assert_eq!(relay.snapshot()["observations"]["held"], 1);
     assert_eq!(sent_event_ids(&fake).len(), 101);
+    drop(relay);
+    let next = Fake::new();
+    let _restarted = Relay::open(next.clone(), store, None).unwrap();
+    next.observations(1).await;
+    assert_eq!(sent_event_ids(&next), vec![after.to_owned()]);
 }
 
-/// A router that answers nothing holds each send for its whole timeout, so a stop's
-/// drain ends at its bound and no later. The sends it started time out or, the last one,
-/// are cut short at the bound, and every observation still queued then is logged by
-/// event id and kind, in order: none is dropped silently.
+/// A router that answers nothing holds each send for its whole timeout, which is routing
+/// being away: the same observation is sent again after each pause and none behind it is
+/// tried, and a stop's drain ends at its bound and no later. Nothing is logged as lost:
+/// every observation stays in the outbox, and the next start sends them all, in order.
 #[tokio::test(start_paused = true)]
-async fn a_stalled_router_ends_the_drain_at_its_bound_and_logs_what_it_did_not_send() {
+async fn a_stalled_router_ends_the_drain_at_its_bound_and_keeps_what_it_did_not_send() {
     let log = RoutingLog::default();
     let _capture = crate::test_tracing::enter(log.clone());
     let fake = Fake::new();
     fake.observation_pending.store(true, Ordering::Relaxed);
-    let relay = Relay::new(fake.clone());
-    relay
-        .account_for("s", "r", "anthropic", "opus", None, || 100)
-        .await;
-    let exhausted = json!({"account_id":"a","outcome":"exhausted","window":"5h"});
+    let store = scratch_store("routing-stalled");
+    let (relay, id) = admitted(&fake, &store, None).await;
     for sequence in 1..=10 {
-        relay.report("s", sequence, &exhausted);
+        relay.report("s", sequence, &exhausted());
     }
     let started = tokio::time::Instant::now();
     relay.drain(started + DRAIN_BUDGET).await;
     assert_eq!(started.elapsed(), DRAIN_BUDGET);
-    let admission = admission_id(&fake);
-    let id = |sequence: u64| format!("{admission}:{sequence}:account_limit_exhausted");
-    // Two sends waited out their two-second timeout; the third was still waiting at five.
-    assert_eq!(sent_event_ids(&fake), vec![id(1), id(2), id(3)]);
-    let failed = "account observation failed; not retried";
-    let in_flight =
-        "account observation still unanswered at the stop's drain deadline; routing may not have it";
-    let not_sent = "account observation not sent before the stop's drain deadline; dropped";
-    let expected: Vec<(String, String)> = [(failed, id(1)), (failed, id(2)), (in_flight, id(3))]
-        .into_iter()
-        .chain((4..=10).map(|sequence| (not_sent, id(sequence))))
-        .map(|(message, event_id)| (message.to_owned(), event_id))
-        .collect();
-    assert_eq!(log.warnings("account_limit_exhausted"), expected);
+    // Sent at 0 s and timed out at 2 s; sent again after a quarter-second pause and timed
+    // out at 4.25 s; sent a third time after half a second, and cut short at 5 s.
+    assert_eq!(sent_event_ids(&fake), vec![id(1), id(1), id(1)]);
+    assert_eq!(log.at(tracing::Level::WARN), vec![]);
     assert_eq!(
         relay.snapshot()["observations"],
-        json!({"total":10,"sent":0,"failed":10,"dropped_queue_full":0})
+        observations(json!({"total":10,"away":2,"held":10}))
     );
+    drop(relay);
+    let next = Fake::new();
+    let restarted = Relay::open(next.clone(), store, None).unwrap();
+    holding(&restarted, 0).await;
+    assert_eq!(sent_event_ids(&next), (1..=10).map(&id).collect::<Vec<_>>());
 }
 
-/// A stop whose budget is already spent sends nothing more, but still logs every
-/// observation it leaves unsent.
+/// A stop whose budget is already spent sends nothing more, and keeps every observation
+/// for the next start without logging any as lost.
 #[tokio::test(start_paused = true)]
-async fn a_drain_deadline_already_past_sends_nothing_and_logs_every_observation() {
+async fn a_drain_deadline_already_past_sends_nothing_and_keeps_every_observation() {
     let log = RoutingLog::default();
     let _capture = crate::test_tracing::enter(log.clone());
     let fake = Fake::new();
-    let relay = Relay::new(fake.clone());
-    relay
-        .account_for("s", "r", "anthropic", "opus", None, || 100)
-        .await;
-    let exhausted = json!({"account_id":"a","outcome":"exhausted","window":"5h"});
+    let store = scratch_store("routing-past");
+    let (relay, id) = admitted(&fake, &store, None).await;
     for sequence in 1..=3 {
-        relay.report("s", sequence, &exhausted);
+        relay.report("s", sequence, &exhausted());
     }
     let started = tokio::time::Instant::now();
     relay.drain(started).await;
     assert_eq!(started.elapsed(), Duration::ZERO);
     assert_eq!(sent_event_ids(&fake), Vec::<String>::new());
-    let admission = admission_id(&fake);
-    let not_sent = "account observation not sent before the stop's drain deadline; dropped";
+    assert_eq!(log.at(tracing::Level::WARN), vec![]);
     assert_eq!(
-        log.warnings("account_limit_exhausted"),
+        stored(&store),
         (1..=3)
-            .map(|sequence| (
-                not_sent.to_owned(),
-                format!("{admission}:{sequence}:account_limit_exhausted")
-            ))
+            .map(|sequence| (id(sequence), None))
             .collect::<Vec<_>>()
     );
 }
 
-/// While routing stalls, the queue fills: one observation is in flight and
-/// [`QUEUE_CAPACITY`] more wait. Each one past that is dropped and logged by its event
-/// id, never silently.
+/// While routing is away the outbox keeps every observation, far past the ones the relay
+/// holds in memory, and drops none. Once routing answers they are all sent, in the order
+/// they happened.
 #[tokio::test(start_paused = true)]
-async fn a_full_queue_logs_each_dropped_observation_by_event_id() {
+async fn the_outbox_keeps_every_observation_past_the_memory_queue_while_routing_is_away() {
     let log = RoutingLog::default();
     let _capture = crate::test_tracing::enter(log.clone());
     let fake = Fake::new();
     fake.observation_pending.store(true, Ordering::Relaxed);
-    let relay = Relay::new(fake.clone());
-    relay
-        .account_for("s", "r", "anthropic", "opus", None, || 100)
-        .await;
-    let exhausted = json!({"account_id":"a","outcome":"exhausted","window":"5h"});
-    relay.report("s", 1, &exhausted);
+    let store = scratch_store("routing-memory");
+    let (relay, id) = admitted(&fake, &store, None).await;
+    relay.report("s", 1, &exhausted());
     fake.observations(1).await;
-    let capacity = QUEUE_CAPACITY as u64;
-    for sequence in 2..=capacity + 3 {
-        relay.report("s", sequence, &exhausted);
+    let last = QUEUE_CAPACITY as u64 * 3 + 5;
+    for sequence in 2..=last {
+        relay.report("s", sequence, &exhausted());
     }
+    assert_eq!(relay.snapshot()["observations"]["held"], last);
+    assert_eq!(relay.outbox.in_memory(), QUEUE_CAPACITY);
+    assert_eq!(log.at(tracing::Level::WARN), vec![]);
+    fake.observation_pending.store(false, Ordering::Relaxed);
+    holding(&relay, 0).await;
+    let mut sent = sent_event_ids(&fake);
+    // The first was sent again once its stalled send timed out.
+    sent.dedup();
+    assert_eq!(sent, (1..=last).map(&id).collect::<Vec<_>>());
+}
+
+/// The daemon's answers while routing restarts are routing being away, not a refusal:
+/// the observation they answer waits, none behind it is tried, and each is sent once
+/// routing answers again, in order. A pause starts short, so the restart costs less than
+/// one send's timeout rather than two seconds for each observation.
+#[tokio::test(start_paused = true)]
+async fn routing_away_mid_queue_keeps_every_observation_in_order_until_it_answers_again() {
+    let log = RoutingLog::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    let fake = Fake::new();
+    {
+        let mut replies = fake.observation_replies.lock().unwrap();
+        replies.extend([
+            Ok(json!({"observation":{"id":"o1","duplicate":false}})),
+            Ok(json!({"observation":{"id":"o2","duplicate":false}})),
+        ]);
+        // The daemon's answers while routing restarts, spelled out here so the test
+        // pins them independently of the relay's own list.
+        for code in ["module_reloading", "target_unavailable", "module_warming"] {
+            replies.push_back(Err(CallFailure::Daemon(json!({"code":code,"detail":null}))));
+        }
+    }
+    let store = scratch_store("routing-away");
+    let (relay, id) = admitted(&fake, &store, None).await;
+    let started = tokio::time::Instant::now();
+    for sequence in 1..=6 {
+        relay.report("s", sequence, &exhausted());
+    }
+    holding(&relay, 0).await;
+    assert!(started.elapsed() < TIMEOUT, "{:?}", started.elapsed());
+    assert_eq!(
+        sent_event_ids(&fake),
+        [1, 2, 3, 3, 3, 3, 4, 5, 6].map(&id).to_vec()
+    );
+    assert_eq!(
+        relay.snapshot()["observations"],
+        observations(json!({"total":6,"sent":6,"away":3}))
+    );
+    assert_eq!(log.at(tracing::Level::WARN), vec![]);
+    let told: Vec<String> = log
+        .at(tracing::Level::INFO)
+        .into_iter()
+        .map(|fields| fields["message"].clone())
+        .filter(|message| message.starts_with("routing "))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            "routing is away; account observations wait in the outbox",
+            "routing answers again; sending the account observations that waited",
+        ]
+    );
+}
+
+/// A send that reached nobody (a dropped connection, a daemon that can't be reached) is
+/// routing being away too: the observation waits, is sent again after a pause, and the
+/// ones behind it follow in order.
+#[tokio::test(start_paused = true)]
+async fn a_transport_failure_pauses_and_later_delivers_in_order() {
+    let log = RoutingLog::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    let fake = Fake::new();
+    fake.observation_replies.lock().unwrap().extend([
+        Ok(json!({"observation":{"id":"o1","duplicate":false}})),
+        Err(CallFailure::Unreachable),
+        Err(CallFailure::Unreachable),
+    ]);
+    let store = scratch_store("routing-transport");
+    let (relay, id) = admitted(&fake, &store, None).await;
+    for sequence in 1..=3 {
+        relay.report("s", sequence, &exhausted());
+    }
+    holding(&relay, 0).await;
+    assert_eq!(sent_event_ids(&fake), [1, 2, 2, 2, 3].map(&id).to_vec());
+    assert_eq!(
+        relay.snapshot()["observations"],
+        observations(json!({"total":3,"sent":3,"away":2}))
+    );
+    assert_eq!(log.at(tracing::Level::WARN), vec![]);
+}
+
+/// The daemon's `unknown_module` is routing being away, not routing refusing the
+/// observation: routing may be back reinstalled or renamed. The row waits, routing's
+/// module is discovered again, and the row and every one after it go to the module
+/// discovered. No daemon refusal deletes a row.
+#[tokio::test(start_paused = true)]
+async fn unknown_module_is_routing_away_and_the_retry_goes_to_routing_as_discovered_again() {
+    let log = RoutingLog::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    let fake = Fake::new();
+    fake.observation_replies
+        .lock()
+        .unwrap()
+        .push_back(Err(CallFailure::Daemon(
+            json!({"code":"unknown_module","detail":null}),
+        )));
+    let store = scratch_store("routing-unknown-module");
+    let (relay, id) = admitted(&fake, &store, None).await;
+    // Routing is back under another id.
+    *fake.module.lock().unwrap() = Some("router-2".into());
+    relay.report("s", 1, &exhausted());
+    relay.report("s", 2, &exhausted());
+    holding(&relay, 0).await;
+    let sent: Vec<(String, String)> = fake
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, method, _)| method == "route.account_observe")
+        .map(|(module, _, params)| {
+            (
+                module.clone(),
+                params["event_id"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            ("router".to_owned(), id(1)),
+            ("router-2".to_owned(), id(1)),
+            ("router-2".to_owned(), id(2)),
+        ]
+    );
+    assert_eq!(
+        relay.snapshot()["observations"],
+        observations(json!({"total":2,"sent":2,"away":1}))
+    );
+    assert_eq!(log.at(tracing::Level::WARN), vec![]);
+}
+
+/// A daemon code nothing classifies is routing being away by default, never a refusal
+/// that deletes: the row waits and is sent again.
+#[tokio::test(start_paused = true)]
+async fn a_daemon_code_nothing_classifies_is_routing_away() {
+    let fake = Fake::new();
+    fake.observation_replies
+        .lock()
+        .unwrap()
+        .push_back(Err(CallFailure::Daemon(
+            json!({"code":"a_code_from_a_newer_daemon","detail":null}),
+        )));
+    let store = scratch_store("routing-unclassified");
+    let (relay, id) = admitted(&fake, &store, None).await;
+    relay.report("s", 1, &exhausted());
+    holding(&relay, 0).await;
+    assert_eq!(sent_event_ids(&fake), vec![id(1), id(1)]);
+    assert_eq!(
+        relay.snapshot()["observations"],
+        observations(json!({"total":1,"sent":1,"away":1}))
+    );
+}
+
+/// A daemon refusal no wait changes, such as the runner's launch identity matching no
+/// supervised launch, would refuse every row the same way: each is parked and kept,
+/// never deleted, and health names the refusal.
+#[tokio::test(start_paused = true)]
+async fn a_daemon_permission_refusal_parks_every_row_and_health_names_it() {
+    let fake = Fake::new();
+    *fake.observation_answer.lock().unwrap() = Err(CallFailure::Daemon(
+        json!({"code":"bad_consumer_identity","detail":null}),
+    ));
+    let store = scratch_store("routing-permission");
+    let (sink, heard) = parked_sink();
+    let (relay, id) = admitted(&fake, &store, Some(sink)).await;
+    relay.report("s", 1, &exhausted());
+    relay.report("s", 2, &exhausted());
+    until(|| relay.snapshot()["observations"]["parked"] == 2).await;
+    assert_eq!(sent_event_ids(&fake), vec![id(1), id(2)]);
+    let reason = "daemon_refused:bad_consumer_identity";
+    assert_eq!(
+        stored(&store),
+        vec![
+            (id(1), Some(reason.to_owned())),
+            (id(2), Some(reason.to_owned()))
+        ]
+    );
+    assert_eq!(
+        heard.lock().unwrap().last(),
+        Some(&Some(format!(
+            "2 routing observations parked; first {} ({reason})",
+            id(1)
+        )))
+    );
+    assert_eq!(
+        relay.snapshot()["observations"],
+        observations(json!({"total":2,"parked":2,"held":2}))
+    );
+}
+
+/// A row whose stored parameters can't be read back is parked as `unreadable_row` and
+/// never sent, rather than sent as null for routing to refuse and the relay to delete.
+/// The rows behind it are sent.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_stored_row_is_parked_and_never_sent() {
+    let log = RoutingLog::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    let store = scratch_store("routing-unreadable-row");
+    // The migration first, then a row whose parameters aren't JSON and a good one after
+    // it, written straight into the table.
+    drop(outbox::Outbox::open(store.clone(), None).unwrap());
+    store
+        .with_conn_fenced(|tx| {
+            tx.execute_batch(
+                r#"INSERT INTO harness_runner_routing_outbox(event_id,module,kind,params,stored_at_ms)
+                     VALUES ('bad:1:run_finished','router','run_finished','{not json',0);
+                   INSERT INTO harness_runner_routing_outbox(event_id,module,kind,params,stored_at_ms)
+                     VALUES ('good:1:run_finished','router','run_finished','{"event_id":"good:1:run_finished"}',0);"#,
+            )
+        })
+        .unwrap();
+    let fake = Fake::new();
+    let (sink, heard) = parked_sink();
+    let relay = Relay::open(fake.clone(), store.clone(), Some(sink)).unwrap();
+    holding(&relay, 1).await;
+    assert_eq!(sent_event_ids(&fake), vec!["good:1:run_finished"]);
+    assert_eq!(
+        stored(&store),
+        vec![(
+            "bad:1:run_finished".to_owned(),
+            Some("unreadable_row".to_owned())
+        )]
+    );
+    assert_eq!(
+        heard.lock().unwrap().last(),
+        Some(&Some(
+            "1 routing observations parked; first bad:1:run_finished (unreadable_row)".to_owned()
+        ))
+    );
+    let warnings = log.at(tracing::Level::WARN);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0]["event_id"], "bad:1:run_finished");
+    assert_eq!(warnings[0]["reason"], "unreadable_row");
+    assert_eq!(
+        relay.snapshot()["observations"],
+        observations(json!({"sent":1,"parked":1,"held":1}))
+    );
+}
+
+/// A crash, a relay dropped without a stop's drain, loses nothing: the next relay opened
+/// on the same store sends every observation the first left unsent, in order, the one
+/// whose send the crash cut short included.
+#[tokio::test(start_paused = true)]
+async fn a_crash_then_a_restart_resends_everything_outstanding() {
+    let fake = Fake::new();
+    fake.observation_pending.store(true, Ordering::Relaxed);
+    let store = scratch_store("routing-crash");
+    let (relay, id) = admitted(&fake, &store, None).await;
+    for sequence in 1..=5 {
+        relay.report("s", sequence, &exhausted());
+    }
+    relay.run_finished("s", "r");
+    fake.observations(1).await;
     let admission = admission_id(&fake);
+    drop(relay);
+    let next = Fake::new();
+    let restarted = Relay::open(next.clone(), store.clone(), None).unwrap();
+    assert_eq!(restarted.snapshot()["observations"]["held"], 6);
+    holding(&restarted, 0).await;
+    let expected: Vec<String> = (1..=5)
+        .map(&id)
+        .chain([format!("{admission}:end:run_finished")])
+        .collect();
+    assert_eq!(sent_event_ids(&next), expected);
+    assert_eq!(stored(&store), vec![]);
+    // The crashed relay sent nothing after it was dropped.
+    assert_eq!(sent_event_ids(&fake), vec![id(1)]);
+}
+
+/// Routing's answer that it already has an observation counts as delivered: the row is
+/// deleted, and no later start sends it again.
+#[tokio::test(start_paused = true)]
+async fn a_duplicate_answer_deletes_the_row() {
+    let fake = Fake::new();
+    *fake.observation_answer.lock().unwrap() =
+        Ok(json!({"observation":{"id":"o1","duplicate":true,"bound":true,"effects":[]}}));
+    let store = scratch_store("routing-duplicate");
+    let (relay, id) = admitted(&fake, &store, None).await;
+    relay.report("s", 1, &exhausted());
+    holding(&relay, 0).await;
+    assert_eq!(sent_event_ids(&fake), vec![id(1)]);
+    assert_eq!(
+        relay.snapshot()["observations"],
+        observations(json!({"total":1,"sent":1,"duplicate":1}))
+    );
+    assert_eq!(stored(&store), vec![]);
+    drop(relay);
+    let next = Fake::new();
+    let restarted = Relay::open(next.clone(), store, None).unwrap();
+    assert_eq!(restarted.snapshot()["observations"]["held"], 0);
+}
+
+/// A refusal other than routing being away is routing's word on that observation: it is
+/// logged with routing's code and the field it named, deleted, and never sent again,
+/// and the observations behind it are sent.
+#[tokio::test(start_paused = true)]
+async fn a_real_refusal_deletes_and_logs_the_code() {
+    let log = RoutingLog::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    let fake = Fake::new();
+    fake.observation_replies
+        .lock()
+        .unwrap()
+        .push_back(Err(CallFailure::Refused(
+            json!({"code":"invalid_request","detail":{"field":"limit_window"}}),
+        )));
+    let store = scratch_store("routing-refused");
+    let (relay, id) = admitted(&fake, &store, None).await;
+    relay.report("s", 1, &exhausted());
+    relay.report("s", 2, &exhausted());
+    holding(&relay, 0).await;
+    assert_eq!(sent_event_ids(&fake), vec![id(1), id(2)]);
     assert_eq!(
         log.warnings("account_limit_exhausted"),
-        [capacity + 2, capacity + 3]
-            .map(|sequence| (
-                "account observation queue full; observation dropped".to_owned(),
-                format!("{admission}:{sequence}:account_limit_exhausted")
-            ))
-            .to_vec()
+        vec![("account observation failed; not retried".to_owned(), id(1))]
     );
-    assert_eq!(relay.snapshot()["observations"]["dropped_queue_full"], 2);
+    let warning = &log.at(tracing::Level::WARN)[0];
+    assert_eq!(warning["reason"], "invalid_request");
+    assert_eq!(warning["field"], "limit_window");
+    assert_eq!(
+        relay.snapshot()["observations"],
+        observations(json!({"total":2,"sent":1,"refused":1}))
+    );
+    assert_eq!(stored(&store), vec![]);
+}
+
+/// An answer that came back but can't be read isn't routing being away, and sending the
+/// same observation again would only get the same answer: it is parked, kept and marked
+/// with why, and the ones behind it are delivered. Health hears how many are parked and
+/// the oldest. The next start tries a parked observation once more: unreadable again, it
+/// stays parked; read, it is deleted and health clears.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_answer_parks_its_row_while_the_rows_behind_it_are_delivered() {
+    let log = RoutingLog::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    let fake = Fake::new();
+    fake.observation_replies.lock().unwrap().extend([
+        Ok(json!({"observation":{"id":"o1","duplicate":false}})),
+        Err(CallFailure::Unreadable),
+    ]);
+    let store = scratch_store("routing-parked");
+    let (sink, heard) = parked_sink();
+    let (relay, id) = admitted(&fake, &store, Some(sink)).await;
+    for sequence in 1..=4 {
+        relay.report("s", sequence, &exhausted());
+    }
+    holding(&relay, 1).await;
+    assert_eq!(sent_event_ids(&fake), [1, 2, 3, 4].map(&id).to_vec());
+    assert_eq!(
+        stored(&store),
+        vec![(id(2), Some("unreadable_answer".to_owned()))]
+    );
+    let parked = format!(
+        "1 routing observations parked; first {} (unreadable_answer)",
+        id(2)
+    );
+    assert_eq!(heard.lock().unwrap().last(), Some(&Some(parked.clone())));
+    assert_eq!(
+        log.warnings("account_limit_exhausted"),
+        vec![(
+            "account observation would meet the same answer again; parked until the next start"
+                .to_owned(),
+            id(2)
+        )]
+    );
+    assert_eq!(
+        relay.snapshot()["observations"],
+        observations(json!({"total":4,"sent":3,"parked":1,"held":1}))
+    );
+    // This run never tries it again: a later observation is sent, the parked one isn't.
+    relay.report("s", 5, &exhausted());
+    holding(&relay, 1).await;
+    assert_eq!(sent_event_ids(&fake), [1, 2, 3, 4, 5].map(&id).to_vec());
+    drop(relay);
+
+    // The next start tries it once more, and its answer is unreadable again.
+    let again = Fake::new();
+    again
+        .observation_replies
+        .lock()
+        .unwrap()
+        .push_back(Err(CallFailure::Unreadable));
+    let (sink, heard) = parked_sink();
+    let restarted = Relay::open(again.clone(), store.clone(), Some(sink)).unwrap();
+    assert_eq!(heard.lock().unwrap().first(), Some(&Some(parked.clone())));
+    until(|| restarted.snapshot()["observations"]["parked"] == 1).await;
+    assert_eq!(sent_event_ids(&again), vec![id(2)]);
+    assert_eq!(
+        stored(&store),
+        vec![(id(2), Some("unreadable_answer".to_owned()))]
+    );
+    assert_eq!(heard.lock().unwrap().last(), Some(&Some(parked)));
+    drop(restarted);
+
+    // A start whose routing can read the answer delivers it, and health clears.
+    let fixed = Fake::new();
+    let (sink, heard) = parked_sink();
+    let restarted = Relay::open(fixed.clone(), store.clone(), Some(sink)).unwrap();
+    holding(&restarted, 0).await;
+    assert_eq!(sent_event_ids(&fixed), vec![id(2)]);
+    assert_eq!(heard.lock().unwrap().last(), Some(&None));
+    assert_eq!(stored(&store), vec![]);
+}
+
+/// An outbox past 10,000 rows is logged at warning naming its count, when it grows past
+/// that and at a start that finds it so, but not again for every observation. Nothing is
+/// dropped to keep it smaller.
+#[tokio::test(start_paused = true)]
+async fn an_outbox_past_ten_thousand_rows_is_logged_with_its_count() {
+    let log = RoutingLog::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    let store = scratch_store("routing-large");
+    // The migration first, then 10,000 rows at once, as a long absence of routing leaves.
+    drop(outbox::Outbox::open(store.clone(), None).unwrap());
+    store
+        .with_conn_fenced(|tx| {
+            let mut insert = tx.prepare(
+                "INSERT INTO harness_runner_routing_outbox(event_id,module,kind,params,stored_at_ms) \
+                 VALUES (?1,'router','run_finished','{}',0)",
+            )?;
+            for row in 0..outbox::WARN_ROWS {
+                insert.execute([format!("seed:{row}:run_finished")])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let large = "the routing observation outbox holds more than 10,000 observations";
+    let warned = || -> Vec<String> {
+        log.at(tracing::Level::WARN)
+            .into_iter()
+            .filter(|fields| fields["message"] == large)
+            .map(|fields| fields["held"].clone())
+            .collect()
+    };
+    let fake = Fake::new();
+    fake.observation_pending.store(true, Ordering::Relaxed);
+    let (relay, _) = admitted(&fake, &store, None).await;
+    // Exactly 10,000 is not more than 10,000.
+    assert_eq!(warned(), Vec::<String>::new());
+    relay.report("s", 1, &exhausted());
+    assert_eq!(warned(), vec!["10001"]);
+    relay.report("s", 2, &exhausted());
+    assert_eq!(warned(), vec!["10001"]);
+    drop(relay);
+    let stalled = Fake::new();
+    stalled.observation_pending.store(true, Ordering::Relaxed);
+    let restarted = Relay::open(stalled, store, None).unwrap();
+    assert_eq!(warned(), vec!["10001", "10002"]);
+    assert_eq!(restarted.snapshot()["observations"]["held"], 10_002);
+}
+
+/// What storing an observation in the outbox adds to it, and what deleting it once
+/// routing has it adds: one insert, and later one delete, each in a short transaction of
+/// its own on a file-backed store, timed one by one over 5,000 observations shaped like
+/// an `account_limit_exhausted` with its rate-limit headers. Prints the mean, the 50th
+/// and 99th percentiles and the largest. A timing sample, not a check: run alone in
+/// release mode with --nocapture.
+#[test]
+#[ignore = "a timing sample: run alone in release mode with --nocapture"]
+fn outbox_write_cost_per_observation() {
+    const ROWS: usize = 5_000;
+    let outbox = outbox::Outbox::open(scratch_store("routing-cost"), None).unwrap();
+    let admission = uuid::Uuid::new_v4();
+    let params = json!({
+        "kind":"account_limit_exhausted","admission_id":admission.to_string(),
+        "limit_window":"five_hour","resets_at_ms":1_750_000_000_000u64,"resets_at_source":"header",
+        "upstream_origin":"upstream",
+        "headers":{
+            "anthropic-ratelimit-unified-status":"rejected",
+            "anthropic-ratelimit-unified-5h-status":"rejected",
+            "anthropic-ratelimit-unified-5h-reset":"1750000000",
+            "anthropic-ratelimit-unified-5h-utilization":"1.02",
+            "anthropic-ratelimit-unified-7d-status":"allowed",
+            "anthropic-ratelimit-unified-7d-reset":"1750400000",
+            "anthropic-ratelimit-unified-7d-utilization":"0.41",
+            "retry-after":"3600",
+        },
+    });
+    let observations: Vec<Queued> = (0..ROWS)
+        .map(|sequence| {
+            let event_id = format!("{admission}:{sequence}:account_limit_exhausted");
+            let mut params = params.clone();
+            params["event_id"] = json!(event_id);
+            Queued {
+                module: "prefrontal-routing".into(),
+                event_id,
+                kind: "account_limit_exhausted".into(),
+                params,
+            }
+        })
+        .collect();
+    let mut stored: Vec<Duration> = observations
+        .iter()
+        .map(|observation| {
+            let started = std::time::Instant::now();
+            assert_eq!(outbox.push(observation, 0).unwrap(), outbox::Pushed::Stored);
+            started.elapsed()
+        })
+        .collect();
+    // Each row as the sending task takes it, the oldest first; only its delete is timed.
+    let mut deleted = Vec::with_capacity(ROWS);
+    while let outbox::Next::Send(row) = outbox.next().unwrap() {
+        let started = std::time::Instant::now();
+        outbox.remove(&row).unwrap();
+        deleted.push(started.elapsed());
+    }
+    assert_eq!(deleted.len(), ROWS);
+    stored.sort();
+    deleted.sort();
+    for (write, taken) in [("insert", stored), ("delete", deleted)] {
+        let mean = taken.iter().sum::<Duration>() / ROWS as u32;
+        println!(
+            "routing outbox {write} per observation over {ROWS}: mean {mean:?}, p50 {:?}, p99 {:?}, max {:?}",
+            taken[ROWS / 2],
+            taken[ROWS * 99 / 100],
+            taken[ROWS - 1]
+        );
+    }
+    assert_eq!(outbox.held(), 0);
 }
 
 #[tokio::test]

@@ -15,19 +15,92 @@ use std::{
 };
 
 mod live;
+pub(crate) mod outbox;
 #[cfg(test)]
 pub(crate) mod tests;
 
+pub(crate) use outbox::ParkedSink;
+use outbox::{Next, Pushed};
+
 const TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How many observations can wait to be sent to routing. One worker sends them one at a
-/// time, each bounded by [`TIMEOUT`], so while routing answers no call the queue drains
-/// at one observation every two seconds and a full queue holds about four minutes of
-/// that backlog. An observation that finds the queue full is dropped and logged by its
-/// event id: the queue is never allowed to grow without bound.
+/// How many of the outbox's oldest observations the relay holds in memory
+/// ([`outbox::Outbox`]). The outbox itself has no bound: while routing is away it keeps
+/// every observation, and the ones past this many wait in the store alone until the ones
+/// held are sent.
 const QUEUE_CAPACITY: usize = 128;
 
-/// The longest a module's stop waits for the observations still queued for routing
+/// What a refusal the daemon issued in front of routing means for an observation. The
+/// daemon refused before routing's handler saw the observation, so routing never said
+/// it won't take it: no daemon refusal deletes a row. Only routing's own refusal
+/// ([`CallFailure::Refused`]) does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DaemonRefusal {
+    /// Routing is away: the row waits, and routing's module is discovered again before
+    /// the row is sent again, since routing may come back reinstalled or renamed.
+    Away,
+    /// A refusal no wait changes, such as a permission the runner lacks. Every row would
+    /// be refused the same way, so each is parked and kept, and health names it.
+    Park,
+}
+
+/// Classifies every refusal code the pinned daemon (subconscious 3fca5b37, the
+/// `[workspace.metadata.subc-test-daemon]` commit) can return for this relay's call: an
+/// unscoped `route.open` to routing's management surface, then one request on it.
+///
+/// | Code | When the daemon returns it | Class |
+/// |---|---|---|
+/// | `module_reloading` | routing is draining for a reload, at the open or on the route | away |
+/// | `module_warming` | routing is configured but not ready | away |
+/// | `target_unavailable` | routing isn't connected, registered or providing the role, the supervisor isn't live, or the daemon's route capacity is full | away |
+/// | `unknown_module` | no module of that id is registered or supervised | away |
+/// | `module_removed` | that module id was removed | away |
+/// | `module_timeout` | routing's bind timed out or answered late, or its breaker is cooling down | away |
+/// | `route_limit` | the daemon's route channels are exhausted | away |
+/// | `duplicate_module_id` | a replacement of routing is taking its slot | away |
+/// | `forwarding_error` | the daemon couldn't build or relay the route | away |
+/// | `module_no_protocol` | routing is configured to speak no subc protocol | away |
+/// | `unknown_channel`, `stale_route_epoch` | the route ended or went stale | away |
+/// | `backend_error` | the daemon's own backend failed | away |
+/// | `scope_not_synced`, `scope_changed`, `session_address_unavailable`, `bind_busy` | a scoped open, or routing's bind, isn't ready yet | away |
+/// | `bad_consumer_identity` | the runner's launch identity matched no supervised launch | park |
+/// | `op_not_allowed` | routing hasn't granted the `route.bind` control op | park |
+/// | `capability_forbidden` | a capability deny edge forbids the route | park |
+/// | `admission_facts_not_permitted`, `admission_facts_target_not_allowed` | the open's admission facts aren't allowed | park |
+/// | `scope_not_carrier`, `scope_bind_proof_required`, `scope_bind_proof_mismatch` | the opener may not carry the scope | park |
+/// | `invalid_request`, `invalid_project_root` | the daemon refused the open as malformed: the same open for every row | park |
+/// | `frame_too_large` | routing's reply was too large to deliver, and would be again | park |
+/// | any other code, such as one routing's bind refuses with | | away |
+///
+/// Codes the daemon only gives other operations (scope sync, operator prompts) or
+/// other kinds of route (flow or agent-run scoped) can't reach this call, and would be
+/// away like any other unknown code.
+fn daemon_refusal(code: &str) -> DaemonRefusal {
+    match code {
+        "bad_consumer_identity"
+        | "op_not_allowed"
+        | "capability_forbidden"
+        | "admission_facts_not_permitted"
+        | "admission_facts_target_not_allowed"
+        | "scope_not_carrier"
+        | "scope_bind_proof_required"
+        | "scope_bind_proof_mismatch"
+        | "invalid_request"
+        | "invalid_project_root"
+        | "frame_too_large" => DaemonRefusal::Park,
+        // The away codes of the table above, and every code it doesn't name.
+        _ => DaemonRefusal::Away,
+    }
+}
+
+/// How long sending pauses after routing first turns out to be away, before the same
+/// observation is sent again. Each further away answer doubles the pause, up to
+/// [`AWAY_BACKOFF_MAX`], so a restart that takes a while costs one try every few seconds
+/// rather than one per observation.
+const AWAY_BACKOFF_FIRST: Duration = Duration::from_millis(250);
+const AWAY_BACKOFF_MAX: Duration = Duration::from_secs(4);
+
+/// The longest a module's stop waits for the observations not yet sent to routing
 /// ([`Relay::drain`]). The stop takes it from its own budget and never adds to that
 /// budget.
 pub(crate) const DRAIN_BUDGET: Duration = Duration::from_secs(5);
@@ -48,7 +121,7 @@ const REFUSABLE_METHODS: &[&str] = &["apikey"];
 
 #[async_trait]
 pub(crate) trait Provider: Send + Sync {
-    async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, Value>;
+    async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, CallFailure>;
     /// The routing module to ask, or why there is none to ask.
     async fn discover(&self) -> Result<String, Undiscovered>;
 }
@@ -61,6 +134,35 @@ pub(crate) enum Undiscovered {
     /// The daemon couldn't be reached or couldn't name one routing module. A router may
     /// well be installed, so this is no reason for a host to choose for itself.
     Unavailable,
+}
+
+/// Why a call to routing brought back no result.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CallFailure {
+    /// Routing itself refused the call: the refusal's body, with its `code` and
+    /// `detail`.
+    Refused(Value),
+    /// The daemon refused the call before routing's handler saw it (see
+    /// [`daemon_refusal`]): the refusal's body, with its `code` and `detail`.
+    Daemon(Value),
+    /// No answer came back: the connection failed or dropped, the daemon couldn't be
+    /// reached or named no module to take the call, or the runner has no launch identity
+    /// to call with.
+    Unreachable,
+    /// An answer came back but couldn't be read as a result.
+    Unreadable,
+}
+
+impl CallFailure {
+    /// The refusal's body, routing's or the daemon's, or null when nothing refused: the
+    /// shape an account request reads, where a call that got no readable answer is
+    /// simply unavailable.
+    fn into_refusal(self) -> Value {
+        match self {
+            Self::Refused(body) | Self::Daemon(body) => body,
+            Self::Unreachable | Self::Unreadable => Value::Null,
+        }
+    }
 }
 
 /// An account routing admitted: routing's account id and the vault credential that
@@ -297,9 +399,22 @@ struct ReportCounters {
 #[derive(Default)]
 struct ObservationCounters {
     total: AtomicU64,
+    /// Routing has them: it answered, a duplicate answer included.
     sent: AtomicU64,
-    failed: AtomicU64,
-    dropped_queue_full: AtomicU64,
+    /// Of the sent ones, those routing answered as a duplicate of one it already had.
+    duplicate: AtomicU64,
+    /// Routing refused them for a reason other than being away; deleted, not retried.
+    refused: AtomicU64,
+    /// Sends answered as routing being away. Counted per answer: the observation waits
+    /// and is sent again.
+    away: AtomicU64,
+    /// Observations parked: routing's answer couldn't be read, the daemon refused them
+    /// for a reason no wait changes, or they couldn't be read back from the outbox.
+    parked: AtomicU64,
+    /// Observations already waiting in the outbox under the same event id.
+    repeated: AtomicU64,
+    /// Observations the outbox couldn't store, which were dropped.
+    unstored: AtomicU64,
 }
 
 #[derive(Default)]
@@ -322,8 +437,9 @@ pub(crate) struct Selection {
     pub refused: Option<String>,
 }
 
-/// One `route.account_observe` waiting to be sent: the routing module it goes to, its
-/// event id and kind for logs, and its parameters.
+/// One `route.account_observe` to send: the routing module it goes to, its event id and
+/// kind for logs, and its parameters.
+#[derive(Clone)]
 struct Queued {
     module: String,
     event_id: String,
@@ -331,18 +447,17 @@ struct Queued {
     params: Value,
 }
 
-/// When a stop's wait for the observation queue ends ([`Relay::drain`]); none while the
-/// module runs.
+/// When a stop's wait for the outbox ends ([`Relay::drain`]); none while the module
+/// runs.
 type DrainDeadline = Option<tokio::time::Instant>;
 
 pub(crate) struct Relay {
     provider: Arc<dyn Provider>,
     latest: Mutex<BTreeMap<String, Admitted>>,
     admissions: Mutex<BTreeMap<(String, String), Vec<Admitted>>>,
-    /// The observations waiting to be sent to routing, in the order they happened. None
-    /// once the module's stop has closed the queue ([`Relay::drain`]).
-    reports: Mutex<Option<tokio::sync::mpsc::Sender<Queued>>>,
-    /// The task that sends the queue ([`send_observations`]), until a stop waits for it.
+    /// The observations not yet sent to routing, stored in the order they happened.
+    outbox: Arc<outbox::Outbox>,
+    /// The task that sends the outbox ([`send_observations`]), until a stop waits for it.
     worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The stop's drain deadline, which the sending task reads.
     stopping: tokio::sync::watch::Sender<DrainDeadline>,
@@ -359,36 +474,56 @@ pub(crate) struct Relay {
 
 impl Relay {
     /// The relay as `module_id`, the identity the running module attests: each runner
-    /// asks routing for its own sessions under its own name.
+    /// asks routing for its own sessions under its own name. Its observations go through
+    /// the outbox in `store`, and `parked` hears when observations are parked there.
     pub(crate) fn live(
         connection: std::path::PathBuf,
         nonce: Option<&subc_os::LaunchNonce>,
         module_id: &'static str,
-    ) -> Arc<Self> {
-        Self::new(Arc::new(live::Live::new(connection, nonce, module_id)))
+        store: Arc<cortexkit_store::SqliteStore>,
+        parked: ParkedSink,
+    ) -> Result<Arc<Self>, crate::Error> {
+        Self::open(
+            Arc::new(live::Live::new(connection, nonce, module_id)),
+            store,
+            Some(parked),
+        )
     }
 
+    /// A relay asking `provider`, its observations in a scratch store of its own.
+    #[cfg(test)]
     pub(crate) fn new(provider: Arc<dyn Provider>) -> Arc<Self> {
-        let (reports, queue) = tokio::sync::mpsc::channel::<Queued>(QUEUE_CAPACITY);
+        Self::open(provider, tests::scratch_store("routing-relay"), None)
+            .expect("a scratch routing outbox opens")
+    }
+
+    /// A relay asking `provider`, its observations stored in `store`'s outbox. It starts
+    /// sending at once, beginning with whatever an earlier run left there.
+    pub(crate) fn open(
+        provider: Arc<dyn Provider>,
+        store: Arc<cortexkit_store::SqliteStore>,
+        parked: Option<ParkedSink>,
+    ) -> Result<Arc<Self>, crate::Error> {
+        let outbox = Arc::new(outbox::Outbox::open(store, parked)?);
         let (stopping, deadline) = tokio::sync::watch::channel(None);
         let counters = Arc::new(Counters::default());
         let worker = tokio::spawn(send_observations(
             provider.clone(),
             counters.clone(),
-            queue,
+            outbox.clone(),
             deadline,
         ));
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             provider,
             latest: Mutex::new(BTreeMap::new()),
             admissions: Mutex::new(BTreeMap::new()),
-            reports: Mutex::new(Some(reports)),
+            outbox,
             worker: Mutex::new(Some(worker)),
             stopping,
             counters,
             no_choice_logged: Mutex::new(BTreeSet::new()),
             limited: Mutex::new(BTreeSet::new()),
-        })
+        }))
     }
 
     pub(crate) fn snapshot(&self) -> Value {
@@ -419,8 +554,14 @@ impl Relay {
             "observations": {
                 "total": o.total.load(Ordering::Relaxed),
                 "sent": o.sent.load(Ordering::Relaxed),
-                "failed": o.failed.load(Ordering::Relaxed),
-                "dropped_queue_full": o.dropped_queue_full.load(Ordering::Relaxed),
+                "duplicate": o.duplicate.load(Ordering::Relaxed),
+                "refused": o.refused.load(Ordering::Relaxed),
+                "away": o.away.load(Ordering::Relaxed),
+                "parked": o.parked.load(Ordering::Relaxed),
+                "repeated": o.repeated.load(Ordering::Relaxed),
+                "unstored": o.unstored.load(Ordering::Relaxed),
+                // What the outbox holds now, parked rows included.
+                "held": self.outbox.held(),
             },
         })
     }
@@ -507,7 +648,7 @@ impl Relay {
                 .provider
                 .call(&module, "route.account_for", params)
                 .await
-                .map_err(AccountForError::Refused)?;
+                .map_err(|failure| AccountForError::Refused(failure.into_refusal()))?;
             Ok::<_, AccountForError>((module, answer))
         })
         .await;
@@ -631,17 +772,18 @@ impl Relay {
             kind: kind.to_owned(),
             params: fields,
         };
-        let queued = match self
-            .reports
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-        {
-            Some(queue) => queue.try_send(observation),
-            None => Err(tokio::sync::mpsc::error::TrySendError::Closed(observation)),
-        };
-        match queued {
-            Ok(()) => {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64);
+        let stored = self.outbox.push(&observation, now_ms);
+        if matches!(stored, Ok(Pushed::Repeat)) {
+            counters.repeated.fetch_add(1, Ordering::Relaxed);
+        }
+        match stored {
+            Ok(stored) => {
+                if stored == Pushed::StoredAfterStop {
+                    tracing::info!(target: "routing", module = %observation.module, event_id = %observation.event_id, kind = %observation.kind, "account observation stored after the stop began; kept for the next start if the stop doesn't send it");
+                }
                 if kind == "account_limit_exhausted" {
                     self.limited
                         .lock()
@@ -649,55 +791,45 @@ impl Relay {
                         .insert(admission.id.clone());
                 }
             }
-            Err(tokio::sync::mpsc::error::TrySendError::Full(observation)) => {
-                counters.dropped_queue_full.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(target: "routing", module = %observation.module, event_id = %observation.event_id, kind = %observation.kind, "account observation queue full; observation dropped");
-            }
-            // The module is stopping and has closed the queue, or the sending task is gone.
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(observation)) => {
-                counters.failed.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(target: "routing", module = %observation.module, event_id = %observation.event_id, kind = %observation.kind, "account observation queue closed; observation dropped");
+            Err(error) => {
+                counters.unstored.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(target: "routing", module = %observation.module, event_id = %observation.event_id, kind = %observation.kind, %error, "account observation could not be stored; dropped");
             }
         }
     }
 
-    /// Sends what is still queued for routing before the module exits. The module's stop
-    /// calls this once its runs are sealed and its hosts stopped, so the run endings that
-    /// sealing queued are among what it sends. The queue takes nothing more from then on.
-    /// Sending goes on in order, each observation once, until the queue is empty or
-    /// `deadline` passes; this returns when it has. An observation still queued at the
-    /// deadline, and one whose send the deadline cut short, is logged by event id and
-    /// kind, never dropped silently. A deadline already past sends nothing more.
+    /// Sends what the outbox still holds before the module exits. The module's stop calls
+    /// this once its runs are sealed and its hosts stopped, so the run endings that
+    /// sealing stored are among what it sends. Sending goes on in order, each observation
+    /// once unless routing is away, until nothing is left to send or `deadline` passes;
+    /// this returns when it has. What is still unsent then, the send the deadline cut
+    /// short included, stays in the outbox for the next start: nothing is lost. A
+    /// deadline already past sends nothing more. An observation made after this is
+    /// stored like any other.
     pub(crate) async fn drain(&self, deadline: tokio::time::Instant) {
-        let Some(queue) = self
-            .reports
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        else {
+        let Some(worker) = self.worker.lock().unwrap_or_else(|p| p.into_inner()).take() else {
             return;
         };
-        let queued = queue.max_capacity() - queue.capacity();
+        let held = self.outbox.held();
         let counters = &self.counters.observations;
-        let (sent, failed) = (
+        let (sent, refused, parked) = (
             counters.sent.load(Ordering::Relaxed),
-            counters.failed.load(Ordering::Relaxed),
+            counters.refused.load(Ordering::Relaxed),
+            counters.parked.load(Ordering::Relaxed),
         );
+        self.outbox.close();
         self.stopping.send_replace(Some(deadline));
-        // With its last sender gone, the queue ends once the task has taken what it holds.
-        drop(queue);
-        let worker = self.worker.lock().unwrap_or_else(|p| p.into_inner()).take();
-        if let Some(worker) = worker {
-            if let Err(error) = worker.await {
-                tracing::warn!(target: "routing", %error, "the account observation task failed while draining; observations still queued are lost");
-            }
+        if let Err(error) = worker.await {
+            tracing::warn!(target: "routing", %error, "the account observation task failed while draining; what it hadn't sent stays in the outbox for the next start");
         }
         tracing::info!(
             target: "routing",
-            queued,
+            held,
             sent = counters.sent.load(Ordering::Relaxed) - sent,
-            failed = counters.failed.load(Ordering::Relaxed) - failed,
-            "account observation queue drained for the stop"
+            refused = counters.refused.load(Ordering::Relaxed) - refused,
+            parked = counters.parked.load(Ordering::Relaxed) - parked,
+            kept = self.outbox.held(),
+            "account observation outbox drained for the stop; what is left is kept for the next start"
         );
     }
 
@@ -730,7 +862,7 @@ impl Relay {
                 .fetch_add(1, Ordering::Relaxed);
             return;
         }
-        // Keep reports ahead of the matching run_finished in the send queue, and
+        // Keep reports ahead of the matching run_finished in the outbox, and
         // ignore delayed reports after that run released its admissions.
         let admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
         if !admissions
@@ -829,7 +961,7 @@ impl Relay {
                 .fetch_add(1, Ordering::Relaxed);
             return;
         }
-        // As for a report: queued ahead of the run's run_finished, and dropped once the
+        // As for a report: stored ahead of the run's run_finished, and dropped once the
         // run has released its admissions.
         let admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
         if !admissions
@@ -886,7 +1018,7 @@ impl Relay {
         let released = admissions
             .remove(&(session.into(), run.into()))
             .unwrap_or_default();
-        // Sent ahead of the release, through the same queue: routing reads the ending
+        // Sent ahead of the release, through the same outbox: routing reads the ending
         // while the admission is still held.
         if let (Some(last), Some(end)) = (released.last(), end) {
             let limit_reported = self
@@ -940,67 +1072,231 @@ impl Relay {
     }
 }
 
-/// Sends each queued observation to routing once, in order, each bounded by [`TIMEOUT`],
-/// until the queue closes and is empty. Once a stop has set a drain deadline, nothing
-/// is sent past it: the observation in flight and every one still queued are logged by
-/// event id and kind ([`unsent`]), and the task ends.
+impl Drop for Relay {
+    /// A relay dropped without a stop's drain, as in a crash, sends nothing more: what it
+    /// hadn't sent stays in the outbox, and the next relay opened on the store sends it.
+    fn drop(&mut self) {
+        if let Some(worker) = self
+            .worker
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            worker.abort();
+        }
+    }
+}
+
+/// Why sending moves past an observation, as its row is parked under: neither routing
+/// away nor routing's own word on it, and sending it again now would meet the same
+/// answer.
+mod parked_for {
+    /// Routing answered, but its answer couldn't be read.
+    pub(super) const UNREADABLE_ANSWER: &str = "unreadable_answer";
+    /// The row itself couldn't be read back from the outbox, so it was never sent.
+    pub(super) const UNREADABLE_ROW: &str = "unreadable_row";
+    /// Prefixes the daemon's code when the daemon refused it for a reason no wait
+    /// changes ([`super::DaemonRefusal::Park`]).
+    pub(super) const DAEMON_REFUSED: &str = "daemon_refused";
+}
+
+/// How routing took one observation.
+enum Sent {
+    /// Routing has it: it answered, possibly that it already had it.
+    Delivered { duplicate: bool },
+    /// Routing itself refused it: its code and the field it named (`detail.field`).
+    Refused { code: String, field: Option<String> },
+    /// Routing, or the daemon in front of it, is away: the daemon's code (see
+    /// [`daemon_refusal`]), or the call got no answer (`unreachable`) or none in time
+    /// (`timeout`).
+    Away(String),
+    /// Sending it again would meet the same answer: why, as its row is parked under.
+    Park(String),
+}
+
+impl Sent {
+    fn of(result: Result<Result<Value, CallFailure>, tokio::time::error::Elapsed>) -> Self {
+        match result {
+            Ok(Ok(answer)) => Self::Delivered {
+                duplicate: answer["observation"]["duplicate"] == true,
+            },
+            Ok(Err(CallFailure::Refused(refusal))) => match refusal["code"].as_str() {
+                Some(code) => Self::Refused {
+                    code: code.to_owned(),
+                    field: refusal["detail"]["field"].as_str().map(str::to_owned),
+                },
+                // A refusal that names no code isn't routing's: nothing answered.
+                None => Self::Away("unreachable".to_owned()),
+            },
+            Ok(Err(CallFailure::Daemon(refusal))) => match refusal["code"].as_str() {
+                Some(code) => match daemon_refusal(code) {
+                    DaemonRefusal::Away => Self::Away(code.to_owned()),
+                    DaemonRefusal::Park => {
+                        Self::Park(format!("{}:{code}", parked_for::DAEMON_REFUSED))
+                    }
+                },
+                None => Self::Away("unreachable".to_owned()),
+            },
+            Ok(Err(CallFailure::Unreachable)) => Self::Away("unreachable".to_owned()),
+            Ok(Err(CallFailure::Unreadable)) => {
+                Self::Park(parked_for::UNREADABLE_ANSWER.to_owned())
+            }
+            Err(_) => Self::Away("timeout".to_owned()),
+        }
+    }
+}
+
+/// Sends the outbox's observations to routing one at a time, in the order they were
+/// stored, each bounded by [`TIMEOUT`], and deletes each once routing has it or itself
+/// refused it. While routing is away the same observation is sent again after a pause
+/// ([`pause`]), to routing's module as discovered again, and none behind it is tried.
+/// An observation that would meet the same answer again, or that can't be read back,
+/// is parked and sending moves on. Once a stop has set a drain deadline, nothing is
+/// sent past it, and the task ends when the outbox has nothing left to send or the
+/// deadline passes: what is unsent stays in the outbox.
 async fn send_observations(
     transport: Arc<dyn Provider>,
     counters: Arc<Counters>,
-    mut queue: tokio::sync::mpsc::Receiver<Queued>,
+    outbox: Arc<outbox::Outbox>,
     mut stopping: tokio::sync::watch::Receiver<DrainDeadline>,
 ) {
-    while let Some(observation) = queue.recv().await {
-        let past = stopping
-            .borrow()
-            .is_some_and(|deadline| deadline <= tokio::time::Instant::now());
-        let outcome = if past {
-            Err(false)
-        } else {
-            tokio::select! {
-                // A send that finished is counted as sent even when the deadline has
-                // just passed.
-                biased;
-                outcome = tokio::time::timeout(
-                    TIMEOUT,
-                    transport.call(
-                        &observation.module,
-                        "route.account_observe",
-                        observation.params.clone(),
-                    ),
-                ) => Ok(outcome),
-                () = drain_deadline(&mut stopping) => Err(true),
-            }
-        };
-        let outcome = match outcome {
-            Ok(outcome) => outcome,
-            Err(in_flight) => {
-                unsent(&counters, &observation, in_flight);
-                while let Ok(observation) = queue.try_recv() {
-                    unsent(&counters, &observation, false);
+    let counters = &counters.observations;
+    // The last pause taken, while sends keep failing to reach anyone.
+    let mut backoff = None;
+    // Whether the last send found routing away.
+    let mut away = false;
+    // Whether routing's module is to be discovered again before the next send: routing
+    // was away, and may be back reinstalled or under another id.
+    let mut rediscover = false;
+    // The routing module found by the last such discovery, which every row goes to from
+    // then on; until one, each row goes to the module that admitted it.
+    let mut target: Option<String> = None;
+    loop {
+        let row = match outbox.next() {
+            Ok(Next::Send(row)) => row,
+            Ok(Next::Done) => return,
+            Ok(Next::Wait) => {
+                tokio::select! {
+                    () = outbox.stored() => continue,
+                    () = drain_deadline(&mut stopping) => return,
                 }
-                return;
+            }
+            Err(error) => {
+                tracing::warn!(target: "routing", %error, "could not read the routing observation outbox; trying again");
+                if !pause(&mut backoff, &mut stopping).await {
+                    return;
+                }
+                continue;
             }
         };
-        let failure = match outcome {
-            Ok(Ok(_)) => None,
-            // Routing's refusal code and the field it named (`detail.field`), or
-            // `unavailable` when the call never reached routing.
-            Ok(Err(refusal)) => Some((
-                refusal["code"].as_str().unwrap_or("unavailable").to_owned(),
-                refusal["detail"]["field"].as_str().map(str::to_owned),
-            )),
-            Err(_) => Some(("timeout".to_owned(), None)),
-        };
-        match failure {
-            None => {
-                counters.observations.sent.fetch_add(1, Ordering::Relaxed);
+        if stopping
+            .borrow()
+            .is_some_and(|deadline| deadline <= tokio::time::Instant::now())
+        {
+            return;
+        }
+        let observation = &row.observation;
+        if row.unreadable {
+            // Sent as it reads back it would be some other observation, or none: it is
+            // kept as stored instead.
+            counters.parked.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(target: "routing", seq = row.seq, event_id = %observation.event_id, reason = parked_for::UNREADABLE_ROW, "an account observation in the outbox could not be read back; parked until the next start, not sent");
+            if let Err(error) = outbox.park(&row, parked_for::UNREADABLE_ROW) {
+                tracing::warn!(target: "routing", seq = row.seq, %error, "could not park an unreadable account observation; the next start reads it again");
             }
-            Some((reason, field)) => {
-                counters.observations.failed.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(target: "routing", module = %observation.module, event_id = %observation.event_id, kind = %observation.kind, %reason, field = field.as_deref().unwrap_or(""), "account observation failed; not retried");
+            continue;
+        }
+        if rediscover {
+            let found = tokio::select! {
+                biased;
+                found = tokio::time::timeout(TIMEOUT, transport.discover()) => found,
+                () = drain_deadline(&mut stopping) => return,
+            };
+            match found {
+                Ok(Ok(module)) => {
+                    target = Some(module);
+                    rediscover = false;
+                }
+                // No routing module can be named yet: routing is still away.
+                Ok(Err(_)) | Err(_) => {
+                    if !pause(&mut backoff, &mut stopping).await {
+                        return;
+                    }
+                    continue;
+                }
             }
         }
+        let module = target.as_deref().unwrap_or(&observation.module);
+        let result = tokio::select! {
+            // A send that finished is taken as answered even when the deadline has just
+            // passed. One the deadline cut short stays in the outbox: routing may have it,
+            // and sending it again at the next start is answered as a duplicate.
+            biased;
+            result = tokio::time::timeout(
+                TIMEOUT,
+                transport.call(module, "route.account_observe", observation.params.clone()),
+            ) => result,
+            () = drain_deadline(&mut stopping) => return,
+        };
+        let sent = Sent::of(result);
+        if !matches!(sent, Sent::Away(_)) {
+            backoff = None;
+        }
+        if away && matches!(sent, Sent::Delivered { .. } | Sent::Refused { .. }) {
+            away = false;
+            tracing::info!(target: "routing", %module, held = outbox.held(), "routing answers again; sending the account observations that waited");
+        }
+        let settled = match sent {
+            Sent::Away(reason) => {
+                counters.away.fetch_add(1, Ordering::Relaxed);
+                if !away {
+                    away = true;
+                    tracing::info!(target: "routing", %module, event_id = %observation.event_id, %reason, held = outbox.held(), "routing is away; account observations wait in the outbox");
+                }
+                rediscover = true;
+                if !pause(&mut backoff, &mut stopping).await {
+                    return;
+                }
+                continue;
+            }
+            Sent::Delivered { duplicate } => {
+                counters.sent.fetch_add(1, Ordering::Relaxed);
+                if duplicate {
+                    counters.duplicate.fetch_add(1, Ordering::Relaxed);
+                }
+                outbox.remove(&row)
+            }
+            Sent::Refused { code, field } => {
+                counters.refused.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(target: "routing", %module, event_id = %observation.event_id, kind = %observation.kind, reason = %code, field = field.as_deref().unwrap_or(""), "account observation failed; not retried");
+                outbox.remove(&row)
+            }
+            Sent::Park(reason) => {
+                counters.parked.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(target: "routing", %module, event_id = %observation.event_id, kind = %observation.kind, %reason, "account observation would meet the same answer again; parked until the next start");
+                outbox.park(&row, &reason)
+            }
+        };
+        if let Err(error) = settled {
+            tracing::warn!(target: "routing", event_id = %observation.event_id, %error, "could not record an account observation's answer in the outbox; the next start sends it again");
+        }
+    }
+}
+
+/// Pauses sending after a send or an outbox read that reached nothing: first for
+/// [`AWAY_BACKOFF_FIRST`], then each time twice as long as the last, up to
+/// [`AWAY_BACKOFF_MAX`]. False when the stop's drain deadline passed first.
+async fn pause(
+    backoff: &mut Option<Duration>,
+    stopping: &mut tokio::sync::watch::Receiver<DrainDeadline>,
+) -> bool {
+    let wait = backoff.map_or(AWAY_BACKOFF_FIRST, |last: Duration| {
+        (last * 2).min(AWAY_BACKOFF_MAX)
+    });
+    *backoff = Some(wait);
+    tokio::select! {
+        () = tokio::time::sleep(wait) => true,
+        () = drain_deadline(stopping) => false,
     }
 }
 
@@ -1014,17 +1310,6 @@ async fn drain_deadline(stopping: &mut tokio::sync::watch::Receiver<DrainDeadlin
     match deadline {
         Some(deadline) => tokio::time::sleep_until(deadline).await,
         None => std::future::pending().await,
-    }
-}
-
-/// Logs an observation the stop's drain deadline left unsent, by event id and kind, and
-/// counts it as failed. One that was `in_flight` may still have reached routing.
-fn unsent(counters: &Counters, observation: &Queued, in_flight: bool) {
-    counters.observations.failed.fetch_add(1, Ordering::Relaxed);
-    if in_flight {
-        tracing::warn!(target: "routing", module = %observation.module, event_id = %observation.event_id, kind = %observation.kind, reason = "drain_deadline", "account observation still unanswered at the stop's drain deadline; routing may not have it");
-    } else {
-        tracing::warn!(target: "routing", module = %observation.module, event_id = %observation.event_id, kind = %observation.kind, reason = "drain_deadline", "account observation not sent before the stop's drain deadline; dropped");
     }
 }
 
@@ -1096,7 +1381,7 @@ impl Relay {
                 .provider
                 .call(&module, "route.account_for", params)
                 .await
-                .map_err(AccountForError::Refused)?;
+                .map_err(|failure| AccountForError::Refused(failure.into_refusal()))?;
             Ok::<_, AccountForError>((module, answer))
         })
         .await;
