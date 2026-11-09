@@ -431,6 +431,10 @@ struct Session {
     /// the session was recorded with host-text rules that say so. The session's journal
     /// takes them out of every message it reads by the same rule.
     image_notes: Option<super::journal::image_note::Notes>,
+    /// Whether the continuations a run's output cap held are taken out of the session's
+    /// model requests, as its recorded host-text rules say. The session's journal takes
+    /// them out of every message it reads by the same rule.
+    continuations_out: bool,
 }
 
 /// The model steps of a session's newest run, numbered as the gateway sees the run's
@@ -1717,11 +1721,7 @@ impl ClaudeCodeHost {
         sent: &Value,
         fresh: super::gateway::FreshResult,
     ) -> Option<crate::runner::request_rides::RequestCarrier> {
-        let holders: Vec<String> = SessionKeys::holders(session, &fresh.tool_use)
-            .await
-            .into_iter()
-            .map(|(message, _)| message)
-            .collect();
+        let holders = SessionKeys::holders(session, &fresh.tool_use).await;
         let mid = if holders.len() == 1 {
             holders.into_iter().next()?
         } else {
@@ -3103,6 +3103,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             session_ref: session.reference.clone(),
             launch_secret: secret,
             image_notes: session.image_notes.clone(),
+            continuations_out: session.continuations_out,
         })
     }
 
@@ -3543,18 +3544,16 @@ const KEY_POLL: Duration = Duration::from_millis(50);
 
 /// A session's call keys ([`super::mcp::CallKeys`]): a call's key is the provider message
 /// id of the response that made its `tool_use` id, as the gateway saw the response
-/// stream, or, with that lost (a module restart), as the session file holds it. A model
-/// may use an id again in a later step, after the earlier call was answered: the call is
-/// then the one whose result the file doesn't hold yet.
+/// stream, or, with that lost (a module restart), as the session file holds it.
 struct SessionKeys {
     session: Weak<Session>,
     host: Weak<ClaudeCodeHost>,
 }
 
 impl SessionKeys {
-    /// The responses known to have made `tool_use`, those the gateway saw and the answers
-    /// the session file holds, each with whether the file holds its call's result.
-    async fn holders(session: &Session, tool_use: &str) -> Vec<(String, bool)> {
+    /// The responses known to have made `tool_use`: those the gateway saw, and the
+    /// answers the session file holds.
+    async fn holders(session: &Session, tool_use: &str) -> std::collections::BTreeSet<String> {
         let mut holders = session
             .tool_uses
             .lock()
@@ -3564,20 +3563,10 @@ impl SessionKeys {
             .unwrap_or_default();
         let mut journal = session.journal.lock().await;
         // A file not written yet holds nothing; the gateway's record may.
-        let read = journal.refresh().is_ok();
-        if read {
+        if journal.refresh().is_ok() {
             holders.extend(journal.tool_use_holders(tool_use));
         }
         holders
-            .into_iter()
-            .map(|message| {
-                let answered = read
-                    && journal
-                        .stored_result(&message, tool_use)
-                        .is_ok_and(|stored| stored.is_some());
-                (message, answered)
-            })
-            .collect()
     }
 }
 
@@ -3585,27 +3574,22 @@ impl SessionKeys {
 impl super::mcp::CallKeys for SessionKeys {
     /// Claude Code writes a response's rows within moments of streaming it, so a
     /// `tool_use` id no response is known to hold is looked for in the file for as long
-    /// as a model request may go without its journal entry ([`JOURNAL_WAIT`]). Of two or
-    /// more responses holding the id, the call is the one whose result isn't stored yet;
-    /// with more than one of those, which it is can't be told.
+    /// as a model request may go without its journal entry ([`JOURNAL_WAIT`]).
     async fn key(&self, tool_use: &str) -> Result<String, super::mcp::Unkeyed> {
         let deadline = Instant::now() + JOURNAL_WAIT;
         loop {
             let Some(session) = self.session.upgrade() else {
                 return Err(super::mcp::Unkeyed::NotFound);
             };
-            let holders = Self::holders(&session, tool_use).await;
+            let mut holders = Self::holders(&session, tool_use).await.into_iter();
             drop(session);
-            let mut open = holders.iter().filter(|(_, answered)| !answered);
-            match (holders.as_slice(), open.next(), open.next()) {
-                ([(message, _)], _, _) | (_, Some((message, _)), None) => {
-                    return Ok(format!("{message}/{tool_use}"))
-                }
-                ([], _, _) if Instant::now() >= deadline => {
+            match (holders.next(), holders.next()) {
+                (Some(_), Some(_)) => return Err(super::mcp::Unkeyed::Ambiguous),
+                (Some(message), None) => return Ok(format!("{message}/{tool_use}")),
+                (None, _) if Instant::now() >= deadline => {
                     return Err(super::mcp::Unkeyed::NotFound)
                 }
-                ([], _, _) => tokio::time::sleep(KEY_POLL).await,
-                _ => return Err(super::mcp::Unkeyed::Ambiguous),
+                (None, _) => tokio::time::sleep(KEY_POLL).await,
             }
         }
     }
@@ -3832,9 +3816,11 @@ impl Host for ClaudeCodeHost {
 
     /// Version 1: the note Claude Code adds after a prompt's files, naming the copy of each
     /// image it saved in the session's private folder, is taken out of what the model and
-    /// readers see ([`super::journal::image_note`]).
+    /// readers see ([`super::journal::image_note`]). Version 2: so is Claude Code's
+    /// continuation of an answer a run's output cap cut, with the interrupt marker its held
+    /// request left, on the turns after ([`super::journal::held_continuation`]).
     fn host_text_rules(&self) -> Option<u32> {
-        Some(super::journal::image_note::SINCE)
+        Some(super::journal::held_continuation::SINCE)
     }
 
     /// The module's gateway renders each main-thread request of a session whose plan names
@@ -4162,6 +4148,7 @@ impl Host for ClaudeCodeHost {
             selection: Mutex::default(),
             steps: Mutex::default(),
             image_notes: super::journal::image_note::Notes::for_session(&file, rules),
+            continuations_out: super::journal::held_continuation::applies(rules),
         });
         let replaced = self
             .sessions

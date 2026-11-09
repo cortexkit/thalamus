@@ -13,10 +13,13 @@
 //! mark the host put in front of it, so Claude Code wouldn't take it for one of its
 //! commands, loses that mark ([`crate::claude_code::stream::prompt_text`]). On a session
 //! whose host-text rules say so, the note Claude Code adds naming its saved copy of each
-//! image is taken out of the request as sent ([`strip_image_notes`]). Every other byte
-//! goes on as Claude Code wrote it.
+//! image is taken out of the request as sent ([`strip_image_notes`]), and so are Claude
+//! Code's continuation of an answer a run's output cap cut and the interrupt marker its
+//! held request left, merged in front of the next prompt ([`strip_held_continuations`]).
+//! Every other byte goes on as Claude Code wrote it.
 
 use super::scan::{self, Edits, Malformed, Span};
+use crate::claude_code::journal::held_continuation;
 use crate::claude_code::journal::image_note::{self, Block, Change, Notes};
 use crate::claude_code::stream::prompt_text;
 use crate::claude_code::tool_names;
@@ -215,6 +218,29 @@ pub(super) fn to_model_names(body: &[u8]) -> Result<ModelRequest, String> {
 /// sentence. The session-file reader takes the same notes out of every message it reads
 /// ([`image_note::Notes::strip_message`]).
 pub(super) fn strip_image_notes(body: &[u8], notes: &Notes) -> Result<Vec<u8>, String> {
+    strip_blocks(body, |blocks| notes.plan(blocks))
+}
+
+/// Take the continuations a run's output cap held out of `body`, a request about to be
+/// sent, by the rule the session-file reader takes them out of every message it reads
+/// with ([`held_continuation::plan`]): each pair of Claude Code's continuation and the
+/// interrupt marker after it, merged in front of a person's prompt, is removed with its
+/// separators, and every other byte stays.
+pub(super) fn strip_held_continuations(body: &[u8]) -> Result<Vec<u8>, String> {
+    strip_blocks(body, |blocks| {
+        held_continuation::plan(blocks)
+            .into_iter()
+            .map(|at| (at, Change::Remove))
+            .collect()
+    })
+}
+
+/// Change the blocks of each user message of `body` that `plan` names, by position, as
+/// [`strip_image_notes`] describes, changing only those blocks' bytes.
+fn strip_blocks(
+    body: &[u8],
+    plan: impl Fn(&[Block<'_>]) -> Vec<(usize, Change)>,
+) -> Result<Vec<u8>, String> {
     let walk = |Malformed(at)| format!("the request body could not be walked at byte {at}");
     let top = scan::object(body, &scan::root(body).map_err(walk)?).map_err(walk)?;
     let mut edits = Edits::default();
@@ -269,7 +295,7 @@ pub(super) fn strip_image_notes(body: &[u8], notes: &Notes) -> Result<Vec<u8>, S
                 _ => Block::Other,
             })
             .collect();
-        let changes = notes.plan(&blocks);
+        let changes = plan(&blocks);
         let removed: Vec<usize> = changes
             .iter()
             .filter(|(_, change)| *change == Change::Remove)
@@ -591,5 +617,42 @@ mod tests {
             strip_image_notes(body.as_bytes(), &other).unwrap(),
             body.as_bytes()
         );
+    }
+
+    /// The turn after a held continuation, as a real Claude Code 2.1.318 sends it: the
+    /// continuation and the interrupt marker merged in front of the person's prompt go,
+    /// separators and all, and so does nothing else: not a real stop's marker, not a
+    /// continuation Claude Code sends on its own. The reader takes out the same blocks.
+    #[test]
+    fn held_continuations_come_out_as_the_session_file_reader_takes_them_out() {
+        use super::strip_held_continuations;
+        use crate::claude_code::journal::held_continuation::{self, CONTINUATION};
+        let body = format!(
+            r#"{{"tools":[],"messages":[
+ {{"role":"user","content":"bounded response"}},
+ {{"role":"assistant","content":[{{"type":"text","text":"one two three"}}]}},
+ {{"role":"user","content":[{{"type":"text","text":"{CONTINUATION}\n"}},{{"type":"text","text":"[Request interrupted by user]\n"}},{{"cache_control":{{"type":"ephemeral"}},"text":"and next?","type":"text"}}]}},
+ {{"role":"assistant","content":[{{"type":"text","text":"Sure."}}]}},
+ {{"role":"user","content":[{{"type":"text","text":"[Request interrupted by user]\n"}},{{"type":"text","text":"go on"}}]}},
+ {{"role":"assistant","content":[{{"type":"text","text":"Cut"}}]}},
+ {{"role":"user","content":[{{"type":"text","text":"{CONTINUATION}"}}]}}]}}"#
+        );
+        let expected = format!(
+            r#"{{"tools":[],"messages":[
+ {{"role":"user","content":"bounded response"}},
+ {{"role":"assistant","content":[{{"type":"text","text":"one two three"}}]}},
+ {{"role":"user","content":[{{"cache_control":{{"type":"ephemeral"}},"text":"and next?","type":"text"}}]}},
+ {{"role":"assistant","content":[{{"type":"text","text":"Sure."}}]}},
+ {{"role":"user","content":[{{"type":"text","text":"[Request interrupted by user]\n"}},{{"type":"text","text":"go on"}}]}},
+ {{"role":"assistant","content":[{{"type":"text","text":"Cut"}}]}},
+ {{"role":"user","content":[{{"type":"text","text":"{CONTINUATION}"}}]}}]}}"#
+        );
+        let sent = String::from_utf8(strip_held_continuations(body.as_bytes()).unwrap()).unwrap();
+        assert_eq!(sent, expected);
+        let mut read: Value = serde_json::from_str(&body).unwrap();
+        for message in read["messages"].as_array_mut().unwrap() {
+            held_continuation::strip_message(message);
+        }
+        assert_eq!(read, serde_json::from_str::<Value>(&expected).unwrap());
     }
 }

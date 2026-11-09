@@ -16,8 +16,8 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-/// What a call is refused with, unrun, when two responses whose calls of its `tool_use`
-/// id are both still unanswered made one: which of them it belongs to can't be told.
+/// What a call is refused with, unrun, when two responses made a `tool_use` with its id:
+/// which of them it belongs to can't be told.
 pub const AMBIGUOUS: &str = "thalamus: tool_use id is ambiguous; not run";
 
 /// What a call is refused with, unrun, when no response of the session holds its
@@ -37,8 +37,7 @@ const UNREADABLE: &str = "transcript_unreadable";
 /// Why a call's `tool_use` id gives no key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unkeyed {
-    /// Two responses made a `tool_use` with the id, and neither's call is answered (or
-    /// both are).
+    /// Two responses made a `tool_use` with the id.
     Ambiguous,
     /// No response holds the id.
     NotFound,
@@ -48,9 +47,7 @@ pub enum Unkeyed {
 /// and whether Claude Code stored a call's result.
 #[async_trait::async_trait]
 pub trait CallKeys: Send + Sync {
-    /// The key of the call the model names `tool_use`. A model may use a `tool_use` id
-    /// again in a later step, so of the responses that made one with the id, the call is
-    /// the one whose result Claude Code hasn't stored yet.
+    /// The key of the call the model names `tool_use`.
     async fn key(&self, tool_use: &str) -> Result<String, Unkeyed>;
     /// Whether Claude Code's session file holds the result of the call `key` names; an
     /// error when the file can't be read.

@@ -3,7 +3,7 @@
 //! switch is on (`runner::HOST_PARTS`). Only exact knowledge marks a block, never a guess
 //! from its text.
 //!
-//! Two kinds are known exactly:
+//! Three kinds are known exactly:
 //!
 //! - The interrupt markers [`INTERRUPTED_MARKER`] and [`INTERRUPTED_FOR_TOOL_USE_MARKER`].
 //!   When a turn is stopped, Claude Code writes a conversation row of its own: a `user`
@@ -17,6 +17,11 @@
 //!   images naming its saved copy. Every note a reader keeps is marked: on a session that
 //!   keeps the notes, each note whole; on one whose reader takes them out, the size
 //!   sentence a shrunk image's note keeps.
+//! - The words [`NO_VISIBLE_OUTPUT`], with which Claude Code asks the model again after an
+//!   answer of reasoning alone. It writes them as a `user` row of its own marked `isMeta`,
+//!   with no `promptSource`, whose content is exactly those words ([`host_row`]), and
+//!   leaves the answer of reasoning alone out of every later request, so its words merge
+//!   into the user message before that answer.
 //!
 //! Claude Code sends consecutive user messages as one message, merged as [`merged`]
 //! describes: a text block followed by the next message's text gets a line feed, and tool
@@ -47,6 +52,17 @@ pub const INTERRUPTED_MARKER: &str = "[Request interrupted by user]";
 /// (`du="[Request interrupted by user for tool use]"`).
 pub const INTERRUPTED_FOR_TOOL_USE_MARKER: &str = "[Request interrupted by user for tool use]";
 
+/// The words Claude Code 2.1.318 writes, as a meta `user` row of its own, when an answer
+/// held reasoning alone: it leaves that answer out of its next request and asks the model
+/// again with them. Read from its session files and requests
+/// (`real_claude_code_marks_its_ask_for_visible_output_as_host_text` proves them again on
+/// the real binary).
+pub const NO_VISIBLE_OUTPUT: &str = "[Your previous response had no visible output. Please continue and produce a user-visible response.]";
+
+/// The host code of a block holding [`NO_VISIBLE_OUTPUT`]: the contract leaves the
+/// vocabulary open, and names only the interrupt markers' codes.
+pub const NO_VISIBLE_OUTPUT_CODE: &str = "no_visible_output";
+
 /// One block a reader keeps that the host wrote: its position in the message as it is
 /// served, and the contract's code for it (`display::host_codes`) when it has one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +82,7 @@ fn marker_code(text: &str, merged: bool) -> Option<&'static str> {
     match text {
         INTERRUPTED_MARKER => Some(host_codes::INTERRUPTED),
         INTERRUPTED_FOR_TOOL_USE_MARKER => Some(host_codes::INTERRUPTED_FOR_TOOL_USE),
+        NO_VISIBLE_OUTPUT => Some(NO_VISIBLE_OUTPUT_CODE),
         _ => None,
     }
 }
@@ -90,23 +107,30 @@ pub(super) fn holds_marker(content: &Value) -> bool {
     }
 }
 
-/// The host code of `entry`, a line of the session file, when it is an interrupt row
-/// Claude Code wrote: a `user` row, not meta and with no `promptSource` or tool result,
-/// whose content is a list of exactly one whole text block holding a marker exactly.
-pub fn interrupt_row(entry: &Value) -> Option<&'static str> {
+/// The host code of `entry`, a line of the session file, when it is a row of host text
+/// Claude Code wrote: a `user` row with no `promptSource` or tool result that is either an
+/// interrupt row, not meta, whose content is a list of exactly one whole text block
+/// holding an interrupt marker exactly, or a meta row whose content is exactly
+/// [`NO_VISIBLE_OUTPUT`].
+pub fn host_row(entry: &Value) -> Option<&'static str> {
     if entry["type"] != "user"
         || entry.get("promptSource").is_some()
         || entry.get("toolUseResult").is_some()
-        || entry["isMeta"] == true
         || entry["message"]["role"] != "user"
     {
         return None;
     }
-    let [block] = entry["message"]["content"].as_array()?.as_slice() else {
+    let content = &entry["message"]["content"];
+    if entry["isMeta"] == true {
+        return (content.as_str() == Some(NO_VISIBLE_OUTPUT)).then_some(NO_VISIBLE_OUTPUT_CODE);
+    }
+    let [block] = content.as_array()?.as_slice() else {
         return None;
     };
     match image_note::block_of(block) {
-        Block::Text(text) => marker_code(text, false),
+        Block::Text(text) => {
+            marker_code(text, false).filter(|code| *code != NO_VISIBLE_OUTPUT_CODE)
+        }
         _ => None,
     }
 }
@@ -143,7 +167,7 @@ pub(super) fn merged<T: Copy>(messages: Vec<(T, Vec<Value>)>) -> Vec<(T, Value)>
 
 /// The host blocks of `blocks`, a user message's content as the file holds it with the
 /// person's text restored (before any image note is taken out), given `origins`, the
-/// interrupt code of the row each block came from (`None` for a block from any other row,
+/// host code of the row each block came from ([`host_row`]) (`None` for a block from any other row,
 /// and for every block when its rows are unknown). `notes` finds the session's image
 /// notes; `strips` says whether its reader takes them out, as the served message then
 /// lacks those blocks. Positions are the served message's.

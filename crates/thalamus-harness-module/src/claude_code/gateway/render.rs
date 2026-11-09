@@ -853,7 +853,8 @@ mod tests {
     /// changed, or a billing header of another build.
     #[test]
     fn a_plan_with_no_system_text_takes_only_claude_codes_own_lines() {
-        const HEADER: &str = "x-anthropic-billing-header: cc_version=2.1.318.126; cc_entrypoint=sdk-cli;";
+        const HEADER: &str =
+            "x-anthropic-billing-header: cc_version=2.1.318.126; cc_entrypoint=sdk-cli;";
         let body = |system: &[&str]| {
             let blocks: Vec<String> = system
                 .iter()
@@ -895,7 +896,10 @@ mod tests {
                 "x-anthropic-billing-header: cc_version=2.1.319.126; cc_entrypoint=sdk-cli;",
                 SDK_LINE,
             ]),
-            body(&["x-anthropic-billing-header: cc_version=2.1.318.; cc_entrypoint=sdk-cli;", SDK_LINE]),
+            body(&[
+                "x-anthropic-billing-header: cc_version=2.1.318.; cc_entrypoint=sdk-cli;",
+                SDK_LINE,
+            ]),
             format!(
                 r#"{{"system":{},"messages":[]}}"#,
                 serde_json::to_string(SDK_LINE).unwrap()

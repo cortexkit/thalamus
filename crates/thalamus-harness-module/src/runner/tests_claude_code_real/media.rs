@@ -687,8 +687,9 @@ fn stored_rules(rig: &Rig, reference: &str) -> Option<i64> {
 
 /// The note Claude Code 2.1.318 adds after a photo, naming the copy it saved in the
 /// session's private folder, never reaches the model or a reader on a session this build
-/// creates: its stored launch names host-text rules 1, Claude Code still writes the note
-/// into its session file, and neither the model requests the provider receives nor any
+/// creates: its stored launch names host-text rules 2 (notes go from 1 on), Claude Code
+/// still writes the note into its session file, and neither the model requests the
+/// provider receives nor any
 /// read (`session.read` and raw `session.history` in every media mode, display history)
 /// holds the note or the folder, before and after a module restart. A session an earlier
 /// build created (its stored launch names no rules) keeps sending and reading the note
@@ -711,8 +712,8 @@ async fn real_claude_code_image_notes_leave_only_new_sessions() {
         assert_eq!(first["state"], "completed", "{first}");
     }
     let (new_ref, old_ref) = (new.session_ref().unwrap(), old.session_ref().unwrap());
-    assert_eq!(stored_rules(&rig, &new_ref), Some(1));
-    assert_eq!(stored_rules(&rig, &old_ref), Some(1));
+    assert_eq!(stored_rules(&rig, &new_ref), Some(2));
+    assert_eq!(stored_rules(&rig, &old_ref), Some(2));
     let folder = |reference: &str| {
         crate::claude_code::process::session_folder(&session_file(&rig, reference))
             .expect("a Claude Code session file is in its session's folder")

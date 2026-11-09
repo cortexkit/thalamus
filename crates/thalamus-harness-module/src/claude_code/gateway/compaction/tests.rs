@@ -111,6 +111,7 @@ fn hosted() -> HostedSession {
         session_ref: "ses_ref_1".to_owned(),
         launch_secret: LaunchSecret::generate(),
         image_notes: None,
+        continuations_out: false,
     }
 }
 

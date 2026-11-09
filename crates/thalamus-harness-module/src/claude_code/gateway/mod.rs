@@ -162,6 +162,11 @@ pub struct HostedSession {
     /// when the session's host-text rules say so; the session-file reader takes them out
     /// of its history by the same rule ([`crate::claude_code::journal::image_note`]).
     pub image_notes: Option<crate::claude_code::journal::image_note::Notes>,
+    /// Whether each request the session sends has the continuations a run's output cap
+    /// held taken out, as its host-text rules say; the session-file reader takes them out
+    /// of its history by the same rule
+    /// ([`crate::claude_code::journal::held_continuation`]).
+    pub continuations_out: bool,
 }
 
 /// A main-thread request as the model will see it, for the session's render plan.
@@ -228,17 +233,20 @@ pub const MAX_STEPS_REACHED: &str = "max_steps_reached";
 pub const OUTPUT_LIMIT_REACHED: &str = "output_limit_reached";
 
 /// The text Claude Code 2.1.318 sends, as the last text block of a user message of its
-/// own, to ask the model to go on after an answer stopped at `max_tokens`. Read from its
-/// requests (`real_claude_code_ends_a_run_cut_at_its_output_cap_without_going_on`
-/// proves it again on the real binary).
-pub const OUTPUT_CAP_CONTINUATION: &str = "Output token limit hit. Resume directly \u{2014} no apology, no recap of what you were doing. Pick up mid-thought if that is where the cut happened. Break remaining work into smaller pieces.";
+/// own, to ask the model to go on after an answer stopped at `max_tokens`. Kept beside the
+/// rule that takes it out of the turns after a held one
+/// ([`crate::claude_code::journal::held_continuation`]).
+pub use crate::claude_code::journal::held_continuation::CONTINUATION as OUTPUT_CAP_CONTINUATION;
 
 /// Whether `sent`, a main-thread request as Claude Code wrote it, is Claude Code going on
 /// with an answer that stopped at `max_tokens`: its last message is a user message holding
 /// only [`OUTPUT_CAP_CONTINUATION`], exactly. A person's prompt of the same words is no
 /// such request: Claude Code sends its per-turn `role: system` message after a prompt.
 pub fn continues_cut_answer(sent: &Value) -> bool {
-    let Some(last) = sent["messages"].as_array().and_then(|messages| messages.last()) else {
+    let Some(last) = sent["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+    else {
         return false;
     };
     if last["role"] != "user" {
@@ -713,6 +721,11 @@ async fn serve(
     // Taken out last, from the request as rendered: the rendering finds blocks by their
     // position in the request Claude Code sent. A request rendered from its compaction view
     // had them taken out before its view was applied.
+    let sent = if hosted.continuations_out && !notes_out {
+        request::strip_held_continuations(&sent).map_err(|error| Refusal::invalid(&error))?
+    } else {
+        sent
+    };
     let sent = match &hosted.image_notes {
         Some(notes) if !notes_out => {
             request::strip_image_notes(&sent, notes).map_err(|error| Refusal::invalid(&error))?

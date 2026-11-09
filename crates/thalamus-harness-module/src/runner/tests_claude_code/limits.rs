@@ -163,14 +163,21 @@ async fn going_on_with_an_answer_the_output_cap_cut_is_held_and_its_run_complete
     let prompt = says("user", "bounded response");
     let run = started(&rig, &prompt, "bounded response", "cap-1").await;
     assert!(!held_at_cap(&rig, &[&prompt]).await, "the first request");
-    let answer = json!({"role": "assistant", "content": [{"type": "text", "text": "one two three"}]});
+    let answer =
+        json!({"role": "assistant", "content": [{"type": "text", "text": "one two three"}]});
     let control = json!({"role": "system", "content": [], "output_config": {"effort": "medium"}});
     let typed = says("user", OUTPUT_CAP_CONTINUATION);
     let more = json!({"role": "user", "content": [
         {"type": "text", "text": OUTPUT_CAP_CONTINUATION}, {"type": "text", "text": "and more"}]});
     for (messages, why) in [
-        (vec![&prompt, &answer, &typed, &control], "a person's prompt of the same words"),
-        (vec![&prompt, &answer, &more], "the continuation's words with more"),
+        (
+            vec![&prompt, &answer, &typed, &control],
+            "a person's prompt of the same words",
+        ),
+        (
+            vec![&prompt, &answer, &more],
+            "the continuation's words with more",
+        ),
     ] {
         assert!(!held_at_cap(&rig, &messages).await, "{why}");
     }

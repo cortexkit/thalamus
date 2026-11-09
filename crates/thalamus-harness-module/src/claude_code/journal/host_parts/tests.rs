@@ -85,7 +85,7 @@ fn the_markers_are_claude_codes_own_bytes() {
     let fixture = include_str!("../../fixtures/session-2.1.318.jsonl");
     let rows: Vec<&'static str> = fixture
         .lines()
-        .filter_map(|line| interrupt_row(&serde_json::from_str(line).unwrap()))
+        .filter_map(|line| host_row(&serde_json::from_str(line).unwrap()))
         .collect();
     assert_eq!(
         rows,
@@ -104,18 +104,18 @@ fn the_markers_are_claude_codes_own_bytes() {
 #[test]
 fn an_interrupt_row_is_claude_codes_one_block_row_and_nothing_like_it() {
     assert_eq!(
-        interrupt_row(&interrupt("i", INTERRUPTED_MARKER)),
+        host_row(&interrupt("i", INTERRUPTED_MARKER)),
         Some(host_codes::INTERRUPTED)
     );
     assert_eq!(
-        interrupt_row(&interrupt("i", INTERRUPTED_FOR_TOOL_USE_MARKER)),
+        host_row(&interrupt("i", INTERRUPTED_FOR_TOOL_USE_MARKER)),
         Some(host_codes::INTERRUPTED_FOR_TOOL_USE)
     );
     // The person typing the marker: a prompt row, whatever its content's form.
-    assert_eq!(interrupt_row(&prompt("p", INTERRUPTED_MARKER)), None);
+    assert_eq!(host_row(&prompt("p", INTERRUPTED_MARKER)), None);
     let mut typed = prompt("p", "");
     typed["message"]["content"] = json!([text(INTERRUPTED_MARKER)]);
-    assert_eq!(interrupt_row(&typed), None);
+    assert_eq!(host_row(&typed), None);
     // Near misses, character for character.
     for near in [
         "[Request interrupted by user]\n",
@@ -126,7 +126,7 @@ fn an_interrupt_row_is_claude_codes_one_block_row_and_nothing_like_it() {
         "[Request interrupted by user for tool use]\n",
         "[Request interrupted by user]\n[Request interrupted by user]",
     ] {
-        assert_eq!(interrupt_row(&interrupt("i", near)), None, "{near:?}");
+        assert_eq!(host_row(&interrupt("i", near)), None, "{near:?}");
     }
     // A row of another shape.
     let mut string = interrupt("i", "");
@@ -142,7 +142,7 @@ fn an_interrupt_row_is_claude_codes_one_block_row_and_nothing_like_it() {
     let mut assistant = interrupt("i", INTERRUPTED_MARKER);
     assistant["message"]["role"] = json!("assistant");
     for row in [string, two, member, meta, result, assistant] {
-        assert_eq!(interrupt_row(&row), None, "{row}");
+        assert_eq!(host_row(&row), None, "{row}");
     }
 }
 
@@ -306,6 +306,95 @@ fn a_blob_merging_an_interrupt_marks_its_marker_and_never_the_persons_text() {
     );
     assert_eq!(
         journal.host_blocks(&mids[3]).unwrap(),
+        [],
+        "the person's prompt"
+    );
+}
+
+/// The meta row Claude Code 2.1.318 writes to ask the model again after an answer of
+/// reasoning alone, as its session files hold it: string content, `isMeta`, no
+/// `promptSource`.
+fn asked_again(uuid: &str) -> Value {
+    json!({"parentUuid": "p", "isSidechain": false, "promptId": "q", "type": "user",
+        "uuid": uuid, "isMeta": true, "turnCompanion": true, "sessionId": "s",
+        "version": "2.1.318", "message": {"role": "user", "content": NO_VISIBLE_OUTPUT}})
+}
+
+/// Only Claude Code's own meta row asking for visible output is a host row with that code:
+/// never a person's prompt of the same words, a row that isn't meta, or words that differ
+/// by a character.
+#[test]
+fn the_ask_for_visible_output_is_claude_codes_meta_row_and_nothing_like_it() {
+    assert_eq!(
+        NO_VISIBLE_OUTPUT,
+        "[Your previous response had no visible output. Please continue and produce a user-visible response.]"
+    );
+    assert_eq!(host_row(&asked_again("n")), Some(NO_VISIBLE_OUTPUT_CODE));
+    assert_eq!(
+        marker_code(NO_VISIBLE_OUTPUT, false),
+        Some(NO_VISIBLE_OUTPUT_CODE)
+    );
+    assert_eq!(host_row(&prompt("p", NO_VISIBLE_OUTPUT)), None);
+    let mut plain = asked_again("n");
+    plain.as_object_mut().unwrap().remove("isMeta");
+    let mut listed = interrupt("i", NO_VISIBLE_OUTPUT);
+    listed["isMeta"] = json!(true);
+    let mut near = asked_again("n");
+    near["message"]["content"] = json!(format!("{NO_VISIBLE_OUTPUT}\n"));
+    let mut other = asked_again("n");
+    other["message"]["content"] = json!("[Something else Claude Code says.]");
+    let mut meta_marker = asked_again("n");
+    meta_marker["message"]["content"] = json!(INTERRUPTED_MARKER);
+    for row in [
+        plain,
+        interrupt("i", NO_VISIBLE_OUTPUT),
+        listed,
+        near,
+        other,
+        meta_marker,
+    ] {
+        assert_eq!(host_row(&row), None, "{row}");
+    }
+}
+
+/// An answer of reasoning alone, as a real Claude Code 2.1.318 handles it: it leaves the
+/// answer out of its next request and merges its meta row asking for visible output into
+/// the prompt's message, the prompt's text ending in a line feed. That block is marked
+/// with its code, though the answer's row lies between the two rows merged; the prompt is
+/// not. A person's prompt of the same words merged the same way is not marked either.
+#[test]
+fn claude_codes_ask_for_visible_output_is_marked_and_never_the_persons_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let asked = user(json!([
+        text("think, say nothing\n"),
+        text(NO_VISIBLE_OUTPUT)
+    ]));
+    let reply = json!({"role": "assistant", "content": [text("Shown now.")]});
+    let typed = user(json!([text("and now?\n"), text(NO_VISIBLE_OUTPUT)]));
+    let lines = [
+        prompt("p1", "think, say nothing"),
+        json!({"type": "api-request", "id": "r0", "base": null, "keep": 0,
+            "tail": [message_hash(&user(json!("think, say nothing")))]}),
+        json!({"type": "assistant", "uuid": "a-thought",
+            "message": {"id": "msg_thought", "role": "assistant", "model": "claude-haiku-5-5",
+                "content": [{"type": "thinking", "thinking": "only thinking", "signature": "s"}]}}),
+        asked_again("n1"),
+        blob(&asked),
+        answer("msg_1", "Shown now."),
+        prompt("p2", "and now?"),
+        prompt("p3", NO_VISIBLE_OUTPUT),
+        blob(&typed),
+        request("r1", &[&asked, &reply, &typed]),
+    ];
+    let (journal, mids) = journal(&dir, &lines, 0);
+    assert_eq!(mids.len(), 3);
+    assert_eq!(
+        journal.host_blocks(&mids[0]).unwrap(),
+        [coded(1, NO_VISIBLE_OUTPUT_CODE)]
+    );
+    assert_eq!(journal.host_blocks(&mids[1]).unwrap(), []);
+    assert_eq!(
+        journal.host_blocks(&mids[2]).unwrap(),
         [],
         "the person's prompt"
     );

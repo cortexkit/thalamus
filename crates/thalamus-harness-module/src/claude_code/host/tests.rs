@@ -125,6 +125,7 @@ fn session(host: &ClaudeCodeHost, dir: &std::path::Path) -> Arc<Session> {
         selection: Mutex::default(),
         steps: Mutex::default(),
         image_notes: None,
+        continuations_out: false,
     });
     host.sessions
         .lock()
@@ -885,6 +886,7 @@ fn hosted_session(host: &ClaudeCodeHost, root: &std::path::Path, id: uuid::Uuid)
         selection: Mutex::default(),
         steps: Mutex::default(),
         image_notes: None,
+        continuations_out: false,
     });
     host.sessions
         .lock()
@@ -1181,12 +1183,13 @@ async fn a_calls_key_is_the_response_that_made_its_tool_use_id() {
     assert_eq!(keys.result_stored("msg_live/toolu_live").await, Ok(false));
 }
 
-/// A model may use a `tool_use` id again in a later step. The call is then the one whose
-/// result the session file doesn't hold yet: the later response's, whether the gateway
-/// saw both responses or only the file holds them (a module restart). Once both calls'
-/// results are stored, which one a call of the id is can't be told.
+/// A model may use a `tool_use` id again in a later step, after the earlier call was
+/// answered. Claude Code 2.1.318 sends the later answer to the model as "[Tool use
+/// interrupted]" in its next request, so the model would never see that call's result: a
+/// call of a reused id has no key, whether the gateway saw both responses or only the file
+/// holds them, so the gate refuses it unrun.
 #[tokio::test]
-async fn a_tool_use_id_a_later_step_uses_again_keys_the_unanswered_call() {
+async fn a_tool_use_id_a_later_step_uses_again_has_no_key() {
     use super::super::mcp::{CallKeys, Unkeyed};
     let (dir, host) = host();
     let session = session(&host, dir.path());
@@ -1194,36 +1197,23 @@ async fn a_tool_use_id_a_later_step_uses_again_keys_the_unanswered_call() {
         session: Arc::downgrade(&session),
         host: Arc::downgrade(&host),
     };
-    let result = |id: &str| {
-        json!({"type": "user", "message": {"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": id, "content": "out"}]}})
-    };
     append_rows(
         &session.file,
         &[
             json!({"type": "api-request", "id": "r1"}),
             calls_row("msg_one", &["toolu_again", "toolu_file"]),
-            result("toolu_again"),
-            result("toolu_file"),
+            json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_again", "content": "out"}]}}),
+            json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_file", "content": "out"}]}}),
             json!({"type": "api-request", "id": "r2"}),
             calls_row("msg_two", &["toolu_file"]),
         ],
     );
-    // Only the file holds the responses.
-    assert_eq!(
-        keys.key("toolu_file").await,
-        Ok("msg_two/toolu_file".to_owned())
-    );
-    // The gateway saw the later response make the id; the file holds the earlier one's
-    // answered call only.
+    assert_eq!(keys.key("toolu_file").await, Err(Unkeyed::Ambiguous));
     let gateway = host.as_ref() as &dyn super::super::gateway::GatewaySessions;
     gateway.tool_use("ref", "msg_three", "toolu_again");
-    assert_eq!(
-        keys.key("toolu_again").await,
-        Ok("msg_three/toolu_again".to_owned())
-    );
-    append_rows(&session.file, &[result("toolu_file")]);
-    assert_eq!(keys.key("toolu_file").await, Err(Unkeyed::Ambiguous));
+    assert_eq!(keys.key("toolu_again").await, Err(Unkeyed::Ambiguous));
 }
 
 /// A `tool_use` id no response is known to hold is looked for in the session file for as

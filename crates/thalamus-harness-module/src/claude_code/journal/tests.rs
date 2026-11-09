@@ -422,6 +422,86 @@ fn a_session_recorded_with_host_text_rules_reads_without_image_notes() {
     }
 }
 
+/// On a session recorded with host-text rules from version 2 on, the turn after a run
+/// its output cap held reads without Claude Code's continuation and the interrupt marker
+/// its held request left, merged in front of the person's prompt: the entry keeps the id
+/// Claude Code's hash gives it, the prompt still lands there, and the marker it no longer
+/// serves isn't marked as host text. A session recorded with version 1 serves the message
+/// as Claude Code wrote it, its marker marked.
+#[test]
+fn a_session_recorded_with_rules_2_reads_without_held_continuations() {
+    use super::held_continuation::CONTINUATION;
+    use super::host_parts::{HostBlock, INTERRUPTED_MARKER};
+    let dir = tempfile::tempdir().unwrap();
+    let file = super::super::process::session_file(
+        &dir.path().join("sessions").join("s"),
+        std::path::Path::new("/work/project"),
+        uuid::Uuid::nil(),
+    );
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let text = |text: &str| json!({"type": "text", "text": text});
+    let first = json!({"role": "user", "content": "bounded response"});
+    let cut = json!({"role": "assistant", "content": [text("one two three")]});
+    let next = json!({"role": "user", "content": [text(&format!("{CONTINUATION}\n")),
+        text(&format!("{INTERRUPTED_MARKER}\n")), text("and next?")]});
+    let row = |uuid: &str, content: Value| {
+        json!({"type": "user", "uuid": uuid, "message": {"role": "user", "content": content}})
+            .to_string()
+    };
+    let lines = [
+        row("p0", json!("bounded response")),
+        blob(&first),
+        request("r0", None, 0, &[&first]),
+        blob(&cut),
+        row("c1", json!([text(CONTINUATION)])),
+        row("i1", json!([text(INTERRUPTED_MARKER)])),
+        row("p1", json!("and next?")),
+        blob(&next),
+        request("r1", Some("r0"), 1, &[&cut, &next]),
+    ]
+    .join("\n")
+        + "\n";
+    std::fs::write(&file, lines).unwrap();
+    let read = |rules: u32| {
+        let mut journal = Journal::for_session(&file, rules);
+        journal.refresh().unwrap();
+        let mids: Vec<String> = journal
+            .entries(false)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.mid)
+            .collect();
+        let landed = journal.landing("p1", "and next?", &[]).unwrap();
+        let bodies = journal
+            .bodies(&mids.iter().map(String::as_str).collect::<Vec<_>>())
+            .unwrap();
+        let marked = journal.host_blocks(&mids[2]).unwrap();
+        (mids, landed, bodies, marked)
+    };
+    let (mids, landed, bodies, marked) = read(2);
+    assert_eq!(mids[2], message_hash(&next));
+    assert_eq!(landed.as_deref(), Some(mids[2].as_str()));
+    // Served as Claude Code serves a message of one text block: as its text.
+    assert_eq!(
+        bodies[&mids[2]],
+        json!({"role": "user", "content": "and next?"})
+    );
+    assert_eq!(marked, []);
+    let (old_mids, old_landed, old_bodies, old_marked) = read(1);
+    assert_eq!((old_mids.clone(), old_landed), (mids.clone(), landed));
+    assert_eq!(old_bodies[&mids[2]], next);
+    assert_eq!(
+        old_marked,
+        [HostBlock {
+            index: 1,
+            code: Some(cortexkit_role_llm_runner::display::host_codes::INTERRUPTED)
+        }]
+    );
+    for mid in &mids[..2] {
+        assert_eq!(bodies[mid], old_bodies[mid]);
+    }
+}
+
 /// A journal line for a blob holding `message`.
 fn blob(message: &Value) -> String {
     json!({"type": "api-request-blob", "hash": message_hash(message), "message": message})

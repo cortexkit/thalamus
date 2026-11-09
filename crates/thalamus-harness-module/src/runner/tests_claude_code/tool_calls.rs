@@ -925,8 +925,16 @@ async fn an_imported_call_names_its_carrier_and_keeps_its_key() {
         .unwrap();
     rig.catch_up().await;
     let expected = vec![
-        (json!("toolu_moved"), json!("source-key"), json!("source-runner")),
-        (json!("toolu_own"), json!("msg_moved/toolu_own"), Value::Null),
+        (
+            json!("toolu_moved"),
+            json!("source-key"),
+            json!("source-runner"),
+        ),
+        (
+            json!("toolu_own"),
+            json!("msg_moved/toolu_own"),
+            Value::Null,
+        ),
     ];
     let (facts, display) = rig.display().await;
     let mut times = Vec::new();
@@ -1040,7 +1048,9 @@ async fn a_call_whose_result_isnt_stored_yet_reads_open() {
         .call("session.read", json!({"from_ordinal": ordinal, "limit": 1}))
         .await;
     assert!(
-        read["messages"][0]["message"].to_string().contains("EARLY_RESULT"),
+        read["messages"][0]["message"]
+            .to_string()
+            .contains("EARLY_RESULT"),
         "{done}: {read}"
     );
 }
