@@ -50,6 +50,8 @@ struct Rig {
     ledger: crate::management::SharedLedger,
     config: crate::claude_code::Config,
     _listener: mcp::Listener,
+    /// The module's MCP server, whose calls a restart ends as the module's exit would.
+    mcp: Arc<mcp::Server>,
     _standin: Kill,
     watcher: tokio::task::JoinHandle<()>,
 }
@@ -204,7 +206,7 @@ impl Rig {
             ("prefrontal-core".into(), "echo".into()),
             json!({"content": [{"type": "text", "text": "echo: hi"}]}),
         );
-        let (runner, host, listener, watcher) =
+        let (runner, host, listener, watcher, mcp) =
             Self::open(&store, &ledger, &config, &root, &provider, port).await;
         Self {
             runner,
@@ -217,6 +219,7 @@ impl Rig {
             ledger,
             config,
             _listener: listener,
+            mcp,
             _standin: server,
             watcher,
         }
@@ -236,6 +239,7 @@ impl Rig {
         Arc<ClaudeCodeHost>,
         mcp::Listener,
         tokio::task::JoinHandle<()>,
+        Arc<mcp::Server>,
     ) {
         let host = ClaudeCodeHost::new(ledger.clone(), config.clone(), root);
         let runner = Runner::with_hosts(
@@ -256,12 +260,12 @@ impl Rig {
         let server = mcp::Server::new();
         let listener = mcp::listen(server.clone()).await.unwrap();
         host.set_tools(Tools {
-            server,
+            server: server.clone(),
             url: listener.url.clone(),
             lane: mcp::ModuleLane::new(runner.clone(), ledger.clone()),
         });
         let watcher = runner.spawn_watcher();
-        (runner, host, listener, watcher)
+        (runner, host, listener, watcher, server)
     }
 
     /// Stop the module and start it again over the same store and folders, as a deploy
@@ -269,7 +273,11 @@ impl Rig {
     async fn restart(&mut self) {
         self.host.shutdown().await;
         self.watcher.abort();
-        let (runner, host, listener, watcher) = Self::open(
+        // The module process's exit ends every call its MCP server was still running; in
+        // this one test process they would run on beside the new module's, as a second
+        // module over the same store, which a deploy never leaves.
+        self.mcp.abort_calls();
+        let (runner, host, listener, watcher, mcp) = Self::open(
             &self.store,
             &self.ledger,
             &self.config,
@@ -282,6 +290,7 @@ impl Rig {
         self.runner = runner;
         self.host = host;
         self._listener = listener;
+        self.mcp = mcp;
         self.watcher = watcher;
     }
 

@@ -162,6 +162,10 @@ pub struct Server {
     /// process that exited, or that a later admission of its session replaced. Their
     /// calls are stopped when the session is released.
     retired: Mutex<Vec<std::sync::Weak<Admitted>>>,
+    /// The tasks running its calls, so a test can end them as a module process's exit
+    /// does ([`Server::abort_calls`]).
+    #[cfg(test)]
+    runs: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
 }
 
 /// A session the server serves.
@@ -179,6 +183,9 @@ struct Admitted {
     /// How many times the session's tool list was served, so a change's sender can tell
     /// that Claude Code asked for it again ([`Server::list_changed`]).
     listed: tokio::sync::watch::Sender<u64>,
+    /// The server's list of the tasks running calls ([`Server::abort_calls`]).
+    #[cfg(test)]
+    runs: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
 }
 
 impl Admitted {
@@ -221,6 +228,21 @@ impl Server {
         Arc::default()
     }
 
+    /// End every task running a call this server took, as the module process's exit
+    /// does: a test that starts the module again in the same process stops the earlier
+    /// server's calls from going on beside the new module's.
+    #[cfg(test)]
+    pub(crate) fn abort_calls(&self) {
+        for run in self
+            .runs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain(..)
+        {
+            run.abort();
+        }
+    }
+
     /// Serve `session` (Claude Code's session id) its plan's `tools`, answering the token
     /// its `claude` process is to send ([`config_for`]). A session served before gets a
     /// new token, and its old one is refused from now on; the calls the old one started
@@ -234,6 +256,8 @@ impl Server {
             calls: Mutex::default(),
             events: Mutex::default(),
             listed: tokio::sync::watch::Sender::new(0),
+            #[cfg(test)]
+            runs: self.runs.clone(),
         });
         let replaced = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
@@ -694,9 +718,15 @@ impl Admitted {
             .unwrap_or_else(|p| p.into_inner())
             .insert(key.clone(), (number, stop));
         let (frames, stream) = tokio::sync::mpsc::channel::<Bytes>(8);
-        tokio::spawn(self.run(
+        #[cfg(test)]
+        let runs = self.runs.clone();
+        let _running = tokio::spawn(self.run(
             key, number, id, call, tool, bound, progress, frames, stopped,
         ));
+        #[cfg(test)]
+        runs.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(_running.abort_handle());
         let body = StreamBody::new(futures_util::stream::unfold(
             stream,
             |mut stream| async move {
