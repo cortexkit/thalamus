@@ -1385,6 +1385,12 @@ impl Compaction {
         else {
             return Ok(None);
         };
+        if let Some(refused) = &served.refused_view {
+            tracing::warn!(target: "compaction", session = session_ref, version = refused.version,
+                refusal = ?refused.refusal, built_through = refused.built_through,
+                new_signed = refused.new_signed, when = "apply_view",
+                "refused a compaction view the provider handed over; its answer says why");
+        }
         if served.changed {
             // An accepted view is saved before the answer goes out, so a restart can't
             // lose a view the provider was told was accepted.
