@@ -2386,9 +2386,18 @@ impl Runner {
                 ended => ended,
             };
             // A run stopped at its start because a required change couldn't be installed
-            // ends `error` with `host_relaunch_failed`, whatever the host reported.
-            let ended = match (ended, session.change.relaunch_abort.take()) {
-                (Some(_), Some(reason)) => {
+            // ends `error` with `host_relaunch_failed`, whatever the host reported. An abort
+            // that names its run ends only that run; one that names none ends the next run
+            // to end.
+            let aimed = session
+                .change
+                .relaunch_abort_run
+                .as_ref()
+                .is_none_or(|target| *target == run.run_id);
+            let ended = match ended {
+                Some(_) if aimed && session.change.relaunch_abort.is_some() => {
+                    let reason = session.change.relaunch_abort.take().unwrap_or_default();
+                    session.change.relaunch_abort_run = None;
                     let class =
                         cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED;
                     Some((
@@ -2398,10 +2407,7 @@ impl Runner {
                         )),
                     ))
                 }
-                (ended, abort) => {
-                    session.change.relaunch_abort = abort;
-                    ended
-                }
+                ended => ended,
             };
             if let Some((terminal, error)) = ended {
                 // A run a caller cancelled ends `cancelled` even when the host reports
@@ -2432,6 +2438,17 @@ impl Runner {
                     event["detail"] = detail.clone();
                 }
                 events.push(event);
+            }
+        }
+        // An abort aimed at a run that is no longer starting or running (it ended some
+        // other way, its prompt never sent, say) has no run left to stop.
+        if let Some(target) = &session.change.relaunch_abort_run {
+            if !runs
+                .iter()
+                .any(|run| run.run_id == *target && !run.terminal())
+            {
+                session.change.relaunch_abort = None;
+                session.change.relaunch_abort_run = None;
             }
         }
         if idle_abandoned && !session.head {
@@ -3274,6 +3291,7 @@ pub(crate) fn carry_concurrent_writes(
         session.change = stored.change.clone();
         if consumed {
             session.change.relaunch_abort = None;
+            session.change.relaunch_abort_run = None;
         }
     }
     carry!(baseline);
