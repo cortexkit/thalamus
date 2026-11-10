@@ -1161,6 +1161,7 @@ impl Runner {
         rendered_at_ms: Option<u64>,
         offered: Option<u64>,
     ) -> Result<Option<StepPlan>, Refusal> {
+        let preview = self.take_plan_note_preview(session_ref);
         let _total = span("total");
         let loading = span("session");
         let mut session = self
@@ -1214,6 +1215,15 @@ impl Runner {
                 Err(refusal) => return Err(refuse(self, refusal)),
             };
         facts.fills = fills;
+        let notes = notes::Notes::read(
+            self,
+            session_ref,
+            &session,
+            &entries,
+            preview.as_ref(),
+            &facts.model.model,
+            offered.is_some(),
+        )?;
         let now = self.now();
         let last = compaction
             .last_requests
@@ -1241,7 +1251,7 @@ impl Runner {
         };
         let mut step = compaction
             .sessions
-            .before_step_sized(
+            .before_step_sized_with_notes(
                 session_ref,
                 &facts,
                 route.as_ref(),
@@ -1249,6 +1259,7 @@ impl Runner {
                 &entries,
                 window.as_ref(),
                 sizes.as_ref(),
+                &|plan| notes.size(&entries, plan),
             )
             .await;
         // The window stopped being the session's history (its first view didn't apply, or
@@ -1265,6 +1276,15 @@ impl Runner {
                 Err(refusal) => return Err(refuse(self, refusal)),
             };
             entries = whole;
+            let notes = notes::Notes::read(
+                self,
+                session_ref,
+                &session,
+                &entries,
+                preview.as_ref(),
+                &facts.model.model,
+                offered.is_some(),
+            )?;
             let facts = Facts {
                 fills: step_fills(&session.harness, &rows),
                 ..facts.clone()
@@ -1275,7 +1295,16 @@ impl Runner {
             };
             step = compaction
                 .sessions
-                .before_step(session_ref, &facts, route.as_ref(), &before, &entries, None)
+                .before_step_sized_with_notes(
+                    session_ref,
+                    &facts,
+                    route.as_ref(),
+                    &before,
+                    &entries,
+                    None,
+                    None,
+                    &|plan| notes.size(&entries, plan),
+                )
                 .await;
         }
         // A write that came while Setup was answered found no Setup answered yet, so its
@@ -1835,6 +1864,7 @@ mod before;
 mod before_tests;
 #[cfg(test)]
 mod cost_tests;
+mod notes;
 #[cfg(test)]
 mod reuse_tests;
 #[cfg(test)]

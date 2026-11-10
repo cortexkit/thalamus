@@ -116,6 +116,26 @@ pub fn plan_tokens(entries: &[Entry], plan: &HostPlan) -> u64 {
 /// count, at a cost that follows the messages mapped since the last request. Sizes that
 /// aren't for `entries` are not used.
 pub fn plan_tokens_sized(entries: &[Entry], plan: &HostPlan, sizes: Option<&PartSizes>) -> u64 {
+    request_tokens_sized(entries, plan, sizes, NoteSize::default())
+}
+
+/// The request's note text, and the JSON-encoded turn-note text already counted in
+/// its history. Only live notes are added back, in UTF-8 bytes, after removing that
+/// historical copy. Delivery metadata and text appended to ordinary tool results
+/// stay counted.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoteSize {
+    pub bytes: usize,
+    pub history_bytes: usize,
+}
+
+/// The history estimate plus the notes this request renders, at four bytes a token.
+pub fn request_tokens_sized(
+    entries: &[Entry],
+    plan: &HostPlan,
+    sizes: Option<&PartSizes>,
+    notes: NoteSize,
+) -> u64 {
     let sizes = sizes.filter(|sizes| sizes.cover(entries));
     // Each part's size: the entry's index among `entries` and the part's among its parts.
     let part = |index: usize, at: usize| match sizes {
@@ -172,6 +192,9 @@ pub fn plan_tokens_sized(entries: &[Entry], plan: &HostPlan, sizes: Option<&Part
             None => encoded(&entry.parts),
         })
         .sum::<usize>();
+    let bytes = bytes
+        .saturating_sub(notes.history_bytes)
+        .saturating_add(notes.bytes);
     u64::try_from(bytes / 4).unwrap_or(u64::MAX)
 }
 
