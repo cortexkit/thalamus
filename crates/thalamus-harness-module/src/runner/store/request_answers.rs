@@ -79,4 +79,26 @@ impl Tx<'_> {
         )?;
         Ok(())
     }
+
+    /// Keep `answer`, under plan generation `plan`, as the answer to the request of this
+    /// session that [`crate::runner::Runner::answer_once`] is answering now, in this write:
+    /// the effects the write commits and the answer that reports them are kept together,
+    /// so a retry after the module stopped finds both or neither. `plan` is the plan the
+    /// write leaves in effect, which a repeat of the request then runs under. Does nothing
+    /// outside such a request.
+    pub(crate) fn keep_answer_here(
+        &self,
+        answer: &Value,
+        plan: Option<&str>,
+        now: u64,
+    ) -> rusqlite::Result<()> {
+        let Some((route, request_id, epoch, kept)) =
+            crate::runner::answers::answering(self.session_ref)
+        else {
+            return Ok(());
+        };
+        self.keep_request_answer(&route, &request_id, answer, epoch.as_deref(), plan, now)?;
+        kept.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
 }

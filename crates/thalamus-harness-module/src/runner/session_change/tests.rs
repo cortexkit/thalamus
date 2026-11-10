@@ -248,6 +248,113 @@ async fn a_request_offered_an_added_item_for_install_renders_under_it() {
     );
 }
 
+/// The module may stop between recording the added provider's next Setup and applying the
+/// change it was offered with. The plugin then repeats its install report under the same
+/// request id, and the provider is still set up again once the change applies.
+#[tokio::test]
+async fn an_install_report_repeated_after_a_stop_still_sets_the_added_provider_up_again() {
+    use crate::runner::answers::{stop_at, AFTER_SETUP_AGAIN};
+    let (f, mc) = compacting();
+    let reference = started(&f, worker_plan()).await;
+    refresh(&f, compacted_plan(), 1).await.unwrap();
+    let at = f.clock.load(Ordering::SeqCst);
+    let step = |offered: Option<u64>| {
+        f.runner.compaction_step(
+            &reference,
+            "surface",
+            Some(("system", "[]")),
+            Some(at),
+            offered,
+        )
+    };
+    step(Some(1))
+        .await
+        .unwrap()
+        .expect("rendered under the offer");
+    assert_eq!(mc.calls_to("compaction.setup").len(), 1);
+    let confirm = || {
+        f.runner
+            .answer_once(&reference, "/test/confirm", "confirm-1", || {
+                f.runner.confirm_surface(&reference, 1, true, "")
+            })
+    };
+    stop_at(&reference, AFTER_SETUP_AGAIN);
+    confirm().await.expect_err("the module stopped mid-report");
+    let answer = confirm().await.unwrap();
+    assert_eq!(answer["generation"], 1, "{answer}");
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    assert!(session.change.pending.is_none());
+    step(None).await.unwrap().expect("the session is compacted");
+    assert_eq!(
+        mc.calls_to("compaction.setup").len(),
+        2,
+        "the added provider wasn't set up again after the repeated report"
+    );
+}
+
+/// An install report's answer is kept in the write that applies the change, or records its
+/// failure, so a module that stops before the write after the route keeps the answer
+/// anyway. A repeat of the report then gets that answer: a failure is recorded once, and a
+/// change applied is answered under the plan it put in effect.
+#[tokio::test]
+async fn an_install_reports_answer_is_kept_with_what_it_recorded() {
+    use crate::runner::answers::stop_before_keeping;
+    for verified in [true, false] {
+        let (f, _mc) = compacting();
+        let reference = started(&f, worker_plan()).await;
+        refresh(&f, compacted_plan(), 1).await.unwrap();
+        let at = f.clock.load(Ordering::SeqCst);
+        f.runner
+            .compaction_step(
+                &reference,
+                "surface",
+                Some(("system", "[]")),
+                Some(at),
+                Some(1),
+            )
+            .await
+            .unwrap();
+        let confirm = || {
+            f.runner
+                .answer_once(&reference, "/test/confirm", "confirm-1", || {
+                    f.runner
+                        .confirm_surface(&reference, 1, verified, "install_not_verified")
+                })
+        };
+        stop_before_keeping(&reference);
+        let first = confirm().await.unwrap();
+        let session = f.runner.session(&reference).unwrap().unwrap();
+        let epoch = f.runner.store.epoch();
+        let kept = f
+            .runner
+            .store
+            .read(&reference, |tx| {
+                tx.request_answer(
+                    "/test/confirm",
+                    "confirm-1",
+                    epoch.as_deref(),
+                    session.plan_identity.as_deref(),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            kept.as_ref(),
+            Some(&first),
+            "verified {verified}: answer not kept"
+        );
+        assert_eq!(confirm().await.unwrap(), first, "verified {verified}");
+        if !verified {
+            let session = f.runner.session(&reference).unwrap().unwrap();
+            let failure = session.change.pending.and_then(|pending| pending.failure);
+            assert_eq!(
+                failure.map(|failure| failure.attempts),
+                Some(1),
+                "a repeated report recorded its failure again"
+            );
+        }
+    }
+}
+
 /// A host that renders no view refuses an added item as admission refuses one.
 #[tokio::test]
 async fn a_host_that_renders_no_compaction_refuses_an_added_item() {

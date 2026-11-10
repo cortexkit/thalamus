@@ -913,7 +913,7 @@ impl Runner {
                 }
                 Ok(()) => {}
                 Err(reason) => {
-                    self.record_apply_failure(session_ref, &mut session, &pending, &reason)
+                    self.record_apply_failure(session_ref, &mut session, &pending, &reason, None)
                         .await?;
                 }
             }
@@ -927,13 +927,13 @@ impl Runner {
                     session.registrations = registrations;
                 }
                 Err(reason) => {
-                    self.record_apply_failure(session_ref, &mut session, &pending, &reason)
+                    self.record_apply_failure(session_ref, &mut session, &pending, &reason, None)
                         .await?;
                     return Ok(false);
                 }
             }
         }
-        self.commit_change(session_ref, session, &pending, pending.tools_changed)?;
+        self.commit_change(session_ref, session, &pending, pending.tools_changed, None)?;
         self.set_up_added_provider(session_ref, &pending).await;
         Ok(true)
     }
@@ -956,13 +956,16 @@ impl Runner {
     }
 
     /// Put `pending` in effect on `session`, whose host now runs it, and record it.
-    /// `restarted` says whether its host was restarted on it.
+    /// `restarted` says whether its host was restarted on it. `answer`, when the change
+    /// answers a plugin's request, is kept in the same write
+    /// ([`super::store::Tx::keep_answer_here`]).
     fn commit_change(
         &self,
         session_ref: &str,
         mut session: SessionRecord,
         pending: &PendingPlan,
         restarted: bool,
+        answer: Option<&Value>,
     ) -> Result<(), crate::Error> {
         let system_changed = session.launch.bootstrap.system.as_deref()
             != pending.system.as_deref().map(String::as_str);
@@ -1043,6 +1046,9 @@ impl Runner {
                 json!({"event": "plan_applied", "generation": pending.generation,
                 "restarted": restarted, "reason": reason, "run_id": run_id}),
             );
+            if let Some(answer) = answer {
+                tx.keep_answer_here(answer, session.plan_identity.as_deref(), now)?;
+            }
             Ok(())
         })?;
         // Whether the session's replies are served cleaned is remembered per session;
@@ -1194,22 +1200,33 @@ impl Runner {
                 }
                 surface(&applied)
             };
-            self.commit_change(session_ref, session, &pending, false)
-                .map_err(|error| Refusal::transient(&error.to_string()))?;
+            // The added provider's next Setup is recorded before the change applies: a
+            // repeat of this report after the module stopped between the two finds no
+            // pending change once it has applied, and would never record it. Recorded
+            // first, a repeat records it again, which changes nothing.
             self.set_up_added_provider(session_ref, &pending).await;
+            #[cfg(test)]
+            if super::answers::stops_at(session_ref, super::answers::AFTER_SETUP_AGAIN) {
+                return Err(Refusal::transient("the module stopped"));
+            }
+            // The change, its event and this answer are kept in one write.
+            self.commit_change(session_ref, session, &pending, false, Some(&applied))
+                .map_err(|error| Refusal::transient(&error.to_string()))?;
             return Ok(applied);
         }
         if pending.required {
             session.change.relaunch_abort = Some(reason.to_owned());
         }
-        self.record_apply_failure(session_ref, &mut session, &pending, reason)
-            .await
-            .map_err(|error| Refusal::transient(&error.to_string()))?;
         let mut answer = surface(&session);
         if pending.required {
             answer["abort"] =
                 json!(cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED);
         }
+        // The failure, its event and this answer are kept in one write: a repeat of the
+        // report finds the change still pending, and would record the failure again.
+        self.record_apply_failure(session_ref, &mut session, &pending, reason, Some(&answer))
+            .await
+            .map_err(|error| Refusal::transient(&error.to_string()))?;
         Ok(answer)
     }
 
@@ -1268,6 +1285,7 @@ impl Runner {
         session: &mut SessionRecord,
         pending: &PendingPlan,
         reason: &str,
+        answer: Option<&Value>,
     ) -> Result<(), crate::Error> {
         let offered: std::collections::BTreeSet<&String> = pending
             .tools
@@ -1313,6 +1331,9 @@ impl Runner {
         self.store.write(session_ref, |tx| {
             tx.put_session(session, now)?;
             tx.event(json!({"event": event, "attempts": attempts}));
+            if let Some(answer) = answer {
+                tx.keep_answer_here(answer, session.plan_identity.as_deref(), now)?;
+            }
             Ok(())
         })?;
         Ok(())
