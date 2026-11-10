@@ -92,6 +92,13 @@ pub(crate) struct StandInHost {
     /// The sessions, by native id, whose history the host can't list
     /// (`Host::history_ids`), as a held host its holder can't reach.
     pub history_unreadable: Mutex<BTreeSet<String>>,
+    /// Pause one history listing while a restore test changes the session snapshot.
+    pub pause_next_history: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     /// How many message ids the host listed from sessions' histories, newest first.
     pub history_ids_listed: std::sync::atomic::AtomicUsize,
     /// The runner session each runner key serves.
@@ -129,6 +136,7 @@ impl StandInHost {
             compaction: std::sync::atomic::AtomicBool::new(false),
             held: std::sync::atomic::AtomicBool::new(false),
             history_unreadable: Mutex::default(),
+            pause_next_history: Mutex::default(),
             history_ids_listed: std::sync::atomic::AtomicUsize::new(0),
             references: Mutex::default(),
             runner: Mutex::new(None),
@@ -272,6 +280,11 @@ impl host::Host for StandInHost {
         _content: Option<&crate::runner::store::harness_content::ContentLocator>,
         cursor: Option<String>,
     ) -> Result<crate::runner::restored::HistoryPage, String> {
+        let pause = self.pause_next_history.lock().unwrap().take();
+        if let Some((started, resume)) = pause {
+            let _ = started.send(());
+            let _ = resume.await;
+        }
         if self.history_unreadable.lock().unwrap().contains(native) {
             return Err("the holder doesn't answer".into());
         }

@@ -753,7 +753,9 @@ impl Runner {
         };
         // A session of a restored store that may run on a held host is repaired before
         // anything else here acts on it (`restored`): until then its operations wait.
-        session = self.repair_restored(session_ref, session).await?;
+        session = self
+            .repair_restored(session_ref, session, &mut _guard)
+            .await?;
         if session.expired_at.is_some() || self.expiry(session_ref, &session).is_some() {
             self.expire(session_ref, session).await?;
             return Ok(());

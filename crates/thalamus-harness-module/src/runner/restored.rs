@@ -182,7 +182,8 @@ impl Runner {
     }
 
     /// Repair session `session_ref` of a restored store if it waits for that
-    /// ([`Runner::restore_lost`]). Its recovery runs this first, under the session's lock.
+    /// ([`Runner::restore_lost`]). Its recovery runs this first, releasing the session's
+    /// lock while reading the host and checking the snapshot before using that history.
     ///
     /// On a host its holder keeps, the session is checked against the host's history
     /// ([`reconcile`]). In sync, ahead or behind, it keeps its history line: the
@@ -198,6 +199,7 @@ impl Runner {
         &self,
         session_ref: &str,
         session: SessionRecord,
+        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<SessionRecord, Error> {
         let Some(pending) = self
             .restore_pending
@@ -216,15 +218,20 @@ impl Runner {
         let diverged = match native {
             Some(native) if host.holder_managed(session.content.as_ref()) => {
                 let newest = self.newest_stored_mid(session_ref)?;
-                let reconciled = reconcile(
-                    newest.as_deref(),
-                    |mid| {
-                        self.message_stored(session_ref, mid)
-                            .map_err(|error| error.to_string())
-                    },
-                    |cursor| host.history_ids(&native, session.content.as_ref(), cursor),
-                )
-                .await;
+                let reconciled = self
+                    .session_io(
+                        session_ref,
+                        guard,
+                        reconcile(
+                            newest.as_deref(),
+                            |mid| {
+                                self.message_stored(session_ref, mid)
+                                    .map_err(|error| error.to_string())
+                            },
+                            |cursor| host.history_ids(&native, session.content.as_ref(), cursor),
+                        ),
+                    )
+                    .await?;
                 match reconciled {
                     Ok(Reconciled {
                         standing,

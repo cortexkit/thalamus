@@ -27,7 +27,7 @@
 //! the control protocol (`read_grant`); it may read, never mutate, and its grant and its
 //! reads end when the connection that asked for it closes.
 
-use super::host_calls::{CallError, Connection, HostControl, CALL_WITHIN};
+use super::host_calls::{CallError, Connection, HostControl};
 use super::process::Holder;
 use super::protocol::{code, OpRecord, OpState};
 use bytes::Bytes;
@@ -601,9 +601,10 @@ async fn mutate(
 ) -> Response<ProxyBody> {
     let (head_sender, head) = tokio::sync::oneshot::channel();
     let (frames, received) = tokio::sync::mpsc::channel(16);
+    let budget = thalamus_harness_opencode::http::Mutation::for_request(&method, &path).budget();
     tokio::spawn(async move {
         holder.set_op(&op_id, OpState::Pending, None);
-        let sent = tokio::time::timeout(CALL_WITHIN, control.open(&method, &path, &headers, body))
+        let sent = tokio::time::timeout(budget, control.open(&method, &path, &headers, body))
             .await
             .unwrap_or_else(|_| Err(CallError::Lost("no answer in time".into())));
         let (response, _connection) = match sent {
@@ -632,7 +633,7 @@ async fn mutate(
         let _ = head_sender.send(Ok((head.status, head.headers)));
         let mut kept = Vec::new();
         let mut too_long = false;
-        let drained = tokio::time::timeout(CALL_WITHIN, async {
+        let drained = tokio::time::timeout(budget, async {
             while let Some(frame) = body.frame().await {
                 let frame = frame.map_err(|error| error.to_string())?;
                 if let Some(data) = frame.data_ref() {

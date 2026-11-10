@@ -25,9 +25,6 @@ type Armed = (oneshot::Sender<()>, oneshot::Receiver<()>);
 #[derive(Default)]
 struct Pauses {
     armed: Mutex<BTreeMap<&'static str, Armed>>,
-    /// Whether the host's newest page answers that the session is gone, as a host whose
-    /// native session was deleted does. Otherwise the stand-in serves no newest page.
-    newest_gone: std::sync::atomic::AtomicBool,
 }
 
 /// An armed pause point: `entered` fires once a call stops there, and sending on
@@ -69,7 +66,7 @@ impl Paused {
     }
 }
 
-/// The OpenCode 2 stand-in, stopping at the pause points `launch`, `state`, `newest` and
+/// The OpenCode 2 stand-in, stopping at the pause points `launch`, `state` and
 /// `current_model`.
 struct PausingHost {
     inner: Arc<StandInHost>,
@@ -134,10 +131,6 @@ impl host::Host for PausingHost {
         key: &str,
         session: &SessionId,
     ) -> Result<Vec<Box<RawValue>>, ReadError> {
-        self.pauses.reach("newest").await;
-        if self.pauses.newest_gone.load(Ordering::SeqCst) {
-            return Err(ReadError::SessionGone);
-        }
         self.inner.newest(key, session).await
     }
     async fn message(
@@ -776,29 +769,31 @@ async fn recovery_keeps_a_member_written_while_it_launched_the_host() {
     assert!(session.host.is_some(), "recovery didn't launch the host");
 }
 
-/// Recovery that finds the host's session gone ends it (`session_gone`) after reading the
-/// host's newest page without the session's lock. A member another writer set on the
-/// record during that read must still be there: the end writes only `ended_reason`.
+/// Recovery that cannot resume a deleted host session parks it after the unlocked launch
+/// attempt. A member another writer set during that call must survive the failure write.
 #[tokio::test]
-async fn a_recovery_ending_a_gone_session_keeps_a_member_written_while_it_read_the_host() {
+async fn a_recovery_parking_a_gone_session_keeps_a_member_written_while_it_read_the_host() {
     let (mut f, pauses) = pausing_fixture();
     let reference = busy_on_worker_plan(&f).await;
     restart_pausing(&mut f, &pauses);
-    pauses
-        .newest_gone
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let mut newest = pauses.arm("newest");
+    *f.host.refuse.lock().unwrap() = Some(json!({"error": "session_gone"}));
+    let mut launch = pauses.arm("launch");
     let runner = f.runner.clone();
     let recovering = tokio::spawn(async move { runner.recover().await.map_err(|e| e.to_string()) });
-    newest.entered().await;
+    launch.entered().await;
+    let guard = tokio::time::timeout(std::time::Duration::from_secs(1), f.runner.lock(&reference))
+        .await
+        .expect("recovery held the session lock while its host resumed");
     write_readers_meanwhile(&f, &reference);
-    newest.resume();
+    drop(guard);
+    launch.resume();
     recovering.await.unwrap().expect("recovery failed");
     let session = f.runner.session(&reference).unwrap().unwrap();
-    assert_eq!(session.ended_reason.as_deref(), Some("session_gone"));
+    assert!(session.parked);
+    assert_eq!(session.relaunch_failure.as_deref(), Some("session_gone"));
     assert_eq!(
         session.readers,
         Some(vec!["meanwhile".to_owned()]),
-        "the session's end wrote back the record read before the host was asked"
+        "the failed relaunch wrote back the record read before the host was asked"
     );
 }

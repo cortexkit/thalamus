@@ -1245,7 +1245,9 @@ fn a_stop_signals_only_claude_code_and_reports_what_it_started() {
                 assert!(Instant::now() < deadline, "no child started");
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            install(&session, started, crate::claude_code::mcp::Server::new());
+            let server = crate::claude_code::mcp::Server::new();
+            let registration = registered(&session, &server);
+            install(&session, started, server, registration);
             ClaudeCodeHost::stop_process(&session).await;
             assert!(thalamus_harness::process_identity::proven_gone(&pid));
             std::fs::write(

@@ -250,6 +250,43 @@ async fn an_unreadable_history_keeps_the_session_waiting_across_a_restart() {
     assert_eq!(line(&f, &key), before);
 }
 
+/// Restore history reads release the session lock. A durable change made while the host
+/// waits invalidates that read, leaving the restore pending until a fresh pass checks it.
+#[tokio::test]
+async fn a_restore_history_read_releases_the_lock_and_discards_a_changed_snapshot() {
+    let mut f = held_fixture();
+    let (key, _) = answered(&f, &owner()).await;
+    list_restored(&f, &[&key]);
+    reopen(&mut f);
+    let (started, read_started) = tokio::sync::oneshot::channel();
+    let (resume, resumed) = tokio::sync::oneshot::channel();
+    *f.host.pause_next_history.lock().unwrap() = Some((started, resumed));
+    let runner = f.runner.clone();
+    let recovery = tokio::spawn(async move { runner.recover().await });
+    read_started.await.unwrap();
+    let acquired =
+        tokio::time::timeout(std::time::Duration::from_secs(1), f.runner.lock(&key)).await;
+    let unlocked = acquired.is_ok();
+    if let Ok(guard) = acquired {
+        f.runner
+            .store
+            .write(&key, |tx| {
+                tx.event(json!({"event": "changed_during_restore_read"}));
+                Ok(())
+            })
+            .unwrap();
+        drop(guard);
+    }
+    resume.send(()).unwrap();
+    recovery.await.unwrap().unwrap();
+    assert!(unlocked, "restore history I/O held the session lock");
+    assert!(
+        f.runner.restore_waits(&key),
+        "a changed snapshot settled the restore"
+    );
+    assert_eq!(listed(&f), [key]);
+}
+
 /// Sessions are repaired one by one: one whose host can't be read waits while another is
 /// repaired and served.
 #[tokio::test]

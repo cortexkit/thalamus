@@ -46,6 +46,34 @@ pub mod holder_headers {
     pub const CONFLICT: &str = "x-thalamus-conflict";
 }
 
+/// HTTP mutations with their own completion budgets. A session import restores an entire
+/// history in one operator request; ordinary turns keep the shorter host-call bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mutation {
+    SessionImport,
+    Other,
+}
+
+impl Mutation {
+    pub const IMPORT_PATH: &str = "/api/experimental/session/import";
+
+    pub fn for_request(method: &str, path: &str) -> Self {
+        if method == "POST" && path.split('?').next() == Some(Self::IMPORT_PATH) {
+            Self::SessionImport
+        } else {
+            Self::Other
+        }
+    }
+
+    /// A timeout leaves the mutation's outcome unknown, never safe to send again.
+    pub fn budget(self) -> Duration {
+        match self {
+            Self::SessionImport => Duration::from_secs(300),
+            Self::Other => Duration::from_secs(60),
+        }
+    }
+}
+
 /// Why a call to the server failed.
 #[derive(Debug)]
 pub enum ClientError {
@@ -145,6 +173,15 @@ impl Http {
             .transpose()
             .map_err(|_| ClientError::InvalidResponse)?
             .unwrap_or_default();
+        self.request_bytes(method, path, bytes).await
+    }
+
+    async fn request_bytes(
+        &self,
+        method: &str,
+        path: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Response<Incoming>, ClientError> {
         let mut request = Request::builder()
             .method(method)
             .uri(format!("{}{path}", self.base))
@@ -231,8 +268,27 @@ impl Http {
         budget: Duration,
         cap: usize,
     ) -> Result<Option<Value>, ClientError> {
+        let bytes = body
+            .map(|body| serde_json::to_vec(&body))
+            .transpose()
+            .map_err(|_| ClientError::InvalidResponse)?
+            .unwrap_or_default();
+        self.json_bytes(method, path, bytes, budget, cap).await
+    }
+
+    /// Send already-encoded JSON without changing its object key order, with the same
+    /// authentication as every other request. A mutation carries its module generation
+    /// and a unique operation id, so a displaced instance cannot dispatch it twice.
+    pub(crate) async fn json_bytes(
+        &self,
+        method: &str,
+        path: &str,
+        bytes: Vec<u8>,
+        budget: Duration,
+        cap: usize,
+    ) -> Result<Option<Value>, ClientError> {
         tokio::time::timeout(budget, async {
-            let response = self.request(method, path, body).await?;
+            let response = self.request_bytes(method, path, bytes).await?;
             if response.status() == 404 {
                 return Ok(None);
             }

@@ -297,8 +297,8 @@ dependencies = [
  "nkeys",
  "serde_json",
  "sha2",
- "subc-client-rs 0.33.0",
- "subc-control 0.34.1",
+ "subc-client-rs",
+ "subc-control",
  "subc-os",
  "subc-protocol",
  "subc-transport",
@@ -728,7 +728,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -945,7 +945,7 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "sha2",
- "subc-client-rs 0.34.2",
+ "subc-client-rs",
  "subc-os",
  "subc-protocol",
  "subc-transport",
@@ -1424,7 +1424,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -1867,7 +1867,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2149,7 +2149,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "52d1cfed4120b4d927bf7c0f86d2087a4a7d6027c906d9f9d525a80573b9be51"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -2199,26 +2199,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "subc-control 0.34.1",
- "subc-os",
- "subc-protocol",
- "subc-transport",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "subc-client-rs"
-version = "0.34.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cce8b08720f67e7a3238730fa4fdf58526886556b4853a424bc1141becfaac8f"
-dependencies = [
- "async-trait",
- "serde",
- "serde_json",
- "sha2",
- "subc-control 0.35.0",
+ "subc-control",
  "subc-os",
  "subc-protocol",
  "subc-transport",
@@ -2239,7 +2220,6 @@ dependencies = [
 ]
 
 [[package]]
-
 name = "subc-os"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2327,7 +2307,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2415,7 +2395,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "subc-client-rs 0.34.2",
+ "subc-client-rs",
  "subc-os",
  "subc-protocol",
  "subc-transport",

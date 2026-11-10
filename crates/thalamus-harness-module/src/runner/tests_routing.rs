@@ -333,7 +333,12 @@ struct Scripted {
 
 #[async_trait::async_trait]
 impl crate::routing::Provider for Scripted {
-    async fn call(&self, _: &str, method: &str, params: Value) -> Result<Value, Value> {
+    async fn call(
+        &self,
+        _: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, crate::routing::CallFailure> {
         if method != "route.account_for" {
             return Ok(json!({}));
         }
@@ -343,6 +348,7 @@ impl crate::routing::Provider for Scripted {
             .unwrap()
             .pop_front()
             .expect("the script has an answer")
+            .map_err(crate::routing::CallFailure::Refused)
     }
     async fn discover(&self) -> Result<String, crate::routing::Undiscovered> {
         Ok("router".into())

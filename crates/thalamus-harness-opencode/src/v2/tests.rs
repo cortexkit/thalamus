@@ -1,0 +1,91 @@
+use super::*;
+use crate::http::{holder_headers, HolderEndpoint, Mutation};
+use http_body_util::{BodyExt, Full};
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use std::convert::Infallible;
+
+#[test]
+fn only_session_import_gets_the_whole_history_mutation_budget() {
+    assert_eq!(
+        Mutation::for_request("POST", Mutation::IMPORT_PATH).budget(),
+        Duration::from_secs(300)
+    );
+    assert_eq!(
+        Mutation::for_request("POST", &format!("{}?directory=work", Mutation::IMPORT_PATH))
+            .budget(),
+        Duration::from_secs(300)
+    );
+    for (method, path) in [
+        ("GET", Mutation::IMPORT_PATH),
+        ("POST", "/api/session/s/prompt"),
+        ("POST", "/api/session/s/compact"),
+        ("DELETE", "/api/session/s"),
+        ("POST", "/api/experimental/session/import-other"),
+    ] {
+        assert_eq!(
+            Mutation::for_request(method, path).budget(),
+            Duration::from_secs(60)
+        );
+    }
+}
+
+/// The holder grant, not the server password, admits a restore, and its input reaches the
+/// holder byte-for-byte even when the stored object's key order is not alphabetical.
+#[tokio::test]
+async fn session_import_keeps_raw_json_and_holder_mutation_headers() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let body = br#"{"messages":[{"input":{"z":1,"a":2}}]}"#.to_vec();
+    let expected = body.clone();
+    let (sent, received) = tokio::sync::oneshot::channel();
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Some(sent)));
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(
+                TokioIo::new(socket),
+                service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+                    let sent = sent.clone();
+                    let expected = expected.clone();
+                    async move {
+                        assert_eq!(request.method(), "POST");
+                        assert_eq!(request.uri().path(), Mutation::IMPORT_PATH);
+                        assert_eq!(
+                            request.headers()[hyper::header::AUTHORIZATION],
+                            "Bearer instance-token"
+                        );
+                        assert_eq!(request.headers()[holder_headers::GENERATION], "17");
+                        assert!(!request.headers()[holder_headers::OP].is_empty());
+                        assert_eq!(
+                            request.into_body().collect().await.unwrap().to_bytes(),
+                            expected
+                        );
+                        sent.lock().unwrap().take().unwrap().send(()).unwrap();
+                        Ok::<_, Infallible>(
+                            hyper::Response::builder()
+                                .header(hyper::header::CONTENT_TYPE, "application/json")
+                                .body(Full::new(bytes::Bytes::from_static(
+                                    br#"{"data":{"id":"restored"}}"#,
+                                )))
+                                .unwrap(),
+                        )
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+    });
+    let client = Client::through_holder(HolderEndpoint {
+        base_url: format!("http://{address}"),
+        token: "instance-token".into(),
+        generation: Some(17),
+    })
+    .unwrap();
+    assert_eq!(
+        client.session_import(body).await.unwrap(),
+        serde_json::json!({"id": "restored"})
+    );
+    received.await.unwrap();
+    server.abort();
+}

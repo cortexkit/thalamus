@@ -31,6 +31,24 @@ impl Client {
         })
     }
 
+    /// Import a whole session through the server's own restore operation. Keep its JSON
+    /// bytes unchanged: re-encoding would sort tool-input keys and change model requests.
+    pub async fn session_import(&self, body: Vec<u8>) -> Result<Value, ClientError> {
+        use crate::http::Mutation;
+        let reply = self
+            .http
+            .json_bytes(
+                "POST",
+                Mutation::IMPORT_PATH,
+                body,
+                Mutation::SessionImport.budget(),
+                8 * 1024 * 1024,
+            )
+            .await?
+            .ok_or(ClientError::Gone)?;
+        Ok(reply.get("data").cloned().unwrap_or(Value::Null))
+    }
+
     /// Create a session in `directory` under the runner's chosen `id`, so a retried
     /// create after a lost reply names the same session.
     pub async fn create_session(
@@ -345,6 +363,9 @@ pub struct SessionLog {
     /// event at all.
     pub synced: Option<u64>,
 }
+
+#[cfg(test)]
+mod tests;
 
 impl Client {
     /// The session's complete export, `GET /api/experimental/session/:id/export`, as
