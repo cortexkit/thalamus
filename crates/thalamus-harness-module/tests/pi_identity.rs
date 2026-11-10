@@ -85,6 +85,7 @@ fn the_backup_catalog_is_the_modules_own() {
             .collect::<Vec<_>>(),
         [
             "thalamus-harness/store",
+            "thalamus-harness/payer",
             "thalamus-harness/store-high-water",
             "thalamus-harness/removals"
         ]
