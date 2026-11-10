@@ -32,6 +32,9 @@ pub const COMMAND_DEADLINE: Duration = Duration::from_secs(10);
 /// How long `abort` may take: Pi answers it only once the turn it stops has ended, which
 /// includes ending a running tool.
 pub const ABORT_DEADLINE: Duration = Duration::from_secs(60);
+/// How long `prompt` and `steer` may take: Pi answers once its extensions' input hooks
+/// have run, which may ask a module first.
+pub const HANDOFF_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Pi's thinking levels (`set_thinking_level`, Pi 1.5.0 `docs/rpc-commands.md`). A run's
 /// model variant names one of them.
@@ -248,6 +251,30 @@ impl PiRpc {
     pub async fn get_state(&self) -> Result<Value, RpcError> {
         self.call(json!({"type": "get_state"}), COMMAND_DEADLINE)
             .await
+    }
+
+    /// Give Pi a user message that starts a turn (`prompt`). Pi answers once its input
+    /// handling accepted the message, so messages given one after another are stored in
+    /// that order. Should Pi be running a turn after all, it keeps the message for when
+    /// that turn ends (`followUp`), so the message still starts a turn of its own.
+    pub async fn prompt(&self, message: &str) -> Result<(), RpcError> {
+        self.call(
+            json!({"type": "prompt", "message": message, "streamingBehavior": "followUp"}),
+            HANDOFF_DEADLINE,
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Give Pi a user message for the turn it is running (`steer`): Pi queues it and
+    /// takes it into that turn at its next step.
+    pub async fn steer(&self, message: &str) -> Result<(), RpcError> {
+        self.call(
+            json!({"type": "steer", "message": message}),
+            HANDOFF_DEADLINE,
+        )
+        .await
+        .map(drop)
     }
 
     /// Stop Pi's turn: queued messages are removed first, so Pi doesn't run them once

@@ -1,7 +1,5 @@
 import { registerHead } from "./bootstrap.ts";
 import type { HeadOptions, HeadSession } from "./bootstrap.ts";
-import { createDeliveryWindow, registerDeliveries } from "./deliver.ts";
-import type { DeliveryWindow } from "./deliver.ts";
 import { createEvents, registerEvents } from "./events.ts";
 import { registerPreUser } from "./input.ts";
 import { createMarker, refuseOwnCompaction } from "./marker.ts";
@@ -10,14 +8,16 @@ import { installRouting, validTurnNotes } from "./routing.ts";
 import { createStep, loadPiHelpers } from "./step.ts";
 import type { Clean, PiHelpers } from "./step.ts";
 import { registerPlanTools } from "./tools.ts";
+import { createWindow, registerWindow } from "./window.ts";
+import type { HeadWindow } from "./window.ts";
 import type { AgentMessage, ExtensionAPI, ExtensionContext } from "../host.ts";
-import type { TurnNote, WindowState } from "../wire.ts";
+import type { TurnNote } from "../wire.ts";
 
 // Composes the head-mode adapters for a Pi the Pi heads module started: attach, the
-// window with its step renderer and deliveries, the module's watch, compaction markers,
-// and the plan's tools and system text. Whether Pi runs a turn, stopping a turn and the
-// model a run uses are the module's, over Pi's RPC pipe. Each adapter acts only on
-// sessions the bootstrap attached; every other session is untouched.
+// window with its step renderer, the module's watch, compaction markers, and the plan's
+// tools and system text. Whether Pi runs a turn, stopping a turn, the model a run uses
+// and the messages sent to Pi are the module's, over Pi's RPC pipe. Each adapter acts
+// only on sessions the bootstrap attached; every other session is untouched.
 //
 // A session counts as attached here only once Pi's own entry conversion has loaded too,
 // so no hook can hand a model request to a window that cannot render the module's plan.
@@ -63,7 +63,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
 }: ComposeOptions = {}) {
   const head = registerHead(pi, headOptions);
   const helpers = new Map<string | undefined, PiHelpers>();
-  const windows = new Map<string, DeliveryWindow>();
+  const windows = new Map<string, HeadWindow>();
   const markers = new Map<string, ReturnType<typeof createMarker>>();
   // Each session's live turn notes, from the module's answer to its newest model
   // request, for the routing accessor.
@@ -91,14 +91,15 @@ export function registerManagedHead(pi: ExtensionAPI, {
     }
   });
 
-  function create({ pi: host, sessionID, connection, initial }: HeadSession & { pi: ExtensionAPI; sessionID: string }) {
+  function create(session: HeadSession & { sessionID: string }) {
+    const { sessionID, connection, initial } = session;
     // The marker waits on the window's queue, so the cut it records is among the
     // entries the module holds.
-    let window: DeliveryWindow;
+    let window: HeadWindow;
     const marker = createMarker({ connection, onError, queue: { idle: () => window.queue.idle() } });
     marker.install(initial ?? {});
-    window = createDeliveryWindow({
-      pi: host, initial, onError,
+    window = createWindow({
+      initial,
       step: (queue) => createStep({ queue, connection, helpers: helpers.get(sessionID)!,
         onTurnNotes: (notes) => {
           const kept = validTurnNotes(notes);
@@ -119,18 +120,19 @@ export function registerManagedHead(pi: ExtensionAPI, {
         chunk: (request) => connection.chunk(request),
         probe: () => connection.reopen(),
       },
-      handoff: async ({ id }) => (await connection.claim({ id })).claim,
-      confirmPush: ({ id, entry_id }) => connection.landed({ id, entry_id }),
     });
     windows.set(sessionID, window);
     markers.set(sessionID, marker);
+    // The watch ends with the window, which closes when its connection is replaced.
+    const unsubscribe = subscribe(session);
+    const close = window.queue.close;
+    window.queue.close = () => { unsubscribe(); close(); };
     return window;
   }
 
-  // One long poll per attached session. A reply newer than the last one installs
-  // the module's state in the window, then offers its pushes to the deliveries.
-  function subscribe({ sessionID, connection, initial }: HeadSession & { sessionID: string },
-    receive: (state: WindowState) => Promise<void>) {
+  // One long poll per attached session. A reply newer than the last one installs the
+  // module's state in the window and the marker it asks for.
+  function subscribe({ sessionID, connection, initial }: HeadSession & { sessionID: string }) {
     let closed = false;
     let seq = Number.isSafeInteger(initial?.seq) ? initial.seq! : 0;
     void (async () => {
@@ -145,7 +147,6 @@ export function registerManagedHead(pi: ExtensionAPI, {
           seq = reply.seq!;
           windows.get(sessionID)?.install(reply);
           markers.get(sessionID)?.install(reply);
-          await receive(reply);
         } catch (error) {
           if (closed) break;
           onError(error);
@@ -160,12 +161,12 @@ export function registerManagedHead(pi: ExtensionAPI, {
   // Live lifecycle and text for the module's subscribers. A message is named by the
   // entry Pi stored it under (`identifyStored`): the newest few entries are searched for
   // the very message object, or for an extension message's type and content, never by
-  // a user's text. Registered ahead of the deliveries, so at a turn's end its messages
-  // are named and their events queued before the window hands the turn's entries over.
+  // a user's text. Registered ahead of the window, so at a turn's end its messages are
+  // named and their events queued before the window hands the turn's entries over.
   const live = registerEvents(pi, { head: managed, create: ({ connection }) => createEvents({
     post: (payload) => connection.events(payload), identify: identifyStored,
   }) });
-  registerDeliveries(pi, { head: managed, create, subscribe, onError });
+  registerWindow(pi, { head: managed, create, onError });
   // Registered after the window's turn_end handler, so the turn's entries are handed
   // over before a marker records its cut.
   const boundary = (event: BoundaryEvent, ctx: ExtensionContext) => markers.get(ctx.sessionManager.getSessionId())?.boundary(event, ctx.sessionManager);

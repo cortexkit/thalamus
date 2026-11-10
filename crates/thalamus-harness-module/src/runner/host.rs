@@ -189,6 +189,12 @@ pub trait Host: Send + Sync {
     fn landing_proves_step(&self) -> bool {
         false
     }
+    /// Whether the host holds `delivery`, a delivery of session `key` whose receipt moved
+    /// past acceptance: a host given its messages on a task of its own (Pi) holds one only
+    /// once it took it. Every other host is given the message before its receipt moves.
+    fn holds_handed(&self, _key: &str, _delivery: &str) -> bool {
+        true
+    }
     /// Whether this host installs a changed plan's tools and system text itself, in
     /// place, at the start of its next run, instead of being restarted on the new plan.
     /// Such a host asks for the surface each run must use (`run_start_surface`) and

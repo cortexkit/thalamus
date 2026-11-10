@@ -1111,9 +1111,19 @@ mod step_facts_tests {
 
 /// A Pi entry as the runner stores and serves it: the entry with the active path's last
 /// `context_edit` of it applied, the replacement content standing in for its own (or
-/// removed, for a null replacement). That body, not the journal line, is what its parts,
-/// tags and digest describe, and what the model sees. An unedited entry is unchanged.
+/// removed, for a null replacement), and without the mark the module put in front of a
+/// message Pi would take for a command (`pi_head::unmark_entry`). That body, not the
+/// journal line, is what its parts, tags and digest describe, and what the model sees.
+/// An unedited, unmarked entry is unchanged.
 fn pi_served(message: &mut crate::bridge::shim_v4::Message) -> Result<(), &'static str> {
+    if crate::pi_head::unmark_entry(&mut message.message) {
+        message.digest = store::transcript::digest(&message.message);
+    }
+    pi_edited(message)
+}
+
+/// [`pi_served`]'s `context_edit`: the active path's last edit of the entry applied.
+fn pi_edited(message: &mut crate::bridge::shim_v4::Message) -> Result<(), &'static str> {
     use cortexkit_role_llm_runner::serializer_profile::{pi_served_body, PiEdit};
     let Some(edit) = message.edit.take() else {
         return Ok(());

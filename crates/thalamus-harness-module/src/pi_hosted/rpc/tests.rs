@@ -251,6 +251,15 @@ fn answer(command: &Value, state: &Mutex<FakeState>) -> Vec<Value> {
             vec![ok(None)]
         }
         "get_available_models" => vec![ok(Some(json!({"models": state.models})))],
+        // A message for the running turn waits in Pi's queue until a test stores it.
+        "steer" => {
+            state
+                .queued
+                .push(command["message"].as_str().unwrap_or_default().to_owned());
+            vec![ok(Some(json!({"disposition": "queued"})))]
+        }
+        // A message that starts a turn: the test writes the turn's events and entries.
+        "prompt" => vec![ok(Some(json!({"disposition": "started"})))],
         _ => vec![
             json!({"id": id, "type": "response", "command": kind, "success": false,
             "error": format!("Unknown command: {kind}")}),
