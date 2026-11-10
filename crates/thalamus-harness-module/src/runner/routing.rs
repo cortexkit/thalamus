@@ -2,6 +2,14 @@ use super::*;
 use crate::routing::Admission;
 use thalamus_harness::ledger::ReceiptState;
 
+/// How often one account request asks routing: under its admission's attempt, and once
+/// more under the next when routing answers that admission expired.
+const ADMISSION_ASKS: u32 = 2;
+
+/// Where an account request's admission attempt is kept, among the session's request
+/// answers, by the plugin's request id.
+const ADMISSION_ATTEMPT: &str = "routing.admission_attempt";
+
 #[cfg(test)]
 #[path = "tests_routing.rs"]
 mod tests_routing;
@@ -53,6 +61,7 @@ impl Runner {
                     value["provider"].as_str().unwrap_or(""),
                     value["model"].as_str().unwrap_or(""),
                     hold_wait_max_s,
+                    super::answers::request_id(value),
                 )
                 .await
                 .choice()
@@ -98,12 +107,15 @@ impl Runner {
     /// Routing's answer for one model request of `session` on `provider` and `model`,
     /// for the session's active run. Only `NoRouter` (no relay, or routing chooses no
     /// accounts here) and `NoRun` (no active run) leave the account to the host.
+    /// `request_id` is the plugin's id for the request, which a retry repeats: routing is
+    /// asked under an admission id made from it ([`crate::routing::admission_id`]).
     pub(crate) async fn admit_account(
         &self,
         session: &str,
         provider: &str,
         model: &str,
         hold_wait_max_s: Option<u64>,
+        request_id: Option<&str>,
     ) -> Admission {
         let relay = self
             .store
@@ -134,9 +146,21 @@ impl Runner {
             .route_decision_id
             .as_ref()
             .and_then(|_| relay.run_choice(session, &run.run_id, provider, model));
-        let admission = match reused {
-            Some(choice) => Admission::Chosen(choice),
-            None => {
+        let admission = match (reused, request_id) {
+            (Some(choice), _) => Admission::Chosen(choice),
+            (None, Some(request_id)) if crate::routing::DERIVED_ADMISSION_IDS => {
+                self.select_derived(
+                    &relay,
+                    session,
+                    &run,
+                    provider,
+                    model,
+                    hold_wait_max_s,
+                    request_id,
+                )
+                .await
+            }
+            (None, _) => {
                 relay
                     .select(
                         session,
@@ -145,6 +169,7 @@ impl Runner {
                         model,
                         hold_wait_max_s,
                         run.route_decision_id.as_deref(),
+                        None,
                         || self.now(),
                     )
                     .await
@@ -169,6 +194,94 @@ impl Runner {
             }
         }
     }
+    /// Routing's answer for plugin request `request_id`, asked under the admission id
+    /// derived from it ([`crate::routing::admission_id`]): first under the request's attempt
+    /// kept so far, then, when routing answers that admission expired unstarted, once more
+    /// under the next attempt, which is kept first, so a retry after a stop asks under it.
+    #[allow(clippy::too_many_arguments)]
+    async fn select_derived(
+        &self,
+        relay: &crate::routing::Relay,
+        session: &str,
+        run: &RunRecord,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: Option<u64>,
+        request_id: &str,
+    ) -> Admission {
+        let mut attempt = self.admission_attempt(session, request_id);
+        for asked in 0..ADMISSION_ASKS {
+            if asked > 0 {
+                attempt += 1;
+                self.keep_admission_attempt(session, request_id, attempt);
+            }
+            let selection = relay
+                .select(
+                    session,
+                    &run.run_id,
+                    provider,
+                    model,
+                    hold_wait_max_s,
+                    run.route_decision_id.as_deref(),
+                    Some(crate::routing::admission_id(session, request_id, attempt)),
+                    || self.now(),
+                )
+                .await;
+            if !selection.expired {
+                return selection.admission;
+            }
+        }
+        Admission::Unavailable("expired")
+    }
+
+    /// The attempt kept for plugin request `request_id`'s admission, 0 when none is: kept
+    /// among the session's request answers, so it lasts as long as an answer would and
+    /// is never read across a restore or a plan change.
+    fn admission_attempt(&self, session: &str, request_id: &str) -> u32 {
+        let (epoch, plan) = self.answer_scope(session);
+        self.store
+            .read(session, |tx| {
+                tx.request_answer(
+                    ADMISSION_ATTEMPT,
+                    request_id,
+                    epoch.as_deref(),
+                    plan.as_deref(),
+                )
+            })
+            .ok()
+            .flatten()
+            .and_then(|kept| kept["attempt"].as_u64())
+            .map_or(0, |attempt| attempt as u32)
+    }
+
+    fn keep_admission_attempt(&self, session: &str, request_id: &str, attempt: u32) {
+        let (epoch, plan) = self.answer_scope(session);
+        if let Err(error) = self.store.write(session, |tx| {
+            tx.keep_request_answer(
+                ADMISSION_ATTEMPT,
+                request_id,
+                &json!({"attempt": attempt}),
+                epoch.as_deref(),
+                plan.as_deref(),
+                crate::now().0,
+            )
+        }) {
+            tracing::warn!(target: "routing", session_ref = session, %error,
+                "an account request's admission attempt could not be kept");
+        }
+    }
+
+    /// The store's restore epoch and the session's plan identity, which a kept answer
+    /// is read and kept under.
+    fn answer_scope(&self, session: &str) -> (Option<String>, Option<String>) {
+        let plan = self
+            .session(session)
+            .ok()
+            .flatten()
+            .and_then(|session| session.plan_identity);
+        (self.store.epoch(), plan)
+    }
+
     /// The run a model request of `session` belongs to, as account admission sees it: the
     /// session's active run, or else the one pending run whose starting prompt the host
     /// has already taken. A host may report a prompt delivered only once a model request
@@ -263,7 +376,7 @@ mod tests {
         let session = binding.session_ref().unwrap();
         let admit = || {
             f.runner
-                .admit_account(&session, "anthropic", "opus", Some(200))
+                .admit_account(&session, "anthropic", "opus", Some(200), None)
         };
         assert_eq!(admit().await, Admission::NoRouter);
         let fake = Fake::new();

@@ -2831,6 +2831,7 @@ impl Runner {
                     &model,
                     None,
                     Some(decision),
+                    None,
                     || self.now(),
                 ),
             )

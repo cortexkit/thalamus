@@ -58,7 +58,7 @@ async fn send(f: &super::super::stand_in::Fixture, binding: &Binding, session: &
 async fn admit(f: &super::super::stand_in::Fixture, session: &str) {
     let admission = f
         .runner
-        .admit_account(session, "anthropic", "opus", None)
+        .admit_account(session, "anthropic", "opus", None, None)
         .await;
     assert!(matches!(admission, Admission::Chosen(_)), "{admission:?}");
 }
@@ -321,4 +321,140 @@ async fn a_refused_key_on_a_run_routing_admitted_nothing_for_sends_nothing() {
     fail(&f, &session, refused_401()).await;
     let o = observed(&fake, 1).await;
     assert_eq!(kinds(&o), ["run_finished"], "{o:?}");
+}
+
+/// A stand-in routing that answers each `route.account_for` from a script, in order, and
+/// keeps the parameters it was asked with.
+#[derive(Default)]
+struct Scripted {
+    asked: std::sync::Mutex<Vec<Value>>,
+    answers: std::sync::Mutex<std::collections::VecDeque<Result<Value, Value>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::routing::Provider for Scripted {
+    async fn call(&self, _: &str, method: &str, params: Value) -> Result<Value, Value> {
+        if method != "route.account_for" {
+            return Ok(json!({}));
+        }
+        self.asked.lock().unwrap().push(params);
+        self.answers
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("the script has an answer")
+    }
+    async fn discover(&self) -> Result<String, crate::routing::Undiscovered> {
+        Ok("router".into())
+    }
+}
+
+impl Scripted {
+    fn admission_ids(&self) -> Vec<String> {
+        self.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|params| params["admission_id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+}
+
+/// A run started on the stand-in host, with `script` answering routing.
+async fn scripted(
+    script: Vec<Result<Value, Value>>,
+) -> (super::super::stand_in::Fixture, String, Arc<Scripted>) {
+    let f = super::super::tests::fixture();
+    let binding = super::super::tests::owner();
+    let session = binding.session_ref().unwrap();
+    let routing = Arc::new(Scripted::default());
+    routing.answers.lock().unwrap().extend(script);
+    f.runner.set_routing(Relay::new(routing.clone()));
+    send(&f, &binding, &session, "first").await;
+    (f, session, routing)
+}
+
+fn account_for(request_id: &str) -> Value {
+    json!({"op": "account_for", "provider": "anthropic", "model": "opus",
+        "request_id": request_id})
+}
+
+fn chosen(account: &str) -> Result<Value, Value> {
+    Ok(
+        json!({"account": {"account_id": account, "credential_id": "c"},
+        "admission": {"state": "committed"}}),
+    )
+}
+
+/// An account request asks routing under an admission id made from the session and the
+/// plugin's request id, the same for a retry of that request and another for another
+/// request, so routing answers a retry after a stop with the admission it committed.
+#[tokio::test]
+async fn an_account_request_asks_under_an_admission_id_its_retry_repeats() {
+    const { assert!(crate::routing::DERIVED_ADMISSION_IDS) };
+    let (f, session, routing) = scripted(vec![chosen("a"), chosen("a"), chosen("b")]).await;
+    for request_id in ["req-1", "req-1", "req-2"] {
+        let choice = f
+            .runner
+            .route_account(&session, &account_for(request_id))
+            .await;
+        assert!(choice["account_id"].is_string(), "{choice}");
+    }
+    let ids = routing.admission_ids();
+    assert_eq!(ids[0], ids[1], "a retry named another admission");
+    assert_ne!(ids[0], ids[2]);
+    assert_eq!(ids[0], crate::routing::admission_id(&session, "req-1", 0));
+    let id = uuid::Uuid::parse_str(&ids[0]).expect("a UUID");
+    assert_eq!(id.get_version_num(), 8);
+    // A request without a request id is asked under a fresh one each time.
+    *routing.answers.lock().unwrap() = [chosen("a"), chosen("a")].into();
+    let plain = json!({"op": "account_for", "provider": "anthropic", "model": "opus"});
+    f.runner.route_account(&session, &plain).await;
+    f.runner.route_account(&session, &plain).await;
+    let ids = routing.admission_ids();
+    assert_ne!(ids[3], ids[4]);
+}
+
+/// Routing answers an admission that expired before it started with the reply it
+/// committed and the state `expired`: the request asks once more under its next attempt,
+/// which is kept, so the request's retry asks under that attempt.
+#[tokio::test]
+async fn an_expired_admission_is_asked_again_under_the_next_attempt() {
+    let expired = Ok(json!({"account": {"account_id": "a", "credential_id": "c"},
+        "admission": {"state": "expired"}}));
+    let (f, session, routing) = scripted(vec![expired, chosen("b"), chosen("b")]).await;
+    let choice = f
+        .runner
+        .route_account(&session, &account_for("req-1"))
+        .await;
+    assert_eq!(choice["account_id"], "b", "{choice}");
+    let again = f
+        .runner
+        .route_account(&session, &account_for("req-1"))
+        .await;
+    assert_eq!(again["account_id"], "b", "{again}");
+    let derived = |attempt| crate::routing::admission_id(&session, "req-1", attempt);
+    assert_eq!(
+        routing.admission_ids(),
+        [derived(0), derived(1), derived(1)],
+        "the retry didn't ask under the kept attempt"
+    );
+}
+
+/// Routing refuses an admission id it holds for a different request `admission_conflict`,
+/// final for that id: the request is refused by that name, and never asked again under it.
+#[tokio::test]
+async fn an_admission_conflict_refuses_the_request_and_is_never_retried() {
+    let conflict = Err(json!({"code": "admission_conflict", "message": "another request"}));
+    let (f, session, routing) = scripted(vec![conflict]).await;
+    let admission = f
+        .runner
+        .admit_account(&session, "anthropic", "opus", None, Some("req-1"))
+        .await;
+    assert_eq!(admission, Admission::Refused("admission_conflict".into()));
+    assert_eq!(
+        routing.admission_ids().len(),
+        1,
+        "asked again under the same id"
+    );
 }

@@ -308,6 +308,36 @@ enum AccountForError {
 pub(crate) struct Selection {
     pub admission: Admission,
     pub refused: Option<String>,
+    /// Routing answered with an admission it had committed under this admission id
+    /// earlier, which expired before it started ([`admission_id`]).
+    pub expired: bool,
+}
+
+/// Whether an account request that carries a plugin's request id asks routing under an
+/// admission id made from that request id ([`admission_id`]). Routing looks a repeated
+/// admission id up first and answers a matching request with the reply it committed, with
+/// no second hold or decision. So a plugin's retry after the module stopped between
+/// routing's answer and the module keeping it gets the same admission, where a fresh id
+/// would be admitted again, or refused `pin_generation_conflict` once the first admission
+/// moved the pin.
+pub(crate) const DERIVED_ADMISSION_IDS: bool = true;
+
+/// The admission id for attempt `attempt` (from 0) of plugin request `request_id` of
+/// `session`: a UUID made from a SHA-256 of the three, the same on every retry of the
+/// request. A later attempt is asked only after routing answered the earlier one expired.
+pub(crate) fn admission_id(session: &str, request_id: &str, attempt: u32) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for part in [session, request_id, &attempt.to_string()] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    let digest = hash.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_custom_bytes(bytes)
+        .into_uuid()
+        .to_string()
 }
 
 pub(crate) struct Relay {
@@ -432,10 +462,19 @@ impl Relay {
         hold_wait_max_s: Option<u64>,
         now: impl Fn() -> u64,
     ) -> Value {
-        self.select(session, run, provider, model, hold_wait_max_s, None, now)
-            .await
-            .admission
-            .choice()
+        self.select(
+            session,
+            run,
+            provider,
+            model,
+            hold_wait_max_s,
+            None,
+            None,
+            now,
+        )
+        .await
+        .admission
+        .choice()
     }
 
     /// The account routing last admitted for `run` on `provider` and `model`, while the
@@ -470,10 +509,12 @@ impl Relay {
         model: &str,
         hold_wait_max_s: Option<u64>,
         decision_id: Option<&str>,
+        admission_id: Option<String>,
         now: impl Fn() -> u64,
     ) -> Selection {
         let counters = &self.counters.account_for;
         counters.total.fetch_add(1, Ordering::Relaxed);
+        let mut expired = false;
         // Where an attempt's headers came from, in routing's own words: `upstream` is a
         // response the provider itself sent. Routing takes only its named origins (a URL
         // refuses the whole observation), and it is claimed only for the provider whose
@@ -482,7 +523,7 @@ impl Relay {
             "anthropic" => Some("upstream".to_owned()),
             _ => None,
         };
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = admission_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let result = tokio::time::timeout(TIMEOUT, async {
             let module = self.provider.discover().await.map_err(|why| match why {
                 Undiscovered::NoRouter => AccountForError::NoRouter,
@@ -513,6 +554,16 @@ impl Relay {
             _ => None,
         };
         let (outcome, counter, admission) = match result {
+            // Routing answered an admission id it committed earlier and that expired
+            // unstarted: the caller asks again under a new one.
+            Ok(Ok((_, answer))) if answer["admission"]["state"] == "expired" => {
+                expired = true;
+                (
+                    "expired",
+                    &counters.unavailable,
+                    Admission::Unavailable("expired"),
+                )
+            }
             Ok(Ok((module, answer))) => {
                 let account = &answer["account"];
                 match (
@@ -575,11 +626,18 @@ impl Relay {
                 ("selection_disabled", &counters.refused, Admission::NoRouter)
             }
             Ok(Err(AccountForError::Refused(error))) => match error["code"].as_str() {
-                Some(code) => (
-                    "refused",
-                    &counters.refused,
-                    Admission::Refused(code.to_owned()),
-                ),
+                Some(code) => {
+                    if code == "admission_conflict" {
+                        // Final for this admission id: never asked again under it.
+                        tracing::warn!(target: "routing", session_ref = session, run_id = run,
+                            admission_id = %id, "routing refused a repeated admission id that it holds for another request");
+                    }
+                    (
+                        "refused",
+                        &counters.refused,
+                        Admission::Refused(code.to_owned()),
+                    )
+                }
                 // No routing code: the call never reached routing, or its reply was
                 // unreadable.
                 None => (
@@ -612,7 +670,11 @@ impl Relay {
         {
             tracing::info!(target: "routing", session_ref = session, run_id = run, outcome, "account selection returned no choice");
         }
-        Selection { admission, refused }
+        Selection {
+            admission,
+            refused,
+            expired,
+        }
     }
 
     fn observe(&self, admission: &Admitted, sequence: &str, kind: &str, mut fields: Value) {

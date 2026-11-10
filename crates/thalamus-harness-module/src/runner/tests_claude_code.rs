@@ -1673,7 +1673,7 @@ async fn a_runs_first_request_is_admitted_for_it_before_its_prompt_lands() {
     );
     let reference = binding.session_ref().unwrap();
     let model = "claude-haiku-5-5";
-    let admit = || runner.admit_account(&reference, "anthropic", model, Some(200));
+    let admit = || runner.admit_account(&reference, "anthropic", model, Some(200), None);
     assert_eq!(admit().await, Admission::NoRun, "no run yet");
     // The host is busy while it holds the prompt, so it isn't asked about a refusal yet.
     *reporting.refusal.lock().unwrap() =
@@ -1771,7 +1771,7 @@ async fn a_run_whose_prompt_the_host_has_not_taken_has_no_request_to_admit() {
     );
     assert_eq!(
         runner
-            .admit_account(&reference, "anthropic", "claude-haiku-5-5", Some(200))
+            .admit_account(&reference, "anthropic", "claude-haiku-5-5", Some(200), None)
             .await,
         Admission::NoRun
     );

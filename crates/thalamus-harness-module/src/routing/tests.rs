@@ -195,7 +195,7 @@ async fn a_hold_offers_only_the_same_runs_account_for_the_same_provider_and_mode
 async fn refusals_reach_the_plugins_as_null_but_never_as_no_router() {
     let fake = Fake::new();
     let relay = Relay::new(fake.clone());
-    let select = || relay.select("s", "r", "anthropic", "opus", None, None, || 100);
+    let select = || relay.select("s", "r", "anthropic", "opus", None, None, None, || 100);
     select().await;
     for code in [
         "account_pool_exhausted",
@@ -264,7 +264,7 @@ async fn a_router_that_never_answers_is_unavailable() {
     }
     let relay = Relay::new(Arc::new(Hung));
     let admission = relay
-        .select("s", "r", "anthropic", "opus", None, None, || 100)
+        .select("s", "r", "anthropic", "opus", None, None, None, || 100)
         .await
         .admission;
     assert_eq!(admission, Admission::Unavailable("timeout"));

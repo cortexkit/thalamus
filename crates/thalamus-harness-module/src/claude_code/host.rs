@@ -2796,7 +2796,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         match self.runner() {
             Some(runner) => {
                 runner
-                    .admit_account(session_ref, provider, model, Some(hold_wait_max_s))
+                    .admit_account(session_ref, provider, model, Some(hold_wait_max_s), None)
                     .await
             }
             // Without the runner there is no relay to routing, and no run either.

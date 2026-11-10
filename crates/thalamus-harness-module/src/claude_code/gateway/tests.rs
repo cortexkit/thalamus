@@ -1021,6 +1021,7 @@ impl GatewaySessions for Relayed {
                 model,
                 Some(hold_wait_max_s),
                 None,
+                None,
                 || 100,
             )
             .await
