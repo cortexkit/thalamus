@@ -373,7 +373,10 @@ function renderMessage(
       if (field === "text") rendered = { type: "text", text: value as string };
       else if (field.startsWith("input.") && part.type === "tool-call") {
         const call = rendered as ToolCallPart;
-        rendered = { ...call, input: { ...(call.input as Record<string, unknown>), [field.slice("input.".length)]: value } };
+        rendered = withoutThoughtSignature({
+          ...call,
+          input: { ...(call.input as Record<string, unknown>), [field.slice("input.".length)]: value },
+        });
       } else if (field === "output" || field === "attachments" || field === "delivered") {
         // Applied to the call's result, which renders separately.
       } else throw stale(`part field ${field}`);
@@ -389,6 +392,25 @@ function renderMessage(
     return out[0]!.text === message.content ? message : { ...message, content: out[0]!.text };
   }
   return { ...message, content: out };
+}
+
+// A call whose arguments a view edited, without the thought signature a Gemini model put
+// on it. Nobody has seen whether Google checks a signature against the arguments it was
+// given with. With none, the call goes out signed `skip_thought_signature_validator`,
+// the value Google documents for telling it not to check that call's signature, which
+// OpenCode's Gemini lowering and antigravity-auth both put on an unsigned first call of
+// a step. Other provider state on the call (an item id, say) stays.
+function withoutThoughtSignature(call: ToolCallPart): ToolCallPart {
+  const metadata = call.providerMetadata as Record<string, Record<string, unknown> | undefined> | undefined;
+  if (!metadata || !Object.values(metadata).some((state) => state && "thoughtSignature" in state)) return call;
+  const kept = Object.fromEntries(
+    Object.entries(metadata).map(([provider, state]) => {
+      if (!state || !("thoughtSignature" in state)) return [provider, state];
+      const { thoughtSignature: _signature, ...rest } = state;
+      return [provider, rest];
+    }),
+  );
+  return { ...call, providerMetadata: kept as ToolCallPart["providerMetadata"] };
 }
 
 function inserted(item: PlanInsert): Message {

@@ -223,8 +223,8 @@ pub struct PiHeadHost {
     /// The models the Pi of a head in each folder last listed, by folder: a send's model
     /// is checked against them while that Pi is starting again.
     models: Arc<Mutex<BTreeMap<String, Vec<Value>>>>,
-    /// While set, each delivery waits before it is given to Pi until this gate is closed
-    /// ([`Self::hold_handoffs_for_test`]).
+    /// While set, each delivery's message waits before it goes to Pi until this gate is
+    /// closed, its receipt already handed ([`Self::hold_handoffs_for_test`]).
     #[cfg(test)]
     handoff_hold: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
@@ -327,23 +327,14 @@ impl PiHeadHost {
         })
     }
 
-    /// Hold every delivery from now on before it is given to Pi, until the returned gate
-    /// is closed.
+    /// Hold every delivery's message from now on before it goes to Pi, until the returned
+    /// gate is closed. Its receipt answers handed meanwhile, as when Pi is slow to take
+    /// the message: the receipt has moved, and Pi doesn't hold the message yet.
     #[cfg(test)]
     pub(crate) fn hold_handoffs_for_test(&self) -> Arc<tokio::sync::Semaphore> {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         *self.handoff_hold.lock().unwrap() = Some(gate.clone());
         gate
-    }
-
-    /// Wait while a test holds handoffs ([`Self::hold_handoffs_for_test`]).
-    #[cfg(test)]
-    async fn handoff_held_for_test(&self) {
-        let gate = self.handoff_hold.lock().unwrap().clone();
-        if let Some(gate) = gate {
-            // A closed gate lets every handoff through.
-            let _ = gate.acquire().await;
-        }
     }
 
     pub fn set_liveness(&self, liveness: Arc<dyn open::Liveness>) {
@@ -820,8 +811,6 @@ impl PiHeadHost {
         request: &DeliveryRequest,
         receipt: Receipt,
     ) -> Result<Receipt, DeliverError> {
-        #[cfg(test)]
-        self.handoff_held_for_test().await;
         let (rpc, handing) = {
             let attached = self.attached.lock().unwrap();
             let current = attached.get(key).ok_or(DeliverError::SessionGone)?;
@@ -884,8 +873,15 @@ impl PiHeadHost {
             reference.to_owned(),
             request.delivery_id.clone(),
         );
+        #[cfg(test)]
+        let held = self.handoff_hold.lock().unwrap().clone();
         tokio::spawn(async move {
             let _handing = handing;
+            #[cfg(test)]
+            if let Some(gate) = held {
+                // A closed gate lets every message through.
+                let _ = gate.acquire().await;
+            }
             let sent = match steer {
                 true => rpc.steer(&text).await,
                 false => rpc.prompt(&text).await,

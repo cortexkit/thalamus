@@ -117,6 +117,32 @@ test("a replaced input field changes the call's input and leaves its result alon
   assert.deepEqual(partOf(out[1], 0).result, { type: "text", value: "file a" });
 });
 
+test("a call whose input a view edited loses its thought signature and keeps other provider state", () => {
+  const signed = fake<Message[]>(messages.map((message) => {
+    if (message.id !== "a1") return message;
+    const content = (message.content as readonly Part[]).map((part) =>
+      part.type === "tool-call"
+        ? { ...part, providerMetadata: { google: { thoughtSignature: "sig", other: 1 } } }
+        : part);
+    return { ...message, content };
+  }));
+  const plan = (replace: PlanPart["replace"]): HostPlan => ({
+    items: [{ item: "entry", mid: "a1", parts: [
+      { id: "0", prefix: false },
+      { id: "2", prefix: false },
+      { id: "3", prefix: false, ...(replace ? { replace } : {}) },
+    ] }],
+    drop: {},
+    through: "a1",
+    last_tag: 0,
+  });
+  const edited = renderWithPlan(signed, rows, plan([{ field: "input.path", value: "[trimmed]" }]), clean);
+  assert.deepEqual(partOf(edited[0], 2).providerMetadata, { google: { other: 1 } });
+  // A call no view edited goes out with its signature, as OpenCode built it.
+  const kept = renderWithPlan(signed, rows, plan(undefined), clean);
+  assert.deepEqual(partOf(kept[0], 2).providerMetadata, { google: { thoughtSignature: "sig", other: 1 } });
+});
+
 test("a dropped tool part leaves out its call and its result", () => {
   const plan: HostPlan = {
     items: [{ item: "entry", mid: "a1", parts: [{ id: "0", prefix: false }, { id: "2", prefix: false }] }],
