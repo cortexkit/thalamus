@@ -690,16 +690,22 @@ async fn a_delivery_handed_to_a_pi_that_goes_away_has_an_unknown_outcome() {
 
 /// At a stop that keeps the hosts, this module instance lets its Pi go: the Pi keeps
 /// running under its holder, and the next module instance adopts it. A delivery already
-/// handed to that Pi stays handed, since the Pi may still store it and its extension may
-/// report the landing to the next instance.
+/// handed to that Pi stays handed, since Pi may still store it and the next instance can
+/// land it when its journal entries arrive.
 #[tokio::test]
 async fn a_delivery_handed_to_a_pi_let_go_for_the_next_instance_stays_handed() {
     let f = fixture().await;
     f.host
-        .deliver(KEY, request(&f.session, "kept"))
+        .deliver(
+            KEY,
+            DeliveryRequest {
+                class: DeliveryClass::Queue,
+                ..request(&f.session, "kept")
+            },
+        )
         .await
         .unwrap();
-    f.host.confirm_push(KEY, &f.session, "kept").unwrap();
+    until_handed(&f).await;
     f.host.let_go_pi_hashed(&launch_hash(LAUNCH));
     assert_eq!(receipt(&f, "kept").state, ReceiptState::HandedToHost);
 }

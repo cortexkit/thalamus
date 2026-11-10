@@ -1897,6 +1897,9 @@ impl Opencode2Host {
         let client = held.client.clone();
         publish_endpoint(&self.server_key(), Some(Reach::Held(held.endpoint.clone())));
         *server = Some(Server { held });
+        if let Some(runner) = self.runner.get().and_then(std::sync::Weak::upgrade) {
+            runner.host_ready();
+        }
         client
     }
 

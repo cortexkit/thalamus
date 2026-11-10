@@ -326,7 +326,11 @@ async fn observation_waits_for_host_startup_then_delivers_on_the_first_ready_pas
     dispatch(&f, "session.send", send("running", "running")).await;
     f.observe(&key()).await;
     let server = endpoint_key(&f);
-    let endpoint = crate::opencode2::server_endpoint(&server).unwrap();
+    let Some(crate::opencode2::Reach::Direct(endpoint)) =
+        crate::opencode2::server_endpoint(&server)
+    else {
+        panic!("the fixture publishes a direct stand-in endpoint");
+    };
     crate::opencode2::publish_test_endpoint(&server, None);
     let content = Arc::new(StartingStore {
         rows: served,
