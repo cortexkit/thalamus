@@ -76,6 +76,9 @@ pub(crate) struct StandInHost {
         )>,
     >,
     pub point_reads: std::sync::atomic::AtomicUsize,
+    /// Send steers through `deliver`, as OpenCode 2 does, rather than staging them for
+    /// the model request to pick up.
+    pub delivered_steers: std::sync::atomic::AtomicBool,
     /// How many times the runner asked this host what it holds: a report of its changes
     /// (`catch_up`) or its state.
     pub observations: std::sync::atomic::AtomicUsize,
@@ -114,6 +117,7 @@ impl StandInHost {
             park_next_delivery: Mutex::new(false),
             pause_next_message: Mutex::new(None),
             point_reads: std::sync::atomic::AtomicUsize::new(0),
+            delivered_steers: std::sync::atomic::AtomicBool::new(false),
             observations: std::sync::atomic::AtomicUsize::new(0),
             limits: Mutex::new(Some((200_000, Some(32_000)))),
             next: Mutex::new(0),
@@ -240,6 +244,14 @@ fn finished(row: &Value) -> bool {
 
 #[async_trait::async_trait]
 impl host::Host for StandInHost {
+    fn steer_handoff(&self) -> host::SteerHandoff {
+        if self.delivered_steers.load(Ordering::SeqCst) {
+            host::SteerHandoff::Delivered
+        } else {
+            host::SteerHandoff::Staged
+        }
+    }
+
     /// Hand the runner every finished message it doesn't hold, oldest first, up to the
     /// first unfinished one.
     async fn catch_up(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {

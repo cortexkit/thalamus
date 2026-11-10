@@ -1511,6 +1511,9 @@ impl Opencode2Host {
             handle,
             client: client.clone(),
         });
+        if let Some(runner) = self.runner.get().and_then(std::sync::Weak::upgrade) {
+            runner.host_ready();
+        }
         Ok(client)
     }
 
