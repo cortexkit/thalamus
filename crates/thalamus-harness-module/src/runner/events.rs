@@ -989,10 +989,14 @@ impl Runner {
     /// replay and sealing; its informational record commits before the first host I/O.
     async fn recover_session(&self, session_ref: &str) -> Result<(), Error> {
         // A plugin that keeps a report queue sends it before this instance decides
-        // anything about the session: no run is sealed and nothing dispatched before the
-        // reports it holds are applied.
-        self.await_outbox(session_ref, super::outbox::DRAIN_BOUND)
-            .await;
+        // anything about a run the outage cut through: no such run is sealed and nothing
+        // dispatched before the reports it holds are applied. A session with no run left
+        // has nothing a queued report could change, so it isn't held: its queue is
+        // applied at its next first request, each report to the run it names.
+        if self.has_live_run(session_ref) {
+            self.await_outbox(session_ref, super::outbox::DRAIN_BOUND)
+                .await;
+        }
         let mut _guard = Some(self.lock(session_ref).await);
         let Some(mut session) = self
             .store

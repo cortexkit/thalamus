@@ -139,3 +139,69 @@ async fn a_report_queued_before_a_restore_is_discarded_and_an_ordinary_restart_k
     );
     assert_eq!(applied.load(Ordering::SeqCst), 1);
 }
+
+/// A session with no run left when this instance recovers it has nothing a queued report
+/// could change: it is recovered at once, though its plugin declared a queue, and the queue
+/// is applied when the plugin next asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_declared_plugins_session_is_recovered_at_once() {
+    let f = fixture();
+    f.call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    let reference = owner().session_ref().unwrap();
+    f.host.answer(&f.host.only(), "answer");
+    f.observe(&reference).await;
+    assert!(!f.runner.has_live_run(&reference), "the run didn't end");
+    f.runner.declare_outbox(&reference, true);
+    tokio::time::timeout(Duration::from_secs(10), f.runner.recover())
+        .await
+        .expect("an idle session waited for its plugin's queue")
+        .unwrap();
+}
+
+/// A queued step refusal is recorded against the run it names and no other. One naming a
+/// run that has ended leaves the session's next run alone, and so does one that names no
+/// run but was queued before that next run started; one naming the live run ends it with
+/// the reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_refusal_is_recorded_against_the_run_it_names_only() {
+    let f = fixture();
+    let owner = owner();
+    f.call(&owner, "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    let reference = owner.session_ref().unwrap();
+    f.observe(&reference).await;
+    let first = f.runner.active_run_id(&reference).expect("the first run");
+    let queued_at = f.runner.now();
+    f.host.answer(&f.host.only(), "answer");
+    f.observe(&reference).await;
+    f.clock.fetch_add(1_000, Ordering::SeqCst);
+    f.call(&owner, "session.send", send("again", "second"))
+        .await
+        .unwrap();
+    f.observe(&reference).await;
+    let second = f.runner.active_run_id(&reference).expect("the next run");
+    assert_ne!(first, second);
+    let refusal = |run: &str, made_at: u64| {
+        json!({"kind": "refused", "key": {"run_id": run, "step": 1, "attempt": 0},
+            "made_at_ms": made_at, "reason": "thalamus_unavailable"})
+    };
+    for entry in [refusal(&first, queued_at), refusal("", queued_at)] {
+        f.runner.refuse_queued_step(&reference, &entry).unwrap();
+        assert_eq!(
+            f.runner.step_refusal(&reference),
+            None,
+            "the next run counted {entry} as its own"
+        );
+    }
+    f.runner
+        .refuse_queued_step(&reference, &refusal(&second, f.runner.now()))
+        .unwrap();
+    let recorded = f.runner.step_refusal(&reference).expect("the refusal");
+    assert_eq!(
+        (recorded.run_id.as_str(), recorded.reason.as_str()),
+        (second.as_str(), "thalamus_unavailable")
+    );
+}

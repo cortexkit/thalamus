@@ -253,6 +253,84 @@ impl Runner {
         }
         Ok(None)
     }
+
+    /// Whether `session_ref` has a run that is active, or pending its prompt.
+    pub(crate) fn has_live_run(&self, session_ref: &str) -> bool {
+        self.store
+            .read(session_ref, |tx| {
+                Ok(tx
+                    .live_runs::<RunRecord>()?
+                    .iter()
+                    .any(|run| run.state == "active" || run.state == "pending"))
+            })
+            // A session whose runs can't be read is waited for, as one with a run would be.
+            .unwrap_or(true)
+    }
+
+    /// A step refusal the plugin queued (`entry`), recorded against the run it names and
+    /// no other: the run's end then carries its reason. A run that has ended keeps the end
+    /// it has. An entry that names no run (the plugin knew none) is the newest live run's
+    /// only if that run had started when the plugin queued it (`made_at_ms`, by the
+    /// plugin's clock): a run started later, such as the next one after an idle session's
+    /// restart, never counts it as its own.
+    pub(crate) fn refuse_queued_step(
+        &self,
+        session_ref: &str,
+        entry: &Value,
+    ) -> Result<(), &'static str> {
+        let reason = entry["reason"].as_str().ok_or("invalid_request")?;
+        if reason.is_empty()
+            || reason.len() > 64
+            || !reason.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        {
+            return Err("invalid_request");
+        }
+        let named = entry["key"]["run_id"].as_str().ok_or("invalid_request")?;
+        let made_at = entry["made_at_ms"].as_u64();
+        let run = self
+            .store
+            .read(session_ref, |tx| {
+                let runs = tx.live_runs::<RunRecord>()?;
+                let live = |run: &&RunRecord| run.state == "active" || run.state == "pending";
+                Ok(if named.is_empty() {
+                    runs.iter()
+                        .rev()
+                        .filter(live)
+                        .find(|run| run.state == "active")
+                        .or_else(|| runs.iter().rev().find(live))
+                        .filter(|run| match (run.started_at, made_at) {
+                            (Some(started), Some(made)) => started <= made,
+                            (None, Some(_)) => false,
+                            (_, None) => true,
+                        })
+                        .map(|run| run.run_id.clone())
+                } else {
+                    runs.iter()
+                        .filter(live)
+                        .find(|run| run.run_id == named)
+                        .map(|run| run.run_id.clone())
+                })
+            })
+            .map_err(|_| "shim_unavailable")?;
+        match run {
+            Some(run_id) => {
+                tracing::warn!(target: "runner", session = %session_ref, %run_id, %reason,
+                    "a step refusal the plugin queued ends its run with the reason");
+                self.set_step_refusal(
+                    session_ref,
+                    Some(super::StepRefusal {
+                        run_id,
+                        reason: reason.to_owned(),
+                    }),
+                );
+            }
+            None => {
+                tracing::info!(target: "runner", session = %session_ref, run_id = %named, %reason,
+                    "a step refusal the plugin queued names a run that has ended; that run keeps its end");
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

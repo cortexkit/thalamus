@@ -415,6 +415,11 @@ impl Endpoint {
                 };
                 async move {
                     let path = path.ok_or("invalid_request")?;
+                    // A refusal is recorded against the run it names, never the session's
+                    // newest run as a live report is.
+                    if path == STEP_REFUSED {
+                        return self.runner.refuse_queued_step(reference, &entry);
+                    }
                     let mut report = entry;
                     report["session_id"] = json!(session);
                     // The report routes don't use the host's key.

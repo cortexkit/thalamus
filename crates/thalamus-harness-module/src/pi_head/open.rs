@@ -424,6 +424,11 @@ impl Endpoint {
                         };
                         async move {
                             let path = path.ok_or("invalid_request")?;
+                            // A refusal is recorded against the run it names, never the
+                            // session's newest run as a live report is.
+                            if path == shim_v4::PI_STEP_REFUSED {
+                                return self.runner.refuse_queued_step(reference, &entry);
+                            }
                             let mut report = entry;
                             report["session_id"] = json!(session);
                             Box::pin(self.request(reference, session, path, report))
