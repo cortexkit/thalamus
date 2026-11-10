@@ -37,9 +37,9 @@ impl Fixture {
                 })
                 .collect(),
             listing: json!({"result":{"credentials":[
-                {"id":"opaque-a","type":"oauth","categories":["llm-provider"],"refresh_adapter":"anthropic","auth_method":"oauth","provider_ids":["anthropic"],"incarnation":"login-a"},
-                {"id":"opaque-b","type":"oauth","categories":["llm-provider"],"refresh_adapter":"openai","auth_method":"chatgpt","provider_ids":["openai"]},
-                {"id":"opaque-c","type":"oauth","categories":["llm-provider"],"refresh_adapter":"antigravity","auth_method":"antigravity","provider_ids":["google"]},
+                {"id":"oauth:anthropic:alice","type":"oauth","categories":["llm-provider"],"refresh_adapter":"anthropic","auth_method":"oauth","provider_ids":["anthropic"],"incarnation":"login-a"},
+                {"id":"chatgpt:openai:alice","type":"oauth","categories":["llm-provider"],"refresh_adapter":"openai","auth_method":"chatgpt","provider_ids":["openai"]},
+                {"id":"oauth:antigravity:alice","type":"oauth","categories":["llm-provider"],"refresh_adapter":"antigravity","auth_method":"antigravity","provider_ids":["google"]},
                 {"id":"apikey:anthropic","type":"api_key","categories":["llm-provider"],"provider_ids":["anthropic-platform"]},
                 {"id":"oauth:not-shared","type":"oauth","categories":[],"refresh_adapter":"anthropic"}
             ]}}),
@@ -78,20 +78,31 @@ async fn runner_sign_in_joins_real_shares_and_copies_incarnation() {
     assert_eq!(
         reply,
         json!([
-            {"account":"opaque-a","plugin":"anthropic-auth","signedIn":true,"checkedAt":1_760_000_000_000_u64,"incarnation":"login-a"},
-            {"account":"opaque-b","plugin":"openai-auth","signedIn":true,"checkedAt":1_760_000_000_001_u64},
-            {"account":"opaque-c","plugin":"antigravity-auth","signedIn":false,"checkedAt":1_760_000_000_002_u64,"reason":"login_exited","exitStatus":7}
+            {"account":"oauth:anthropic:alice","plugin":"anthropic-auth","signedIn":true,"checkedAt":1_760_000_000_000_u64,"incarnation":"login-a"},
+            {"account":"chatgpt:openai:alice","plugin":"openai-auth","signedIn":true,"checkedAt":1_760_000_000_001_u64},
+            {"account":"oauth:antigravity:alice","plugin":"antigravity-auth","signedIn":false,"checkedAt":1_760_000_000_002_u64,"reason":"login_exited","exitStatus":7}
         ])
     );
     if let Some(path) = std::env::var_os("CONNECTORS_SAMPLES") {
         let path = std::path::PathBuf::from(path);
         std::fs::create_dir_all(&path).unwrap();
+        let package = crate::tests::scratch::scratch("connector-sample-package");
+        std::fs::write(
+            package.join("package.json"),
+            br#"{"name":"@cortexkit/opencode-anthropic-auth","version":"2.9.0"}"#,
+        )
+        .unwrap();
+        let mut fixture = fixture;
+        fixture.hosts.plugins.push(package);
+        let failed_reply = fixture.reply().await;
+        assert_eq!(failed_reply[0]["version"], "2.9.0");
         let mut working = Fixture::new();
+        working.hosts.plugins = fixture.hosts.plugins.clone();
         working.outcomes[2].signed_in = true;
         working.outcomes[2].reason = None;
         let samples = [
             ("success", json!({"result":working.reply().await})),
-            ("failed-sign-in", json!({"result":reply})),
+            ("failed-sign-in", json!({"result":failed_reply})),
             (
                 "empty",
                 json!({"result":answer(None, direct(), REQUEST).await.unwrap()}),
