@@ -84,6 +84,28 @@ impl Rig {
             .unwrap();
     }
 
+    fn fork(&self, parent: &str, child: &str) -> String {
+        let fork: crate::runner::fork::ForkRecord = serde_json::from_value(json!({
+            "fork_id": "fork_test", "session_ref": parent, "child": child,
+            "principal": "reserved:caller", "head": "ses_head",
+            "base": {"surface": {}, "digest": "0".repeat(64), "parts": {},
+                "newest": null, "marker": null, "model": {}},
+            "prepared_at_ms": 1, "active_at_ms": 1, "owner_principal": "astrocyte-test",
+        }))
+        .unwrap();
+        self.store
+            .write(parent, |tx| tx.put_fork(&fork.fork_id, child, &fork))
+            .unwrap();
+        self.payer.observe_fork(&fork);
+        child.to_owned()
+    }
+
+    fn fork_answer(&self, child: &str, rows: &[Value]) {
+        self.store
+            .write(child, |tx| tx.payer_on_fork_rows(rows))
+            .unwrap();
+    }
+
     fn report(&self, reference: &str, report: Value) {
         let report = match Report::read(&report) {
             Read::Billing(report) => report,
@@ -277,11 +299,21 @@ fn a_mismatched_row_sends_the_oldest_report_out_unmatched() {
     rig.session("oc", "opencode2", "ses_1");
     rig.report(
         "oc",
-        primary("p1", 1, "completed", Some(json!({"input": 5, "output": 6}))),
+        primary(
+            "p1",
+            1,
+            "completed",
+            Some(json!({"input": 5, "output": 6, "reasoning_included_in_output": false})),
+        ),
     );
     rig.report(
         "oc",
-        primary("p2", 1, "completed", Some(json!({"input": 7, "output": 8}))),
+        primary(
+            "p2",
+            1,
+            "completed",
+            Some(json!({"input": 7, "output": 8, "reasoning_included_in_output": false})),
+        ),
     );
     rig.stored("oc", "msg_1", opencode2_row(5, 99));
     assert_eq!(kinds_of(&rig.outbox()), owned(&[("p1", "main", None)]));
@@ -564,4 +596,127 @@ fn adding_a_host_declares_its_live_sessions_at_the_start_that_adds_it() {
     rig.session("later", "opencode2", "ses_3");
     let sessions: Vec<String> = rig.declared().into_iter().map(|(_, s, _)| s).collect();
     assert_eq!(sessions, ["ses_1", "ses_3"]);
+}
+
+#[test]
+fn a_fork_primary_joins_its_childs_stored_answer() {
+    let rig = rig();
+    rig.session("head", "opencode2", "ses_head");
+    let child_ref = rig.fork("head", "ses_child");
+    assert!(rig.declared().contains(&(
+        "opencode".into(),
+        "ses_child".into(),
+        Some("astrocyte-test".into())
+    )));
+    rig.report(
+        &child_ref,
+        primary(
+            "fork-attempt",
+            1,
+            "completed",
+            Some(json!({"input": 10, "output": 5})),
+        ),
+    );
+    assert_eq!(rig.queued(&child_ref), ["fork-attempt"]);
+    let mut row = opencode2_row(10, 5);
+    row["type"] = json!("assistant");
+    row["id"] = json!("msg_child_answer");
+    rig.fork_answer(&child_ref, &[row]);
+    let rows = rig.outbox();
+    assert_eq!(
+        kinds_of(&rows),
+        owned(&[("fork-attempt", "main", Some("msg_child_answer"))])
+    );
+    assert_eq!(rows[0].session, "ses_child");
+    assert_eq!(rows[0].harness, "opencode");
+    assert!(rig.queued(&child_ref).is_empty());
+}
+
+#[test]
+fn an_undeclared_parent_does_not_declare_its_fork_but_records_its_spend() {
+    let rig = rig_declaring(&["claude-code"]);
+    rig.session("head", "opencode2", "ses_head");
+    let child_ref = rig.fork("head", "ses_child");
+    assert!(rig.declared().is_empty());
+    rig.report(&child_ref, stand_in("warm-child", "keep_warm", "completed"));
+    let rows = rig.outbox();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].session, "ses_child");
+    assert_eq!(rows[0].harness, "opencode");
+}
+
+#[test]
+fn a_fork_without_a_stored_answer_records_a_failed_request() {
+    let rig = rig();
+    rig.session("head", "opencode2", "ses_head");
+    let child_ref = rig.fork("head", "ses_child");
+    rig.report(&child_ref, primary("fork-failed", 1, "failed", None));
+    rig.fork_answer(&child_ref, &[]);
+    assert_eq!(
+        kinds_of(&rig.outbox()),
+        owned(&[("fork-failed", "failed_before_row", None)])
+    );
+    assert!(rig.queued(&child_ref).is_empty());
+}
+
+#[test]
+fn replaying_an_outbox_entry_already_in_payer_is_idempotent() {
+    let rig = rig();
+    rig.session("head", "opencode2", "ses_head");
+    rig.report(
+        "head",
+        stand_in("restored-attempt", "keep_warm", "completed"),
+    );
+    let rows = rig.outbox();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rig.payer.insert(&rows).unwrap(), 1);
+    assert_eq!(rig.store.payer_drain(&rig.payer).unwrap(), 0);
+    assert!(rig.outbox().is_empty());
+    let count: u64 = rig
+        .payer
+        .store()
+        .with_read(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM payer_record WHERE attempt_id='restored-attempt'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn payer_mismatches_are_visible_in_health_without_degrading_it() {
+    let rig = rig();
+    let fixture = crate::runner::stand_in::fixture();
+    *fixture.runner.store.payer.write().unwrap() = Some(rig.payer.clone());
+    let health = crate::health::Health::default();
+    health.storage(None);
+    health.connected(true);
+    health.runner(&fixture.runner);
+    assert_eq!(
+        health.report().2["payer"],
+        json!({
+            "usage_mismatches": 0, "last_usage_mismatch_at_ms": null,
+        })
+    );
+    rig.session("head", "opencode2", "ses_head");
+    for (id, at) in [("mismatch-one", 2_000), ("mismatch-two", 3_000)] {
+        rig.clock.store(at, Ordering::SeqCst);
+        rig.report(
+            "head",
+            primary(id, 1, "completed", Some(json!({"input": 10}))),
+        );
+        rig.stored("head", id, opencode2_row(20, 5));
+    }
+    let (status, reason, detail) = health.report();
+    assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
+    assert_eq!(reason, None);
+    assert_eq!(
+        detail["payer"],
+        json!({
+            "usage_mismatches": 2, "last_usage_mismatch_at_ms": 3_000,
+        })
+    );
 }

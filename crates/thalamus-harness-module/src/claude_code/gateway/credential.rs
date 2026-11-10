@@ -56,6 +56,8 @@ const HOLD_RECHECK_MIN: Duration = Duration::from_millis(100);
 pub(super) struct Account {
     pub credential_id: String,
     pub account_id: String,
+    /// The subscription plan stated by the vault for this exact credential record.
+    pub plan_tier: Option<String>,
 }
 
 /// An access token. Never printed; its bytes are overwritten when it is dropped.
@@ -246,6 +248,7 @@ fn subscription(row: ListedCredential) -> Option<Account> {
     usable.then_some(Account {
         credential_id: row.id,
         account_id,
+        plan_tier: row.plan_tier.filter(|tier| !tier.trim().is_empty()),
     })
 }
 

@@ -21,7 +21,7 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -178,7 +178,7 @@ pub(crate) struct Payer {
     /// The last watermark answer: when it was asked, and what it said.
     watermark: tokio::sync::Mutex<(Option<u64>, Option<u64>)>,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
-    mismatches: AtomicU64,
+    mismatches: Mutex<(u64, Option<u64>)>,
     /// The hosts whose sessions are declared ([`Settings::declare`]).
     declare: std::collections::BTreeSet<&'static str>,
 }
@@ -227,7 +227,7 @@ impl Payer {
             astrocyte,
             watermark: tokio::sync::Mutex::new((None, None)),
             clock,
-            mismatches: AtomicU64::new(0),
+            mismatches: Mutex::new((0, None)),
             declare,
         }
     }
@@ -250,11 +250,73 @@ impl Payer {
     /// How many stored OpenCode 2 rows no queued report agreed with, since start.
     #[cfg(test)]
     pub(crate) fn mismatches(&self) -> u64 {
-        self.mismatches.load(Ordering::Relaxed)
+        self.mismatches.lock().unwrap_or_else(|p| p.into_inner()).0
     }
 
     pub(crate) fn count_mismatch(&self) {
-        self.mismatches.fetch_add(1, Ordering::Relaxed);
+        let mut mismatches = self.mismatches.lock().unwrap_or_else(|p| p.into_inner());
+        mismatches.0 += 1;
+        mismatches.1 = Some(self.now());
+    }
+
+    pub(crate) fn health_detail(&self) -> Value {
+        let mismatches = self.mismatches.lock().unwrap_or_else(|p| p.into_inner());
+        serde_json::json!({
+            "usage_mismatches": mismatches.0,
+            "last_usage_mismatch_at_ms": mismatches.1,
+        })
+    }
+
+    /// A fork keeps its parent's owner, but has its own transcript identity. Only a
+    /// declared parent can opt its child into Astrocyte's wait for payer rows.
+    pub(crate) fn observe_fork(&self, fork: &crate::runner::fork::ForkRecord) {
+        let Some(parent) = self
+            .known(&fork.session_ref)
+            .filter(|known| known.harness == "opencode")
+        else {
+            return;
+        };
+        let reference = fork.child.clone();
+        let declare = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let known = sessions.entry(reference.clone()).or_insert(Known {
+                harness: "opencode",
+                session: fork.child.clone(),
+                owner: parent.owner.clone(),
+                done: false,
+                declared: false,
+            });
+            if known.owner != parent.owner {
+                known.owner = parent.owner.clone();
+                known.declared = false;
+            }
+            known.done = fork.finished_at_ms.is_some() || fork.child_deleted;
+            parent.declared && !known.done && !known.declared
+        };
+        if !declare {
+            return;
+        }
+        match store::declare(
+            &self.store,
+            "opencode",
+            &fork.child,
+            parent.owner.as_deref(),
+            self.now(),
+        ) {
+            Ok(()) => {
+                if let Some(known) = self
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get_mut(&reference)
+                    .filter(|known| known.owner == parent.owner)
+                {
+                    known.declared = true;
+                }
+            }
+            Err(error) => tracing::warn!(target: "payer", child = %fork.child, %error,
+                "a fork's session could not be declared in the payer store"),
+        }
     }
 
     /// What is known of the runner session `session_ref`.

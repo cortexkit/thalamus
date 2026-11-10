@@ -288,6 +288,19 @@ impl Endpoint {
             return (StatusCode::UNAUTHORIZED, json!({"error": "not_admitted"}));
         }
         let session = value["session_id"].as_str().unwrap_or_default().to_owned();
+        // Billing can arrive after a fork's question ends. Keep accepting it for a
+        // stored child, without opening the fork's other routing operations while idle.
+        if path == ROUTING
+            && value["op"] == "report"
+            && matches!(
+                crate::payer::report::Report::read(&value["report"]),
+                crate::payer::report::Read::Billing(_)
+            )
+            && self.runner.fork_child(&session)
+        {
+            self.runner.take_billing_report(&session, &value["report"]);
+            return (StatusCode::OK, json!({}));
+        }
         // A fork's child session asking its question now: answered for the fork
         // (`runner::fork`), never as a hosted session.
         if let Some(flight) = self.host.forks().flight(&session) {

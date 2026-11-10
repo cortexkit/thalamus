@@ -59,9 +59,17 @@ const OPENCODE: &str = "opencode";
 const CLAUDE_CODE: &str = "claude-code";
 
 impl Tx<'_> {
+    fn payer_fork(&self) -> rusqlite::Result<Option<crate::runner::fork::ForkRecord>> {
+        match self.fork_of_child(self.session_ref)? {
+            Some(id) => self.fork(&id),
+            None => Ok(None),
+        }
+    }
+
     /// The session's payer identity: the feed name of its host, and the host's own session
-    /// id (the one it had before, while a relaunching host has no handle). `None` for a
-    /// session the runner doesn't record, or whose host the payer store doesn't cover.
+    /// id (the one it had before, while a relaunching host has no handle). A stored fork
+    /// child uses its own OpenCode id even though only its parent has a runner record.
+    /// `None` for an unknown session or a host the payer store doesn't cover.
     fn payer_host(&self) -> rusqlite::Result<Option<(&'static str, String)>> {
         let row: Option<(Option<String>, Option<String>)> = self
             .tx
@@ -73,7 +81,7 @@ impl Tx<'_> {
             )
             .optional()?;
         let Some((Some(harness), native)) = row else {
-            return Ok(None);
+            return Ok(self.payer_fork()?.map(|fork| (OPENCODE, fork.child)));
         };
         let Some(feed) = crate::payer::feed_name(&harness) else {
             return Ok(None);
@@ -299,6 +307,20 @@ impl Tx<'_> {
         }
     }
 
+    /// Fork answers live on the shared server, not in runner steps. The fork reader
+    /// supplies the same assistant rows and usage counts the normal step path matches.
+    pub(crate) fn payer_on_fork_rows(&self, rows: &[Value]) -> rusqlite::Result<()> {
+        if self.payer_fork()?.is_none() {
+            return Ok(());
+        }
+        for row in rows.iter().filter(|row| row["type"] == "assistant") {
+            if let Some(mid) = row["id"].as_str().filter(|mid| !mid.is_empty()) {
+                self.payer_on_step(mid, row)?;
+            }
+        }
+        self.payer_flush(None)
+    }
+
     fn opencode2_step(&self, payer: &Payer, mid: &str, row: &Value) -> rusqlite::Result<()> {
         let groups = matching::groups(self.payer_queued()?);
         let row = RowCounts::opencode2(row);
@@ -428,6 +450,9 @@ impl Tx<'_> {
 
     /// Whether this session is done: ended for good, or no longer recorded.
     fn payer_session_done(&self) -> rusqlite::Result<bool> {
+        if let Some(fork) = self.payer_fork()? {
+            return Ok(fork.finished_at_ms.is_some() || fork.child_deleted);
+        }
         Ok(self
             .tx
             .query_row(
@@ -487,6 +512,12 @@ impl Runner {
         for (session_ref, record) in self.store.read("", |tx| tx.payer_records())? {
             payer.observe(&session_ref, &record);
         }
+        for fork in self
+            .store
+            .read("", |tx| tx.all_forks::<crate::runner::fork::ForkRecord>())?
+        {
+            payer.observe_fork(&fork);
+        }
         *self.store.payer.write().unwrap_or_else(|p| p.into_inner()) = Some(payer.clone());
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
@@ -539,6 +570,12 @@ impl Runner {
     /// and those of finished sessions, then write the outbox to the payer store
     /// ([`Store::payer_drain`]). Returns how many rows were written.
     pub(crate) fn payer_round(&self, payer: &Payer) -> Result<usize, Error> {
+        for fork in self
+            .store
+            .read("", |tx| tx.all_forks::<crate::runner::fork::ForkRecord>())?
+        {
+            payer.observe_fork(&fork);
+        }
         let cutoff = payer.now().saturating_sub(crate::payer::WAIT_MS);
         for session_ref in self.store.read("", |tx| tx.payer_due(cutoff))? {
             self.store.write(&session_ref, |tx| {

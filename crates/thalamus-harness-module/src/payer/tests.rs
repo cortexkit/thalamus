@@ -241,8 +241,22 @@ fn counts(input: u64, output: u64) -> RowCounts {
 #[test]
 fn a_row_takes_the_oldest_group_that_agrees_on_every_count_it_gives() {
     let groups = matching::groups(vec![
-        queued(2, 2, with_usage("b", json!({"input": 7, "output": 8}))),
-        queued(1, 1, with_usage("a", json!({"input": 5, "output": 6}))),
+        queued(
+            2,
+            2,
+            with_usage(
+                "b",
+                json!({"input": 7, "output": 8, "reasoning_included_in_output": false}),
+            ),
+        ),
+        queued(
+            1,
+            1,
+            with_usage(
+                "a",
+                json!({"input": 5, "output": 6, "reasoning_included_in_output": false}),
+            ),
+        ),
     ]);
     assert_eq!(groups[0][0].report.attempt_id, "a", "oldest group first");
     assert_eq!(
@@ -570,4 +584,188 @@ fn the_declared_hosts_come_from_the_configuration() {
     assert!(wrong.to_string().contains("\"opencode2\""), "{wrong}");
     let unknown = read(r#"{"payer": {"declared": ["pi"]}}"#).unwrap_err();
     assert!(unknown.to_string().contains("declared"), "{unknown}");
+}
+
+#[test]
+fn gpt_6_luna_reasoning_usage_matches_opencode_2_2_3_counts() {
+    let row = RowCounts::opencode2(&json!({"tokens": {
+        "input": 12195, "output": 195, "reasoning": 468,
+        "cache": {"read": 44544, "write": 0},
+    }}));
+    let report = with_usage(
+        "luna",
+        json!({
+            "input": 12195, "output": 663, "reasoning": 468, "cache_read": 44544,
+            "reasoning_included_in_output": true,
+        }),
+    );
+    assert!(matching::agrees(&report, &row));
+    assert!(!matching::agrees(
+        &report,
+        &RowCounts { output: 196, ..row }
+    ));
+    assert!(!matching::agrees(
+        &report,
+        &RowCounts {
+            reasoning: 467,
+            ..row
+        }
+    ));
+}
+
+#[test]
+fn included_output_matches_a_clamped_row_only_up_to_its_reasoning() {
+    let row = RowCounts {
+        input: 10,
+        output: 0,
+        reasoning: 468,
+        ..RowCounts::default()
+    };
+    for output in [0, 400, 468] {
+        assert!(matching::agrees(
+            &with_usage(
+                "clamped",
+                json!({
+                    "input": 10, "output": output, "reasoning": 468, "reasoning_included_in_output": true,
+                })
+            ),
+            &row
+        ));
+    }
+    assert!(!matching::agrees(
+        &with_usage(
+            "too-much",
+            json!({
+                "input": 10, "output": 469, "reasoning": 468, "reasoning_included_in_output": true,
+            })
+        ),
+        &row
+    ));
+    assert!(!matching::agrees(
+        &with_usage(
+            "excluded",
+            json!({
+                "input": 10, "output": 400, "reasoning_included_in_output": false,
+            })
+        ),
+        &row
+    ));
+    assert!(matching::agrees(
+        &with_usage(
+            "excluded-zero",
+            json!({
+                "input": 10, "output": 0, "reasoning_included_in_output": false,
+            })
+        ),
+        &row
+    ));
+}
+
+#[test]
+fn an_absent_reasoning_flag_leaves_only_output_unchecked() {
+    let row = RowCounts {
+        input: 10,
+        output: 195,
+        reasoning: 468,
+        ..RowCounts::default()
+    };
+    let report = with_usage(
+        "unflagged",
+        json!({"input": 10, "output": 999, "reasoning": 468}),
+    );
+    assert!(matching::agrees(&report, &row));
+    assert!(!matching::agrees(
+        &report,
+        &RowCounts {
+            reasoning: 467,
+            ..row
+        }
+    ));
+    assert!(!matching::agrees(&report, &RowCounts { input: 11, ..row }));
+}
+
+#[test]
+fn input_totals_match_while_reported_cache_counts_are_checked_separately() {
+    let row = RowCounts {
+        input: 100,
+        cache_read: 20,
+        cache_write: 5,
+        ..RowCounts::default()
+    };
+    assert!(matching::agrees(
+        &with_usage("implicit-write", json!({"input": 105, "cache_read": 20})),
+        &row
+    ));
+    assert!(matching::agrees(
+        &with_usage(
+            "iteration-sum",
+            json!({
+                "input": 100, "cache_read": 20, "cache_write_5m": 2, "cache_write_1h": 3,
+            })
+        ),
+        &row
+    ));
+    assert!(!matching::agrees(
+        &with_usage(
+            "explicit-zero-write",
+            json!({
+                "input": 105, "cache_read": 20, "cache_write": 0,
+            })
+        ),
+        &row
+    ));
+    assert!(!matching::agrees(
+        &with_usage(
+            "wrong-cache-read",
+            json!({
+                "input": 106, "cache_read": 19,
+            })
+        ),
+        &row
+    ));
+    assert!(!matching::agrees(
+        &with_usage(
+            "wrong-total",
+            json!({
+                "input": 100, "cache_read": 20,
+            })
+        ),
+        &row
+    ));
+}
+
+#[test]
+fn fallback_output_uses_only_a_unanimous_explicit_reasoning_flag() {
+    let mut value = report::stand_in("fallback", "primary", "completed");
+    value["usage_by_model"] = json!([
+        {"model_used": "first", "usage": {"input": 1, "output": 4, "reasoning": 2, "reasoning_included_in_output": true}},
+        {"model_used": "second", "usage": {"input": 2, "output": 5, "reasoning": 3, "reasoning_included_in_output": true}},
+    ]);
+    let row = RowCounts {
+        input: 3,
+        output: 4,
+        reasoning: 5,
+        ..RowCounts::default()
+    };
+    let report = read(value.clone());
+    assert_eq!(
+        report.total().unwrap().reasoning_included_in_output,
+        Some(true)
+    );
+    assert!(matching::agrees(&report, &row));
+    assert!(!matching::agrees(&report, &RowCounts { output: 9, ..row }));
+    value["usage_by_model"][1]["usage"]["reasoning_included_in_output"] = json!(false);
+    let mixed = read(value.clone());
+    assert_eq!(mixed.total().unwrap().reasoning_included_in_output, None);
+    assert!(matching::agrees(&mixed, &RowCounts { output: 999, ..row }));
+    value["usage_by_model"][1]["usage"]
+        .as_object_mut()
+        .unwrap()
+        .remove("reasoning_included_in_output");
+    let missing = read(value);
+    assert_eq!(missing.total().unwrap().reasoning_included_in_output, None);
+    assert!(matching::agrees(
+        &missing,
+        &RowCounts { output: 999, ..row }
+    ));
 }
