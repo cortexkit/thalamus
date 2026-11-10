@@ -119,6 +119,51 @@ struct Settled {
     hash_mid: String,
 }
 
+/// The role a message is sent in, for the three roles Claude Code's requests use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
+    User,
+    Assistant,
+    System,
+}
+
+impl Role {
+    fn of(role: &str) -> Option<Self> {
+        match role {
+            "user" => Some(Self::User),
+            "assistant" => Some(Self::Assistant),
+            "system" => Some(Self::System),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::System => "system",
+        }
+    }
+}
+
+/// What the journal keeps about the settled history ([`Journal::settled`]) so that a read
+/// never walks it whole: the settled history only grows, a boundary at a time, so each
+/// index grows with it ([`Journal::keep_settled`]) and is never rebuilt.
+#[derive(Debug, Default)]
+struct SettledIndex {
+    /// Every position of each message hash in the settled history, ascending. Its length
+    /// is how often the message occurs there, which the ids of later repeats count on.
+    positions: HashMap<Hash, Vec<usize>>,
+    /// The position of each settled entry, by its id. Settled ids are unique.
+    at: HashMap<String, usize>,
+    /// The role of each settled entry's message, by position: `None` for a message the
+    /// file didn't hold yet when it was settled, or one in another role, whose role is
+    /// looked up when the history is read ([`Self::unroled`]).
+    roles: Vec<Option<Role>>,
+    /// The positions whose role is `None` in [`Self::roles`], ascending.
+    unroled: Vec<usize>,
+}
+
 /// A compaction boundary Claude Code wrote ([`marker`]).
 #[derive(Clone, Debug)]
 struct Boundary {
@@ -272,7 +317,11 @@ pub struct Journal {
     assistant_blocks: HashMap<String, usize>,
     tool_messages: HashMap<String, std::collections::BTreeSet<String>>,
     latest_tool_message: HashMap<String, String>,
-    tool_result_rows: HashMap<(String, String), Span>,
+    /// The row holding each call's result, by the call's `tool_use` id: each answer that
+    /// made a call of that id (its provider message id) with the row holding its result.
+    /// Kept by call id so the results of given calls are found without walking every
+    /// result the file holds ([`Self::results_among`]).
+    tool_results: HashMap<String, Vec<(String, Span)>>,
     visible_fingerprints: HashMap<String, Hash>,
     unlinked_blobs: std::collections::HashSet<Hash>,
     logged_unlinked: std::sync::Mutex<std::collections::HashSet<(Hash, usize)>>,
@@ -325,6 +374,13 @@ pub struct Journal {
     /// The session's history before its newest compaction boundary, frozen as each
     /// boundary is read ([`Self::settle`]): what the requests after it no longer carry.
     settled: Result<Vec<Settled>, JournalError>,
+    /// The indexes over [`Self::settled`] while it can be read; empty once it can't.
+    settled_index: SettledIndex,
+    /// For the tests that check the indexed reads against the whole-history computation
+    /// they replaced: this journal names its entries by that computation
+    /// (`reference.rs`).
+    #[cfg(test)]
+    whole_path: bool,
     /// The compaction boundaries Claude Code wrote, in file order.
     boundaries: Vec<Boundary>,
     /// Whether a request was journalled since the newest boundary (or since the start).
@@ -347,7 +403,13 @@ pub struct Journal {
 pub const PROMPT_SNAPSHOT: &str = "prompt_snapshot";
 
 fn hex(hash: &Hash) -> String {
-    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(2 * hash.len());
+    for byte in hash {
+        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    out
 }
 
 fn unhex(text: &str) -> Option<Hash> {
@@ -454,33 +516,14 @@ pub fn message_hash(message: &Value) -> String {
     hex(&Sha256::digest(canonical(&message, true).as_bytes()).into())
 }
 
-/// The id of the entry at position `at` of `path`: its hash, and for a repeat of an
-/// identical earlier message, how many came before it.
-fn mid_at(path: &[Hash], at: usize) -> String {
-    let hash = &path[at];
-    let repeats = path[..at].iter().filter(|other| *other == hash).count();
+/// The id of a message `hash` that `repeats` identical messages came before: its hash,
+/// and for a repeat, how many came before it.
+fn repeat_id(hash: &Hash, repeats: usize) -> String {
     if repeats == 0 {
         hex(hash)
     } else {
         format!("{}.{repeats}", hex(hash))
     }
-}
-
-/// The ids of every entry of `path`, in order.
-fn mids_of(path: &[Hash]) -> Vec<String> {
-    let mut seen: HashMap<&Hash, usize> = HashMap::new();
-    path.iter()
-        .map(|hash| {
-            let repeats = seen.entry(hash).or_default();
-            let mid = if *repeats == 0 {
-                hex(hash)
-            } else {
-                format!("{}.{repeats}", hex(hash))
-            };
-            *repeats += 1;
-            mid
-        })
-        .collect()
 }
 
 /// The hash an entry id names.
@@ -508,33 +551,6 @@ fn timestamp_ms(line: &Value) -> Option<u64> {
         .as_str()
         .and_then(|stamp| async_nats::datetime::parse_rfc3339(stamp).ok())
         .and_then(|time| u64::try_from(time.unix_timestamp_nanos() / 1_000_000).ok())
-}
-
-/// Where `wanted`, a request's message hashes in order, lines up with `history`, the
-/// history's: the position of its first message there and how many of its messages
-/// follow from there. The most that line up count; of as many, the latest place.
-fn align(history: &[&str], wanted: &[String]) -> (usize, usize) {
-    let mut best = (history.len(), 0);
-    let Some(first) = wanted.first() else {
-        return best;
-    };
-    for start in (0..history.len()).rev() {
-        if history[start] != first {
-            continue;
-        }
-        let matched = history[start..]
-            .iter()
-            .zip(wanted)
-            .take_while(|(held, sent)| **held == sent.as_str())
-            .count();
-        if matched > best.1 {
-            best = (start, matched);
-        }
-        if matched == wanted.len() {
-            break;
-        }
-    }
-    best
 }
 
 /// A session-file line, its message as written.
@@ -704,6 +720,9 @@ impl Journal {
             marker_stretches: Vec::new(),
             ambiguous: Default::default(),
             settled: Ok(Vec::new()),
+            settled_index: SettledIndex::default(),
+            #[cfg(test)]
+            whole_path: false,
             boundaries: Vec::new(),
             segment_open: false,
             unmerged: HashMap::new(),
@@ -721,7 +740,7 @@ impl Journal {
             assistant_rows: HashMap::new(),
             assistant_blocks: HashMap::new(),
             tool_messages: HashMap::new(),
-            tool_result_rows: HashMap::new(),
+            tool_results: HashMap::new(),
             latest_tool_message: HashMap::new(),
             visible_fingerprints: HashMap::new(),
             unlinked_blobs: Default::default(),
@@ -1041,8 +1060,11 @@ impl Journal {
             if block["type"] == "tool_result" {
                 if let Some(id) = block["tool_use_id"].as_str() {
                     if let Some(mid) = self.latest_tool_message.get(id) {
-                        self.tool_result_rows
-                            .insert((mid.clone(), id.to_owned()), span);
+                        let rows = self.tool_results.entry(id.to_owned()).or_default();
+                        match rows.iter_mut().find(|(answer, _)| answer == mid) {
+                            Some((_, row)) => *row = span,
+                            None => rows.push((mid.clone(), span)),
+                        }
                     }
                 }
             }
@@ -1207,15 +1229,69 @@ impl Journal {
         if !self.segment_open {
             return;
         }
-        let segment = self.segment_refs(true);
-        match (&mut self.settled, segment) {
-            (Ok(settled), Ok(segment)) => settled.extend(segment),
-            (settled @ Ok(_), Err(error)) => *settled = Err(error),
-            (Err(_), _) => {}
+        match self.segment_refs(true) {
+            Ok(segment) => self.keep_settled(segment),
+            Err(error) => {
+                if self.settled.is_ok() {
+                    self.settled = Err(error);
+                    self.settled_index = SettledIndex::default();
+                }
+            }
         }
         self.segment_open = false;
         self.latest = Ok(Vec::new());
         self.latest_mids = Vec::new();
+    }
+
+    /// Add `segment`, the history since the newest boundary as the journal names it, to the
+    /// settled history, and to its indexes ([`SettledIndex`]). An id the settled history
+    /// already holds can't be told apart from the earlier one by any read after it, so the
+    /// history can't be read from then on.
+    fn keep_settled(&mut self, segment: Vec<Settled>) {
+        let Ok(settled) = &mut self.settled else {
+            return;
+        };
+        let index = &mut self.settled_index;
+        for entry in segment {
+            let at = settled.len();
+            let repeated = match index.at.entry(entry.mid.clone()) {
+                std::collections::hash_map::Entry::Occupied(_) => true,
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(at);
+                    false
+                }
+            };
+            // The computation the indexes replaced never noticed a repeated id.
+            #[cfg(test)]
+            let repeated = repeated && !self.whole_path;
+            if repeated {
+                self.settled = Err(JournalError::Unresolved(format!(
+                    "the history names two messages {}",
+                    entry.mid
+                )));
+                self.settled_index = SettledIndex::default();
+                return;
+            }
+            index.positions.entry(entry.hash).or_default().push(at);
+            let role = self
+                .messages
+                .get(&entry.hash)
+                .and_then(|indexed| Role::of(&indexed.role));
+            if role.is_none() {
+                index.unroled.push(at);
+            }
+            index.roles.push(role);
+            settled.push(entry);
+        }
+    }
+
+    /// How many times message `hash` occurs in the settled history: none while that can't
+    /// be read.
+    fn settled_count(&self, hash: &Hash) -> usize {
+        if self.settled.is_err() {
+            return 0;
+        }
+        self.settled_index.positions.get(hash).map_or(0, Vec::len)
     }
 
     /// A user message blob holding `content`, whose hash is `hash`: when it is the first
@@ -1285,21 +1361,68 @@ impl Journal {
     /// The ids of `shown`, the newest request's messages as the history holds them
     /// ([`Self::shown`]), named after the history kept before the newest boundary, so a
     /// repeat of an earlier message counts the kept ones too.
+    ///
+    /// A message's id depends on the kept history only through how often each message
+    /// occurs there ([`Self::settled_count`]), so only `shown` is walked.
     fn segment_mids(&self, shown: &[Hash], exclude: Option<&str>) -> Vec<String> {
-        let settled = self.settled.as_ref().map_or(&[][..], Vec::as_slice);
-        if settled.is_empty() {
-            return self.mids(shown, exclude);
+        #[cfg(test)]
+        if self.whole_path {
+            return self.reference_segment_mids(shown, exclude);
         }
-        let mut whole: Vec<Hash> = settled.iter().map(|kept| kept.hash).collect();
-        whole.extend_from_slice(shown);
-        self.mids(&whole, exclude).split_off(settled.len())
+        // How often each message occurs in the kept history and `shown` together.
+        let mut totals = HashMap::<Hash, usize>::new();
+        for hash in shown {
+            *totals
+                .entry(*hash)
+                .or_insert_with(|| self.settled_count(hash)) += 1;
+        }
+        // How many of each came before the message being named, kept ones included.
+        let mut seen = HashMap::<Hash, usize>::new();
+        let mut candidates = HashMap::<Hash, Vec<&String>>::new();
+        shown
+            .iter()
+            .map(|hash| {
+                let occurrence = seen
+                    .entry(*hash)
+                    .or_insert_with(|| self.settled_count(hash));
+                let fallback = || repeat_id(hash, *occurrence);
+                let mid = if self.unlinked_blobs.contains(hash) {
+                    fallback()
+                } else {
+                    let ids = candidates.entry(*hash).or_insert_with(|| {
+                        self.assistant_ids
+                            .get(hash)
+                            .map(|ids| {
+                                ids.iter()
+                                    .filter(|mid| Some(mid.as_str()) != exclude)
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    });
+                    if ids.len() > totals[hash] {
+                        fallback()
+                    } else {
+                        ids.get(*occurrence)
+                            .map_or_else(fallback, |mid| (*mid).clone())
+                    }
+                };
+                *occurrence += 1;
+                mid
+            })
+            .collect()
     }
 
     /// The history since the newest boundary: the newest request's messages and, with
     /// `with_reply`, its answer when the file holds one, each with its id and hash id.
     /// Empty when no request was journalled since that boundary.
     fn segment_refs(&self, with_reply: bool) -> Result<Vec<Settled>, JournalError> {
-        let settled = self.settled.as_ref().map_err(Clone::clone)?;
+        #[cfg(test)]
+        if self.whole_path {
+            return self.reference_segment_refs(with_reply);
+        }
+        if let Err(error) = &self.settled {
+            return Err(error.clone());
+        }
         if !self.segment_open {
             return Ok(Vec::new());
         }
@@ -1313,11 +1436,23 @@ impl Journal {
                 path.push(*reply);
             }
         }
-        let mut whole: Vec<Hash> = settled.iter().map(|kept| kept.hash).collect();
-        whole.extend_from_slice(&path);
+        // Each message's hash id: its hash, numbered on from its repeats in the kept
+        // history.
+        let mut seen = HashMap::<Hash, usize>::new();
+        let hash_mids: Vec<String> = path
+            .iter()
+            .map(|hash| {
+                let repeats = seen
+                    .entry(*hash)
+                    .or_insert_with(|| self.settled_count(hash));
+                let mid = repeat_id(hash, *repeats);
+                *repeats += 1;
+                mid
+            })
+            .collect();
         let mut mids = self.latest_mids.clone();
         if mids.len() < path.len() {
-            mids.push(mid_at(&whole, whole.len() - 1));
+            mids.push(hash_mids.last().cloned().unwrap_or_default());
         }
         if with_reply {
             // The appended reply has explicit requestRef ownership, even if its
@@ -1328,7 +1463,6 @@ impl Journal {
                 }
             }
         }
-        let hash_mids = mids_of(&whole).split_off(settled.len());
         Ok(path
             .into_iter()
             .zip(mids)
@@ -1346,6 +1480,10 @@ impl Journal {
     /// its hash, and for a repeat of an identical earlier message of the history, how many
     /// came before it.
     fn history_mid(&self, segment: usize, shown: &[Hash], at: usize) -> String {
+        #[cfg(test)]
+        if self.whole_path {
+            return self.reference_history_mid(segment, shown, at);
+        }
         let hash = &shown[at];
         let before = match (
             segment
@@ -1353,56 +1491,18 @@ impl Journal {
                 .and_then(|newest| self.boundaries.get(newest)),
             &self.settled,
         ) {
-            (Some(boundary), Ok(settled)) => settled[..boundary.at.min(settled.len())]
-                .iter()
-                .filter(|kept| kept.hash == *hash)
-                .count(),
+            (Some(boundary), Ok(settled)) => {
+                // The kept history before that boundary: its first `end` messages.
+                let end = boundary.at.min(settled.len());
+                self.settled_index
+                    .positions
+                    .get(hash)
+                    .map_or(0, |positions| positions.partition_point(|kept| *kept < end))
+            }
             _ => 0,
         };
         let repeats = before + shown[..at].iter().filter(|other| *other == hash).count();
-        if repeats == 0 {
-            hex(hash)
-        } else {
-            format!("{}.{repeats}", hex(hash))
-        }
-    }
-
-    fn mids(&self, path: &[Hash], exclude: Option<&str>) -> Vec<String> {
-        let mut totals = HashMap::<Hash, usize>::new();
-        for hash in path {
-            *totals.entry(*hash).or_default() += 1;
-        }
-        let mut seen = HashMap::<Hash, usize>::new();
-        let mut candidates = HashMap::<Hash, Vec<&String>>::new();
-        path.iter()
-            .zip(mids_of(path))
-            .map(|(hash, fallback)| {
-                let occurrence = seen.entry(*hash).or_default();
-                let mid = if self.unlinked_blobs.contains(hash) {
-                    fallback
-                } else {
-                    let ids = candidates.entry(*hash).or_insert_with(|| {
-                        self.assistant_ids
-                            .get(hash)
-                            .map(|ids| {
-                                ids.iter()
-                                    .filter(|mid| Some(mid.as_str()) != exclude)
-                                    .collect()
-                            })
-                            .unwrap_or_default()
-                    });
-                    if ids.len() > totals[hash] {
-                        fallback
-                    } else {
-                        ids.get(*occurrence)
-                            .map(|mid| (*mid).clone())
-                            .unwrap_or(fallback)
-                    }
-                };
-                *occurrence += 1;
-                mid
-            })
-            .collect()
+        repeat_id(hash, repeats)
     }
 
     fn hash_for_mid(&self, mid: &str) -> Option<Hash> {
@@ -1567,13 +1667,10 @@ impl Journal {
         mid: &str,
         tool_use: &str,
     ) -> Result<Option<(Value, Value)>, JournalError> {
-        let Some(span) = self
-            .tool_result_rows
-            .get(&(mid.to_owned(), tool_use.to_owned()))
-        else {
+        let Some(span) = self.result_span(mid, tool_use) else {
             return Ok(None);
         };
-        let row = Self::read_line(&mut self.open()?, *span)?;
+        let row = Self::read_line(&mut self.open()?, span)?;
         let Some(block) = as_blocks(&row["message"]["content"])
             .into_iter()
             .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == tool_use)
@@ -1586,14 +1683,28 @@ impl Journal {
         Ok(Some((row, block)))
     }
 
+    /// The row holding the result of call `tool_use` of answer `mid`, once the file holds
+    /// one.
+    fn result_span(&self, mid: &str, tool_use: &str) -> Option<Span> {
+        self.tool_results
+            .get(tool_use)?
+            .iter()
+            .find(|(answer, _)| answer == mid)
+            .map(|(_, row)| *row)
+    }
+
     /// The calls whose results the file holds, as `(answer id, tool_use id)`, among the
     /// `tool_use` ids `ids`.
     pub fn results_among(&self, ids: &std::collections::BTreeSet<String>) -> Vec<(String, String)> {
-        let mut found: Vec<(String, String)> = self
-            .tool_result_rows
-            .keys()
-            .filter(|(_, id)| ids.contains(id))
-            .cloned()
+        let mut found: Vec<(String, String)> = ids
+            .iter()
+            .flat_map(|id| {
+                self.tool_results
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .map(|(answer, _)| (answer.clone(), id.clone()))
+            })
             .collect();
         found.sort();
         found
@@ -1611,29 +1722,41 @@ impl Journal {
     /// entries before a marker keep their ids and positions, and the ones after it are
     /// numbered on from them.
     pub fn entries(&self, with_reply: bool) -> Result<Vec<EntryRef>, JournalError> {
+        let history = self.history(with_reply)?;
+        Ok((0..history.len()).map(|at| history.entry(at)).collect())
+    }
+
+    /// The session's entries ([`Self::entries`], with `with_reply`) as a view that makes
+    /// each entry only when it is read ([`HistoryView`]). Fails as [`Self::entries`] does:
+    /// when a message of the history isn't one the file holds.
+    pub fn history(&self, with_reply: bool) -> Result<HistoryView<'_>, JournalError> {
         let settled = self.settled.as_ref().map_err(Clone::clone)?;
         let segment = self.segment_refs(with_reply)?;
-        settled
-            .iter()
-            .chain(&segment)
-            .enumerate()
-            .map(|(slot, entry)| {
-                let Settled { hash, mid, hash_mid } = entry;
-                let indexed = self.messages.get(hash).ok_or_else(|| {
+        let role = |hash: &Hash| {
+            self.messages
+                .get(hash)
+                .map(|indexed| indexed.role.as_str())
+                .ok_or_else(|| {
                     JournalError::Unresolved(format!("message {} isn't in the file", hex(hash)))
-                })?;
-                if indexed.role == "assistant" && (self.unlinked_blobs.contains(hash) || self.assistant_ids.get(hash).is_some_and(|ids| ids.len() > 1)) && !self.assistant_rows.contains_key(mid)
-                    && self.logged_unlinked.lock().unwrap_or_else(|poison| poison.into_inner()).insert((*hash, slot)) {
-                    tracing::warn!(target: "claude_code", session = ?self.path.file_stem(), slot = slot + 1, "assistant blob has no unique provider identity");
-                }
-                Ok(EntryRef {
-                    mid: mid.clone(),
-                    role: indexed.role.clone(),
-                    body_hash: hex(hash),
-                    hash_mid: hash_mid.clone(),
                 })
-            })
-            .collect()
+        };
+        let late_roles = self
+            .settled_index
+            .unroled
+            .iter()
+            .map(|&at| Ok((at, role(&settled[at].hash)?)))
+            .collect::<Result<_, JournalError>>()?;
+        let segment_roles = segment
+            .iter()
+            .map(|entry| role(&entry.hash))
+            .collect::<Result<_, _>>()?;
+        Ok(HistoryView {
+            journal: self,
+            settled,
+            segment,
+            segment_roles,
+            late_roles,
+        })
     }
 
     /// The messages of the request `id` as Claude Code sent them, cache markers aside,
@@ -1687,51 +1810,71 @@ impl Journal {
         with_reply: bool,
         after: Option<&str>,
     ) -> Result<Option<Vec<Value>>, JournalError> {
-        enum Item<'a> {
-            Entry(&'a EntryRef),
-            Marker(&'a Boundary),
-        }
-        let entries = self.entries(with_reply)?;
-        let mut markers = self
+        let history = self.history(with_reply)?;
+        let len = history.len();
+        // Each marker stands just before the entry at its boundary's `at`, after every
+        // entry when the history ends there. The boundaries' `at` never decrease while the
+        // settled history can be read, so the markers standing before entry `at` are a
+        // prefix of them.
+        let markers: Vec<&Boundary> = self
             .boundaries
             .iter()
             .filter(|boundary| boundary.marker.is_some())
-            .peekable();
-        let mut items = Vec::with_capacity(entries.len());
-        for (at, entry) in entries.iter().enumerate() {
-            while let Some(boundary) = markers.next_if(|boundary| boundary.at <= at) {
-                items.push(Item::Marker(boundary));
+            .collect();
+        let markers_before = |at: usize| markers.partition_point(|boundary| boundary.at <= at);
+        // Where the rows start: at which entry, and at which marker.
+        let (first_entry, first_marker) = match after {
+            None => (0, 0),
+            Some(after) => {
+                // `after` as an entry, and as a marker, each with its place among the
+                // rows; the earlier one counts.
+                let entry = history
+                    .position_of_mid(after)
+                    .map(|at| (at + markers_before(at), at));
+                let marker = markers
+                    .iter()
+                    .position(|boundary| boundary.uuid == after)
+                    .map(|k| (k + markers[k].at.min(len), k));
+                match (entry, marker) {
+                    (Some((entry_row, _)), Some((marker_row, k))) if marker_row < entry_row => {
+                        (markers[k].at.min(len), k + 1)
+                    }
+                    (Some((_, at)), _) => (at + 1, markers_before(at)),
+                    (None, Some((_, k))) => (markers[k].at.min(len), k + 1),
+                    (None, None) => return Ok(None),
+                }
             }
-            items.push(Item::Entry(entry));
-        }
-        items.extend(markers.map(Item::Marker));
-        let start = match after {
-            None => 0,
-            Some(after) => match items.iter().position(|item| match item {
-                Item::Entry(entry) => entry.mid == after,
-                Item::Marker(boundary) => boundary.uuid == after,
-            }) {
-                Some(at) => at + 1,
-                None => return Ok(None),
-            },
         };
-        if start == items.len() {
+        if first_entry >= len && first_marker >= markers.len() {
             return Ok(Some(Vec::new()));
         }
-        let mut file = self.open()?;
-        items[start..]
-            .iter()
-            .map(|item| match item {
-                Item::Marker(boundary) => Ok(json!({
-                    "id": boundary.uuid,
-                    "type": "compaction",
-                    "marker": boundary.marker,
-                    "time": {"created": boundary.time_ms},
-                })),
-                Item::Entry(entry) => self.transcript_row(&mut file, entry),
+        let marker_row = |boundary: &Boundary| {
+            json!({
+                "id": boundary.uuid,
+                "type": "compaction",
+                "marker": boundary.marker,
+                "time": {"created": boundary.time_ms},
             })
-            .collect::<Result<Vec<_>, _>>()
-            .map(Some)
+        };
+        let mut file = self.open()?;
+        let mut rows = Vec::new();
+        let mut next_marker = first_marker;
+        for at in first_entry..len {
+            while let Some(boundary) = markers
+                .get(next_marker)
+                .filter(|boundary| boundary.at <= at)
+            {
+                rows.push(marker_row(boundary));
+                next_marker += 1;
+            }
+            rows.push(self.transcript_row(&mut file, &history.entry(at))?);
+        }
+        rows.extend(
+            markers[next_marker..]
+                .iter()
+                .map(|boundary| marker_row(boundary)),
+        );
+        Ok(Some(rows))
     }
 
     /// The rows of entries `mids` as [`Self::transcript`] (with `with_reply`) gives them, by
@@ -1749,11 +1892,12 @@ impl Journal {
         }
         let wanted: std::collections::HashSet<&str> = mids.iter().copied().collect();
         let mut file = self.open()?;
-        for entry in self.entries(with_reply)? {
-            if wanted.contains(entry.mid.as_str()) && !out.contains_key(&entry.mid) {
-                let row = self.transcript_row(&mut file, &entry)?;
-                out.insert(entry.mid.clone(), row);
-            }
+        let history = self.history(with_reply)?;
+        // Read in history order, as the first entry each id names.
+        for at in history.positions_of_mids(&wanted) {
+            let entry = history.entry(at);
+            let row = self.transcript_row(&mut file, &entry)?;
+            out.insert(entry.mid, row);
         }
         Ok(out)
     }
@@ -1823,20 +1967,18 @@ impl Journal {
         with_reply: bool,
         hashes: &[String],
     ) -> Result<Vec<Option<KnownEntry>>, JournalError> {
-        let entries = self.entries(with_reply)?;
-        let (start, matched) = align(
-            &entries
-                .iter()
-                .map(|entry| entry.body_hash.as_str())
-                .collect::<Vec<_>>(),
-            hashes,
-        );
+        // The request's stretch of the history, each entry's id and message hash.
+        let (start, stretch) = {
+            let history = self.history(with_reply)?;
+            let (start, matched) = history.align(hashes);
+            let stretch: Vec<(String, Hash)> = (start..start + matched)
+                .map(|at| (history.mid(at).to_owned(), *history.hash(at)))
+                .collect();
+            (start, stretch)
+        };
         let mut file = None;
         let mut known = Vec::with_capacity(hashes.len());
-        for (at, entry) in entries[start..start + matched].iter().enumerate() {
-            let hash = unhex(&entry.body_hash).ok_or_else(|| {
-                JournalError::Unresolved(format!("entry {} names no hash", entry.mid))
-            })?;
+        for (at, (mid, hash)) in stretch.into_iter().enumerate() {
             let parts = match self.part_ids.get(&hash) {
                 Some(parts) => parts.clone(),
                 None => {
@@ -1851,7 +1993,7 @@ impl Journal {
                 }
             };
             known.push(Some(KnownEntry {
-                mid: entry.mid.clone(),
+                mid,
                 ordinal: (start + at + 1) as u64,
                 parts,
             }));
@@ -1882,9 +2024,9 @@ impl Journal {
         let end = boundary.at.min(settled.len());
         let start = match cut {
             None => 0,
-            Some(cut) => match settled[..end].iter().position(|kept| kept.mid == cut) {
+            Some(cut) => match self.settled_index.at.get(cut).filter(|at| **at < end) {
                 Some(at) => at + 1,
-                None if self.entries(true)?.iter().any(|entry| entry.mid == cut) => end,
+                None if self.history(true)?.position_of_mid(cut).is_some() => end,
                 None => {
                     return Err(JournalError::Unresolved(format!(
                         "the history holds no message {cut}"
@@ -2119,11 +2261,8 @@ impl Journal {
         let mut facts = self.entry_facts(mid)?;
         for call in &mut facts.tool_calls {
             if call.started_at_ms.is_some() {
-                if let Some(span) = self
-                    .tool_result_rows
-                    .get(&(mid.to_owned(), call.call_id.clone()))
-                {
-                    let result = self.row_facts("", &[*span])?;
+                if let Some(span) = self.result_span(mid, &call.call_id) {
+                    let result = self.row_facts("", &[span])?;
                     if let Some(result) = result
                         .tool_calls
                         .iter()
@@ -2391,7 +2530,193 @@ impl Journal {
     }
 }
 
+/// The session's history as [`Journal::entries`] gives it, read in place: the settled
+/// history through its indexes ([`SettledIndex`]) and the history since the newest
+/// boundary named on from it. Making one walks only the history since that boundary;
+/// each entry is made only when it is read ([`Self::entry`]).
+pub struct HistoryView<'a> {
+    journal: &'a Journal,
+    settled: &'a [Settled],
+    /// The history since the newest boundary ([`Journal::segment_refs`]).
+    segment: Vec<Settled>,
+    /// The role of each message of [`Self::segment`].
+    segment_roles: Vec<&'a str>,
+    /// The role of each settled entry whose role the index doesn't hold
+    /// ([`SettledIndex::unroled`]), by position.
+    late_roles: HashMap<usize, &'a str>,
+}
+
+impl HistoryView<'_> {
+    /// How many entries the history holds.
+    pub fn len(&self) -> usize {
+        self.settled.len() + self.segment.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// How many of the entries are settled: never renamed nor moved by any later read.
+    pub fn settled_len(&self) -> usize {
+        self.settled.len()
+    }
+
+    fn at(&self, at: usize) -> &Settled {
+        match at.checked_sub(self.settled.len()) {
+            None => &self.settled[at],
+            Some(after) => &self.segment[after],
+        }
+    }
+
+    /// The id of the entry at position `at`.
+    pub fn mid(&self, at: usize) -> &str {
+        &self.at(at).mid
+    }
+
+    /// The hash id of the entry at position `at` ([`EntryRef::hash_mid`]).
+    pub fn hash_mid(&self, at: usize) -> &str {
+        &self.at(at).hash_mid
+    }
+
+    fn hash(&self, at: usize) -> &Hash {
+        &self.at(at).hash
+    }
+
+    /// The content hash of the entry at position `at`'s message, as
+    /// [`EntryRef::body_hash`] writes it.
+    pub fn body_hash(&self, at: usize) -> String {
+        hex(self.hash(at))
+    }
+
+    fn role(&self, at: usize) -> &str {
+        match at.checked_sub(self.settled.len()) {
+            None => match self.journal.settled_index.roles[at] {
+                Some(role) => role.as_str(),
+                None => self.late_roles[&at],
+            },
+            Some(after) => self.segment_roles[after],
+        }
+    }
+
+    /// The entry at position `at`.
+    pub fn entry(&self, at: usize) -> EntryRef {
+        let Settled {
+            hash,
+            mid,
+            hash_mid,
+        } = self.at(at);
+        let role = self.role(at);
+        let journal = self.journal;
+        if role == "assistant"
+            && (journal.unlinked_blobs.contains(hash)
+                || journal
+                    .assistant_ids
+                    .get(hash)
+                    .is_some_and(|ids| ids.len() > 1))
+            && !journal.assistant_rows.contains_key(mid)
+            && journal
+                .logged_unlinked
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .insert((*hash, at))
+        {
+            tracing::warn!(target: "claude_code", session = ?journal.path.file_stem(), slot = at + 1, "assistant blob has no unique provider identity");
+        }
+        EntryRef {
+            mid: mid.clone(),
+            role: role.to_owned(),
+            body_hash: hex(hash),
+            hash_mid: hash_mid.clone(),
+        }
+    }
+
+    /// The position of the first entry named `mid`.
+    pub fn position_of_mid(&self, mid: &str) -> Option<usize> {
+        if let Some(&at) = self.journal.settled_index.at.get(mid) {
+            return Some(at);
+        }
+        self.segment
+            .iter()
+            .position(|entry| entry.mid == mid)
+            .map(|after| self.settled.len() + after)
+    }
+
+    /// The position of the first entry named by each of `mids` that the history holds,
+    /// ascending: the settled ones through the index, the others by one walk of the
+    /// history since the newest compaction boundary ([`Self::segment`]), however many are
+    /// asked for.
+    fn positions_of_mids(&self, mids: &std::collections::HashSet<&str>) -> Vec<usize> {
+        let index = &self.journal.settled_index.at;
+        let mut positions: Vec<usize> = mids
+            .iter()
+            .filter_map(|mid| index.get(*mid).copied())
+            .collect();
+        let mut found = std::collections::HashSet::new();
+        for (after, entry) in self.segment.iter().enumerate() {
+            let mid = entry.mid.as_str();
+            if mids.contains(mid) && !index.contains_key(mid) && found.insert(mid) {
+                positions.push(self.settled.len() + after);
+            }
+        }
+        positions.sort_unstable();
+        positions
+    }
+
+    /// Where `wanted`, a request's message hashes in order ([`message_hash`]), lines up
+    /// with the history: the position of its first message there and how many of its
+    /// messages follow from there. The most that line up count; of as many, the latest
+    /// place. Only the places holding its first message are tried.
+    fn align(&self, wanted: &[String]) -> (usize, usize) {
+        let len = self.len();
+        let mut best = (len, 0);
+        // A hash is matched as the text an entry's body hash is written in: one that
+        // isn't 64 lowercase hex digits matches no entry.
+        let wanted: Vec<Option<Hash>> = wanted
+            .iter()
+            .map(|sent| {
+                let digits = sent
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+                unhex(sent).filter(|_| digits)
+            })
+            .collect();
+        let Some(Some(first)) = wanted.first() else {
+            return best;
+        };
+        let in_segment = (0..self.segment.len())
+            .rev()
+            .filter(|after| self.segment[*after].hash == *first)
+            .map(|after| self.settled.len() + after);
+        let in_settled = self
+            .journal
+            .settled_index
+            .positions
+            .get(first)
+            .into_iter()
+            .flat_map(|positions| positions.iter().rev().copied());
+        for start in in_segment.chain(in_settled) {
+            let matched = (start..len)
+                .zip(&wanted)
+                .take_while(|(at, sent)| sent.as_ref() == Some(self.hash(*at)))
+                .count();
+            if matched > best.1 {
+                best = (start, matched);
+            }
+            if matched == wanted.len() {
+                break;
+            }
+        }
+        best
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod compaction_tests;
+#[cfg(test)]
+mod heap_sizes;
+#[cfg(test)]
+pub(crate) mod lockstep_tests;
+#[cfg(test)]
+mod reference;
 #[cfg(test)]
 mod tests;

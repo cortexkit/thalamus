@@ -92,16 +92,80 @@ fn clocks() -> gateway_steps::Clocks<'static> {
 
 /// The process's resident memory now, in KiB, where the system reports it.
 fn resident_kib() -> u64 {
+    status_kib("VmRSS")
+}
+
+/// The most resident memory the process has had, in KiB, where the system reports it.
+fn peak_resident_kib() -> u64 {
+    status_kib("VmHWM")
+}
+
+/// The `/proc/self/status` field `name`, in KiB.
+fn status_kib(name: &str) -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|status| {
             status
                 .lines()
-                .find(|line| line.starts_with("VmRSS"))
+                .find(|line| line.starts_with(name))
                 .and_then(|line| line.split_whitespace().nth(1).map(str::to_owned))
         })
         .and_then(|kib| kib.parse().ok())
         .unwrap_or(0)
+}
+
+/// The process's memory at one moment, in KiB: resident, and of that, anonymous memory
+/// (the heap among it) and file-backed memory.
+#[derive(Clone, Copy)]
+struct Memory {
+    resident_kib: u64,
+    anon_kib: u64,
+    file_kib: u64,
+}
+
+fn memory() -> Memory {
+    Memory {
+        resident_kib: resident_kib(),
+        anon_kib: status_kib("RssAnon"),
+        file_kib: status_kib("RssFile"),
+    }
+}
+
+/// Where a session's setup left the process's memory: what it added to the resident
+/// memory, anonymous and file-backed, and the estimated heap of each structure of the
+/// session's journal (`claude_code::journal::heap_sizes`).
+fn memory_section(
+    out: &mut String,
+    size: usize,
+    before: Memory,
+    after: Memory,
+    journal: &[(&'static str, usize, usize)],
+) {
+    let _ = writeln!(out, "### {size} entries\n");
+    let _ = writeln!(out, "| measure | before setup | after setup | added |");
+    let _ = writeln!(out, "|---|---:|---:|---:|");
+    for (name, from, to) in [
+        ("resident (KiB)", before.resident_kib, after.resident_kib),
+        ("anonymous (KiB)", before.anon_kib, after.anon_kib),
+        ("file-backed (KiB)", before.file_kib, after.file_kib),
+    ] {
+        let _ = writeln!(
+            out,
+            "| {name} | {from} | {to} | {} |",
+            to as i128 - from as i128
+        );
+    }
+    let total: usize = journal.iter().map(|(_, bytes, _)| bytes).sum();
+    let _ = writeln!(
+        out,
+        "\nThe session's journal, estimated heap bytes by structure (largest first):\n"
+    );
+    let _ = writeln!(out, "| structure | bytes | items |");
+    let _ = writeln!(out, "|---|---:|---:|");
+    for (name, bytes, items) in journal.iter().filter(|(_, bytes, _)| *bytes > 0) {
+        let _ = writeln!(out, "| {name} | {bytes} | {items} |");
+    }
+    let _ = writeln!(out, "| total | {total} | |\n");
 }
 
 /// The timestamps a session file's lines carry: one millisecond apart, in Claude Code's
@@ -202,6 +266,8 @@ fn request_line(id: &str, base: Option<&str>, keep: usize, tail: &[String], at: 
 struct History {
     turns: usize,
     next: usize,
+    /// How many entries one request line journals ([`CHUNK`] in the measurement).
+    chunk: usize,
     /// The newest request line's id and how many messages that request carried.
     previous: Option<(String, usize)>,
     /// The hashes of the messages since that request.
@@ -210,9 +276,15 @@ struct History {
 
 impl History {
     fn new(size: usize) -> Self {
+        Self::journalled_every(size, CHUNK)
+    }
+
+    /// A history of `size` entries whose request lines journal every `chunk` entries.
+    fn journalled_every(size: usize, chunk: usize) -> Self {
         Self {
             turns: size / 4,
             next: 0,
+            chunk,
             previous: None,
             tail: Vec::new(),
         }
@@ -224,7 +296,7 @@ impl History {
         if self.next == self.turns {
             return None;
         }
-        let mut text = String::with_capacity(CHUNK * 600);
+        let mut text = String::with_capacity(self.chunk * 600);
         let mut push = |line: &str| {
             text.push_str(line);
             text.push('\n');
@@ -243,7 +315,7 @@ impl History {
             let returned = result(n, pad);
             push(&user_row(&format!("u{n}r"), &returned, &stamps.next()));
             self.tail.push(message_hash(&returned));
-            let journalled = (4 * self.next).is_multiple_of(CHUNK) || self.next == self.turns;
+            let journalled = (4 * self.next).is_multiple_of(self.chunk) || self.next == self.turns;
             let mut request = None;
             if journalled {
                 let id = format!("history-{n}");
@@ -863,7 +935,9 @@ fn table(
 /// steps per size ([`STEPS`] by default), the sizes taking turns one step at a time. Writes
 /// every step's timings and minor page faults, part by part, to `steps.jsonl`, the median and 95th percentile of each part at
 /// each size with their ratios to the smallest size and the rule's verdict to
-/// `summary.md`, and their checksums to `SHA256SUMS`, in the folder `THALAMUS_COST_OUT`
+/// `summary.md`, followed by where each session's setup left the process's memory (its
+/// resident memory, anonymous and file-backed, and the estimated heap of each structure
+/// of the session's journal), and their checksums to `SHA256SUMS`, in the folder `THALAMUS_COST_OUT`
 /// names (a folder in the system's temporary folder without it); `THALAMUS_COST_RUN`
 /// labels the run, and `THALAMUS_COST_SIZES` (comma-separated, smallest first) measures
 /// other sizes. Run in release mode with `--nocapture`.
@@ -901,9 +975,18 @@ async fn claude_code_step_cost_at_1k_150k_and_500k_entries() {
     let template = gateway_steps::captured_main_request();
 
     let mut sessions = Vec::with_capacity(sizes.len());
+    let mut memory_report = String::new();
     for &size in &sizes {
         let from = Instant::now();
+        let before = memory();
         let session = Measured::open(size, &pad).await;
+        let after = memory();
+        let journal = session
+            .rig
+            .host
+            .journal_heap_sizes(&session.hosted.session_ref)
+            .await;
+        memory_section(&mut memory_report, size, before, after, &journal);
         eprintln!(
             "claude code step cost: entries={size} set up in {} ms {:?} rss_kib={}",
             from.elapsed().as_millis(),
@@ -1021,6 +1104,30 @@ async fn claude_code_step_cost_at_1k_150k_and_500k_entries() {
     table(&mut summary, &sizes, &named, &wall, false);
     summary.push_str("\n## Minor page faults, for reference\n\n");
     table(&mut summary, &sizes, &named, &faults, false);
+    let ended = memory();
+    let _ = writeln!(
+        summary,
+        "\n## Memory\n\nAfter the measured steps: resident {} KiB (peak {} KiB), anonymous {} KiB, \
+         file-backed {} KiB. Each session's setup, in the order they were set up:\n",
+        ended.resident_kib,
+        peak_resident_kib(),
+        ended.anon_kib,
+        ended.file_kib
+    );
+    summary.push_str(&memory_report);
+    for session in &sessions {
+        let journal = session
+            .rig
+            .host
+            .journal_heap_sizes(&session.hosted.session_ref)
+            .await;
+        let total: usize = journal.iter().map(|(_, bytes, _)| bytes).sum();
+        let _ = writeln!(
+            summary,
+            "- {} entries: the journal's estimated heap after the measured steps, {total} bytes",
+            session.size
+        );
+    }
 
     std::fs::write(out.join("steps.jsonl"), &raw).unwrap();
     std::fs::write(out.join("summary.md"), &summary).unwrap();
@@ -1031,4 +1138,136 @@ async fn claude_code_step_cost_at_1k_150k_and_500k_entries() {
     std::fs::write(out.join("SHA256SUMS"), sums).unwrap();
     eprintln!("{summary}");
     eprintln!("claude code step cost: raw data in {}", out.display());
+}
+
+/// The pieces of a session file laid out as the measurement writes one, without a runner:
+/// a history of `size` entries journalled every `chunk` entries ([`History`]), the
+/// compaction marker's lines as [`Measured::open`] writes them, then `steps` model steps
+/// after it as [`Measured::step`] writes them, each step's request and its answer a piece
+/// of their own.
+fn measured_file(size: usize, chunk: usize, steps: usize) -> Vec<String> {
+    let pad = "x".repeat(PAD);
+    let mut stamps = Stamps::default();
+    let mut history = History::journalled_every(size, chunk);
+    let mut pieces = Vec::new();
+    while let Some(piece) = history.piece(&pad, &mut stamps) {
+        pieces.push(piece);
+    }
+    let lines = |lines: Vec<String>| {
+        lines
+            .into_iter()
+            .map(|line| line + "\n")
+            .collect::<String>()
+    };
+    let text = marker::text("step-cost-marker", 1);
+    let boundary = format!("boundary-{size}");
+    let says = |text: &str| json!({"role": "user", "content": text});
+    pieces.push(lines(vec![
+        json!({"parentUuid": null, "type": "system", "subtype": "compact_boundary",
+            "uuid": boundary, "timestamp": stamps.next(), "content": "Conversation compacted"})
+        .to_string(),
+        json!({"parentUuid": boundary, "type": "user", "uuid": format!("{boundary}-marker"),
+            "timestamp": stamps.next(), "message": says(&text)})
+        .to_string(),
+        user_row(
+            &format!("{boundary}-caveat"),
+            &says(marker::CAVEAT),
+            &stamps.next(),
+        ),
+        user_row(
+            &format!("{boundary}-command"),
+            &says(&marker::command_record(&text)),
+            &stamps.next(),
+        ),
+        user_row(
+            &format!("{boundary}-stdout"),
+            &says(marker::COMPACTED),
+            &stamps.next(),
+        ),
+    ]));
+    let mut after: Vec<Value> = Vec::new();
+    let mut request: Option<(String, usize)> = None;
+    let mut n = size / 4;
+    for step in 0..steps {
+        let id = format!("step-{size}-{step}");
+        let after_call = after.last().is_some_and(|last| {
+            last["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"))
+        });
+        let (message, uuid) = if after_call {
+            (result(n, &pad), format!("u{n}r"))
+        } else {
+            (prompt(n, &pad), format!("u{n}p"))
+        };
+        let mut asked = vec![user_row(&uuid, &message, &stamps.next())];
+        match request.take() {
+            None => {
+                let first = merged(&text, &message);
+                asked.push(blob(&first));
+                asked.push(request_line(
+                    &id,
+                    None,
+                    0,
+                    &[message_hash(&first)],
+                    &stamps.next(),
+                ));
+                after.push(first);
+            }
+            Some((base, keep)) => {
+                let answered = message_hash(after.last().unwrap());
+                asked.push(request_line(
+                    &id,
+                    Some(&base),
+                    keep,
+                    &[answered, message_hash(&message)],
+                    &stamps.next(),
+                ));
+                after.push(message);
+            }
+        }
+        request = Some((id.clone(), after.len()));
+        pieces.push(lines(asked));
+        let (answer, mid) = if after_call {
+            (reply(n, &pad), answer_id(n, 'b'))
+        } else {
+            (calling(n), answer_id(n, 'a'))
+        };
+        pieces.push(lines(answer_rows(&mid, Some(&id), &answer, &stamps.next())));
+        after.push(answer);
+        if after_call {
+            n += 1;
+        }
+    }
+    pieces
+}
+
+/// The session files this measurement writes read alike through the journal's settled
+/// indexes and by the whole-history computation they replaced
+/// (`claude_code::journal::lockstep_tests`): every read the measured parts make (the
+/// entries, the transcript after an entry, which entries a request's messages are, what
+/// the marker cut off) compared after each piece of the file is written. The history is
+/// journalled every 300 entries rather than 10,000 so that it has more than one request
+/// line.
+#[test]
+fn the_measured_session_files_read_alike_through_the_journals_indexes() {
+    use crate::claude_code::journal::lockstep_tests::Lockstep;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let mut readers = Lockstep::new(&path, 7);
+    let pieces = measured_file(1_200, 300, 8);
+    for (number, piece) in pieces.iter().enumerate() {
+        append_text(&path, piece);
+        readers.refresh();
+        readers.check(&format!("the measured session, piece {}", number + 1), 3);
+    }
+    assert_eq!(readers.repeated_ids, 0);
+    let entries = readers.indexed.entries(true).unwrap();
+    assert_eq!(
+        entries.len(),
+        1_200 + 2 * 8,
+        "the history, and each step's message and answer"
+    );
+    eprintln!("{} reads compared", readers.compared);
 }
