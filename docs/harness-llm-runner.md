@@ -586,7 +586,11 @@ may call it, and `session_ref` must be the route's own session.
   - The call facts, `<name>.calls.json`: `{"calls": [...]}`, one object per tool call
     in the exported history's order. Each has `call_key`, and only the facts reads serve
     for that call: `call_carrier`, `schema_pin`, `started_at`, `finished_at` and
-    `unanswered`. Values come from the same builder as `session.read`'s `tool_times`;
+    `unanswered`. When present, `unanswered` is the string reason the provider never
+    answered the call, such as `not_executed` for a step-limit refusal.
+    A draft tool item that never received a served `call_key` is not
+    listed: no call identity was minted for it. Values come from the same builder as
+    `session.read`'s `tool_times`;
     missing facts stay absent, including pins for calls dispatched before pins were
     recorded. No host-local call id or other member is included. A call's identity is
     (`call_carrier`, `call_key`), with `thalamus-harness` as the effective carrier when
