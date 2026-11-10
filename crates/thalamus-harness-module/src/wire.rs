@@ -89,6 +89,7 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
             ROUTED_HARNESSES,
             OPENCODE2_PAIRS,
             Some(OPENCODE2_PROVIDERS),
+            HARNESS_LIMITS,
         ))
         .events(Some(
             crate::session_events::EVENT_NAMES
@@ -140,18 +141,43 @@ const OPENCODE2_PROVIDERS: &[&str] = &[
     "ollama-cloud",
 ];
 
-/// The pairs Pi heads can drive: the Pi extension relays account choices for
-/// anthropic-auth, the auth plugin Pi heads load. OpenCode 2's pairs include it, so the
-/// one runner entry this module declares covers both.
+/// The pair Pi heads and Claude Code sessions can drive, and its provider. A Pi head
+/// loads only anthropic-auth, which relays its account choices through the Pi extension;
+/// the Claude Code gateway asks routing for a Claude subscription itself.
+const ANTHROPIC_ONLY: HarnessLimit = HarnessLimit {
+    pairs: &[("anthropic.messages", "oauth")],
+    providers: &["anthropic"],
+};
+
+/// What one harness can drive, a subset of the runner-wide pairs and providers.
+pub(crate) struct HarnessLimit {
+    pub pairs: &'static [(&'static str, &'static str)],
+    pub providers: &'static [&'static str],
+}
+
+/// Per-harness narrowing of the runner-wide pairs and providers (`harness_limits`), for
+/// the harnesses that can drive less than the shared OpenCode 2 server. Without it,
+/// routing could offer a Pi head or a Claude Code session an OpenAI or Google model
+/// that only the OpenCode 2 server's plugins can drive. OpenCode 2 is not listed, so it
+/// keeps the runner-wide values.
+const HARNESS_LIMITS: &[(&str, HarnessLimit)] = &[
+    (crate::pi_head::HARNESS, ANTHROPIC_ONLY),
+    (crate::claude_code::HARNESS, ANTHROPIC_ONLY),
+];
+
 #[cfg(test)]
-pub(crate) const PI_PAIRS_FOR_TESTS: &[(&str, &str)] = &[("anthropic.messages", "oauth")];
+pub(crate) const PI_PAIRS_FOR_TESTS: &[(&str, &str)] = ANTHROPIC_ONLY.pairs;
 #[cfg(test)]
 pub(crate) const OPENCODE2_PAIRS_FOR_TESTS: &[(&str, &str)] = OPENCODE2_PAIRS;
 
-/// The harnesses routing may select this runner for: OpenCode 2, the default, and Pi
-/// heads, whose relay lives in the Pi extension. Claude Code is not listed: its sessions
-/// take their accounts through the module's own gateway, not a routing account choice.
-const ROUTED_HARNESSES: &[&str] = &[crate::opencode2::HARNESS, "pi"];
+/// The harnesses routing may select this runner for: OpenCode 2, the default; Pi heads,
+/// whose relay lives in the Pi extension; and Claude Code, whose gateway asks routing for
+/// each request's account.
+const ROUTED_HARNESSES: &[&str] = &[
+    crate::opencode2::HARNESS,
+    crate::pi_head::HARNESS,
+    crate::claude_code::HARNESS,
+];
 
 /// This runner's entry in the manifest's `role_declarations["routing/v1"]` slot, which
 /// the routing provider reads from the daemon catalog. Its shape and spellings come from
@@ -166,16 +192,33 @@ const ROUTED_HARNESSES: &[&str] = &[crate::opencode2::HARNESS, "pi"];
 /// sessions when routing asks; a Pi head is the person's own Pi process, which routing
 /// can't start, so a runner listing only `pi` says it starts none. `providers`, when
 /// given, limits the runner to credentials of those providers
-/// (`standing_limits.explicit_providers`).
+/// (`standing_limits.explicit_providers`). `limits` narrows both for single harnesses
+/// (`harness_limits`, routing 0.7.11 and later); each must stay within the runner-wide
+/// values, which routing checks.
 pub(crate) fn routing_declarations(
     harnesses: &[&str],
     pairs: &[(&str, &str)],
     providers: Option<&[&str]>,
+    limits: &[(&str, HarnessLimit)],
 ) -> std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>> {
-    let pairs: Vec<serde_json::Value> = pairs
+    let pair_values = |pairs: &[(&str, &str)]| -> Vec<serde_json::Value> {
+        pairs
+            .iter()
+            .map(|(wire_api, auth_method)| serde_json::json!({"wire_api": wire_api, "auth_method": auth_method}))
+            .collect()
+    };
+    let harness_limits: serde_json::Map<String, serde_json::Value> = limits
         .iter()
-        .map(|(wire_api, auth_method)| serde_json::json!({"wire_api": wire_api, "auth_method": auth_method}))
+        .filter(|(harness, _)| harnesses.contains(harness))
+        .map(|(harness, limit)| {
+            let entry = serde_json::json!({
+                "pairs": pair_values(limit.pairs),
+                "explicit_providers": limit.providers,
+            });
+            ((*harness).to_owned(), entry)
+        })
         .collect();
+    let pairs = pair_values(pairs);
     let slot = serde_json::json!({"runner": {
         "pairs": pairs,
         "follows_account_choice": true,
@@ -188,6 +231,9 @@ pub(crate) fn routing_declarations(
     };
     if let Some(providers) = providers {
         slot["runner"]["standing_limits"] = serde_json::json!({"explicit_providers": providers});
+    }
+    if !harness_limits.is_empty() {
+        slot["runner"]["harness_limits"] = serde_json::Value::Object(harness_limits);
     }
     std::collections::BTreeMap::from([("routing/v1".to_owned(), slot)])
 }
