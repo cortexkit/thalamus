@@ -30,6 +30,8 @@ mod projections;
 mod recovery;
 #[path = "tests_retention.rs"]
 mod retention_tests;
+#[path = "tests_rollback_floor.rs"]
+mod rollback_floor;
 #[path = "tests_session_change.rs"]
 mod session_change;
 #[path = "tests_signed_floor.rs"]
