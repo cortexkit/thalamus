@@ -37,17 +37,23 @@ use serde_json::{json, Value};
 pub const SIGNED_FLOOR_UNAVAILABLE: &str = "signed_floor_unavailable";
 
 /// A session's signed floor, as its record keeps it. It only moves forward: a later floor
-/// replaces an earlier one, and nothing clears it. A session without one renders exactly
-/// as it did before floors existed.
+/// replaces an earlier one. A session without one renders exactly as it did before floors
+/// existed.
+///
+/// The floor names the session's newest assistant entry when it was recorded. Signed
+/// reasoning is only ever in assistant entries, so that covers exactly the signed parts
+/// the newest entry would, and it names an entry every host's mapping holds: a trailing
+/// control row (OpenCode 2's idle and compaction rows) is no entry the strip or the
+/// compaction provider sees.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Floor {
-    /// The stable id of the session's newest entry when the floor was recorded. Signed
-    /// parts in it and in every entry before it on the active path are left out of every
-    /// request.
+    /// The stable id of the entry the floor goes through. Signed parts in it and in every
+    /// entry before it on the active path are left out of every request; a mid the path
+    /// doesn't hold covers nothing. When an undo or a revert takes this entry out, the
+    /// same write moves the floor to the newest surviving assistant entry at or before
+    /// `through_ordinal`, or clears it when none survives ([`settle`]).
     pub through_mid: String,
-    /// That entry's ordinal when the floor was recorded. Used only when the active path no
-    /// longer holds `through_mid` (a revert took it out): the entries still before that
-    /// ordinal were written before the change, so their signed parts stay left out.
+    /// That entry's ordinal when the floor was recorded, for [`settle`].
     pub through_ordinal: u64,
     /// The [`ToolSet::digest`] of the tool set in effect from the floor on.
     pub tools_digest: String,
@@ -96,7 +102,7 @@ pub(crate) fn offered_tools(session: &super::SessionRecord) -> ToolSet {
     session
         .frozen
         .get(super::session_change::HOST_TOOLS)
-        .map(ToolSet::of)
+        .map(ToolSet::of_plan)
         .unwrap_or_default()
 }
 
@@ -117,34 +123,23 @@ pub(crate) fn change_moves(
     let after = if session.launch.no_tools {
         ToolSet::default()
     } else {
-        ToolSet::of(definitions)
+        ToolSet::of_plan(definitions)
     };
-    let system = json!(pending.system.as_deref().map(String::as_str));
-    // What else the request carries that could name an added tool: the other tools'
-    // definitions and the system text. The transcript can't: a tool new to the set was
-    // never offered to be called.
-    let referenced = |name: &str| {
-        mentions(&system, name)
-            || definitions
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|tool| tool["name"].as_str() != Some(name))
-                .any(|tool| mentions(tool, name))
-    };
-    moves_on_change(&offered_tools(session), &after, referenced)
+    // No plan tool is offered deferred ([`ToolSet::of_plan`]), so nothing is exempt.
+    moves_on_change(&offered_tools(session), &after, |_| true)
 }
 
-/// Record a floor on `session` at its newest entry, in `tx`, the write that installs the
-/// change moving it. `tools_digest` is the [`ToolSet::digest`] of the tools in effect
-/// from now on. An empty transcript has no reasoning to leave out, and records nothing.
-/// Answers whether it recorded one.
+/// Record a floor on `session` at its newest assistant entry ([`Floor`]), in `tx`, the
+/// write that installs the change moving it. `tools_digest` is the [`ToolSet::digest`] of
+/// the tools in effect from now on. A transcript with no assistant entry has no reasoning
+/// to leave out, and records nothing. Answers whether it recorded one.
 pub(crate) fn record(
     tx: &super::store::Tx<'_>,
     session: &mut super::SessionRecord,
     tools_digest: String,
 ) -> rusqlite::Result<bool> {
-    let Some((through_mid, through_ordinal)) = tx.newest_entry_id(&session.lineage)? else {
+    let Some((through_mid, through_ordinal)) = tx.newest_assistant_entry(&session.lineage, None)?
+    else {
         return Ok(false);
     };
     session.signed_floor = Some(Floor {
@@ -153,6 +148,66 @@ pub(crate) fn record(
         tools_digest,
     });
     Ok(true)
+}
+
+/// Keep the signed floor of `next`, a session record about to be written over `old`, the
+/// record the store holds, naming an entry its line holds ([`Floor`]):
+/// - When the floor's entry is on the line, nothing changes.
+/// - When the write moves a floor the store holds on this line back to one the line no
+///   longer holds, the writer read the record before the floor moved: the stored floor
+///   stays.
+/// - When the line holds entries but not the floor's (an undo or a revert took it out in
+///   this write), the floor moves to the newest assistant entry left at or before its
+///   ordinal: every entry left there was covered already, so what the floor covers
+///   doesn't change. With none left, nothing signed remains to strip, and the floor goes.
+/// - A line that holds no entry yet is left as it is: its entries are still to come.
+pub(crate) fn settle(
+    tx: &super::store::Tx<'_>,
+    old: &Value,
+    next: &mut Value,
+) -> rusqlite::Result<()> {
+    let Ok(floor) = serde_json::from_value::<Floor>(next["signed_floor"].clone()) else {
+        return Ok(());
+    };
+    let Some(lineage) = next["lineage"].as_str().map(str::to_owned) else {
+        return Ok(());
+    };
+    let on_line =
+        |mid: &str| -> rusqlite::Result<bool> { Ok(tx.entry_ordinal(&lineage, mid)?.is_some()) };
+    if on_line(&floor.through_mid)? {
+        return Ok(());
+    }
+    if old["lineage"].as_str() == Some(lineage.as_str()) {
+        if let Ok(stored) = serde_json::from_value::<Floor>(old["signed_floor"].clone()) {
+            if on_line(&stored.through_mid)? {
+                next["signed_floor"] = old["signed_floor"].clone();
+                return Ok(());
+            }
+        }
+    }
+    if !tx.line_holds_entries(&lineage)? {
+        return Ok(());
+    }
+    match tx.newest_assistant_entry(&lineage, Some(floor.through_ordinal))? {
+        Some((through_mid, through_ordinal)) => {
+            tracing::info!(target: "runner", from = %floor.through_mid, to = %through_mid,
+                "the signed floor's entry left the history; the floor now names the newest entry left before it");
+            next["signed_floor"] = serde_json::to_value(Floor {
+                through_mid,
+                through_ordinal,
+                ..floor
+            })
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        }
+        None => {
+            tracing::info!(target: "runner", from = %floor.through_mid,
+                "the signed floor's entry left the history with every entry before it; the floor goes");
+            if let Some(record) = next.as_object_mut() {
+                record.remove("signed_floor");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The floor as the view library's checks take it (`rules::Floor`): through the floor's
@@ -223,6 +278,21 @@ impl ToolSet {
         }
     }
 
+    /// [`Self::of`] for the plan's tool definitions as a host offers them. None of this
+    /// module's hosts offers a plan tool deferred: the OpenCode 2 plugin hands OpenCode
+    /// only each tool's description and schema, the Pi extension registers name,
+    /// description and parameters, and Claude Code, which defers a tool its MCP server
+    /// lists again, names it in a `tool_addition` reference. So a `defer_loading` member
+    /// a definition carries is not what the model is offered, and every tool counts as
+    /// offered at once: any addition moves the floor.
+    pub(crate) fn of_plan(definitions: &Value) -> Self {
+        let mut set = Self::of(definitions);
+        for deferred in set.tools.values_mut() {
+            *deferred = false;
+        }
+        set
+    }
+
     /// SHA-256 over the canonical JSON (RFC 8785) of the set's triples, in identity order:
     /// the same for every order the tools are offered in.
     pub fn digest(&self) -> String {
@@ -234,8 +304,7 @@ impl ToolSet {
 /// adding, removing or renaming a tool, or changing its description or schema, does.
 /// Reordering alone doesn't. Neither does an addition made only of tools offered
 /// `defer_loading: true` whose names nothing else the model is sent mentions:
-/// `referenced` answers that for a name, and the runner checks the other offered tools
-/// and the system text with it.
+/// `referenced` answers that for a name.
 pub fn moves_on_change(
     before: &ToolSet,
     after: &ToolSet,
@@ -261,38 +330,18 @@ pub fn moves_on_change(
         })
 }
 
-/// Whether `text` mentions `name`, for [`moves_on_change`]'s check of the other things a
-/// request carries besides an added tool's own definition.
-pub fn mentions(text: &Value, name: &str) -> bool {
-    !name.is_empty()
-        && match text {
-            Value::String(text) => text.contains(name),
-            Value::Array(values) => values.iter().any(|value| mentions(value, name)),
-            Value::Object(values) => values
-                .iter()
-                .any(|(key, value)| key.contains(name) || mentions(value, name)),
-            _ => false,
-        }
-}
-
-/// The entries of `entries` a floor through `mid` (ordinal `ordinal`) covers: through the
-/// entry `mid` names, or, when the active path no longer holds it, every entry before
-/// `ordinal`.
-fn covered<'a>(entries: &'a [Entry], mid: &str, ordinal: u64) -> &'a [Entry] {
-    match entries.iter().position(|entry| entry.mid == mid) {
-        Some(at) => &entries[..=at],
-        None => {
-            let end = entries
-                .iter()
-                .position(|entry| entry.ordinal >= ordinal)
-                .unwrap_or(entries.len());
-            &entries[..end]
-        }
-    }
+/// The entries of `entries` a floor through `mid` covers: through the entry `mid` names,
+/// none when they don't hold it (a window that starts after the floor's entry). The
+/// view library's checks read the same floor the same way (`rules::Floor`).
+fn covered<'a>(entries: &'a [Entry], mid: &str) -> &'a [Entry] {
+    entries
+        .iter()
+        .position(|entry| entry.mid == mid)
+        .map_or(&[][..], |at| &entries[..=at])
 }
 
 /// The view library's `Drop` edit for every signed part of the entries a floor through
-/// `mid` (ordinal `ordinal`) covers, in transcript order, to plan after `edits`, the
+/// `mid` covers, in transcript order, to plan after `edits`, the
 /// view's own edits over `entries` (none without a view). They are the strip
 /// `new_signed: "strip"` makes (compaction contract W6.1): the render plan leaves the part
 /// out. Their `since` is 0, as for edits from before any view, so the library never
@@ -302,7 +351,7 @@ fn covered<'a>(entries: &'a [Entry], mid: &str, ordinal: u64) -> &'a [Entry] {
 /// leaving out a covered part would take the last part, or the last tool call, out of an
 /// entry a request must end on, that entry's parts stay. Rendering a view never fails
 /// because of a floor.
-pub fn drop_edits(entries: &[Entry], mid: &str, ordinal: u64, edits: &[Edit]) -> Vec<Edit> {
+pub fn drop_edits(entries: &[Entry], mid: &str, edits: &[Edit]) -> Vec<Edit> {
     let named: BTreeSet<(&str, &str)> = edits
         .iter()
         .filter_map(|edit| match &edit.op {
@@ -314,7 +363,7 @@ pub fn drop_edits(entries: &[Entry], mid: &str, ordinal: u64, edits: &[Edit]) ->
             _ => None,
         })
         .collect();
-    let mut drops: Vec<Edit> = covered(entries, mid, ordinal)
+    let mut drops: Vec<Edit> = covered(entries, mid)
         .iter()
         .flat_map(|entry| {
             entry
@@ -417,14 +466,14 @@ impl super::Runner {
         let Some(pending) = pending.filter(|pending| change_moves(session, pending)) else {
             return Ok(session.signed_floor.clone());
         };
-        let newest = self
-            .store
-            .snapshot(session_ref, |tx| tx.newest_entry_id(&session.lineage))?;
+        let newest = self.store.snapshot(session_ref, |tx| {
+            tx.newest_assistant_entry(&session.lineage, None)
+        })?;
         let Some((through_mid, through_ordinal)) = newest else {
             return Ok(session.signed_floor.clone());
         };
         let tools = match (&pending.tool_definitions, session.launch.no_tools) {
-            (Some(definitions), false) => ToolSet::of(definitions),
+            (Some(definitions), false) => ToolSet::of_plan(definitions),
             _ => offered_tools(session),
         };
         Ok(Some(Floor {
@@ -476,12 +525,7 @@ impl super::Runner {
             return Ok(Default::default());
         };
         let entries = self.map_rows(session_ref, &session, &rows, None).await?;
-        let drops = drop_edits(
-            &entries,
-            &key.floor.through_mid,
-            key.floor.through_ordinal,
-            &[],
-        );
+        let drops = drop_edits(&entries, &key.floor.through_mid, &[]);
         let drops: FloorDropMap = std::sync::Arc::new(drop_map(&drops));
         self.floor_drops
             .0

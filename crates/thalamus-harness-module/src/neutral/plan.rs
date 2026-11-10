@@ -236,8 +236,7 @@ pub fn host_plan(
     };
     let checked = signed_floor::check_floor(floor);
     if let Some(floor) = floor.filter(|_| signed_floor::strips_under(rules)) {
-        let drops =
-            signed_floor::drop_edits(entries, &floor.through_mid, floor.through_ordinal, &edits);
+        let drops = signed_floor::drop_edits(entries, &floor.through_mid, &edits);
         edits.to_mut().extend(drops);
     }
     let items = {

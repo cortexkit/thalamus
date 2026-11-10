@@ -74,10 +74,18 @@ fn only_an_unreferenced_deferred_addition_keeps_the_floor() {
     assert_ne!(before.digest(), after.digest());
     assert!(!moves_on_change(&before, &after, nothing));
     // Something the model is sent names it: the addition counts.
-    let system = json!("Use search when a file can't be found.");
-    assert!(moves_on_change(&before, &after, |name| mentions(
-        &system, name
-    )));
+    let system = "Use search when a file can't be found.";
+    assert!(moves_on_change(&before, &after, |name| system.contains(name)));
+    // A plan's definitions are offered as written, never deferred, by every host here:
+    // the same addition, read as a plan's, counts.
+    let plan_before = ToolSet::of_plan(&json!([
+        {"name": "read", "description": "Read a file.", "input_schema": {"type": "object"}},
+    ]));
+    let plan_after = ToolSet::of_plan(&json!([
+        {"name": "read", "description": "Read a file.", "input_schema": {"type": "object"}},
+        {"name": "search", "description": "Search.", "input_schema": {"type": "object"}, "defer_loading": true},
+    ]));
+    assert!(moves_on_change(&plan_before, &plan_after, nothing));
     // Taking a deferred tool away counts like any removal.
     assert!(moves_on_change(&after, &before, nothing));
     // Marking a tool deferred alone changes no identity.
@@ -138,7 +146,7 @@ fn dropped(edits: &[Edit]) -> Vec<(String, String)> {
 #[test]
 fn a_floor_drops_every_signed_part_through_its_entry_and_none_after() {
     let entries = transcript();
-    let drops = drop_edits(&entries, "u3", 5, &[]);
+    let drops = drop_edits(&entries, "u3", &[]);
     assert_eq!(
         dropped(&drops),
         [("a1".into(), "0".into()), ("a2".into(), "0".into())]
@@ -169,19 +177,15 @@ fn a_floor_drops_every_signed_part_through_its_entry_and_none_after() {
         ]
     );
     // The same entries and floor give the same drops every time.
-    assert_eq!(drops, drop_edits(&entries, "u3", 5, &[]));
+    assert_eq!(drops, drop_edits(&entries, "u3", &[]));
 }
 
 #[test]
-fn a_floor_whose_entry_is_gone_covers_the_entries_before_its_ordinal() {
+fn a_floor_whose_entry_the_entries_dont_hold_covers_nothing() {
     let entries = transcript();
-    // A revert took the floor's entry out; entries before its ordinal stay covered.
-    assert_eq!(
-        dropped(&drop_edits(&entries, "gone", 4, &[])),
-        [("a1".into(), "0".into())]
-    );
     // A window that starts after the floor's entry holds nothing it covers.
-    assert!(drop_edits(&entries[4..], "gone", 4, &[]).is_empty());
+    assert!(drop_edits(&entries[4..], "u3", &[]).is_empty());
+    assert!(drop_edits(&entries, "gone", &[]).is_empty());
 }
 
 #[test]
@@ -195,7 +199,7 @@ fn a_part_a_view_already_edits_is_left_to_that_edit() {
         },
     )];
     assert_eq!(
-        dropped(&drop_edits(&entries, "u3", 5, &view)),
+        dropped(&drop_edits(&entries, "u3", &view)),
         [("a2".into(), "0".into())]
     );
 }
@@ -206,7 +210,7 @@ fn the_entry_a_request_ends_on_keeps_its_only_part() {
     // request must still end on it (PR6), so its part stays.
     let mut entries = transcript();
     entries.push(Entry::new(7, "a4", Role::Assistant, 0, vec![thinking("0")]));
-    let drops = drop_edits(&entries, "a4", 7, &[]);
+    let drops = drop_edits(&entries, "a4", &[]);
     assert_eq!(
         dropped(&drops),
         [

@@ -447,6 +447,9 @@ impl Tx<'_> {
             crate::runner::store::retention_fence::activate(self.tx, self.session_ref)?;
         }
         let old = self.session::<Value>()?.unwrap_or(Value::Null);
+        // The signed floor names an entry the line holds, in the same write that takes its
+        // entry out (an undo, a revert).
+        crate::runner::signed_floor::settle(self, &old, &mut next)?;
         // A session first recorded by a build that stores replies on the digest of their
         // served form has nothing to reseal ([`Tx::reseal_replies`]); without this mark the
         // pass would read every one of its replies back from its host, which for a session
