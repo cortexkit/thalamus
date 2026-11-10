@@ -220,6 +220,9 @@ pub(crate) const TABLES: &[(&str, Treatment)] = {
         ("harness_runner_tool_call", SessionRef),
         ("harness_runner_yielded_call", SessionRef),
         ("harness_runner_signed_floor", SessionRef),
+        // The provider notices the session already took, so a moved session isn't told of
+        // a background command's completion a second time.
+        ("harness_runner_provider_notice_key", SessionRef),
         ("harness_runner_offered_tools", SessionRef),
         ("harness_runner_stop_all", SessionRef),
         ("harness_runner_payer_report", SessionRef),
