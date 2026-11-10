@@ -9,6 +9,7 @@ const CONTENT_TABLES: &[&str] = &[
     "harness_runner_call_dispatch",
     "harness_runner_tool_call",
     "harness_runner_yielded_call",
+    "harness_runner_signed_floor",
     "harness_runner_stop_all",
     "harness_runner_resync",
     "harness_runner_retired_source",

@@ -49,6 +49,7 @@ pub(crate) mod records;
 pub(crate) type DeliveredMessage = (String, Option<String>, Option<String>, bool, bool);
 pub(crate) mod session_parts;
 pub(crate) mod session_usage;
+pub(crate) mod signed_floor;
 pub(crate) mod stop_all_replies;
 pub(crate) mod tool_call_records;
 pub(crate) mod transcript;
@@ -447,9 +448,11 @@ impl Tx<'_> {
             crate::runner::store::retention_fence::activate(self.tx, self.session_ref)?;
         }
         let old = self.session::<Value>()?.unwrap_or(Value::Null);
-        // The signed floor names an entry the line holds, in the same write that takes its
-        // entry out (an undo, a revert).
-        crate::runner::signed_floor::settle(self, &old, &mut next)?;
+        // The signed floor names an entry the line holds, in the same write that moves the
+        // session to a line without its entry (a revert).
+        if let Some(lineage) = next["lineage"].as_str() {
+            crate::runner::signed_floor::settle(self, lineage)?;
+        }
         // A session first recorded by a build that stores replies on the digest of their
         // served form has nothing to reseal ([`Tx::reseal_replies`]); without this mark the
         // pass would read every one of its replies back from its host, which for a session
@@ -1010,6 +1013,7 @@ impl Store {
         handed_back_calls::enable(&store)?;
         stop_all_replies::enable(&store)?;
         forks::enable(&store)?;
+        signed_floor::enable(&store)?;
         let opened = Self {
             db: store,
             content,

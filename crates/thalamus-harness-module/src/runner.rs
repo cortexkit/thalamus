@@ -1446,13 +1446,6 @@ pub(crate) struct SessionRecord {
     /// session this module has always hosted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) imported_calls: Vec<call_identity::ImportedCalls>,
-    /// The session's signed floor (llm-runner §11.1.1, [`signed_floor`]): every request
-    /// leaves out the signed reasoning at or before it. Recorded in the write that installs
-    /// a changed tool set, or that records a switch to a model binding signed reasoning to
-    /// the prefix; never at a start or a deploy. Absent on every session without one, so a
-    /// build from before floors reads and writes the record as it always did.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) signed_floor: Option<signed_floor::Floor>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

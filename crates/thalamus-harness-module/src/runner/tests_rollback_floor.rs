@@ -1,47 +1,60 @@
-//! A session record carrying a signed floor, as this build stores it, read by a build from
-//! before floors existed. The record keeps the member only when it is set, so a rollback
-//! build meets it exactly on the sessions whose tools changed. This file uses only what
-//! that build has, so the same test runs against it: the floor must not make the record
-//! unreadable, which would leave the rollback serving no session.
+//! A store that a build keeping signed floors opened, read by a build from before floors:
+//! the floor's chain and table are ones it doesn't know, which it ignores, so it opens the
+//! store and serves the session. This file uses only what that build has, and creates the
+//! chain itself, so the same test runs against it.
 use super::*;
 use crate::runner::stand_in::{fixture, owner};
 
-/// The floor this build writes, by its stored form.
-const STORED_FLOOR: &str =
-    r#"{"through_mid":"m0002","through_ordinal":2,"tools_digest":"sha256:rollback-check"}"#;
+/// The signed floor's chain as the build that keeps floors applies it.
+const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
+    version: 1,
+    statements: "CREATE TABLE harness_runner_signed_floor (session_ref TEXT PRIMARY KEY, through_mid TEXT NOT NULL CHECK(length(through_mid)>0), through_ordinal INTEGER NOT NULL CHECK(through_ordinal>=0), tools_digest TEXT NOT NULL) WITHOUT ROWID;",
+}];
 
 #[tokio::test]
-async fn a_record_with_a_signed_floor_is_read_and_served() {
-    let f = fixture();
+async fn a_store_holding_a_signed_floor_is_opened_and_its_session_served() {
+    let mut f = fixture();
     let mut params = send("hello", "first");
     params["plan"] = worker_plan();
     f.call(&owner(), "session.send", params).await.unwrap();
     f.host.answer(&f.host.only(), "answer");
     let reference = owner().session_ref().unwrap();
     f.observe(&reference).await;
-    let changed = f
-        .store
+    f.store.migrate("runner_signed_floor", MIGRATIONS).unwrap();
+    f.store
         .with_conn(|conn| {
             conn.execute(
-                "UPDATE harness_runner_session SET record=json_set(record,'$.signed_floor',json(?2)) WHERE session_ref=?1",
-                rusqlite::params![reference, STORED_FLOOR],
+                "INSERT OR REPLACE INTO harness_runner_signed_floor VALUES (?1,'m0002',2,'sha256:rollback-check')",
+                [&reference],
             )
         })
         .unwrap();
-    assert_eq!(changed, 1);
+    // A start over that store.
+    f.restart();
     let session = f
         .runner
         .session(&reference)
-        .unwrap_or_else(|refusal| panic!("a record with a floor can't be read: {refusal:?}"))
+        .unwrap_or_else(|refusal| panic!("the session can't be read: {refusal:?}"))
         .expect("the session");
     assert_eq!(session.session, "s1");
-    // The session is served: its baseline reads, and a turn runs on it.
     let baseline = f
         .call(&owner(), "session.baseline", json!({}))
         .await
-        .unwrap_or_else(|refusal| panic!("a session with a floor isn't served: {refusal:?}"));
+        .unwrap_or_else(|refusal| panic!("the session isn't served: {refusal:?}"));
     assert!(baseline["baseline"].is_object(), "{baseline}");
     f.call(&owner(), "session.send", send("again", "second"))
         .await
-        .unwrap_or_else(|refusal| panic!("a session with a floor takes no send: {refusal:?}"));
+        .unwrap_or_else(|refusal| panic!("the session takes no send: {refusal:?}"));
+    // Its writes leave the floor where it was.
+    let kept: i64 = f
+        .store
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM harness_runner_signed_floor WHERE session_ref=?1",
+                [&reference],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(kept, 1);
 }

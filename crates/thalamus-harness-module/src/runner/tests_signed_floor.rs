@@ -169,22 +169,13 @@ async fn a_tool_change_records_a_floor_that_every_later_step_strips_across_a_res
     let first = thought(&f, Some(compacted_plan()), "first", "ONE").await;
     let before = step(&f).await;
     assert_eq!(dropped(&before, &first), Vec::<String>::new());
-    assert!(f
-        .runner
-        .session(&key())
-        .unwrap()
-        .unwrap()
-        .signed_floor
-        .is_none());
+    assert!(f.runner.stored_floor(&key()).is_none());
 
     // The plan takes `bash` away: the model's tools change.
     apply(&f, without_tool(compacted_plan(), "bash"), 1).await;
     let floor = f
         .runner
-        .session(&key())
-        .unwrap()
-        .unwrap()
-        .signed_floor
+        .stored_floor(&key())
         .expect("the tool change recorded no signed floor");
     assert_eq!(floor.through_mid, first);
     let after = step(&f).await;
@@ -203,11 +194,104 @@ async fn a_tool_change_records_a_floor_that_every_later_step_strips_across_a_res
     // A restart renders the same plan from what the store holds.
     f.restart();
     assert_eq!(
-        f.runner.session(&key()).unwrap().unwrap().signed_floor,
+        f.runner.stored_floor(&key()),
         Some(floor),
         "the floor didn't survive the restart"
     );
     assert_eq!(step(&f).await, later, "a restart renders other bytes");
+}
+
+/// A build from before floors writes the session record back as it read it, with only
+/// the members it knows: the floor, kept beside the record, stays, and still applies.
+#[tokio::test]
+async fn a_record_rewritten_by_a_build_without_floors_keeps_the_floor() {
+    let (f, _mc) = compacting(false);
+    let first = thought(&f, Some(compacted_plan()), "first", "ONE").await;
+    step(&f).await;
+    apply(&f, without_tool(compacted_plan(), "bash"), 1).await;
+    let floor = f.runner.stored_floor(&key()).expect("no floor");
+    // The older build's write: the whole record, with only the members it knows, none of
+    // which is the floor.
+    let mut record: Value = f
+        .runner
+        .store
+        .read(&key(), |tx| tx.session::<Value>())
+        .unwrap()
+        .unwrap();
+    let known: SessionRecord = serde_json::from_value(record.clone()).unwrap();
+    record = serde_json::to_value(&known).unwrap();
+    assert!(record.get("signed_floor").is_none());
+    let now = f.clock.load(Ordering::SeqCst);
+    f.runner
+        .store
+        .write(&key(), |tx| tx.put_session(&record, now))
+        .unwrap();
+    assert_eq!(f.runner.stored_floor(&key()), Some(floor));
+    assert_eq!(dropped(&step(&f).await, &first), ["0"]);
+}
+
+/// Put `definitions` in place of the session's tool definitions, as a build from before
+/// floors applies a plan change: the record changes, the floor beside it doesn't.
+fn change_tools_without_the_floor(f: &Fixture, definitions: Value) {
+    let now = f.clock.load(Ordering::SeqCst);
+    f.runner
+        .store
+        .write(&key(), |tx| {
+            let mut session: SessionRecord = tx.session()?.unwrap();
+            session.frozen.make_mut().insert(
+                crate::runner::session_change::HOST_TOOLS.into(),
+                definitions,
+            );
+            tx.put_session(&session, now)
+        })
+        .unwrap();
+}
+
+fn tool(name: &str, description: &str) -> Value {
+    json!({"name": name, "description": description, "input_schema": {"type": "object"}})
+}
+
+/// A tool change applied while a build without floors ran leaves the floor's tools
+/// digest behind the record's. The first step after this build starts sees that and
+/// moves the floor to the newest entry before the request; later steps, and a start
+/// whose digests match, move nothing.
+#[tokio::test]
+async fn a_tool_change_no_build_recorded_is_caught_before_the_next_request() {
+    let (mut f, _mc) = compacting(false);
+    let first = thought(&f, Some(compacted_plan()), "first", "ONE").await;
+    step(&f).await;
+    apply(&f, without_tool(compacted_plan(), "bash"), 1).await;
+    let floor = f.runner.stored_floor(&key()).expect("no floor");
+    assert_eq!(floor.through_mid, first);
+
+    // The rollback build runs a turn, then applies a tool change it keeps no floor for.
+    f.restart();
+    let second = thought(&f, None, "second", "TWO").await;
+    change_tools_without_the_floor(
+        &f,
+        json!([tool("read", "Read a file."), tool("list", "List a folder.")]),
+    );
+    assert_eq!(f.runner.stored_floor(&key()), Some(floor.clone()));
+
+    // This build again: its first step catches the change before the request.
+    f.restart();
+    let plan = step(&f).await;
+    let caught = f.runner.stored_floor(&key()).expect("the floor went");
+    assert_eq!(
+        caught.through_mid, second,
+        "the missed change moved no floor"
+    );
+    assert_ne!(caught.tools_digest, floor.tools_digest);
+    assert_eq!(dropped(&plan, &first), ["0"]);
+    assert_eq!(dropped(&plan, &second), ["0"]);
+
+    // A restart whose digests match moves nothing, and renders the same plan.
+    let third = thought(&f, None, "third", "THREE").await;
+    let before = step(&f).await;
+    f.restart();
+    assert_eq!(step(&f).await, before);
+    assert_eq!(f.runner.stored_floor(&key()), Some(caught));
+    assert_eq!(dropped(&before, &third), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -221,10 +305,7 @@ async fn a_change_that_keeps_the_tools_records_no_floor() {
         .unwrap()
         .truncate(1);
     apply(&f, plan, 1).await;
-    assert_eq!(
-        f.runner.session(&key()).unwrap().unwrap().signed_floor,
-        None
-    );
+    assert_eq!(f.runner.stored_floor(&key()), None);
 }
 
 #[tokio::test]
@@ -419,7 +500,7 @@ async fn an_undo_past_the_floor_moves_it_to_the_newest_entry_left() {
     let second = thought(&f, None, "second", "TWO").await;
     step(&f).await;
     apply(&f, without_tool(compacted_plan(), "bash"), 1).await;
-    let floor = f.runner.session(&key()).unwrap().unwrap().signed_floor;
+    let floor = f.runner.stored_floor(&key());
     assert_eq!(floor.map(|floor| floor.through_mid), Some(second.clone()));
 
     // A person undoes the second answer on the host.
@@ -453,10 +534,7 @@ async fn an_undo_past_the_floor_moves_it_to_the_newest_entry_left() {
     assert_eq!(undone, Undo::Cut);
     let floor = f
         .runner
-        .session(&key())
-        .unwrap()
-        .unwrap()
-        .signed_floor
+        .stored_floor(&key())
         .expect("the undo cleared the floor");
     assert_eq!(floor.through_mid, first);
 

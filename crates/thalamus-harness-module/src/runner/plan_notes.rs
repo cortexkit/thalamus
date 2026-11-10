@@ -424,13 +424,13 @@ impl Runner {
         if session.change != before {
             let digest = super::signed_floor::offered_tools(&session).digest();
             let floored = self.store.write(session_ref, |tx| {
-                let floored = switched && super::signed_floor::record(tx, &mut session, digest)?;
+                let floored = switched && super::signed_floor::record(tx, &session, digest)?;
                 tx.put_session(&session, now)?;
-                Ok(floored)
+                Ok(floored.then(|| tx.signed_floor()).transpose()?.flatten())
             })?;
-            if floored {
+            if let Some(floor) = floored {
                 tracing::info!(target: "runner", session = %session_ref, ?previous, ?route,
-                    through = ?session.signed_floor.as_ref().map(|floor| &floor.through_mid),
+                    through = %floor.through_mid,
                     "a run went to another model that binds signed reasoning; signed reasoning before it is left out from now on");
             }
         }

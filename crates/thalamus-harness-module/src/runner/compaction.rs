@@ -119,6 +119,14 @@ impl Runner {
                     .and_then(|run| run.model))
             })
             .map_err(|error| unavailable(format!("the session's runs are unreadable: {error}")))?;
+        // The floor the session's views are checked under and Setup names; a step reads it
+        // again with its catch-up ([`Runner::render_floor`]).
+        let signed_floor = self
+            .store
+            .read(&reference, |tx| tx.signed_floor())
+            .map_err(|error| {
+                unavailable(format!("the session's signed floor is unreadable: {error}"))
+            })?;
         let model = running
             .map(|run| crate::management::OpenModel {
                 provider: run.provider,
@@ -155,7 +163,7 @@ impl Runner {
             fills: Default::default(),
             detects_cache_expiry,
             child_harness: child_harness(&session.harness).map(str::to_owned),
-            signed_floor: session.signed_floor.clone(),
+            signed_floor,
         }))
     }
 

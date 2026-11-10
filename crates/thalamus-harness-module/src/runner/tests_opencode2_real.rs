@@ -12798,3 +12798,214 @@ async fn real_opencode2_the_vault_accessor_plugin_changes_no_model_request() {
 // Sessions whose compaction provider has no view for the request a step would send.
 #[path = "tests_compaction_moved.rs"]
 mod compaction_moved;
+
+/// The signed floor (llm-runner §11.1.1) on real OpenCode 2.2.3, to Claude Opus 5.5 over
+/// Anthropic Messages, whose signed reasoning the stand-in writes with a marker in its
+/// text and signature (`THINK_SIGNED:<marker>`). A plan change that removes a tool leaves
+/// the signed reasoning from before it out of the first request offering the new tools,
+/// and of every later one; reasoning written after the change is kept; a module restart
+/// sends the same history bytes. `view`: the session has a compaction provider, which
+/// applies a view editing before the floor after the change (accepted: the floor covers
+/// the signed part it would otherwise break); without it, the plugin strips through the
+/// rides-only plan.
+async fn signed_floor_on_opencode2(view: bool) {
+    use cortexkit_role_compaction::view::{Edit, EditOp, View};
+    let label = if view {
+        "real-opencode2-floor-view"
+    } else {
+        "real-opencode2-floor"
+    };
+    let mc = view.then(|| Arc::new(super::test_providers::Mc::default()));
+    let mut rig = Rig::start_full(label, mc, Default::default(), true, None).await;
+    let binding = rig.binding("ses_signedfloor");
+    let claude = json!({"provider": "claude", "model": "claude-opus-5-5"});
+    let mut first_plan = plan(&["aft", "prefrontal-core"]);
+    if view {
+        first_plan["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    }
+    let turn = |prompt: &str, send_id: &str| json!({"prompt": prompt, "send_id": send_id});
+    let mut first = turn("THINK_SIGNED:FLOORONE First turn.", "first");
+    first["model"] = claude.clone();
+    first["plan"] = first_plan.clone();
+    assert_eq!(rig.turn(&binding, first).await["state"], "completed");
+    assert_eq!(
+        rig.turn(&binding, turn("Second turn.", "second")).await["state"],
+        "completed"
+    );
+    let carrying = |rig: &Rig, marker: &str| -> Vec<Value> {
+        claude_requests(rig)
+            .into_iter()
+            .filter(|request| request["messages"].to_string().contains(marker))
+            .collect()
+    };
+    let before = carrying(&rig, "Second turn.").remove(0);
+    assert!(before.to_string().contains("SIG_FLOORONE"), "{before}");
+    assert!(before.to_string().contains("Thought FLOORONE"), "{before}");
+
+    // A reorder of the plan's tool items alone (its composition must stay as it is): the
+    // model's tool set stays, so no floor.
+    let mut reordered = first_plan.clone();
+    reordered["tool_items"] = reordered_items(&reordered);
+    let reply = rig
+        .call(
+            &binding,
+            "session.refresh",
+            json!({"plan": reordered, "policy": "immediately", "generation": 1}),
+        )
+        .await;
+    assert_eq!(reply["accepted_generation"], 1, "{reply}");
+    assert_eq!(
+        rig.turn(&binding, turn("Reordered turn.", "reordered"))
+            .await["state"],
+        "completed"
+    );
+    let kept = carrying(&rig, "Reordered turn.").remove(0);
+    let reference = binding.session_ref().unwrap();
+    assert_eq!(
+        rig.runner
+            .session(&reference)
+            .unwrap()
+            .unwrap()
+            .baseline
+            .applied_generation,
+        1
+    );
+    assert!(
+        rig.runner.stored_floor(&reference).is_none(),
+        "a reorder alone recorded a floor"
+    );
+    assert!(
+        kept.to_string().contains("SIG_FLOORONE"),
+        "a reorder stripped: {kept}"
+    );
+    assert_eq!(claude_tools(&kept), claude_tools(&before));
+
+    // The plan takes `bash` away.
+    let mut changed = without_tool(first_plan.clone(), "bash");
+    changed["tool_items"] = reordered_items(&changed);
+    let reply = rig
+        .call(
+            &binding,
+            "session.refresh",
+            json!({"plan": changed, "policy": "immediately", "generation": 2}),
+        )
+        .await;
+    assert_eq!(reply["accepted_generation"], 2, "{reply}");
+    assert_eq!(
+        rig.turn(&binding, turn("Third turn.", "third")).await["state"],
+        "completed"
+    );
+    let after = carrying(&rig, "Third turn.").remove(0);
+    assert!(
+        !claude_tools(&after).contains(&"bash".to_owned()),
+        "{after}"
+    );
+    for retired in ["SIG_FLOORONE", "Thought FLOORONE"] {
+        assert!(
+            !after.to_string().contains(retired),
+            "the first request with the new tools carries {retired}: {after}"
+        );
+    }
+    assert!(
+        after.to_string().contains("Said FLOORONE"),
+        "the answer's text went too: {after}"
+    );
+    let floor = rig
+        .runner
+        .stored_floor(&reference)
+        .expect("the tool change recorded no floor");
+
+    if view {
+        // A view leaving out the first prompt edits before the floor's signed part.
+        let mut provider = binding.clone();
+        provider.role_versions = Some(std::collections::BTreeMap::from([(
+            "compaction-runner".to_owned(),
+            "v1".to_owned(),
+        )]));
+        provider.principal = Some(subc_protocol::Principal::Reserved {
+            module_id: "magic-context".into(),
+        });
+        let page = rig
+            .call(
+                &provider,
+                "session.entries",
+                json!({"select": {"by": "after"}, "detail": "full"}),
+            )
+            .await;
+        let prompt = page["entries"][0]["mid"].as_str().unwrap().to_owned();
+        let edit = Edit::new(
+            1,
+            EditOp::Drop {
+                mid: prompt,
+                part: None,
+            },
+        );
+        let accepted = rig
+            .call(
+                &provider,
+                "session.apply_view",
+                json!({"view": View::seal(1, vec![edit])}),
+            )
+            .await;
+        assert_eq!(accepted["answer"], "accepted", "{accepted}");
+    }
+
+    // Reasoning written after the change is kept; the floor's stays out.
+    assert_eq!(
+        rig.turn(
+            &binding,
+            turn("THINK_SIGNED:FLOORTWO Fourth turn.", "fourth")
+        )
+        .await["state"],
+        "completed"
+    );
+    assert_eq!(
+        rig.turn(&binding, turn("Fifth turn.", "fifth")).await["state"],
+        "completed"
+    );
+    let fifth = carrying(&rig, "Fifth turn.").remove(0);
+    assert!(fifth.to_string().contains("SIG_FLOORTWO"), "{fifth}");
+    assert!(!fifth.to_string().contains("SIG_FLOORONE"), "{fifth}");
+    if view {
+        assert!(
+            !fifth.to_string().contains("First turn."),
+            "the view didn't apply: {fifth}"
+        );
+    }
+
+    // A restart renders the same history bytes, under the same floor.
+    rig.restart().await;
+    assert_eq!(rig.runner.stored_floor(&reference), Some(floor));
+    assert_eq!(
+        rig.turn(&binding, turn("Sixth turn.", "sixth")).await["state"],
+        "completed"
+    );
+    let sixth = carrying(&rig, "Sixth turn.").remove(0);
+    let shared = fifth["messages"].as_array().unwrap().len() - 1;
+    assert_eq!(
+        sixth["messages"].as_array().unwrap()[..shared],
+        fifth["messages"].as_array().unwrap()[..shared],
+        "the history before the restart renders other bytes"
+    );
+    assert!(!sixth.to_string().contains("SIG_FLOORONE"), "{sixth}");
+    rig.running.shutdown().await;
+}
+
+/// `plan`'s tool items in reverse order, as the reorder above left them.
+fn reordered_items(plan: &Value) -> Value {
+    let mut items = plan["tool_items"].clone();
+    items.as_array_mut().unwrap().reverse();
+    items
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_tool_change_strips_earlier_signed_reasoning() {
+    signed_floor_on_opencode2(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_tool_change_strips_earlier_signed_reasoning_under_a_view() {
+    signed_floor_on_opencode2(true).await;
+}

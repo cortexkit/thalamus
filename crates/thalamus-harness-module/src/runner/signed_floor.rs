@@ -28,7 +28,6 @@ use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_compaction::rules::{ProviderRules, SignedParts};
 use cortexkit_role_compaction::view::{Edit, EditOp};
 use cortexkit_role_tool_provider::catalog::composition_digest;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 /// The code a model step is refused with when what the session's signed floor leaves out
@@ -36,16 +35,21 @@ use serde_json::{json, Value};
 /// rejects.
 pub const SIGNED_FLOOR_UNAVAILABLE: &str = "signed_floor_unavailable";
 
-/// A session's signed floor, as its record keeps it. It only moves forward: a later floor
-/// replaces an earlier one. A session without one renders exactly as it did before floors
-/// existed.
+/// A session's signed floor, as the store keeps it beside the session record
+/// ([`super::store::signed_floor`]). It only moves forward: a later floor replaces an
+/// earlier one. A session without one renders exactly as it did before floors existed.
+///
+/// It is kept in a table of its own, not in the session record, so a build from before
+/// floors, which rewrites session records with only the members it knows, never drops it:
+/// a rollback and a roll-forward keep it. A tool change applied while such a build ran is
+/// caught by the tools digest kept beside it ([`super::Runner::render_floor`]).
 ///
 /// The floor names the session's newest assistant entry when it was recorded. Signed
 /// reasoning is only ever in assistant entries, so that covers exactly the signed parts
 /// the newest entry would, and it names an entry every host's mapping holds: a trailing
 /// control row (OpenCode 2's idle and compaction rows) is no entry the strip or the
 /// compaction provider sees.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Floor {
     /// The stable id of the entry the floor goes through. Signed parts in it and in every
     /// entry before it on the active path are left out of every request; a mid the path
@@ -135,79 +139,68 @@ pub(crate) fn change_moves(
 /// to leave out, and records nothing. Answers whether it recorded one.
 pub(crate) fn record(
     tx: &super::store::Tx<'_>,
-    session: &mut super::SessionRecord,
+    session: &super::SessionRecord,
     tools_digest: String,
 ) -> rusqlite::Result<bool> {
     let Some((through_mid, through_ordinal)) = tx.newest_assistant_entry(&session.lineage, None)?
     else {
         return Ok(false);
     };
-    session.signed_floor = Some(Floor {
+    tx.put_signed_floor(&Floor {
         through_mid,
         through_ordinal,
         tools_digest,
-    });
+    })?;
     Ok(true)
 }
 
-/// Keep the signed floor of `next`, a session record about to be written over `old`, the
-/// record the store holds, naming an entry its line holds ([`Floor`]):
+/// Keep the digest stored beside the session's floor, when it has one, that of the tools
+/// in effect, `tools_digest`, in `tx`, a write that applies a change of them which moves no
+/// floor (a model that doesn't bind signed reasoning, say). Only a tool change no build
+/// recorded then leaves the two apart ([`super::Runner::render_floor`]).
+pub(crate) fn keep_digest(tx: &super::store::Tx<'_>, tools_digest: String) -> rusqlite::Result<()> {
+    match tx.signed_floor()? {
+        Some(floor) if floor.tools_digest != tools_digest => tx.put_signed_floor(&Floor {
+            tools_digest,
+            ..floor
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Keep the session's floor naming an entry `lineage`, the session's history line after
+/// this write, holds ([`Floor`]):
 /// - When the floor's entry is on the line, nothing changes.
-/// - When the write moves a floor the store holds on this line back to one the line no
-///   longer holds, the writer read the record before the floor moved: the stored floor
-///   stays.
 /// - When the line holds entries but not the floor's (an undo or a revert took it out in
 ///   this write), the floor moves to the newest assistant entry left at or before its
 ///   ordinal: every entry left there was covered already, so what the floor covers
 ///   doesn't change. With none left, nothing signed remains to strip, and the floor goes.
 /// - A line that holds no entry yet is left as it is: its entries are still to come.
-pub(crate) fn settle(
-    tx: &super::store::Tx<'_>,
-    old: &Value,
-    next: &mut Value,
-) -> rusqlite::Result<()> {
-    let Ok(floor) = serde_json::from_value::<Floor>(next["signed_floor"].clone()) else {
+pub(crate) fn settle(tx: &super::store::Tx<'_>, lineage: &str) -> rusqlite::Result<()> {
+    let Some(floor) = tx.signed_floor()? else {
         return Ok(());
     };
-    let Some(lineage) = next["lineage"].as_str().map(str::to_owned) else {
-        return Ok(());
-    };
-    let on_line =
-        |mid: &str| -> rusqlite::Result<bool> { Ok(tx.entry_ordinal(&lineage, mid)?.is_some()) };
-    if on_line(&floor.through_mid)? {
+    if tx.entry_ordinal(lineage, &floor.through_mid)?.is_some()
+        || !tx.line_holds_entries(lineage)?
+    {
         return Ok(());
     }
-    if old["lineage"].as_str() == Some(lineage.as_str()) {
-        if let Ok(stored) = serde_json::from_value::<Floor>(old["signed_floor"].clone()) {
-            if on_line(&stored.through_mid)? {
-                next["signed_floor"] = old["signed_floor"].clone();
-                return Ok(());
-            }
-        }
-    }
-    if !tx.line_holds_entries(&lineage)? {
-        return Ok(());
-    }
-    match tx.newest_assistant_entry(&lineage, Some(floor.through_ordinal))? {
+    match tx.newest_assistant_entry(lineage, Some(floor.through_ordinal))? {
         Some((through_mid, through_ordinal)) => {
             tracing::info!(target: "runner", from = %floor.through_mid, to = %through_mid,
                 "the signed floor's entry left the history; the floor now names the newest entry left before it");
-            next["signed_floor"] = serde_json::to_value(Floor {
+            tx.put_signed_floor(&Floor {
                 through_mid,
                 through_ordinal,
                 ..floor
             })
-            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         }
         None => {
             tracing::info!(target: "runner", from = %floor.through_mid,
                 "the signed floor's entry left the history with every entry before it; the floor goes");
-            if let Some(record) = next.as_object_mut() {
-                record.remove("signed_floor");
-            }
+            tx.clear_signed_floor()
         }
     }
-    Ok(())
 }
 
 /// The floor as the view library's checks take it (`rules::Floor`): through the floor's
@@ -437,40 +430,87 @@ struct DropsKey {
 }
 
 /// The parts each session's floor leaves out of a request rendered without a view, by
-/// session, kept with what they were read from ([`DropsKey`]). A restart starts empty and
-/// reads them again, the same: they depend only on the floor and the entries it covers.
+/// session, kept with what they were read from ([`DropsKey`]), and the sessions whose
+/// floor this module start has checked against their tools ([`super::Runner::render_floor`]).
+/// A restart starts empty and reads both again: the parts depend only on the floor and the
+/// entries it covers.
 #[derive(Default)]
-pub(crate) struct FloorDrops(std::sync::Mutex<BTreeMap<String, (DropsKey, FloorDropMap)>>);
+pub(crate) struct FloorDrops {
+    drops: std::sync::Mutex<BTreeMap<String, (DropsKey, FloorDropMap)>>,
+    checked: std::sync::Mutex<BTreeSet<String>>,
+}
 
 /// By message id, the part ids a request leaves out (the host plan's `drop` form).
 pub(crate) type FloorDropMap = std::sync::Arc<BTreeMap<String, Vec<String>>>;
 
 impl super::Runner {
-    /// The signed floor a request of `session` renders under: the one its record holds,
-    /// or, for a run's first request offered a pending change for install (`offered`:
-    /// OpenCode 2's plugin confirms an install only once it has rendered that request),
-    /// the floor the change records at the session's newest entry when the host confirms
-    /// it ([`super::session_change`]'s `commit_change`), so the first request carrying the
-    /// new tools already leaves out what that floor will cover.
+    /// The signed floor a request of `session` renders under: the one the store holds, or,
+    /// for a run's first request offered a pending change for install (`offered`: OpenCode
+    /// 2's plugin confirms an install only once it has rendered that request), the floor
+    /// the change records at the session's newest entry when the host confirms it
+    /// ([`super::session_change`]'s `commit_change`), so the first request carrying the new
+    /// tools already leaves out what that floor will cover.
+    ///
+    /// The first time this module start renders the session, a floor whose tools digest is
+    /// not that of the tools in effect missed a tool change: a build from before floors
+    /// applied it, and kept the session record but not the floor up to date. The floor
+    /// then moves to the session's newest entry, in one write, before the request.
+    /// Otherwise nothing moves, so a deploy costs no session its cache.
     pub(crate) fn render_floor(
         &self,
         session_ref: &str,
         session: &super::SessionRecord,
         offered: Option<u64>,
     ) -> Result<Option<Floor>, super::Refusal> {
+        let first = !self
+            .floor_drops
+            .checked
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(session_ref);
+        let stored = if first {
+            let digest = offered_tools(session).digest();
+            let bound = binds(session_model(session).as_deref());
+            let (floor, caught) = self.store.write(session_ref, |tx| {
+                let Some(floor) = tx.signed_floor()? else {
+                    return Ok((None, false));
+                };
+                if floor.tools_digest == digest {
+                    return Ok((Some(floor), false));
+                }
+                if !bound || !record(tx, session, digest.clone())? {
+                    keep_digest(tx, digest.clone())?;
+                    return Ok((tx.signed_floor()?, false));
+                }
+                Ok((tx.signed_floor()?, true))
+            })?;
+            if caught {
+                tracing::info!(target: "runner", session = %session_ref,
+                    through = ?floor.as_ref().map(|floor| &floor.through_mid),
+                    "the session's tools changed while a build that keeps no signed floor ran; signed reasoning before now is left out from now on");
+            }
+            self.floor_drops
+                .checked
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(session_ref.to_owned());
+            floor
+        } else {
+            self.store.snapshot(session_ref, |tx| tx.signed_floor())?
+        };
         let pending = session
             .change
             .pending
             .as_ref()
             .filter(|pending| offered.is_some() && Some(pending.generation) == offered);
         let Some(pending) = pending.filter(|pending| change_moves(session, pending)) else {
-            return Ok(session.signed_floor.clone());
+            return Ok(stored);
         };
         let newest = self.store.snapshot(session_ref, |tx| {
             tx.newest_assistant_entry(&session.lineage, None)
         })?;
         let Some((through_mid, through_ordinal)) = newest else {
-            return Ok(session.signed_floor.clone());
+            return Ok(stored);
         };
         let tools = match (&pending.tool_definitions, session.launch.no_tools) {
             (Some(definitions), false) => ToolSet::of_plan(definitions),
@@ -481,6 +521,14 @@ impl super::Runner {
             through_ordinal,
             tools_digest: tools.digest(),
         }))
+    }
+
+    /// The session's signed floor as the store holds it, for tests.
+    #[cfg(test)]
+    pub(crate) fn stored_floor(&self, session_ref: &str) -> Option<Floor> {
+        self.store
+            .snapshot(session_ref, |tx| tx.signed_floor())
+            .unwrap()
     }
 
     /// What the session's signed floor leaves out of a request its host renders from its
@@ -512,7 +560,7 @@ impl super::Runner {
         };
         if let Some((kept, drops)) = self
             .floor_drops
-            .0
+            .drops
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(session_ref)
@@ -528,7 +576,7 @@ impl super::Runner {
         let drops = drop_edits(&entries, &key.floor.through_mid, &[]);
         let drops: FloorDropMap = std::sync::Arc::new(drop_map(&drops));
         self.floor_drops
-            .0
+            .drops
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(session_ref.to_owned(), (key, drops.clone()));

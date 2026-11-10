@@ -1050,8 +1050,7 @@ impl Runner {
         session.change.pending_since_ms = None;
         session.change.ride_due |= surface_changed;
         let now = self.now();
-        let floor_digest =
-            moves_floor.then(|| super::signed_floor::offered_tools(&session).digest());
+        let tools_digest = super::signed_floor::offered_tools(&session).digest();
         let floored = self.store.write(session_ref, |tx| {
             if drop_prefix {
                 tx.drop_system_prefix()?;
@@ -1060,21 +1059,23 @@ impl Runner {
                 tx.unmark_replies_resealed()?;
             }
             // The floor goes in this same write, so no request ever carries the new tools
-            // without it.
-            let floored = match floor_digest {
-                Some(digest) => super::signed_floor::record(tx, &mut session, digest)?,
-                None => false,
-            };
+            // without it. A change that moves none keeps the floor's digest that of the
+            // tools in effect.
+            let floored =
+                moves_floor && super::signed_floor::record(tx, &session, tools_digest.clone())?;
+            if !floored {
+                super::signed_floor::keep_digest(tx, tools_digest.clone())?;
+            }
             tx.put_session(&session, now)?;
             tx.event(
                 json!({"event": "plan_applied", "generation": pending.generation,
                 "restarted": restarted, "reason": reason, "run_id": run_id}),
             );
-            Ok(floored)
+            Ok(floored.then(|| tx.signed_floor()).transpose()?.flatten())
         })?;
-        if floored {
+        if let Some(floor) = floored {
             tracing::info!(target: "runner", session = %session_ref, generation = pending.generation,
-                through = ?session.signed_floor.as_ref().map(|floor| &floor.through_mid),
+                through = %floor.through_mid,
                 "a plan change changed the model's tools; signed reasoning before it is left out from now on");
         }
         // Whether the session's replies are served cleaned is remembered per session;

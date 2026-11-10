@@ -336,22 +336,17 @@ impl Tx<'_> {
         self.reproject_runs(lineage, runs.iter().copied())?;
         self.move_catalog_back(&catalog, keep_end, &removed, !runs.is_empty())?;
         // A tool result's carrier that is gone carries nothing more: new results can
-        // carry the sends still waiting. A signed floor whose entry is gone moves to the
-        // newest entry left before it, as the record is written (`signed_floor::settle`).
-        let carrier_gone = session
+        // carry the sends still waiting.
+        if session
             .tool_result_step
             .as_deref()
-            .is_some_and(|mid| mids.contains(&mid));
-        let floor_gone = session
-            .signed_floor
-            .as_ref()
-            .is_some_and(|floor| mids.contains(&floor.through_mid.as_str()));
-        if carrier_gone {
+            .is_some_and(|mid| mids.contains(&mid))
+        {
             session.tool_result_step = None;
-        }
-        if carrier_gone || floor_gone {
             self.put_session(&session, now)?;
         }
+        // A signed floor whose entry is gone moves to the newest entry left before it.
+        crate::runner::signed_floor::settle(self, lineage)?;
         self.raise_history_version(now)?;
         // The line's boundary in the event log: a subscription `from: "start"` begins
         // here, so no event of a removed message replays to it, and a cursor from before

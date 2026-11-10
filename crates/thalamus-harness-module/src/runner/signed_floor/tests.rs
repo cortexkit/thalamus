@@ -238,17 +238,11 @@ fn only_bound_models_record_or_strip() {
 }
 
 #[test]
-fn a_record_from_before_floors_and_one_with_a_floor_both_decode() {
+fn the_contract_names_the_floor_by_its_entry_id() {
     let floor = Floor {
         through_mid: "u3".into(),
         through_ordinal: 5,
         tools_digest: "sha256:x".into(),
     };
-    let value = serde_json::to_value(&floor).unwrap();
-    assert_eq!(
-        value,
-        json!({"through_mid": "u3", "through_ordinal": 5, "tools_digest": "sha256:x"})
-    );
-    assert_eq!(serde_json::from_value::<Floor>(value).unwrap(), floor);
     assert_eq!(floor.contract().through, "u3");
 }
