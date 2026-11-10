@@ -47,6 +47,8 @@ pub(super) struct Rig {
 /// behind it.
 struct RigVault {
     relay: crate::vault_relay::Relay,
+    /// The stand-in vault behind the relay, which a relay started again serves from too.
+    vault: Arc<crate::vault_relay::stand_in::StandIn>,
     /// Whether the server loads the vault accessor plugin, as the module's servers do while
     /// the relay is on. Without it the server lists its plugins as before there was one.
     accessor: bool,
@@ -313,13 +315,14 @@ impl Rig {
             .insert("prefrontal-core".into(), "Frozen OpenCode 2 system".into());
         let pushes = Arc::new(Pushes::default());
         let generation = store.epoch().max(1);
-        let vault = vault.map(|accessor| RigVault {
-            relay: crate::vault_relay::Relay::start(
-                &root,
-                crate::vault_relay::stand_in::StandIn::new(),
-            )
-            .expect("the vault relay started"),
-            accessor,
+        let vault = vault.map(|accessor| {
+            let vault = crate::vault_relay::stand_in::StandIn::new();
+            RigVault {
+                relay: crate::vault_relay::Relay::start(&root, vault.clone())
+                    .expect("the vault relay started"),
+                vault,
+                accessor,
+            }
         });
         let (runner, running, watcher) = Self::open(
             &store,
@@ -482,8 +485,9 @@ impl Rig {
 
     /// The module stops keeping its hosts and starts again as a new process would: this
     /// instance lets the server go, everything it holds is dropped, including the store and
-    /// its lease, and a new runner and host come up over the store opened again from its file
-    /// and the same data folder, attaching to the server's holder at the new lease's epoch.
+    /// its lease and the vault relay if the rig has one, and a new runner and host come up
+    /// over the store opened again from its file and the same data folder, with a relay
+    /// started again there, attaching to the server's holder at the new lease's epoch.
     /// Nothing of the old instance's memory carries over. Answers the new rig and what
     /// reaching the server answered at the start.
     async fn reopened(
@@ -534,6 +538,17 @@ impl Rig {
         pushes.0.lock().unwrap().clear();
         crate::native_tools::end_late_feeds(&ledger);
         drop((runner, running, ledger));
+        // The vault relay goes with the old instance, and its plugins lose their connections.
+        let vault = vault.map(
+            |RigVault {
+                 relay,
+                 vault,
+                 accessor,
+             }| {
+                drop(relay);
+                (vault, accessor)
+            },
+        );
         // The store's lease is the old instance's until the last of its handles is gone.
         let old = Arc::downgrade(&store);
         drop(store);
@@ -551,7 +566,21 @@ impl Rig {
         }
         tokio::time::sleep(gap).await;
         while_away(port);
-        let (store, ledger) = crate::tests::open(&root.join("store.db"));
+        // The old instance's store may still be closing; its lease goes last.
+        let path = root.join("store.db");
+        let (store, ledger) = tokio::task::spawn_blocking(move || {
+            crate::tests::open_once_let_go(&path, std::time::Duration::from_secs(30))
+        })
+        .await
+        .unwrap();
+        // The new instance opens its relay over the same folder and stand-in vault: its token
+        // is the old one while the server's holder may still run.
+        let vault = vault.map(|(vault, accessor)| RigVault {
+            relay: crate::vault_relay::Relay::start(&root, vault.clone())
+                .expect("the vault relay started again"),
+            vault,
+            accessor,
+        });
         let generation = store.epoch().max(generation + 1);
         let (runner, running, watcher) = Self::open(
             &store,
@@ -14478,6 +14507,141 @@ async fn real_opencode2_billing_reports_match_their_stored_rows_in_the_payer_sto
     rig.running.shutdown().await;
 }
 
+/// A rig whose server reaches the vault through the relay and loads a stand-in auth plugin
+/// running the relay's across-restarts probe ([`crate::vault_relay::real_tests::ACROSS_RESTARTS`])
+/// once, its report and asks in `files`. Answers the rig and the probe's report and ask
+/// paths once the probe's watches are open, it has read its credential once, and it has
+/// seen the first watch notice.
+async fn vault_probe_rig(
+    label: &str,
+    files: &std::path::Path,
+) -> (Rig, std::path::PathBuf, std::path::PathBuf) {
+    use crate::vault_relay::{real_tests, stand_in::NOTICES, vault::Service};
+    let report = files.join("vault.json");
+    let ask = files.join("ask");
+    let plugin = files.join("stand-in-auth");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("package.json"),
+        r#"{"name": "vault-restart-stand-in-auth", "private": true, "type": "module", "main": "./index.mjs"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        plugin.join("index.mjs"),
+        [
+            r#"import { existsSync, writeFileSync } from "node:fs";"#,
+            real_tests::ACROSS_RESTARTS,
+            r#"let started = false;
+export default {
+  id: "vault-restart-stand-in-auth",
+  async setup() {
+    if (started) return;
+    started = true;
+    void vaultAcrossRestarts(process.env.VAULT_RESTART_REPORT, process.env.VAULT_RESTART_ASK);
+  },
+};
+"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    let hosts = crate::opencode2::Hosts {
+        plugins: vec![plugin],
+        env: [
+            (
+                "VAULT_RESTART_REPORT".to_owned(),
+                report.to_string_lossy().into_owned(),
+            ),
+            (
+                "VAULT_RESTART_ASK".to_owned(),
+                ask.to_string_lossy().into_owned(),
+            ),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let rig = Rig::start_full(label, None, hosts, false, Some(true)).await;
+    let vault = rig.vault.as_ref().unwrap().vault.clone();
+    real_tests::watches_open(&vault, 60).await;
+    real_tests::ask_read(&ask, 0);
+    real_tests::reported(&report, 60, "the first read", |seen| {
+        seen["reads"] == json!([42])
+    })
+    .await;
+    vault.notify(Service::Claustrum, NOTICES[0]);
+    real_tests::reported(&report, 30, "the first notice", |seen| {
+        seen["notices"] == json!([1])
+    })
+    .await;
+    (rig, report, ask)
+}
+
+/// The vault through the relay across a module restart, in the shared server: the server
+/// keeps running under its holder, and its auth plugin keeps the vault client it took
+/// before the restart. The new instance's relay takes the token kept in
+/// `<data>/vault-relay/`, since the server's holder isn't proven gone. A read asked while
+/// the relay is away waits, reconnects to the same socket with the same token, and
+/// succeeds. The plugin's watches open before the restart keep delivering after it:
+/// neither ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_the_vault_accessor_reads_and_watches_across_a_module_restart() {
+    use crate::vault_relay::{real_tests, stand_in::NOTICES, vault::Service};
+    let files = tempfile::tempdir().unwrap();
+    // A short label: the relay's socket path lives under it.
+    let (rig, report, ask) = vault_probe_rig("v15r", files.path()).await;
+    let pid = rig.running.server_pid().await.expect("a running server");
+    let token = rig.vault.as_ref().unwrap().relay.launch().token;
+    assert_eq!(
+        std::fs::read_to_string(rig.root.join("vault-relay/token")).unwrap(),
+        token,
+        "the relay's token isn't the one kept"
+    );
+    let asked = ask.clone();
+    let (rig, reached) = rig
+        .reopened_after(None, std::time::Duration::from_secs(1), move |_| {
+            // A read asked while the relay is away.
+            real_tests::ask_read(&asked, 1);
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        })
+        .await;
+    reached.unwrap_or_else(|error| panic!("the held server wasn't adopted: {error}"));
+    let vault = rig.vault.as_ref().unwrap();
+    assert_eq!(
+        vault.relay.launch().token,
+        token,
+        "the restart made a new relay token"
+    );
+    assert_eq!(
+        rig.running.server_pid().await,
+        Some(pid),
+        "a second server started"
+    );
+    // The probe's reads go on from the same client: the second is the one asked while
+    // the relay was away.
+    let seen = real_tests::reported(
+        &report,
+        90,
+        "the read asked while the relay was away",
+        |seen| seen["reads"].as_array().unwrap().len() == 2,
+    )
+    .await;
+    assert_eq!(seen["reads"], json!([42, 42]), "{seen}");
+    real_tests::watches_open(&vault.vault, 30).await;
+    vault.vault.notify(Service::Claustrum, NOTICES[1]);
+    let seen = real_tests::reported(&report, 30, "the notice sent after the restart", |seen| {
+        seen["notices"].as_array().unwrap().len() == 2
+    })
+    .await;
+    assert_eq!(seen["notices"], json!([1, 2]), "{seen}");
+    assert_eq!(
+        (&seen["scoped"], &seen["usage"]),
+        (&Value::Null, &Value::Null),
+        "a watch ended across the restart: {seen}"
+    );
+    rig.running.shutdown().await;
+}
+
 /// The signed floor (llm-runner §11.1.1) on real OpenCode 2.2.3, to Claude Opus 5.5 over
 /// Anthropic Messages, whose signed reasoning the stand-in writes with a marker in its
 /// text and signature (`THINK_SIGNED:<marker>`). A plan change that removes a tool leaves
@@ -14687,4 +14851,76 @@ async fn real_opencode2_a_tool_change_strips_earlier_signed_reasoning() {
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_tool_change_strips_earlier_signed_reasoning_under_a_view() {
     signed_floor_on_opencode2(true).await;
+}
+/// Sends a stopped process `SIGCONT` when dropped, so a failing test doesn't leave it
+/// stopped.
+struct Resume(thalamus_harness::process_identity::ProcessIdentity);
+
+impl Drop for Resume {
+    fn drop(&mut self) {
+        let _ = thalamus_harness::process_identity::signal_process(&self.0, libc::SIGCONT);
+    }
+}
+
+/// Late adoption: the new instance's start finds the server's holder not answering past its
+/// hello wait (shortened here, as in the rig's other late-adoption test) and adopts no
+/// host. Its relay still keeps the token, since the holder isn't proven gone. Once the
+/// holder answers again, a re-ask adopts the server, and a vault read through that server
+/// succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_server_adopted_late_reaches_the_vault_with_the_kept_token() {
+    use crate::vault_relay::real_tests;
+    use std::time::Duration;
+    let files = tempfile::tempdir().unwrap();
+    // A short label: the relay's socket path lives under it.
+    let (rig, report, ask) = vault_probe_rig("v15l", files.path()).await;
+    let pid = rig.running.server_pid().await.expect("a running server");
+    let token = rig.vault.as_ref().unwrap().relay.launch().token;
+    let stopped = held_record(&rig).holder.identity.clone();
+    let resume = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let resumed = resume.clone();
+    let (rig, reached) = rig
+        .reopened_after(
+            Some((Duration::from_secs(1), Duration::from_secs(2))),
+            Duration::ZERO,
+            move |_| {
+                // Every holder stops answering before the new instance starts.
+                assert!(matches!(
+                    thalamus_harness::process_identity::signal_process(&stopped, libc::SIGSTOP),
+                    Ok(true)
+                ));
+                *resumed.lock().unwrap() = Some(Resume(stopped));
+            },
+        )
+        .await;
+    assert!(
+        reached
+            .as_ref()
+            .is_err_and(|refusal| refusal["error"] == "host_unknown"),
+        "the start adopted a server whose holder doesn't answer: {reached:?}"
+    );
+    assert_eq!(rig.running.server_pid().await, None);
+    assert_eq!(
+        rig.vault.as_ref().unwrap().relay.launch().token,
+        token,
+        "a start that adopted no host made a new relay token"
+    );
+    // The holder answers again: a re-ask adopts the server.
+    drop(resume.lock().unwrap().take());
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while rig.running.server_pid().await != Some(pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the held server wasn't adopted once its holder answered"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    real_tests::ask_read(&ask, 1);
+    let seen = real_tests::reported(&report, 60, "a read once the server was adopted", |seen| {
+        seen["reads"].as_array().unwrap().len() == 2
+    })
+    .await;
+    assert_eq!(seen["reads"], json!([42, 42]), "{seen}");
+    rig.running.shutdown().await;
 }

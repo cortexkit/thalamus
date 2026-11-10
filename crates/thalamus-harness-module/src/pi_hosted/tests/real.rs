@@ -187,6 +187,8 @@ struct Rig {
     /// The generation the next supervisor attaches to each head's holder at: each start of
     /// the rig's module takes a higher one, as each module start raises its lease's epoch.
     generation: std::sync::atomic::AtomicU64,
+    /// The vault relay each head the rig's module starts is launched with, if any.
+    relay: std::sync::Mutex<Option<crate::vault_relay::HostVault>>,
 }
 
 /// The models the stand-in model service serves, as Pi's `models.json` lists them:
@@ -324,6 +326,7 @@ export default function anthropicAuthStandIn() {
         stderr,
         probe,
         generation: std::sync::atomic::AtomicU64::new(1),
+        relay: std::sync::Mutex::new(None),
     }
 }
 
@@ -364,7 +367,7 @@ impl Rig {
             poll: Duration::from_millis(200),
             host,
             attach_within: ATTACH_WITHIN,
-            vault_relay: None,
+            vault_relay: self.relay.lock().unwrap().clone(),
             generation: self.generation.load(std::sync::atomic::Ordering::SeqCst),
             // The head's extension reaches the module through its holder, which hands
             // each request to this endpoint.
@@ -1709,4 +1712,89 @@ async fn real_hosted_pi_head_applies_a_report_queued_while_the_module_was_away_o
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(applied(), 1, "the queued report was applied again");
     hosted.shutdown().await;
+}
+
+/// The vault through the relay across a module restart, in a hosted Pi head: Pi keeps
+/// running under its holder, and its auth plugin keeps the vault client it took before
+/// the restart. The new instance's relay takes the token kept in `<data>/vault-relay/`,
+/// since the head's holder isn't proven gone. A read asked while the relay is away waits,
+/// reconnects to the same socket with the same token, and succeeds. The plugin's watches
+/// open before the restart keep delivering after it: neither ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_heads_vault_accessor_reads_and_watches_across_a_module_restart() {
+    use crate::vault_relay::{real_tests, stand_in::StandIn, stand_in::NOTICES, vault::Service};
+    let mut rig = rig().await;
+    let package = rig
+        .home
+        .join("auth/node_modules/@cortexkit/pi-anthropic-auth");
+    std::fs::write(
+        package.join("index.js"),
+        [
+            r#"import { existsSync, writeFileSync } from "node:fs";"#,
+            real_tests::ACROSS_RESTARTS,
+            r#"export default function anthropicAuthStandIn() {
+  void vaultAcrossRestarts(`${process.env.HOSTED_TEST_PROBE}.vault`, `${process.env.HOSTED_TEST_PROBE}.ask`);
+}
+"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    let report = PathBuf::from(format!("{}.vault", rig.probe.display()));
+    let ask = PathBuf::from(format!("{}.ask", rig.probe.display()));
+    let vault = StandIn::new();
+    let relay = crate::vault_relay::Relay::start(&rig.data, vault.clone()).unwrap();
+    let token = relay.launch().token;
+    *rig.relay.lock().unwrap() = Some(crate::vault_relay::HostVault::Relay(relay.launch()));
+    let hosted = rig.start().await;
+    real_tests::watches_open(&vault, 60).await;
+    real_tests::ask_read(&ask, 0);
+    real_tests::reported(&report, 60, "the first read", |seen| {
+        seen["reads"] == json!([42])
+    })
+    .await;
+    vault.notify(Service::Claustrum, NOTICES[0]);
+    let seen = real_tests::reported(&report, 30, "the first notice", |seen| {
+        seen["notices"] == json!([1])
+    })
+    .await;
+    let pid = seen["pid"].clone();
+
+    // The module goes, its relay with it, and a read is asked while the relay is away.
+    drop(relay);
+    rig.go_away(hosted).await;
+    real_tests::ask_read(&ask, 1);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let relay = crate::vault_relay::Relay::start(&rig.data, vault.clone()).unwrap();
+    assert_eq!(
+        relay.launch().token,
+        token,
+        "the restart made a new relay token"
+    );
+    *rig.relay.lock().unwrap() = Some(crate::vault_relay::HostVault::Relay(relay.launch()));
+    let hosted = rig.come_back().await;
+    let seen = real_tests::reported(
+        &report,
+        90,
+        "the read asked while the relay was away",
+        |seen| seen["reads"].as_array().unwrap().len() == 2,
+    )
+    .await;
+    assert_eq!(seen["reads"], json!([42, 42]), "{seen}");
+    assert_eq!(seen["pid"], pid, "the plugin isn't in the same Pi");
+    real_tests::watches_open(&vault, 30).await;
+    vault.notify(Service::Claustrum, NOTICES[1]);
+    let seen = real_tests::reported(&report, 30, "the notice sent after the restart", |seen| {
+        seen["notices"].as_array().unwrap().len() == 2
+    })
+    .await;
+    assert_eq!(seen["notices"], json!([1, 2]), "{seen}");
+    assert_eq!(
+        (&seen["scoped"], &seen["usage"]),
+        (&Value::Null, &Value::Null),
+        "a watch ended across the restart: {seen}"
+    );
+    hosted.shutdown().await;
+    drop(relay);
 }
