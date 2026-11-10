@@ -155,3 +155,25 @@ test("a plugin with no place for a queue sends its reports to their routes and s
   assert.deepEqual(module.received.map((seen) => seen.path), ["/oc2/step/refused"]);
   assert.equal("outbox" in module.received[0].body, false);
 });
+
+test("a non-empty queue retries after the outage bound without another model request", async (t) => {
+  const module = await holder(t);
+  const dir = folder(t);
+  const call = createClient({ url: module.url, token: TOKEN }, fetch, { ...fast, outageMs: 20, outboxDir: dir });
+  await call("/oc2/surface", { session_id: "ses_1", step: true });
+  module.state.up = false;
+  await call("/oc2/step/rendered", { session_id: "ses_1", elapsed_ms: 4, wait_ms: 1, entries: 2, view_version: null, cached: false });
+  const file = join(dir, "ses_1.jsonl");
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(fileQueue(file).entries().length, 1, "the unacknowledged report must still fence recovery");
+  module.state.up = true;
+  await until("the timer to drain the queue without a model request", () => !existsSync(file));
+  const reports = module.drains().filter((entries) => entries.length > 0);
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0][0].kind, "rendered");
+  assert.equal(module.received.filter((seen) => seen.path === "/oc2/surface").length, 1,
+    "draining the report started another model request");
+  const drains = module.drains().length;
+  await new Promise((resolve) => setTimeout(resolve, 1_100));
+  assert.equal(module.drains().length, drains, "an empty queue kept its retry timer");
+});

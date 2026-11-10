@@ -286,6 +286,7 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
   // Sessions whose report was kept while their queue was being sent: it goes with another
   // send right after.
   const drainAgain = new Set<string>();
+  const drainRetries = new Map<string, { pause: number; timer?: ReturnType<typeof setTimeout> }>();
   const named = new Map<string, { epoch?: string; run: string; steps: number; answered: boolean; renders: number }>();
   const queueOf = (session: string) => {
     let queue = queues.get(session);
@@ -311,16 +312,36 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
         const queue = queueOf(session);
         const entries = queue.entries();
         const reply = await send("/oc2/outbox", JSON.stringify({ session_id: session, request_id: randomUUID(), outbox: 1, entries }),
-          ROUTE_MS, "wait");
+          ROUTE_MS, "once");
         queue.settle(entries, reply?.managed === false ? entries.map(() => ({ refused: "not_hosted" })) : reply?.acks);
         drained.add(session);
       } finally {
         draining.delete(session);
         if (drainAgain.delete(session)) void drain(session).catch(() => {});
+        retryDrain(session);
       }
     })();
     draining.set(session, running);
     return running;
+  }
+  // A turn can finish without asking for another model step. Keep its durable reports
+  // moving after an outage even then, and stop polling once every report is acknowledged.
+  function retryDrain(session: string) {
+    const retry = drainRetries.get(session);
+    if (queueOf(session).entries().length === 0) {
+      if (retry?.timer) clearTimeout(retry.timer);
+      drainRetries.delete(session);
+      return;
+    }
+    if (retry?.timer) return;
+    const next = retry ?? { pause: 1_000 };
+    next.timer = setTimeout(() => {
+      next.timer = undefined;
+      void drain(session).catch(() => {});
+    }, next.pause);
+    next.timer.unref?.();
+    next.pause = Math.min(next.pause * 2, 10_000);
+    drainRetries.set(session, next);
   }
   // Keeps a report in the session's queue, keyed by the run and step it is about, and sends
   // the queue. A refusal of a step the module answered names that step; one of a step it

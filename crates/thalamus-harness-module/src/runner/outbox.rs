@@ -179,11 +179,54 @@ impl Runner {
             {
                 return;
             }
+            // An OpenCode 2 server can finish a model request it already sent without another
+            // plugin request. Its missing or empty report file proves there is no queued
+            // report to wait for; other hosts and unreadable files keep the usual fence.
+            if self.opencode2_outbox_is_empty(session_ref) {
+                self.outbox
+                    .drained
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(session_ref.to_owned());
+                self.outbox.changed.notify_waiters();
+                return;
+            }
             if tokio::time::timeout_at(deadline, changed).await.is_err() {
                 tracing::warn!(target: "runner", session = %session_ref,
                     "a plugin that keeps a report queue didn't send it within the outage bound; the session is recovered without it");
                 return;
             }
+        }
+    }
+
+    fn opencode2_outbox_is_empty(&self, session_ref: &str) -> bool {
+        let Ok(Some(session)) = self
+            .store
+            .read(session_ref, |tx| tx.session::<SessionRecord>())
+        else {
+            return false;
+        };
+        let Some(store::harness_content::ContentLocator::Opencode2 { server, session }) =
+            session.content
+        else {
+            return false;
+        };
+        // The plugin uses encodeURIComponent for the native session's file name.
+        let mut name = String::new();
+        for byte in session.bytes() {
+            if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
+                name.push(char::from(byte));
+            } else {
+                use std::fmt::Write;
+                write!(name, "%{byte:02X}").expect("writing to a string");
+            }
+        }
+        let file = std::path::Path::new(&server)
+            .join("state/thalamus-outbox")
+            .join(format!("{name}.jsonl"));
+        match std::fs::metadata(file) {
+            Ok(metadata) => metadata.is_file() && metadata.len() == 0,
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
         }
     }
 

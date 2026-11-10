@@ -102,6 +102,102 @@ async fn an_undeclared_plugins_session_is_recovered_without_waiting() {
         .unwrap();
 }
 
+/// A surviving OpenCode 2 turn need not ask for another model step before recovery:
+/// its missing or empty durable report queue already proves there is nothing to drain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_opencode2_session_without_queued_reports_does_not_wait() {
+    for empty_file in [false, true] {
+        let f = fixture();
+        f.call(&owner(), "session.send", send("hello", "first"))
+            .await
+            .unwrap();
+        let reference = owner().session_ref().unwrap();
+        let server = tempfile::tempdir().unwrap();
+        let queue = server.path().join("state/thalamus-outbox/ses_1.jsonl");
+        if empty_file {
+            std::fs::create_dir_all(queue.parent().unwrap()).unwrap();
+            std::fs::write(&queue, "").unwrap();
+        }
+        f.runner
+            .store
+            .write(&reference, |tx| {
+                let mut record: crate::runner::SessionRecord = tx.session()?.unwrap();
+                record.content = Some(
+                    crate::runner::store::harness_content::ContentLocator::Opencode2 {
+                        session: "ses_1".into(),
+                        server: server.path().to_string_lossy().into_owned(),
+                    },
+                );
+                tx.put_session(&record, 1)
+            })
+            .unwrap();
+        f.runner.declare_outbox(&reference, true);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            f.runner.await_outbox(&reference, Duration::from_secs(60)),
+        )
+        .await
+        .expect("an absent or empty report queue held up recovery");
+        assert!(
+            !f.runner.awaits_outbox(&reference),
+            "the empty queue remained fenced after recovery checked it"
+        );
+    }
+}
+
+/// A non-empty per-session file still fences recovery until the plugin's report is
+/// applied. Its native session name uses the same escaping as encodeURIComponent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nonempty_opencode2_report_file_keeps_the_recovery_fence() {
+    let f = fixture();
+    f.call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    let reference = owner().session_ref().unwrap();
+    let server = tempfile::tempdir().unwrap();
+    let queue = server
+        .path()
+        .join("state/thalamus-outbox/ses_1%2F%20%C3%A9.jsonl");
+    std::fs::create_dir_all(queue.parent().unwrap()).unwrap();
+    let entry = refusal(1, &f.runner.store_epoch_token());
+    std::fs::write(&queue, format!("{entry}\n")).unwrap();
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            let mut record: crate::runner::SessionRecord = tx.session()?.unwrap();
+            record.content = Some(
+                crate::runner::store::harness_content::ContentLocator::Opencode2 {
+                    session: "ses_1/ é".into(),
+                    server: server.path().to_string_lossy().into_owned(),
+                },
+            );
+            tx.put_session(&record, 1)
+        })
+        .unwrap();
+    f.runner.declare_outbox(&reference, true);
+    let waiting = tokio::spawn({
+        let runner = f.runner.clone();
+        let reference = reference.clone();
+        async move {
+            runner
+                .await_outbox(&reference, Duration::from_secs(60))
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !waiting.is_finished(),
+        "a non-empty report file was ignored"
+    );
+    let applied = AtomicU32::new(0);
+    drain(&f.runner, &reference, &[entry], &applied).await;
+    tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("the acknowledged report left recovery waiting")
+        .unwrap();
+    assert_eq!(applied.load(Ordering::SeqCst), 1);
+}
+
 /// A report queued against a store since restored is acknowledged as discarded and never
 /// applied, while one made against the store in use is applied. The token a plugin keeps
 /// with its reports is the same across an ordinary restart and changes with a restore.
