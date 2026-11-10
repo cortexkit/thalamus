@@ -362,7 +362,17 @@ export function registerWindow(pi: ExtensionAPI,
     windows.get(id)?.window!.queue.close();
     windows.delete(id);
   });
-  // A completed head attach starts its window and watch before its first turn arrives
-  // over Pi's RPC pipe, rather than waiting for that turn's context hook.
-  return { attached: active, window: (id: string) => windows.get(id)?.window };
+  // A resumed Pi may have stored the previous turn's final reply after the module's
+  // last intake. Hand it over before waiting for the next prompt: without that evidence
+  // the module must keep the previous run open and cannot give Pi another one. The
+  // ordinary handoff resumes at the acknowledged entry, or performs the first intake
+  // when nothing was indexed. Rendering waits for this same queue in createStep.
+  return {
+    attached(ctx: ExtensionContext) {
+      const window = active(ctx);
+      window?.turnEnd(undefined, ctx.sessionManager);
+      return window;
+    },
+    window: (id: string) => windows.get(id)?.window,
+  };
 }

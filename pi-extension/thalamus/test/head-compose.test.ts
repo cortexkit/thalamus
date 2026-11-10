@@ -6,7 +6,8 @@ import type { HeadConnection } from "../head/connect.ts";
 import type { PiHelpers } from "../head/step.ts";
 import type { SessionEntry } from "../host.ts";
 import type { ToolExecuteBody } from "../wire.ts";
-import { agentPi } from "./fake-pi.ts";
+import { agentPi, message } from "./fake-pi.ts";
+import { digest } from "../shim/digest.ts";
 import { fake } from "./fakes.ts";
 import type { Observed } from "./fakes.ts";
 
@@ -334,7 +335,8 @@ test("session_start returns before the open is answered; the session is set up o
 // While the attach is still settling, a managed head's run and any message sent to it wait
 // for it, its tool calls are blocked and its window never starts. Declined, the run is
 // stopped with nothing sent; attached, the run goes on with the plan's text and tools in
-// place, and the message meets the session's pre-user hooks. A watch never delivers text.
+// place. Interactive input meets the pre-user hooks; RPC input has already passed the
+// module's delivery path and does not repeat those hooks. A watch never delivers text.
 test("until it attaches, a managed head's run waits, its tool calls are blocked and its window waits", async (t) => {
   for (const outcome of ["declined", "attached"] as const) {
     const module = connector();
@@ -346,9 +348,10 @@ test("until it attaches, a managed head's run waits, its tool calls are blocked 
       request: { delivery_id: "d1", class: "queue", text: "from the phone" } }] });
     const run = pi.pi.emit("before_agent_start", {}, pi.ctx);
     assert.equal(await stillPending(run), true, `a run started before the session attached (${outcome})`);
-    // A message sent over Pi's RPC pipe meets the session's pre-user hooks once it attached.
-    const typed = pi.pi.emit("input", { type: "input", text: "hello", source: "rpc" }, pi.ctx);
+    const typed = pi.pi.emit("input", { type: "input", text: "hello", source: "interactive" }, pi.ctx);
     assert.equal(await stillPending(typed), true, `a message went on before the session attached (${outcome})`);
+    const rpc = pi.pi.emit("input", { type: "input", text: "already admitted", source: "rpc" }, pi.ctx);
+    assert.equal(await stillPending(rpc), true, `an RPC input went on before the session attached (${outcome})`);
     const answers: Observed[] = await pi.pi.emit("tool_call", { toolName: "read", toolCallId: "c1", input: {} }, pi.ctx);
     assert.equal(answers.some((answer) => answer?.block === true), true, `a tool call ran before the session attached (${outcome})`);
     assert.equal(aborts, 0);
@@ -359,6 +362,7 @@ test("until it attaches, a managed head's run waits, its tool calls are blocked 
     else open.answer();
     const results = await run;
     await typed;
+    await rpc;
     if (outcome === "declined") {
       assert.equal(aborts, 1, "an unattached managed head's run went on");
       assert.equal(pi.module.calls.preUser.length, 0);
@@ -370,8 +374,67 @@ test("until it attaches, a managed head's run waits, its tool calls are blocked 
       assert.deepEqual(results.filter(Boolean), [{ systemPrompt: "You are WERNI." }]);
       assert.deepEqual(pi.active, ["read"], "the run started without the plan's tools");
       assert.deepEqual(pi.module.calls.preUser.map((call) => call.blocks), [["hello"]], "the message passed by the pre-user hooks");
-      await until(() => pi.module.watches === 1, "the window, once attached");
+      await until(() => pi.module.watches === 2, "the offered state consumed and one live watch waiting");
       assert.deepEqual(pi.sends, [], "a watch delivered a message instead of Pi's RPC pipe");
     }
+  }
+});
+
+// A surviving host's old turn must end from the journal, not an idle timer or a new
+// request. Attach sends only the unacknowledged tail and the first render waits for its
+// acknowledgement. With no cursor, the same handoff is the ordinary first intake.
+test("attach hands over the journal tail without a model request and rendering waits for intake", async (t) => {
+  for (const indexed of [true, false]) {
+    const module = connector();
+    const anchor = message("indexed-user", indexed ? "historical-prefix" : null);
+    const reply = message("unacknowledged-reply", anchor.id, "assistant");
+    const open = heldOpen(module, { ...PLAN, ...(indexed ? {
+      acked: { mid: anchor.id, digest: digest(anchor) },
+      ordinals: [{ from: 1, mids: [anchor.id] }],
+    } : {}) });
+    const originalBatch = module.connection.batch;
+    let intakeStarted = false;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    t.after(() => release());
+    let steps = 0;
+    Object.assign(module.connection, {
+      batch: async (payload: Record<string, unknown>) => {
+        intakeStarted = true;
+        await held;
+        return originalBatch(payload);
+      },
+      step: async () => { steps++; return {}; },
+    });
+    const pi = await managedPi(t, { module, settle: false });
+    if (indexed) {
+      // Entries before the acknowledged cursor may be arbitrarily old and large. The
+      // attach must neither walk them nor request a full snapshot from Pi.
+      const before = message("historical-prefix");
+      pi.manager.append(before);
+    }
+    pi.manager.append(anchor);
+    pi.manager.append(reply);
+    const getEntry = pi.manager.getEntry.bind(pi.manager);
+    pi.manager.getEntry = (id) => {
+      assert.notEqual(id, "historical-prefix", "attach read before the acknowledged cursor");
+      return getEntry(id);
+    };
+    open.answer();
+    await pi.head.started(SESSION);
+    await until(() => intakeStarted, "journal intake without a model request");
+    assert.equal(steps, 0);
+    assert.equal(pi.manager.calls.getEntries, 0);
+    assert.equal(pi.manager.calls.getBranch, 0);
+    const rendered = pi.pi.emit("context", { messages: [] }, pi.ctx);
+    assert.equal(await stillPending(rendered), true, "context rendered before journal intake settled");
+    assert.equal(steps, 0, "the module was asked to render before its entry index caught up");
+    release();
+    await rendered;
+    assert.equal(steps, 1);
+    const handed = module.calls.batch.flatMap((batch) => batch.messages).map((entry) => entry.mid);
+    assert.deepEqual(handed, indexed ? [reply.id] : [anchor.id, reply.id]);
+    assert.deepEqual(pi.sends, [], "attach started a model turn to obtain journal evidence");
+    assert.deepEqual(pi.errors, []);
   }
 });
