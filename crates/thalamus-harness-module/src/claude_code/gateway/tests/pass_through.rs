@@ -25,6 +25,7 @@ async fn pass_rig() -> Rig {
             session_ref: SESSION_REF.to_owned(),
             launch_secret: secret.clone(),
             image_notes: None,
+            continuations_out: false,
         },
     );
     let gateway = Gateway::start_pass_through(
