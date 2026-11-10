@@ -474,7 +474,7 @@ async fn an_ended_sessions_keeper_stops_and_opens_nothing() {
 /// A completion pushed again on a later route, as AFT hands over again what it held, is
 /// delivered once: on a route the keeper opened again in the same lane, and on the route
 /// a restarted module opens, whose new lane knows nothing of what the last one reported,
-/// so the runner's send id makes it the same send.
+/// so the runner's durable per-push receipts still recognize it.
 #[tokio::test]
 async fn a_completion_pushed_again_after_a_reopen_is_delivered_once() {
     let (f, provider) = notifying_fixture();
@@ -539,4 +539,422 @@ async fn a_completion_pushed_again_after_a_reopen_is_delivered_once() {
             .count()
     });
     assert_eq!(delivered, 1, "the completion reached the host twice");
+}
+
+/// Records acknowledgements on the same session-bound route that offered the pushes.
+struct AckRoute {
+    runner: Arc<Runner>,
+    reference: String,
+    calls: Mutex<Vec<Value>>,
+    unsupported: bool,
+}
+
+#[async_trait::async_trait]
+impl Route for AckRoute {
+    async fn request(&self, body: Value, _: Duration) -> Result<Value, Outcome> {
+        assert_eq!(body["name"], "bash_ack_completions");
+        assert_eq!(
+            body.as_object().unwrap().len(),
+            2,
+            "session must come from the route bind"
+        );
+        assert_eq!(body["arguments"].as_object().unwrap().len(), 1);
+        let guard = tokio::time::timeout(Duration::from_secs(1), self.runner.lock(&self.reference))
+            .await
+            .expect("ack called while holding the session lock");
+        drop(guard);
+        let taken = self
+            .runner
+            .store
+            .snapshot(&self.reference, |tx| tx.provider_notice_keys("aft"))
+            .unwrap();
+        for id in body["arguments"]["task_ids"].as_array().unwrap() {
+            assert!(
+                taken.contains(&format!("bash_completed:{}", id.as_str().unwrap())),
+                "ack preceded commit: {body}"
+            );
+        }
+        self.calls.lock().unwrap().push(body.clone());
+        if self.unsupported {
+            return Err(Outcome::ProviderError {
+                code: "unknown_tool".into(),
+                message: "not admitted yet".into(),
+                detail: Value::Null,
+            });
+        }
+        Ok(json!({"acked_task_ids": body["arguments"]["task_ids"], "acked_matches": []}))
+    }
+    async fn close(&self) {}
+}
+
+fn ack_route(f: &Fixture, reference: &str, unsupported: bool) -> Arc<AckRoute> {
+    Arc::new(AckRoute {
+        runner: f.runner.clone(),
+        reference: reference.into(),
+        calls: Mutex::default(),
+        unsupported,
+    })
+}
+
+async fn intake(tools: &HeadTools, route: &AckRoute, bound: &str, batch: &[Value]) {
+    // A fresh cache forces the durable filter to decide, as a replacement lane does.
+    crate::native_tools::send_notice_batch(
+        &tools.notice_target(&route.reference),
+        route,
+        bound,
+        "aft",
+        batch,
+        &Mutex::default(),
+    )
+    .await;
+}
+
+async fn finish_notice_turn(f: &Fixture, reference: &str) {
+    f.host.answer(&f.host.only(), "seen");
+    f.observe(reference).await;
+}
+
+#[tokio::test]
+async fn provider_notice_keys_dedupe_across_different_batches() {
+    let (f, _) = notifying_fixture();
+    let (reference, bound) = idle_session(&f).await;
+    let tools = module_tools(&f);
+    let route = ack_route(&f, &reference, false);
+    let first = completion(&bound, "bgb-one", "ONE_ONLY");
+    let repeated = completion(&bound, "bgb-two", "TWO_ONLY");
+    intake(&tools, &route, &bound, &[first, repeated.clone()]).await;
+    finish_notice_turn(&f, &reference).await;
+    let running = json!({"type":"bash_long_running", "session_id":bound, "task_id":"running", "command":"sleep", "elapsed_ms":300000});
+    let watched = json!({"type":"bash_pattern_match", "session_id":bound, "task_id":"watch", "watch_id":"w", "match_text":"ready", "context":"ready", "once":true, "match_offset":0});
+    let other_session = completion("elsewhere", "foreign", "FOREIGN");
+    let mut malformed = completion(&bound, "malformed", "MALFORMED");
+    malformed.as_object_mut().unwrap().remove("exit_code");
+    intake(
+        &tools,
+        &route,
+        &bound,
+        &[
+            repeated,
+            completion(&bound, "bgb-three", "THREE_ONLY"),
+            running,
+            watched,
+            other_session,
+            malformed,
+        ],
+    )
+    .await;
+    finish_notice_turn(&f, &reference).await;
+    let calls = route.calls.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|call| call["arguments"]["task_ids"].clone())
+            .collect::<Vec<_>>(),
+        [
+            json!(["bgb-one", "bgb-two"]),
+            json!(["bgb-two", "bgb-three"])
+        ]
+    );
+    let sent = aft_sends(&f, &reference);
+    assert_eq!(
+        sent.len(),
+        4,
+        "two completion sends and two status sends: {sent:?}"
+    );
+    assert!(sent
+        .iter()
+        .any(|send| send["send_id"] == aft_send_id("bash_completed:bgb-three")));
+    let delivered = f.host.session(|s| {
+        s.rows
+            .iter()
+            .filter(|row| row.to_string().contains("TWO_ONLY"))
+            .count()
+    });
+    assert_eq!(
+        delivered, 1,
+        "the repeated completion reached the host twice"
+    );
+}
+
+#[tokio::test]
+async fn provider_notice_keys_survive_a_dropped_lane() {
+    let (f, provider) = notifying_fixture();
+    let (reference, bound) = idle_session(&f).await;
+    let tools = module_tools(&f);
+    until("the original lane never opened", 10, || {
+        (provider.routes("aft", &bound) == 1).then_some(())
+    })
+    .await;
+    let route = ack_route(&f, &reference, false);
+    intake(
+        &tools,
+        &route,
+        &bound,
+        &[completion(&bound, "old", "OLD_ONCE")],
+    )
+    .await;
+    finish_notice_turn(&f, &reference).await;
+    tools.forget(&reference);
+    provider.close("aft", &bound);
+    let replacement = module_tools(&f);
+    intake(
+        &replacement,
+        &route,
+        &bound,
+        &[
+            completion(&bound, "old", "OLD_ONCE"),
+            completion(&bound, "new", "NEW"),
+        ],
+    )
+    .await;
+    assert_eq!(aft_sends(&f, &reference).len(), 2);
+    assert_eq!(
+        route.calls.lock().unwrap()[1]["arguments"]["task_ids"],
+        json!(["old", "new"])
+    );
+    assert_eq!(
+        f.host.session(|s| s
+            .rows
+            .iter()
+            .filter(|row| row.to_string().contains("OLD_ONCE"))
+            .count()),
+        1
+    );
+}
+
+#[tokio::test]
+async fn provider_notice_keys_survive_a_module_restart_on_the_same_store() {
+    let (mut f, provider) = notifying_fixture();
+    let (reference, bound) = idle_session(&f).await;
+    let tools = module_tools(&f);
+    let route = ack_route(&f, &reference, false);
+    intake(
+        &tools,
+        &route,
+        &bound,
+        &[completion(&bound, "old", "RESTART_ONCE")],
+    )
+    .await;
+    finish_notice_turn(&f, &reference).await;
+    drop(route);
+    drop(tools);
+    provider.close("aft", &bound);
+    let clock = f.clock.clone();
+    f.runner = Runner::with_hosts_and_clock(
+        f.store.clone(),
+        crate::high_water::test_handle(&f.store),
+        f.ledger.clone(),
+        BTreeMap::from([(
+            crate::opencode2::HARNESS.to_owned(),
+            f.host.clone() as Arc<dyn host::Host>,
+        )]),
+        Some(provider as Arc<dyn Provider>),
+        Arc::new(move || clock.load(Ordering::SeqCst)),
+    )
+    .unwrap();
+    super::test_providers::attach_to_runner(
+        &f.runner,
+        &f.store,
+        &Arc::new(super::test_providers::Mc::default()),
+    );
+    f.host.serve(&f.runner);
+    let tools = module_tools(&f);
+    let route = ack_route(&f, &reference, false);
+    intake(
+        &tools,
+        &route,
+        &bound,
+        &[
+            completion(&bound, "old", "RESTART_ONCE"),
+            completion(&bound, "new", "AFTER_RESTART"),
+        ],
+    )
+    .await;
+    assert_eq!(aft_sends(&f, &reference).len(), 2);
+    assert_eq!(
+        f.host.session(|s| s
+            .rows
+            .iter()
+            .filter(|row| row.to_string().contains("RESTART_ONCE"))
+            .count()),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_notice_ack_waits_for_the_send_transaction_to_commit() {
+    let (f, _) = notifying_fixture();
+    let (reference, bound) = idle_session(&f).await;
+    let tools = module_tools(&f);
+    let route = ack_route(&f, &reference, false);
+    let (entered, release) =
+        store::provider_notice_keys::hold_next_commit(&f._dir.path().join("store.db"));
+    let mut task = {
+        let route = route.clone();
+        let bound = bound.clone();
+        tokio::spawn(async move {
+            intake(
+                &tools,
+                &route,
+                &bound,
+                &[completion(&bound, "held", "COMMIT_FIRST")],
+            )
+            .await
+        })
+    };
+    tokio::select! {
+        entered = entered => entered.unwrap(),
+        result = &mut task => panic!("notice ended before reaching the held commit: {result:?}"),
+    }
+    assert!(
+        route.calls.lock().unwrap().is_empty(),
+        "ack escaped before commit"
+    );
+    let connection = rusqlite::Connection::open(f._dir.path().join("store.db")).unwrap();
+    let visible: u64 = connection
+        .query_row(
+            "SELECT count(*) FROM harness_runner_provider_notice_key",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(visible, 0, "receipt already committed during hold");
+    release.send(()).unwrap();
+    task.await.unwrap();
+    assert_eq!(route.calls.lock().unwrap().len(), 1);
+    assert_eq!(aft_sends(&f, &reference).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn provider_notice_held_then_dropped_for_an_unnamed_provider_is_not_acked() {
+    let (f, _) = notifying_fixture();
+    let (reference, bound) = idle_session(&f).await;
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            let mut session: SessionRecord = tx.session()?.unwrap();
+            session.senders = Vec::new().into();
+            tx.put_session(&session, f.runner.now())
+        })
+        .unwrap();
+    let tools = module_tools(&f);
+    let route = ack_route(&f, &reference, false);
+    intake(
+        &tools,
+        &route,
+        &bound,
+        &[completion(&bound, "ungranted", "NEVER_STORED")],
+    )
+    .await;
+    assert!(route.calls.lock().unwrap().is_empty());
+    assert!(aft_sends(&f, &reference).is_empty());
+    assert!(f
+        .runner
+        .store
+        .snapshot(&reference, |tx| tx.provider_notice_keys("aft"))
+        .unwrap()
+        .is_empty());
+}
+
+#[derive(Clone, Default)]
+struct AckLog(Arc<Mutex<Vec<(tracing::Level, String)>>>);
+impl crate::test_tracing::Capture for AckLog {
+    fn event(&self, event: &tracing::Event<'_>) {
+        if event.metadata().target() != "native_tools" {
+            return;
+        }
+        struct Message(String);
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        let mut message = Message(String::new());
+        event.record(&mut message);
+        self.0
+            .lock()
+            .unwrap()
+            .push((*event.metadata().level(), message.0));
+    }
+}
+
+#[tokio::test]
+async fn provider_notice_unknown_ack_tool_is_quiet_and_leaves_the_send_delivered() {
+    let (f, _) = notifying_fixture();
+    let (reference, bound) = idle_session(&f).await;
+    let tools = module_tools(&f);
+    let route = ack_route(&f, &reference, true);
+    let log = AckLog::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    let pushed = completion(&bound, "unknown-ack", "DELIVERED_ANYWAY");
+    intake(&tools, &route, &bound, std::slice::from_ref(&pushed)).await;
+    finish_notice_turn(&f, &reference).await;
+    intake(&tools, &route, &bound, &[pushed]).await;
+    assert_eq!(
+        route.calls.lock().unwrap().len(),
+        2,
+        "each new offer gets one ack attempt, with no retry loop"
+    );
+    assert_eq!(aft_sends(&f, &reference).len(), 1);
+    assert_eq!(
+        f.host.session(|s| s
+            .rows
+            .iter()
+            .filter(|row| row.to_string().contains("DELIVERED_ANYWAY"))
+            .count()),
+        1
+    );
+    let logs = log.0.lock().unwrap();
+    assert!(
+        !logs.iter().any(|(level, _)| *level == tracing::Level::WARN),
+        "unknown_tool must not warn: {logs:?}"
+    );
+    assert!(
+        logs.iter()
+            .filter(|(level, message)| *level == tracing::Level::INFO
+                && message.contains("does not support completion acknowledgements"))
+            .count()
+            <= 1,
+        "unsupported ack logged per call: {logs:?}"
+    );
+}
+
+#[tokio::test]
+async fn provider_notice_keys_are_scoped_and_erased_with_runner_content_at_retention() {
+    let (f, _) = notifying_fixture();
+    let (reference, _) = idle_session(&f).await;
+    for session in [&reference, "another-session"] {
+        f.runner
+            .store
+            .write(session, |tx| {
+                tx.take_provider_notice_keys("aft", &["bash_completed:shared-task".into()])?;
+                tx.take_provider_notice_keys(
+                    "other-provider",
+                    &["bash_completed:shared-task".into()],
+                )
+            })
+            .unwrap();
+    }
+    f.runner
+        .store
+        .write(&reference, |tx| tx.erase_content())
+        .unwrap();
+    for provider in ["aft", "other-provider"] {
+        assert!(f
+            .runner
+            .store
+            .snapshot(&reference, |tx| tx.provider_notice_keys(provider))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            f.runner
+                .store
+                .snapshot("another-session", |tx| tx.provider_notice_keys(provider))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 }

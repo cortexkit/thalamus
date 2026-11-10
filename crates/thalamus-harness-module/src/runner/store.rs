@@ -40,6 +40,7 @@ pub(crate) mod output_refs;
 // Payer records waiting for their row or for the payer store (`crate::payer`).
 pub(crate) mod payer_queue;
 pub(crate) mod projections;
+pub(crate) mod provider_notice_keys;
 pub(crate) mod records;
 
 /// A message a send delivered: `(message id, the send's sender, its template, whether the
@@ -1025,6 +1026,7 @@ impl Store {
         session_parts::enable(&store)?;
         tool_call_records::enable(&store)?;
         handed_back_calls::enable(&store)?;
+        provider_notice_keys::enable(&store)?;
         stop_all_replies::enable(&store)?;
         forks::enable(&store)?;
         payer_queue::enable(&store)?;

@@ -16,8 +16,7 @@ use serde_json::Value;
 /// One notice the session's runner is asked to send, made from the pushes of one batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderNotice {
-    /// The send's key: the push kind and what it reports, sorted, so the same pushes sent
-    /// again name the same send and the runner keeps one.
+    /// The send's key: the push kind and what it reports, sorted.
     pub send_id: String,
     pub text: String,
     /// Whether the notice may start a run on an idle session. Only a finished command
@@ -26,9 +25,28 @@ pub struct ProviderNotice {
     /// tool result or steers into a running turn, and otherwise waits for the session's
     /// next run.
     pub wakes: bool,
-    /// What the notice reports, one key per push, which the lane remembers once the
-    /// notice was sent so a push sent again later reports nothing twice.
+    /// What the notice reports, one key per push, durably taken with the send.
     pub keys: Vec<String>,
+    /// Original validated pushes, so durable filtering can rebuild the same template
+    /// with only the pushes not yet reported. Empty for notices not made from pushes.
+    pub(crate) pushes: Vec<Value>,
+}
+
+impl ProviderNotice {
+    pub(crate) fn unsent(&self, sent: impl Fn(&str) -> bool) -> Option<Self> {
+        if self.pushes.is_empty() {
+            return Some(self.clone());
+        }
+        let session = self.pushes[0]["session_id"].as_str()?;
+        notices(session, &self.pushes, sent).into_iter().next()
+    }
+
+    pub(crate) fn completion_ids(&self) -> Vec<&str> {
+        self.keys
+            .iter()
+            .filter_map(|key| key.strip_prefix("bash_completed:"))
+            .collect()
+    }
 }
 
 /// The push kinds that become notices, in the order AFT's plugin listed them.
@@ -140,6 +158,7 @@ pub(crate) fn notices(
             text: kind.render(&reported),
             wakes: kind == Kind::Completed,
             keys,
+            pushes: reported.into_iter().cloned().collect(),
         });
     }
     notices
