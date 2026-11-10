@@ -58,6 +58,38 @@ const OPENCODE: &str = "opencode";
 /// The feed name the Claude Code host's rows carry.
 const CLAUDE_CODE: &str = "claude-code";
 
+/// What the payer match knew about a stored step's cache facts.
+///
+/// Matching covers OpenCode 2 and Pi whenever the payer store is open. It is not limited
+/// to hosts in `payer.declare`: that list only declares sessions to Astrocyte. Cache facts
+/// are returned for a matched report whether or not the host is declared.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StepCache {
+    /// Matching doesn't cover this step (no payer store, or a harness it doesn't match).
+    Uncovered,
+    /// No billing report was matched to the row.
+    NoReport,
+    /// A report was matched, with the cache facts it carried, if any.
+    Matched(Option<cortexkit_role_llm_runner::cache::Report>),
+}
+
+impl StepCache {
+    pub(crate) fn missing(&self) -> Option<crate::payer::MissingCache> {
+        match self {
+            Self::NoReport => Some(crate::payer::MissingCache::NoReportYet),
+            Self::Matched(None) => Some(crate::payer::MissingCache::ReportWithoutCache),
+            Self::Uncovered | Self::Matched(Some(_)) => None,
+        }
+    }
+
+    pub(crate) fn facts(&self) -> Option<cortexkit_role_llm_runner::cache::Report> {
+        match self {
+            Self::Matched(facts) => facts.clone(),
+            _ => None,
+        }
+    }
+}
+
 impl Tx<'_> {
     fn payer_fork(&self) -> rusqlite::Result<Option<crate::runner::fork::ForkRecord>> {
         match self.fork_of_child(self.session_ref)? {
@@ -215,7 +247,9 @@ impl Tx<'_> {
                 "DELETE FROM harness_runner_payer_awaiting WHERE session_ref=?1 AND response_id=?2",
                 params![self.session_ref, response],
             )?;
-            self.pi_match(response, &step_ref)?;
+            // The row was stored first, so its hint is already built. Matching now records
+            // the payer row and does not republish the hint, so this cache is not attached.
+            let _matched = self.pi_match(response, &step_ref)?;
         }
         Ok(())
     }
@@ -268,42 +302,46 @@ impl Tx<'_> {
 
     /// Match the queued Pi report carrying `response` to the row recorded as `step_ref`:
     /// that report is its request's final attempt, and the other reports of its group
-    /// earlier ones. Whether one was queued.
-    fn pi_match(&self, response: &str, step_ref: &str) -> rusqlite::Result<bool> {
+    /// earlier ones. The matched report's cache facts, or `None` when no such report was
+    /// queued.
+    fn pi_match(&self, response: &str, step_ref: &str) -> rusqlite::Result<Option<StepCache>> {
         let queued = self.payer_queued()?;
         let Some(group) = queued
             .iter()
             .find(|item| item.report.provider_response_id.as_deref() == Some(response))
             .map(|item| item.group)
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let groups = matching::groups(queued);
         let Some(members) = groups.iter().find(|members| members[0].group == group) else {
-            return Ok(false);
+            return Ok(None);
         };
         let last = members
             .iter()
             .position(|item| item.report.provider_response_id.as_deref() == Some(response))
             .unwrap_or(members.len() - 1);
+        let cache = members[last].report.cache.clone();
         self.payer_resolve(members, last, End::Matched(step_ref))?;
-        Ok(true)
+        Ok(Some(StepCache::Matched(cache)))
     }
 
     /// A finished step of this session was stored for the first time: give its payer row
-    /// its `step_ref`. Only OpenCode 2 and Pi steps are matched here; the gateway names
-    /// Claude Code's itself. Nothing is done while the payer store isn't open.
-    pub(super) fn payer_on_step(&self, mid: &str, row: &Value) -> rusqlite::Result<()> {
+    /// its `step_ref`, and return the cache facts of the report matched to it. Only
+    /// OpenCode 2 and Pi steps are matched here; the gateway names Claude Code's itself.
+    /// Nothing is done while the payer store isn't open. Matching is not limited to hosts
+    /// in `payer.declare`.
+    pub(super) fn payer_on_step(&self, mid: &str, row: &Value) -> rusqlite::Result<StepCache> {
         let Some(payer) = self.payer else {
-            return Ok(());
+            return Ok(StepCache::Uncovered);
         };
         let Some((harness, _)) = self.payer_host()? else {
-            return Ok(());
+            return Ok(StepCache::Uncovered);
         };
         match harness {
             OPENCODE => self.opencode2_step(payer, mid, row),
             PI => self.pi_step(payer, mid, row),
-            _ => Ok(()),
+            _ => Ok(StepCache::Uncovered),
         }
     }
 
@@ -321,25 +359,27 @@ impl Tx<'_> {
         self.payer_flush(None)
     }
 
-    fn opencode2_step(&self, payer: &Payer, mid: &str, row: &Value) -> rusqlite::Result<()> {
+    fn opencode2_step(&self, payer: &Payer, mid: &str, row: &Value) -> rusqlite::Result<StepCache> {
         let groups = matching::groups(self.payer_queued()?);
         let row = RowCounts::opencode2(row);
         match matching::on_row(&groups, &row) {
-            Decision::Nothing => Ok(()),
+            Decision::Nothing => Ok(StepCache::NoReport),
             Decision::Matched { group, leftovers } => {
+                let mut cache = None;
                 for members in &groups {
                     let id = members[0].group;
                     if leftovers.contains(&id) {
                         self.payer_resolve(members, members.len() - 1, End::Leftover)?;
                     } else if id == group {
+                        cache = members.last().and_then(|item| item.report.cache.clone());
                         self.payer_resolve(members, members.len() - 1, End::Matched(mid))?;
                     }
                 }
-                Ok(())
+                Ok(StepCache::Matched(cache))
             }
             Decision::Mismatch { group } => {
                 let Some(members) = groups.iter().find(|members| members[0].group == group) else {
-                    return Ok(());
+                    return Ok(StepCache::NoReport);
                 };
                 let last = members.len() - 1;
                 payer.count_mismatch();
@@ -347,34 +387,36 @@ impl Tx<'_> {
                     attempt_id = %members[last].report.attempt_id,
                     report = ?members[last].report.total(), row = ?row,
                     "no queued billing report agrees with the stored row; the oldest goes out unmatched");
-                self.payer_resolve(members, last, End::Unmatched)
+                self.payer_resolve(members, last, End::Unmatched)?;
+                Ok(StepCache::NoReport)
             }
         }
     }
 
-    fn pi_step(&self, payer: &Payer, mid: &str, row: &Value) -> rusqlite::Result<()> {
+    fn pi_step(&self, payer: &Payer, mid: &str, row: &Value) -> rusqlite::Result<StepCache> {
         let Some(response) = row["message"]["responseId"]
             .as_str()
             .filter(|id| !id.is_empty())
         else {
-            return Ok(());
+            return Ok(StepCache::NoReport);
         };
         let Ok(step_ref) =
             crate::runner::step_events::harness_step_ref(crate::pi_head::HARNESS, row, mid)
         else {
-            return Ok(());
+            return Ok(StepCache::NoReport);
         };
-        if self.pi_match(response, &step_ref)? {
-            return Ok(());
+        if let Some(matched) = self.pi_match(response, &step_ref)? {
+            return Ok(matched);
         }
         // The report hasn't come yet: the row waits for it, for as long as a report waits
-        // for its row.
+        // for its row. The hint built for this write leaves `cache` out; it is not held
+        // for the report, and not republished when the report arrives.
         self.tx.execute(
             "INSERT OR REPLACE INTO harness_runner_payer_awaiting(session_ref,response_id,step_ref,stored_at_ms)
              VALUES (?1,?2,?3,?4)",
             params![self.session_ref, response, step_ref, payer.now() as i64],
         )?;
-        Ok(())
+        Ok(StepCache::NoReport)
     }
 
     /// Send the session's queued requests out as leftovers ([`crate::payer::matching`]):

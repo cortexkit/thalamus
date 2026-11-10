@@ -27,11 +27,15 @@ fn usage_of(report: &Report) -> Value {
 #[test]
 fn a_billing_report_is_read_and_its_cache_facts_are_ignored() {
     let mut value = report::stand_in("a1", "primary", "completed");
-    // Cache facts a later piece reads; this one accepts and ignores them.
+    // Not the `cache` member. Extra members this reader doesn't know stay ignored.
     value["cache_ttl_ms"] = json!(300_000);
     value["warming"] = json!({"on": true});
     value["cache_implicit"] = json!(false);
     let report = read(value);
+    assert_eq!(
+        report.cache, None,
+        "unknown cache members are not cache facts"
+    );
     assert_eq!(report.attempt_id, "a1");
     assert_eq!(report.credential_id, "cred-1");
     assert_eq!(report.account_id.as_deref(), Some("acct-1"));
@@ -48,6 +52,65 @@ fn a_billing_report_is_read_and_its_cache_facts_are_ignored() {
         row.usage_json, None,
         "a main row's usage is the transcript's"
     );
+}
+
+#[test]
+fn a_billing_report_reads_cache_facts_that_check() {
+    let mut value = report::stand_in("a1", "primary", "completed");
+    value["cache"] = json!({
+        "ttl_ms": 300_000,
+        "warming": {"on": false, "stop_reason": "cost-cap"}
+    });
+    let report = read(value);
+    assert_eq!(
+        report.cache,
+        Some(
+            cortexkit_role_llm_runner::cache::Report::explicit(300_000).with_warming(
+                cortexkit_role_llm_runner::cache::Warming::stopped("cost-cap")
+            )
+        )
+    );
+    let mut implicit = report::stand_in("a2", "primary", "completed");
+    implicit["cache"] = json!({"implicit": true});
+    assert_eq!(
+        read(implicit).cache,
+        Some(cortexkit_role_llm_runner::cache::Report::implicit())
+    );
+}
+
+#[test]
+fn an_unusable_cache_drops_only_the_cache_facts() {
+    let mut bad = report::stand_in("a1", "primary", "completed");
+    bad["usage"] = json!({"input": 4, "output": 5, "cache_read": 6});
+    bad["cache"] = json!({"ttl_ms": 300_000, "implicit": true});
+    let mut good = bad.clone();
+    good.as_object_mut().unwrap().remove("cache");
+    let bad = read(bad);
+    let good = read(good);
+    assert_eq!(bad.cache, None);
+    assert_eq!(bad.usage, good.usage);
+    assert_eq!(report::usage_json(&bad), report::usage_json(&good));
+    assert_eq!(
+        Row::main(&bad, "opencode", "ses_1", Some("msg_1".into())),
+        Row::main(&good, "opencode", "ses_1", Some("msg_1".into()))
+    );
+    let mut unknown = report::stand_in("a2", "generate", "completed");
+    unknown["usage"] = json!({"input": 1});
+    unknown["cache"] = json!({"ttl_ms": 1, "extra": true});
+    let unknown = read(unknown);
+    assert_eq!(unknown.cache, None);
+    assert_eq!(unknown.usage.as_ref().unwrap().input, Some(1));
+    assert_eq!(
+        report::usage_json(&unknown),
+        r#"{"usage":{"input_tokens":1}}"#
+    );
+}
+
+#[test]
+fn a_report_without_cache_reads_as_before() {
+    let report = read(report::stand_in("a1", "primary", "completed"));
+    assert_eq!(report.cache, None);
+    assert_eq!(report::usage_json(&report), r#"{"usage":{}}"#);
 }
 
 #[test]

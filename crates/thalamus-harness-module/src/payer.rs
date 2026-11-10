@@ -179,8 +179,29 @@ pub(crate) struct Payer {
     watermark: tokio::sync::Mutex<(Option<u64>, Option<u64>)>,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
     mismatches: Mutex<(u64, Option<u64>)>,
+    /// Step events of OpenCode 2 and Pi sessions published without cache facts, by reason:
+    /// no billing report matched yet, or a matched report with no usable `cache`.
+    steps_without_cache: Mutex<(u64, u64)>,
     /// The hosts whose sessions are declared ([`Settings::declare`]).
     declare: std::collections::BTreeSet<&'static str>,
+}
+
+/// Why a step event of a harness the payer matches went out without cache facts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MissingCache {
+    /// No billing report had been matched to the row when the event was built.
+    NoReportYet,
+    /// A report was matched, and it carried no usable `cache`.
+    ReportWithoutCache,
+}
+
+impl MissingCache {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::NoReportYet => "no_report_yet",
+            Self::ReportWithoutCache => "report_without_cache",
+        }
+    }
 }
 
 impl Payer {
@@ -228,6 +249,7 @@ impl Payer {
             watermark: tokio::sync::Mutex::new((None, None)),
             clock,
             mismatches: Mutex::new((0, None)),
+            steps_without_cache: Mutex::new((0, 0)),
             declare,
         }
     }
@@ -259,11 +281,31 @@ impl Payer {
         mismatches.1 = Some(self.now());
     }
 
+    /// Count one step event published without cache facts, by [`reason`](MissingCache).
+    pub(crate) fn count_step_without_cache(&self, reason: MissingCache) {
+        let mut counts = self
+            .steps_without_cache
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        match reason {
+            MissingCache::NoReportYet => counts.0 += 1,
+            MissingCache::ReportWithoutCache => counts.1 += 1,
+        }
+    }
+
     pub(crate) fn health_detail(&self) -> Value {
         let mismatches = self.mismatches.lock().unwrap_or_else(|p| p.into_inner());
+        let steps = self
+            .steps_without_cache
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         serde_json::json!({
             "usage_mismatches": mismatches.0,
             "last_usage_mismatch_at_ms": mismatches.1,
+            "steps_without_cache": {
+                "no_report_yet": steps.0,
+                "report_without_cache": steps.1,
+            },
         })
     }
 

@@ -646,3 +646,254 @@ async fn a_runner_publishes_step_hints_exactly_when_its_describe_declares_them()
         assert_eq!(declares, expected, "{harness} declares step_events");
     }
 }
+
+/// A payer store on the fixture, declaring no host. Matching is not limited to
+/// `payer.declare`, so an OpenCode 2 or Pi session still gets cache facts.
+struct HeldPayer {
+    _dir: tempfile::TempDir,
+    payer: std::sync::Arc<crate::payer::Payer>,
+}
+
+fn attach_payer(f: &Fixture) -> HeldPayer {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, high_water) =
+        crate::payer::store::open(&crate::payer::store::path(dir.path())).unwrap();
+    let payer = std::sync::Arc::new(crate::payer::Payer::with(
+        db,
+        high_water,
+        None,
+        Box::new(|| 1_000),
+        Default::default(),
+    ));
+    *f.runner.store.payer.write().unwrap() = Some(payer.clone());
+    HeldPayer { _dir: dir, payer }
+}
+
+fn billing(id: &str, usage: Value, cache: Option<Value>) -> Value {
+    let mut report = crate::payer::report::stand_in(id, "primary", "completed");
+    report["usage"] = usage;
+    if let Some(cache) = cache {
+        report["cache"] = cache;
+    }
+    report
+}
+
+fn cache_of(ttl_ms: u64) -> cortexkit_role_llm_runner::cache::Report {
+    cortexkit_role_llm_runner::cache::Report::explicit(ttl_ms).with_warming(
+        cortexkit_role_llm_runner::cache::Warming::stopped("cost-cap"),
+    )
+}
+
+fn cache_json(ttl_ms: u64) -> Value {
+    json!({"ttl_ms": ttl_ms, "warming": {"on": false, "stop_reason": "cost-cap"}})
+}
+
+/// Payer rows written so far, oldest first.
+fn payer_rows(f: &Fixture, payer: &crate::payer::Payer) -> Vec<Value> {
+    f.runner.store.payer_drain(payer).unwrap();
+    payer
+        .store()
+        .with_read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT attempt_id, harness, session, request_kind, step_ref, usage_json, outcome
+                 FROM payer_record ORDER BY seq",
+            )?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok(json!({
+                        "attempt_id": row.get::<_, String>(0)?,
+                        "harness": row.get::<_, String>(1)?,
+                        "session": row.get::<_, String>(2)?,
+                        "request_kind": row.get::<_, String>(3)?,
+                        "step_ref": row.get::<_, Option<String>>(4)?,
+                        "usage_json": row.get::<_, Option<String>>(5)?,
+                        "outcome": row.get::<_, Option<String>>(6)?,
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap()
+}
+
+fn native_of(f: &Fixture, key: &str) -> String {
+    f.runner
+        .session(key)
+        .unwrap()
+        .unwrap()
+        .host
+        .unwrap()
+        .native_id
+        .0
+}
+
+/// A report with valid `cache`, matched to the step's row before the hint is built: the
+/// hint carries exactly that cache. Declare lists no host, so the facts are not held back
+/// for a declaration.
+#[tokio::test]
+async fn a_matched_billing_report_puts_its_cache_facts_on_the_step_event() {
+    let f = fixture();
+    let publisher = publisher(&f);
+    let held = attach_payer(&f);
+    let (key, run) = active_run(&f).await;
+    let report = billing(
+        "step-cache",
+        json!({"input": 12, "output": 3}),
+        Some(cache_json(300_000)),
+    );
+    assert!(f.runner.take_billing_report(&key, &report));
+    let row = opencode2_step(
+        "m_cache",
+        2_000,
+        2_400,
+        "stop",
+        json!({"input": 12, "output": 3, "reasoning": 0, "cache": {"read": 0, "write": 0}}),
+    );
+    let queued = store_row(
+        &f,
+        &publisher,
+        &key,
+        crate::opencode2::HARNESS,
+        (&run, "m_cache", &row),
+        None,
+    )
+    .await;
+    let hints = steps(&queued);
+    assert_eq!(hints.len(), 1, "{queued:?}");
+    assert_eq!(hints[0].cache.as_ref(), Some(&cache_of(300_000)));
+    assert_eq!(
+        payer_rows(&f, &held.payer),
+        vec![json!({
+            "attempt_id": "step-cache",
+            "harness": "opencode",
+            "session": native_of(&f, &key),
+            "request_kind": "main",
+            "step_ref": "m_cache",
+            "usage_json": null,
+            "outcome": "completed",
+        })]
+    );
+    assert_eq!(
+        held.payer.health_detail()["steps_without_cache"],
+        json!({"no_report_yet": 0, "report_without_cache": 0})
+    );
+}
+
+/// An unusable `cache` drops only those facts. The payer row and its usage are the row of
+/// the same report without `cache`, and the step event carries no cache.
+#[tokio::test]
+async fn an_unusable_cache_keeps_the_payer_row_and_leaves_the_event_without_cache_facts() {
+    let f = fixture();
+    let publisher = publisher(&f);
+    let held = attach_payer(&f);
+    let (key, run) = active_run(&f).await;
+    let report = billing(
+        "step-bad",
+        json!({"input": 12, "output": 3}),
+        Some(json!({"ttl_ms": 300_000, "implicit": true})),
+    );
+    let logs = Logs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_ansi(false)
+        .finish();
+    {
+        let _logging = tracing::subscriber::set_default(subscriber);
+        assert!(f.runner.take_billing_report(&key, &report));
+    }
+    let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        logged.contains("reason=\"cache_facts_unusable\"")
+            && logged.contains("attempt_id=\"step-bad\"")
+            && logged.contains("field=\"cache.implicit\""),
+        "{logged}"
+    );
+    let row = opencode2_step(
+        "m_bad",
+        2_000,
+        2_400,
+        "stop",
+        json!({"input": 12, "output": 3, "reasoning": 0, "cache": {"read": 0, "write": 0}}),
+    );
+    let queued = store_row(
+        &f,
+        &publisher,
+        &key,
+        crate::opencode2::HARNESS,
+        (&run, "m_bad", &row),
+        None,
+    )
+    .await;
+    let hints = steps(&queued);
+    assert_eq!(hints.len(), 1, "{queued:?}");
+    assert_eq!(hints[0].cache, None);
+    assert_eq!(
+        payer_rows(&f, &held.payer),
+        vec![json!({
+            "attempt_id": "step-bad",
+            "harness": "opencode",
+            "session": native_of(&f, &key),
+            "request_kind": "main",
+            "step_ref": "m_bad",
+            "usage_json": null,
+            "outcome": "completed",
+        })]
+    );
+    assert_eq!(
+        held.payer.health_detail()["steps_without_cache"],
+        json!({"no_report_yet": 0, "report_without_cache": 1})
+    );
+}
+
+/// A report that arrives after its row does not change the hint already built. The hint
+/// has no cache, and the late match still records the payer row.
+#[tokio::test]
+async fn a_report_arriving_after_the_row_leaves_the_event_without_cache_facts() {
+    let f = fixture();
+    let publisher = publisher(&f);
+    let held = attach_payer(&f);
+    let (key, run) = active_run(&f).await;
+    let pi = crate::pi_head::HARNESS;
+    host_session_as(&f, &key, pi, HarnessIdentity::Pi);
+    let mut row = pi_step("p_late", Some("stop"));
+    row["message"]["responseId"] = json!("msg_late");
+    let queued = store_row(&f, &publisher, &key, pi, (&run, "p_late", &row), None).await;
+    let hints = steps(&queued);
+    assert_eq!(hints.len(), 1, "{queued:?}");
+    assert_eq!(hints[0].cache, None);
+    assert_eq!(
+        held.payer.health_detail()["steps_without_cache"],
+        json!({"no_report_yet": 1, "report_without_cache": 0})
+    );
+    let pending = publisher.pending_for_test(0).await.len();
+    let mut report = billing(
+        "late",
+        json!({"input": 11, "output": 7}),
+        Some(cache_json(60_000)),
+    );
+    report["provider_response_id"] = json!("msg_late");
+    assert!(f.runner.take_billing_report(&key, &report));
+    assert_eq!(
+        publisher.pending_for_test(0).await.len(),
+        pending,
+        "a late report does not republish the step event"
+    );
+    let step_ref = super::harness_step_ref(pi, &row, "p_late").unwrap();
+    assert_eq!(
+        payer_rows(&f, &held.payer),
+        vec![json!({
+            "attempt_id": "late",
+            "harness": "pi",
+            "session": native_of(&f, &key),
+            "request_kind": "main",
+            "step_ref": step_ref,
+            "usage_json": null,
+            "outcome": "completed",
+        })]
+    );
+    assert_eq!(
+        held.payer.health_detail()["steps_without_cache"],
+        json!({"no_report_yet": 1, "report_without_cache": 0}),
+        "the late match does not count the event again"
+    );
+}
