@@ -3251,6 +3251,9 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             .get(session_ref)
             .cloned()
             .unwrap_or(plan_text);
+        if let Err(refusal) = runner.observe_offered_tools(session_ref, request.sent) {
+            return unavailable(&refusal.message);
+        }
         RenderPlan::Render(Rendering {
             plan_text,
             plan_text_from,
@@ -3657,6 +3660,11 @@ impl Host for ClaudeCodeHost {
     /// the session's process starts. The gateway renders each model request from the plan
     /// last applied, so a change to the system text alone needs no restart.
     fn reinstalls_in_place(&self) -> bool {
+        true
+    }
+
+    /// Every model request passes the module's gateway, which reads its tools.
+    fn observes_offered_tools(&self) -> bool {
         true
     }
 

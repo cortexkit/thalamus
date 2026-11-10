@@ -238,6 +238,34 @@ fn only_bound_models_record_or_strip() {
 }
 
 #[test]
+fn a_stored_offer_compares_as_the_set_it_was_made_from() {
+    let offered = set(json!([
+        {"name": "read", "description": "Read a file.", "input_schema": {"type": "object"}},
+        {"name": "search", "description": "Search.", "input_schema": {"type": "object"}, "defer_loading": true},
+    ]));
+    let kept = ToolSet::from_stored(&offered.stored());
+    assert!(kept.same_offer(&offered));
+    // Reordered: the same offer.
+    let reordered = set(json!([
+        {"name": "search", "description": "Search.", "input_schema": {"type": "object"}, "defer_loading": true},
+        {"name": "read", "description": "Read a file.", "input_schema": {"type": "object"}},
+    ]));
+    assert!(kept.same_offer(&reordered));
+    // The deferred tool now offered at once: another offer, though no tool changed.
+    let loaded = set(json!([
+        {"name": "read", "description": "Read a file.", "input_schema": {"type": "object"}},
+        {"name": "search", "description": "Search.", "input_schema": {"type": "object"}},
+    ]));
+    assert!(!kept.same_offer(&loaded));
+    assert!(!moves_on_change(&kept, &loaded, nothing));
+    // A tool taken away moves the floor, compared against the stored form.
+    let fewer = set(json!([
+        {"name": "read", "description": "Read a file.", "input_schema": {"type": "object"}},
+    ]));
+    assert!(moves_on_change(&kept, &fewer, nothing));
+}
+
+#[test]
 fn the_contract_names_the_floor_by_its_entry_id() {
     let floor = Floor {
         through_mid: "u3".into(),

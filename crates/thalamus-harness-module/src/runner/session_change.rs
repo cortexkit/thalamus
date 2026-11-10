@@ -990,7 +990,10 @@ impl Runner {
         let drop_prefix = surface_changed || session.change.flush_requested;
         // Whether the change retires the signed reasoning before it (llm-runner §11.1.1),
         // judged against the tools in effect before they are replaced below.
-        let moves_floor = super::signed_floor::change_moves(&session, pending);
+        let moves_floor = !self
+            .host_for(&session)
+            .is_ok_and(|host| host.observes_offered_tools())
+            && super::signed_floor::change_moves(&session, pending);
         session.launch.bootstrap.make_mut().system = pending.system.as_deref().cloned();
         session.launch.selections = pending.selections.clone();
         super::rich_ui::freeze(session.frozen.make_mut(), pending.rich_ui.as_ref());

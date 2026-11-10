@@ -407,6 +407,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_declares_its_session_to_astrocyte_before_its_first_request",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_model_switch_records_rewritten_rows_and_blobs",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_text_only_thinking_rewrite_keeps_provider_identity_once",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_a_tool_change_strips_earlier_signed_reasoning",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_retry_usage_is_counted_once_and_survives_restart",
     # The first rig: a session stored with content-hash answer ids moves to provider
     # message ids in one write at the next start; that write interrupted after each step

@@ -11,7 +11,8 @@ pub(crate) const NAMESPACE: &str = "runner_signed_floor";
 pub(crate) const VERSION: u32 = 1;
 pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
     version: VERSION,
-    statements: "CREATE TABLE harness_runner_signed_floor (session_ref TEXT PRIMARY KEY, through_mid TEXT NOT NULL CHECK(length(through_mid)>0), through_ordinal INTEGER NOT NULL CHECK(through_ordinal>=0), tools_digest TEXT NOT NULL) WITHOUT ROWID;",
+    statements: "CREATE TABLE harness_runner_signed_floor (session_ref TEXT PRIMARY KEY, through_mid TEXT NOT NULL CHECK(length(through_mid)>0), through_ordinal INTEGER NOT NULL CHECK(through_ordinal>=0), tools_digest TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE harness_runner_offered_tools (session_ref TEXT PRIMARY KEY, tools TEXT NOT NULL) WITHOUT ROWID;",
 }];
 
 pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
@@ -47,6 +48,30 @@ impl Tx<'_> {
             "INSERT INTO harness_runner_signed_floor(session_ref,through_mid,through_ordinal,tools_digest) VALUES (?1,?2,?3,?4)
              ON CONFLICT(session_ref) DO UPDATE SET through_mid=excluded.through_mid, through_ordinal=excluded.through_ordinal, tools_digest=excluded.tools_digest",
             params![self.session_ref, floor.through_mid, ordinal, floor.tools_digest],
+        )?;
+        Ok(())
+    }
+
+    /// The tools the session's last model request offered, as a host that offers its own
+    /// tools besides the plan's (Claude Code) sent them
+    /// ([`crate::runner::signed_floor::ToolSet::stored`]); `None` before its first.
+    pub(crate) fn offered_tools(&self) -> rusqlite::Result<Option<Value>> {
+        self.tx
+            .query_row(
+                "SELECT tools FROM harness_runner_offered_tools WHERE session_ref=?1",
+                [self.session_ref],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|text| decode(&text))
+            .transpose()
+    }
+
+    pub(crate) fn put_offered_tools(&self, tools: &Value) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "INSERT INTO harness_runner_offered_tools(session_ref,tools) VALUES (?1,?2)
+             ON CONFLICT(session_ref) DO UPDATE SET tools=excluded.tools",
+            params![self.session_ref, encode(tools)?],
         )?;
         Ok(())
     }

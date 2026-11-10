@@ -286,6 +286,45 @@ impl ToolSet {
         set
     }
 
+    /// The set as the store keeps the tools a request offered: each tool's name, triple
+    /// digest and whether it was offered deferred. It compares as the set does
+    /// ([`Self::from_stored`]); its [`Self::digest`] is not kept.
+    pub(crate) fn stored(&self) -> Value {
+        Value::Array(
+            self.tools
+                .iter()
+                .map(|(tool, deferred)| json!([tool.name, tool.digest, deferred]))
+                .collect(),
+        )
+    }
+
+    /// The set [`Self::stored`] kept; anything else reads as an empty set.
+    pub(crate) fn from_stored(stored: &Value) -> Self {
+        let tools = stored
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|tool| {
+                Some((
+                    Identity {
+                        name: tool[0].as_str()?.to_owned(),
+                        digest: tool[1].as_str()?.to_owned(),
+                    },
+                    tool[2].as_bool()?,
+                ))
+            })
+            .collect();
+        Self {
+            tools,
+            triples: Vec::new(),
+        }
+    }
+
+    /// Whether two sets offer the same tools, each deferred or not the same way.
+    pub(crate) fn same_offer(&self, other: &Self) -> bool {
+        self.tools == other.tools
+    }
+
     /// SHA-256 over the canonical JSON (RFC 8785) of the set's triples, in identity order:
     /// the same for every order the tools are offered in.
     pub fn digest(&self) -> String {
@@ -462,12 +501,17 @@ impl super::Runner {
         session: &super::SessionRecord,
         offered: Option<u64>,
     ) -> Result<Option<Floor>, super::Refusal> {
+        // A host whose requests the runner sees catches a missed change at the wire
+        // ([`Self::observe_offered_tools`]), so its plan's digest decides nothing.
         let first = !self
             .floor_drops
             .checked
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .contains(session_ref);
+            .contains(session_ref)
+            && !self
+                .host_for(session)
+                .is_ok_and(|host| host.observes_offered_tools());
         let stored = if first {
             let digest = offered_tools(session).digest();
             let bound = binds(session_model(session).as_deref());
@@ -521,6 +565,62 @@ impl super::Runner {
             through_ordinal,
             tools_digest: tools.digest(),
         }))
+    }
+
+    /// Compare the tools `sent`, a model request a host whose requests the runner sees is
+    /// about to send for `session_ref`, offers with those the session's last request
+    /// offered, before it goes ([`super::host::Host::observes_offered_tools`]). A set that
+    /// moves the floor ([`moves_on_change`]: an addition of only deferred tools that
+    /// nothing else in the request names doesn't) records it at the session's newest entry
+    /// on a model that binds signed reasoning, in the same write that keeps the new set,
+    /// so this request already leaves out what it covers. The session's first request,
+    /// after this build first sees it, keeps its set and moves nothing, so a deploy costs
+    /// no session its cache; one after a build that kept no set compares against the last
+    /// set this build saw, kept beside the floor, and so catches a change made meanwhile.
+    pub(crate) fn observe_offered_tools(
+        &self,
+        session_ref: &str,
+        sent: &Value,
+    ) -> Result<(), super::Refusal> {
+        let offered = ToolSet::of(&sent["tools"]);
+        let previous = self
+            .store
+            .snapshot(session_ref, |tx| tx.offered_tools())?
+            .map(|stored| ToolSet::from_stored(&stored));
+        if previous
+            .as_ref()
+            .is_some_and(|previous| previous.same_offer(&offered))
+        {
+            return Ok(());
+        }
+        let Some(session) = self.session(session_ref)? else {
+            return Ok(());
+        };
+        let bound = binds(sent["model"].as_str());
+        // Whether anything else the request carries names `name`: its messages, its
+        // system text, another tool.
+        let referenced = |name: &str| {
+            let mut rest = sent.clone();
+            if let Some(tools) = rest["tools"].as_array_mut() {
+                tools.retain(|tool| tool["name"].as_str() != Some(name));
+            }
+            rest.to_string().contains(name)
+        };
+        let moves = previous
+            .as_ref()
+            .is_some_and(|previous| bound && moves_on_change(previous, &offered, referenced));
+        let digest = offered_tools(&session).digest();
+        let stored = offered.stored();
+        let floor = self.store.write(session_ref, |tx| {
+            let floored = moves && record(tx, &session, digest.clone())?;
+            tx.put_offered_tools(&stored)?;
+            Ok(floored.then(|| tx.signed_floor()).transpose()?.flatten())
+        })?;
+        if let Some(floor) = floor {
+            tracing::info!(target: "runner", session = %session_ref, through = %floor.through_mid,
+                "a model request offers other tools than the last one; signed reasoning before it is left out from now on");
+        }
+        Ok(())
     }
 
     /// The session's signed floor as the store holds it, for tests.
