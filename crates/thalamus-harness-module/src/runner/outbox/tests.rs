@@ -205,3 +205,23 @@ async fn a_queued_refusal_is_recorded_against_the_run_it_names_only() {
         (second.as_str(), "thalamus_unavailable")
     );
 }
+
+/// A step's render report and its refusal share run, step and attempt, and are still two
+/// reports: the one acknowledged first never stands in for the other.
+#[tokio::test]
+async fn a_steps_render_report_and_its_refusal_are_two_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let (runner, _) = runner_at(&dir.path().join("store.db"));
+    let token = runner.store_epoch_token();
+    let rendered = json!({"kind": "rendered", "key": {"run_id": "r", "step": 1, "attempt": 0},
+        "store_epoch": token, "elapsed_ms": 3});
+    let applied = AtomicU32::new(0);
+    drain(&runner, "s", &[rendered], &applied).await;
+    let acks = drain(&runner, "s", &[refusal(1, &token)], &applied).await;
+    assert_eq!(acks, json!({"acks": [{"acked": true}]}));
+    assert_eq!(
+        applied.load(Ordering::SeqCst),
+        2,
+        "the refusal was taken for the render report"
+    );
+}

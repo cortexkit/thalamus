@@ -13435,3 +13435,92 @@ async fn real_opencode2_a_routes_retry_after_a_stop_answers_the_same_and_commits
         .await;
     rig.running.shutdown().await;
 }
+
+/// An idle OpenCode 2 session whose plugin keeps a report queue takes a send at once
+/// after a module restart: nothing waits for the queue. A report the plugin queued while
+/// the module was away (here a step refusal, written to the queue as the plugin writes
+/// it) names the run it was made in. It reaches the new instance before the next run's
+/// first request, is applied once, and that run doesn't count it as its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_report_queued_while_the_module_was_away_is_applied_once() {
+    let rig = Rig::start("real-opencode2-queued-report").await;
+    let binding = rig.binding("ses_queuedreport0001");
+    let send = json!({"prompt": "First turn.", "send_id": "first",
+        "model": model(), "plan": plan(&["prefrontal-core"])});
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let run_id = loop {
+        let reply = rig.call(&binding, "session.send", send.clone()).await;
+        if !reply["run_id"].is_null() {
+            break reply["run_id"].clone();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no run started: {reply}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    let status = settle(&rig.runner, &binding, &run_id, 90).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let first = run_id.as_str().expect("the first run's id").to_owned();
+    let reference = binding.session_ref().unwrap();
+    let native = native_of(&rig, &binding);
+    let queue = rig
+        .root
+        .join("opencode2-server/state/thalamus-outbox")
+        .join(format!("{native}.jsonl"));
+    let token = rig.runner.store_epoch_token();
+    let entry = json!({"kind": "refused", "key": {"run_id": first, "step": 1, "attempt": 0},
+        "store_epoch": token, "made_at_ms": crate::now().0,
+        "reason": "thalamus_unavailable"});
+    let written = queue.clone();
+    let (rig, reached) = rig
+        .reopened_after(None, std::time::Duration::from_secs(1), move |_| {
+            std::fs::create_dir_all(written.parent().unwrap()).unwrap();
+            std::fs::write(&written, format!("{entry}\n")).unwrap();
+        })
+        .await;
+    reached.unwrap_or_else(|error| panic!("the held server wasn't adopted: {error}"));
+    assert_eq!(
+        rig.runner.store_epoch_token(),
+        token,
+        "an ordinary restart changed the store's token"
+    );
+    let started = std::time::Instant::now();
+    let status = rig
+        .turn_within(
+            &binding,
+            json!({"prompt": "Second turn.", "send_id": "second", "model": model()}),
+            90,
+        )
+        .await;
+    assert_eq!(
+        status["state"], "completed",
+        "the next run counted the queued refusal as its own: {status}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(90),
+        "the send waited for the queue"
+    );
+    assert!(!queue.exists(), "the queued report wasn't acknowledged");
+    assert!(
+        crate::opencode2::endpoint::OUTBOX_GATED
+            .lock()
+            .unwrap()
+            .contains(&native),
+        "the next run's first request went before the queue"
+    );
+    let applied: Vec<_> = rig
+        .runner
+        .outbox_applied()
+        .into_iter()
+        .filter(|(session, key)| session == &reference && key.contains(&first))
+        .collect();
+    assert_eq!(
+        applied.len(),
+        1,
+        "the queued report wasn't applied once: {applied:?}; the queues sent: {:?}",
+        rig.runner.outbox_answered()
+    );
+    rig.running.shutdown().await;
+}

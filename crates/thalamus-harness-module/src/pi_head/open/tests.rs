@@ -7201,6 +7201,17 @@ async fn an_extensions_report_queue_is_declared_at_open_and_applied_once() {
     };
     let queue = json!({"protocol_version": 4, "session_id": "pi-one",
         "entries": [entry(1, &token), entry(2, "a-restored-store")]});
+    // Until its queue reaches this instance, the extension's other requests wait.
+    let surface = || {
+        json!({"protocol_version": 4, "request_id": uuid::Uuid::new_v4(),
+            "session_id": "pi-one"})
+    };
+    let (status, reply) = f
+        .endpoint
+        .exchange(&credential, shim_v4::PI_SURFACE, surface())
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert_eq!(reply["error"], "recovering");
     for _ in 0..2 {
         let mut body = queue.clone();
         body["request_id"] = json!(uuid::Uuid::new_v4());
@@ -7215,6 +7226,11 @@ async fn an_extensions_report_queue_is_declared_at_open_and_applied_once() {
             "{acks}"
         );
     }
+    let (status, reply) = f
+        .endpoint
+        .exchange(&credential, shim_v4::PI_SURFACE, surface())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
     // An open that doesn't say so: the extension was rolled back.
     open(&f, "pi-one").await;
     assert!(!f.endpoint.runner.outbox_declared(&reference));

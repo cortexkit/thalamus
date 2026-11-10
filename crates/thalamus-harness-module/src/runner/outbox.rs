@@ -32,18 +32,28 @@ pub(crate) struct Outboxes {
     /// Sessions whose plugin's queue has drained since this instance started.
     drained: Mutex<BTreeSet<String>>,
     changed: tokio::sync::Notify,
+    /// Each report applied, by session and key, for a test that counts them, and every
+    /// answer given to a queue, by session.
+    #[cfg(test)]
+    applied: Mutex<Vec<(String, String)>>,
+    #[cfg(test)]
+    answered: Mutex<Vec<(String, Value)>>,
 }
 
-/// A queued report's key: the run the module named for it, the plugin's step in that run
-/// and its attempt at that step.
+/// A queued report's key: its kind (a step's refusal and its render report are two
+/// reports), the run the module named for it, the plugin's step in that run and its
+/// attempt at that step.
 fn key(entry: &Value) -> Option<String> {
+    let kind = entry["kind"]
+        .as_str()
+        .filter(|kind| matches!(*kind, "refused" | "rendered"))?;
     let key = &entry["key"];
     let run_id = key["run_id"]
         .as_str()
         .filter(|run| run.len() <= 128 && !run.chars().any(char::is_control))?;
     let step = key["step"].as_u64()?;
     let attempt = key["attempt"].as_u64()?;
-    Some(format!("{run_id}/{step}/{attempt}"))
+    Some(format!("{kind}/{run_id}/{step}/{attempt}"))
 }
 
 impl Runner {
@@ -127,6 +137,30 @@ impl Runner {
         declared
     }
 
+    /// Each report this instance applied, by session and key.
+    #[cfg(test)]
+    pub(crate) fn outbox_applied(&self) -> Vec<(String, String)> {
+        self.outbox.applied.lock().unwrap().clone()
+    }
+
+    /// Every queue this instance was sent, with its answers, by session.
+    #[cfg(test)]
+    pub(crate) fn outbox_answered(&self) -> Vec<(String, Value)> {
+        self.outbox.answered.lock().unwrap().clone()
+    }
+
+    /// Whether the plugin of `session_ref` said it keeps a report queue that hasn't reached
+    /// this instance yet.
+    pub(crate) fn awaits_outbox(&self, session_ref: &str) -> bool {
+        self.outbox_declared(session_ref)
+            && !self
+                .outbox
+                .drained
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(session_ref)
+    }
+
     /// Until the plugin of `session_ref` has sent its report queue to this instance, when
     /// that plugin said it keeps one, and at most `bound`.
     pub(crate) async fn await_outbox(&self, session_ref: &str, bound: std::time::Duration) {
@@ -199,6 +233,12 @@ impl Runner {
             }
             match apply(entry.clone()).await {
                 Ok(()) => {
+                    #[cfg(test)]
+                    self.outbox
+                        .applied
+                        .lock()
+                        .unwrap()
+                        .push((session_ref.to_owned(), key.clone()));
                     if let Err(error) = self.store.write(session_ref, |tx| {
                         tx.keep_request_answer(
                             ACKED,
@@ -223,6 +263,11 @@ impl Runner {
             .unwrap_or_else(|p| p.into_inner())
             .insert(session_ref.to_owned());
         self.outbox.changed.notify_waiters();
+        #[cfg(test)]
+        self.outbox.answered.lock().unwrap().push((
+            session_ref.to_owned(),
+            json!({"entries": entries, "acks": acks}),
+        ));
         json!({"acks": acks})
     }
 

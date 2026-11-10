@@ -272,6 +272,19 @@ impl Endpoint {
                     session,
                 },
             );
+            // An extension that keeps a report queue sends it to this instance before
+            // anything else of the session: until then it is answered `503 recovering`,
+            // which it waits out by sending the queue first.
+            if !matches!(
+                path,
+                shim_v4::PI_OUTBOX | shim_v4::PI_STEP_REFUSED | shim_v4::PI_STEP_RENDERED
+            ) && self.runner.awaits_outbox(&reference)
+            {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error": crate::pi_head::RECOVERING}),
+                );
+            }
             // A route with effects answers a repeat of one request id (a retry after a
             // lost reply) with the answer it gave, rather than running again.
             match crate::runner::answers::request_id(&value).filter(|_| answered_once(path)) {

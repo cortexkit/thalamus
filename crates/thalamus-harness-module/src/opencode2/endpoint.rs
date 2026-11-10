@@ -105,6 +105,12 @@ pub const OUTPUT_LIMIT_REACHED: &str = "output_limit_reached";
 /// The reason a tool call in a run's last allowed step is not run.
 pub const NOT_EXECUTED_AT_STEP_LIMIT: &str = "not_executed_at_step_limit";
 
+/// The sessions whose request waited for their plugin's report queue, for a test.
+#[cfg(test)]
+pub(crate) static OUTBOX_GATED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::BTreeSet<String>>,
+> = std::sync::LazyLock::new(Default::default);
+
 /// Per OpenCode session, for tests: how many passes model requests' steps started.
 #[cfg(test)]
 pub(crate) static STEP_PASSES: std::sync::LazyLock<
@@ -358,6 +364,19 @@ impl Endpoint {
         // A plugin that keeps a report queue says so in every request; one that doesn't
         // is served as before ([`crate::runner::outbox`]).
         self.runner.declare_outbox(&reference, value["outbox"] == 1);
+        // Until the plugin's report queue for the session has reached this instance, its
+        // other requests are answered `503 recovering`, which it waits out by sending the
+        // queue first. A send to the session isn't held for it.
+        if !matches!(path, OUTBOX | STEP_REFUSED | STEP_RENDERED)
+            && self.runner.awaits_outbox(&reference)
+        {
+            #[cfg(test)]
+            OUTBOX_GATED.lock().unwrap().insert(session.clone());
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "recovering"}),
+            );
+        }
         // A route with effects answers a repeat of one request id (a retry after a lost
         // reply) with the answer it gave, rather than running again. The plugin's request
         // id is optional here.
