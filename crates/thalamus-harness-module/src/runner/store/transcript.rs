@@ -5,7 +5,6 @@
 //! summaries and indexes in `projections` instead.
 use super::{entries::*, params, OptionalExtension, Tx};
 use crate::runner::{RunRecord, SessionRecord};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -38,14 +37,6 @@ pub(crate) struct FullSnapshot {
     pub lineage: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct CrashEdit {
-    pub mid: String,
-    pub part_key: String,
-    pub content_digest: Option<String>,
-    pub native_position: Option<u32>,
-}
-
 impl Tx<'_> {
     pub(crate) fn native_part_position(
         &self,
@@ -62,33 +53,6 @@ impl Tx<'_> {
         run: &str,
     ) -> rusqlite::Result<Option<u64>> {
         self.tx.query_row("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND run_id=?3 ORDER BY ordinal DESC LIMIT 1", params![self.session_ref,lineage,run], |r| r.get(0)).optional()
-    }
-
-    pub(crate) fn crash_edits(&self) -> rusqlite::Result<Vec<CrashEdit>> {
-        let mut query = self.tx.prepare("SELECT native_mid,part_key,content_digest,native_position FROM harness_runner_crash_edit WHERE session_ref=?1 ORDER BY native_mid,part_key")?;
-        let result = query
-            .query_map([self.session_ref], |r| {
-                Ok(CrashEdit {
-                    mid: r.get(0)?,
-                    part_key: r.get(1)?,
-                    content_digest: r.get(2)?,
-                    native_position: r.get(3)?,
-                })
-            })?
-            .collect();
-        result
-    }
-
-    pub(crate) fn put_crash_edits(
-        &self,
-        transition: &str,
-        edits: &[CrashEdit],
-    ) -> rusqlite::Result<()> {
-        for edit in edits {
-            self.tx.execute("INSERT INTO harness_runner_crash_edit(session_ref,native_mid,part_key,transition_id,content_digest,native_position) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(session_ref,native_mid,part_key) DO UPDATE SET transition_id=excluded.transition_id,content_digest=excluded.content_digest,native_position=excluded.native_position",
-                params![self.session_ref, edit.mid, edit.part_key, transition, edit.content_digest, edit.native_position])?;
-        }
-        Ok(())
     }
 
     /// An append writes only the new entries. A replacement moves the session to a new
@@ -135,7 +99,6 @@ impl Tx<'_> {
             .iter()
             .map(|entry| (entry.mid.as_str(), entry))
             .collect();
-        let crash_edits = self.crash_edits()?;
         let codec = super::entry_codec::for_session(session)?;
         for (position, raw) in snapshot.history.iter().enumerate().skip(start) {
             let value = stored_entry(raw, codec.ids_from_index()).map_err(|problem| {
@@ -211,7 +174,6 @@ impl Tx<'_> {
                     delivered_as: delivered_as.as_deref(),
                     tag_rendered,
                 },
-                &crash_edits,
             )?;
         }
         if replacement {
@@ -293,7 +255,6 @@ impl Tx<'_> {
         session: &SessionRecord,
         decoded: &super::entry_codec::DecodedEntry<'_>,
         new: NewEntry<'_>,
-        crash_edits: &[CrashEdit],
     ) -> rusqlite::Result<()> {
         let NewEntry {
             raw,
@@ -338,20 +299,7 @@ impl Tx<'_> {
             if part.id.is_empty() {
                 continue;
             }
-            let mut native_position = part.wire as u32;
-            {
-                let mut removed: Vec<_> = crash_edits
-                    .iter()
-                    .filter(|e| e.mid == mid)
-                    .filter_map(|e| e.native_position)
-                    .collect();
-                removed.sort_unstable();
-                for at in removed {
-                    if at <= native_position {
-                        native_position += 1;
-                    }
-                }
-            }
+            let native_position = part.wire as u32;
             self.tx.execute("INSERT INTO harness_runner_entry_part(session_ref,lineage,mid,wire_part,native_id,native_position,content_digest) VALUES (?1,?2,?3,?4,?5,?6,?7)", params![self.session_ref,session.lineage,mid,part.wire,part.id,native_position,part.digest])?;
         }
         Ok(())

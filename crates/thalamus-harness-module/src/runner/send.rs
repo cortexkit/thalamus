@@ -2123,11 +2123,6 @@ impl Runner {
                             )
                         })
                     {
-                        // A staged send may already be in a rendered request. The
-                        // shim's atomic swap acknowledgement decides which one wins.
-                        if old.ordered.as_ref().is_some_and(|o| o.offered) {
-                            continue;
-                        }
                         old.state = SendState::Superseded;
                         old.prompt = None;
                         tx.put_send(&old.send_id, &old)?;
@@ -2552,7 +2547,7 @@ impl Runner {
     ) -> Result<Value, Refusal> {
         let request: RetractRequest = decode_strict(params, &["submission_id"])?;
         let session_ref = binding.session_ref()?;
-        let mut _guard = Some(self.lock(&session_ref).await);
+        let _guard = self.lock(&session_ref).await;
         let Some(session) = self.owned(binding)? else {
             return Ok(json!("not_pending"));
         };
@@ -2580,42 +2575,6 @@ impl Runner {
         }
         if send.delivered.as_ref().is_some_and(|d| d.r#as != "pending") {
             return Ok(json!("not_pending"));
-        }
-        if send.ordered.as_ref().is_some_and(|o| o.offered)
-            && matches!(send.delivery.as_str(), "" | "steer")
-        {
-            let mut changes = self.store.changes(&session_ref);
-            send.ordered
-                .as_mut()
-                .expect("ordered send")
-                .withdraw_requested = true;
-            self.store.write(&session_ref, |tx| {
-                tx.put_send(&send.send_id, &send)?;
-                tx.event(json!({"event":"withdraw_requested","send_id":send.send_id}));
-                Ok(())
-            })?;
-            self.store.window_changed(&session_ref);
-            drop(_guard);
-            return tokio::time::timeout(std::time::Duration::from_secs(30), async {
-                loop {
-                    let record: SendRecord = self
-                        .store
-                        .read(&session_ref, |tx| tx.send(&send.send_id))?
-                        .ok_or_else(|| Refusal::transient("send record missing"))?;
-                    if record.state == SendState::Retracted {
-                        return Ok(json!("retracted"));
-                    }
-                    if record.delivered.as_ref().is_some_and(|d| d.is_delivered()) {
-                        return Ok(json!("already_started"));
-                    }
-                    changes
-                        .changed()
-                        .await
-                        .map_err(|_| Refusal::transient("runner unavailable"))?;
-                }
-            })
-            .await
-            .map_err(|_| Refusal::transient("withdrawal acknowledgement unavailable"))?;
         }
         // The ledger decides between the retraction and the host handoff: whichever moves
         // the receipt out of `accepted` first wins, so a send is never both.

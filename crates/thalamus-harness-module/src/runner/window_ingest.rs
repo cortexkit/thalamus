@@ -2,7 +2,7 @@
 use super::dispatched_calls::DispatchMark;
 use super::window::unreadable;
 use super::{store, Runner};
-use crate::bridge::shim_v4::{Assigned, Batch, BatchAck, ProofAck};
+use crate::bridge::shim_v4::{Assigned, Batch, BatchAck};
 use serde_json::{json, Value};
 
 impl Runner {
@@ -124,49 +124,6 @@ impl Runner {
         {
             return Err("invalid_message");
         }
-        // A restart can replay a persisted landing before the queued carrier batch
-        // reached the module. Recover that one named message, never the host list.
-        if let Some(mid) = batch
-            .steps
-            .iter()
-            .flat_map(|s| &s.landings)
-            .map(|l| &l.mid)
-            .find(|mid| {
-                !batch.messages.iter().any(|m| &m.mid == *mid)
-                    && self
-                        .store
-                        .snapshot(session_ref, |tx| tx.message_assignment(mid))
-                        .ok()
-                        .flatten()
-                        .is_none()
-            })
-            .cloned()
-        {
-            let host = session.host.as_ref().ok_or("host_missing")?;
-            let raw = self
-                .session_io(
-                    session_ref,
-                    guard,
-                    self.host_for(&session)
-                        .map_err(|_| "host_missing")?
-                        .message(&session.key, &host.id, &mid),
-                )
-                .await
-                .map_err(|_| "reopen")?
-                .map_err(|_| "carrier_unavailable")?
-                .ok_or("carrier_missing")?;
-            let message: Value = serde_json::from_str(raw.get()).map_err(|_| "invalid_message")?;
-            batch.messages.push(crate::bridge::shim_v4::Message {
-                live: false,
-                point_read: false,
-                mid,
-                digest: store::transcript::digest(&message),
-                edit: None,
-                message,
-                tags: vec![],
-                tag_rendered: None,
-            });
-        }
         let now = self.now();
         let codec = store::entry_codec::for_session(&session).map_err(unreadable!())?;
         let mut decoded: Vec<_> = batch
@@ -250,45 +207,13 @@ impl Runner {
                 .store
                 .snapshot(session_ref, |tx| tx.delivery_awaiting_binding())
                 .map_err(unreadable!())?;
-        let mut sends: Vec<super::SendRecord> = self
+        let sends: Vec<super::SendRecord> = self
             .store
             .read(session_ref, |tx| tx.live_sends())
             .map_err(unreadable!())?;
-        let mut known: std::collections::BTreeSet<_> = sends
-            .iter()
-            .filter_map(|send| super::tool_result::proof_id(send).map(str::to_owned))
-            .collect();
-        let proof_ids: std::collections::BTreeSet<_> = batch
-            .steps
-            .iter()
-            .flat_map(|step| {
-                step.steers
-                    .iter()
-                    .chain(step.landings.iter().map(|proof| &proof.id))
-            })
-            .cloned()
-            .collect();
-        let withdrawals: std::collections::BTreeSet<_> = batch
-            .steps
-            .iter()
-            .flat_map(|step| &step.withdrawn)
-            .cloned()
-            .collect();
-        for id in proof_ids.iter().chain(&withdrawals) {
-            if known.insert(id.clone()) {
-                if let Some(send) = self
-                    .store
-                    .read(session_ref, |tx| tx.send_by_proof(id))
-                    .map_err(unreadable!())?
-                {
-                    sends.push(send);
-                }
-            }
-        }
-        let (mut messages, steer_receipts) = {
+        let mut messages = {
             let ledger = &self.receipts;
             let mut messages = std::collections::BTreeMap::new();
-            let mut steers = std::collections::BTreeMap::new();
             for send in &sends {
                 if let Some(receipt) = ledger
                     .record(&thalamus_harness::contract::DeliveryId(
@@ -297,12 +222,11 @@ impl Runner {
                     .map_err(unreadable!())?
                 {
                     if let Some(ids) = receipt.host_metadata {
-                        steers.insert(send.send_id.clone(), ids.message_id.0.clone());
                         messages.insert(ids.message_id.0, send.run_id.clone());
                     }
                 }
             }
-            (messages, steers)
+            messages
         };
         let mut deliveries = self.entry_deliveries(&sends).map_err(unreadable!())?;
         let (mut current, fresh_users, mut active_run) = self
@@ -495,7 +419,6 @@ impl Runner {
                 },
             )
             .collect();
-        let mut landed = false;
         let mut closed_result = false;
         let mut reply_stored = false;
         // OpenCode 2 messages stored now get their control events in production order
@@ -729,12 +652,8 @@ impl Runner {
                         closed_result |= tx.upsert_call(owner, &message.mid, &call)?;
                     }
                 }
-                landed =
-                    self.window_step_evidence(tx, &session, &batch.steps, &steer_receipts, now)?;
+                self.window_step_evidence(tx, &batch.steps)?;
                 let (_, mut state) = tx.transport()?;
-                if landed {
-                    state["view_dirty"] = json!(true);
-                }
                 state["ingest_error"] = Value::Null;
                 if state["refusal"]["reason"] == "window_ingest_failed" {
                     state["refusal"] = Value::Null;
@@ -756,14 +675,6 @@ impl Runner {
                     )?;
                     state["render_seq"] = json!(render_seq);
                     state["last_step"] = json!(step);
-                }
-                let confirmed: Vec<_> = batch
-                    .steps
-                    .iter()
-                    .flat_map(|s| s.landings.iter().map(|l| &l.id))
-                    .collect();
-                if !confirmed.is_empty() {
-                    state["confirmed_landings"] = json!(confirmed);
                 }
                 if let Some(refusal) = batch.refusal {
                     tx.refuse_window(&refusal.reason, now)?;
@@ -826,61 +737,11 @@ impl Runner {
         if observe {
             Box::pin(self.observe_locked(session_ref, guard)).await;
         }
-        let (acknowledged_proofs, acknowledged_withdrawals) = self
-            .store
-            .snapshot(session_ref, |tx| {
-                let mut proofs = Vec::new();
-                let mut hidden = Vec::new();
-                for id in &proof_ids {
-                    let Some(send) = tx.send_by_proof::<super::SendRecord>(id)? else {
-                        continue;
-                    };
-                    if !send.delivered.as_ref().is_some_and(|delivered| {
-                        matches!(delivered.r#as.as_str(), "step" | "unknown")
-                    }) {
-                        continue;
-                    }
-                    let mid = send
-                        .ordered
-                        .as_ref()
-                        .and_then(|order| order.tool_result.as_ref())
-                        .map(|landing| landing.entry_mid.as_str())
-                        .or_else(|| steer_receipts.get(&send.send_id).map(String::as_str));
-                    let entry = mid
-                        .map(|mid| tx.message_assignment(mid))
-                        .transpose()?
-                        .flatten()
-                        .map(|assigned| Assigned {
-                            mid: assigned.mid,
-                            ordinal: assigned.ordinal,
-                        });
-                    proofs.push(ProofAck {
-                        id: id.clone(),
-                        entry,
-                    });
-                }
-                for id in &withdrawals {
-                    if let Some(send) = tx.send_by_proof::<super::SendRecord>(id)? {
-                        if matches!(
-                            send.state,
-                            super::SendState::Retracted
-                                | super::SendState::Superseded
-                                | super::SendState::Expired
-                        ) {
-                            hidden.push(id.clone());
-                        }
-                    }
-                }
-                Ok((proofs, hidden))
-            })
-            .map_err(unreadable!())?;
         self.store.window_changed(session_ref);
         Ok(BatchAck {
             staged: assigned.len() != batch.messages.len(),
             reopen: false,
             assigned,
-            acknowledged_proofs,
-            acknowledged_withdrawals,
             seq: Some(commit_seq),
             cut_ready,
         })

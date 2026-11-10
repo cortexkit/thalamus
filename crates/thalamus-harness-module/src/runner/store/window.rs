@@ -265,7 +265,6 @@ impl Tx<'_> {
         self.require_window_session()?;
         let lineage = &session.lineage;
         let mut assigned = Vec::with_capacity(inputs.len());
-        let crash_edits = self.crash_edits()?;
         let mut messages = Vec::with_capacity(inputs.len());
         for (input, entry) in inputs.iter().zip(decoded) {
             let mid = entry
@@ -277,11 +276,6 @@ impl Tx<'_> {
         }
         for (mid, entry, input) in &messages {
             let mid = mid.as_str();
-            if crash_edits.iter().any(|edit| edit.mid == mid) {
-                for part in entry.native_parts.iter().flatten() {
-                    self.tx.execute("UPDATE harness_runner_crash_edit SET native_position=CASE WHEN content_digest IS NULL OR content_digest=?5 THEN ?4 ELSE NULL END WHERE session_ref=?1 AND native_mid=?2 AND part_key=?3", params![self.session_ref,mid,part.id,part.wire,part.digest])?;
-                }
-            }
             // A message the line holds already: a retry, or a host resending its history.
             // One whose number belongs to an entry another line removed is stored again.
             if let Some(existing) = self.line_assignment(lineage, mid)? {
@@ -299,7 +293,7 @@ impl Tx<'_> {
                 self.tx.execute("UPDATE harness_runner_lineage SET entry_count=?3,projection_through=?3 WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage,next])?;
                 self.tx.execute("INSERT INTO harness_runner_window(session_ref,lineage,first_ordinal) VALUES (?1,?2,?3) ON CONFLICT(session_ref,lineage) DO UPDATE SET first_ordinal=excluded.first_ordinal", params![self.session_ref,lineage,next])?;
             }
-            self.insert_entry(session, entry, input.entry, &crash_edits)?;
+            self.insert_entry(session, entry, input.entry)?;
             for tag in input.tags {
                 self.tx.execute("INSERT INTO harness_runner_window_tag(session_ref,lineage,mid,part_id,n) VALUES (?1,?2,?3,?4,?5)", params![self.session_ref,lineage,mid,tag.part_id,tag.n])?;
             }

@@ -324,61 +324,6 @@ impl Runner {
             .remove(reference);
     }
 
-    /// Late proof attempts are diagnostics, never a rewrite of a terminal answer.
-    /// A send has no general terminal timestamp, so its lateness is unknown unless
-    /// its run ended or its recorded expiry supplies that timestamp.
-    /// Returns true when the proof must be ignored.
-    pub(super) fn late_landing_proof(
-        &self,
-        tx: &store::Tx<'_>,
-        reference: &str,
-        send: &SendRecord,
-        owner: &str,
-        now: u64,
-    ) -> rusqlite::Result<bool> {
-        let run: Option<RunRecord> = tx.run_state(owner)?;
-        // A proof can name a different run, but delayed evidence must not move
-        // work out of the send's already-ended run.
-        let bound: Option<RunRecord> = if !send.run_id.is_empty() && send.run_id != owner {
-            tx.run_state(&send.run_id)?
-        } else {
-            None
-        };
-        let ended = bound
-            .as_ref()
-            .filter(|run| run.terminal())
-            .or_else(|| run.as_ref().filter(|run| run.terminal()));
-        let send_ended = send.state != SendState::Accepted
-            || send.delivered.as_ref().is_some_and(|delivered| {
-                delivered.is_delivered()
-                    || (delivered.r#as == "unknown" && send.reconcile_deadline_ms.is_none())
-            });
-        if !send_ended && ended.is_none() {
-            return Ok(false);
-        }
-        let ended_at = ended.and_then(|run| run.ended_at).or_else(|| {
-            if send.state == SendState::Expired {
-                send.ordered.as_ref().and_then(|order| order.expires_at_ms)
-            } else {
-                None
-            }
-        });
-        let late_ms = ended_at.map(|at| now.saturating_sub(at));
-        self.late_landing_proofs
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let owner = ended.map_or(owner, |run| run.run_id.as_str());
-        if let Some(late_ms) = late_ms {
-            tracing::warn!(target: "runner", reason = "late_landing_proof_for_ended_run",
-                session = reference, run = owner, send_id = %send.send_id,
-                late_ms = late_ms, late_ms_known = true, "late landing proof ignored");
-        } else {
-            tracing::warn!(target: "runner", reason = "late_landing_proof_for_ended_run",
-                session = reference, run = owner, send_id = %send.send_id,
-                late_ms_known = false, "late landing proof ignored");
-        }
-        Ok(true)
-    }
-
     /// Acquire the mutation lock so first-need crash reconciliation uses the same
     /// guarded I/O path as watcher and native-history awakening.
     pub(super) async fn awaken(&self, reference: &str) -> Result<Option<SessionRecord>, Refusal> {

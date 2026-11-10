@@ -1,6 +1,7 @@
-//! Pi journal rows read through Pi's entry codec when a Pi head's batches and resyncs
-//! are stored: when each row was written, whether a reply is finished, and when a reply
-//! ended the model's loop.
+//! A Pi head on the module. Pi journal rows read through Pi's entry codec when its
+//! batches and resyncs are stored: when each row was written, whether a reply is
+//! finished, and when a reply ended the model's loop. And a send that waits for a tool
+//! result, taken back or replaced while it waits and once it has ridden one.
 use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
 use crate::runner::*;
 
@@ -13,6 +14,7 @@ const NOW: u64 = 1_000_000;
 struct Rig {
     _dir: tempfile::TempDir,
     runner: Arc<Runner>,
+    binding: Binding,
     reference: String,
 }
 
@@ -83,6 +85,7 @@ impl Rig {
         Self {
             _dir: dir,
             runner,
+            binding,
             reference,
         }
     }
@@ -128,6 +131,12 @@ impl Rig {
             .await
             .unwrap_or_else(|refusal| panic!("the batch was refused: {refusal}"));
         ack.assigned.iter().map(|a| a.mid.clone()).collect()
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value, Refusal> {
+        let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
+        let reply = self.runner.dispatch(&self.binding, &body).await?;
+        Ok(serde_json::from_str(&reply).unwrap())
     }
 
     /// The stored entry `mid` on the session's current line.
@@ -224,4 +233,109 @@ async fn a_pi_resync_stores_each_row_at_the_time_pi_wrote_it() {
             "{mid}"
         );
     }
+}
+
+/// A send that waits for the run's next tool result, under dedupe key `k`, with the
+/// window state built once it waits, as the extension's bridge builds it. Returns its
+/// key: the runner keys each send it admits by its sender too.
+async fn waiting_for_a_result(rig: &Rig, send_id: &str) -> String {
+    rig.call(
+        "session.send",
+        json!({"prompt": format!("{send_id} says"), "send_id": send_id,
+            "delivery": ["tool_result"], "dedupe_key": "k"}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("{send_id} was refused: {refusal:?}"));
+    rig.runner.open(&rig.reference).await.unwrap();
+    json!(["prefrontal-core", send_id]).to_string()
+}
+
+fn send_record(rig: &Rig, key: &str) -> SendRecord {
+    rig.runner
+        .store
+        .read(&rig.reference, |tx| tx.send(key))
+        .unwrap()
+        .unwrap_or_else(|| panic!("no send {key}"))
+}
+
+/// Take back send `key` through the runner's `session.retract` handler, called directly:
+/// a Pi head doesn't serve that op, so no Pi client reaches it today, and these calls
+/// only guard the handler for a host that does.
+async fn retract(rig: &Rig, key: &str) -> Value {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        rig.runner
+            .retract(&rig.binding, &json!({"submission_id": key})),
+    )
+    .await
+    .expect("the retraction waited for an acknowledgement no host sends")
+    .unwrap()
+}
+
+/// A person's turn the model is answering with a call to `read` (`call_1`), whose result
+/// Pi has stored: the run is active, and its next model request carries that result.
+async fn running_with_a_result(rig: &Rig) {
+    let mut asked = row("a1", "assistant", 2, Some("toolUse"));
+    asked["message"]["content"] = json!([{"type": "toolCall", "id": "call_1", "name": "read",
+        "arguments": {}}]);
+    let result = json!({"type": "message", "id": "r1", "parentId": "a1",
+        "timestamp": "2026-10-31T10:00:03.000Z",
+        "message": {"role": "toolResult", "toolCallId": "call_1", "toolName": "read",
+            "content": [{"type": "text", "text": "read"}], "isError": false}});
+    rig.send(&[row("u1", "user", 1, None), asked, result], false)
+        .await;
+}
+
+/// A send waiting for a tool result is taken back at once: no host acknowledges a
+/// withdrawal, so the runner never waits for one. A Pi head serves no `session.retract`,
+/// so this guards the handler only (see [`retract`]).
+#[tokio::test]
+async fn a_send_waiting_for_a_tool_result_is_taken_back_at_once() {
+    let rig = Rig::new().await;
+    running_with_a_result(&rig).await;
+    let waiting = waiting_for_a_result(&rig, "later").await;
+    assert_eq!(retract(&rig, &waiting).await, json!("retracted"));
+    assert_eq!(send_record(&rig, &waiting).state, SendState::Retracted);
+}
+
+/// A send waiting for a tool result is replaced by its sender's next send under the
+/// same dedupe key.
+#[tokio::test]
+async fn a_send_waiting_for_a_tool_result_is_replaced_by_its_senders_next() {
+    let rig = Rig::new().await;
+    running_with_a_result(&rig).await;
+    let first = waiting_for_a_result(&rig, "first").await;
+    let second = waiting_for_a_result(&rig, "second").await;
+    assert_eq!(send_record(&rig, &first).state, SendState::Superseded);
+    assert_eq!(send_record(&rig, &second).state, SendState::Accepted);
+}
+
+/// A send that rode a tool result the model was sent stays delivered: a later send under
+/// its dedupe key doesn't replace it, and taking it back (the handler alone, as a Pi
+/// head serves no `session.retract`) answers that it started.
+#[tokio::test]
+async fn a_send_that_rode_a_tool_result_stays_delivered() {
+    let rig = Rig::new().await;
+    running_with_a_result(&rig).await;
+    let rode = waiting_for_a_result(&rig, "rode").await;
+    // The model request carrying `call_1`'s result carries the send, and the step's
+    // answer names it.
+    rig.runner
+        .land_request_rides(&rig.reference, None)
+        .await
+        .unwrap();
+    let plan = rig.runner.request_ride_plan(&rig.reference).unwrap();
+    assert!(
+        serde_json::to_string(&plan).unwrap().contains("rode says"),
+        "the send didn't ride: {plan:?}"
+    );
+    let delivered = send_record(&rig, &rode)
+        .delivered
+        .expect("the ride is recorded");
+    assert!(delivered.is_delivered(), "{delivered:?}");
+    waiting_for_a_result(&rig, "next").await;
+    let after = send_record(&rig, &rode);
+    assert_eq!(after.state, SendState::Accepted);
+    assert_eq!(after.delivered, Some(delivered));
+    assert_eq!(retract(&rig, &rode).await, json!("already_started"));
 }

@@ -693,18 +693,6 @@ impl Tx<'_> {
     ) -> rusqlite::Result<Option<(String, Option<String>)>> {
         self.tx.query_row("SELECT run_id,delivered_as FROM harness_runner_mid_owner WHERE session_ref=?1 AND mid=?2",params![self.session_ref,mid],|row| Ok((row.get(0)?,row.get(1)?))).optional()
     }
-    pub(crate) fn has_active_run(&self, lineage: &str) -> rusqlite::Result<bool> {
-        // Keep the live-state predicate so SQLite can use the partial index,
-        // then distinguish an active run from accepted future inputs.
-        self.tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM harness_runner_run WHERE session_ref=?1
-             AND json_extract(summary,'$.lineage')=?2
-             AND json_extract(summary,'$.state') IN ('active','pending')
-             AND json_extract(summary,'$.state')='active')",
-            params![self.session_ref, lineage],
-            |row| row.get(0),
-        )
-    }
     /// The facts kept beside user message `mid` from the send that wrote it: its sender,
     /// the sender's key for that send, its `client_message_id` and its display marks.
     pub(crate) fn message_send_facts(&self, mid: &str) -> rusqlite::Result<SendFacts> {

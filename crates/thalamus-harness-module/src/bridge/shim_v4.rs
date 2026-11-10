@@ -263,20 +263,10 @@ pub struct BatchAck {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reopen: bool,
     pub assigned: Vec<Assigned>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub acknowledged_proofs: Vec<ProofAck>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub acknowledged_withdrawals: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cut_ready: Option<bool>,
-}
-#[derive(Debug, Serialize)]
-pub struct ProofAck {
-    pub id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub entry: Option<Assigned>,
 }
 impl From<Vec<Assigned>> for BatchAck {
     fn from(assigned: Vec<Assigned>) -> Self {
@@ -313,14 +303,6 @@ pub struct Step {
     pub included_through_mid: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cut_declined: bool,
-    #[serde(default)]
-    pub staged: Vec<String>,
-    #[serde(default)]
-    pub landings: Vec<AppliedLanding>,
-    #[serde(default)]
-    pub steers: Vec<String>,
-    #[serde(default)]
-    pub withdrawn: Vec<String>,
     #[serde(default)]
     pub live: Option<Value>,
     #[serde(default)]
@@ -400,16 +382,6 @@ pub struct PermissionDecisionFacts {
     pub reason_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_source: Option<String>,
-}
-#[derive(Debug, Deserialize, Serialize)]
-pub struct AppliedLanding {
-    pub id: String,
-    pub slot: String,
-    pub mid: String,
-    pub part: u32,
-    pub call_key: String,
-    pub rendered_sha256: String,
-    pub tag: Option<u64>,
 }
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Refusal {
@@ -1469,7 +1441,7 @@ mod step_facts_compatibility_tests {
         // must not change either the empty step or a previously serialized usage report.
         assert_eq!(
             serde_json::to_string(&Step::default()).unwrap(),
-            r#"{"included_through_mid":null,"staged":[],"landings":[],"steers":[],"withdrawn":[],"live":null,"passed":[]}"#
+            r#"{"included_through_mid":null,"live":null,"passed":[]}"#
         );
         let facts = StepFacts {
             mid: "message-1".into(),

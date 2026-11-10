@@ -1,7 +1,5 @@
-//! Why a host relaunch failed, and where the runner's view edits land once crash edits
-//! removed parts of a host message.
+//! Why a host relaunch failed.
 use super::*;
-use crate::bridge::shim::Edit;
 
 #[derive(Debug)]
 pub(super) struct Failure {
@@ -57,50 +55,4 @@ impl Failure {
             permanent,
         }
     }
-}
-
-pub(super) fn hide_dropped(
-    crash_edits: &[super::store::transcript::CrashEdit],
-    edits: &mut Vec<Edit>,
-) {
-    if crash_edits.is_empty() {
-        return;
-    }
-    // The runner's edits address the transcript with crash-recovery edits applied (the
-    // calls a restart cut off are removed); the OpenCode plugin still addresses parts by
-    // their index in OpenCode's own message, removed parts included.
-    for edit in edits.iter_mut() {
-        let (mid, part) = match edit {
-            Edit::Prepend { mid, part, .. }
-            | Edit::Append { mid, part, .. }
-            | Edit::ReplaceText { mid, part, .. }
-            | Edit::RemovePart { mid, part }
-            | Edit::ReplacePart { mid, part, .. } => (mid, part),
-            _ => continue,
-        };
-        let mut removed: Vec<_> = crash_edits
-            .iter()
-            .filter(|edit| edit.mid == *mid && edit.part_key != "*")
-            .filter_map(|edit| edit.native_position)
-            .collect();
-        removed.sort_unstable();
-        removed.dedup();
-        for removed in removed {
-            if removed <= *part {
-                *part += 1;
-            }
-        }
-    }
-    edits.extend(crash_edits.iter().filter_map(|edit| {
-        if edit.part_key == "*" {
-            Some(Edit::RemoveMessage {
-                mid: edit.mid.clone(),
-            })
-        } else {
-            edit.native_position.map(|part| Edit::RemovePart {
-                mid: edit.mid.clone(),
-                part,
-            })
-        }
-    }));
 }
