@@ -1871,6 +1871,8 @@ impl Host for Opencode2Host {
             match model.provider.as_str() {
                 "anthropic" => "anthropic.messages",
                 "openai" => "openai.chatgpt_responses",
+                // antigravity-auth serves the `google` provider through Code Assist.
+                "google" => "google.code_assist",
                 _ => "openai.chat_completions",
             }
             .to_owned(),

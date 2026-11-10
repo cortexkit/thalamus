@@ -110,15 +110,17 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
 pub(crate) const DISPLAY_NAME: &str = "Agent Runner";
 
 /// The `(wire_api, auth_method)` pairs the shared OpenCode 2 server can drive: one per
-/// auth plugin it loads whose requests have been seen to work there. anthropic-auth
-/// drives Anthropic's Messages API with a Claude subscription, openai-auth the ChatGPT
-/// backend with a ChatGPT subscription, and claustrum-auth OpenAI-compatible Chat
-/// Completions with an API key. A pair is added once its plugin loads in the server's
-/// configuration and a request through it works.
+/// auth plugin it loads that signs in there. anthropic-auth drives Anthropic's Messages
+/// API with a Claude subscription, openai-auth the ChatGPT backend with a ChatGPT
+/// subscription, claustrum-auth OpenAI-compatible Chat Completions with an API key, and
+/// antigravity-auth Google's Code Assist backend with an Antigravity sign-in (the
+/// `google` provider's models, Gemini and the Claude models Google serves alike). A pair
+/// is added once its plugin loads in the server's configuration and signs in there.
 const OPENCODE2_PAIRS: &[(&str, &str)] = &[
     ("anthropic.messages", "oauth"),
     ("openai.chatgpt_responses", "chatgpt"),
     ("openai.chat_completions", "apikey"),
+    ("google.code_assist", "antigravity"),
 ];
 
 /// The providers the shared OpenCode 2 server signs in, by the model catalog's provider
@@ -130,6 +132,7 @@ const OPENCODE2_PAIRS: &[(&str, &str)] = &[
 const OPENCODE2_PROVIDERS: &[&str] = &[
     "anthropic",
     "openai",
+    "google",
     "deepseek",
     "cerebras",
     "openrouter",
