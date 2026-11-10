@@ -7081,3 +7081,96 @@ async fn real_pi_tag_read_answers_a_person_message() {
     assert_eq!(answer["entry"]["sender"], "occipital");
     assert_eq!(answer["part"], 0, "{answer}");
 }
+
+/// A Pi route whose effects each find themselves already committed on a repeat of the
+/// identical request is answered the same when the module stopped after the route's
+/// effects and before keeping its answer: the plugin's retry, under the same request id,
+/// computes the same answer from what the first attempt committed, commits nothing more
+/// than the answer itself and sends no second Setup. The run's start surface, a compacted
+/// step with its Setup, the marker question and a diverged surface.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pi_routes_retry_after_a_stop_answers_the_same_and_commits_nothing_twice() {
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+    let f = fixture();
+    f.source.compaction.store(true, Ordering::SeqCst);
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(&f.endpoint.runner, &f.store, &mc);
+    let session = "retried-after-a-stop".to_owned();
+    let reference = reference(&session);
+    let file = f._dir.path().join(format!("{session}.jsonl"));
+    let mut lines = vec![json!({"type": "session", "version": 3, "id": session,
+        "timestamp": "2026-11-04T10:00:00.000Z", "cwd": "/project"})
+    .to_string()];
+    pi_turns(&mut lines, None, 0, 6);
+    std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+    let mut open_payload = payload(&session);
+    open_payload["session_file"] = json!(file);
+    open_payload["launch"] = json!(launch_for_file(&f, &file));
+    let (_, opened) = f
+        .endpoint
+        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, open_payload)
+        .await;
+    assert_ne!(opened["accepted"], false, "{opened}");
+    let token = opened["session_token"].as_str().unwrap().to_owned();
+    let runner = f.endpoint.runner.clone();
+    let lineage = runner.session(&reference).unwrap().unwrap().lineage;
+    let history: Vec<Value> = lines[1..]
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    hand_over_entries(&f.endpoint, &token, &session, &lineage, &history).await;
+    wait_for_notices(&runner, &reference).await;
+
+    // Setup isn't sent again once the provider is set up. A Ride is: provider calls carry
+    // no id the provider could recognise a repeat by, so one whose cause still holds (a
+    // cache the unsent request never touched) is asked again, and its result replaces the
+    // first's.
+    let provider_calls = || mc.calls_to("compaction.setup").len();
+    let writes_outside_answers = || -> u64 {
+        runner
+            .write_sites_for_test()
+            .iter()
+            .filter(|(site, _)| !site.contains("runner/answers.rs"))
+            .map(|(_, count)| count)
+            .sum()
+    };
+    let routes = [
+        (
+            shim_v4::PI_SURFACE,
+            json!({"provider": "anthropic", "model": "opus"}),
+        ),
+        (shim_v4::PI_STEP, json!({"at_ms": 1, "model": "opus"})),
+        (shim_v4::PI_MARKER, json!({})),
+        (shim_v4::PI_SURFACE_DIVERGED, json!({})),
+    ];
+    for (path, fields) in routes {
+        let mut body = json!({"protocol_version": 4, "session_id": session,
+            "request_id": uuid::Uuid::new_v4().to_string()});
+        for (key, value) in fields.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        runner.stop_before_keeping(&reference);
+        let (status, first) = f.endpoint.exchange(&token, path, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {first}");
+        assert_ne!(first["accepted"], false, "{path}: {first}");
+        let (calls, writes) = (provider_calls(), writes_outside_answers());
+        let (_, retried) = f.endpoint.exchange(&token, path, body).await;
+        assert_eq!(retried, first, "{path}: the retry answered differently");
+        assert_eq!(
+            provider_calls(),
+            calls,
+            "{path}: the retry sent Setup again"
+        );
+        assert_eq!(
+            writes_outside_answers(),
+            writes,
+            "{path}: the retry committed more than its answer: {:?}",
+            runner.write_sites_for_test()
+        );
+    }
+    assert_eq!(
+        mc.calls_to("compaction.setup").len(),
+        1,
+        "the step's Setup didn't run once"
+    );
+}

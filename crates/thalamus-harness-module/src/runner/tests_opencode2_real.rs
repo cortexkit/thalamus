@@ -13327,3 +13327,111 @@ async fn real_opencode2_the_vault_accessor_plugin_changes_no_model_request() {
 // Sessions whose compaction provider has no view for the request a step would send.
 #[path = "tests_compaction_moved.rs"]
 mod compaction_moved;
+
+/// An OpenCode 2 route whose effects each find themselves already committed on a repeat
+/// of the identical request is answered the same when the module stopped after the
+/// route's effects and before keeping its answer: the plugin's retry under the same
+/// request id computes the same answer, commits nothing more than the answer and asks the
+/// server nothing more. A step's answer carries the serve id this instance numbers it with,
+/// which a retry is given afresh, as a restart would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_routes_retry_after_a_stop_answers_the_same_and_commits_nothing_twice() {
+    use crate::opencode2::endpoint::{Endpoint, MARKER, STEP_PASSES, SURFACE};
+    let rig = Rig::start("real-opencode2-retry-after-stop").await;
+    let binding = rig.binding("ses_retryafterstop01");
+    let send = json!({"prompt": "STALL_TURN with a step limit.", "send_id": "retry-after-stop-1",
+        "model": model(), "plan": plan(&["prefrontal-core"]), "stop_when": {"max_steps": 3}});
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let run_id = loop {
+        let reply = rig.call(&binding, "session.send", send.clone()).await;
+        if !reply["run_id"].is_null() {
+            break reply["run_id"].clone();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no run started: {reply}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    while !rig
+        .captures()
+        .iter()
+        .any(|request| request["body"].to_string().contains("STALL_TURN"))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the step never reached the model"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let reference = binding.session_ref().unwrap();
+    let native = native_of(&rig, &binding);
+    let newest = rig
+        .runner
+        .newest_stored_mid(&reference)
+        .unwrap()
+        .expect("the turn's prompt is stored");
+    let passes = || {
+        STEP_PASSES
+            .lock()
+            .unwrap()
+            .get(&native)
+            .copied()
+            .unwrap_or(0)
+    };
+    let writes_outside_answers = || -> u64 {
+        rig.runner
+            .store
+            .write_sites()
+            .iter()
+            .filter(|(site, _)| !site.contains("runner/answers.rs"))
+            .map(|(_, count)| count)
+            .sum()
+    };
+    let without_serve_id = |mut answer: Value| {
+        if let Some(fields) = answer.as_object_mut() {
+            fields.remove("serve_id");
+        }
+        answer
+    };
+    let endpoint = Endpoint::new(rig.runner.clone(), rig.running.host().clone());
+    let routes = [
+        (
+            SURFACE,
+            json!({"step": true, "newest": newest, "provider": "probe", "model": "probe"}),
+        ),
+        (SURFACE, json!({"step": false})),
+        (MARKER, json!({})),
+    ];
+    for (index, (path, fields)) in routes.into_iter().enumerate() {
+        let mut body = json!({"session_id": native, "request_id": format!("retried-{index}")});
+        for (key, value) in fields.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        rig.runner.stop_before_keeping(&reference);
+        let (status, first) = endpoint
+            .exchange(endpoint.token(), path, body.clone())
+            .await;
+        assert_eq!(status, hyper::StatusCode::OK, "{path}: {first}");
+        assert!(first.get("refused").is_none(), "{path}: {first}");
+        let (asked, writes) = (passes(), writes_outside_answers());
+        let (_, retried) = endpoint.exchange(endpoint.token(), path, body).await;
+        assert_eq!(
+            without_serve_id(retried),
+            without_serve_id(first),
+            "{path}: the retry answered differently"
+        );
+        assert_eq!(passes(), asked, "{path}: the retry asked the server again");
+        assert_eq!(
+            writes_outside_answers(),
+            writes,
+            "{path}: the retry committed more than its answer: {:?}",
+            rig.runner.store.write_sites()
+        );
+    }
+    rig.call(&binding, "run.cancel", json!({"run_id": run_id}))
+        .await;
+    rig.running.shutdown().await;
+}

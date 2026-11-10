@@ -1151,6 +1151,11 @@ impl Runner {
         let mut session = self
             .session(session_ref)?
             .ok_or_else(|| Refusal::invalid("session_id"))?;
+        // Already recorded: a repeat of the host's report, after the module stopped before
+        // keeping its answer, changes nothing.
+        if session.change.relaunch_abort.as_deref() == Some(reason) {
+            return Ok(());
+        }
         session.change.relaunch_abort = Some(reason.to_owned());
         tracing::warn!(target: "runner", session = %session_ref, reason,
             "the host stopped a run before its model request: it couldn't use the plan's surface");
@@ -1206,7 +1211,7 @@ impl Runner {
             // first, a repeat records it again, which changes nothing.
             self.set_up_added_provider(session_ref, &pending).await;
             #[cfg(test)]
-            if super::answers::stops_at(session_ref, super::answers::AFTER_SETUP_AGAIN) {
+            if self.stops_at(session_ref, super::answers::AFTER_SETUP_AGAIN) {
                 return Err(Refusal::transient("the module stopped"));
             }
             // The change, its event and this answer are kept in one write.

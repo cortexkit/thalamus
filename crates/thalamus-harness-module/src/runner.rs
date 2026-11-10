@@ -1735,6 +1735,13 @@ pub(crate) fn new_incarnation() -> String {
 }
 
 impl Runner {
+    /// The store's write transactions by the source line that opened each, for a test
+    /// outside the runner that finds what a request wrote.
+    #[cfg(test)]
+    pub(crate) fn write_sites_for_test(&self) -> std::collections::BTreeMap<String, u64> {
+        self.store.write_sites()
+    }
+
     /// Whether this runner serves `method` to a route bound to a session on `harness`.
     /// Pi heads are served the ops of their own profile ([`OPS_PI`]) and the compaction
     /// provider's three (the module declares `compaction-runner/v1`); every other

@@ -253,7 +253,7 @@ async fn a_request_offered_an_added_item_for_install_renders_under_it() {
 /// request id, and the provider is still set up again once the change applies.
 #[tokio::test]
 async fn an_install_report_repeated_after_a_stop_still_sets_the_added_provider_up_again() {
-    use crate::runner::answers::{stop_at, AFTER_SETUP_AGAIN};
+    use crate::runner::answers::AFTER_SETUP_AGAIN;
     let (f, mc) = compacting();
     let reference = started(&f, worker_plan()).await;
     refresh(&f, compacted_plan(), 1).await.unwrap();
@@ -278,7 +278,7 @@ async fn an_install_report_repeated_after_a_stop_still_sets_the_added_provider_u
                 f.runner.confirm_surface(&reference, 1, true, "")
             })
     };
-    stop_at(&reference, AFTER_SETUP_AGAIN);
+    f.runner.stop_at(&reference, AFTER_SETUP_AGAIN);
     confirm().await.expect_err("the module stopped mid-report");
     let answer = confirm().await.unwrap();
     assert_eq!(answer["generation"], 1, "{answer}");
@@ -298,7 +298,6 @@ async fn an_install_report_repeated_after_a_stop_still_sets_the_added_provider_u
 /// change applied is answered under the plan it put in effect.
 #[tokio::test]
 async fn an_install_reports_answer_is_kept_with_what_it_recorded() {
-    use crate::runner::answers::stop_before_keeping;
     for verified in [true, false] {
         let (f, _mc) = compacting();
         let reference = started(&f, worker_plan()).await;
@@ -321,7 +320,7 @@ async fn an_install_reports_answer_is_kept_with_what_it_recorded() {
                         .confirm_surface(&reference, 1, verified, "install_not_verified")
                 })
         };
-        stop_before_keeping(&reference);
+        f.runner.stop_before_keeping(&reference);
         let first = confirm().await.unwrap();
         let session = f.runner.session(&reference).unwrap().unwrap();
         let epoch = f.runner.store.epoch();

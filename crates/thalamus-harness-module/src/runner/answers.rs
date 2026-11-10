@@ -81,7 +81,7 @@ impl Runner {
             return Ok(answer);
         }
         #[cfg(test)]
-        if stops_before_keeping(session_ref) {
+        if self.stops_at(session_ref, BEFORE_KEEPING) {
             return Ok(answer);
         }
         if let Err(error) = self.store.write(session_ref, |tx| {
@@ -138,53 +138,48 @@ pub(crate) fn answering(
         .flatten()
 }
 
-/// Sessions whose next answer is not kept after its handler, as if the module stopped
-/// between a route's effects and the write that keeps its answer.
+/// Where a test makes a runner stop in the middle of a route, once: by the runner's
+/// address, the session and the point. Keyed by runner, since parallel tests share session
+/// names.
 #[cfg(test)]
-static STOPPING_BEFORE_KEEPING: LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-    LazyLock::new(Default::default);
+type StopPoints = std::collections::HashSet<(usize, String, &'static str)>;
+#[cfg(test)]
+static STOPPING_AT: LazyLock<std::sync::Mutex<StopPoints>> = LazyLock::new(Default::default);
 
-/// Make the next answer to a request of `session_ref` go unkept by the write after its
-/// handler, as a module stopping right after the route's effects leaves it.
+/// After a route's handler, before the write that keeps its answer.
 #[cfg(test)]
-pub(crate) fn stop_before_keeping(session_ref: &str) {
-    STOPPING_BEFORE_KEEPING
-        .lock()
-        .unwrap()
-        .insert(session_ref.to_owned());
-}
-
-#[cfg(test)]
-fn stops_before_keeping(session_ref: &str) -> bool {
-    STOPPING_BEFORE_KEEPING.lock().unwrap().remove(session_ref)
-}
-
-/// Where a test makes the module stop in the middle of a route, once.
-#[cfg(test)]
-static STOPPING_AT: LazyLock<std::sync::Mutex<std::collections::HashSet<(String, &'static str)>>> =
-    LazyLock::new(Default::default);
+pub(crate) const BEFORE_KEEPING: &str = "before_keeping";
 
 /// In a verified install report, after the added provider's next Setup is recorded and
 /// before the change applies.
 #[cfg(test)]
 pub(crate) const AFTER_SETUP_AGAIN: &str = "after_setup_again";
 
-/// Make the module stop at `point` the next time a route of `session_ref` reaches it.
 #[cfg(test)]
-pub(crate) fn stop_at(session_ref: &str, point: &'static str) {
-    STOPPING_AT
-        .lock()
-        .unwrap()
-        .insert((session_ref.to_owned(), point));
-}
+impl Runner {
+    /// Make this runner stop at `point` the next time a route of `session_ref` reaches it.
+    pub(crate) fn stop_at(&self, session_ref: &str, point: &'static str) {
+        STOPPING_AT.lock().unwrap().insert((
+            self as *const Self as usize,
+            session_ref.to_owned(),
+            point,
+        ));
+    }
 
-/// Whether the route of `session_ref` stops at `point` now.
-#[cfg(test)]
-pub(crate) fn stops_at(session_ref: &str, point: &'static str) -> bool {
-    STOPPING_AT
-        .lock()
-        .unwrap()
-        .remove(&(session_ref.to_owned(), point))
+    /// Make the next answer to a request of `session_ref` go unkept by the write after
+    /// its handler, as a module stopping right after the route's effects leaves it.
+    pub(crate) fn stop_before_keeping(&self, session_ref: &str) {
+        self.stop_at(session_ref, BEFORE_KEEPING);
+    }
+
+    /// Whether this runner's route of `session_ref` stops at `point` now.
+    pub(crate) fn stops_at(&self, session_ref: &str, point: &'static str) -> bool {
+        STOPPING_AT.lock().unwrap().remove(&(
+            self as *const Self as usize,
+            session_ref.to_owned(),
+            point,
+        ))
+    }
 }
 
 #[cfg(test)]
