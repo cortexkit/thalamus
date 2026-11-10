@@ -175,11 +175,47 @@ fn secret_eq(expected: &str, supplied: &str) -> bool {
 
 /// A fork's child session between its questions: a model request is refused, so nothing
 /// is ever sent there unmanaged; any other call is refused too.
-fn fork_idle(path: &str) -> Value {
+fn fork_idle(path: &str, value: &Value) -> Value {
     match path {
         SURFACE => json!({"managed": true, "refused": crate::runner::fork::NOT_ASKING}),
+        // A report queued for a question the fork no longer asks: the question is over,
+        // so the report is dropped.
+        OUTBOX => {
+            json!({"acks": queued(value).iter().map(|_| json!({"discarded": true})).collect::<Vec<_>>()})
+        }
         _ => json!({"accepted": false, "reason": crate::runner::fork::NOT_ASKING}),
     }
+}
+
+/// The entries of a plugin's report queue sent in `value`.
+fn queued(value: &Value) -> &[Value] {
+    value["entries"].as_array().map_or(&[], Vec::as_slice)
+}
+
+/// Ends the fork question `flight` asks with the plugin's refusal of its model request:
+/// `report` names the reason and, for the log only, what failed.
+fn refuse_fork(flight: &crate::runner::fork::Flight, report: &Value) {
+    let reason = report["reason"]
+        .as_str()
+        .filter(|reason| {
+            !reason.is_empty()
+                && reason.len() <= 64
+                && reason.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        })
+        .unwrap_or("fork_step_refused");
+    let detail: String = report["detail"]
+        .as_str()
+        .unwrap_or_default()
+        .chars()
+        .take(300)
+        .collect();
+    tracing::info!(target: "opencode2", fork = %flight.fork_id, %reason, %detail,
+        "the plugin refused a fork's model request");
+    flight.refuse(crate::runner::Refusal::new(
+        reason,
+        &format!("the fork's model request was refused: {detail}"),
+        None,
+    ));
 }
 
 /// The routes whose effects a repeat of one request must not apply twice, so each keeps
@@ -320,7 +356,7 @@ impl Endpoint {
             // A fork's child session between its questions: whatever asks for a model
             // request there is refused, never sent unmanaged.
             if self.runner.fork_child(&session) {
-                return (StatusCode::OK, fork_idle(path));
+                return (StatusCode::OK, fork_idle(path, &value));
             }
             // The plugin's report queue for a stored session this instance hasn't
             // recovered yet: its recovery waits for it.
@@ -775,29 +811,22 @@ impl Endpoint {
             SURFACE if value["step"] == true => self.runner.fork_step(flight).await,
             SURFACE => flight.tools.clone(),
             STEP_REFUSED => {
-                let reason = value["reason"]
-                    .as_str()
-                    .filter(|reason| {
-                        !reason.is_empty()
-                            && reason.len() <= 64
-                            && reason.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-                    })
-                    .unwrap_or("fork_step_refused");
-                // What failed, as the plugin reports it, only to the log.
-                let detail: String = value["detail"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .chars()
-                    .take(300)
-                    .collect();
-                tracing::info!(target: "opencode2", fork = %flight.fork_id, %reason, %detail,
-                    "the plugin refused a fork's model request");
-                flight.refuse(crate::runner::Refusal::new(
-                    reason,
-                    &format!("the fork's model request was refused: {detail}"),
-                    None,
-                ));
+                refuse_fork(flight, value);
                 json!({})
+            }
+            // A plugin that keeps a report queue sends a fork's step refusal through it:
+            // each refusal is applied to the question being asked, as on its own route.
+            OUTBOX => {
+                let acks: Vec<Value> = queued(value)
+                    .iter()
+                    .map(|entry| {
+                        if entry["kind"] == "refused" {
+                            refuse_fork(flight, entry);
+                        }
+                        json!({"acked": true})
+                    })
+                    .collect();
+                json!({"acks": acks})
             }
             ROUTING if value["op"] == "account_for" => json!({"choice": flight.choice()}),
             TOOLS_EXECUTE | TOOLS_WAIT | TOOLS_CANCEL => {
