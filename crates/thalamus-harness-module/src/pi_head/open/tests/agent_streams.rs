@@ -225,11 +225,7 @@ async fn real_pi_resyncs_a_store_a_turn_ahead_of_its_rebuilt_session_file() {
         "the rebuilt file differs from the one the stream ended on"
     );
     let version = |runner: &crate::runner::Runner| {
-        runner
-            .session(&reference)
-            .unwrap()
-            .unwrap()
-            .history_version
+        runner.session(&reference).unwrap().unwrap().history_version
     };
     let ahead = version(&runner);
     let mut rebuilt = start_real_pi_in(&f, &resume(), Some(&cwd)).await;
@@ -247,9 +243,14 @@ async fn real_pi_resyncs_a_store_a_turn_ahead_of_its_rebuilt_session_file() {
     // a batch after Pi settles, and the turn's run ends once it is stored.
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let status = call_as(&runner, &core, "send.status", json!({"send_id": "t5-again"}))
-            .await
-            .unwrap_or_else(|refusal| panic!("send.status refused: {refusal:?}"));
+        let status = call_as(
+            &runner,
+            &core,
+            "send.status",
+            json!({"send_id": "t5-again"}),
+        )
+        .await
+        .unwrap_or_else(|refusal| panic!("send.status refused: {refusal:?}"));
         if let Some(run) = status["run_id"].as_str() {
             let run = call_as(&runner, &core, "run.status", json!({"run_id": run}))
                 .await
