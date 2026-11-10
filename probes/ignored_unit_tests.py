@@ -73,7 +73,7 @@ LOCAL_HOST_BINARY = {
     # The same Pi: a deferred plan change keeps the old surface on the same model and
     # applies at the run after the person switches Pi to another model.
     "thalamus-harness-module pi_head::open::tests::real_pi_head_applies_a_deferred_plan_change_when_the_model_changes",
-    "thalamus-harness-module pi_head::open::tests::real_pi_head_passes_typed_and_sent_prompts_through_pre_user",
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_passes_sent_prompts_through_pre_user_once",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_renders_its_compaction_view_and_writes_a_marker",
     # The same Pi: the prompt-size reading a notice carries names the view its request was
     # rendered with, and still names the older view while a request rendered under a

@@ -1133,7 +1133,8 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
     )
     .await
     .unwrap();
-    assert_eq!(receipt.state, ReceiptState::Accepted);
+    // An idle Pi is given the message at once, over its RPC pipe.
+    assert_eq!(receipt.state, ReceiptState::HandedToHost);
     wait(
         events,
         rx,
@@ -3899,12 +3900,15 @@ async fn real_pi_head_applies_a_deferred_plan_change_when_the_model_changes() {
     assert_eq!(applied[0]["run_id"], Value::Null, "{applied:?}");
 }
 
-/// Real Pi under a plan subscribing Magic Context's `pre_user` hook. A message the person
-/// types into Pi passes the hook before Pi stores it, and core's send passes it once, in
-/// the runner, never again when the extension hands it to Pi.
+/// Real Pi under a plan subscribing Magic Context's `pre_user` hook. Core's send passes
+/// the hook once, in the runner, and never again when the module gives it to Pi. A prompt
+/// reaching Pi over its RPC pipe from anywhere else passes no hook in the extension: the
+/// module is the only client of a hosted head's pipe, so RPC input is the runner's own.
+/// (Only input typed into an interactive Pi passes the extension's hook; a hosted head
+/// has no terminal, and the extension's own tests cover that path.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
-async fn real_pi_head_passes_typed_and_sent_prompts_through_pre_user() {
+async fn real_pi_head_passes_sent_prompts_through_pre_user_once() {
     use crate::runner::test_providers::{attach_to_runner, Mc};
     let f = fixture();
     f.source.pre_user.store(true, Ordering::SeqCst);
@@ -3919,11 +3923,11 @@ async fn real_pi_head_passes_typed_and_sent_prompts_through_pre_user() {
     let session = pi.session.clone();
     let hooks = |mc: &Mc| mc.calls_to("transform.hook");
 
-    // The person types a message into Pi, which reaches Pi as an RPC prompt.
+    // A prompt over Pi's RPC pipe that the runner didn't send passes no hook.
     let mark = pi.events.len();
     pi.rpc
         .call(
-            json!({"type": "prompt", "message": "TYPED_TURN"}),
+            json!({"type": "prompt", "message": "RPC_TURN"}),
             crate::pi_hosted::rpc::COMMAND_DEADLINE,
         )
         .await
@@ -3934,7 +3938,7 @@ async fn real_pi_head_passes_typed_and_sent_prompts_through_pre_user() {
             events,
             rx,
             |e| e["type"] == "agent_settled",
-            "the typed turn",
+            "the RPC turn",
             mark,
         );
         let errors: Vec<_> = events[mark..]
@@ -3943,37 +3947,10 @@ async fn real_pi_head_passes_typed_and_sent_prompts_through_pre_user() {
             .collect();
         assert!(errors.is_empty(), "extension errors: {errors:?}");
     }
-    let typed = hooks(&mc);
-    eprintln!("pi pre_user test: hook calls after the typed turn {typed:?}");
-    assert_eq!(
-        typed.len(),
-        1,
-        "the typed message passed the hook {} times",
-        typed.len()
-    );
-    assert_eq!(typed[0]["params"]["hook"], "pre_user", "{}", typed[0]);
-    assert_eq!(
-        typed[0]["params"]["blocks"],
-        json!(["TYPED_TURN"]),
-        "{}",
-        typed[0]
-    );
-    // The hook's route is bound to the Pi session; its request names no session.
-    assert_eq!(typed[0]["harness"], "pi", "{}", typed[0]);
     assert!(
-        typed[0]["params"].get("delivery").is_none(),
-        "a person's own turn named a delivery: {}",
-        typed[0]
-    );
-    let requests: Vec<String> = captures(port)
-        .iter()
-        .map(|capture| capture["body"]["messages"].to_string())
-        .collect();
-    assert!(
-        requests
-            .last()
-            .is_some_and(|request| request.contains("HOOKED: TYPED_TURN")),
-        "the model didn't see the hooked message: {requests:?}"
+        hooks(&mc).is_empty(),
+        "an RPC prompt passed the hook: {:?}",
+        hooks(&mc)
     );
 
     // Core sends a prompt: the runner passes it through the hook once, and the extension
@@ -4030,15 +4007,18 @@ async fn real_pi_head_passes_typed_and_sent_prompts_through_pre_user() {
     eprintln!("pi pre_user test: hook calls after core's turn {all:?}");
     assert_eq!(
         all.len(),
-        2,
+        1,
         "core's prompt didn't pass the hook exactly once: {all:?}"
     );
+    assert_eq!(all[0]["params"]["hook"], "pre_user", "{}", all[0]);
     assert_eq!(
-        all[1]["params"]["blocks"],
+        all[0]["params"]["blocks"],
         json!(["CORE_TURN"]),
         "{}",
-        all[1]
+        all[0]
     );
+    // The hook's route is bound to the Pi session.
+    assert_eq!(all[0]["harness"], "pi", "{}", all[0]);
     let requests: Vec<String> = captures(port)
         .iter()
         .map(|capture| capture["body"]["messages"].to_string())
