@@ -30,6 +30,12 @@
 //! entry's id is its content hash, with `.<n>` added for the n-th repeat of an identical
 //! earlier message in that request, so the id depends only on what the file says, never
 //! on when or how often it was read.
+pub mod held_continuation;
+pub mod host_parts;
+pub mod image_note;
+pub mod marker;
+
+use crate::runner::DispatchMark;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -79,6 +85,10 @@ enum Source {
     Blob(Span),
     /// The conversation rows whose content blocks, in order, are the message's content.
     Rows(Vec<Span>),
+    /// The first message Claude Code sent after a compaction marker, without the marker and
+    /// the command's records it merged in front ([`marker::split`]): the blocks of the
+    /// `api-request-blob` line at `span`, whose hash is `blob`, from block `skip` on.
+    Trimmed { blob: Hash, span: Span, skip: usize },
 }
 
 #[derive(Clone, Debug)]
@@ -95,6 +105,77 @@ struct Request {
     tail: Vec<Hash>,
     /// The request's line number in the file, counting from 0.
     line: u64,
+    /// How many compaction boundaries came before it in the file: the stretch of the
+    /// session's history its messages belong to.
+    segment: usize,
+}
+
+/// A message of the session's history before its newest compaction boundary, as the
+/// journal named it when that boundary was read ([`Journal::settle`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Settled {
+    hash: Hash,
+    mid: String,
+    hash_mid: String,
+}
+
+/// The role a message is sent in, for the three roles Claude Code's requests use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
+    User,
+    Assistant,
+    System,
+}
+
+impl Role {
+    fn of(role: &str) -> Option<Self> {
+        match role {
+            "user" => Some(Self::User),
+            "assistant" => Some(Self::Assistant),
+            "system" => Some(Self::System),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::System => "system",
+        }
+    }
+}
+
+/// What the journal keeps about the settled history ([`Journal::settled`]) so that a read
+/// never walks it whole: the settled history only grows, a boundary at a time, so each
+/// index grows with it ([`Journal::keep_settled`]) and is never rebuilt.
+#[derive(Debug, Default)]
+struct SettledIndex {
+    /// Every position of each message hash in the settled history, ascending. Its length
+    /// is how often the message occurs there, which the ids of later repeats count on.
+    positions: HashMap<Hash, Vec<usize>>,
+    /// The position of each settled entry, by its id. Settled ids are unique.
+    at: HashMap<String, usize>,
+    /// The role of each settled entry's message, by position: `None` for a message the
+    /// file didn't hold yet when it was settled, or one in another role, whose role is
+    /// looked up when the history is read ([`Self::unroled`]).
+    roles: Vec<Option<Role>>,
+    /// The positions whose role is `None` in [`Self::roles`], ascending.
+    unroled: Vec<usize>,
+}
+
+/// A compaction boundary Claude Code wrote ([`marker`]).
+#[derive(Clone, Debug)]
+struct Boundary {
+    /// The boundary row's uuid.
+    uuid: String,
+    /// How many messages of the session's history come before it.
+    at: usize,
+    /// The boundary row's time, in Unix milliseconds.
+    time_ms: Option<u64>,
+    /// The marker text of the user row Claude Code wrote right after it, once read: the
+    /// row whose parent is the boundary and whose whole content is one marker.
+    marker: Option<String>,
 }
 
 /// The run of rows the next row may join: its role, its provider message id, the rows so
@@ -131,6 +212,16 @@ pub struct EntryRef {
     /// `.<n>` for the n-th repeat of an identical earlier message. It equals `mid` for an
     /// entry still keyed by its content hash.
     pub hash_mid: String,
+}
+
+/// The entry a message of a model request is ([`Journal::known`]): its id, its ordinal
+/// (its position in the session's history, from 1), and the part id of each of its blocks
+/// as served (`crate::neutral::claude_code::part_ids`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KnownEntry {
+    pub mid: String,
+    pub ordinal: u64,
+    pub parts: Vec<Option<String>>,
 }
 
 /// How a call ended as the `tool_result` Claude Code stored for it tells: the rows of a
@@ -181,13 +272,23 @@ impl Response {
             cached_input_tokens: reading(counts[1]),
             cache_write_tokens: reading(counts[2]),
             output_tokens: reading(counts[3]),
-            reasoning_tokens: reading(
-                self.usage["output_tokens_details"]["thinking_tokens"].as_u64(),
-            ),
+            // Claude Code writes `output_tokens_details.thinking_tokens` beside every
+            // answer, 0 when the response reported none, so its member says nothing of
+            // what was reported; the host takes the count from the response the gateway
+            // saw (`claude_code::host`'s `step_facts`).
+            reasoning_tokens: None,
             ..self.facts.clone()
         }
     }
 }
+
+/// Where the runner's hand-outs of plan tool calls stand now ([`DispatchMark`]), asked just
+/// before each read of a session's file; `None` while no runner is attached.
+pub(crate) type ReadMarks = std::sync::Arc<dyn Fn() -> Option<DispatchMark> + Send + Sync>;
+
+/// The most reads a journal keeps marks for while their rows wait to be handed over; past
+/// it, the newest reads are merged.
+const UNHANDED_READS: usize = 64;
 
 /// The journal of one session file, read incrementally.
 pub struct Journal {
@@ -196,14 +297,31 @@ pub struct Journal {
     read_to: u64,
     /// How many complete lines were read.
     lines: u64,
+    /// Whether lines were read since the host's last pass over the journal took them
+    /// ([`Self::take_grown`]), whoever's refresh read them.
+    grown: bool,
+    /// Asked before each read for where the runner's hand-outs of plan tool calls stand;
+    /// a journal without it notes no marks.
+    marks: Option<ReadMarks>,
+    /// The reads whose rows the host hasn't handed the runner yet, oldest first: the
+    /// offset each read through, and where the hand-outs stood just before it read
+    /// ([`Self::unhanded_since`]).
+    unhanded: Vec<(u64, DispatchMark)>,
     messages: HashMap<Hash, Indexed>,
     /// Provider identities remain distinct even when their bodies are identical.
     assistant_ids: HashMap<Hash, Vec<String>>,
     assistant_bodies: HashMap<String, Hash>,
     assistant_rows: HashMap<String, Vec<Span>>,
+    /// How many content blocks the rows of each answer the file holds, by provider message
+    /// id: Claude Code writes an answer one row per block.
+    assistant_blocks: HashMap<String, usize>,
     tool_messages: HashMap<String, std::collections::BTreeSet<String>>,
     latest_tool_message: HashMap<String, String>,
-    tool_result_rows: HashMap<(String, String), Span>,
+    /// The row holding each call's result, by the call's `tool_use` id: each answer that
+    /// made a call of that id (its provider message id) with the row holding its result.
+    /// Kept by call id so the results of given calls are found without walking every
+    /// result the file holds ([`Self::results_among`]).
+    tool_results: HashMap<String, Vec<(String, Span)>>,
     visible_fingerprints: HashMap<String, Hash>,
     unlinked_blobs: std::collections::HashSet<Hash>,
     logged_unlinked: std::sync::Mutex<std::collections::HashSet<(Hash, usize)>>,
@@ -226,6 +344,55 @@ pub struct Journal {
     /// The system texts of the newest prompt snapshot ([`PROMPT_SNAPSHOT`]), once the file
     /// holds one: `Some(None)` when its `systemPrompt` isn't a list of texts.
     snapshot: Option<Option<Vec<String>>>,
+    /// The rule taking Claude Code's image notes out of every message read, on a session
+    /// whose host-text rules say so ([`image_note`]).
+    image_notes: Option<image_note::Notes>,
+    /// Whether every message read has the continuations a run's output cap held taken out,
+    /// on a session whose host-text rules say so ([`held_continuation`]).
+    continuations_out: bool,
+    /// The rule finding the session's image notes whether or not its reader takes them
+    /// out, which [`Journal::host_blocks`] marks: `None` for a session file outside a
+    /// private session folder, whose notes are never recognised.
+    note_marks: Option<image_note::Notes>,
+    /// The host-text rows Claude Code wrote ([`host_parts::host_row`]), by the byte
+    /// offset of their line, with their host code.
+    host_rows: HashMap<u64, &'static str>,
+    /// The user rows since the last answer row that showed anything (an answer of
+    /// reasoning alone doesn't count): the user messages Claude Code merges into one when
+    /// it sends them, whatever request lines it wrote between them.
+    user_stretch: Vec<Span>,
+    /// Where [`Self::user_stretch`] is kept in [`Self::marker_stretches`], once one of its
+    /// rows holds a marker's text.
+    stretch_at: Option<usize>,
+    /// Each stretch of user rows holding a marker's text, Claude Code's interrupt row or
+    /// another ([`host_parts::holds_marker`]), every row of it read so far: the rows a blob
+    /// holding a marker's text is traced to.
+    marker_stretches: Vec<Vec<Span>>,
+    /// The user message hashes more than one line set of the file gives (two messages of
+    /// the same content): which of them an entry is can't be told, so neither is traced.
+    ambiguous: std::collections::HashSet<Hash>,
+    /// The session's history before its newest compaction boundary, frozen as each
+    /// boundary is read ([`Self::settle`]): what the requests after it no longer carry.
+    settled: Result<Vec<Settled>, JournalError>,
+    /// The indexes over [`Self::settled`] while it can be read; empty once it can't.
+    settled_index: SettledIndex,
+    /// For the tests that check the indexed reads against the whole-history computation
+    /// they replaced: this journal names its entries by that computation
+    /// (`reference.rs`).
+    #[cfg(test)]
+    whole_path: bool,
+    /// The compaction boundaries Claude Code wrote, in file order.
+    boundaries: Vec<Boundary>,
+    /// Whether a request was journalled since the newest boundary (or since the start).
+    segment_open: bool,
+    /// The first message Claude Code sent after a marker, by its blob's hash: the hash of
+    /// that message without the marker and the command's records ([`marker::split`]).
+    unmerged: HashMap<Hash, Hash>,
+    /// When a request first carried each message, in Unix milliseconds.
+    carried_at: HashMap<Hash, u64>,
+    /// The part id of each block of a message as served, by the message's hash, kept once
+    /// read ([`Self::known`]).
+    part_ids: HashMap<Hash, Vec<Option<String>>>,
 }
 
 /// The `attachment` row type Claude Code records the system prompt it sends under, as
@@ -236,7 +403,13 @@ pub struct Journal {
 pub const PROMPT_SNAPSHOT: &str = "prompt_snapshot";
 
 fn hex(hash: &Hash) -> String {
-    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(2 * hash.len());
+    for byte in hash {
+        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    out
 }
 
 fn unhex(text: &str) -> Option<Hash> {
@@ -302,6 +475,37 @@ fn as_blocks(content: &Value) -> Vec<Value> {
     }
 }
 
+/// Whether `message`, a conversation row's message, is an answer row of reasoning alone:
+/// an assistant row whose blocks are all thinking, as Claude Code writes an answer that
+/// showed nothing. Claude Code writes one row per block, so an answer with text or calls
+/// after its reasoning has a later row that isn't.
+fn reasoning_alone(message: &Value) -> bool {
+    message["role"] == "assistant"
+        && message["content"].as_array().is_some_and(|blocks| {
+            !blocks.is_empty()
+                && blocks.iter().all(|block| {
+                    matches!(
+                        block["type"].as_str(),
+                        Some("thinking" | "redacted_thinking")
+                    )
+                })
+        })
+}
+
+/// The hash the session's history names `message` by, a message of a request as Claude
+/// Code sent it: its [`message_hash`], or for the first message Claude Code sends after a
+/// compaction marker, the hash of that message without the marker and the command's
+/// records merged in front of it ([`marker::split`]), which is how the journal indexes it.
+pub fn entry_hash(message: &Value) -> String {
+    if message["role"] == "user" {
+        let blocks = as_blocks(&message["content"]);
+        if let Some((_, skip)) = marker::split(&blocks) {
+            return message_hash(&json!({"role": "user", "content": blocks[skip..].to_vec()}));
+        }
+    }
+    message_hash(message)
+}
+
 /// Claude Code's content hash of `message`: SHA-256 over its canonical JSON without cache
 /// markers, string content written as one text block.
 pub fn message_hash(message: &Value) -> String {
@@ -312,33 +516,14 @@ pub fn message_hash(message: &Value) -> String {
     hex(&Sha256::digest(canonical(&message, true).as_bytes()).into())
 }
 
-/// The id of the entry at position `at` of `path`: its hash, and for a repeat of an
-/// identical earlier message, how many came before it.
-fn mid_at(path: &[Hash], at: usize) -> String {
-    let hash = &path[at];
-    let repeats = path[..at].iter().filter(|other| *other == hash).count();
+/// The id of a message `hash` that `repeats` identical messages came before: its hash,
+/// and for a repeat, how many came before it.
+fn repeat_id(hash: &Hash, repeats: usize) -> String {
     if repeats == 0 {
         hex(hash)
     } else {
         format!("{}.{repeats}", hex(hash))
     }
-}
-
-/// The ids of every entry of `path`, in order.
-fn mids_of(path: &[Hash]) -> Vec<String> {
-    let mut seen: HashMap<&Hash, usize> = HashMap::new();
-    path.iter()
-        .map(|hash| {
-            let repeats = seen.entry(hash).or_default();
-            let mid = if *repeats == 0 {
-                hex(hash)
-            } else {
-                format!("{}.{repeats}", hex(hash))
-            };
-            *repeats += 1;
-            mid
-        })
-        .collect()
 }
 
 /// The hash an entry id names.
@@ -358,6 +543,109 @@ fn message_text(message: &Value) -> String {
             .join("\n"),
         _ => String::new(),
     }
+}
+
+/// When a line of the session file was written, by its `timestamp`, in Unix milliseconds.
+fn timestamp_ms(line: &Value) -> Option<u64> {
+    line["timestamp"]
+        .as_str()
+        .and_then(|stamp| async_nats::datetime::parse_rfc3339(stamp).ok())
+        .and_then(|time| u64::try_from(time.unix_timestamp_nanos() / 1_000_000).ok())
+}
+
+/// A session-file line, its message as written.
+#[derive(serde::Deserialize)]
+struct RawLine {
+    message: Box<serde_json::value::RawValue>,
+}
+
+/// A JSON object's members in the order its text holds them, each value as written.
+#[derive(Clone)]
+struct Members(Vec<(String, Box<serde_json::value::RawValue>)>);
+
+impl<'de> serde::Deserialize<'de> for Members {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = Members;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Members, A::Error> {
+                let mut members = Vec::new();
+                while let Some(member) =
+                    map.next_entry::<String, Box<serde_json::value::RawValue>>()?
+                {
+                    members.push(member);
+                }
+                Ok(Members(members))
+            }
+        }
+        deserializer.deserialize_map(Visit)
+    }
+}
+
+impl Members {
+    /// The object as JSON text, its members in order and as written.
+    fn write(&self) -> String {
+        let members: Vec<String> = self
+            .0
+            .iter()
+            .map(|(key, value)| format!("{}:{}", Value::String(key.clone()), value.get()))
+            .collect();
+        format!("{{{}}}", members.join(","))
+    }
+}
+
+/// The blocks of `content`, a message's content as written, each without a cache marker:
+/// string content is one text block.
+fn raw_blocks(content: &serde_json::value::RawValue) -> Result<Vec<Members>, serde_json::Error> {
+    use serde_json::value::RawValue;
+    let text = content.get();
+    if text == "null" {
+        return Ok(Vec::new());
+    }
+    if text.starts_with('"') {
+        return Ok(vec![Members(vec![
+            (
+                "type".to_owned(),
+                RawValue::from_string("\"text\"".to_owned())?,
+            ),
+            ("text".to_owned(), RawValue::from_string(text.to_owned())?),
+        ])]);
+    }
+    let blocks: Vec<Members> = serde_json::from_str(text)?;
+    Ok(blocks
+        .into_iter()
+        .map(|block| {
+            Members(
+                block
+                    .0
+                    .into_iter()
+                    .filter(|(key, _)| key != "cache_control")
+                    .collect(),
+            )
+        })
+        .collect())
+}
+
+/// The text of `block`, as written, when it is a plain text block: its type and its text,
+/// nothing else.
+fn plain_text(block: &Members) -> Option<&str> {
+    let member = |name: &str| {
+        block
+            .0
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.get())
+    };
+    (block.0.len() == 2 && member("type") == Some("\"text\""))
+        .then(|| member("text"))
+        .flatten()
+        .filter(|text| text.starts_with('"'))
 }
 
 /// Whether `message`'s own blocks (not those inside a tool result) hold a block of each
@@ -405,18 +693,54 @@ pub fn served_form(message: &Value) -> Value {
 }
 
 impl Journal {
-    /// A reader of the session file at `path`, which need not exist yet.
+    /// A reader of the session file at `path`, which need not exist yet, serving every
+    /// message as Claude Code wrote it: the reader of a session recorded with no host-text
+    /// rules.
     pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self::for_session(path, 0)
+    }
+
+    /// A reader of the session file at `path` for a session recorded with host-text rules
+    /// `rules` (0 when it was recorded with none): from [`image_note::SINCE`] on, every
+    /// message it reads has Claude Code's image notes taken out, as the gateway takes them
+    /// out of the session's model requests ([`image_note::Notes::for_session`]).
+    pub fn for_session(path: impl Into<PathBuf>, rules: u32) -> Self {
+        let path = path.into();
+        let image_notes = image_note::Notes::for_session(&path, rules);
+        let note_marks = image_notes.clone().or_else(|| {
+            super::process::session_folder(&path).map(|folder| image_note::Notes::new(&folder))
+        });
         Self {
-            path: path.into(),
+            image_notes,
+            continuations_out: held_continuation::applies(rules),
+            note_marks,
+            host_rows: HashMap::new(),
+            user_stretch: Vec::new(),
+            stretch_at: None,
+            marker_stretches: Vec::new(),
+            ambiguous: Default::default(),
+            settled: Ok(Vec::new()),
+            settled_index: SettledIndex::default(),
+            #[cfg(test)]
+            whole_path: false,
+            boundaries: Vec::new(),
+            segment_open: false,
+            unmerged: HashMap::new(),
+            carried_at: HashMap::new(),
+            part_ids: HashMap::new(),
+            path,
             read_to: 0,
             lines: 0,
+            grown: false,
+            marks: None,
+            unhanded: Vec::new(),
             messages: HashMap::new(),
             assistant_ids: HashMap::new(),
             assistant_bodies: HashMap::new(),
             assistant_rows: HashMap::new(),
+            assistant_blocks: HashMap::new(),
             tool_messages: HashMap::new(),
-            tool_result_rows: HashMap::new(),
+            tool_results: HashMap::new(),
             latest_tool_message: HashMap::new(),
             visible_fingerprints: HashMap::new(),
             unlinked_blobs: Default::default(),
@@ -446,10 +770,56 @@ impl Journal {
         self.snapshot.as_ref().map(Option::as_deref)
     }
 
+    /// This journal, noting before each read where the runner's hand-outs of plan tool
+    /// calls stand, as `marks` answers ([`Self::unhanded_since`]).
+    pub(crate) fn noting_reads(mut self, marks: ReadMarks) -> Self {
+        self.marks = Some(marks);
+        self
+    }
+
     /// Read the lines appended since the last refresh. A line still being written (no
     /// newline yet) waits for the next refresh. Answers whether any line was read. A
     /// missing file is a session that hasn't written anything yet.
+    ///
+    /// Every reader of a session's file reads through here, so a read that takes in rows
+    /// notes where the hand-outs of plan tool calls stood just before it, whoever made it:
+    /// the host's pass that later hands those rows to the runner drops only the calls
+    /// handed out before they were read.
     pub fn refresh(&mut self) -> Result<bool, JournalError> {
+        let mark = self.marks.as_ref().and_then(|marks| marks());
+        let read = self.read_appended();
+        // A read that failed may have read some rows before it did.
+        if let Some(mark) = mark.filter(|_| !matches!(read, Ok(false))) {
+            self.unhanded.push((self.read_to, mark));
+            if self.unhanded.len() > UNHANDED_READS {
+                // Two reads merged count as read when the older one read: a mark too early
+                // only keeps calls longer.
+                let (through, _) = self.unhanded.remove(UNHANDED_READS);
+                self.unhanded[UNHANDED_READS - 1].0 = through;
+            }
+        }
+        read
+    }
+
+    /// Where the runner's hand-outs of plan tool calls stood when the oldest rows read but
+    /// not yet handed to the runner were read, by whichever reader; `None` when every row
+    /// read was handed over.
+    pub(crate) fn unhanded_since(&self) -> Option<DispatchMark> {
+        self.unhanded.first().map(|(_, mark)| *mark)
+    }
+
+    /// The byte offset just after the last complete line read.
+    pub fn read_through(&self) -> u64 {
+        self.read_to
+    }
+
+    /// The host handed the runner every row up to byte `offset`: the reads through it no
+    /// longer count as unhanded, and reads past it keep their marks.
+    pub fn handed_through(&mut self, offset: u64) {
+        self.unhanded.retain(|(through, _)| *through > offset);
+    }
+
+    fn read_appended(&mut self) -> Result<bool, JournalError> {
         let mut file = match File::open(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -490,7 +860,17 @@ impl Journal {
             self.lines += 1;
         }
         self.read_to = start + complete as u64;
+        self.grown = true;
         Ok(true)
+    }
+
+    /// Whether any refresh read lines since this was last asked. Every reader of the
+    /// session refreshes the one journal (a read for the gateway, the history or the
+    /// session's compaction among them), so a refresh's own answer tells only the reader
+    /// that made it of new lines; the host's pass over the journal asks here, so lines
+    /// another reader took in are still news to it.
+    pub fn take_grown(&mut self) -> bool {
+        std::mem::take(&mut self.grown)
     }
 
     fn take_line(&mut self, bytes: &[u8], span: Span) {
@@ -501,16 +881,38 @@ impl Journal {
         };
         match entry["type"].as_str() {
             Some("system") if entry["subtype"] == "compact_boundary" => {
+                // The requests after a boundary carry only what follows it: the history
+                // before it is kept as the journal named it.
+                self.settle();
+                self.boundaries.push(Boundary {
+                    uuid: entry["uuid"].as_str().unwrap_or_default().to_owned(),
+                    at: self.settled.as_ref().map_or(0, Vec::len),
+                    time_ms: timestamp_ms(&entry),
+                    marker: None,
+                });
                 self.run = None;
                 self.priming = Priming::Start;
+                self.user_stretch.clear();
+                self.stretch_at = None;
             }
             Some("api-request-blob") => {
                 if let Some(hash) = entry["hash"].as_str().and_then(unhex) {
                     let role = entry["message"]["role"].as_str().unwrap_or_default();
+                    if role == "user"
+                        && self
+                            .messages
+                            .get(&hash)
+                            .is_some_and(|indexed| matches!(indexed.source, Source::Rows(_)))
+                    {
+                        self.ambiguous.insert(hash);
+                    }
                     self.messages.entry(hash).or_insert(Indexed {
                         role: role.to_owned(),
                         source: Source::Blob(span),
                     });
+                    if role == "user" {
+                        self.take_marker_blob(hash, &entry["message"]["content"], span);
+                    }
                     if role == "assistant" {
                         let blocks = as_blocks(&entry["message"]["content"]);
                         let has_tool = blocks.iter().any(|block| block["type"] == "tool_use");
@@ -571,6 +973,7 @@ impl Journal {
                     if let Some(uuid) = entry["uuid"].as_str() {
                         self.deliveries.entry(uuid.to_owned()).or_insert(line);
                     }
+                    self.take_marker_row(&entry);
                 }
                 self.take_row(&entry, span);
             }
@@ -603,7 +1006,16 @@ impl Journal {
             keep,
             tail: tail.clone().unwrap_or_default(),
             line,
+            segment: self.boundaries.len(),
         };
+        if let Some(at) = timestamp_ms(entry) {
+            for hash in &request.tail {
+                self.carried_at.entry(*hash).or_insert(at);
+            }
+        }
+        // A request after a boundary starts the history after it: it never extends one
+        // from before.
+        let open = std::mem::replace(&mut self.segment_open, true);
         self.unjournalled.remove(id);
         let previous = self.requests.last().map(|last| last.id.clone());
         self.by_id.insert(request.id.clone(), self.requests.len());
@@ -617,7 +1029,7 @@ impl Journal {
         }
         // The usual case: the request extends the one before it.
         let request = &self.requests[latest_index];
-        let extends = request.base.is_some() && request.base == previous;
+        let extends = open && request.base.is_some() && request.base == previous;
         let extended = match (&self.latest, extends) {
             (Ok(path), true) if keep <= path.len() => {
                 let mut next = path[..keep].to_vec();
@@ -631,7 +1043,9 @@ impl Journal {
             None => self.path_of(latest_index),
         };
         if let Ok(path) = &self.latest {
-            self.latest_mids = self.mids(path, self.reply_ids.get(id).map(String::as_str));
+            let shown = self.shown(path, self.boundaries.len());
+            self.latest_mids =
+                self.segment_mids(&shown, self.reply_ids.get(id).map(String::as_str));
             // A copied prefix names the same entries, not merely equal bodies.
             // New response rows must not rename those already identified entries.
             if extends && keep <= previous_mids.len() && keep <= self.latest_mids.len() {
@@ -646,8 +1060,11 @@ impl Journal {
             if block["type"] == "tool_result" {
                 if let Some(id) = block["tool_use_id"].as_str() {
                     if let Some(mid) = self.latest_tool_message.get(id) {
-                        self.tool_result_rows
-                            .insert((mid.clone(), id.to_owned()), span);
+                        let rows = self.tool_results.entry(id.to_owned()).or_default();
+                        match rows.iter_mut().find(|(answer, _)| answer == mid) {
+                            Some((_, row)) => *row = span,
+                            None => rows.push((mid.clone(), span)),
+                        }
                     }
                 }
             }
@@ -704,6 +1121,30 @@ impl Journal {
                 visible_blocks: 0,
             });
         }
+        // Host-text rows, and the stretches of user rows holding a marker's text, are kept
+        // so a read can tell which of a message's blocks Claude Code wrote
+        // ([`Journal::host_blocks`]).
+        if role == "user" {
+            self.user_stretch.push(span);
+            let host = host_parts::host_row(entry);
+            if let Some(code) = host {
+                self.host_rows.insert(span.offset, code);
+            }
+            if (host.is_some() || host_parts::holds_marker(&message["content"]))
+                && self.stretch_at.is_none()
+            {
+                self.stretch_at = Some(self.marker_stretches.len());
+                self.marker_stretches.push(Vec::new());
+            }
+            if let Some(at) = self.stretch_at {
+                self.marker_stretches[at].clone_from(&self.user_stretch);
+            }
+        } else if !reasoning_alone(message) {
+            // Claude Code leaves an answer of reasoning alone out of every request, so the
+            // user rows on either side of it reach the model merged into one message.
+            self.user_stretch.clear();
+            self.stretch_at = None;
+        }
         let run = self.run.as_mut().expect("a run was opened above");
         for block in as_blocks(&message["content"]) {
             if !matches!(
@@ -728,6 +1169,9 @@ impl Journal {
         finished.update(Value::String(run.role.clone()).to_string().as_bytes());
         finished.update(b"}");
         let hash: Hash = finished.finalize().into();
+        if role == "user" && self.messages.contains_key(&hash) {
+            self.ambiguous.insert(hash);
+        }
         self.messages.entry(hash).or_insert(Indexed {
             role: role.to_owned(),
             source: Source::Rows(run.rows.clone()),
@@ -739,6 +1183,7 @@ impl Journal {
                         self.reply_ids.insert(request.to_owned(), mid.clone());
                     }
                     self.assistant_rows.insert(mid.clone(), run.rows.clone());
+                    self.assistant_blocks.insert(mid.clone(), run.blocks);
                     let mut visible = run.visible_hasher.clone();
                     visible.update(b"]");
                     self.visible_fingerprints
@@ -776,19 +1221,173 @@ impl Journal {
         self.assistant_bodies.insert(mid, hash);
     }
 
-    fn mids(&self, path: &[Hash], exclude: Option<&str>) -> Vec<String> {
-        let mut totals = HashMap::<Hash, usize>::new();
-        for hash in path {
-            *totals.entry(*hash).or_default() += 1;
+    /// A compaction boundary was read: the history the journal names so far (the newest
+    /// request's messages and its answer) is kept as it was named, since the requests
+    /// after the boundary start from it ([`marker`]). Nothing is kept again for a boundary
+    /// with no request since the one before it.
+    fn settle(&mut self) {
+        if !self.segment_open {
+            return;
         }
+        match self.segment_refs(true) {
+            Ok(segment) => self.keep_settled(segment),
+            Err(error) => {
+                if self.settled.is_ok() {
+                    self.settled = Err(error);
+                    self.settled_index = SettledIndex::default();
+                }
+            }
+        }
+        self.segment_open = false;
+        self.latest = Ok(Vec::new());
+        self.latest_mids = Vec::new();
+    }
+
+    /// Add `segment`, the history since the newest boundary as the journal names it, to the
+    /// settled history, and to its indexes ([`SettledIndex`]). An id the settled history
+    /// already holds can't be told apart from the earlier one by any read after it, so the
+    /// history can't be read from then on.
+    fn keep_settled(&mut self, segment: Vec<Settled>) {
+        let Ok(settled) = &mut self.settled else {
+            return;
+        };
+        let index = &mut self.settled_index;
+        for entry in segment {
+            let at = settled.len();
+            let repeated = match index.at.entry(entry.mid.clone()) {
+                std::collections::hash_map::Entry::Occupied(_) => true,
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(at);
+                    false
+                }
+            };
+            // The computation the indexes replaced never noticed a repeated id.
+            #[cfg(test)]
+            let repeated = repeated && !self.whole_path;
+            if repeated {
+                self.settled = Err(JournalError::Unresolved(format!(
+                    "the history names two messages {}",
+                    entry.mid
+                )));
+                self.settled_index = SettledIndex::default();
+                return;
+            }
+            index.positions.entry(entry.hash).or_default().push(at);
+            let role = self
+                .messages
+                .get(&entry.hash)
+                .and_then(|indexed| Role::of(&indexed.role));
+            if role.is_none() {
+                index.unroled.push(at);
+            }
+            index.roles.push(role);
+            settled.push(entry);
+        }
+    }
+
+    /// How many times message `hash` occurs in the settled history: none while that can't
+    /// be read.
+    fn settled_count(&self, hash: &Hash) -> usize {
+        if self.settled.is_err() {
+            return 0;
+        }
+        self.settled_index.positions.get(hash).map_or(0, Vec::len)
+    }
+
+    /// A user message blob holding `content`, whose hash is `hash`: when it is the first
+    /// message Claude Code sent after a marker, the message it holds without the marker and
+    /// the command's records is indexed under its own hash, read from the blob.
+    fn take_marker_blob(&mut self, hash: Hash, content: &Value, span: Span) {
+        let blocks = as_blocks(content);
+        let Some((_, skip)) = marker::split(&blocks) else {
+            return;
+        };
+        let trimmed = json!({"role": "user", "content": blocks[skip..].to_vec()});
+        let Some(unmerged) = unhex(&message_hash(&trimmed)) else {
+            return;
+        };
+        if self.messages.contains_key(&unmerged) {
+            self.ambiguous.insert(unmerged);
+        }
+        self.messages.entry(unmerged).or_insert(Indexed {
+            role: "user".to_owned(),
+            source: Source::Trimmed {
+                blob: hash,
+                span,
+                skip,
+            },
+        });
+        self.unmerged.insert(hash, unmerged);
+    }
+
+    /// A user row: when it is the row Claude Code wrote right after the newest boundary
+    /// (its parent) and its whole content is one marker, the boundary is that marker's.
+    fn take_marker_row(&mut self, entry: &Value) {
+        let Some(boundary) = self.boundaries.last_mut() else {
+            return;
+        };
+        if boundary.marker.is_some() || entry["parentUuid"].as_str() != Some(&boundary.uuid) {
+            return;
+        }
+        let content = &entry["message"]["content"];
+        let text = match content {
+            Value::String(text) => Some(text.as_str()),
+            Value::Array(blocks) => match blocks.as_slice() {
+                [block] if block["type"] == "text" => block["text"].as_str(),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(text) = text.filter(|text| marker::id_of(text).is_some()) {
+            boundary.marker = Some(text.to_owned());
+        }
+    }
+
+    /// `path`, the messages of a request of the history after `segment` boundaries, as the
+    /// session's history holds them: the first message after a boundary without the marker
+    /// and the command's records Claude Code merged in front of it.
+    fn shown(&self, path: &[Hash], segment: usize) -> Vec<Hash> {
+        let mut shown = path.to_vec();
+        if segment > 0 {
+            if let Some(first) = shown.first_mut() {
+                if let Some(unmerged) = self.unmerged.get(first) {
+                    *first = *unmerged;
+                }
+            }
+        }
+        shown
+    }
+
+    /// The ids of `shown`, the newest request's messages as the history holds them
+    /// ([`Self::shown`]), named after the history kept before the newest boundary, so a
+    /// repeat of an earlier message counts the kept ones too.
+    ///
+    /// A message's id depends on the kept history only through how often each message
+    /// occurs there ([`Self::settled_count`]), so only `shown` is walked.
+    fn segment_mids(&self, shown: &[Hash], exclude: Option<&str>) -> Vec<String> {
+        #[cfg(test)]
+        if self.whole_path {
+            return self.reference_segment_mids(shown, exclude);
+        }
+        // How often each message occurs in the kept history and `shown` together.
+        let mut totals = HashMap::<Hash, usize>::new();
+        for hash in shown {
+            *totals
+                .entry(*hash)
+                .or_insert_with(|| self.settled_count(hash)) += 1;
+        }
+        // How many of each came before the message being named, kept ones included.
         let mut seen = HashMap::<Hash, usize>::new();
         let mut candidates = HashMap::<Hash, Vec<&String>>::new();
-        path.iter()
-            .zip(mids_of(path))
-            .map(|(hash, fallback)| {
-                let occurrence = seen.entry(*hash).or_default();
+        shown
+            .iter()
+            .map(|hash| {
+                let occurrence = seen
+                    .entry(*hash)
+                    .or_insert_with(|| self.settled_count(hash));
+                let fallback = || repeat_id(hash, *occurrence);
                 let mid = if self.unlinked_blobs.contains(hash) {
-                    fallback
+                    fallback()
                 } else {
                     let ids = candidates.entry(*hash).or_insert_with(|| {
                         self.assistant_ids
@@ -801,17 +1400,109 @@ impl Journal {
                             .unwrap_or_default()
                     });
                     if ids.len() > totals[hash] {
-                        fallback
+                        fallback()
                     } else {
                         ids.get(*occurrence)
-                            .map(|mid| (*mid).clone())
-                            .unwrap_or(fallback)
+                            .map_or_else(fallback, |mid| (*mid).clone())
                     }
                 };
                 *occurrence += 1;
                 mid
             })
             .collect()
+    }
+
+    /// The history since the newest boundary: the newest request's messages and, with
+    /// `with_reply`, its answer when the file holds one, each with its id and hash id.
+    /// Empty when no request was journalled since that boundary.
+    fn segment_refs(&self, with_reply: bool) -> Result<Vec<Settled>, JournalError> {
+        #[cfg(test)]
+        if self.whole_path {
+            return self.reference_segment_refs(with_reply);
+        }
+        if let Err(error) = &self.settled {
+            return Err(error.clone());
+        }
+        if !self.segment_open {
+            return Ok(Vec::new());
+        }
+        let latest = self.latest.as_ref().map_err(Clone::clone)?;
+        let mut path = self.shown(latest, self.boundaries.len());
+        if with_reply {
+            if let Some(reply) = self
+                .latest_request()
+                .and_then(|request| self.replies.get(request))
+            {
+                path.push(*reply);
+            }
+        }
+        // Each message's hash id: its hash, numbered on from its repeats in the kept
+        // history.
+        let mut seen = HashMap::<Hash, usize>::new();
+        let hash_mids: Vec<String> = path
+            .iter()
+            .map(|hash| {
+                let repeats = seen
+                    .entry(*hash)
+                    .or_insert_with(|| self.settled_count(hash));
+                let mid = repeat_id(hash, *repeats);
+                *repeats += 1;
+                mid
+            })
+            .collect();
+        let mut mids = self.latest_mids.clone();
+        if mids.len() < path.len() {
+            mids.push(hash_mids.last().cloned().unwrap_or_default());
+        }
+        if with_reply {
+            // The appended reply has explicit requestRef ownership, even if its
+            // body equals an older response no longer present in this request.
+            if let Some(mid) = self.latest_request().and_then(|id| self.reply_ids.get(id)) {
+                if let Some(reply) = mids.last_mut() {
+                    *reply = mid.clone();
+                }
+            }
+        }
+        Ok(path
+            .into_iter()
+            .zip(mids)
+            .zip(hash_mids)
+            .map(|((hash, mid), hash_mid)| Settled {
+                hash,
+                mid,
+                hash_mid,
+            })
+            .collect())
+    }
+
+    /// The id the message at `at` of `shown`, a request's messages as the history holds
+    /// them in the history after `segment` boundaries, is named by when it is no answer:
+    /// its hash, and for a repeat of an identical earlier message of the history, how many
+    /// came before it.
+    fn history_mid(&self, segment: usize, shown: &[Hash], at: usize) -> String {
+        #[cfg(test)]
+        if self.whole_path {
+            return self.reference_history_mid(segment, shown, at);
+        }
+        let hash = &shown[at];
+        let before = match (
+            segment
+                .checked_sub(1)
+                .and_then(|newest| self.boundaries.get(newest)),
+            &self.settled,
+        ) {
+            (Some(boundary), Ok(settled)) => {
+                // The kept history before that boundary: its first `end` messages.
+                let end = boundary.at.min(settled.len());
+                self.settled_index
+                    .positions
+                    .get(hash)
+                    .map_or(0, |positions| positions.partition_point(|kept| *kept < end))
+            }
+            _ => 0,
+        };
+        let repeats = before + shown[..at].iter().filter(|other| *other == hash).count();
+        repeat_id(hash, repeats)
     }
 
     fn hash_for_mid(&self, mid: &str) -> Option<Hash> {
@@ -838,7 +1529,7 @@ impl Journal {
         }
         match &self.messages.get(&hash)?.source {
             Source::Rows(spans) => Some(spans),
-            Source::Blob(_) => None,
+            Source::Blob(_) | Source::Trimmed { .. } => None,
         }
     }
 
@@ -903,6 +1594,21 @@ impl Journal {
             .is_some_and(|request| self.replies.contains_key(request))
     }
 
+    /// The newest request's answer, as far as the file holds it: its provider message id,
+    /// and how many content blocks its rows written so far hold. `None` when the file holds
+    /// no answer to that request under a provider message id.
+    pub fn latest_reply(&self) -> Option<(&str, usize)> {
+        let request = self.latest_request()?;
+        let mid = self.reply_ids.get(request)?;
+        // The request's answer is the provider message whose rows end with the reply the
+        // request names; a row written after it (one of Claude Code's own `<synthetic>`
+        // rows, say) is a different body, and then no answer is named.
+        if self.assistant_bodies.get(mid) != self.replies.get(request) {
+            return None;
+        }
+        Some((mid, *self.assistant_blocks.get(mid)?))
+    }
+
     /// The provider message ids of the answers the file holds that carry a `tool_use`
     /// block with id `tool_use`, in id order: more than one when two responses used the
     /// same id.
@@ -930,21 +1636,8 @@ impl Journal {
         mid: &str,
         tool_use: &str,
     ) -> Result<Option<StoredResult>, JournalError> {
-        let Some(span) = self
-            .tool_result_rows
-            .get(&(mid.to_owned(), tool_use.to_owned()))
-        else {
+        let Some((row, block)) = self.result_row(mid, tool_use)? else {
             return Ok(None);
-        };
-        let row = Self::read_line(&mut self.open()?, *span)?;
-        let Some(block) = as_blocks(&row["message"]["content"])
-            .into_iter()
-            .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == tool_use)
-        else {
-            return Err(JournalError::Changed(format!(
-                "the line at byte {} no longer holds the call's result",
-                span.offset
-            )));
         };
         // Claude Code marks the call's permission on the result's row; a decision other
         // than `accept` means the tool never ran.
@@ -961,14 +1654,57 @@ impl Journal {
         }))
     }
 
+    /// The `tool_result` block the file holds for call `tool_use` of answer `mid`, as
+    /// Claude Code stored it, or `None` while it holds none.
+    pub fn result_block(&self, mid: &str, tool_use: &str) -> Result<Option<Value>, JournalError> {
+        Ok(self.result_row(mid, tool_use)?.map(|(_, block)| block))
+    }
+
+    /// The user row holding the result of call `tool_use` of answer `mid`, and that
+    /// result's `tool_result` block, or `None` while the file holds no result for it.
+    fn result_row(
+        &self,
+        mid: &str,
+        tool_use: &str,
+    ) -> Result<Option<(Value, Value)>, JournalError> {
+        let Some(span) = self.result_span(mid, tool_use) else {
+            return Ok(None);
+        };
+        let row = Self::read_line(&mut self.open()?, span)?;
+        let Some(block) = as_blocks(&row["message"]["content"])
+            .into_iter()
+            .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == tool_use)
+        else {
+            return Err(JournalError::Changed(format!(
+                "the line at byte {} no longer holds the call's result",
+                span.offset
+            )));
+        };
+        Ok(Some((row, block)))
+    }
+
+    /// The row holding the result of call `tool_use` of answer `mid`, once the file holds
+    /// one.
+    fn result_span(&self, mid: &str, tool_use: &str) -> Option<Span> {
+        self.tool_results
+            .get(tool_use)?
+            .iter()
+            .find(|(answer, _)| answer == mid)
+            .map(|(_, row)| *row)
+    }
+
     /// The calls whose results the file holds, as `(answer id, tool_use id)`, among the
     /// `tool_use` ids `ids`.
     pub fn results_among(&self, ids: &std::collections::BTreeSet<String>) -> Vec<(String, String)> {
-        let mut found: Vec<(String, String)> = self
-            .tool_result_rows
-            .keys()
-            .filter(|(_, id)| ids.contains(id))
-            .cloned()
+        let mut found: Vec<(String, String)> = ids
+            .iter()
+            .flat_map(|id| {
+                self.tool_results
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .map(|(answer, _)| (answer.clone(), id.clone()))
+            })
             .collect();
         found.sort();
         found
@@ -978,49 +1714,49 @@ impl Journal {
     /// `with_reply` the answer to that request when Claude Code has written it (a caller
     /// passes it once the turn that request belonged to has ended, so a reply still being
     /// written is never taken). Every message must be one the file holds.
+    ///
+    /// After a compaction boundary the newest request carries only what follows the
+    /// boundary, so the history before it comes first, as the journal named it when the
+    /// boundary was read ([`Self::settle`]), and the first message after the boundary
+    /// stands without the marker and the command's records ([`marker::split`]). The
+    /// entries before a marker keep their ids and positions, and the ones after it are
+    /// numbered on from them.
     pub fn entries(&self, with_reply: bool) -> Result<Vec<EntryRef>, JournalError> {
-        let mut path = self.latest.clone()?;
-        if with_reply {
-            if let Some(reply) = self
-                .latest_request()
-                .and_then(|request| self.replies.get(request))
-            {
-                path.push(*reply);
-            }
-        }
-        let mut mids = self.latest_mids.clone();
-        if mids.len() < path.len() {
-            mids.push(mid_at(&path, path.len() - 1));
-        }
-        if with_reply {
-            // The appended reply has explicit requestRef ownership, even if its
-            // body equals an older response no longer present in this request.
-            if let Some(mid) = self.latest_request().and_then(|id| self.reply_ids.get(id)) {
-                if let Some(reply) = mids.last_mut() {
-                    *reply = mid.clone();
-                }
-            }
-        }
-        path.iter()
-            .zip(mids)
-            .zip(mids_of(&path))
-            .enumerate()
-            .map(|(slot, ((hash, mid), hash_mid))| {
-                let indexed = self.messages.get(hash).ok_or_else(|| {
+        let history = self.history(with_reply)?;
+        Ok((0..history.len()).map(|at| history.entry(at)).collect())
+    }
+
+    /// The session's entries ([`Self::entries`], with `with_reply`) as a view that makes
+    /// each entry only when it is read ([`HistoryView`]). Fails as [`Self::entries`] does:
+    /// when a message of the history isn't one the file holds.
+    pub fn history(&self, with_reply: bool) -> Result<HistoryView<'_>, JournalError> {
+        let settled = self.settled.as_ref().map_err(Clone::clone)?;
+        let segment = self.segment_refs(with_reply)?;
+        let role = |hash: &Hash| {
+            self.messages
+                .get(hash)
+                .map(|indexed| indexed.role.as_str())
+                .ok_or_else(|| {
                     JournalError::Unresolved(format!("message {} isn't in the file", hex(hash)))
-                })?;
-                if indexed.role == "assistant" && (self.unlinked_blobs.contains(hash) || self.assistant_ids.get(hash).is_some_and(|ids| ids.len() > 1)) && !self.assistant_rows.contains_key(&mid)
-                    && self.logged_unlinked.lock().unwrap_or_else(|poison| poison.into_inner()).insert((*hash, slot)) {
-                    tracing::warn!(target: "claude_code", session = ?self.path.file_stem(), slot = slot + 1, "assistant blob has no unique provider identity");
-                }
-                Ok(EntryRef {
-                    mid,
-                    role: indexed.role.clone(),
-                    body_hash: hex(hash),
-                    hash_mid,
                 })
-            })
-            .collect()
+        };
+        let late_roles = self
+            .settled_index
+            .unroled
+            .iter()
+            .map(|&at| Ok((at, role(&settled[at].hash)?)))
+            .collect::<Result<_, JournalError>>()?;
+        let segment_roles = segment
+            .iter()
+            .map(|entry| role(&entry.hash))
+            .collect::<Result<_, _>>()?;
+        Ok(HistoryView {
+            journal: self,
+            settled,
+            segment,
+            segment_roles,
+            late_roles,
+        })
     }
 
     /// The messages of the request `id` as Claude Code sent them, cache markers aside,
@@ -1057,6 +1793,353 @@ impl Journal {
         Ok(out)
     }
 
+    /// The session's history as its compaction reads it, after message `after` (from its
+    /// start when `None`): one row per entry ([`Self::entries`], with `with_reply`) and one
+    /// per compaction marker Claude Code wrote, in order. `None` when `after` names
+    /// neither. Rows:
+    ///
+    /// - an entry: `{"id": <mid>, "type": "message", "role", "message": <served form>,
+    ///   "time": {"created": <ms>}}`, an answer's with the `model` and `usage` its response
+    ///   recorded (none for one Claude Code wrote itself). An answer's time is when its last
+    ///   row was written; any other message's, when a request first carried it;
+    /// - a marker: `{"id": <the boundary row's uuid>, "type": "compaction", "marker":
+    ///   <the marker text>, "time": {"created": <ms>}}`, once Claude Code wrote the marker's
+    ///   row after its boundary.
+    pub fn transcript(
+        &self,
+        with_reply: bool,
+        after: Option<&str>,
+    ) -> Result<Option<Vec<Value>>, JournalError> {
+        let history = self.history(with_reply)?;
+        let len = history.len();
+        // Each marker stands just before the entry at its boundary's `at`, after every
+        // entry when the history ends there. The boundaries' `at` never decrease while the
+        // settled history can be read, so the markers standing before entry `at` are a
+        // prefix of them.
+        let markers: Vec<&Boundary> = self
+            .boundaries
+            .iter()
+            .filter(|boundary| boundary.marker.is_some())
+            .collect();
+        let markers_before = |at: usize| markers.partition_point(|boundary| boundary.at <= at);
+        // Where the rows start: at which entry, and at which marker.
+        let (first_entry, first_marker) = match after {
+            None => (0, 0),
+            Some(after) => {
+                // `after` as an entry, and as a marker, each with its place among the
+                // rows; the earlier one counts.
+                let entry = history
+                    .position_of_mid(after)
+                    .map(|at| (at + markers_before(at), at));
+                let marker = markers
+                    .iter()
+                    .position(|boundary| boundary.uuid == after)
+                    .map(|k| (k + markers[k].at.min(len), k));
+                match (entry, marker) {
+                    (Some((entry_row, _)), Some((marker_row, k))) if marker_row < entry_row => {
+                        (markers[k].at.min(len), k + 1)
+                    }
+                    (Some((_, at)), _) => (at + 1, markers_before(at)),
+                    (None, Some((_, k))) => (markers[k].at.min(len), k + 1),
+                    (None, None) => return Ok(None),
+                }
+            }
+        };
+        if first_entry >= len && first_marker >= markers.len() {
+            return Ok(Some(Vec::new()));
+        }
+        let marker_row = |boundary: &Boundary| {
+            json!({
+                "id": boundary.uuid,
+                "type": "compaction",
+                "marker": boundary.marker,
+                "time": {"created": boundary.time_ms},
+            })
+        };
+        let mut file = self.open()?;
+        let mut rows = Vec::new();
+        let mut next_marker = first_marker;
+        for at in first_entry..len {
+            while let Some(boundary) = markers
+                .get(next_marker)
+                .filter(|boundary| boundary.at <= at)
+            {
+                rows.push(marker_row(boundary));
+                next_marker += 1;
+            }
+            rows.push(self.transcript_row(&mut file, &history.entry(at))?);
+        }
+        rows.extend(
+            markers[next_marker..]
+                .iter()
+                .map(|boundary| marker_row(boundary)),
+        );
+        Ok(Some(rows))
+    }
+
+    /// The rows of entries `mids` as [`Self::transcript`] (with `with_reply`) gives them, by
+    /// id, reading only those messages from the file: for a compaction read that needs a
+    /// few entries before the session's window and would otherwise read every row. An id
+    /// that names no entry is left out.
+    pub fn transcript_rows(
+        &self,
+        with_reply: bool,
+        mids: &[&str],
+    ) -> Result<HashMap<String, Value>, JournalError> {
+        let mut out = HashMap::with_capacity(mids.len());
+        if mids.is_empty() {
+            return Ok(out);
+        }
+        let wanted: std::collections::HashSet<&str> = mids.iter().copied().collect();
+        let mut file = self.open()?;
+        let history = self.history(with_reply)?;
+        // Read in history order, as the first entry each id names.
+        for at in history.positions_of_mids(&wanted) {
+            let entry = history.entry(at);
+            let row = self.transcript_row(&mut file, &entry)?;
+            out.insert(entry.mid, row);
+        }
+        Ok(out)
+    }
+
+    /// [`Self::transcript`]'s row for `entry`.
+    fn transcript_row(&self, file: &mut File, entry: &EntryRef) -> Result<Value, JournalError> {
+        let hash = unhex(&entry.body_hash).ok_or_else(|| {
+            JournalError::Unresolved(format!("entry {} names no hash", entry.mid))
+        })?;
+        let message = self.read_message(file, &hash)?;
+        let mut row = json!({
+            "id": entry.mid,
+            "type": "message",
+            "role": entry.role,
+            "message": served_form(&message),
+        });
+        let mut created = None;
+        if entry.role == "assistant" {
+            // Claude Code writes an answer's model and usage on each of its rows; the last
+            // one carries the counts the response ended with.
+            if let Some(last) = self.row_spans(&entry.mid).and_then(<[Span]>::last) {
+                let line = Self::read_line(file, *last)?;
+                created = timestamp_ms(&line);
+                let reported =
+                    line["message"]["model"] != "<synthetic>" && line["isApiErrorMessage"] != true;
+                if reported {
+                    row["model"] = line["message"]["model"].clone();
+                    row["usage"] = line["message"]["usage"].clone();
+                }
+            }
+        }
+        let created = created.or_else(|| self.carried(&hash));
+        row["time"] = json!({ "created": created });
+        Ok(row)
+    }
+
+    /// When a request first carried message `hash`: for the first message after a marker,
+    /// when one first carried the blob it was read from.
+    fn carried(&self, hash: &Hash) -> Option<u64> {
+        self.carried_at
+            .get(hash)
+            .copied()
+            .or_else(|| match &self.messages.get(hash)?.source {
+                Source::Trimmed { blob, .. } => self.carried_at.get(blob).copied(),
+                _ => None,
+            })
+    }
+
+    /// The compaction markers Claude Code wrote, in order: each one's marker text, once
+    /// the marker's row after its boundary is in the file.
+    pub fn markers(&self) -> Vec<&str> {
+        self.boundaries
+            .iter()
+            .filter_map(|boundary| boundary.marker.as_deref())
+            .collect()
+    }
+
+    /// The entries a model request carries, given `hashes`, the content hash of each of its
+    /// messages ([`message_hash`]) in request order: for each message, its entry
+    /// ([`KnownEntry`]), or `None` while the history doesn't hold it at that place. The
+    /// request's messages are a stretch of the history ([`Self::entries`], with
+    /// `with_reply`), found where most of them line up, the latest such stretch when more
+    /// than one does; its newest messages may not be in the history yet (a request's
+    /// journal entry follows it).
+    pub fn known(
+        &mut self,
+        with_reply: bool,
+        hashes: &[String],
+    ) -> Result<Vec<Option<KnownEntry>>, JournalError> {
+        // The request's stretch of the history, each entry's id and message hash.
+        let (start, stretch) = {
+            let history = self.history(with_reply)?;
+            let (start, matched) = history.align(hashes);
+            let stretch: Vec<(String, Hash)> = (start..start + matched)
+                .map(|at| (history.mid(at).to_owned(), *history.hash(at)))
+                .collect();
+            (start, stretch)
+        };
+        let mut file = None;
+        let mut known = Vec::with_capacity(hashes.len());
+        for (at, (mid, hash)) in stretch.into_iter().enumerate() {
+            let parts = match self.part_ids.get(&hash) {
+                Some(parts) => parts.clone(),
+                None => {
+                    let file = match &mut file {
+                        Some(file) => file,
+                        None => file.insert(self.open()?),
+                    };
+                    let message = served_form(&self.read_message(file, &hash)?);
+                    let parts = crate::neutral::claude_code::part_ids(&message);
+                    self.part_ids.insert(hash, parts.clone());
+                    parts
+                }
+            };
+            known.push(Some(KnownEntry {
+                mid,
+                ordinal: (start + at + 1) as u64,
+                parts,
+            }));
+        }
+        known.resize(hashes.len(), None);
+        Ok(known)
+    }
+
+    /// The messages of the history from after message `cut` (from its start when `None`)
+    /// up to the compaction marker `marker`, oldest first, each in the bytes Claude Code
+    /// sends it in when it isn't a request's last message ([`Self::wire_bytes`]). Empty
+    /// when `cut` comes after the marker. `None` when no boundary of the file holds that
+    /// marker; an error when the history doesn't hold `cut`.
+    pub fn marker_messages(
+        &self,
+        marker: &str,
+        cut: Option<&str>,
+    ) -> Result<Option<Vec<Vec<u8>>>, JournalError> {
+        let Some(boundary) = self
+            .boundaries
+            .iter()
+            .rev()
+            .find(|boundary| boundary.marker.as_deref() == Some(marker))
+        else {
+            return Ok(None);
+        };
+        let settled = self.settled.as_ref().map_err(Clone::clone)?;
+        let end = boundary.at.min(settled.len());
+        let start = match cut {
+            None => 0,
+            Some(cut) => match self.settled_index.at.get(cut).filter(|at| **at < end) {
+                Some(at) => at + 1,
+                None if self.history(true)?.position_of_mid(cut).is_some() => end,
+                None => {
+                    return Err(JournalError::Unresolved(format!(
+                        "the history holds no message {cut}"
+                    )))
+                }
+            },
+        };
+        if start >= end {
+            return Ok(Some(Vec::new()));
+        }
+        let mut file = self.open()?;
+        settled[start..end]
+            .iter()
+            .map(|kept| self.wire_bytes(&mut file, &kept.hash))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
+
+    /// Message `hash` in the bytes Claude Code 2.1.318 sends it in when it isn't a
+    /// request's last message: its members in Claude Code's order with the blocks as the
+    /// file holds them, Claude Code's tool names and the escape character the host puts in
+    /// front of a person's text starting with `/` kept, and no cache marker. A user or system message holding one plain
+    /// text block goes as that text, as Claude Code sends it ([`served_form`]).
+    fn wire_bytes(&self, file: &mut File, hash: &Hash) -> Result<Vec<u8>, JournalError> {
+        let indexed = self.messages.get(hash).ok_or_else(|| {
+            JournalError::Unresolved(format!("message {} isn't in the file", hex(hash)))
+        })?;
+        let changed = |offset: u64| {
+            JournalError::Changed(format!("the line at byte {offset} no longer parses"))
+        };
+        let role = Value::String(indexed.role.clone()).to_string();
+        let (members, blocks) = match &indexed.source {
+            Source::Blob(span) | Source::Trimmed { span, .. } => {
+                let line = Self::read_text(file, *span)?;
+                let line: RawLine =
+                    serde_json::from_str(&line).map_err(|_| changed(span.offset))?;
+                let members: Members =
+                    serde_json::from_str(line.message.get()).map_err(|_| changed(span.offset))?;
+                let content = members
+                    .0
+                    .iter()
+                    .find(|(key, _)| key == "content")
+                    .map(|(_, content)| raw_blocks(content))
+                    .transpose()
+                    .map_err(|_| changed(span.offset))?
+                    .unwrap_or_default();
+                let skip = match &indexed.source {
+                    Source::Trimmed { skip, .. } => (*skip).min(content.len()),
+                    _ => 0,
+                };
+                (members.0, content[skip..].to_vec())
+            }
+            Source::Rows(spans) => {
+                let mut blocks = Vec::new();
+                for span in spans {
+                    let line = Self::read_text(file, *span)?;
+                    let line: RawLine =
+                        serde_json::from_str(&line).map_err(|_| changed(span.offset))?;
+                    let message: Members = serde_json::from_str(line.message.get())
+                        .map_err(|_| changed(span.offset))?;
+                    if let Some((_, content)) = message.0.iter().find(|(key, _)| key == "content") {
+                        blocks.extend(raw_blocks(content).map_err(|_| changed(span.offset))?);
+                    }
+                }
+                (Vec::new(), blocks)
+            }
+        };
+        let content = match blocks.as_slice() {
+            [block] if indexed.role != "assistant" => match plain_text(block) {
+                Some(text) => text.to_owned(),
+                None => format!("[{}]", block.write()),
+            },
+            _ => format!(
+                "[{}]",
+                blocks
+                    .iter()
+                    .map(Members::write)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        };
+        // A blob keeps the members Claude Code sends beside the content (a system
+        // message's `output_config`), in its order; a message made of rows is its role and
+        // content.
+        let mut out = Vec::new();
+        if members.is_empty() {
+            out.push(format!("\"role\":{role}"));
+            out.push(format!("\"content\":{content}"));
+        } else {
+            for (key, value) in &members {
+                let value = if key == "content" {
+                    content.as_str()
+                } else {
+                    value.get()
+                };
+                out.push(format!("{}:{value}", Value::String(key.clone())));
+            }
+        }
+        Ok(format!("{{{}}}", out.join(",")).into_bytes())
+    }
+
+    /// The line at `span`, as the file holds it.
+    fn read_text(file: &mut File, span: Span) -> Result<String, JournalError> {
+        file.seek(SeekFrom::Start(span.offset))
+            .map_err(|error| JournalError::Unreadable(error.to_string()))?;
+        let mut bytes = vec![0; span.len as usize];
+        file.read_exact(&mut bytes)
+            .map_err(|error| JournalError::Unreadable(error.to_string()))?;
+        String::from_utf8(bytes).map_err(|_| {
+            JournalError::Changed(format!("the line at byte {} isn't text", span.offset))
+        })
+    }
+
     /// The entry the prompt delivered under `uuid` landed in: the message of the first
     /// request journalled after the prompt's row that carries it. `None` while no request
     /// has carried it yet. A prompt with text is found by its text, newest message first.
@@ -1077,7 +2160,8 @@ impl Journal {
         let Some(index) = self.requests.iter().position(|request| request.line > line) else {
             return Ok(None);
         };
-        let path = self.path_of(index)?;
+        let segment = self.requests[index].segment;
+        let path = self.shown(&self.path_of(index)?, segment);
         let first_new = self.requests[index].keep.min(path.len());
         let mut file = self.open()?;
         if text.is_empty() {
@@ -1087,7 +2171,7 @@ impl Journal {
             for at in first_new..path.len() {
                 let message = self.read_message(&mut file, &path[at])?;
                 if message["role"] == "user" && carries_media(&message, media) {
-                    return Ok(Some(mid_at(&path, at)));
+                    return Ok(Some(self.history_mid(segment, &path, at)));
                 }
             }
             return Ok(None);
@@ -1095,7 +2179,7 @@ impl Journal {
         for at in (first_new..path.len()).rev() {
             let message = self.read_message(&mut file, &path[at])?;
             if message_text(&message).contains(text) {
-                return Ok(Some(mid_at(&path, at)));
+                return Ok(Some(self.history_mid(segment, &path, at)));
             }
         }
         Ok(None)
@@ -1177,11 +2261,8 @@ impl Journal {
         let mut facts = self.entry_facts(mid)?;
         for call in &mut facts.tool_calls {
             if call.started_at_ms.is_some() {
-                if let Some(span) = self
-                    .tool_result_rows
-                    .get(&(mid.to_owned(), call.call_id.clone()))
-                {
-                    let result = self.row_facts("", &[*span])?;
+                if let Some(span) = self.result_span(mid, &call.call_id) {
+                    let result = self.row_facts("", &[span])?;
                     if let Some(result) = result
                         .tool_calls
                         .iter()
@@ -1271,11 +2352,36 @@ impl Journal {
     /// content as a block list, and with a person's text as it was sent: the mark the host
     /// put in front of a prompt Claude Code would take for a command is taken off
     /// ([`super::stream::prompt_text::restore_message`]) once the message is known to be the
-    /// one Claude Code hashed.
+    /// one Claude Code hashed. On a session that takes out the continuations a run's output
+    /// cap held ([`held_continuation`]) and Claude Code's image notes ([`image_note`]), they
+    /// are taken out then too, in that order, as the gateway takes them out of the model's
+    /// requests.
     fn read_message(&self, file: &mut File, hash: &Hash) -> Result<Value, JournalError> {
+        let (mut message, _) = self.read_raw(file, hash, false)?;
+        super::stream::prompt_text::restore_message(&mut message);
+        if self.continuations_out {
+            held_continuation::strip_message(&mut message);
+        }
+        if let Some(notes) = &self.image_notes {
+            notes.strip_message(&mut message);
+        }
+        Ok(message)
+    }
+
+    /// The message `hash` names as the file holds it, its content as a block list, before
+    /// any reader rule, checked against its hash. With `traced`, also the host code of
+    /// the row each block came from ([`host_parts::host_row`]): `None` for a block of
+    /// any other row, and for every block of a blob [`Self::blob_origins`] can't trace.
+    fn read_raw(
+        &self,
+        file: &mut File,
+        hash: &Hash,
+        traced: bool,
+    ) -> Result<(Value, Vec<Option<&'static str>>), JournalError> {
         let indexed = self.messages.get(hash).ok_or_else(|| {
             JournalError::Unresolved(format!("message {} isn't in the file", hex(hash)))
         })?;
+        let mut origins = Vec::new();
         let message = match &indexed.source {
             Source::Blob(span) => {
                 let line = Self::read_line(file, *span)?;
@@ -1292,9 +2398,28 @@ impl Journal {
                 let mut blocks = Vec::new();
                 for span in spans {
                     let line = Self::read_line(file, *span)?;
-                    blocks.extend(as_blocks(&line["message"]["content"]));
+                    let row = as_blocks(&line["message"]["content"]);
+                    if traced {
+                        let code = self.host_rows.get(&span.offset).copied();
+                        origins.extend(std::iter::repeat_n(code, row.len()));
+                    }
+                    blocks.extend(row);
                 }
                 json!({"role": indexed.role, "content": blocks})
+            }
+            Source::Trimmed { blob, span, skip } => {
+                let line = Self::read_line(file, *span)?;
+                if line["hash"].as_str() != Some(hex(blob).as_str()) {
+                    return Err(JournalError::Changed(format!("blob {} moved", hex(blob))));
+                }
+                let whole =
+                    json!({"role": "user", "content": as_blocks(&line["message"]["content"])});
+                if traced {
+                    origins = self.blob_origins(file, blob, &whole)?;
+                    origins.drain(..(*skip).min(origins.len()));
+                }
+                let blocks = whole["content"].as_array().map_or(&[][..], Vec::as_slice);
+                json!({"role": "user", "content": blocks[(*skip).min(blocks.len())..].to_vec()})
             }
         };
         if message_hash(&message) != hex(hash) {
@@ -1303,11 +2428,295 @@ impl Journal {
                 hex(hash)
             )));
         }
-        let mut message = message;
+        if traced && matches!(indexed.source, Source::Blob(_)) {
+            origins = self.blob_origins(file, hash, &message)?;
+        }
+        Ok((message, origins))
+    }
+
+    /// The interrupt code of the row each block of `blob`, the user message blob `hash`,
+    /// came from: found by merging rows of a stretch of user rows holding a marker's text
+    /// ([`Self::marker_stretches`]), any unbroken part of it, the way Claude Code merges
+    /// consecutive user messages ([`host_parts::merged`]), keeping each merge with the
+    /// blob's hash. Every block is `None` when no merge has it, when two such merges trace
+    /// the blocks differently, or when no block of the blob could be a marker.
+    fn blob_origins(
+        &self,
+        file: &mut File,
+        hash: &Hash,
+        blob: &Value,
+    ) -> Result<Vec<Option<&'static str>>, JournalError> {
+        let blocks = blob["content"].as_array().map_or(&[][..], Vec::as_slice);
+        let untraced = vec![None; blocks.len()];
+        if blob["role"] != "user"
+            || !blocks
+                .iter()
+                .any(|block| host_parts::marker_block(block).is_some())
+        {
+            return Ok(untraced);
+        }
+        let mut traced: Option<Vec<Option<&'static str>>> = None;
+        for stretch in &self.marker_stretches {
+            let mut rows = Vec::with_capacity(stretch.len());
+            for span in stretch {
+                let line = Self::read_line(file, *span)?;
+                rows.push((
+                    self.host_rows.get(&span.offset).copied(),
+                    as_blocks(&line["message"]["content"]),
+                ));
+            }
+            for start in 0..rows.len() {
+                for end in start + 1..=rows.len() {
+                    let merged = host_parts::merged(rows[start..end].to_vec());
+                    let (origins, content): (Vec<_>, Vec<_>) = merged.into_iter().unzip();
+                    if message_hash(&json!({"role": "user", "content": content})) != hex(hash) {
+                        continue;
+                    }
+                    match &traced {
+                        Some(earlier) if *earlier != origins => return Ok(untraced),
+                        Some(_) => {}
+                        None => traced = Some(origins),
+                    }
+                }
+            }
+        }
+        Ok(traced.unwrap_or(untraced))
+    }
+
+    /// The blocks of user message `mid` that Claude Code wrote, not the person, as the
+    /// message is served: its interrupt markers and the image notes its reader keeps
+    /// ([`host_parts`]). Empty for any other message, and for one the file doesn't hold.
+    /// A message whose content another message shares ([`Self::ambiguous`]) marks no
+    /// interrupt marker.
+    pub fn host_blocks(&self, mid: &str) -> Result<Vec<host_parts::HostBlock>, JournalError> {
+        let Some(hash) = self.hash_for_mid(mid) else {
+            return Ok(Vec::new());
+        };
+        if self
+            .messages
+            .get(&hash)
+            .is_none_or(|indexed| indexed.role != "user")
+        {
+            return Ok(Vec::new());
+        }
+        // A message whose content another one shares can't be traced to its rows.
+        let traced = !self.ambiguous.contains(&hash);
+        let (mut message, mut origins) = self.read_raw(&mut self.open()?, &hash, traced)?;
         super::stream::prompt_text::restore_message(&mut message);
-        Ok(message)
+        // A held continuation and its marker are no part of the message as served.
+        if self.continuations_out {
+            let taken = {
+                let blocks = message["content"].as_array().map_or(&[][..], Vec::as_slice);
+                let kinds: Vec<_> = blocks.iter().map(image_note::block_of).collect();
+                held_continuation::plan(&kinds)
+            };
+            let traced_all = origins.len() == message["content"].as_array().map_or(0, Vec::len);
+            for &at in taken.iter().rev() {
+                if let Some(blocks) = message["content"].as_array_mut() {
+                    blocks.remove(at);
+                }
+                if traced_all {
+                    origins.remove(at);
+                }
+            }
+        }
+        let blocks = message["content"].as_array().map_or(&[][..], Vec::as_slice);
+        Ok(host_parts::host_blocks(
+            blocks,
+            &origins,
+            self.note_marks.as_ref(),
+            self.image_notes.is_some(),
+        ))
     }
 }
 
+/// The session's history as [`Journal::entries`] gives it, read in place: the settled
+/// history through its indexes ([`SettledIndex`]) and the history since the newest
+/// boundary named on from it. Making one walks only the history since that boundary;
+/// each entry is made only when it is read ([`Self::entry`]).
+pub struct HistoryView<'a> {
+    journal: &'a Journal,
+    settled: &'a [Settled],
+    /// The history since the newest boundary ([`Journal::segment_refs`]).
+    segment: Vec<Settled>,
+    /// The role of each message of [`Self::segment`].
+    segment_roles: Vec<&'a str>,
+    /// The role of each settled entry whose role the index doesn't hold
+    /// ([`SettledIndex::unroled`]), by position.
+    late_roles: HashMap<usize, &'a str>,
+}
+
+impl HistoryView<'_> {
+    /// How many entries the history holds.
+    pub fn len(&self) -> usize {
+        self.settled.len() + self.segment.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// How many of the entries are settled: never renamed nor moved by any later read.
+    pub fn settled_len(&self) -> usize {
+        self.settled.len()
+    }
+
+    fn at(&self, at: usize) -> &Settled {
+        match at.checked_sub(self.settled.len()) {
+            None => &self.settled[at],
+            Some(after) => &self.segment[after],
+        }
+    }
+
+    /// The id of the entry at position `at`.
+    pub fn mid(&self, at: usize) -> &str {
+        &self.at(at).mid
+    }
+
+    /// The hash id of the entry at position `at` ([`EntryRef::hash_mid`]).
+    pub fn hash_mid(&self, at: usize) -> &str {
+        &self.at(at).hash_mid
+    }
+
+    fn hash(&self, at: usize) -> &Hash {
+        &self.at(at).hash
+    }
+
+    /// The content hash of the entry at position `at`'s message, as
+    /// [`EntryRef::body_hash`] writes it.
+    pub fn body_hash(&self, at: usize) -> String {
+        hex(self.hash(at))
+    }
+
+    fn role(&self, at: usize) -> &str {
+        match at.checked_sub(self.settled.len()) {
+            None => match self.journal.settled_index.roles[at] {
+                Some(role) => role.as_str(),
+                None => self.late_roles[&at],
+            },
+            Some(after) => self.segment_roles[after],
+        }
+    }
+
+    /// The entry at position `at`.
+    pub fn entry(&self, at: usize) -> EntryRef {
+        let Settled {
+            hash,
+            mid,
+            hash_mid,
+        } = self.at(at);
+        let role = self.role(at);
+        let journal = self.journal;
+        if role == "assistant"
+            && (journal.unlinked_blobs.contains(hash)
+                || journal
+                    .assistant_ids
+                    .get(hash)
+                    .is_some_and(|ids| ids.len() > 1))
+            && !journal.assistant_rows.contains_key(mid)
+            && journal
+                .logged_unlinked
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .insert((*hash, at))
+        {
+            tracing::warn!(target: "claude_code", session = ?journal.path.file_stem(), slot = at + 1, "assistant blob has no unique provider identity");
+        }
+        EntryRef {
+            mid: mid.clone(),
+            role: role.to_owned(),
+            body_hash: hex(hash),
+            hash_mid: hash_mid.clone(),
+        }
+    }
+
+    /// The position of the first entry named `mid`.
+    pub fn position_of_mid(&self, mid: &str) -> Option<usize> {
+        if let Some(&at) = self.journal.settled_index.at.get(mid) {
+            return Some(at);
+        }
+        self.segment
+            .iter()
+            .position(|entry| entry.mid == mid)
+            .map(|after| self.settled.len() + after)
+    }
+
+    /// The position of the first entry named by each of `mids` that the history holds,
+    /// ascending: the settled ones through the index, the others by one walk of the
+    /// history since the newest compaction boundary ([`Self::segment`]), however many are
+    /// asked for.
+    fn positions_of_mids(&self, mids: &std::collections::HashSet<&str>) -> Vec<usize> {
+        let index = &self.journal.settled_index.at;
+        let mut positions: Vec<usize> = mids
+            .iter()
+            .filter_map(|mid| index.get(*mid).copied())
+            .collect();
+        let mut found = std::collections::HashSet::new();
+        for (after, entry) in self.segment.iter().enumerate() {
+            let mid = entry.mid.as_str();
+            if mids.contains(mid) && !index.contains_key(mid) && found.insert(mid) {
+                positions.push(self.settled.len() + after);
+            }
+        }
+        positions.sort_unstable();
+        positions
+    }
+
+    /// Where `wanted`, a request's message hashes in order ([`message_hash`]), lines up
+    /// with the history: the position of its first message there and how many of its
+    /// messages follow from there. The most that line up count; of as many, the latest
+    /// place. Only the places holding its first message are tried.
+    fn align(&self, wanted: &[String]) -> (usize, usize) {
+        let len = self.len();
+        let mut best = (len, 0);
+        // A hash is matched as the text an entry's body hash is written in: one that
+        // isn't 64 lowercase hex digits matches no entry.
+        let wanted: Vec<Option<Hash>> = wanted
+            .iter()
+            .map(|sent| {
+                let digits = sent
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+                unhex(sent).filter(|_| digits)
+            })
+            .collect();
+        let Some(Some(first)) = wanted.first() else {
+            return best;
+        };
+        let in_segment = (0..self.segment.len())
+            .rev()
+            .filter(|after| self.segment[*after].hash == *first)
+            .map(|after| self.settled.len() + after);
+        let in_settled = self
+            .journal
+            .settled_index
+            .positions
+            .get(first)
+            .into_iter()
+            .flat_map(|positions| positions.iter().rev().copied());
+        for start in in_segment.chain(in_settled) {
+            let matched = (start..len)
+                .zip(&wanted)
+                .take_while(|(at, sent)| sent.as_ref() == Some(self.hash(*at)))
+                .count();
+            if matched > best.1 {
+                best = (start, matched);
+            }
+            if matched == wanted.len() {
+                break;
+            }
+        }
+        best
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod compaction_tests;
+#[cfg(test)]
+mod heap_sizes;
+#[cfg(test)]
+pub(crate) mod lockstep_tests;
+#[cfg(test)]
+mod reference;
 #[cfg(test)]
 mod tests;

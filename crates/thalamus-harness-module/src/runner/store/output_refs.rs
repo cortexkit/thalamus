@@ -138,15 +138,6 @@ impl Tx<'_> {
         Ok(())
     }
 
-    pub(crate) fn bind_output_ref_request(&self, mid: &str) -> rusqlite::Result<()> {
-        self.tx.execute("INSERT OR IGNORE INTO harness_runner_output_ref_request SELECT session_ref,?2,request FROM harness_runner_output_ref_request WHERE session_ref=?1 AND mid=''", params![self.session_ref, mid])?;
-        Ok(())
-    }
-
-    pub(crate) fn output_ref_request(&self, mid: &str) -> rusqlite::Result<Option<Request>> {
-        self.tx.query_row("SELECT request FROM harness_runner_output_ref_request WHERE session_ref=?1 AND mid=?2", params![self.session_ref, mid], |row| decode(&row.get::<_, String>(0)?)).optional()
-    }
-
     /// Note that OpenCode 2 reply `mid` owes `work`; a note already there is kept.
     pub(crate) fn owe_output_refs(&self, mid: &str, work: &Owed) -> rusqlite::Result<()> {
         self.tx.execute(

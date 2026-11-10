@@ -175,9 +175,9 @@ impl Run {
             .env("DISABLE_TELEMETRY", "1")
             .env("DISABLE_ERROR_REPORTING", "1")
             .env("DISABLE_AUTOUPDATER", "1")
-            // As the host runs a session in this build: no compaction, and the request
-            // journal on.
-            .env("DISABLE_COMPACT", "1")
+            // As the host runs a session in this build: no compaction of Claude Code's
+            // own, and the request journal on.
+            .env("DISABLE_AUTO_COMPACT", "1")
             .env("CLAUDE_CODE_ELEGANT_MEADOW", "1")
             .env("LANG", "C.UTF-8")
             .envs(ENVIRONMENT.iter().copied())

@@ -71,8 +71,9 @@ export type HostPlan = {
 };
 
 // `runner::request_rides::RidePlan`: the rides a session without a compaction plan still
-// renders after its tool results.
-export type RidePlan = { items: PlanItem[] };
+// renders after its tool results, and `drop`, the parts its signed floor leaves out (by
+// message id, the contract part ids each message leaves out), when there are any.
+export type RidePlan = { items: PlanItem[]; drop?: Record<string, string[]> };
 
 // `runner::turn_notes::TurnNote`: a note the auth plugin places after a tool call's
 // result.

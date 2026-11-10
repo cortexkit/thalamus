@@ -20,6 +20,7 @@
 //! module's MCP server; both are wired in by the module ([`ClaudeCodeHost::set_gateway`],
 //! [`ClaudeCodeHost::set_tools`]), and the host answers the gateway which launch each
 //! session's requests come from ([`super::gateway::GatewaySessions`]).
+use super::gateway::{KnownMessage, WrittenMarker};
 use super::journal::{Journal, JournalError};
 use super::process::{self, Spec};
 use super::stream::{self, Event, Progress};
@@ -71,9 +72,32 @@ const UNREADABLE: &str = "transcript_unreadable";
 /// The provider every model request of a Claude Code session goes to.
 const PROVIDER: &str = "anthropic";
 
-/// The accounting facts beside an answer, read from its final response row.
-fn step_facts(mid: &str, response: &super::journal::Response) -> crate::bridge::shim_v4::StepFacts {
-    response.step_facts(mid)
+/// How many of a session's newest responses keep the reasoning count the gateway saw them
+/// report ([`Session::reasoning`]): far more than a session's file can hold unread.
+const REASONING_KEPT: usize = 1024;
+
+/// The accounting facts beside an answer: the counts Claude Code recorded from its final
+/// response row, and the reasoning tokens the response itself reported, as the gateway saw
+/// it (`reasoning`, by provider message id). Claude Code writes
+/// `output_tokens_details.thinking_tokens` beside every answer, 0 when the response
+/// reported none, so its own member can't tell a reported count from none: an answer whose
+/// response the gateway didn't see whole, or that reported none, has no reasoning count.
+fn step_facts(
+    mid: &str,
+    response: &super::journal::Response,
+    reasoning: &Mutex<std::collections::VecDeque<(String, Option<u64>)>>,
+) -> crate::bridge::shim_v4::StepFacts {
+    let mut facts = response.step_facts(mid);
+    let reported = reasoning
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .rev()
+        .find(|(message, _)| message == mid)
+        .and_then(|(_, count)| *count);
+    let counted = facts.input_tokens.is_some() || facts.output_tokens.is_some();
+    facts.reasoning_tokens = reported.filter(|_| counted);
+    facts
 }
 
 /// The module's MCP server for the sessions' plan tools, and the tool lane their calls
@@ -91,6 +115,18 @@ pub struct Tools {
 /// Claude Code writes for it is found again whoever asks, a restarted module included.
 pub fn delivery_uuid(id: &DeliveryId) -> String {
     let digest = Sha256::digest(format!("claude-code delivery {}", id.0).as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .to_string()
+}
+
+/// The stdin `uuid` of the `/compact` line writing compaction marker `id`: derived from the
+/// marker's id, as a delivery's is from the delivery's ([`delivery_uuid`]), so the command's
+/// row Claude Code writes under it names the marker it wrote.
+pub fn marker_uuid(id: &str) -> String {
+    let digest = Sha256::digest(format!("claude-code marker {id}").as_bytes());
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&digest[..16]);
     uuid::Builder::from_random_bytes(bytes)
@@ -244,7 +280,8 @@ struct Pass {
     busy: bool,
     /// The runner now holds the newest answer the file holds: with the session idle, the
     /// newest request's answer, once written; while a turn runs, every answer, once the
-    /// running turn's own request (which carries every earlier answer) is the newest.
+    /// running turn's own request (which carries every earlier answer) is the newest, or
+    /// once all the rows of that request's answer are written.
     /// (One case reads wrong: a turn started at once after a turn whose answer Claude Code
     /// had not yet written. Its answer is then stored with the next request, after the
     /// turn's end, and its message publishes nothing.)
@@ -282,10 +319,16 @@ impl Live {
 }
 
 /// What this host handed the runner of a session's history, as the journal named it:
-/// each entry's id fingerprint, and the newest id. A pass whose journal still begins
-/// with these, while the runner's newest entry is still the last of them, takes in only
-/// what follows, without reading the runner's whole entry index.
+/// how many entries, how many of those were settled history then (which the journal
+/// never renames nor moves), each later entry's id fingerprint, and the newest id. A pass
+/// whose journal still begins with these, while the runner's newest entry is still the
+/// last of them, takes in only what follows, without reading the runner's whole entry
+/// index. Only the entries since the settled ones are fingerprinted and compared, so a
+/// pass costs time in proportion to the history since the newest compaction boundary,
+/// never the whole history.
 struct Handed {
+    len: usize,
+    settled: usize,
     prints: Vec<u64>,
     newest: Option<String>,
 }
@@ -374,23 +417,70 @@ fn took(
 }
 
 impl Handed {
-    fn of(entries: &[super::journal::EntryRef]) -> Self {
+    /// What handing the runner every entry of `history` hands it, each entry named as
+    /// `named` says.
+    fn of(history: &super::journal::HistoryView, named: Named) -> Self {
+        let len = history.len();
+        let settled = history.settled_len().min(len);
         Self {
-            prints: entries
-                .iter()
-                .map(|entry| fingerprint(&format!("{}/{}", entry.mid, entry.body_hash)))
+            len,
+            settled,
+            prints: (settled..len)
+                .map(|at| entry_print(history, named, at))
                 .collect(),
-            newest: entries.last().map(|entry| entry.mid.clone()),
+            newest: len
+                .checked_sub(1)
+                .map(|last| named.mid(history, last).to_owned()),
         }
     }
 
-    /// Whether the journal's `entries` begin with what was handed.
-    fn begins(&self, entries: &[super::journal::EntryRef]) -> bool {
-        entries.len() >= self.prints.len()
-            && entries.iter().zip(&self.prints).all(|(entry, print)| {
-                fingerprint(&format!("{}/{}", entry.mid, entry.body_hash)) == *print
-            })
+    /// Whether the journal's `history` begins with what was handed. The entries that were
+    /// settled when handed still are, unchanged; only the later ones are compared.
+    fn begins(&self, history: &super::journal::HistoryView, named: Named) -> bool {
+        history.len() >= self.len
+            && (self.settled..self.len)
+                .zip(&self.prints)
+                .all(|(at, print)| entry_print(history, named, at) == *print)
     }
+}
+
+/// Which id a pass hands an entry under: its id, or its hash id for tests that follow a
+/// session as the module named entries before it used provider message ids
+/// ([`HASH_IDS`]).
+#[derive(Clone, Copy)]
+struct Named {
+    hash_ids: bool,
+}
+
+impl Named {
+    fn mid<'a>(self, history: &'a super::journal::HistoryView, at: usize) -> &'a str {
+        if self.hash_ids {
+            history.hash_mid(at)
+        } else {
+            history.mid(at)
+        }
+    }
+
+    fn entry(self, history: &super::journal::HistoryView, at: usize) -> super::journal::EntryRef {
+        let entry = history.entry(at);
+        if self.hash_ids {
+            super::journal::EntryRef {
+                mid: entry.hash_mid.clone(),
+                ..entry
+            }
+        } else {
+            entry
+        }
+    }
+}
+
+/// The fingerprint of the entry at `at` of `history`, by its id and its message's hash.
+fn entry_print(history: &super::journal::HistoryView, named: Named, at: usize) -> u64 {
+    fingerprint(&format!(
+        "{}/{}",
+        named.mid(history, at),
+        history.body_hash(at)
+    ))
 }
 
 struct Session {
@@ -422,6 +512,10 @@ struct Session {
     /// its tool ([`SessionKeys`]). Kept in memory only; the session file holds the same
     /// once Claude Code wrote the response.
     tool_uses: Mutex<HashMap<String, std::collections::BTreeSet<String>>>,
+    /// The reasoning tokens each of the newest main-thread responses reported, by provider
+    /// message id, as the gateway saw the response come whole: `None` for one that reported
+    /// none. The newest [`REASONING_KEPT`] are kept, in memory only.
+    reasoning: Mutex<std::collections::VecDeque<(String, Option<u64>)>>,
     /// Where the gateway's live frames of the session's responses go: the task passing
     /// them on to the runner ([`forward_live`]), started with the first frame.
     live: Mutex<Option<tokio::sync::mpsc::UnboundedSender<super::gateway::LiveFrame>>>,
@@ -437,6 +531,14 @@ struct Session {
     /// The model steps of the session's newest run, as the gateway saw its responses
     /// ([`RunSteps`]).
     steps: Mutex<RunSteps>,
+    /// The rule taking Claude Code's image notes out of the session's model requests, when
+    /// the session was recorded with host-text rules that say so. The session's journal
+    /// takes them out of every message it reads by the same rule.
+    image_notes: Option<super::journal::image_note::Notes>,
+    /// Whether the continuations a run's output cap held are taken out of the session's
+    /// model requests, as its recorded host-text rules say. The session's journal takes
+    /// them out of every message it reads by the same rule.
+    continuations_out: bool,
 }
 
 /// The model steps of a session's newest run, numbered as the gateway sees the run's
@@ -450,20 +552,48 @@ struct Session {
 struct RunSteps {
     /// The provider message ids of the run's responses that came whole, in order.
     completed: Vec<String>,
+    /// How many content blocks each response that came whole holds, by provider message
+    /// id: an answer is whole in the session file once its rows hold that many
+    /// ([`RunSteps::whole`]).
+    blocks: HashMap<String, usize>,
+    /// When each of the run's responses ended, whole or not, by provider message id.
+    ended: HashMap<String, Instant>,
+    /// The answers whose rows the host is waiting for Claude Code to write, so it can store
+    /// them at once ([`store_when_written`]): one waiter each.
+    awaited: std::collections::HashSet<String>,
     /// The step each of the run's responses that made a tool call is, by provider message
     /// id: numbered when its first call was seen, before any call of it can reach the gate.
     numbered: HashMap<String, u64>,
+    /// The calls of the run that the gate refused unrun because the run's last allowed step
+    /// made them, by call key, as it refused each: what finishes such a call when the run
+    /// ends with its result never stored ([`Host::step_limit_refusals`]).
+    refused: HashMap<String, crate::runner::host::StepLimitRefusal>,
     /// Whether the log already says the session's output cap lowered a thinking budget of
     /// this run's requests: it says so once per run.
     budget_lowered_logged: bool,
 }
 
 impl RunSteps {
-    /// Response `message` came whole: it is a step of the run.
-    fn complete(&mut self, message: &str) {
+    /// Response `message` came whole, holding `blocks` content blocks: it is a step of the
+    /// run.
+    fn complete(&mut self, message: &str, blocks: usize) {
         if !self.completed.iter().any(|done| done == message) {
             self.completed.push(message.to_owned());
         }
+        self.blocks.insert(message.to_owned(), blocks);
+        self.ended
+            .entry(message.to_owned())
+            .or_insert_with(Instant::now);
+    }
+
+    /// Whether the rows of answer `message` that the session file holds, `rows` content
+    /// blocks of it, are the whole response the gateway saw come. Claude Code writes an
+    /// answer's rows, one per content block, only once its response has ended, so the
+    /// file can hold some of them and not yet the rest.
+    fn whole(&self, message: &str, rows: usize) -> bool {
+        self.blocks
+            .get(message)
+            .is_some_and(|blocks| *blocks == rows)
     }
 
     /// Response `message` made a tool call: the step it is, numbered once. A response still
@@ -483,6 +613,38 @@ const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 /// The wire API every model of a Claude Code session is driven with.
 const ROUTE: &str = "anthropic.messages";
+
+/// The context window and output limit, in tokens, of each Claude 5 or later model Claude
+/// Code 2.1.318 runs, as that release itself gives them: the window is what its
+/// `get_context_usage` control request reports as `maxTokens` for the model, and the output
+/// limit is the `max_tokens` it puts on the model's requests (its request journal records
+/// it). The models are the Claude 5 and later ids the 2.1.318 binary names. The real test
+/// `real_claude_code_reports_the_model_limits_the_host_lists` holds the table to the
+/// pinned release, so moving the pin fails it until the table is read again. A model the
+/// table doesn't list has no limits ([`Host::model_limits`]): its session's compaction is
+/// refused, never sized by a guess.
+pub const MODEL_LIMITS: &[(&str, u64, u64)] = &[
+    ("claude-fable-5", 1_000_000, 64_000),
+    ("claude-fable-5-1", 1_000_000, 64_000),
+    ("claude-haiku-5-5", 1_000_000, 128_000),
+    ("claude-mythos-5", 1_000_000, 64_000),
+    ("claude-mythos-5-1", 1_000_000, 64_000),
+    ("claude-opus-5", 1_000_000, 64_000),
+    ("claude-opus-5-5", 1_000_000, 128_000),
+    ("claude-sonnet-5", 1_000_000, 64_000),
+    ("claude-sonnet-5-5", 1_000_000, 128_000),
+];
+
+/// `model`'s window and output limit ([`MODEL_LIMITS`]), when the table lists it.
+fn model_limits(model: &crate::management::OpenModel) -> Option<(u64, u64)> {
+    if model.provider != PROVIDER {
+        return None;
+    }
+    MODEL_LIMITS
+        .iter()
+        .find(|(id, _, _)| *id == model.id)
+        .map(|(_, window, output)| (*window, *output))
+}
 
 /// Whether `id` names an Anthropic model by its full id (`claude-opus-4-5`), not by one
 /// of Claude Code's aliases (`sonnet`, `opus[1m]`, `best`): Claude Code resolves an alias
@@ -980,6 +1142,13 @@ impl ClaudeCodeHost {
         self.runner.get().and_then(Weak::upgrade)
     }
 
+    /// Where the attached runner's hand-outs of plan tool calls stand, asked by a session's
+    /// journal before each read ([`Journal::noting_reads`]).
+    fn read_marks(&self) -> super::journal::ReadMarks {
+        let me = self.me.clone();
+        Arc::new(move || me.upgrade()?.runner().map(|runner| runner.dispatch_mark()))
+    }
+
     /// `session` is no longer hosted here: the MCP server stops serving it and stops the
     /// calls it still runs, and its record of the plan its calls ran on goes, so a later
     /// registration of the same Claude Code session starts on a lane of its own plan.
@@ -1022,6 +1191,189 @@ impl ClaudeCodeHost {
     /// `key`'s session, when it is the one named `session`.
     fn matching(&self, key: &str, session: &SessionId) -> Option<Arc<Session>> {
         self.session(key).filter(|found| found.handle() == *session)
+    }
+
+    /// The rows of `session`'s history after message `after` (all of them when `None`), as
+    /// its compaction reads them ([`Journal::transcript`]): only finished messages, so the
+    /// answer of a turn still running counts once all its rows are written, as a pass
+    /// hands it to the runner ([`Self::sync`]). `None` when `after` isn't in the history.
+    async fn history_rows(
+        &self,
+        key: &str,
+        session: &SessionId,
+        after: Option<&str>,
+    ) -> Result<Option<Vec<Value>>, ReadError> {
+        let found = self.matching(key, session).ok_or(ReadError::SessionGone)?;
+        let busy = found.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
+        let mut journal = found.journal.lock().await;
+        let unreadable = |error: JournalError| {
+            tracing::warn!(target: "claude_code", session = %found.reference, %error,
+                "the session's history couldn't be read for its compaction");
+            ReadError::TransportUnavailable
+        };
+        journal.refresh().map_err(unreadable)?;
+        let reply_whole = busy
+            && journal.latest_reply().is_some_and(|(mid, rows)| {
+                found
+                    .steps
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .whole(mid, rows)
+            });
+        journal
+            .transcript(!busy || reply_whole, after)
+            .map_err(unreadable)
+    }
+
+    /// Whether `session_ref`'s model requests render from its compaction view: its plan
+    /// names a compaction provider, and this host renders views ([`Host::renders_compaction`]).
+    pub(crate) fn compacts(&self, session_ref: &str) -> bool {
+        let Some(runner) = self.runner() else {
+            return false;
+        };
+        runner.implements_compaction_for(super::HARNESS)
+            && runner
+                .session(session_ref)
+                .ok()
+                .flatten()
+                .is_some_and(|session| session.compaction.is_some())
+    }
+
+    /// The entry each message of a model request of `session_ref` is, given `hashes`, each
+    /// message's content hash as Claude Code sends it ([`super::journal::message_hash`]), in
+    /// request order: its id, its ordinal in the session's history and the part id of each
+    /// of its blocks (`None` for a `tool_result`, part of its call's tool part). `None` for
+    /// a message the history doesn't hold yet: a request's journal entry, which names its
+    /// newest messages, comes a moment after the request. Answered at once from what the
+    /// session file holds now, never waiting: while the session's history is being read
+    /// for another caller, every message is `None` this time, and the gateway asks again.
+    pub(crate) async fn known_messages(
+        &self,
+        session_ref: &str,
+        hashes: &[String],
+    ) -> Result<Vec<Option<KnownMessage>>, String> {
+        let session = self
+            .by_reference(session_ref)
+            .ok_or("the session is no longer hosted")?;
+        let busy = session.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
+        let Ok(mut journal) = session.journal.try_lock() else {
+            return Ok(vec![None; hashes.len()]);
+        };
+        journal.refresh().map_err(|error| error.to_string())?;
+        let reply_whole = busy
+            && journal.latest_reply().is_some_and(|(mid, rows)| {
+                session
+                    .steps
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .whole(mid, rows)
+            });
+        Ok(journal
+            .known(!busy || reply_whole, hashes)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|known| {
+                known.map(|known| KnownMessage {
+                    mid: known.mid,
+                    ordinal: known.ordinal,
+                    parts: known.parts,
+                })
+            })
+            .collect())
+    }
+
+    /// The estimated heap each structure of `session_ref`'s journal holds, largest first
+    /// ([`Journal::heap_sizes`]): for the step-cost measurement's memory report.
+    #[cfg(test)]
+    pub(crate) async fn journal_heap_sizes(
+        &self,
+        session_ref: &str,
+    ) -> Vec<(&'static str, usize, usize)> {
+        let session = self
+            .by_reference(session_ref)
+            .expect("the session is hosted");
+        let journal = session.journal.lock().await;
+        journal.heap_sizes()
+    }
+
+    /// The messages of `session_ref`'s history from after its applied view's cut up to
+    /// compaction marker `marker`, oldest first, each in the bytes Claude Code sends it in
+    /// when it isn't a request's last message: what a request after the marker no longer
+    /// carries. Refused for a marker the session file holds no compaction of: only the
+    /// runner has Claude Code write one ([`Host::place_marker`]).
+    pub(crate) async fn marker_messages(
+        &self,
+        session_ref: &str,
+        marker: &WrittenMarker,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let session = self
+            .by_reference(session_ref)
+            .ok_or("the session is no longer hosted")?;
+        let runner = self.runner().ok_or("the runner isn't attached")?;
+        let cut = runner
+            .compaction_cut(session_ref)
+            .map_err(|refusal| refusal.message)?;
+        let text = super::journal::marker::text(&marker.id, marker.checkpoint);
+        let mut journal = session.journal.lock().await;
+        journal.refresh().map_err(|error| error.to_string())?;
+        journal
+            .marker_messages(&text, cut.as_deref())
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("the session holds no compaction marker {}", marker.id))
+    }
+
+    /// The render plan of `session_ref`'s next model request, rendered at `at_ms` by the
+    /// host's clock: the runner's compaction step over the surface in effect
+    /// ([`Runner::compaction_step`]). `None` for a session whose plan names no compaction
+    /// provider; `Err` with the refusal's code when the step is refused, which the runner
+    /// has then recorded against the session's run.
+    pub(crate) async fn compaction_step(
+        &self,
+        session_ref: &str,
+        at_ms: u64,
+    ) -> Result<Option<crate::neutral::plan::HostPlan>, String> {
+        let runner = self.runner().ok_or("the runner isn't attached")?;
+        let surface = runner
+            .surface_in_effect(session_ref)
+            .await
+            .map_err(|refusal| refusal.code)?;
+        let digest = crate::runner::store::transcript::digest(
+            &json!({"system": surface["system_text"], "tools": surface["tools"]}),
+        );
+        let system = surface["system_text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let tools = surface["tools"].to_string();
+        match runner
+            .compaction_step(
+                session_ref,
+                &digest,
+                Some((&system, &tools)),
+                Some(at_ms),
+                // A plan change goes in effect between runs on this host, never offered
+                // at a run's first request.
+                None,
+            )
+            .await
+        {
+            Ok(step) => Ok(step.map(|step| step.plan)),
+            Err(refusal) => {
+                tracing::warn!(target: "claude_code", session = %session_ref, code = %refusal.code,
+                    message = %refusal.message, "a model step was refused");
+                Err(refusal.code)
+            }
+        }
+    }
+
+    /// A model request of `session_ref` was refused for its compaction (`code`, `why`):
+    /// never sent, so its run ends `error`, `compaction_unavailable`, once its turn ends.
+    pub(crate) fn compaction_refused(&self, session_ref: &str, code: &str, why: &str) {
+        tracing::warn!(target: "claude_code", session = %session_ref, code, why,
+            "a model request was refused for its session's compaction; its run ends compaction_unavailable");
+        if let Some(runner) = self.runner() {
+            runner.refuse_step(session_ref, crate::runner::steps::COMPACTION_UNAVAILABLE);
+        }
     }
 
     async fn checked_version(&self) -> Result<(), String> {
@@ -1116,6 +1468,25 @@ impl ClaudeCodeHost {
             .map_err(|refusal| refusal.message)?
             .ok_or("the runner holds no record of the session")?;
         let owner = super::billing::owner_principal(&record.owner.principal)?;
+        // The launch's MCP token and secret are registered before Claude Code starts, so its
+        // first tool listing and model request find them. Its calls run in a lane of the
+        // tools this process is started with. Requests carrying an earlier launch's secret
+        // are refused from now on.
+        let claude_session = session.id.to_string();
+        let registration = register_launch(
+            session,
+            &tools.server,
+            tools.lane.session(
+                &session.reference,
+                &claude_session,
+                host,
+                &plan_id(&tools_offered),
+                Arc::new(SessionKeys {
+                    session: Arc::downgrade(session),
+                    host: self.me.clone(),
+                }),
+            ),
+        );
         let spec = Spec {
             executable: self.config.executable.clone(),
             folder: session.folder.clone(),
@@ -1127,39 +1498,12 @@ impl ClaudeCodeHost {
                 .as_str()
                 .unwrap_or_default()
                 .to_owned(),
-            mcp_config: {
-                // The session's token is admitted before Claude Code can ask for its tools,
-                // and its calls run in a lane of the tools this process is started with.
-                let claude_session = session.id.to_string();
-                let token = tools.server.admit(
-                    &claude_session,
-                    tools.lane.session(
-                        &session.reference,
-                        &claude_session,
-                        host,
-                        &plan_id(&tools_offered),
-                        Arc::new(SessionKeys {
-                            session: Arc::downgrade(session),
-                        }),
-                    ),
-                );
-                super::mcp::config_for(&tools.url, &token)
-            },
+            mcp_config: super::mcp::config_for(&tools.url, &registration.token),
             allowed_tools: vec![super::tool_names::SERVER_RULE.to_owned()],
             plugin: self.config.plugin.clone(),
             gateway,
-            launch_secret: String::new(),
+            launch_secret: registration.secret.expose().to_owned(),
         };
-        // A new secret for each launch: requests carrying an earlier one are refused.
-        let secret = super::gateway::LaunchSecret::generate();
-        let spec = Spec {
-            launch_secret: secret.expose().to_owned(),
-            ..spec
-        };
-        *session
-            .launch_secret
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(secret);
         *session.launched.lock().unwrap_or_else(|p| p.into_inner()) = Some(LaunchedPlan {
             system: spec.system.clone(),
             tools: tools_offered.clone(),
@@ -1167,7 +1511,7 @@ impl ClaudeCodeHost {
         let started = match self.declare_then_start(session, &owner, || process::start(&spec)) {
             Ok(started) => started,
             Err(error) => {
-                tools.server.revoke(&session.id.to_string());
+                tools.server.revoke(&claude_session, &registration.token);
                 return Err(error.into());
             }
         };
@@ -1184,7 +1528,7 @@ impl ClaudeCodeHost {
                 change.stale = false;
             }
         }
-        let generation = install(session, started, tools.server.clone());
+        let generation = install(session, started, tools.server.clone(), registration);
         tracing::info!(target: "claude_code", session = %session.reference, id = %session.id, resume = spec.resume, generation, "started Claude Code");
         Ok(generation)
     }
@@ -1284,7 +1628,7 @@ impl ClaudeCodeHost {
         launched: &LaunchedPlan,
         prompt: &str,
     ) -> Result<Option<String>, crate::runner::Refusal> {
-        use crate::runner::plan_notes::{note_form, First, Protocol};
+        use crate::runner::plan_notes::{note_form, First, Protocol, RunStart};
         let reference = &session.reference;
         if !self.await_run_start(runner, session, prompt).await {
             tracing::warn!(target: "claude_code", session = %reference,
@@ -1297,13 +1641,18 @@ impl ClaudeCodeHost {
         let route = format!("{PROVIDER}/{}", request.model);
         let form = note_form(Protocol::AnthropicMessages, request.model);
         runner
-            .run_start_reconcile(reference, Some(&route), form)
+            // The runner's own run state decides (`RunStart::Runner`): the prompt has landed
+            // and `run_first_request` checked this is the run's first request.
+            .run_start_reconcile(reference, Some(&route), form, RunStart::Runner)
             .await?;
         let first = First::Transcript {
             mid: super::gateway::first_entry(request.sent),
         };
         let mut offered = runner.run_start_surface(reference).await?;
-        if offered["install"] != true && runner.reconcile_on_first_change(reference, &first).await?
+        if offered["install"] != true
+            && runner
+                .reconcile_on_first_change(reference, &first, RunStart::Runner)
+                .await?
         {
             offered = runner.run_start_surface(reference).await?;
         }
@@ -1703,13 +2052,27 @@ impl ClaudeCodeHost {
             return;
         };
         let _pass = session.syncing.lock().await;
+        #[cfg(test)]
+        if PAUSED_PASSES.lock().unwrap().contains(&session.reference) {
+            session.retry_later();
+            return;
+        }
         let (busy, dirty, turns) = {
             let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
             (state.busy, std::mem::take(&mut state.dirty), state.turns)
         };
         let mut journal = session.journal.lock().await;
-        let grew = match journal.refresh() {
-            Ok(grew) => grew,
+        // A reply this pass hands over drops only the calls handed out before its rows were
+        // read ([`crate::runner::DispatchMark`]): by this pass, or by another reader of the
+        // session's journal first, which noted its mark as it read
+        // ([`Journal::unhanded_since`]).
+        let before_read = runner.dispatch_mark();
+        let read = journal.refresh();
+        let read_at = journal.unhanded_since().unwrap_or(before_read);
+        let read_through = journal.read_through();
+        // Lines another reader's refresh took in since the last pass are new to this pass.
+        let grew = match read {
+            Ok(_) => journal.take_grown(),
             Err(error) => return self.hold_up(&runner, session, &error.to_string()),
         };
         // Checked on every pass, file grown or not: a journal entry that never comes is
@@ -1745,8 +2108,25 @@ impl ClaudeCodeHost {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .last_pass = None;
-        let entries = match journal.entries(!busy) {
-            Ok(entries) => entries,
+        // While a turn runs, the newest request's answer is taken in once all of its rows are
+        // written: the gateway saw its response come whole, and the rows hold every content
+        // block of it. Claude Code runs an answer's calls before it writes the answer, and
+        // sends the request that carries it only once they have returned; taken in now, the
+        // answer and its calls' starts reach readers while the calls run. An answer whose
+        // response the gateway didn't see (one of a run before a module restart) waits for
+        // that request, as before.
+        let reply_whole = busy
+            && journal.latest_reply().is_some_and(|(mid, rows)| {
+                session
+                    .steps
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .whole(mid, rows)
+            });
+        // The pass reads only the entries the runner doesn't hold yet, through a view of the
+        // history that makes an entry only when it is read.
+        let history = match journal.history(!busy || reply_whole) {
+            Ok(history) => history,
             Err(JournalError::Unresolved(detail)) if busy => {
                 // A request whose messages aren't all in the file yet: Claude Code writes
                 // them around the request, so the next pass reads it.
@@ -1758,21 +2138,15 @@ impl ClaudeCodeHost {
         };
         // For tests: a session followed as builds before provider message ids followed it.
         #[cfg(test)]
-        let entries = if HASH_IDS
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains(&session.reference)
-        {
-            entries
-                .into_iter()
-                .map(|entry| super::journal::EntryRef {
-                    mid: entry.hash_mid.clone(),
-                    ..entry
-                })
-                .collect()
-        } else {
-            entries
+        let named = Named {
+            hash_ids: HASH_IDS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&session.reference),
         };
+        #[cfg(not(test))]
+        let named = Named { hash_ids: false };
+        let len = history.len();
         if let Err(error) = self.land(&journal, session) {
             tracing::warn!(target: "claude_code", session = %session.reference, %error, "a landing couldn't be recorded; the next pass tries again");
             session.retry_later();
@@ -1787,14 +2161,14 @@ impl ClaudeCodeHost {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take()
-            .filter(|handed| handed.begins(&entries))
+            .filter(|handed| handed.begins(&history, named))
             .filter(|handed| {
                 runner
                     .newest_stored_mid(&session.reference)
                     .is_ok_and(|newest| newest == handed.newest)
             });
         let (stored, common) = match handed {
-            Some(handed) => (handed.prints.len(), handed.prints.len()),
+            Some(handed) => (handed.len, handed.len),
             None => {
                 #[cfg(test)]
                 {
@@ -1807,10 +2181,8 @@ impl ClaudeCodeHost {
                         return;
                     }
                 };
-                let compared: Vec<_> = entries
-                    .iter()
-                    .take(stored.len())
-                    .map(|entry| entry.mid.as_str())
+                let compared: Vec<_> = (0..stored.len().min(len))
+                    .map(|at| named.mid(&history, at))
                     .collect();
                 let compared = match journal.bodies(&compared) {
                     Ok(bodies) => bodies,
@@ -1818,10 +2190,11 @@ impl ClaudeCodeHost {
                 };
                 let common = stored
                     .iter()
-                    .zip(&entries)
-                    .take_while(|(held, entry)| {
-                        held.mid == entry.mid
-                            && compared.get(&entry.mid).is_some_and(|body| {
+                    .zip(0..len)
+                    .take_while(|(held, at)| {
+                        let mid = named.mid(&history, *at);
+                        held.mid == mid
+                            && compared.get(mid).is_some_and(|body| {
                                 held.entry_digest == crate::runner::store::transcript::digest(body)
                             })
                     })
@@ -1831,9 +2204,15 @@ impl ClaudeCodeHost {
         };
         // Claude Code rewrote a message the runner holds: after an interrupt it merges the
         // stopped prompt with the record of the interruption into one message.
-        let rewritten = common < stored && common < entries.len();
+        let rewritten = common < stored && common < len;
         let held = if rewritten { common } else { stored };
-        let fresh: Vec<&super::journal::EntryRef> = entries.iter().skip(held).collect();
+        let fresh: Vec<super::journal::EntryRef> =
+            (held..len).map(|at| named.entry(&history, at)).collect();
+        let fresh: Vec<&super::journal::EntryRef> = fresh.iter().collect();
+        // The runner then holds the journal's entries, unless it held more than the journal
+        // names (then the next pass reads its index again).
+        let handing = (held <= len).then(|| Handed::of(&history, named));
+        drop(history);
         let (bodies, responses) = if fresh.is_empty() {
             (HashMap::new(), Vec::new())
         } else {
@@ -1847,7 +2226,9 @@ impl ClaudeCodeHost {
             let mut responses = Vec::new();
             for entry in fresh.iter().filter(|entry| entry.role == "assistant") {
                 match journal.response(&entry.mid) {
-                    Ok(Some(response)) => responses.push(step_facts(&entry.mid, &response)),
+                    Ok(Some(response)) => {
+                        responses.push(step_facts(&entry.mid, &response, &session.reasoning))
+                    }
                     Ok(None) => {}
                     Err(error) => return self.hold_up(&runner, session, &error.to_string()),
                 }
@@ -1869,12 +2250,13 @@ impl ClaudeCodeHost {
             .filter(|block| block["type"] == "tool_result")
             .filter_map(|block| block["tool_use_id"].as_str().map(str::to_owned))
             .collect();
-        // With the session idle the newest request's answer was taken in when written;
-        // while a turn runs, it was left out, so every answer is held only once the
-        // running turn's own request, which carries them, is the newest.
+        // With the session idle, or with its running turn's newest answer whole, that answer
+        // was taken in when written; while a turn runs, it was otherwise left out, so every
+        // answer is held only once the running turn's own request, which carries them, is
+        // the newest.
         let pass = Pass {
             busy,
-            taken: journal.latest_answered() != busy,
+            taken: journal.latest_answered() != (busy && !reply_whole),
         };
         drop(journal);
         if rewritten {
@@ -1884,7 +2266,9 @@ impl ClaudeCodeHost {
             // A rewrite's survivors and the messages after them are taken in by one write.
             let rewrite = rewritten.then_some(common);
             if let Err(error) = self
-                .hand_over(&runner, session, &fresh, bodies, responses, rewrite)
+                .hand_over(
+                    &runner, session, &fresh, bodies, responses, rewrite, read_at,
+                )
                 .await
             {
                 tracing::warn!(target: "claude_code", session = %session.reference, %error, "new messages weren't taken in; the next pass tries again");
@@ -1893,10 +2277,14 @@ impl ClaudeCodeHost {
             }
             self.results_stored(&runner, session, &results).await;
         }
-        // The runner now holds the journal's entries, unless it held more than the
-        // journal names (then the next pass reads its index again).
-        if held <= entries.len() {
-            *session.handed.lock().unwrap_or_else(|p| p.into_inner()) = Some(Handed::of(&entries));
+        // Every row read so far is handed over, unless the running turn's newest answer was
+        // left out until it is whole.
+        if !busy || reply_whole {
+            session.journal.lock().await.handed_through(read_through);
+        }
+        // What the runner holds now, which the next pass starts from.
+        if let Some(handing) = handing {
+            *session.handed.lock().unwrap_or_else(|p| p.into_inner()) = Some(handing);
         }
         // The pass took in every row the file held: the ended turns' endings may now be
         // told, once their last rows are in ([`State::stored`]).
@@ -1908,6 +2296,10 @@ impl ClaudeCodeHost {
         self.release(&runner, session);
         runner.host_reported(&session.reference).await;
         runner.settle_held_starts(&session.reference);
+        // The session's compaction provider hears of what the file holds now, as on the
+        // other hosts, and a marker due at its view's cut is asked for. A pass that read
+        // Claude Code's marker rows has the runner count that marker written.
+        runner.compaction_wrote(&session.reference);
     }
 
     /// The runner now holds the messages carrying the results of `session`'s calls among
@@ -1918,7 +2310,8 @@ impl ClaudeCodeHost {
     /// call did, and the stored result only what the model was told, so the record stays.
     /// So does the record of a call stopped while its provider held it: it keeps the
     /// provider's answer to the withdrawal, which may be the call's late result, while
-    /// Claude Code's stored result only says it stopped waiting.
+    /// Claude Code's stored result only says it stopped waiting. And so does that of a call
+    /// a stop cut off before its provider answered, which reads take the stop from.
     async fn results_stored(
         &self,
         runner: &Runner,
@@ -1944,6 +2337,7 @@ impl ClaudeCodeHost {
             .filter(|(key, stored)| {
                 matches!(runner.tool_call_record(&session.reference, key),
                     Ok(Some(record)) if record.withdrawal.is_none()
+                        && !record.stopped_unanswered()
                         && recorded_result(&record) == Some(*stored))
             })
             .map(|(key, _)| key)
@@ -2078,6 +2472,8 @@ impl ClaudeCodeHost {
     /// Hand `fresh`, the journal's entries the runner doesn't hold, to the runner. With
     /// `rewrite`, Claude Code rewrote the session's history after its first so many
     /// entries: the runner keeps those and stores `fresh` after them in one write.
+    /// `read_at` is where the hand-outs of calls stood when the rows were read.
+    #[allow(clippy::too_many_arguments)]
     async fn hand_over(
         &self,
         runner: &Arc<Runner>,
@@ -2086,8 +2482,9 @@ impl ClaudeCodeHost {
         mut bodies: HashMap<String, Value>,
         step_facts: Vec<crate::bridge::shim_v4::StepFacts>,
         rewrite: Option<usize>,
+        read_at: crate::runner::DispatchMark,
     ) -> Result<(), crate::Error> {
-        use crate::bridge::shim_v4::{Batch, Message, Step, WindowIngest};
+        use crate::bridge::shim_v4::{Batch, Message, Step};
         let lineage = runner
             .session(&session.reference)
             .map_err(|refusal| refusal.message)?
@@ -2134,11 +2531,13 @@ impl ClaudeCodeHost {
                     .map(|entry| (entry.mid.clone(), entry.hash_mid.clone()))
                     .collect();
                 runner
-                    .replace_after_prefix(&session.reference, count, batch, earlier_ids)
+                    .replace_after_prefix(&session.reference, count, batch, earlier_ids, read_at)
                     .await?;
             }
             None => {
-                runner.batch(&session.reference, batch).await?;
+                runner
+                    .batch_read_at(&session.reference, batch, read_at)
+                    .await?;
             }
         }
         Ok(())
@@ -2292,12 +2691,38 @@ async fn write_line(stdin: &mut tokio::process::ChildStdin, line: &str) -> Resul
         .map_err(|error| format!("writing to Claude Code: {error}"))
 }
 
+/// What one launch of a session's process registered before the process started: the
+/// secret its model requests carry to the gateway, and the token its MCP connection
+/// carries. Exactly these are withdrawn when that process exits ([`wait_for_exit`]).
+struct Registration {
+    secret: super::gateway::LaunchSecret,
+    token: String,
+}
+
+/// Register a launch of `session` before its process starts: admit it on the MCP `server`
+/// with its plan `tools`, and set the secret the gateway takes its requests by. Both
+/// replace what an earlier launch registered.
+fn register_launch(
+    session: &Session,
+    server: &super::mcp::Server,
+    tools: Arc<dyn super::mcp::PlanTools>,
+) -> Registration {
+    let token = server.admit(&session.id.to_string(), tools);
+    let secret = super::gateway::LaunchSecret::generate();
+    *session
+        .launch_secret
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(secret.clone());
+    Registration { secret, token }
+}
+
 /// Take a started process on as `session`'s running one: follow its stdout, reap it when
-/// it exits, and answer its start count.
+/// it exits, and answer its start count. `registration` is what its launch registered.
 fn install(
     session: &Arc<Session>,
     started: process::Started,
     tools: Arc<super::mcp::Server>,
+    registration: Registration,
 ) -> u64 {
     let generation = {
         let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -2319,6 +2744,7 @@ fn install(
         generation,
         exited_tx,
         tools,
+        registration,
     ));
     *session.process.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(Live {
         stdin: tokio::sync::Mutex::new(Some(started.stdin)),
@@ -2399,6 +2825,7 @@ async fn wait_for_exit(
     generation: u64,
     exited: tokio::sync::watch::Sender<bool>,
     tools: Arc<super::mcp::Server>,
+    registration: Registration,
 ) {
     let status = child.wait().await;
     let _ = exited.send(true);
@@ -2406,22 +2833,26 @@ async fn wait_for_exit(
     let Some(session) = session.upgrade() else {
         return;
     };
-    // The process's MCP token and its secret go with it, unless a newer process already
-    // took their place. The calls it started run on: a process started again for the
-    // session (`--resume`) asks for them by their keys, and is answered from their records.
-    let current = session
-        .state
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .generation
-        == generation;
-    if current {
-        tools.revoke(&session.id.to_string());
-        session
+    #[cfg(test)]
+    held_teardown(session.id).await;
+    // The process's MCP token and its secret go with it, unless a newer launch already
+    // registered its own in their place. Only these exact ones are withdrawn: a launch
+    // registers before its process starts, which may be before this exit is seen here,
+    // while the start count still names this process. The calls it started run on: a
+    // process started again for the session (`--resume`) asks for them by their keys, and
+    // is answered from their records.
+    tools.revoke(&session.id.to_string(), &registration.token);
+    {
+        let mut secret = session
             .launch_secret
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
+            .unwrap_or_else(|p| p.into_inner());
+        if secret
+            .as_ref()
+            .is_some_and(|secret| secret.is(&registration.secret))
+        {
+            *secret = None;
+        }
     }
     if status.as_ref().is_ok_and(|status| status.success()) {
         tracing::info!(target: "claude_code", session = %session.reference, ?status, generation, %stderr, "Claude Code exited");
@@ -2429,6 +2860,25 @@ async fn wait_for_exit(
         tracing::warn!(target: "claude_code", session = %session.reference, ?status, generation, %stderr, "Claude Code exited");
     }
     session.mark(|state| state.exited(generation));
+}
+
+/// For tests: the sessions whose processes' exits wait, once published, before what their
+/// launch registered is withdrawn, until the test adds a permit ([`held_teardown`]).
+#[cfg(test)]
+static HELD_TEARDOWNS: Mutex<std::collections::BTreeMap<uuid::Uuid, Arc<tokio::sync::Semaphore>>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// For tests: wait while [`HELD_TEARDOWNS`] holds `session`'s exits.
+#[cfg(test)]
+async fn held_teardown(session: uuid::Uuid) {
+    let hold = HELD_TEARDOWNS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&session)
+        .cloned();
+    if let Some(hold) = hold {
+        let _ = hold.acquire().await;
+    }
 }
 
 /// For tests: how many passes each session's follower has made, by session id.
@@ -2475,6 +2925,13 @@ pub(crate) struct DeliverPause {
 #[cfg(test)]
 pub(crate) static DELIVER_PAUSES: Mutex<std::collections::BTreeMap<String, Arc<DeliverPause>>> =
     Mutex::new(std::collections::BTreeMap::new());
+
+/// For tests: the sessions, by reference, whose passes over the session file wait: a
+/// pass ends at once, marked to run again, until the session is taken out of this list.
+/// Other readers of the file read it meanwhile.
+#[cfg(test)]
+pub(crate) static PAUSED_PASSES: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
 
 /// For tests: sessions, by reference, whose Claude Code process the test plays. A delivery
 /// takes the session's process to be running without starting one (its stdin line goes
@@ -2588,6 +3045,19 @@ impl ClaudeCodeHost {
         )
     }
 
+    /// The call keys a launch of the process of the session the runner names `session_ref`
+    /// hands its tool lane ([`SessionKeys`]), for tests.
+    #[cfg(test)]
+    pub(crate) fn call_keys(&self, session_ref: &str) -> Arc<dyn super::mcp::CallKeys> {
+        let session = self
+            .by_reference(session_ref)
+            .expect("the session is hosted");
+        Arc::new(SessionKeys {
+            session: Arc::downgrade(&session),
+            host: self.me.clone(),
+        })
+    }
+
     /// What the session the runner names `session_ref` makes of its run's first model
     /// request, Claude Code having sent `sent`, while the host puts a plan change's tools
     /// on the session's process ([`Self::installed_tools`]).
@@ -2646,6 +3116,79 @@ async fn follow(host: Weak<ClaudeCodeHost>, session: Arc<Session>) {
         // A timed pass needs no mark: `sync` reads what the file grew by, and does the
         // whole pass only when it grew or something marked the session.
         host.sync(&session).await;
+    }
+}
+
+/// Wait, in a task of its own, for Claude Code to write answer `message` of `session`, a
+/// response that made calls, and store it as soon as it has ([`store_when_written`]). One
+/// waiter per answer, however often this is asked.
+fn await_answer(host: &Weak<ClaudeCodeHost>, session: &Arc<Session>, message: &str) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let first = session
+        .steps
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .awaited
+        .insert(message.to_owned());
+    if first {
+        tokio::spawn(store_when_written(
+            host.clone(),
+            Arc::downgrade(session),
+            message.to_owned(),
+        ));
+    }
+}
+
+/// Read `session`'s file every [`KEY_POLL`] until the runner holds answer `message`, so an
+/// answer whose calls run is stored, and its calls' starts reach readers, while they run.
+/// Claude Code 2.1.318 runs a call as soon as the model has written it, and writes the
+/// answer's rows only after the response ends: about 100 ms after the call starts, long
+/// before a held call returns. A pass takes the answer in once its rows are all written
+/// ([`RunSteps::whole`]).
+///
+/// The waiting stops [`JOURNAL_WAIT`] after the response ended, or after it began if no
+/// turn runs any more and the response's end was never seen. An answer still not stored
+/// then (its process died, or Claude Code dropped a cut response) publishes nothing, nor do
+/// its calls, until Claude Code writes it, if it ever does; its run ends as any run whose
+/// rows never came. A run that starts meanwhile ends the waiting too.
+async fn store_when_written(host: Weak<ClaudeCodeHost>, session: Weak<Session>, message: String) {
+    let began = Instant::now();
+    loop {
+        tokio::time::sleep(KEY_POLL).await;
+        let (Some(host), Some(session)) = (host.upgrade(), session.upgrade()) else {
+            return;
+        };
+        if session.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(runner) = host.runner() else {
+            return;
+        };
+        host.sync(&session).await;
+        let stored = runner
+            .holds_message(&session.reference, &message)
+            .unwrap_or(false);
+        let busy = session.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
+        let mut steps = session.steps.lock().unwrap_or_else(|p| p.into_inner());
+        // A later run's steps no longer name the answer: that run started without it.
+        if stored || !steps.awaited.contains(&message) {
+            steps.awaited.remove(&message);
+            return;
+        }
+        let since = steps
+            .ended
+            .get(&message)
+            .copied()
+            .or((!busy).then_some(began));
+        if since.is_some_and(|since| since.elapsed() >= JOURNAL_WAIT) {
+            steps.awaited.remove(&message);
+            drop(steps);
+            tracing::warn!(target: "claude_code", session = %session.reference, %message,
+                "Claude Code didn't write an answer whose calls ran within {JOURNAL_WAIT:?} of its response's end; neither it nor its calls are published until it is stored");
+            return;
+        }
     }
 }
 
@@ -2775,6 +3318,8 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         Some(super::gateway::HostedSession {
             session_ref: session.reference.clone(),
             launch_secret: secret,
+            image_notes: session.image_notes.clone(),
+            continuations_out: session.continuations_out,
         })
     }
 
@@ -2883,6 +3428,15 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
                 ));
             }
         }
+        // An answer the output cap cut ends its run at the cap: Claude Code asking the
+        // model to go on with it never reaches the model, and its turn is stopped.
+        if let Some(cap) = limits.max_output_tokens {
+            if super::gateway::continues_cut_answer(request.sent) {
+                return RenderPlan::HeldAtOutputCap(format!(
+                    "it goes on with an answer the run's output cap of {cap} tokens cut"
+                ));
+            }
+        }
         // A request must go to the model, and at the effort, its run selected: the mod's
         // hook sets them, and falls back to Claude Code's own when it can't read them.
         let selection = session
@@ -2956,6 +3510,9 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             .get(session_ref)
             .cloned()
             .unwrap_or(plan_text);
+        if let Err(refusal) = runner.observe_offered_tools(session_ref, request.sent) {
+            return unavailable(&refusal.message);
+        }
         RenderPlan::Render(Rendering {
             plan_text,
             plan_text_from,
@@ -2980,7 +3537,9 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
     /// drops the request. One held for its plan text or its run's selection ends its run
     /// with `reason`; one held for its tools ends its run as [`Self::installed_tools`]
     /// already recorded; one held at its run's step limit ends its run `max_steps`, as the
-    /// runner tells from the run's last step, which asked for calls.
+    /// runner tells from the run's last step, which asked for calls; one going on with an
+    /// answer the output cap cut ends its run `completed`, as the runner tells from that
+    /// answer's finish.
     async fn held(&self, session_ref: &str, reason: &str) {
         let Some(session) = self.by_reference(session_ref) else {
             return;
@@ -2988,6 +3547,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         if ![
             super::gateway::TOOLS_MISMATCH,
             super::gateway::MAX_STEPS_REACHED,
+            super::gateway::OUTPUT_LIMIT_REACHED,
         ]
         .contains(&reason)
         {
@@ -3066,13 +3626,32 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         }
     }
 
-    fn response_complete(&self, session_ref: &str, message: &str) {
-        if let Some(session) = self.by_reference(session_ref) {
-            session
-                .steps
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .complete(message);
+    fn response_complete(&self, session_ref: &str, message: &str, blocks: usize) {
+        let Some(session) = self.by_reference(session_ref) else {
+            return;
+        };
+        let calls = {
+            let mut steps = session.steps.lock().unwrap_or_else(|p| p.into_inner());
+            steps.complete(message, blocks);
+            steps.numbered.contains_key(message)
+        };
+        // An answer that made calls is stored as soon as Claude Code has written all of its
+        // rows, while its calls run, so its calls' starts reach readers then.
+        if calls {
+            await_answer(&self.me, &session, message);
+        }
+    }
+
+    /// Kept until the session's file has the answer, whose step facts take the count.
+    fn response_usage(&self, session_ref: &str, message: &str, usage: &super::gateway::Usage) {
+        let Some(session) = self.by_reference(session_ref) else {
+            return;
+        };
+        let mut kept = session.reasoning.lock().unwrap_or_else(|p| p.into_inner());
+        kept.retain(|(seen, _)| seen != message);
+        kept.push_back((message.to_owned(), usage.reasoning_tokens));
+        while kept.len() > REASONING_KEPT {
+            kept.pop_front();
         }
     }
 
@@ -3089,6 +3668,17 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         let Some(session) = session else {
             return;
         };
+        // A response that ended cut short gives the waiter for its answer, if any, a time
+        // to stop waiting from ([`store_when_written`]).
+        if let super::gateway::LiveFrame::Ended { message, .. } = &frame {
+            session
+                .steps
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .ended
+                .entry(message.clone())
+                .or_insert_with(Instant::now);
+        }
         let mut live = session.live.lock().unwrap_or_else(|p| p.into_inner());
         let forwarder = live.get_or_insert_with(|| {
             let (frames, taken) = tokio::sync::mpsc::unbounded_channel();
@@ -3103,6 +3693,92 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             // The forwarder is gone: the next frame starts another.
             *live = None;
         }
+    }
+
+    /// Only while the session's plan names a compaction provider and this host renders
+    /// compaction views ([`ClaudeCodeHost::compacts`]).
+    async fn compacts(&self, session_ref: &str) -> bool {
+        ClaudeCodeHost::compacts(self, session_ref)
+    }
+
+    async fn known_messages(
+        &self,
+        session_ref: &str,
+        hashes: &[String],
+    ) -> Result<Vec<Option<KnownMessage>>, String> {
+        ClaudeCodeHost::known_messages(self, session_ref, hashes).await
+    }
+
+    /// The parts the session's signed floor leaves out as the runner plans them with no
+    /// view (`Runner::floor_drops`), found in `sent` by the entry each message is and the
+    /// part id of each of its blocks.
+    async fn signed_floor(
+        &self,
+        session_ref: &str,
+        sent: &Value,
+    ) -> Result<std::collections::BTreeSet<String>, String> {
+        let runner = self.runner().ok_or("the runner isn't attached")?;
+        let drops = (runner.floor_drops(session_ref, None).await).map_err(|r| r.message)?;
+        let messages = sent["messages"].as_array().map_or(&[][..], Vec::as_slice);
+        if drops.is_empty() || messages.is_empty() {
+            return Ok(Default::default());
+        }
+        let hashes: Vec<String> = messages.iter().map(super::journal::message_hash).collect();
+        // What a floor covers is older than the request, so it is known once the history
+        // can be read at all: it is asked again only while its file is busy.
+        let started = std::time::Instant::now();
+        let known = loop {
+            let known = ClaudeCodeHost::known_messages(self, session_ref, &hashes).await?;
+            if known.iter().any(Option::is_some) {
+                break known;
+            }
+            if started.elapsed() >= super::gateway::NEWEST_WAIT {
+                return Err("the session's history couldn't be read for its signed floor".into());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        let mut retired = std::collections::BTreeSet::new();
+        for (message, known) in messages.iter().zip(known) {
+            let Some((retire, ids)) = known.and_then(|k| Some((drops.get(&k.mid)?, k.parts)))
+            else {
+                continue;
+            };
+            let blocks = message["content"].as_array().into_iter().flatten();
+            for (block, id) in blocks.zip(ids) {
+                let seal = match block["type"].as_str() {
+                    Some("thinking") => &block["signature"],
+                    Some("redacted_thinking") => &block["data"],
+                    _ => continue,
+                };
+                if let Some(seal) = seal
+                    .as_str()
+                    .filter(|_| id.is_some_and(|id| retire.contains(&id)))
+                {
+                    retired.insert(seal.to_owned());
+                }
+            }
+        }
+        Ok(retired)
+    }
+
+    async fn marker_messages(
+        &self,
+        session_ref: &str,
+        marker: &WrittenMarker,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        ClaudeCodeHost::marker_messages(self, session_ref, marker).await
+    }
+
+    async fn compaction_step(
+        &self,
+        session_ref: &str,
+        at_ms: u64,
+    ) -> Result<Option<crate::neutral::plan::HostPlan>, String> {
+        ClaudeCodeHost::compaction_step(self, session_ref, at_ms).await
+    }
+
+    async fn compaction_refused(&self, session_ref: &str, code: &str, why: &str) {
+        ClaudeCodeHost::compaction_refused(self, session_ref, code, why);
     }
 }
 
@@ -3142,6 +3818,7 @@ const KEY_POLL: Duration = Duration::from_millis(50);
 /// stream, or, with that lost (a module restart), as the session file holds it.
 struct SessionKeys {
     session: Weak<Session>,
+    host: Weak<ClaudeCodeHost>,
 }
 
 impl SessionKeys {
@@ -3227,6 +3904,33 @@ impl super::mcp::CallKeys for SessionKeys {
             .copied();
         step
     }
+
+    /// The call `key` names is about to run: its answer is stored as soon as Claude Code
+    /// has written it, while the call runs ([`store_when_written`]).
+    fn dispatched(&self, key: &str) {
+        let (Some((message, _)), Some(session)) = (key.split_once('/'), self.session.upgrade())
+        else {
+            return;
+        };
+        await_answer(&self.host, &session, message);
+    }
+
+    /// Kept with the run's steps, with the time the gate refused it.
+    fn refused_at_step_limit(&self, key: &str, content: &Value) {
+        let (Some(session), Some(host)) = (self.session.upgrade(), self.host.upgrade()) else {
+            return;
+        };
+        let refusal = crate::runner::host::StepLimitRefusal {
+            at_ms: host.now_ms(),
+            content: content.clone(),
+        };
+        session
+            .steps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .refused
+            .insert(key.to_owned(), refusal);
+    }
 }
 
 #[async_trait]
@@ -3248,6 +3952,11 @@ impl Host for ClaudeCodeHost {
     /// the session's process starts. The gateway renders each model request from the plan
     /// last applied, so a change to the system text alone needs no restart.
     fn reinstalls_in_place(&self) -> bool {
+        true
+    }
+
+    /// Every model request passes the module's gateway, which reads its tools.
+    fn observes_offered_tools(&self) -> bool {
         true
     }
 
@@ -3396,6 +4105,159 @@ impl Host for ClaudeCodeHost {
     /// comes from Claude Code's own `result` line.
     fn reports_turn_endings(&self) -> bool {
         true
+    }
+
+    /// What the gate recorded refusing each call of the session's newest run at its step
+    /// limit, kept with the run's steps ([`RunSteps::refused`]).
+    fn step_limit_refusals(
+        &self,
+        key: &str,
+        session: &SessionId,
+    ) -> HashMap<String, crate::runner::host::StepLimitRefusal> {
+        self.matching(key, session)
+            .map(|found| {
+                found
+                    .steps
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .refused
+                    .clone()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Version 1: the note Claude Code adds after a prompt's files, naming the copy of each
+    /// image it saved in the session's private folder, is taken out of what the model and
+    /// readers see ([`super::journal::image_note`]). Version 2: so is Claude Code's
+    /// continuation of an answer a run's output cap cut, with the interrupt marker its held
+    /// request left, on the turns after ([`super::journal::held_continuation`]).
+    fn host_text_rules(&self) -> Option<u32> {
+        Some(super::journal::held_continuation::SINCE)
+    }
+
+    /// The module's gateway renders each main-thread request of a session whose plan names
+    /// a compaction provider from the session's compaction view
+    /// ([`super::gateway::GatewaySessions::compacts`]), and the runner has Claude Code write
+    /// a marker at each view's cut ([`Host::place_marker`]). A session whose plan names
+    /// none is forwarded as before.
+    fn renders_compaction(&self) -> bool {
+        true
+    }
+
+    /// The markers Claude Code wrote at the runner's request: each compaction row of the
+    /// session's transcript ([`super::journal::Journal::transcript`]), which stands once
+    /// Claude Code wrote the marker's own row after its boundary, by the id its marker
+    /// text names.
+    fn written_markers(&self, rows: &[crate::runner::store::harness_content::Row]) -> Vec<String> {
+        rows.iter()
+            .filter(|row| row["type"] == "compaction")
+            .filter_map(|row| row["marker"].as_str())
+            .filter_map(super::journal::marker::id_of)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// A UUID, which both the marker's text and the module's Claude Code plugin
+    /// (`claude-code-plugin/thalamus`) take as a marker id
+    /// ([`super::journal::marker::valid_id`]).
+    fn marker_id(&self) -> String {
+        uuid::Uuid::new_v4().to_string()
+    }
+
+    /// Write `/compact <marker>` to the session's process at once, the marker's text and
+    /// checkpoint being the runner's marker `id` ([`Runner::compaction_marker`]). Claude
+    /// Code runs the line as its `/compact` command, and the module's Claude Code plugin
+    /// (`claude-code-plugin/thalamus`) stores the marker as the compaction's only message.
+    /// A line written while a turn runs is queued by Claude Code, which runs it once that
+    /// turn's `result` is out and before any later prompt, so the marker never waits for
+    /// the session to go idle. The line is written unescaped, as no person's text ever is
+    /// ([`stream::prompt_text`]). With no process running nothing is written, and the
+    /// runner asks again later.
+    async fn place_marker(&self, key: &str, session: &SessionId, id: &str) -> Result<(), String> {
+        let found = self
+            .matching(key, session)
+            .ok_or("the session isn't hosted")?;
+        let runner = self.runner().ok_or("the runner isn't attached")?;
+        let marker = runner
+            .compaction_marker(&found.reference)
+            .map_err(|refusal| refusal.message)?
+            .filter(|marker| marker["id"] == id)
+            .ok_or("the runner holds no marker of that id to write")?;
+        let checkpoint = marker["checkpoint"]["checkpoint"]
+            .as_u64()
+            .ok_or("the runner's marker names no checkpoint")?;
+        if !super::journal::marker::valid_id(id) {
+            return Err(format!("{id:?} can't stand in a marker"));
+        }
+        let text = super::journal::marker::text(id, checkpoint);
+        let line = stream::command_line(&marker_uuid(id), &super::journal::marker::command(&text));
+        self.write(&found, &line)
+            .await
+            .map_err(|error| error.to_string())?;
+        tracing::info!(target: "claude_code", session = %found.reference, marker = %id, checkpoint,
+            "wrote a compaction marker's /compact line");
+        Ok(())
+    }
+
+    async fn transcript(&self, key: &str, session: &SessionId) -> Result<Vec<Value>, ReadError> {
+        Ok(self
+            .history_rows(key, session, None)
+            .await?
+            .unwrap_or_default())
+    }
+
+    /// Only the rows after `after` are read from the session file.
+    async fn transcript_after(
+        &self,
+        key: &str,
+        session: &SessionId,
+        after: Option<&str>,
+    ) -> Result<Option<Vec<crate::runner::store::harness_content::Row>>, ReadError> {
+        Ok(self
+            .history_rows(key, session, after)
+            .await?
+            .map(|rows| rows.into_iter().map(Arc::new).collect()))
+    }
+
+    /// Read from the session file's journal for those messages alone, as
+    /// [`Self::transcript`] reads every row ([`Journal::transcript_rows`]).
+    async fn transcript_rows(
+        &self,
+        key: &str,
+        session: &SessionId,
+        mids: &[&str],
+    ) -> Result<HashMap<String, Value>, ReadError> {
+        let found = self.matching(key, session).ok_or(ReadError::SessionGone)?;
+        let busy = found.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
+        let mut journal = found.journal.lock().await;
+        let unreadable = |error: JournalError| {
+            tracing::warn!(target: "claude_code", session = %found.reference, %error,
+                "the session's messages couldn't be read for its compaction");
+            ReadError::TransportUnavailable
+        };
+        journal.refresh().map_err(unreadable)?;
+        let reply_whole = busy
+            && journal.latest_reply().is_some_and(|(mid, rows)| {
+                found
+                    .steps
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .whole(mid, rows)
+            });
+        journal
+            .transcript_rows(!busy || reply_whole, mids)
+            .map_err(unreadable)
+    }
+
+    /// The model's window and output limit as Claude Code 2.1.318 gives them
+    /// ([`MODEL_LIMITS`]); `None` for a model the table doesn't list.
+    async fn model_limits(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        model: &crate::management::OpenModel,
+    ) -> Result<Option<(u64, Option<u64>)>, crate::Error> {
+        Ok(model_limits(model).map(|(window, output)| (window, Some(output))))
     }
 
     /// Model requests go to Anthropic, through the module's gateway.
@@ -3567,6 +4429,9 @@ impl Host for ClaudeCodeHost {
         process::prepare_folder(&folder)
             .map_err(|error| refusal("host_configuration_invalid", error))?;
         let file = process::session_file(&folder, &project, id);
+        // The host-text rules the runner recorded the session with when it was created,
+        // so a deploy never changes what an existing session's requests and reads hold.
+        let rules = launch.host_text_rules.unwrap_or(0);
         let session = Arc::new(Session {
             reference: launch.session_ref.clone(),
             id,
@@ -3578,18 +4443,25 @@ impl Host for ClaudeCodeHost {
             state: Mutex::new(State::default()),
             process: Mutex::new(None),
             starting: tokio::sync::Mutex::new(()),
-            journal: tokio::sync::Mutex::new(Journal::new(&file)),
+            // Every read of the file notes where the runner's hand-outs of plan tool calls
+            // stood just before it, whichever reader makes it.
+            journal: tokio::sync::Mutex::new(
+                Journal::for_session(&file, rules).noting_reads(self.read_marks()),
+            ),
             handed: Mutex::new(None),
             syncing: tokio::sync::Mutex::new(()),
             wake: tokio::sync::Notify::new(),
             closed: AtomicBool::new(false),
             barrier_since: Mutex::new(None),
             tool_uses: Mutex::default(),
+            reasoning: Mutex::default(),
             live: Mutex::default(),
             launched: Mutex::default(),
             installing: Mutex::default(),
             selection: Mutex::default(),
             steps: Mutex::default(),
+            image_notes: super::journal::image_note::Notes::for_session(&file, rules),
+            continuations_out: super::journal::held_continuation::applies(rules),
         });
         let replaced = self
             .sessions
@@ -3850,5 +4722,7 @@ impl Host for ClaudeCodeHost {
     }
 }
 
+#[cfg(test)]
+mod handed_tests;
 #[cfg(test)]
 mod tests;

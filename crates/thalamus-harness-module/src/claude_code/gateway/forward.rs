@@ -180,13 +180,31 @@ fn connection_named(headers: &HeaderMap) -> Vec<String> {
         .collect()
 }
 
-/// The headers sent upstream: Claude Code's own, in its order, without its credentials,
-/// its connection headers and its compression offer, and with the account's OAuth
-/// credential and the betas and app header an OAuth request carries.
+/// The headers sent upstream: [`without_credential`], with the account's OAuth credential.
+pub(super) fn upstream_headers(incoming: &HeaderMap, token: &Token) -> Result<HeaderMap, Refusal> {
+    let policy = cortexkit_anthropic_policy::header_policy(
+        cortexkit_anthropic_policy::AuthKind::OAuth,
+        cortexkit_anthropic_policy::Features::default(),
+    );
+    let mut headers = without_credential(incoming)?;
+    let mut credential = policy.credential.prefix.as_bytes().to_vec();
+    credential.extend_from_slice(token.bytes());
+    let value = HeaderValue::from_bytes(&credential);
+    credential.fill(0);
+    let mut value =
+        value.map_err(|_| Refusal::credential("the vault's token can't be sent in a header"))?;
+    value.set_sensitive(true);
+    headers.insert(HeaderName::from_static(policy.credential.name), value);
+    Ok(headers)
+}
+
+/// The headers sent upstream, but for the credential: Claude Code's own, in its order,
+/// without its credentials, its connection headers and its compression offer, and with
+/// the betas and app header an OAuth request carries.
 ///
 /// The response must arrive uncompressed so the tool names in it can be renamed back;
 /// that's why Claude Code's `accept-encoding` is replaced.
-pub(super) fn upstream_headers(incoming: &HeaderMap, token: &Token) -> Result<HeaderMap, Refusal> {
+pub(super) fn without_credential(incoming: &HeaderMap) -> Result<HeaderMap, Refusal> {
     for version in incoming.get_all("anthropic-version") {
         if version.as_bytes() != ANTHROPIC_VERSION.as_bytes() {
             return Err(Refusal::invalid(
@@ -245,14 +263,6 @@ pub(super) fn upstream_headers(incoming: &HeaderMap, token: &Token) -> Result<He
         headers.insert("x-app", HeaderValue::from_static(app));
     }
     headers.insert("accept-encoding", HeaderValue::from_static("identity"));
-    let mut credential = policy.credential.prefix.as_bytes().to_vec();
-    credential.extend_from_slice(token.bytes());
-    let value = HeaderValue::from_bytes(&credential);
-    credential.fill(0);
-    let mut value =
-        value.map_err(|_| Refusal::credential("the vault's token can't be sent in a header"))?;
-    value.set_sensitive(true);
-    headers.insert(HeaderName::from_static(policy.credential.name), value);
     Ok(headers)
 }
 

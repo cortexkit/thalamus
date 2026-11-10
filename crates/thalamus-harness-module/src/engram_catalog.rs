@@ -28,6 +28,12 @@ pub const FILE_NAME: &str = "engram-catalog.json";
 /// process's live writer. The entry names a path so a rename shows up as drift
 /// instead of a silent gap in what a backup claims to hold.
 ///
+/// Capture the payer database after the runner store: restoring the pair may replay
+/// an outbox entry already in the payer database. Its unique `attempt_id` makes that
+/// insert a no-op, then the outbox entry is dropped. The reverse order could lose a
+/// row whose outbox entry was drained between captures.
+/// The payer lease and high-water guard stay local and are not captured.
+///
 /// `removals/` holds the store's removals journal: the record of every deletion that
 /// must stay deleted when an older `store.db` is restored. It is a file tree captured
 /// with `"capture": "after_databases"`, so Engram copies it only after `store.db`. A
@@ -37,6 +43,8 @@ pub const CATALOG_JSON: &str = concat!(
     r#"{"schema_version":1,"module_id":"thalamus-harness","entries":["#,
     r#"{"entry_id":"thalamus-harness/store","class":"portable","mechanism":"whole-db","#,
     r#""path":"store.db","writer_interaction":"backup-api-live"},"#,
+    r#"{"entry_id":"thalamus-harness/payer","class":"portable","mechanism":"whole-db","#,
+    r#""path":"payer/payer.db","writer_interaction":"backup-api-live"},"#,
     r#"{"entry_id":"thalamus-harness/store-high-water","class":"excluded","path":"store.high-water","reason":"rewind detector; must describe the live store, never a restored one"},"#,
     r#"{"entry_id":"thalamus-harness/removals","class":"portable","mechanism":"filetree","path":"removals","capture":"after_databases"}]}"#
 );
@@ -154,6 +162,8 @@ mod tests {
                 r#"{"schema_version":1,"module_id":"thalamus-harness","entries":["#,
                 r#"{"entry_id":"thalamus-harness/store","class":"portable","mechanism":"whole-db","#,
                 r#""path":"store.db","writer_interaction":"backup-api-live"},"#,
+                r#"{"entry_id":"thalamus-harness/payer","class":"portable","mechanism":"whole-db","#,
+                r#""path":"payer/payer.db","writer_interaction":"backup-api-live"},"#,
                 r#"{"entry_id":"thalamus-harness/store-high-water","class":"excluded","path":"store.high-water","reason":"rewind detector; must describe the live store, never a restored one"},"#,
                 r#"{"entry_id":"thalamus-harness/removals","class":"portable","mechanism":"filetree","path":"removals","capture":"after_databases"}]}"#
             )
@@ -161,25 +171,34 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_slice(&written).unwrap();
         assert_eq!(parsed["schema_version"], 1);
         assert_eq!(parsed["module_id"], "thalamus-harness");
-        assert_eq!(parsed["entries"].as_array().unwrap().len(), 3);
+        println!("catalog bytes: {text}");
+        assert_eq!(parsed["entries"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            parsed["entries"][1],
+            serde_json::json!({
+                "entry_id": "thalamus-harness/payer", "class": "portable",
+                "mechanism": "whole-db", "path": "payer/payer.db",
+                "writer_interaction": "backup-api-live"
+            })
+        );
         // The removals journal is backed up as its own directory, copied after the
         // database: a journal older than the database it is restored with would make
         // the store refuse to open (its applied removals would be ahead of it).
         assert_eq!(
-            parsed["entries"][2]["entry_id"],
+            parsed["entries"][3]["entry_id"],
             "thalamus-harness/removals"
         );
-        assert_eq!(parsed["entries"][2]["class"], "portable");
-        assert_eq!(parsed["entries"][2]["mechanism"], "filetree");
-        assert_eq!(parsed["entries"][2]["path"], "removals");
-        assert_eq!(parsed["entries"][2]["capture"], "after_databases");
+        assert_eq!(parsed["entries"][3]["class"], "portable");
+        assert_eq!(parsed["entries"][3]["mechanism"], "filetree");
+        assert_eq!(parsed["entries"][3]["path"], "removals");
+        assert_eq!(parsed["entries"][3]["capture"], "after_databases");
         assert_eq!(
-            parsed["entries"][1]["entry_id"],
+            parsed["entries"][2]["entry_id"],
             "thalamus-harness/store-high-water"
         );
-        assert_eq!(parsed["entries"][1]["class"], "excluded");
-        assert_eq!(parsed["entries"][1]["path"], "store.high-water");
-        assert!(parsed["entries"][1].get("mechanism").is_none());
+        assert_eq!(parsed["entries"][2]["class"], "excluded");
+        assert_eq!(parsed["entries"][2]["path"], "store.high-water");
+        assert!(parsed["entries"][2].get("mechanism").is_none());
         assert_eq!(parsed["entries"][0]["entry_id"], "thalamus-harness/store");
         assert_eq!(parsed["entries"][0]["class"], "portable");
         assert_eq!(parsed["entries"][0]["mechanism"], "whole-db");
@@ -200,7 +219,13 @@ mod tests {
         // Nothing this machine keeps only for itself may be declared as backed up:
         // the operator's config.json, the logs, the backups directory and the writer
         // lease.
-        for absent in ["config.json", "logs", "backups", "lease"] {
+        for absent in [
+            "config.json",
+            "logs",
+            "backups",
+            "lease",
+            "payer/store.high-water",
+        ] {
             assert!(!text.contains(absent), "{absent} must not be declared");
         }
     }

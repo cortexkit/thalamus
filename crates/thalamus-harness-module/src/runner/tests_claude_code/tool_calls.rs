@@ -536,6 +536,143 @@ async fn a_call_refused_at_the_step_limit_reads_not_executed_with_no_pin() {
     );
 }
 
+/// A call no tool answered says why, on the `tool_times` of a `session.read` with display
+/// facts and on the display rows alike, with the marks an OpenCode 2 call carries for the
+/// same cases: the call the run's last allowed step made, which the module's gate refused
+/// unrun, is `not_executed`; a call of a tool the plan doesn't name, which the gate
+/// refused, is `denied`, as is a call whose permission was refused. A call that ran,
+/// whether it failed or succeeded, carries no mark.
+#[tokio::test]
+async fn a_call_no_tool_answered_says_why_on_reads_and_display_rows() {
+    use crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT;
+    let user = says("user", "why was it not answered");
+    let ids = ["limited", "gate", "permission", "error", "plain"];
+    let mut script = Script::default();
+    script.prompt(&user).reply(
+        "msg_unanswered",
+        ids.iter().map(|id| call(id, json!({"id": id}))).collect(),
+        vec![
+            (
+                result("limited", NOT_EXECUTED_AT_STEP_LIMIT, true),
+                accepted(),
+            ),
+            (
+                result("gate", crate::claude_code::mcp::TOOL_NOT_SELECTED, true),
+                accepted(),
+            ),
+            (result("permission", "Permission denied", true), denied()),
+            (result("error", "the tool failed", true), accepted()),
+            ok("plain", "plain result"),
+        ],
+        "tool_use",
+        SPENT,
+    );
+    let rig = Rig::new(&script.text()).await;
+    ended_turn(&rig, &user, "unanswered-run");
+    rig.catch_up().await;
+    let (facts, display) = rig.display().await;
+    let mut times = Vec::new();
+    for entry in facts["messages"].as_array().unwrap() {
+        for time in entry["tool_times"].as_array().into_iter().flatten() {
+            times.push((time["tool_call_id"].clone(), time["unanswered"].clone()));
+        }
+    }
+    let mut parts = Vec::new();
+    for entry in display["messages"].as_array().unwrap() {
+        for part in entry["row"]["parts"].as_array().into_iter().flatten() {
+            if part["type"] == "tool_call" {
+                parts.push((part["tool_call_id"].clone(), part["unanswered"].clone()));
+            }
+        }
+    }
+    let expected: Vec<(Value, Value)> = [
+        ("limited", json!("not_executed")),
+        ("gate", json!("denied")),
+        ("permission", json!("denied")),
+        ("error", Value::Null),
+        ("plain", Value::Null),
+    ]
+    .into_iter()
+    .map(|(id, why)| (json!(id), why))
+    .collect();
+    assert_eq!(times, expected, "display facts: {facts}");
+    assert_eq!(parts, expected, "display rows: {display}");
+}
+
+/// A call whose provider never answered because a caller stopped its run (the tool lane
+/// recorded the stop as the call's outcome, `cancelled`) reads `unanswered: cancelled` on
+/// the display facts' tool times and on display rows. Claude Code's stored error for it
+/// can't tell the stop from a failure, so its record is kept whole when that error is
+/// stored. A call of the same run whose provider answered, with an error, before the stop
+/// carries no mark, and its record ends as usual.
+#[tokio::test]
+async fn a_call_a_callers_stop_cut_off_reads_unanswered_cancelled() {
+    let user = says("user", "call both, then stop");
+    let mut script = Script::default();
+    script.prompt(&user).reply(
+        "msg_stopped",
+        vec![
+            call("cut", json!({"id": "cut"})),
+            call("answered", json!({"id": "answered"})),
+        ],
+        vec![
+            (
+                result("cut", "[Request interrupted by user for tool use]", true),
+                accepted(),
+            ),
+            (result("answered", "the tool failed", true), accepted()),
+        ],
+        "tool_use",
+        SPENT,
+    );
+    let rig = Rig::new(&script.text()).await;
+    let run = ended_turn(&rig, &user, "stopped-run");
+    rig.runner
+        .store
+        .write(&rig.reference(), |tx| {
+            let mut stopped: RunRecord = tx.run_state(&run)?.expect("the run");
+            stopped.state = "cancelled".into();
+            stopped.cancel_requested = true;
+            tx.put_run_state(&run, &stopped)
+        })
+        .unwrap();
+    // Both calls ran and were settled before Claude Code stored their results.
+    rig.dispatched("msg_stopped/cut", "pin-cut");
+    rig.settled("msg_stopped/cut", r#"{"outcome":"cancelled"}"#);
+    rig.dispatched("msg_stopped/answered", "pin-answered");
+    rig.settled("msg_stopped/answered", FAILED);
+    rig.catch_up().await;
+    let state = |key: &str| {
+        rig.runner
+            .tool_call_record(&rig.reference(), key)
+            .unwrap()
+            .map(|record| record.state)
+    };
+    assert_eq!(state("msg_stopped/cut"), Some(CallState::Done));
+    assert_eq!(state("msg_stopped/answered"), Some(CallState::Tombstone));
+    let (facts, display) = rig.display().await;
+    let mut times = Vec::new();
+    for entry in facts["messages"].as_array().unwrap() {
+        for time in entry["tool_times"].as_array().into_iter().flatten() {
+            times.push((time["tool_call_id"].clone(), time["unanswered"].clone()));
+        }
+    }
+    let mut parts = Vec::new();
+    for entry in display["messages"].as_array().unwrap() {
+        for part in entry["row"]["parts"].as_array().into_iter().flatten() {
+            if part["type"] == "tool_call" {
+                parts.push((part["tool_call_id"].clone(), part["unanswered"].clone()));
+            }
+        }
+    }
+    let expected = vec![
+        (json!("cut"), json!("cancelled")),
+        (json!("answered"), Value::Null),
+    ];
+    assert_eq!(times, expected, "display facts: {facts}");
+    assert_eq!(parts, expected, "display rows: {display}");
+}
+
 /// A call whose stored result agrees with its record is tombstoned and keeps its outcome,
 /// now told by Claude Code's result, and its pin while the tombstone is kept; across a
 /// module restart too. Once the tombstone is pruned it keeps its outcome and has no pin.
@@ -741,6 +878,180 @@ async fn a_call_still_out_is_listed_until_its_result_is_stored() {
     assert!(
         message_at(&done["result_ordinal"]).contains("HELD_RESULT"),
         "{done}"
+    );
+}
+
+/// Kit case `call_identity_imported_call_carrier`: a call a moved session imported keeps
+/// the key its previous runner gave it, and names that runner as its `call_carrier`, on the
+/// display row, the display facts' tool times and the read's call attribution, as on
+/// OpenCode 2 and Pi. The session's own call, in the same reply, carries this module's key
+/// and no carrier.
+#[tokio::test]
+async fn an_imported_call_names_its_carrier_and_keeps_its_key() {
+    use crate::runner::call_identity::ImportedCalls;
+    let user = says("user", "imported calls");
+    let mut script = Script::default();
+    script
+        .prompt(&user)
+        .reply(
+            "msg_moved",
+            vec![
+                call("toolu_moved", json!({"id": "moved"})),
+                call("toolu_own", json!({"id": "own"})),
+            ],
+            vec![ok("toolu_moved", "moved"), ok("toolu_own", "own")],
+            "tool_use",
+            SPENT,
+        )
+        .reply(
+            "msg_moved_done",
+            vec![json!({"type":"text","text":"done"})],
+            vec![],
+            "end_turn",
+            SPENT,
+        );
+    let rig = Rig::new(&script.text()).await;
+    ended_turn(&rig, &user, "moved-run");
+    let reference = rig.reference();
+    let mut session = rig.runner.session(&reference).unwrap().unwrap();
+    session.imported_calls.push(ImportedCalls {
+        carrier: "source-runner".into(),
+        through: None,
+        keys: [("msg_moved/toolu_moved".to_owned(), "source-key".to_owned())].into(),
+    });
+    rig.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&session, crate::now().0))
+        .unwrap();
+    rig.catch_up().await;
+    let expected = vec![
+        (
+            json!("toolu_moved"),
+            json!("source-key"),
+            json!("source-runner"),
+        ),
+        (
+            json!("toolu_own"),
+            json!("msg_moved/toolu_own"),
+            Value::Null,
+        ),
+    ];
+    let (facts, display) = rig.display().await;
+    let mut times = Vec::new();
+    let mut attributed = Vec::new();
+    for entry in facts["messages"].as_array().unwrap() {
+        for time in entry["tool_times"].as_array().into_iter().flatten() {
+            times.push((
+                time["tool_call_id"].clone(),
+                time["call_key"].clone(),
+                time["call_carrier"].clone(),
+            ));
+        }
+        for call in entry["tool_calls"].as_array().into_iter().flatten() {
+            attributed.push((
+                call["tool_call_id"].clone(),
+                call["call_key"].clone(),
+                call["call_carrier"].clone(),
+            ));
+        }
+    }
+    let mut parts = Vec::new();
+    for entry in display["messages"].as_array().unwrap() {
+        for part in entry["row"]["parts"].as_array().into_iter().flatten() {
+            if part["type"] == "tool_call" {
+                parts.push((
+                    part["tool_call_id"].clone(),
+                    part["call_key"].clone(),
+                    part["call_carrier"].clone(),
+                ));
+            }
+        }
+    }
+    assert_eq!(parts, expected, "display rows: {display}");
+    assert_eq!(times, expected, "display facts: {facts}");
+    assert_eq!(attributed, expected, "read attribution: {facts}");
+}
+
+/// Kit case `run_tool_calls_result_ordinal_tracks_storage`, with the answer making the call
+/// stored while the call runs, as Claude Code's answers are: the call's record ends as
+/// soon as its tool answers, before Claude Code's next request stores its result. Until
+/// then the call reads `indeterminate`, with no result size and no result ordinal, at its
+/// answer's stored ordinal; once the result is stored it reads `succeeded`, naming the
+/// message holding the result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_whose_result_isnt_stored_yet_reads_open() {
+    use crate::claude_code::gateway::GatewaySessions;
+    let rig = super::live::played("cc-calls-unstored").await;
+    let reference = rig.reference();
+    let prompt = says("user", "store it early");
+    let uuid = rig.send("store it early", "early-1").await;
+    rig.took(&uuid, &prompt, "early-1");
+    let gateway = rig.host.as_ref() as &dyn GatewaySessions;
+    gateway.tool_use(&reference, "msg_early", "toolu_early");
+    gateway.response_complete(&reference, "msg_early", 1);
+    let key = "msg_early/toolu_early";
+    rig.dispatched(key, "pin-early");
+    rig.runner.plan_call_dispatched(&reference, key);
+    let early = call("toolu_early", json!({"marker": "EARLY"}));
+    let mut row: Value = serde_json::from_str(&facts_row(
+        "msg_early",
+        json!([early.clone()]),
+        1,
+        "tool_use",
+        10,
+        2,
+    ))
+    .unwrap();
+    row["requestRef"] = json!("early-1");
+    rig.append(&[row.to_string()]);
+    for _ in 0..200 {
+        rig.catch_up().await;
+        if rig.runner.holds_message(&reference, "msg_early").unwrap() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(rig.runner.holds_message(&reference, "msg_early").unwrap());
+    let run = rig
+        .call("session.send_status", json!({"send_id": "early-1"}))
+        .await["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The tool answered; Claude Code hasn't sent the request storing the result yet.
+    rig.settled(key, SUCCEEDED);
+    let during = rig.listed(&run, 10).await;
+    assert_eq!(during.len(), 1, "{during:?}");
+    let open = &during[0];
+    assert_eq!(open["outcome"], "indeterminate", "{open}");
+    assert!(open["result_bytes"].is_null(), "{open}");
+    assert!(open["result_ordinal"].is_null(), "{open}");
+    assert!(open["ordinal"].is_u64(), "{open}");
+    assert_eq!(open["call_key"], key, "{open}");
+    let answer = json!({"role": "assistant", "content": [early]});
+    let stored = json!({"role": "user", "content": [result("toolu_early", "EARLY_RESULT", false)]});
+    rig.append(&[
+        json!({"type": "user", "timestamp": "2026-01-01T00:00:03.000Z", "message": stored,
+            "permissionDecision": accepted()})
+        .to_string(),
+        request("early-2", Some("early-1"), 1, &[&answer, &stored]),
+    ]);
+    rig.catch_up().await;
+    let after = rig.listed(&run, 10).await;
+    let done = &after[0];
+    assert_eq!(done["outcome"], "succeeded", "{done}");
+    assert_eq!(done["ordinal"], open["ordinal"], "{done}");
+    let ordinal = done["result_ordinal"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("a finished call names no result ordinal: {done}"));
+    let read = rig
+        .call("session.read", json!({"from_ordinal": ordinal, "limit": 1}))
+        .await;
+    assert!(
+        read["messages"][0]["message"]
+            .to_string()
+            .contains("EARLY_RESULT"),
+        "{done}: {read}"
     );
 }
 

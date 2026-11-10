@@ -1,7 +1,7 @@
 //! Exceptional window replacement uses only the array supplied by the plugin.
 use super::*;
 use crate::bridge::shim_v4::{Assigned, Batch, BatchAck};
-use store::window::WindowCut;
+use store::entries::EntryError;
 
 use super::window::unreadable;
 
@@ -19,6 +19,28 @@ pub(super) fn lineage_id(session_ref: &str, generation: u64) -> String {
     let digest = Sha256::digest(format!("{session_ref}:lineage:{generation}"));
     let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
     format!("lin_g{generation}_{hex}")
+}
+
+/// The id `codec`, the entry codec of the session's host, reads from `row`, the row at
+/// `position` among the rows a resync stores (counted from 0). The codec is what knows where each host's
+/// rows keep their id, as it is for every batch the runner takes in.
+fn resync_row_mid<'a>(
+    codec: &dyn store::entry_codec::EntryCodec,
+    row: &'a Value,
+    position: usize,
+) -> Result<&'a str, EntryError> {
+    codec
+        .decode(row)
+        .mid
+        .filter(|mid| !mid.is_empty())
+        .ok_or(EntryError::IdUnreadable {
+            position,
+            reason: if codec.ids_from_index() {
+                "this host's rows name no id of their own, so a resync can't carry them"
+            } else {
+                "the host's entry codec reads no id from it"
+            },
+        })
 }
 
 impl Runner {
@@ -94,104 +116,56 @@ impl Runner {
             incoming = window.messages;
             &incoming
         };
-        let mut cut = None;
-        // Only a compaction-only row is a native cut's marker. A moved session's
-        // standalone marker also carries real parts, so it is a counted message.
-        for (at, value) in values.iter().enumerate() {
-            if !crate::compaction::opencode::compaction_only(value) {
-                continue;
-            }
-            let mid = value["info"]["id"].as_str().ok_or("invalid_message")?;
-            let summary = values
-                .get(at + 1)
-                .filter(|row| row["info"]["summary"] == true)
-                .ok_or("cut_summary_missing")?;
-            let first_mid = values
-                .get(at + 2)
-                .and_then(|first| first["info"]["id"].as_str())
-                .unwrap_or_default();
-            cut = Some(
-                self.store
-                    .snapshot(session_ref, |tx| {
-                        let mut saved = tx.cut_at_marker(mid)?;
-                        if let Some(cut) = saved.as_mut() {
-                            cut.first_mid = first_mid.into();
-                            cut.marker_written_at.get_or_insert_with(|| {
-                                super::read::written_at(&value["info"]["time"], self.now())
-                            });
-                        }
-                        Ok(saved.unwrap_or(WindowCut {
-                            marker_written_at: Some(super::read::written_at(
-                                &value["info"]["time"],
-                                self.now(),
-                            )),
-                            first_ordinal: tx
-                                .message_assignment(first_mid)?
-                                .map_or(0, |a| a.ordinal),
-                            mid: mid.into(),
-                            summary_mid: summary["info"]["id"].as_str().unwrap_or_default().into(),
-                            first_mid: first_mid.into(),
-                            digest: store::transcript::digest(value),
-                            head: None,
-                        }))
-                    })
-                    .map_err(unreadable!())?,
-            );
-            break;
-        }
-        let native: Vec<_> = values
-            .iter()
-            .map(|row| {
-                serde_json::value::RawValue::from_string(row.to_string()).expect("batch JSON")
-            })
-            .collect();
-        let crash_edits = self
-            .store
-            .snapshot(session_ref, |tx| tx.crash_edits())
-            .map_err(unreadable!())?;
+        let codec = store::entry_codec::for_session(&session).map_err(unreadable!())?;
+        // A row the runner can't use is refused, with the row and the reason in the module
+        // log. The host sent that row, so sending it again fails the same way.
+        let refuse = |error: EntryError| {
+            tracing::warn!(target: "runner", %error, "a resync carried a row the runner can't use");
+            "invalid_message"
+        };
+        // A resync carries only the entries the host counts (Pi's extension sends its
+        // message, extension-message and branch-summary entries, never a compaction entry),
+        // so it carries no compaction cut the host wrote itself: the replacement line has
+        // none and starts at 1.
         // The host's own bytes, kept as they are: entries are stored and checked by them.
-        let (visible, values): (Vec<String>, Vec<Value>) =
-            super::recovery::visible_rows(&crash_edits, native.clone())
-                .into_iter()
-                .map(|raw| {
-                    let value: Value = serde_json::from_str(raw.get()).expect("batch JSON");
-                    (raw.get().to_owned(), value)
-                })
-                .take_while(|(_, value)| {
-                    value["info"]["role"] != "assistant"
-                        || value["info"]["time"]["completed"].is_number()
-                        || value["info"]["error"].is_object()
-                })
-                .unzip();
-        let counted = crate::compaction::opencode::counted_rows(&values);
-        let mut raws: Vec<String> = visible
-            .into_iter()
-            .zip(counted)
-            .filter(|(_, counted)| *counted)
-            .map(|(raw, _)| raw)
+        // The line ends before the first reply the host is still writing, as the codec
+        // reads it: that reply and what follows are stored once a later batch has it
+        // finished.
+        let raws: Vec<String> = values
+            .iter()
+            .take_while(|row| codec.decode(row).settled)
+            .map(Value::to_string)
             .collect();
-        // A surviving cut keeps its lower bound; without a cut the line starts
-        // at its first ordinal, 1. Native deletion can expose an intermediate suffix
-        // snapshot, which must not become a lineage with a missing prefix.
-        let first_ordinal = cut.as_ref().map_or(1, |cut| cut.first_ordinal);
-        if let Some(first) = raws.first() {
-            let first: Value = serde_json::from_str(first).expect("batch JSON");
+        // The line always starts at ordinal 1: a resync is the session's whole history.
+        // Numbering it from a later ordinal, say after the host deleted earlier messages
+        // from its own store, would leave a line whose start is missing.
+        let first_ordinal = 1;
+        // The id of each row the resync stores, position for position with `raws`.
+        let mids: Vec<String> = raws
+            .iter()
+            .enumerate()
+            .map(|(position, raw)| {
+                let row: Value = serde_json::from_str(raw).expect("batch JSON");
+                resync_row_mid(codec, &row, position)
+                    .map(str::to_owned)
+                    .map_err(refuse)
+            })
+            .collect::<Result<_, _>>()?;
+        if let Some(first) = mids.first() {
             let assigned = self
                 .store
-                .snapshot(session_ref, |tx| {
-                    tx.message_assignment(first["info"]["id"].as_str().unwrap_or_default())
-                })
+                .snapshot(session_ref, |tx| tx.message_assignment(first))
                 .map_err(unreadable!())?;
             if assigned.is_some_and(|assigned| assigned.ordinal != first_ordinal) {
                 return Err("native_window_incomplete");
             }
         }
         let old_lineage = session.lineage.clone();
-        let (retired, surviving_live) = self
+        let retired = self
             .session_io(
                 session_ref,
                 guard,
-                self.revert_sources(session_ref, &session, &raws),
+                self.revert_sources(session_ref, &session, &mids),
             )
             .await
             .map_err(|_| "reopen")??;
@@ -210,14 +184,17 @@ impl Runner {
         // the digest taken at intake, so that form stands in for its body; a message
         // that is gone or changed keeps no body and matches nothing.
         if let Some(profile) = crate::compaction::serializer_profile(&session.harness) {
-            let current: std::collections::BTreeMap<_, _> = raws
+            let current: std::collections::BTreeMap<_, _> = mids
                 .iter()
-                .map(|raw| serde_json::from_str::<Value>(raw).expect("batch JSON"))
-                .filter_map(|row| Some((row["info"]["id"].as_str()?.to_owned(), row)))
+                .zip(&raws)
+                .map(|(mid, raw)| {
+                    let row = serde_json::from_str::<Value>(raw).expect("batch JSON");
+                    (mid.as_str(), row)
+                })
                 .collect();
             for entry in entries.iter_mut().filter(|entry| entry.raw.is_empty()) {
                 let cleans = session.cleans_replies();
-                if let Some(served) = current.get(&entry.mid).and_then(|row| {
+                if let Some(served) = current.get(entry.mid.as_str()).and_then(|row| {
                     store::harness_content::served_if_unchanged(
                         profile,
                         cleans,
@@ -231,27 +208,6 @@ impl Runner {
                 }
             }
         }
-        // OpenCode may add summaries or usage metadata after an entry finished.
-        // Surviving messages keep their first-seen info across a removal; changed
-        // parts still participate in prefix comparison and rewriting.
-        let first_seen: std::collections::BTreeMap<_, _> = entries
-            .iter()
-            .filter(|entry| !entry.raw.is_empty())
-            .map(|entry| {
-                let row: Value = serde_json::from_str(&entry.raw).map_err(unreadable!())?;
-                Ok((entry.mid.as_str(), row["info"].clone()))
-            })
-            .collect::<Result<_, &'static str>>()?;
-        for raw in &mut raws {
-            let mut row: Value = serde_json::from_str(raw).expect("batch JSON");
-            if let Some(info) = row["info"]["id"]
-                .as_str()
-                .and_then(|mid| first_seen.get(mid))
-            {
-                row["info"] = info.clone();
-                *raw = row.to_string();
-            }
-        }
         let prefix = entries
             .iter()
             .zip(&raws)
@@ -262,7 +218,7 @@ impl Runner {
             .count();
         if prefix == entries.len()
             && prefix == raws.len()
-            && cut == previous_cut
+            && previous_cut.is_none()
             && retired.is_empty()
             && report["reason"] != "removed"
         {
@@ -317,15 +273,22 @@ impl Runner {
             .map_err(unreadable!())?;
         let attribution = super::read::attribute(&parsed, &owners);
         let now = self.now();
+        // Each row the resync stores, with its id.
+        let rows: Vec<(&str, Value)> = mids
+            .iter()
+            .zip(&raws)
+            .map(|(mid, raw)| (mid.as_str(), serde_json::from_str(raw).expect("batch JSON")))
+            .collect();
         let snapshot = store::transcript::FullSnapshot {
-            cut: cut.clone(),
-            written_at: raws
+            cut: None,
+            // When the host wrote each row, as its codec reads it.
+            written_at: rows
                 .iter()
-                .map(|raw| serde_json::from_str::<Value>(raw).expect("batch JSON"))
-                .map(|row| super::read::written_at(&row["info"]["time"], now))
+                .map(|(_, row)| codec.decode(row).written_at(now))
                 .collect(),
             history: raws,
-            // OpenCode 1 rows name their own ids.
+            // The rows name their own ids: `resync_row_mid` refused any row whose
+            // codec reads none.
             mids: Vec::new(),
             entries,
             lineage: old_lineage.clone(),
@@ -334,23 +297,6 @@ impl Runner {
             .store
             .write(session_ref, |tx| {
                 let (_, previous_transport) = tx.transport()?;
-                let fresh: Vec<_> = snapshot
-                    .history
-                    .iter()
-                    .map(|raw| {
-                        let value: Value =
-                            serde_json::from_str(raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
-                        Ok((
-                            tx.message_assignment(
-                                value["info"]["id"]
-                                    .as_str()
-                                    .ok_or(rusqlite::Error::InvalidQuery)?,
-                            )?
-                            .is_none(),
-                            value,
-                        ))
-                    })
-                    .collect::<rusqlite::Result<_>>()?;
                 let run_ids: std::collections::BTreeSet<_> = attribution.iter().flatten().collect();
                 let mut runs = Vec::<RunRecord>::new();
                 for id in run_ids {
@@ -359,12 +305,9 @@ impl Runner {
                     }
                 }
                 tx.retarget_lineage(&old_lineage, &session.lineage)?;
-                tx.refresh_crash_positions(&native)?;
                 tx.retire_sources(&retired)?;
-                let kept: std::collections::BTreeSet<_> = fresh
-                    .iter()
-                    .filter_map(|(_, value)| value["info"]["id"].as_str())
-                    .collect();
+                let kept: std::collections::BTreeSet<&str> =
+                    rows.iter().map(|(mid, _)| *mid).collect();
                 tx.finish_output_ref_request("")?;
                 for entry in &snapshot.entries {
                     if entry.ordinal >= first_ordinal && !kept.contains(entry.mid.as_str()) {
@@ -372,14 +315,10 @@ impl Runner {
                     }
                 }
                 tx.put_transcript(&session, &snapshot, &attribution, &runs, None)?;
-                for (_, value) in &fresh {
-                    let mid = value["info"]["id"]
-                        .as_str()
-                        .ok_or(rusqlite::Error::InvalidQuery)?;
+                for (mid, _) in &rows {
                     tx.clear_live_message(mid)?;
-                    tx.note_pending_native(mid, value)?;
                 }
-                tx.set_window_cut(&session.lineage, cut.as_ref())?;
+                tx.set_window_cut(&session.lineage, None)?;
                 tx.put_session(&session, now)?;
                 let mut transport = json!({"lineage":session.lineage,"view_dirty":true});
                 let refusal = &previous_transport["refusal"];
@@ -398,34 +337,17 @@ impl Runner {
                 // The new line's first stream event: a subscription `from: "start"`
                 // begins here, so no event of a removed message replays to it.
                 tx.event(json!({"event":"lineage_changed","lineage_id":session.lineage}));
-                for (fresh, value) in &fresh {
-                    if *fresh {
-                        super::subscribe::record_message(tx, value, true, None)?;
-                    }
-                }
-                for value in &surviving_live {
-                    let mid = value["info"]["id"]
-                        .as_str()
-                        .ok_or(rusqlite::Error::InvalidQuery)?;
-                    if value["info"]["role"] == "user" && tx.message_assignment(mid)?.is_none() {
-                        tx.defer_native_input(mid, value, true)?;
-                    } else {
-                        super::subscribe::record_message(tx, value, false, None)?;
-                    }
-                }
-                snapshot
-                    .history
-                    .iter()
-                    .map(|raw| {
-                        let value: Value =
-                            serde_json::from_str(raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
-                        let a = tx
-                            .message_assignment(
-                                value["info"]["id"]
-                                    .as_str()
-                                    .ok_or(rusqlite::Error::InvalidQuery)?,
-                            )?
-                            .ok_or(rusqlite::Error::InvalidQuery)?;
+                rows.iter()
+                    .enumerate()
+                    .map(|(position, (mid, _))| {
+                        // The write is undone, so nothing is stored for a row the host
+                        // couldn't be told the number of.
+                        let a = tx.message_assignment(mid)?.ok_or_else(|| {
+                            store::entries::refusal(EntryError::Unnumbered {
+                                position,
+                                mid: (*mid).to_owned(),
+                            })
+                        })?;
                         Ok(Assigned {
                             mid: a.mid,
                             ordinal: a.ordinal,
@@ -450,22 +372,18 @@ impl Runner {
         })
     }
 
-    /// Unfinished sources have no ordinal. Point reads validate only those sources;
-    /// the replacement transcript still comes exclusively from the plugin array.
+    /// Unfinished sources have no ordinal. Point reads validate only those sources; the
+    /// replacement history still comes only from the rows the resync carries. `kept` are
+    /// the ids of the rows the resync stores. Answers the sources to retire: each the
+    /// replacement drops that was stored, or that the host no longer holds. A source the
+    /// host still holds unfinished stays as it is.
     async fn revert_sources(
         &self,
         session_ref: &str,
         session: &SessionRecord,
-        raws: &[String],
-    ) -> Result<(Vec<String>, Vec<Value>), &'static str> {
-        let kept: std::collections::BTreeSet<_> = raws
-            .iter()
-            .filter_map(|raw| {
-                serde_json::from_str::<Value>(raw).ok()?["info"]["id"]
-                    .as_str()
-                    .map(str::to_owned)
-            })
-            .collect();
+        kept: &[String],
+    ) -> Result<Vec<String>, &'static str> {
+        let kept: std::collections::BTreeSet<&str> = kept.iter().map(String::as_str).collect();
         let sources = self
             .store
             .snapshot(session_ref, |tx| {
@@ -476,9 +394,8 @@ impl Runner {
             })
             .map_err(unreadable!())?;
         let mut retired = Vec::new();
-        let mut live = Vec::new();
         for (assigned, mid) in sources {
-            if kept.contains(&mid) {
+            if kept.contains(mid.as_str()) {
                 continue;
             }
             if assigned {
@@ -486,20 +403,18 @@ impl Runner {
                 continue;
             }
             let host = session.host.as_ref().ok_or("host_missing")?;
-            match self
+            if self
                 .host_for(session)
                 .map_err(|_| "host_missing")?
                 .message(&session.key, &host.id, &mid)
                 .await
                 .map_err(|_| "live_source_unreadable")?
+                .is_none()
             {
-                Some(raw) => {
-                    live.push(serde_json::from_str(raw.get()).map_err(|_| "invalid_message")?)
-                }
-                None => retired.push(mid),
+                retired.push(mid);
             }
         }
-        Ok((retired, live))
+        Ok(retired)
     }
 }
 
@@ -900,13 +815,15 @@ impl Runner {
     /// otherwise to that earlier id: Claude Code's answers were stored under their content
     /// hash before they were stored under their provider message id. A message stored
     /// again keeps the run its removed entry had, and a model step counted under its
-    /// earlier id isn't counted again.
+    /// earlier id isn't counted again. `read_at` is where the hand-outs of calls stood when
+    /// the host began reading the rows ([`Self::batch_read_at`]).
     pub(crate) async fn replace_after_prefix(
         &self,
         session_ref: &str,
         count: usize,
         batch: Batch,
         earlier_ids: std::collections::BTreeMap<String, String>,
+        read_at: super::DispatchMark,
     ) -> Result<BatchAck, &'static str> {
         let mut guard = Some(self.bridge_lock(session_ref).await?);
         self.batch_locked_after_prefix(
@@ -914,6 +831,7 @@ impl Runner {
             PrefixRewrite { count, earlier_ids },
             batch,
             &mut guard,
+            read_at,
         )
         .await
     }
@@ -928,7 +846,9 @@ impl Runner {
             .session(session_ref)
             .map_err(unreadable!())?
             .ok_or("session_missing")?;
-        let moving = self.plan_survivors(session_ref, session, survivors).await?;
+        let moving = self
+            .plan_survivors(session_ref, session, survivors, &mut guard)
+            .await?;
         self.store
             .write(session_ref, |tx| moving.write(tx))
             .map_err(unreadable!())?;
@@ -939,24 +859,32 @@ impl Runner {
 
     /// Plan the move of `session` to a new history line holding only its first `count`
     /// entries, for a write that also stores the messages after them
-    /// ([`Self::batch_locked_after_prefix`]). The caller holds the session's bridge lock.
+    /// ([`Self::batch_locked_after_prefix`]). The caller holds the session's bridge lock in
+    /// `guard`, which the read of the survivors releases ([`Self::plan_survivors`]).
     pub(super) async fn plan_surviving_prefix(
         &self,
         session_ref: &str,
         session: SessionRecord,
         count: usize,
+        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<SurvivorMove, &'static str> {
-        self.plan_survivors(session_ref, session, Survivors::Prefix(count))
+        self.plan_survivors(session_ref, session, Survivors::Prefix(count), guard)
             .await
     }
 
     /// Read what moving `session` to a new line holding only `survivors` needs, with no
-    /// write made yet: [`SurvivorMove::write`] makes the move.
+    /// write made yet: [`SurvivorMove::write`] makes the move. The caller holds the
+    /// session's lock in `guard`. Survivors read back from the harness are read with it
+    /// released ([`Runner::fill_bodies_unlocked`]), and the move is applied in one write
+    /// with everything read here, so a session that changed meanwhile can't be moved by
+    /// this plan: the request is refused [`crate::bridge::shim_v4::SESSION_BUSY`], with
+    /// nothing written, and the host hands the messages over again on its next pass.
     async fn plan_survivors(
         &self,
         session_ref: &str,
         mut session: SessionRecord,
         survivors: Survivors,
+        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<SurvivorMove, &'static str> {
         let old = session.lineage.clone();
         let (entries, cut) = self
@@ -967,23 +895,43 @@ impl Runner {
             .map_err(unreadable!())?;
         let now = self.now();
         let (raws, mids, written_at): (Vec<String>, Vec<String>, Vec<u64>) = match survivors {
-            Survivors::Rows(rows) => (
-                rows.iter().map(Value::to_string).collect(),
-                Vec::new(),
-                rows.iter()
-                    .map(|row| super::read::written_at(&row["time"], now))
-                    .collect(),
-            ),
+            Survivors::Rows(rows) => {
+                let codec = store::entry_codec::for_session(&session).map_err(unreadable!())?;
+                (
+                    rows.iter().map(Value::to_string).collect(),
+                    Vec::new(),
+                    rows.iter()
+                        .map(|row| codec.decode(row).written_at(now))
+                        .collect(),
+                )
+            }
             Survivors::Prefix(count) => {
                 // Read from the harness with no store connection held; each body is
                 // checked against the digest its index row took at intake.
-                let ((), kept) = self
+                let (kept, read) = self
                     .store
-                    .entries_later(session_ref, false, |tx| {
-                        let index = tx.full_entry_index(&old)?.entries;
-                        Ok(((), index.into_iter().take(count).collect()))
+                    .snapshot(session_ref, |tx| {
+                        let mut kept: Vec<_> = tx
+                            .full_entry_index(&old)?
+                            .entries
+                            .into_iter()
+                            .take(count)
+                            .collect();
+                        let read = tx.body_read(&mut kept)?;
+                        Ok((kept, read))
                     })
+                    .map_err(unreadable!())?;
+                let kept = self
+                    .fill_bodies_unlocked(session_ref, guard, kept, read)
                     .await
+                    .map_err(|error| {
+                        if !super::io_phase::stale(&error) {
+                            return (unreadable!())(error);
+                        }
+                        tracing::info!(target: "runner", session = %session_ref,
+                            "the session changed while its surviving messages were read; the host hands them over again");
+                        crate::bridge::shim_v4::SESSION_BUSY
+                    })?
                     .map_err(unreadable!())?;
                 (
                     kept.iter().map(|entry| entry.raw.clone()).collect(),

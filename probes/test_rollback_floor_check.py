@@ -124,6 +124,16 @@ class RollbackFloorCheck(unittest.TestCase):
         self.assertIn("steer_ledger: staged 1, not in store (new chain", out)
         self.assertIn("hook_cut: staged 1 = store 1", out)
 
+    def test_the_signed_floor_chain_is_new_and_safe_beside_the_applied_chains(self) -> None:
+        # The build that keeps each session's signed floor in a table of its own adds one
+        # chain, which a rollback binary ignores, and moves no chain the store holds.
+        store = self.store(self.STAGED_HARNESS)
+        staged = self.binary("signed-floor", {**self.STAGED_HARNESS, "runner_signed_floor": 1})
+        rollback = self.binary("rollback", self.STAGED_HARNESS)
+        code, out = self.run_probe("--staged", staged, "--rollback", rollback, "--store", store)
+        self.assertEqual(code, 0, out)
+        self.assertIn("runner_signed_floor: staged 1, not in store (new chain", out)
+
     def test_raising_a_chain_the_store_holds_is_refused(self) -> None:
         # A new build that raises the `mid` chain from 4 to 5, which the store's rollback
         # binary stops short of: the case that once left production refusing every turn.

@@ -43,14 +43,25 @@ fn an_accepted_view_waits_for_the_next_step_boundary() {
     let mut views = Views::default();
     let view = View::seal(1, vec![drop(1, "u2", "text")]);
     views
-        .accept(view.clone(), &entries, None, &rules(SignedParts::None))
+        .accept(
+            view.clone(),
+            &entries,
+            None,
+            &rules(SignedParts::None),
+            cortexkit_compaction_view::rules::Floor::none(),
+        )
         .unwrap();
     assert_eq!(
         views.applied, None,
         "a view never applies in the middle of a step"
     );
     assert_eq!(
-        views.at_step_boundary(&entries, None, &rules(SignedParts::None)),
+        views.at_step_boundary(
+            &entries,
+            None,
+            &rules(SignedParts::None),
+            cortexkit_compaction_view::rules::Floor::none()
+        ),
         None
     );
     assert_eq!(views.applied_name(), Some(view.applied()));
@@ -72,13 +83,29 @@ fn a_view_renders_at_the_plan_version_it_was_first_rendered_at() {
     assert_eq!(older.applied_plan_version(), super::UNRECORDED_PLAN_VERSION);
     assert_eq!(older.applied_plan_version(), 2);
     let next = View::seal(2, vec![drop(1, "u2", "text"), drop(2, "u1", "text")]);
-    older.accept(next, &entries, None, &rules).unwrap();
+    older
+        .accept(
+            next,
+            &entries,
+            None,
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none(),
+        )
+        .unwrap();
     assert_eq!(
         older.applied_plan_version(),
         2,
         "a view waiting for the boundary isn't rendered yet"
     );
-    assert_eq!(older.at_step_boundary(&entries, None, &rules), None);
+    assert_eq!(
+        older.at_step_boundary(
+            &entries,
+            None,
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none()
+        ),
+        None
+    );
     assert_eq!(older.applied_plan_version(), PLAN_VERSION);
     let stored = serde_json::to_value(&older).unwrap();
     assert_eq!(stored["plan_version"], PLAN_VERSION);
@@ -116,13 +143,29 @@ fn a_view_is_served_under_the_render_epoch_it_was_first_served_under() {
         .get("render_epoch")
         .is_none());
     let next = View::seal(2, vec![drop(1, "u2", "text"), drop(2, "u1", "text")]);
-    older.accept(next, &entries, None, &rules).unwrap();
+    older
+        .accept(
+            next,
+            &entries,
+            None,
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none(),
+        )
+        .unwrap();
     assert_eq!(
         older.applied_render_epoch(),
         UNRECORDED_RENDER_EPOCH,
         "a view waiting for the boundary isn't served yet"
     );
-    assert_eq!(older.at_step_boundary(&entries, None, &rules), None);
+    assert_eq!(
+        older.at_step_boundary(
+            &entries,
+            None,
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none()
+        ),
+        None
+    );
     assert_eq!(older.applied_render_epoch(), RENDER_EPOCH);
     let stored = serde_json::to_value(&older).unwrap();
     assert_eq!(stored["render_epoch"], RENDER_EPOCH);
@@ -142,14 +185,32 @@ fn a_tampered_or_older_view_is_refused_and_changes_nothing() {
     let mut tampered = View::seal(1, vec![drop(1, "u2", "text")]);
     tampered.version = 2;
     assert_eq!(
-        views.accept(tampered, &entries, None, &rules),
+        views.accept(
+            tampered,
+            &entries,
+            None,
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none()
+        ),
         Err(Fit::Refused(ViewRefusal::BadChecksum))
     );
     views
-        .accept(View::seal(2, vec![]), &entries, None, &rules)
+        .accept(
+            View::seal(2, vec![]),
+            &entries,
+            None,
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none(),
+        )
         .unwrap();
     assert_eq!(
-        views.accept(View::seal(2, vec![]), &entries, None, &rules),
+        views.accept(
+            View::seal(2, vec![]),
+            &entries,
+            None,
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none()
+        ),
         Err(Fit::Refused(ViewRefusal::StaleVersion {
             version: 2,
             latest: 2
@@ -169,13 +230,25 @@ fn an_edit_backdated_to_an_applied_version_is_refused() {
             &entries,
             None,
             &rules,
+            cortexkit_compaction_view::rules::Floor::none(),
         )
         .unwrap();
-    views.at_step_boundary(&entries, None, &rules);
+    views.at_step_boundary(
+        &entries,
+        None,
+        &rules,
+        cortexkit_compaction_view::rules::Floor::none(),
+    );
     // Version 1 never held this edit, so it can't claim to have come with it.
     let backdated = View::seal(2, vec![drop(1, "u1", "text"), drop(1, "u2", "text")]);
     assert_eq!(
-        views.accept(backdated, &entries, None, &rules),
+        views.accept(
+            backdated,
+            &entries,
+            None,
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none()
+        ),
         Err(Fit::Refused(ViewRefusal::BadSince))
     );
 }
@@ -189,7 +262,8 @@ fn a_view_naming_what_the_transcript_lacks_or_breaking_signed_thinking_is_refuse
             View::seal(1, vec![drop(1, "gone", "p")]),
             &entries,
             None,
-            &rules(SignedParts::None)
+            &rules(SignedParts::None),
+            cortexkit_compaction_view::rules::Floor::none()
         ),
         Err(Fit::Refused(ViewRefusal::UnknownMessage {
             mid: "gone".into()
@@ -202,7 +276,8 @@ fn a_view_naming_what_the_transcript_lacks_or_breaking_signed_thinking_is_refuse
             View::seal(1, vec![drop(1, "u1", "text")]),
             &entries,
             None,
-            &rules(SignedParts::Bound)
+            &rules(SignedParts::Bound),
+            cortexkit_compaction_view::rules::Floor::none()
         ),
         Err(Fit::Refused(ViewRefusal::Rule(
             RuleBreak::SignedPartInvalid {
@@ -257,7 +332,13 @@ fn a_view_may_leave_out_newer_signed_thinking_only_when_it_says_strip_and_names_
     ] {
         let mut views = Views::default();
         assert_eq!(
-            views.accept(refused, &entries, None, &bound),
+            views.accept(
+                refused,
+                &entries,
+                None,
+                &bound,
+                cortexkit_compaction_view::rules::Floor::none()
+            ),
             invalid,
             "{what}"
         );
@@ -267,9 +348,23 @@ fn a_view_may_leave_out_newer_signed_thinking_only_when_it_says_strip_and_names_
     let stripping = view(Some("u1"), Some("strip"));
     let mut views = Views::default();
     views
-        .accept(stripping.clone(), &entries, None, &bound)
+        .accept(
+            stripping.clone(),
+            &entries,
+            None,
+            &bound,
+            cortexkit_compaction_view::rules::Floor::none(),
+        )
         .unwrap();
-    assert_eq!(views.at_step_boundary(&entries, None, &bound), None);
+    assert_eq!(
+        views.at_step_boundary(
+            &entries,
+            None,
+            &bound,
+            cortexkit_compaction_view::rules::Floor::none()
+        ),
+        None
+    );
     assert_eq!(
         views.applied,
         Some(stripping.clone()),
@@ -283,6 +378,7 @@ fn a_view_may_leave_out_newer_signed_thinking_only_when_it_says_strip_and_names_
         views.applied_plan_version(),
         None,
         &bound,
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -298,6 +394,7 @@ fn a_view_may_leave_out_newer_signed_thinking_only_when_it_says_strip_and_names_
         views.applied_plan_version(),
         None,
         &rules(SignedParts::None),
+        None,
     )
     .unwrap();
     assert_eq!(unbound.drop.get("a1"), None);
@@ -318,6 +415,7 @@ fn an_applied_view_whose_strip_no_longer_holds_is_refused() {
         cortexkit_compaction_view::PLAN_VERSION,
         None,
         &rules,
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -332,6 +430,7 @@ fn an_applied_view_whose_strip_no_longer_holds_is_refused() {
         cortexkit_compaction_view::PLAN_VERSION,
         None,
         &rules,
+        None,
     );
     assert!(
         matches!(
@@ -361,7 +460,13 @@ fn a_view_whose_policy_its_checksum_doesnt_cover_is_refused() {
     for tampered in [added, changed] {
         let mut views = Views::default();
         assert_eq!(
-            views.accept(tampered, &entries, None, &rules),
+            views.accept(
+                tampered,
+                &entries,
+                None,
+                &rules,
+                cortexkit_compaction_view::rules::Floor::none()
+            ),
             Err(Fit::Refused(ViewRefusal::BadChecksum))
         );
         assert_eq!(views, Views::default());
@@ -386,6 +491,7 @@ fn a_view_sealed_for_this_runners_setup_keeps_its_anchor_and_applies() {
             output_reserve: 32_000,
             detects_cache_expiry: false,
             child_harness: None,
+            signed_floor: None,
         },
         None,
         None,
@@ -401,9 +507,23 @@ fn a_view_sealed_for_this_runners_setup_keeps_its_anchor_and_applies() {
     );
     let mut views = Views::default();
     views
-        .accept(view.clone(), &entries, None, &setup.rules)
+        .accept(
+            view.clone(),
+            &entries,
+            None,
+            &setup.rules,
+            cortexkit_compaction_view::rules::Floor::none(),
+        )
         .unwrap_or_else(|refused| panic!("the view sealed for this Setup: {refused:?}"));
-    assert_eq!(views.at_step_boundary(&entries, None, &setup.rules), None);
+    assert_eq!(
+        views.at_step_boundary(
+            &entries,
+            None,
+            &setup.rules,
+            cortexkit_compaction_view::rules::Floor::none()
+        ),
+        None
+    );
     assert_eq!(views.applied, Some(view.clone()));
     assert_eq!(
         (view.built_through.as_deref(), view.new_signed.as_deref()),
@@ -416,6 +536,7 @@ fn a_view_sealed_for_this_runners_setup_keeps_its_anchor_and_applies() {
         views.applied_plan_version(),
         None,
         &setup.rules,
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -443,11 +564,17 @@ fn the_module_that_handed_a_view_over_follows_the_view() {
             &entries,
             None,
             &rules,
+            cortexkit_compaction_view::rules::Floor::none(),
         )
         .unwrap();
     assert_eq!(views.pending_by.as_deref(), Some("magic-context"));
     assert_eq!(views.applied_by, None, "not applied before the boundary");
-    views.at_step_boundary(&entries, None, &rules);
+    views.at_step_boundary(
+        &entries,
+        None,
+        &rules,
+        cortexkit_compaction_view::rules::Floor::none(),
+    );
     assert_eq!(views.applied_by.as_deref(), Some("magic-context"));
     assert_eq!(views.pending_by, None);
 
@@ -458,11 +585,17 @@ fn the_module_that_handed_a_view_over_follows_the_view() {
             &entries,
             None,
             &rules,
+            cortexkit_compaction_view::rules::Floor::none(),
         )
         .unwrap();
     // A revert removed the second question before the next step.
     assert!(views
-        .at_step_boundary(&entries[..2], None, &rules)
+        .at_step_boundary(
+            &entries[..2],
+            None,
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none()
+        )
         .is_some());
     assert_eq!(
         views.pending_by, None,
@@ -474,13 +607,24 @@ fn the_module_that_handed_a_view_over_follows_the_view() {
         .accept_unchecked_from(Some("magic-context"), View::seal(3, vec![]))
         .unwrap();
     views
-        .accept(View::seal(4, vec![]), &entries, None, &rules)
+        .accept(
+            View::seal(4, vec![]),
+            &entries,
+            None,
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none(),
+        )
         .unwrap();
     assert_eq!(
         views.pending_by, None,
         "a newer view without a module replaced it"
     );
-    views.at_step_boundary(&entries, None, &rules);
+    views.at_step_boundary(
+        &entries,
+        None,
+        &rules,
+        cortexkit_compaction_view::rules::Floor::none(),
+    );
     assert_eq!(views.applied_by, None);
 
     views.applied_by = Some("magic-context".into());
@@ -494,21 +638,38 @@ fn a_pending_view_that_no_longer_fits_at_the_boundary_is_dropped_and_reported() 
     let rules = rules(SignedParts::None);
     let mut views = Views::default();
     views
-        .accept(View::seal(1, vec![]), &entries, None, &rules)
+        .accept(
+            View::seal(1, vec![]),
+            &entries,
+            None,
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none(),
+        )
         .unwrap();
-    views.at_step_boundary(&entries, None, &rules);
+    views.at_step_boundary(
+        &entries,
+        None,
+        &rules,
+        cortexkit_compaction_view::rules::Floor::none(),
+    );
     views
         .accept(
             View::seal(2, vec![drop(2, "u2", "text")]),
             &entries,
             None,
             &rules,
+            cortexkit_compaction_view::rules::Floor::none(),
         )
         .unwrap();
     // A revert removed the second question before the next step.
     let reverted = &entries[..2];
     assert_eq!(
-        views.at_step_boundary(reverted, None, &rules),
+        views.at_step_boundary(
+            reverted,
+            None,
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none()
+        ),
         Some((2, ViewRefusal::UnknownMessage { mid: "u2".into() }))
     );
     assert_eq!(views.applied.as_ref().map(|view| view.version), Some(1));
@@ -536,7 +697,13 @@ fn the_view_librarys_final_turn_vectors_are_what_accepting_a_view_answers() {
         let edits: Vec<Edit> = serde_json::from_value(input["edits"].clone()).unwrap();
         let view = View::seal(1, edits);
         let mut views = Views::default();
-        let answer = views.accept(view.clone(), &entries, None, &rules);
+        let answer = views.accept(
+            view.clone(),
+            &entries,
+            None,
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none(),
+        );
         match case["output"].get("refused") {
             Some(refusal) => {
                 let Err(Fit::Refused(got)) = answer else {
@@ -576,20 +743,37 @@ fn a_pending_view_that_would_remove_the_final_turn_after_a_revert_is_refused_at_
     let rules = rules(SignedParts::None);
     let mut views = Views::default();
     views
-        .accept(View::seal(1, vec![]), &entries, None, &rules)
+        .accept(
+            View::seal(1, vec![]),
+            &entries,
+            None,
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none(),
+        )
         .unwrap();
-    views.at_step_boundary(&entries, None, &rules);
+    views.at_step_boundary(
+        &entries,
+        None,
+        &rules,
+        cortexkit_compaction_view::rules::Floor::none(),
+    );
     views
         .accept(
             View::seal(2, vec![drop(2, "u2", "text")]),
             &entries,
             None,
             &rules,
+            cortexkit_compaction_view::rules::Floor::none(),
         )
         .unwrap();
     let reverted = &entries[..3];
     let (version, refusal) = views
-        .at_step_boundary(reverted, None, &rules)
+        .at_step_boundary(
+            reverted,
+            None,
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none(),
+        )
         .expect("the pending view is refused");
     assert_eq!(version, 2);
     assert_eq!(
@@ -630,9 +814,18 @@ fn a_window_checks_views_over_what_it_holds_and_moves_with_the_cut() {
             window,
             Some(&base),
             &rules,
+            cortexkit_compaction_view::rules::Floor::none(),
         )
         .unwrap();
-    assert_eq!(views.at_step_boundary(window, Some(&base), &rules), None);
+    assert_eq!(
+        views.at_step_boundary(
+            window,
+            Some(&base),
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none()
+        ),
+        None
+    );
     views.rebase(window, Some(&base));
     assert_eq!(
         views.base.as_ref(),
@@ -655,7 +848,8 @@ fn a_window_checks_views_over_what_it_holds_and_moves_with_the_cut() {
             ),
             window,
             Some(&base),
-            &rules
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none()
         ),
         Err(Fit::Outside(base.through.clone()))
     );
@@ -668,9 +862,18 @@ fn a_window_checks_views_over_what_it_holds_and_moves_with_the_cut() {
             window,
             Some(&base),
             &rules,
+            cortexkit_compaction_view::rules::Floor::none(),
         )
         .unwrap();
-    assert_eq!(views.at_step_boundary(window, Some(&base), &rules), None);
+    assert_eq!(
+        views.at_step_boundary(
+            window,
+            Some(&base),
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none()
+        ),
+        None
+    );
     views.rebase(window, Some(&base));
     let moved = views.base.clone().expect("the new cut is in the window");
     assert_eq!(moved.through, *later);
@@ -688,7 +891,15 @@ fn a_window_checks_views_over_what_it_holds_and_moves_with_the_cut() {
         vec![cut(3, later), drop(3, &entries[0].mid, "text")],
     ));
     let after = &window[1..];
-    assert_eq!(views.at_step_boundary(after, Some(&moved), &rules), None);
+    assert_eq!(
+        views.at_step_boundary(
+            after,
+            Some(&moved),
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none()
+        ),
+        None
+    );
     assert!(
         views.pending.is_some(),
         "a view naming a message before the window waits"
@@ -772,6 +983,7 @@ fn a_moved_session_refuses_a_view_that_cuts_before_its_move_and_keeps_its_own() 
             &entries,
             None,
             &rules,
+            cortexkit_compaction_view::rules::Floor::none(),
         )
         .unwrap();
     let moved = views.moved.clone().unwrap();
@@ -785,7 +997,13 @@ fn a_moved_session_refuses_a_view_that_cuts_before_its_move_and_keeps_its_own() 
     assert_eq!(super::CUT_BEFORE_MOVE_REFUSAL(&moved), refusal);
     for view in [&no_cut, &earlier] {
         assert_eq!(
-            views.accept(view.clone(), &entries, None, &rules),
+            views.accept(
+                view.clone(),
+                &entries,
+                None,
+                &rules,
+                cortexkit_compaction_view::rules::Floor::none()
+            ),
             Err(Fit::Refused(refusal.clone())),
             "{view:?}"
         );
@@ -801,7 +1019,12 @@ fn a_moved_session_refuses_a_view_that_cuts_before_its_move_and_keeps_its_own() 
         .accept_unchecked_from(Some("magic-context"), earlier.clone())
         .unwrap();
     assert_eq!(
-        views.at_step_boundary(&entries, None, &rules),
+        views.at_step_boundary(
+            &entries,
+            None,
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none()
+        ),
         Some((2, refusal))
     );
     assert_eq!(views.applied, in_force.applied, "the view in force stays");
@@ -814,7 +1037,13 @@ fn a_moved_session_refuses_a_view_that_cuts_before_its_move_and_keeps_its_own() 
         checkpoint: 40,
     };
     assert_eq!(
-        views.accept(earlier.clone(), &entries[2..], Some(&base), &rules),
+        views.accept(
+            earlier.clone(),
+            &entries[2..],
+            Some(&base),
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none()
+        ),
         Err(Fit::Outside("u1".into()))
     );
 
@@ -822,9 +1051,23 @@ fn a_moved_session_refuses_a_view_that_cuts_before_its_move_and_keeps_its_own() 
     // apply.
     for (version, edit) in [(3, cut(1, "a1")), (4, cut(4, "u2"))] {
         views
-            .accept(View::seal(version, vec![edit]), &entries, None, &rules)
+            .accept(
+                View::seal(version, vec![edit]),
+                &entries,
+                None,
+                &rules,
+                cortexkit_compaction_view::rules::Floor::none(),
+            )
             .unwrap();
-        assert_eq!(views.at_step_boundary(&entries, None, &rules), None);
+        assert_eq!(
+            views.at_step_boundary(
+                &entries,
+                None,
+                &rules,
+                cortexkit_compaction_view::rules::Floor::none()
+            ),
+            None
+        );
         assert_eq!(
             views.applied.as_ref().map(|view| view.version),
             Some(version)
@@ -833,6 +1076,12 @@ fn a_moved_session_refuses_a_view_that_cuts_before_its_move_and_keeps_its_own() 
 
     let mut unmoved = Views::default();
     unmoved
-        .accept(no_cut.clone(), &entries, None, &rules)
+        .accept(
+            no_cut.clone(),
+            &entries,
+            None,
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none(),
+        )
         .expect("a session that didn't move takes a view with no cut");
 }

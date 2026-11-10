@@ -12,12 +12,12 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::Duration,
 };
 use subc_client_rs::ConsumerIdentity;
 use thalamus_harness::contract::*;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
 
 // The provider protocol recommends no wait budget for ordinary tools. Use this
 // fallback only when the owner omitted reply metadata, never instead of a declaration.
@@ -400,13 +400,16 @@ const QUEUED_PUSHES: usize = 256;
 /// push off the route as it arrives: the route's own push queue is small, and a route
 /// whose queue is full stops serving its tool calls until there is room, so the route
 /// must never wait on a notice being sent. A second task sends the notices. Both end once
-/// the route closes and every push it handed over has been sent or dropped.
+/// the route closes and every push it handed over has been sent or dropped. `ended` turns
+/// true once the route hands over no more pushes, so whoever keeps the route open for its
+/// notices learns that it closed.
 fn forward_notices(
     mut pushes: mpsc::Receiver<Value>,
     runner: NoticeTarget,
     bound: String,
     module_id: String,
     notified: Arc<std::sync::Mutex<HashSet<String>>>,
+    ended: watch::Sender<bool>,
 ) {
     let (queue, mut queued) = mpsc::channel(QUEUED_PUSHES);
     let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -418,9 +421,10 @@ fn forward_notices(
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     overflow.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => return,
+                Err(mpsc::error::TrySendError::Closed(_)) => break,
             }
         }
+        ended.send_replace(true);
     });
     tokio::spawn(async move {
         // How many pushes were dropped while the queue was full: told once the sending
@@ -1224,7 +1228,7 @@ struct OwnerLane {
     preset: Option<String>,
     provider: Arc<dyn Provider>,
     ledger: SharedLedger,
-    route: Mutex<Option<Arc<dyn Route>>>,
+    route: Mutex<Option<SlotRoute>>,
     calls: Calls,
     closed: Arc<std::sync::atomic::AtomicBool>,
     scope: crate::management::SessionScope,
@@ -1239,6 +1243,45 @@ struct OwnerLane {
     /// Whether the module's catalog declares `late_results`: it may settle a call later,
     /// so a call it hands back can still deliver its result ([`call_yield`]).
     late_results: bool,
+}
+
+/// A lane's route to one module, as its slot holds it.
+#[derive(Clone)]
+struct SlotRoute {
+    route: Arc<dyn Route>,
+    /// Turns true once the route hands over no more pushes ([`forward_notices`]).
+    ended: watch::Receiver<bool>,
+}
+impl SlotRoute {
+    /// Whether the route is done: it says it closed, or its pushes ended, after which it
+    /// can't carry a notice any more. A subc route's pushes end only when it closes.
+    fn closed(&self) -> bool {
+        self.route.is_closed() || *self.ended.borrow()
+    }
+}
+
+/// A session's route to a module, kept open for the notices the module pushes on it
+/// ([`Lane::keep_route`]). It holds the route only weakly: a lane that is let go or
+/// replaced closes its routes as it would without a keeper.
+pub(crate) struct KeptRoute {
+    route: Weak<dyn Route>,
+    ended: watch::Receiver<bool>,
+    /// The watch on the route's pushes stopped answering (its forwarder is gone).
+    lost: bool,
+}
+impl KeptRoute {
+    /// Whether the route closed, its pushes ended, or nothing holds it any more.
+    pub(crate) fn closed(&self) -> bool {
+        self.lost
+            || *self.ended.borrow()
+            || self.route.upgrade().is_none_or(|route| route.is_closed())
+    }
+    /// Wait until the route hands over no more pushes.
+    pub(crate) async fn ended(&mut self) {
+        if self.ended.wait_for(|ended| *ended).await.is_err() {
+            self.lost = true;
+        }
+    }
 }
 impl Lane {
     /// Freeze a session's tools from `selections`. `bind` is the session's own identity,
@@ -1328,6 +1371,37 @@ impl Lane {
     }
     pub fn registrations(&self) -> &[Registration] {
         &self.registrations
+    }
+    /// The modules this lane runs at least one tool of.
+    pub(crate) fn tool_modules(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|entry| !entry.tools.is_empty())
+            .map(|entry| entry.module_id.clone())
+            .collect()
+    }
+    /// Make sure this lane's route to `module_id` for `session` is open, opening it as a
+    /// tool call would ([`OwnerLane::open_route`]) when there is none or it closed. The
+    /// route is the one the session's tool calls use, bound with the same identity and
+    /// scope, so a provider that held pushes for the session while no route was open
+    /// hands them over on it, and they reach `runner` as notices.
+    pub(crate) async fn keep_route(
+        &self,
+        runner: NoticeTarget,
+        session: SessionHandle,
+        module_id: &str,
+    ) -> Result<KeptRoute, Outcome> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.module_id == module_id && !entry.tools.is_empty())
+            .ok_or_else(|| Outcome::unavailable_for(module_id))?;
+        let open = entry.open_route(runner, session).await?;
+        Ok(KeptRoute {
+            route: Arc::downgrade(&open.route),
+            ended: open.ended,
+            lost: false,
+        })
     }
     pub fn held_calls(&self) -> Vec<cortexkit_role_llm_runner::run::HeldCall> {
         self.entries
@@ -1688,13 +1762,23 @@ impl OwnerLane {
         runner: NoticeTarget,
         session: SessionHandle,
     ) -> Result<Arc<dyn Route>, Outcome> {
+        Ok(self.open_route(runner, session).await?.route)
+    }
+    /// The lane's route to this module, opened if there is none or the one there closed:
+    /// tool calls and kept notice routes ([`Lane::keep_route`]) share it, so one session
+    /// has one route to each module.
+    async fn open_route(
+        &self,
+        runner: NoticeTarget,
+        session: SessionHandle,
+    ) -> Result<SlotRoute, Outcome> {
         let mut slot = self.route.lock().await;
         if self.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Outcome::Cancelled);
         }
-        if let Some(route) = &*slot {
-            if !route.is_closed() {
-                return Ok(route.clone());
+        if let Some(open) = &*slot {
+            if !open.closed() {
+                return Ok(open.clone());
             }
         }
         let opened = self.open_for(&session).await?;
@@ -1703,15 +1787,21 @@ impl OwnerLane {
         // with, which it echoes; for a session the runner started from a send, the host's
         // own session id is a different one.
         let bound = tool_bind(&session.native_id.0, self.bind.as_ref()).session;
+        let (ended, ended_watch) = watch::channel(false);
         forward_notices(
             opened.pushes,
             runner,
             bound,
             self.module_id.clone(),
             self.notified.clone(),
+            ended,
         );
-        *slot = Some(route.clone());
-        Ok(route)
+        let open = SlotRoute {
+            route,
+            ended: ended_watch,
+        };
+        *slot = Some(open.clone());
+        Ok(open)
     }
     pub async fn execute(
         &self,
@@ -1983,8 +2073,8 @@ impl OwnerLane {
         for (_, tx) in calls {
             let _ = tx.send(());
         }
-        if let Some(route) = self.route.lock().await.take() {
-            route.close().await;
+        if let Some(open) = self.route.lock().await.take() {
+            open.route.close().await;
         }
     }
 }

@@ -119,11 +119,14 @@ fn session(host: &ClaudeCodeHost, dir: &std::path::Path) -> Arc<Session> {
         closed: AtomicBool::new(false),
         barrier_since: Mutex::new(None),
         tool_uses: Mutex::default(),
+        reasoning: Mutex::default(),
         live: Mutex::default(),
         launched: Mutex::default(),
         installing: Mutex::default(),
         selection: Mutex::default(),
         steps: Mutex::default(),
+        image_notes: None,
+        continuations_out: false,
     });
     host.sessions
         .lock()
@@ -489,6 +492,7 @@ fn launch(dir: &std::path::Path, native: Option<&str>) -> Launch {
         no_tools: false,
         submit: None,
         agent: None,
+        host_text_rules: None,
     }
 }
 
@@ -590,7 +594,9 @@ async fn a_write_blocked_on_a_process_that_stopped_reading_never_holds_up_its_st
     let session = session(&host, dir.path());
     let executable = script(dir.path(), "claude", "exec sleep 600");
     let started = start_script(&script_spec(dir.path(), executable)).await;
-    install(&session, started, crate::claude_code::mcp::Server::new());
+    let server = crate::claude_code::mcp::Server::new();
+    let registration = registered(&session, &server);
+    install(&session, started, server, registration);
     // More than a pipe holds: the write waits for a reader that never comes.
     let line = "x".repeat(4 << 20);
     let writer = {
@@ -613,6 +619,104 @@ async fn a_write_blocked_on_a_process_that_stopped_reading_never_holds_up_its_st
     assert!(written.is_err(), "{written:?}");
 }
 
+/// A plan with no tools, for a launch whose tools a test never calls.
+struct NoTools;
+
+#[async_trait::async_trait]
+impl crate::claude_code::mcp::PlanTools for NoTools {
+    async fn list(&self) -> Result<Vec<Value>, &'static str> {
+        Ok(Vec::new())
+    }
+    async fn step(
+        &self,
+        _step: crate::claude_code::mcp::CallStep,
+        _call: &Value,
+    ) -> Result<Value, &'static str> {
+        Err("the plan has no tools")
+    }
+}
+
+/// What a launch of `session` registers on `server` before its process starts, as
+/// [`ClaudeCodeHost::ensure_running`] registers it.
+fn registered(session: &Session, server: &crate::claude_code::mcp::Server) -> Registration {
+    register_launch(session, server, Arc::new(NoTools))
+}
+
+/// A session's process started again (a relaunch on new tools, or after its process
+/// exited) registers its launch secret and MCP token before it starts, while the start
+/// count still names the process before it. That process's exit, however late it is torn
+/// down, withdraws only what its own launch registered: the gateway keeps taking the new
+/// process's requests, and the MCP server its token. Here the old process's teardown is
+/// held after its exit was published (what a relaunch waits for) and let go between the
+/// new launch's registration and its start.
+#[tokio::test]
+async fn an_exited_process_withdraws_only_its_own_launchs_registration() {
+    use crate::claude_code::gateway::GatewaySessions;
+    use crate::claude_code::process::tests::{script, script_spec, start_script};
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let id = session.id.to_string();
+    let server = crate::claude_code::mcp::Server::new();
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    HELD_TEARDOWNS
+        .lock()
+        .unwrap()
+        .insert(session.id, hold.clone());
+    let executable = script(dir.path(), "claude", "cat >/dev/null");
+    let old = registered(&session, &server);
+    let old_token = old.token.clone();
+    let started = start_script(&script_spec(dir.path(), executable.clone())).await;
+    let old_generation = install(&session, started, server.clone(), old);
+
+    // The relaunch stops the old process: the stop returns once the exit is published,
+    // with the old process's teardown still to come.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        ClaudeCodeHost::stop_process(&session),
+    )
+    .await
+    .expect("the old process stopped");
+    let new = registered(&session, &server);
+    let new_secret = new.secret.clone();
+    let new_token = new.token.clone();
+    assert_eq!(
+        session.state.lock().unwrap().generation,
+        old_generation,
+        "the start count still names the old process"
+    );
+
+    // The old process's teardown runs now, before the new process starts.
+    hold.add_permits(1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while session.state.lock().unwrap().alive {
+        assert!(
+            Instant::now() < deadline,
+            "the old process's exit was never torn down"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let started = start_script(&script_spec(dir.path(), executable)).await;
+    let new_generation = install(&session, started, server.clone(), new);
+    assert_eq!(new_generation, old_generation + 1);
+    HELD_TEARDOWNS.lock().unwrap().remove(&session.id);
+
+    let hosted = GatewaySessions::session(host.as_ref(), &id)
+        .expect("the gateway takes the new process's requests: the session is hosted");
+    assert!(
+        hosted.launch_secret.is(&new_secret),
+        "the gateway takes the new launch's secret"
+    );
+    assert!(
+        server.admits(&new_token),
+        "the new process's MCP token is served"
+    );
+    assert!(
+        !server.admits(&old_token),
+        "the old process's MCP token is refused"
+    );
+    ClaudeCodeHost::stop_process(&session).await;
+}
+
 /// A prompt the process never took (one queued behind the running turn, or one written
 /// as it exited) ends when the process exits, as the turn it ran does: its run ends then,
 /// not at the runner's idle backstop minutes later.
@@ -624,7 +728,9 @@ async fn a_prompt_the_process_never_took_ends_when_it_exits() {
     let handle = session.handle();
     let executable = script(dir.path(), "claude", "read line\nexit 1");
     let started = start_script(&script_spec(dir.path(), executable)).await;
-    let generation = install(&session, started, crate::claude_code::mcp::Server::new());
+    let server = crate::claude_code::mcp::Server::new();
+    let registration = registered(&session, &server);
+    let generation = install(&session, started, server, registration);
     let running = DeliveryId("llmr:running".into());
     let waiting = DeliveryId("llmr:waiting".into());
     session.mark(|state| {
@@ -699,7 +805,9 @@ fn prompts_that_ended_long_ago_are_forgotten() {
 /// An answer's step facts are its response's, in the runner contract's fields: Anthropic's
 /// uncached input, cache reads and writes, and output with its thinking, from Anthropic.
 /// A response that reported no count at all (Claude Code records the text of an API error
-/// it met as a response of its own, every count zero) leaves its counts unknown.
+/// it met as a response of its own, every count zero) leaves its counts unknown. Its
+/// reasoning count is the one the gateway saw the response report, never the one Claude
+/// Code wrote beside the answer, which it writes whether or not one was reported.
 #[test]
 fn an_answers_step_facts_are_its_responses_counts() {
     let response = super::super::journal::Response {
@@ -709,8 +817,16 @@ fn an_answers_step_facts_are_its_responses_counts() {
             "cache_creation_input_tokens": 0, "output_tokens": 9,
             "output_tokens_details": {"thinking_tokens": 4}}),
     };
+    let seen = |reported: &[(&str, Option<u64>)]| {
+        Mutex::new(
+            reported
+                .iter()
+                .map(|(mid, count)| ((*mid).to_owned(), *count))
+                .collect(),
+        )
+    };
     assert_eq!(
-        step_facts("m", &response),
+        step_facts("m", &response, &seen(&[("other", Some(1)), ("m", Some(4))])),
         crate::bridge::shim_v4::StepFacts {
             mid: "m".into(),
             provider: "anthropic".into(),
@@ -723,21 +839,25 @@ fn an_answers_step_facts_are_its_responses_counts() {
             ..Default::default()
         }
     );
+    for unseen in [seen(&[("m", None)]), seen(&[("other", Some(4))])] {
+        assert_eq!(step_facts("m", &response, &unseen).reasoning_tokens, None);
+    }
     let made_up = super::super::journal::Response {
         facts: Default::default(),
         model: "<synthetic>".into(),
         usage: json!({"input_tokens": 0, "cache_read_input_tokens": 0,
             "cache_creation_input_tokens": 0, "output_tokens": 0}),
     };
-    let facts = step_facts("m", &made_up);
+    let facts = step_facts("m", &made_up, &seen(&[("m", Some(3))]));
     assert_eq!(
         (
             facts.input_tokens,
             facts.cached_input_tokens,
             facts.cache_write_tokens,
-            facts.output_tokens
+            facts.output_tokens,
+            facts.reasoning_tokens
         ),
-        (None, None, None, None)
+        (None, None, None, None, None)
     );
 }
 
@@ -765,11 +885,14 @@ fn hosted_session(host: &ClaudeCodeHost, root: &std::path::Path, id: uuid::Uuid)
         closed: AtomicBool::new(false),
         barrier_since: Mutex::new(None),
         tool_uses: Mutex::default(),
+        reasoning: Mutex::default(),
         live: Mutex::default(),
         launched: Mutex::default(),
         installing: Mutex::default(),
         selection: Mutex::default(),
         steps: Mutex::default(),
+        image_notes: None,
+        continuations_out: false,
     });
     host.sessions
         .lock()
@@ -1173,7 +1296,7 @@ fn a_normal_zero_usage_step_is_reported_not_synthetic() {
         usage: json!({"input_tokens":0,"output_tokens":0}),
         facts: Default::default(),
     };
-    let facts = super::step_facts("msg_zero", &response);
+    let facts = super::step_facts("msg_zero", &response, &Mutex::default());
     assert_eq!(facts.input_tokens, Some(0));
     assert_eq!(facts.output_tokens, Some(0));
 }
@@ -1212,6 +1335,7 @@ async fn a_calls_key_is_the_response_that_made_its_tool_use_id() {
     let session = session(&host, dir.path());
     let keys = SessionKeys {
         session: Arc::downgrade(&session),
+        host: Arc::downgrade(&host),
     };
     let gateway = host.as_ref() as &dyn super::super::gateway::GatewaySessions;
     gateway.tool_use("ref", "msg_live", "toolu_live");
@@ -1248,6 +1372,39 @@ async fn a_calls_key_is_the_response_that_made_its_tool_use_id() {
     assert_eq!(keys.result_stored("msg_live/toolu_live").await, Ok(false));
 }
 
+/// A model may use a `tool_use` id again in a later step, after the earlier call was
+/// answered. Claude Code 2.1.318 sends the later answer to the model as "[Tool use
+/// interrupted]" in its next request, so the model would never see that call's result: a
+/// call of a reused id has no key, whether the gateway saw both responses or only the file
+/// holds them, so the gate refuses it unrun.
+#[tokio::test]
+async fn a_tool_use_id_a_later_step_uses_again_has_no_key() {
+    use super::super::mcp::{CallKeys, Unkeyed};
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let keys = SessionKeys {
+        session: Arc::downgrade(&session),
+        host: Arc::downgrade(&host),
+    };
+    append_rows(
+        &session.file,
+        &[
+            json!({"type": "api-request", "id": "r1"}),
+            calls_row("msg_one", &["toolu_again", "toolu_file"]),
+            json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_again", "content": "out"}]}}),
+            json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_file", "content": "out"}]}}),
+            json!({"type": "api-request", "id": "r2"}),
+            calls_row("msg_two", &["toolu_file"]),
+        ],
+    );
+    assert_eq!(keys.key("toolu_file").await, Err(Unkeyed::Ambiguous));
+    let gateway = host.as_ref() as &dyn super::super::gateway::GatewaySessions;
+    gateway.tool_use("ref", "msg_three", "toolu_again");
+    assert_eq!(keys.key("toolu_again").await, Err(Unkeyed::Ambiguous));
+}
+
 /// A `tool_use` id no response is known to hold is looked for in the session file for as
 /// long as a model request may go without its journal entry: a row Claude Code writes
 /// meanwhile keys the call, and an id still unheld then has no key.
@@ -1258,6 +1415,7 @@ async fn an_unheld_tool_use_id_is_looked_for_until_the_journal_wait_ends() {
     let session = session(&host, dir.path());
     let keys = SessionKeys {
         session: Arc::downgrade(&session),
+        host: Arc::downgrade(&host),
     };
     let file = session.file.clone();
     let writer = tokio::spawn(async move {
@@ -1381,18 +1539,19 @@ fn a_calls_step_is_its_responses_place_among_the_runs_whole_responses() {
     std::fs::create_dir_all(&session.folder).unwrap();
     let keys = SessionKeys {
         session: Arc::downgrade(&session),
+        host: Arc::downgrade(&host),
     };
     let gateway = host.as_ref() as &dyn super::super::gateway::GatewaySessions;
     ClaudeCodeHost::select(&session, &delivered("p1", DeliveryClass::Queue, None), "u1");
     // The first response makes a call while it streams, then comes whole.
     gateway.tool_use("ref", "msg_one", "toolu_one");
-    gateway.response_complete("ref", "msg_one");
+    gateway.response_complete("ref", "msg_one", 1);
     // A response cut short is no step; the one Claude Code retries it with is.
     gateway.tool_use("ref", "msg_cut", "toolu_cut");
     gateway.tool_use("ref", "msg_two", "toolu_two");
-    gateway.response_complete("ref", "msg_two");
+    gateway.response_complete("ref", "msg_two", 1);
     // A response seen whole twice is one step.
-    gateway.response_complete("ref", "msg_two");
+    gateway.response_complete("ref", "msg_two", 1);
     assert_eq!(keys.step_of("msg_one/toolu_one"), Some(1));
     assert_eq!(keys.step_of("msg_cut/toolu_cut"), Some(2));
     assert_eq!(keys.step_of("msg_two/toolu_two"), Some(2));
@@ -1407,7 +1566,7 @@ fn a_calls_step_is_its_responses_place_among_the_runs_whole_responses() {
     gateway.tool_use("ref", "msg_three", "toolu_three");
     assert_eq!(keys.step_of("msg_three/toolu_three"), Some(3));
     // Another session's responses don't count.
-    gateway.response_complete("other-ref", "msg_elsewhere");
+    gateway.response_complete("other-ref", "msg_elsewhere", 1);
     assert_eq!(session.steps.lock().unwrap().completed.len(), 2);
     // The log tells once per run that the output cap lowered a thinking budget.
     gateway.thinking_budget_lowered("ref", 31999, 1024);
@@ -1616,4 +1775,197 @@ async fn abandoning_a_refused_launch_removes_only_the_folder_it_made() {
         folder(&declared.session.id.0).exists(),
         "a folder declared for billing was removed"
     );
+}
+
+/// A host whose session `ref` (key `key`) reads `file` as its session file.
+fn compacted_session(
+    host: &ClaudeCodeHost,
+    dir: &std::path::Path,
+    file: &crate::claude_code::journal::compaction_tests::SessionFile,
+) -> Arc<Session> {
+    std::fs::write(dir.join("s.jsonl"), file.text()).unwrap();
+    session(host, dir)
+}
+
+/// The compaction reads the session's history from its file: the marker's row where it
+/// stands, which names the marker the runner asked for, and only what follows a message
+/// when asked so. The gateway learns each request message's entry from its hash.
+#[tokio::test]
+async fn the_history_and_its_markers_are_read_from_the_session_file() {
+    use crate::claude_code::journal::compaction_tests::{compacted, expected_mids, hash};
+    let (dir, host) = host();
+    let (file, history) = compacted();
+    let session = compacted_session(&host, dir.path(), &file);
+    let rows = host.transcript("key", &session.handle()).await.unwrap();
+    let rows: Vec<crate::runner::store::harness_content::Row> =
+        rows.into_iter().map(Arc::new).collect();
+    assert_eq!(host.written_markers(&rows), ["m1"]);
+    let mids = expected_mids(&history);
+    let after = host
+        .transcript_after("key", &session.handle(), Some(&mids[6]))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after[0]["type"], "compaction");
+    assert_eq!(after[1]["id"], mids[7]);
+    assert_eq!(after.len(), 4);
+    let gone = host
+        .transcript_after("key", &session.handle(), Some("nowhere"))
+        .await
+        .unwrap();
+    assert!(gone.is_none());
+    assert!(matches!(
+        host.transcript("other", &session.handle()).await,
+        Err(ReadError::SessionGone)
+    ));
+    let hashes: Vec<String> = history[7..].iter().map(hash).collect();
+    let known = host.known_messages("ref", &hashes).await.unwrap();
+    assert_eq!(
+        known,
+        [
+            Some(KnownMessage {
+                mid: mids[7].clone(),
+                ordinal: 8,
+                parts: vec![Some("0".into())],
+            }),
+            Some(KnownMessage {
+                mid: mids[8].clone(),
+                ordinal: 9,
+                parts: vec![],
+            }),
+            Some(KnownMessage {
+                mid: mids[9].clone(),
+                ordinal: 10,
+                parts: vec![Some("0".into())],
+            }),
+        ]
+    );
+    assert!(host.known_messages("nobody", &hashes).await.is_err());
+}
+
+/// A model's limits are Claude Code 2.1.318's own from the host's table; a model the
+/// table doesn't list, or another provider's, has none, so its compaction is refused
+/// rather than sized by a guess.
+#[tokio::test]
+async fn model_limits_come_from_the_pinned_claude_codes_table_alone() {
+    let (_dir, host) = host();
+    let model = |provider: &str, id: &str| crate::management::OpenModel {
+        provider: provider.into(),
+        id: id.into(),
+    };
+    let session = SessionId("s".into());
+    let limits = |model| {
+        let host = host.clone();
+        let session = session.clone();
+        async move { host.model_limits("key", &session, &model).await.unwrap() }
+    };
+    assert_eq!(
+        limits(model("anthropic", "claude-haiku-5-5")).await,
+        Some((1_000_000, Some(128_000)))
+    );
+    assert_eq!(
+        limits(model("anthropic", "claude-opus-5")).await,
+        Some((1_000_000, Some(64_000)))
+    );
+    assert_eq!(limits(model("anthropic", "claude-opus-4-5")).await, None);
+    assert_eq!(limits(model("openai", "claude-haiku-5-5")).await, None);
+    for (id, window, output) in MODEL_LIMITS {
+        assert!(full_model_id(id), "{id}");
+        assert!(*output <= *window / 2, "{id}");
+    }
+}
+
+/// The host renders compaction views: on a runner that holds compaction state, a plan
+/// naming a compaction provider is admitted for a Claude Code session, and refused as
+/// `plan.compaction_item` only where the runner holds none. A session the runner doesn't
+/// know doesn't compact.
+#[tokio::test]
+async fn a_plan_naming_a_compaction_provider_is_admitted_on_claude_code() {
+    let (dir, host) = host();
+    assert!(host.renders_compaction());
+    // Without a runner the session's compaction can't be asked for anything.
+    let (file, _) = crate::claude_code::journal::compaction_tests::compacted();
+    let session = compacted_session(&host, dir.path(), &file);
+    assert!(!host.compacts("ref"));
+    assert!(host.compaction_step("ref", 1).await.is_err());
+    let marker = WrittenMarker {
+        id: "m1".into(),
+        checkpoint: 7,
+    };
+    assert!(host.marker_messages("ref", &marker).await.is_err());
+    host.compaction_refused("ref", "compaction_unavailable", "no view");
+    assert!(host
+        .place_marker("key", &session.handle(), "m1")
+        .await
+        .is_err());
+
+    // Admission: the plan's compaction item is decoded as the runner's send decodes it.
+    let f = crate::runner::stand_in::fixture();
+    let runner = crate::runner::Runner::with_hosts(
+        f.store.clone(),
+        crate::high_water::test_handle(&f.store),
+        f.ledger.clone(),
+        std::collections::BTreeMap::from([(
+            crate::claude_code::HARNESS.to_owned(),
+            host.clone() as Arc<dyn Host>,
+        )]),
+        None,
+    )
+    .unwrap();
+    host.attach_runner(&runner);
+    let mut plan: Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/fetch-plan-v1/broca-worker.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    plan["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    let decode = |runner: &crate::runner::Runner| {
+        crate::runner::plan::PlanSpec::decode_with(
+            plan.as_object().unwrap(),
+            runner.implements_compaction_for(crate::claude_code::HARNESS),
+            crate::runner::groups_for_harness(crate::claude_code::HARNESS),
+            false,
+        )
+    };
+    let refused = decode(&runner).unwrap_err();
+    assert_eq!(
+        refused.detail,
+        Some(json!({"field": "plan.compaction_item"})),
+        "{refused:?}"
+    );
+    let mc = Arc::new(crate::runner::test_providers::Mc::default());
+    crate::runner::test_providers::attach_to_runner(&runner, &f.store, &mc);
+    let admitted = decode(&runner).unwrap_or_else(|refusal| panic!("{refusal:?}"));
+    assert_eq!(
+        admitted.compaction.map(|item| item.provider),
+        Some("magic-context".to_owned())
+    );
+    // The session the host serves isn't in this runner's store: it doesn't compact.
+    assert!(!host.compacts("ref"));
+}
+
+/// The `/compact` line the host writes for a marker: Claude Code's command, unescaped, so
+/// Claude Code runs it, under a uuid the marker's id gives.
+#[test]
+fn a_markers_line_is_the_unescaped_compact_command() {
+    let text = crate::claude_code::journal::marker::text("m1", 7);
+    let line: Value = serde_json::from_str(&stream::command_line(
+        &marker_uuid("m1"),
+        &crate::claude_code::journal::marker::command(&text),
+    ))
+    .unwrap();
+    assert_eq!(
+        line["message"]["content"],
+        "/compact <thalamus-marker id=\"m1\" checkpoint=\"7\"/>"
+    );
+    assert_eq!(line["type"], "user");
+    assert_eq!(line["uuid"], marker_uuid("m1"));
+    assert_ne!(marker_uuid("m1"), marker_uuid("m2"));
+    // A person's text of the same form goes escaped.
+    let person: Value =
+        serde_json::from_str(&stream::prompt_line("u", &format!("/compact {text}"), &[])).unwrap();
+    assert_ne!(person["message"]["content"], line["message"]["content"]);
 }

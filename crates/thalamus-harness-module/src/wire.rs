@@ -54,11 +54,20 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
             must_never_reach: vec![],
         }))
         .provides(vec![ProviderRole::ManagementSurface {
-            operations: vec![ManagementOperation {
-                name: "events_get".into(),
-                kind: ManagementOperationKind::Query,
-                description: None,
-            }],
+            operations: vec![
+                ManagementOperation {
+                    name: "events_get".into(),
+                    kind: ManagementOperationKind::Query,
+                    description: None,
+                },
+                // The operator rebuilds harness data missing from disk from the agent
+                // streams in Engram (`crate::agent_streams`).
+                ManagementOperation {
+                    name: crate::agent_streams::RESTORE_OPERATION.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: None,
+                },
+            ],
             config_schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
             observability: vec![],
             identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
@@ -89,8 +98,16 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
         ))
         .flow_operations(Some(vec!["events_get".into()]))
         .provenance(Some(cli::provenance(nonce)))
+        // The name the CortexKit apps show for this module, on their Permissions pages
+        // among others. It is a fixed literal the protocol's display-name rules accept,
+        // which `manifest_names_the_module_agent_runner` checks.
+        .display_name(Some(DISPLAY_NAME.to_owned()))
+        .expect("the module's display name is valid plain text")
         .build()
 }
+
+/// The module's name as people see it in the CortexKit apps.
+pub(crate) const DISPLAY_NAME: &str = "Agent Runner";
 
 /// The `(wire_api, auth_method)` pairs the shared OpenCode 2 server can drive: one per
 /// auth plugin it loads whose requests have been seen to work there. anthropic-auth
@@ -337,6 +354,8 @@ pub(crate) struct OpenedRunner {
     pub claude_code: Option<Arc<crate::claude_code::host::ClaudeCodeHost>>,
     /// The Pi host and the configuration's `pi` section, when it has one.
     pub pi: Option<(Arc<crate::pi_head::PiHeadHost>, crate::config::PiConfig)>,
+    /// The runner's routing relay, whose observation outbox the stop drains.
+    pub routing: Arc<crate::routing::Relay>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -413,11 +432,17 @@ pub(crate) fn open_runner(
         )),
     )?;
     runner.set_step_publisher(events.clone());
-    runner.set_routing(crate::routing::Relay::live(
+    // The relay's observations wait in the store's routing outbox until routing has them;
+    // rows it parks degrade the module's health until they are sent.
+    let parked_health = health.clone();
+    let routing = crate::routing::Relay::live(
         connection_file_path.to_path_buf(),
         nonce,
         crate::MODULE_ID,
-    ));
+        store.clone(),
+        Arc::new(move |reason: Option<String>| parked_health.routing_outbox(reason)),
+    )?;
+    runner.set_routing(routing.clone());
     let routes = crate::compaction::client::SubcRoutes::new(
         connection_file_path.to_path_buf(),
         crate::MODULE_ID,
@@ -427,6 +452,22 @@ pub(crate) fn open_runner(
         // Astrocyte serves `watermark.get` on its management surface.
         Some(routes.management_transport("astrocyte")),
     )?;
+    // The payer store Astrocyte reads who paid for each request from. One that can't open
+    // costs only the payer rows: every session is served as before, and its calls are
+    // recorded without their payer.
+    match crate::payer::Payer::open(root, Some(routes.management_transport("astrocyte"))) {
+        Ok(payer) => {
+            if let Err(error) = runner.enable_payer(payer) {
+                tracing::error!(target: "payer", %error, "the payer store didn't start; requests go without payer rows");
+            }
+        }
+        Err(error) => {
+            tracing::error!(target: "payer", %error, "the payer store didn't open; requests go without payer rows");
+        }
+    }
+    // The agent streams' cursor chain is applied at every start, streams on or off, so a
+    // start's chains don't depend on the configuration.
+    crate::agent_streams::migrate(store)?;
     open_compaction(
         &runner,
         store,
@@ -443,6 +484,7 @@ pub(crate) fn open_runner(
         opencode2,
         claude_code,
         pi,
+        routing,
     })
 }
 
@@ -691,116 +733,143 @@ async fn run_inner(
         // Read from the configuration once the store has opened. A start whose store didn't
         // open runs no host, so it has nothing for the setting to keep.
         let mut carry_containment = false;
-        let (ledger, runner, events, opencode2, claude_code, pi, _vault_relay) = match opened {
-            Ok((store, ledger, root)) => {
-                let high_water = ledger
-                    .lock()
-                    .map_err(|_| "ledger mutex poisoned")?
-                    .high_water()
-                    .ok_or("high-water check missing")?;
-                health.high_water(high_water.report().metrics());
-                crate::high_water::start_top_up(&high_water);
-                health.storage(None);
-                health.watch_lease(&store);
-                // Now that this process holds the store lease, pin this build's executable
-                // for host launches, so a deploy that replaces the installed file before the
-                // next restart can't stop new hosts from starting.
-                // A pinned file an earlier build's holder or keeper may still run from stays.
-                let in_use = crate::holder::record::pins_in_use(&crate::holder::holders_dir(&root));
-                if let Err(error) = thalamus_host_supervisor::pin_self_executable(
-                    &root.join("host-supervisor"),
-                    &crate::supervisor_build_identity(),
-                    &|path| in_use.keeps(path),
-                ) {
-                    tracing::warn!(
-                        target: "lifecycle",
-                        %error,
-                        "could not pin this build's executable; a deploy before the next restart will stop new hosts starting"
-                    );
-                }
-                // Declare this module's backup catalog before anything is served: Engram
-                // reads the file beside `store.db` at capture time, and a module that never
-                // wrote one is absent from every backup. The write is best effort, so its
-                // failure is reported on health and the module keeps serving.
-                health.engram_catalog(crate::engram_catalog::write_at_start_in(&root));
-                // Whether the daemon keeps this module's containment, and its held hosts, across
-                // a restart: it decides what the stop does on a drain `restart` (`crate::drain`).
-                carry_containment = crate::config::carry_containment(&root)?;
-                // The Claude Code host (when configured) is registered with the runner here;
-                // its gateway address and MCP server are wired in where those start, below.
-                let OpenedRunner {
-                    runner,
-                    events,
-                    opencode2,
-                    claude_code,
-                    pi,
-                } = open_runner(
-                    &store,
-                    &ledger,
-                    &root,
-                    high_water,
-                    &health,
-                    &connection_file_path,
-                    nonce.as_ref(),
-                    &silent,
-                )?;
-                observe(events.clone());
-                // The vault relay, when the configuration turns it on: the hosts' auth plugins
-                // then reach the vault only through it. It lives until this start ends. One
-                // that can't start is logged and leaves the hosts the hosted marker alone, so
-                // their auth plugins refuse vault reads while every session is still served.
-                let vault_relay = crate::vault_relay::open_for_hosts(
-                    &root,
-                    || {
-                        Arc::new(crate::vault_relay::Live::new(
-                            connection_file_path.clone(),
-                            nonce.as_ref(),
-                        ))
-                    },
-                    opencode2.as_deref(),
-                )?;
-                // A configured Pi host's attach endpoint and the heads it starts, which reach
-                // the vault through the relay while it is on. If the endpoint can't start, only
-                // Pi heads are lost: every other host's sessions keep being served.
-                let pi = match pi {
-                    Some((host, config)) => match start_pi(
-                        &runner,
-                        host,
-                        config,
+        let mut agent_streams = None;
+        let (ledger, runner, events, opencode2, claude_code, pi, _vault_relay, routing) =
+            match opened {
+                Ok((store, ledger, root)) => {
+                    let high_water = ledger
+                        .lock()
+                        .map_err(|_| "ledger mutex poisoned")?
+                        .high_water()
+                        .ok_or("high-water check missing")?;
+                    health.high_water(high_water.report().metrics());
+                    let restored = crate::agent_streams::restore_reported(high_water.report());
+                    crate::high_water::start_top_up(&high_water);
+                    health.storage(None);
+                    health.watch_lease(&store);
+                    // Now that this process holds the store lease, pin this build's executable
+                    // for host launches, so a deploy that replaces the installed file before the
+                    // next restart can't stop new hosts from starting.
+                    // Keep a pinned executable an earlier build's holder or its host's
+                    // parent process (the keeper) may still be running from.
+                    let in_use =
+                        crate::holder::record::pins_in_use(&crate::holder::holders_dir(&root));
+                    if let Err(error) = thalamus_host_supervisor::pin_self_executable(
+                        &root.join("host-supervisor"),
+                        &crate::supervisor_build_identity(),
+                        &|path| in_use.keeps(path),
+                    ) {
+                        tracing::warn!(
+                            target: "lifecycle",
+                            %error,
+                            "could not pin this build's executable; a deploy before the next restart will stop new hosts starting"
+                        );
+                    }
+                    // Declare this module's backup catalog before anything is served: Engram
+                    // reads the file beside `store.db` at capture time, and a module that never
+                    // wrote one is absent from every backup. The write is best effort, so its
+                    // failure is reported on health and the module keeps serving.
+                    health.engram_catalog(crate::engram_catalog::write_at_start_in(&root));
+                    // Whether the daemon keeps this module's containment, and its held hosts, across
+                    // a restart: it decides what the stop does on a drain `restart` (`crate::drain`).
+                    carry_containment = crate::config::carry_containment(&root)?;
+                    // The Claude Code host (when configured) is registered with the runner here;
+                    // its gateway address and MCP server are wired in where those start, below.
+                    let OpenedRunner {
+                        runner,
+                        events,
+                        opencode2,
+                        claude_code,
+                        pi,
+                        routing,
+                    } = open_runner(
+                        &store,
+                        &ledger,
                         &root,
+                        high_water,
                         &health,
                         &connection_file_path,
                         nonce.as_ref(),
-                        vault_relay.as_ref().map(|opened| opened.hosts.clone()),
-                        store.epoch(),
                         &silent,
-                    )
-                    .await
-                    {
-                        Ok(started) => Some(started),
-                        Err(error) => {
-                            tracing::error!(target: "lifecycle", %error,
-                                "the Pi attach endpoint didn't start; Pi heads can't attach");
-                            None
-                        }
-                    },
-                    None => None,
-                };
-                (
-                    Some(ledger),
-                    Some(runner),
-                    Some(events),
-                    opencode2,
-                    claude_code,
-                    pi,
-                    vault_relay,
+                    )?;
+                    observe(events.clone());
+                    // Agent streams, when the configuration turns them on. A failure to start them
+                    // is logged and leaves every session served.
+                    let door = Arc::new(crate::agent_streams::live::SubcDoor::new(
+                        connection_file_path.clone(),
+                        nonce.as_ref(),
+                    ));
+                    agent_streams = crate::agent_streams::open(
+                    &root,
+                    &store,
+                    door,
+                    &runner,
+                    opencode2.clone(),
+                    &health,
+                    restored,
                 )
-            }
-            Err(e) => {
-                health.storage(Some(e.to_string()));
-                (None, None, None, None, None, None, None)
-            }
-        };
+                .inspect_err(|error| {
+                    tracing::error!(target: "agent_streams", %error, "agent streams didn't start");
+                })
+                .ok()
+                .flatten();
+                    // The vault relay, when the configuration turns it on: the hosts' auth plugins
+                    // then reach the vault only through it. It lives until this start ends. One
+                    // that can't start is logged: its auth plugins refuse vault reads while
+                    // every session is still served.
+                    let vault_relay = crate::vault_relay::open_for_hosts(
+                        &root,
+                        || {
+                            Arc::new(crate::vault_relay::Live::new(
+                                connection_file_path.clone(),
+                                nonce.as_ref(),
+                            ))
+                        },
+                        opencode2.as_deref(),
+                    )?;
+                    // A configured Pi host's attach endpoint and the heads it starts, which reach
+                    // the vault through the relay while it is on. If the endpoint can't start, only
+                    // Pi heads are lost: every other host's sessions keep being served.
+                    let pi = match pi {
+                        Some((host, config)) => match start_pi(
+                            &runner,
+                            host,
+                            config,
+                            &root,
+                            &health,
+                            &connection_file_path,
+                            nonce.as_ref(),
+                            vault_relay.as_ref().map(|opened| opened.hosts.clone()),
+                            store.epoch(),
+                            &silent,
+                        )
+                        .await
+                        {
+                            Ok(started) => Some(started),
+                            Err(error) => {
+                                tracing::error!(target: "lifecycle", %error,
+                                "the Pi attach endpoint didn't start; Pi heads can't attach");
+                                None
+                            }
+                        },
+                        None => None,
+                    };
+                    (
+                        Some(ledger),
+                        Some(runner),
+                        Some(events),
+                        opencode2,
+                        claude_code,
+                        pi,
+                        vault_relay,
+                        Some(routing),
+                    )
+                }
+                Err(e) => {
+                    health.storage(Some(e.to_string()));
+                    (None, None, None, None, None, None, None, None)
+                }
+            };
         let opencode2 = match (&runner, opencode2) {
             (Some(runner), Some(host)) => Some(crate::opencode2::start(runner, host).await?),
             _ => None,
@@ -847,6 +916,8 @@ async fn run_inner(
             pi,
             _vault_relay,
             watcher,
+            agent_streams,
+            routing,
         ))
     };
     tokio::pin!(started);
@@ -866,6 +937,8 @@ async fn run_inner(
         pi,
         _vault_relay,
         watcher,
+        agent_streams,
+        routing,
     ) = started?;
     let mut recovery_jobs = tokio::task::JoinSet::<()>::new();
     match &runner {
@@ -875,6 +948,9 @@ async fn run_inner(
             serving.send_replace(Serving::Ready {
                 runner: runner.clone(),
                 events,
+                restorer: agent_streams
+                    .as_ref()
+                    .map(|started| started.restorer.clone()),
             });
         }
         None => {
@@ -916,6 +992,7 @@ async fn run_inner(
     if let Some(watcher) = watcher {
         watcher.abort();
     }
+    drop(agent_streams);
     // The native sessions on held hosts, read before the stop lets any host go: a stop
     // that keeps the hosts leaves what was handed to them in flight for the next instance
     // (`sweep_in_flight` below). A stop that ends them leaves nothing in flight.
@@ -985,6 +1062,15 @@ async fn run_inner(
             crate::drain::Row::StopHosts => drop(hosted),
         }
     }
+    // The observations not yet sent to routing, the run endings sealing stored among
+    // them, go out before the module exits. The wait comes out of the stop budget: a stop
+    // that left less than the drain's own bound waits only until the budget ends, and
+    // whatever the drain couldn't send stays in the outbox for the next start.
+    if let Some(routing) = &routing {
+        let drain_deadline =
+            stop_deadline.min(tokio::time::Instant::now() + crate::routing::DRAIN_BUDGET);
+        routing.drain(drain_deadline).await;
+    }
     health.connected(false);
     writer_task.abort();
     if let Some(ledger) = ledger {
@@ -997,6 +1083,11 @@ async fn run_inner(
             Ok(())
         })
         .await??;
+    }
+    if let Some(payer) = runner.as_ref().and_then(|runner| runner.payer()) {
+        if let Err(error) = tokio::task::spawn_blocking(move || payer.close()).await? {
+            tracing::warn!(target: "payer", %error, "the payer store's clean stop wasn't recorded");
+        }
     }
     result
 }
@@ -1025,10 +1116,11 @@ async fn start_claude_code(
         url: tools.url.clone(),
         lane: mcp::ModuleLane::new(runner.clone(), ledger.clone()),
     });
+    let (upstream, vault) = claude_code_gateway_ends(connection_file_path)?;
     let gateway = gateway::Gateway::start(gateway::GatewayConfig {
-        upstream: gateway::Upstream::anthropic(),
+        upstream,
         sessions: host.clone(),
-        vault: gateway::Vault::claustrum(connection_file_path.to_path_buf(), MODULE_ID),
+        vault,
     })
     .await?;
     host.set_gateway(gateway.base_url());
@@ -1082,6 +1174,32 @@ pub(crate) async fn stop_for(
             .await;
         }
     }
+}
+
+/// Where Claude Code's gateway sends model requests, and the vault their accounts are read
+/// from: Anthropic, with the module's own vault. A build with the `test-support` feature
+/// sends them instead to the loopback stand-in model its environment names, with one fixed
+/// test account (`claude_code::gateway::stand_in`); a shipped build has no such code.
+fn claude_code_gateway_ends(
+    connection_file_path: &std::path::Path,
+) -> Result<
+    (
+        crate::claude_code::gateway::Upstream,
+        crate::claude_code::gateway::Vault,
+    ),
+    Error,
+> {
+    use crate::claude_code::gateway;
+    #[cfg(feature = "test-support")]
+    if let Some(stand_in) = gateway::stand_in::from_environment()? {
+        tracing::warn!(target: "lifecycle",
+            "Claude Code's gateway sends to a test stand-in model with a test account");
+        return Ok(stand_in);
+    }
+    Ok((
+        gateway::Upstream::anthropic(),
+        gateway::Vault::claustrum(connection_file_path.to_path_buf(), MODULE_ID),
+    ))
 }
 
 pub(crate) async fn shutdown_with_hosts(
@@ -1163,13 +1281,43 @@ pub(crate) async fn serve_with_drain<R: AsyncRead + Unpin>(
     runner: Option<Arc<crate::runner::Runner>>,
     drain: &crate::drain::Drain,
 ) -> Result<(), Error> {
+    serve_with_services_and_drain(reader, tx, health, events, runner, None, drain).await
+}
+
+/// [`serve_with_runner`], also serving `agent_streams.restore` with `restorer` when agent
+/// streams are on.
+pub async fn serve_with_services<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    tx: &mpsc::Sender<Frame>,
+    health: Arc<Health>,
+    events: Option<Arc<crate::session_events::Publisher>>,
+    runner: Option<Arc<crate::runner::Runner>>,
+    restorer: Option<Arc<crate::agent_streams::Restorer>>,
+) -> Result<(), Error> {
+    let drain = crate::drain::Drain::default();
+    serve_with_services_and_drain(reader, tx, health, events, runner, restorer, &drain).await
+}
+
+async fn serve_with_services_and_drain<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    tx: &mpsc::Sender<Frame>,
+    health: Arc<Health>,
+    events: Option<Arc<crate::session_events::Publisher>>,
+    runner: Option<Arc<crate::runner::Runner>>,
+    restorer: Option<Arc<crate::agent_streams::Restorer>>,
+    drain: &crate::drain::Drain,
+) -> Result<(), Error> {
     let mut recovery_jobs = tokio::task::JoinSet::<()>::new();
     if let Some(runner) = &runner {
         health.runner(runner);
         recovery_jobs.spawn(runner.background_recovery());
     }
     let serving = match runner {
-        Some(runner) => Serving::Ready { runner, events },
+        Some(runner) => Serving::Ready {
+            runner,
+            events,
+            restorer,
+        },
         None => Serving::Unavailable,
     };
     let (_serving, watched) = tokio::sync::watch::channel(serving);
@@ -1191,6 +1339,7 @@ pub(crate) enum Serving {
     Ready {
         runner: Arc<crate::runner::Runner>,
         events: Option<Arc<crate::session_events::Publisher>>,
+        restorer: Option<Arc<crate::agent_streams::Restorer>>,
     },
     /// No runner: the store didn't open.
     Unavailable,
@@ -1200,6 +1349,7 @@ pub(crate) enum Serving {
 type Served = (
     Arc<crate::runner::Runner>,
     Option<Arc<crate::session_events::Publisher>>,
+    Option<Arc<crate::agent_streams::Restorer>>,
 );
 
 /// What a request for the runner gets now: `Ok` with the runner and the event publisher,
@@ -1208,7 +1358,11 @@ fn served(serving: &Serving) -> Option<Result<Served, String>> {
     match serving {
         Serving::Starting => None,
         Serving::Refused(why) => Some(Err(format!("recovering: {why}"))),
-        Serving::Ready { runner, events } => Some(Ok((runner.clone(), events.clone()))),
+        Serving::Ready {
+            runner,
+            events,
+            restorer,
+        } => Some(Ok((runner.clone(), events.clone(), restorer.clone()))),
         Serving::Unavailable => Some(Err("the llm-runner surface is not available".into())),
     }
 }
@@ -1380,7 +1534,7 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                             let events = served_once_started(events)
                                 .await
                                 .ok()
-                                .and_then(|(_, events)| events);
+                                .and_then(|(_, events, _)| events);
                             let response = tokio::task::spawn_blocking(move || {
                                 event_request(
                                     &frame,
@@ -1393,6 +1547,43 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                             })
                             .await;
                             if let Ok(Ok(response)) = response {
+                                let _ = send(&egress, response).await;
+                            }
+                        });
+                        continue;
+                    }
+                    // The operator's restore from agent streams, a management request.
+                    if frame.body.len() <= MAX_REQUEST_BYTES
+                        && crate::agent_streams::is_restore(&frame.body)
+                    {
+                        let principal = binding
+                            .as_ref()
+                            .and_then(|(principal, ..)| principal.clone());
+                        let scoped = binding
+                            .as_ref()
+                            .is_some_and(|(_, _, stamp, _)| stamp.is_some());
+                        let (restorer, egress) = (serving.clone(), tx.clone());
+                        event_jobs.spawn(async move {
+                            let restorer = served_once_started(restorer)
+                                .await
+                                .ok()
+                                .and_then(|(_, _, restorer)| restorer);
+                            let answer = crate::agent_streams::serve_restore(
+                                restorer.as_deref(),
+                                principal.as_ref(),
+                                scoped,
+                                &frame.body,
+                            )
+                            .await;
+                            let response = match answer {
+                                Ok(result) => reply(
+                                    &frame,
+                                    FrameType::Response,
+                                    serde_json::json!({"result": result}),
+                                ),
+                                Err((code, message)) => error(&frame, code, &message),
+                            };
+                            if let Ok(response) = response {
                                 let _ = send(&egress, response).await;
                             }
                         });
@@ -1413,7 +1604,7 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                         let now = served(&serving.borrow());
                         let runner = match now {
                             None => None,
-                            Some(Ok((runner, _))) => Some(runner),
+                            Some(Ok((runner, _, _))) => Some(runner),
                             Some(Err(why)) => {
                                 send(tx, error(&frame, "transient", &why)?).await?;
                                 continue;
@@ -1475,7 +1666,9 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                                     return Some((runner, frame));
                                 }
                                 let answer = match served_once_started(waited).await {
-                                    Ok((runner, _)) if runner.serves_method(&harness, &method) => {
+                                    Ok((runner, _, _))
+                                        if runner.serves_method(&harness, &method) =>
+                                    {
                                         return Some((runner, frame));
                                     }
                                     Ok(_) => refusal_frame(
@@ -1941,6 +2134,53 @@ mod runner_wire_tests {
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&frame.body).unwrap(),
             event
+        );
+    }
+
+    /// A build without the `test-support` feature ignores the stand-in variable: with it
+    /// set to a loopback address, Claude Code's gateway still sends to Anthropic. The
+    /// vault comes from the same branch, `Vault::claustrum`, since this build compiles no
+    /// other vault: `claude_code::gateway::stand_in` exists only with the feature.
+    #[cfg(not(feature = "test-support"))]
+    #[test]
+    fn a_build_without_test_support_never_redirects_the_claude_code_gateway() {
+        std::env::set_var("THALAMUS_TEST_CLAUDE_CODE_UPSTREAM", "127.0.0.1:9");
+        let ends = claude_code_gateway_ends(std::path::Path::new("/nonexistent/subc.json"));
+        std::env::remove_var("THALAMUS_TEST_CLAUDE_CODE_UPSTREAM");
+        let (upstream, _vault) = ends.expect("a shipped build's gateway ends never fail");
+        let upstream = format!("{upstream:?}");
+        assert!(upstream.contains("https://api.anthropic.com"), "{upstream}");
+        assert!(!upstream.contains("127.0.0.1"), "{upstream}");
+    }
+
+    /// A test build takes the stand-in its environment names. One that isn't on loopback is
+    /// refused, so the gateway doesn't start and no Claude Code session runs. Without the
+    /// variable the gateway sends to Anthropic.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_test_build_sends_to_the_named_loopback_stand_in_only() {
+        use crate::claude_code::gateway::stand_in::UPSTREAM_ENV;
+        let connection = std::path::Path::new("/nonexistent/subc.json");
+        std::env::set_var(UPSTREAM_ENV, "127.0.0.1:9");
+        let taken = claude_code_gateway_ends(connection);
+        std::env::set_var(UPSTREAM_ENV, "10.0.0.7:443");
+        let remote = claude_code_gateway_ends(connection);
+        std::env::remove_var(UPSTREAM_ENV);
+        let unset = claude_code_gateway_ends(connection);
+        let (upstream, _vault) = taken.expect("a loopback stand-in is taken");
+        assert!(
+            format!("{upstream:?}").contains("http://127.0.0.1:9"),
+            "{upstream:?}"
+        );
+        let refusal = remote
+            .err()
+            .expect("a remote stand-in is refused")
+            .to_string();
+        assert!(refusal.contains("loopback"), "{refusal}");
+        let (upstream, _vault) = unset.expect("without the variable the gateway is Anthropic's");
+        assert!(
+            format!("{upstream:?}").contains("https://api.anthropic.com"),
+            "{upstream:?}"
         );
     }
 }

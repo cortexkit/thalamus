@@ -65,6 +65,9 @@ pub(super) struct Row {
     pub marker: bool,
     pub text: Vec<String>,
     pub tool_calls: Vec<String>,
+    /// The reply asked for a tool call the host runs for the model, so the model needs
+    /// another step for its result. A call the provider ran itself needs none.
+    pub calls_host_tools: bool,
 }
 
 pub(super) fn parse_rows(raw: Vec<Box<RawValue>>) -> Vec<Row> {
@@ -74,7 +77,7 @@ pub(super) fn parse_rows(raw: Vec<Box<RawValue>>) -> Vec<Row> {
             if anthropic_body(&value) {
                 return anthropic_row(raw, &value, String::new());
             }
-            if value.get("info").is_none() && value["type"].is_string() {
+            if value["type"].is_string() {
                 // Every Pi journal entry carries its RFC 3339 `timestamp`; an OpenCode 2
                 // row carries `time` in epoch milliseconds instead.
                 if value["timestamp"].is_string() {
@@ -82,28 +85,21 @@ pub(super) fn parse_rows(raw: Vec<Box<RawValue>>) -> Vec<Row> {
                 }
                 return opencode2_row(raw, &value);
             }
-            let info = &value["info"];
-            let parts = value["parts"].as_array().cloned().unwrap_or_default();
+            // No host's row has any other shape: only OpenCode 1's messages kept their
+            // facts under `info`. Such a row reads as nothing at all.
             Row {
-                id: info["id"].as_str().unwrap_or_default().to_owned(),
-                role: info["role"].as_str().unwrap_or_default().to_owned(),
-                parent: info["parentID"].as_str().map(str::to_owned),
-                time: info["time"].clone(),
-                finish: info["finish"].as_str().map(str::to_owned),
-                error: info.get("error").cloned(),
-                completed: info["time"]["completed"].is_number(),
-                summary: info["summary"] == true,
-                marker: crate::compaction::opencode::marker(&value),
-                text: parts
-                    .iter()
-                    .filter(|p| p["type"] == "text")
-                    .filter_map(|p| p["text"].as_str().map(str::to_owned))
-                    .collect(),
-                tool_calls: parts
-                    .iter()
-                    .filter(|p| p["type"] == "tool")
-                    .filter_map(|p| p["callID"].as_str().map(str::to_owned))
-                    .collect(),
+                id: String::new(),
+                role: String::new(),
+                parent: None,
+                time: Value::Null,
+                finish: None,
+                error: None,
+                completed: false,
+                summary: false,
+                marker: false,
+                text: Vec::new(),
+                tool_calls: Vec::new(),
+                calls_host_tools: false,
                 raw,
             }
         })
@@ -111,9 +107,9 @@ pub(super) fn parse_rows(raw: Vec<Box<RawValue>>) -> Vec<Row> {
 }
 
 /// Whether `value` is an `anthropic-messages` body: a bare `{role, content}` message, with
-/// no `info` (OpenCode 1) and no `type` (Pi, OpenCode 2).
+/// no `type` (Pi, OpenCode 2).
 fn anthropic_body(value: &Value) -> bool {
-    value.get("info").is_none() && value.get("type").is_none() && value["role"].is_string()
+    value.get("type").is_none() && value["role"].is_string()
 }
 
 /// An `anthropic-messages` body as a row. The body names no id, so the row takes `id`,
@@ -146,6 +142,9 @@ fn anthropic_row(raw: Box<RawValue>, value: &Value, id: String) -> Row {
             .filter(|block| block["type"] == "tool_use")
             .filter_map(|block| block["id"].as_str().map(str::to_owned))
             .collect(),
+        // Claude Code runs every `tool_use` block for the model; the provider's own server
+        // tools use other block types.
+        calls_host_tools: blocks.iter().any(|block| block["type"] == "tool_use"),
         raw,
     }
 }
@@ -214,6 +213,8 @@ fn pi_row(raw: Box<RawValue>, value: &Value) -> Row {
             .filter(|block| block["type"] == "toolCall")
             .filter_map(|block| block["id"].as_str().map(str::to_owned))
             .collect(),
+        // Pi runs every call its model asks for.
+        calls_host_tools: content.iter().any(|block| block["type"] == "toolCall"),
         raw,
     }
 }
@@ -257,6 +258,10 @@ fn opencode2_row(raw: Box<RawValue>, value: &Value) -> Row {
             .filter(|item| item["type"] == "tool")
             .filter_map(|item| item["id"].as_str().map(str::to_owned))
             .collect(),
+        // `executed` marks a call the provider ran itself (`providerExecuted`).
+        calls_host_tools: content
+            .iter()
+            .any(|item| item["type"] == "tool" && item["executed"] != true),
         raw,
     }
 }
@@ -273,11 +278,6 @@ pub(super) fn check_media_refs(media: Option<MediaMode>, declared: &[&str]) -> R
             .map_err(Refusal::invalid),
         _ => Ok(()),
     }
-}
-
-/// Host creation time when present; otherwise the durable observation time.
-pub(super) fn written_at(time: &Value, observed_at: u64) -> u64 {
-    time["created"].as_u64().unwrap_or(observed_at)
 }
 
 /// The run each row belongs to. A user row is attributed by its host id, which the
@@ -516,8 +516,6 @@ fn tool_times(
         Ok(call)
     };
     if harness == crate::opencode2::HARNESS {
-        // OpenCode 2 stores a tool's times on its item: `ran` when it started running and
-        // `completed` when it ended.
         return message["content"]
             .as_array()
             .into_iter()
@@ -526,12 +524,12 @@ fn tool_times(
             .zip(served)
             .filter(|(_, (id, _))| !id.is_empty())
             .map(|(item, (id, served))| {
-                let time = &item["time"];
+                let (started, finished) = opencode2_tool_times(item);
                 let mut call = ToolTime::new(id);
-                if let Some(start) = time["ran"].as_u64() {
+                if let Some(start) = started {
                     call = call.with_started_at(start);
                 }
-                if let Some(end) = time["completed"].as_u64() {
+                if let Some(end) = finished {
                     call = call.with_finished_at(end);
                 }
                 if let Some(why) = opencode2_unanswered(item) {
@@ -558,26 +556,18 @@ fn tool_times(
             })
             .collect();
     }
-    message["parts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|part| part["type"] == "tool")
-        .filter_map(|part| part["callID"].as_str().map(|id| (part, id)))
-        .map(|(part, id)| {
-            let time = &part["state"]["time"];
-            let mut call = ToolTime::new(id);
-            if let Some(start) = time["start"].as_u64() {
-                call = call.with_started_at(start);
-            }
-            if let Some(end) = time["end"].as_u64() {
-                call = call.with_finished_at(end);
-            }
-            let own = super::call_identity::key(part)
-                .map(|key| super::call_identity::Keyed::own(key.to_owned()));
-            keyed(call, &own, id)
-        })
-        .collect()
+    // No other host's message records its calls' times in a form read here.
+    Ok(Vec::new())
+}
+
+/// When OpenCode 2 started running tool item `item` and when the call ended, in Unix
+/// milliseconds, as OpenCode stored them on the item: `time.ran` and `time.completed`.
+/// Either is absent when OpenCode recorded none, as `completed` is while the call runs.
+/// `session.read`'s tool times, display rows and the live tool events of a stored call all
+/// take a call's times from here, so they always agree.
+pub(super) fn opencode2_tool_times(item: &Value) -> (Option<u64>, Option<u64>) {
+    let time = &item["time"];
+    (time["ran"].as_u64(), time["completed"].as_u64())
 }
 
 /// Why an OpenCode 2 tool call ended without its provider answering it, when the error
@@ -602,7 +592,10 @@ pub(super) fn opencode2_unanswered(item: &Value) -> Option<&'static str> {
 
 /// What [`Runner::beside`] finds to serve beside an entry.
 #[derive(Default)]
-struct Beside {
+pub(super) struct Beside {
+    /// The role apps read the entry under, when it isn't the one stored: `user` for
+    /// Claude Code's mid-turn message for a steer (`steer_rows`).
+    role: Option<&'static str>,
     completed_at: Option<u64>,
     client_message_id: Option<String>,
     sender: Option<String>,
@@ -610,8 +603,9 @@ struct Beside {
     speaks_for: Option<cortexkit_role_llm_runner::message_marks::SpeaksFor>,
     notice: bool,
     keep: bool,
-    tool_times: Vec<cortexkit_role_llm_runner::read::ToolTime>,
+    pub(super) tool_times: Vec<cortexkit_role_llm_runner::read::ToolTime>,
     notices: Vec<cortexkit_role_llm_runner::read::NoticeFact>,
+    host_parts: Vec<cortexkit_role_llm_runner::read::HostPart>,
 }
 
 pub(super) fn claude_denied(call: &crate::bridge::shim_v4::ToolCallFacts) -> bool {
@@ -662,6 +656,10 @@ pub(super) struct Entry<'a> {
     /// Each tool call's stored times, served only when the read asks for display facts.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tool_times: Vec<cortexkit_role_llm_runner::read::ToolTime>,
+    /// The parts of a user message its host wrote, served only when the read asks for
+    /// display facts and the runner's switch is on (`runner::host_parts`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub host_parts: Vec<cortexkit_role_llm_runner::read::HostPart>,
     /// When the host recorded an assistant message's finish, served only when the read
     /// asks for display facts.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1172,6 +1170,7 @@ impl Runner {
                 &row.id,
                 &row.role,
                 &message,
+                stored.run_id.as_deref(),
                 options,
             )?;
             let completed_at = options
@@ -1198,7 +1197,7 @@ impl Runner {
             serde_json::to_string(&Entry {
                 ordinal: index as u64,
                 mid: &row.id,
-                role: &row.role,
+                role: beside.role.unwrap_or(&row.role),
                 time: &row.time,
                 written_at: stored.written_at,
                 delivered_as,
@@ -1221,6 +1220,7 @@ impl Runner {
                 keep: beside.keep,
                 notices: beside.notices,
                 tool_times: beside.tool_times,
+                host_parts: beside.host_parts,
                 completed_at: completed_at.or(beside.completed_at),
                 created_at,
                 message: exposed.as_deref().unwrap_or(&row.raw),
@@ -1591,12 +1591,13 @@ impl Runner {
         }
     }
 
-    /// The facts a read serves beside the entry at `ordinal` (message `mid`, of `role`),
-    /// never inside it, as `options` asks. Each is read from what the runner keeps apart
-    /// from the stored message: the send that wrote it, the call dispatch records, the
-    /// ride records naming it and, for a Pi reply, the result entries Pi stored after it.
+    /// The facts a read serves beside the entry at `ordinal` (message `mid`, of `role`,
+    /// written by run `run_id`), never inside it, as `options` asks. Each is read from what
+    /// the runner keeps apart from the stored message: the send that wrote it, the call
+    /// dispatch records, the ride records naming it and, for a Pi reply, the result
+    /// entries Pi stored after it.
     #[allow(clippy::too_many_arguments)]
-    fn beside(
+    pub(super) fn beside(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -1604,13 +1605,25 @@ impl Runner {
         mid: &str,
         role: &str,
         message: &Value,
+        run_id: Option<&str>,
         options: ReadOptions,
     ) -> Result<Beside, Refusal> {
         let mut beside = Beside::default();
-        if (options.display_facts || options.senders || options.marks) && role == "user" {
-            let facts = self
-                .store
-                .snapshot(session_ref, |tx| tx.message_send_facts(mid))?;
+        // Claude Code's mid-turn message for a steer reads as its sender's own message
+        // (`steer_rows`): a user entry with that send's facts.
+        let steer = self.steer_row(session_ref, session, role, mid, message)?;
+        if steer.is_some() {
+            beside.role = Some("user");
+        }
+        if (options.display_facts || options.senders || options.marks)
+            && (role == "user" || steer.is_some())
+        {
+            let facts = match steer {
+                Some(steer) => steer.facts,
+                None => self
+                    .store
+                    .snapshot(session_ref, |tx| tx.message_send_facts(mid))?,
+            };
             if options.display_facts {
                 beside.client_message_id = facts.client_message_id;
             }
@@ -1625,34 +1638,56 @@ impl Runner {
         if !options.display_facts {
             return Ok(beside);
         }
+        beside.host_parts = self.host_parts_of(session_ref, session, mid, role)?;
         if session.harness == crate::claude_code::HARNESS {
             let facts = self.claude_display_facts(session_ref, mid)?;
+            let unanswered = self.claude_unanswered(session_ref, mid, &facts)?;
             beside.completed_at = facts.completed_at_ms;
+            let keys = super::call_identity::CallKeys::of(session);
             beside.tool_times = facts
                 .tool_calls
                 .iter()
                 .filter(|call| call.started_at_ms.is_some())
                 .map(|call| {
-                    let key = format!("{mid}/{}", call.call_id);
+                    let own = format!("{mid}/{}", call.call_id);
+                    // A call a moved session imported is served under the key its previous
+                    // runner gave it, naming that runner as its carrier.
+                    let keyed = if session.imported_calls.is_empty() {
+                        super::call_identity::Keyed::own(own.clone())
+                    } else {
+                        self.store.snapshot(session_ref, |tx| {
+                            keys.claude_code(
+                                &super::call_identity::index_of(tx),
+                                mid,
+                                &call.call_id,
+                            )
+                        })?
+                    };
                     let mut time = cortexkit_role_llm_runner::read::ToolTime::new(&call.call_id);
-                    if let Some(pin) = self.claude_call_pin(session_ref, &key)? {
+                    let pin = match self.claude_call_pin(session_ref, &keyed.key)? {
+                        None if keyed.key != own => self.claude_call_pin(session_ref, &own)?,
+                        pin => pin,
+                    };
+                    if let Some(pin) = pin {
                         time = time.with_schema_pin(pin);
                     }
-                    time = time.with_call_key(key);
+                    if let Some(carrier) = &keyed.carrier {
+                        time = time.with_call_carrier(carrier);
+                    }
+                    time = time.with_call_key(keyed.key);
                     if let Some(at) = call.started_at_ms {
                         time = time.with_started_at(at);
                     }
                     if let Some(at) = call.finished_at_ms {
                         time = time.with_finished_at(at);
                     }
-                    if claude_denied(call) {
-                        time = time.with_unanswered(
-                            cortexkit_role_llm_runner::live::tool_outcomes::DENIED,
-                        );
+                    if let Some(why) = unanswered.get(&call.call_id) {
+                        time = time.with_unanswered(*why);
                     }
                     Ok(time)
                 })
                 .collect::<Result<_, Refusal>>()?;
+            self.mark_stopped(session_ref, run_id, &mut beside.tool_times)?;
             if super::declares_group(&session.harness, groups::NOTICES) {
                 beside.notices = self.notices_on(session_ref, session, ordinal, message)?;
             }
@@ -1687,10 +1722,41 @@ impl Runner {
             },
             &answers,
         )?;
+        if session.harness == crate::opencode2::HARNESS {
+            self.mark_stopped(session_ref, run_id, &mut beside.tool_times)?;
+        }
         if super::declares_group(&session.harness, groups::NOTICES) {
             beside.notices = self.notices_on(session_ref, session, ordinal, message)?;
         }
         Ok(beside)
+    }
+
+    /// Mark each of `times` whose call a caller's stop of run `run` cut off before its
+    /// provider answered it `unanswered: cancelled`
+    /// ([`super::call_records::unanswered_by_stop`]). A time already naming why its call
+    /// went unanswered keeps that.
+    fn mark_stopped(
+        &self,
+        session_ref: &str,
+        run: Option<&str>,
+        times: &mut [cortexkit_role_llm_runner::read::ToolTime],
+    ) -> Result<(), Refusal> {
+        if run.is_none() || times.is_empty() {
+            return Ok(());
+        }
+        self.store.snapshot(session_ref, |tx| {
+            for time in times.iter_mut().filter(|time| time.unanswered.is_none()) {
+                if let Some(key) = time.call_key.as_deref() {
+                    if super::call_records::unanswered_by_stop(tx, key, run)? {
+                        time.unanswered = Some(
+                            cortexkit_role_llm_runner::live::tool_outcomes::CANCELLED.to_owned(),
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 
     /// Read row-only facts through the persisted content locator, even without a host.
@@ -1707,6 +1773,51 @@ impl Runner {
                     .map_err(rusqlite::Error::InvalidParameterName)
             })
             .map_err(Into::into)
+    }
+
+    /// Why each call of Claude Code answer `mid` that `facts` name ended with no tool
+    /// answering it, by call id, from what Claude Code stored for the call: `denied` when
+    /// its permission was refused, else the gate's own refusal its stored result holds
+    /// ([`super::tool_calls::gate_refusal`]): `not_executed` for the call the run's last
+    /// allowed step made, `denied` for a tool the plan doesn't name. These are the marks an
+    /// OpenCode 2 call carries for the same cases ([`opencode2_unanswered`]). A call that
+    /// ran, or has no result yet, is absent.
+    pub(super) fn claude_unanswered(
+        &self,
+        session_ref: &str,
+        mid: &str,
+        facts: &crate::bridge::shim_v4::StepFacts,
+    ) -> Result<BTreeMap<String, &'static str>, Refusal> {
+        let mut unanswered = BTreeMap::new();
+        let mut asked = Vec::new();
+        for call in facts
+            .tool_calls
+            .iter()
+            .filter(|call| call.started_at_ms.is_some())
+        {
+            if claude_denied(call) {
+                unanswered.insert(
+                    call.call_id.clone(),
+                    cortexkit_role_llm_runner::live::tool_outcomes::DENIED,
+                );
+            } else {
+                asked.push(call.call_id.as_str());
+            }
+        }
+        if asked.is_empty() {
+            return Ok(unanswered);
+        }
+        let results = self.store.snapshot(session_ref, |tx| {
+            tx.content_reader()?
+                .call_results(mid, &asked)
+                .map_err(rusqlite::Error::InvalidParameterName)
+        })?;
+        for (call, result) in &results {
+            if let Some(why) = super::tool_calls::gate_refusal(result) {
+                unanswered.insert(call.clone(), why);
+            }
+        }
+        Ok(unanswered)
     }
 
     /// One descriptors-mode page entry, from the entry's envelope columns and its
@@ -1733,10 +1844,19 @@ impl Runner {
         };
         let found = self.stored_description(session_ref, session, stored, true)?;
         let base = &found.described.base;
-        let mid = base["id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| unreadable("message_id_missing"))?;
+        // A profile whose bodies name no id of their own (an `anthropic-messages` body is a
+        // bare Messages API message) takes the entry's id from the index, as every other
+        // read path does; any other profile's body names its own.
+        let ids_from_index = super::store::entry_codec::for_session(session)
+            .map_err(|_| unreadable("unsupported_serializer_profile"))?
+            .ids_from_index();
+        let mid = if ids_from_index {
+            Some(stored.mid.as_str())
+        } else {
+            base["id"].as_str()
+        }
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| unreadable("message_id_missing"))?;
         let run = match &found.run_id {
             Some(run_id) => Some(RunAttribution {
                 run_id: run_id.clone(),
@@ -1758,7 +1878,8 @@ impl Runner {
                 crate::runner::store::entry_codec::opencode2::model_role(base)
             }
             crate::claude_code::HARNESS => base["role"].as_str(),
-            _ => base["info"]["role"].as_str(),
+            // Only these hosts' sessions have an entry codec, which this read needed.
+            _ => None,
         }
         .unwrap_or_default();
         let rich_ui = entry_stamp(found.run_id.as_ref(), role)?;
@@ -1771,19 +1892,18 @@ impl Runner {
             mid,
             role,
             base,
+            found.run_id.as_deref(),
             options,
         )?;
-        // OpenCode 1 keeps a message's time under `info`, OpenCode 2 at the top level; a
-        // Pi entry's is the time Pi wrote it, from its own `timestamp`. A Messages API
-        // message has none.
+        // OpenCode 2 keeps a message's time at the top level; a Pi entry's is the time Pi
+        // wrote it, from its own `timestamp`. A Messages API message has none.
         let pi_time = (session.harness == "pi").then(|| {
             pi_entry_time(base).map_or(Value::Null, |created| json!({"created": created}))
         });
         let time = match session.harness.as_str() {
             "pi" => pi_time.as_ref().unwrap_or(&Value::Null),
             crate::opencode2::HARNESS => &base["time"],
-            crate::claude_code::HARNESS => &Value::Null,
-            _ => &base["info"]["time"],
+            _ => &Value::Null,
         };
         let completed_at = display_facts
             .then(|| completed_at(&session.harness, base, role, time))
@@ -1794,7 +1914,7 @@ impl Runner {
         let mut entry = Entry {
             ordinal: found.ordinal,
             mid,
-            role,
+            role: beside.role.unwrap_or(role),
             time,
             written_at: found.written_at,
             delivered_as,
@@ -1816,6 +1936,7 @@ impl Runner {
             keep: beside.keep,
             notices: beside.notices,
             tool_times: beside.tool_times,
+            host_parts: beside.host_parts,
             completed_at: completed_at.or(beside.completed_at),
             created_at,
             message: &placeholder,
@@ -1980,7 +2101,7 @@ impl Runner {
         if let Some(usage) = self.store.snapshot(&session_ref, |tx| tx.session_usage())? {
             meta = meta.with_usage(usage);
         }
-        if let Some(model) = self.head_model(&session_ref, &session).await? {
+        if let Some(model) = self.head_model(&session)? {
             meta = meta.with_model(model);
         }
         let declared = self
@@ -2000,14 +2121,10 @@ impl Runner {
 
     /// The model the session's next turn uses (`session.head.model`). On a harness with
     /// head selection, the session's selection, once a plan or the host recorded one: a
-    /// send that names no model runs under it. Otherwise the provider and model the
-    /// newest user message names when it names both, since the person may switch models
-    /// in their own client, and otherwise the model the session froze. Read from that one
-    /// stored row, never from history, with no store connection held while the harness
-    /// serves it.
-    async fn head_model(
+    /// send that names no model runs under it. Otherwise the model the session froze. (A
+    /// user message naming its own model was OpenCode 1's; no host's stored row names one.)
+    fn head_model(
         &self,
-        session_ref: &str,
         session: &SessionRecord,
     ) -> Result<Option<cortexkit_role_llm_runner::read::HeadModel>, Refusal> {
         use cortexkit_role_llm_runner::read::HeadModel;
@@ -2018,36 +2135,12 @@ impl Runner {
                 None => head,
             }));
         }
-        let newest = self
-            .store
-            .entry_later(session_ref, false, |tx| {
-                tx.newest_user_index(&session.lineage)
-            })
-            .await?
-            .map(|entry| entry.raw);
         let text = |value: &Value| {
             value
                 .as_str()
                 .filter(|text| !text.is_empty())
                 .map(str::to_owned)
         };
-        if let Some(raw) = newest {
-            let message: Value = serde_json::from_str(&raw)
-                .map_err(|_| Refusal::transient("stored message unreadable"))?;
-            let info = &message["info"];
-            if let (Some(provider), Some(model)) = (
-                text(&info["model"]["providerID"]),
-                text(&info["model"]["modelID"]),
-            ) {
-                let mut head = HeadModel::new(provider, model);
-                if let Some(variant) =
-                    text(&info["variant"]).or_else(|| text(&info["model"]["variant"]))
-                {
-                    head = head.with_variant(variant);
-                }
-                return Ok(Some(head));
-            }
-        }
         let frozen = session.frozen.get("model").unwrap_or(&Value::Null);
         Ok(match (text(&frozen["provider"]), text(&frozen["model"])) {
             (Some(provider), Some(model)) => {
@@ -2550,18 +2643,29 @@ mod loop_tests {
         assert_eq!(newer.provider_code, "provider.something-new");
     }
 
+    /// An OpenCode 2 row as `parse_rows` reads it, answering user row `parent` (the caller
+    /// that knows the run's newest user row sets that, as an OpenCode 2 row names none).
+    fn answer(value: &Value, parent: &str) -> Row {
+        let mut rows = parse_rows(vec![RawValue::from_string(value.to_string()).unwrap()]);
+        let mut row = rows.remove(0);
+        row.parent = Some(parent.to_owned());
+        row
+    }
+
     #[test]
     fn stop_and_length_finish_only_without_a_local_tool_continuation() {
         for finish in ["stop", "length"] {
             for provider_executed in [false, true] {
-                let row = json!({"info":{"id":"finished-tool","role":"assistant","parentID":"latest-user","finish":finish,"time":{"created":1,"completed":2}},"parts":[{"type":"tool","callID":"tool","tool":"read","metadata":{"providerExecuted":provider_executed},"state":{"status":"completed","input":{},"output":"done"}}]});
-                let rows = parse_rows(vec![RawValue::from_string(row.to_string()).unwrap()]);
+                let row = json!({"id":"finished-tool","type":"assistant","finish":finish,
+                    "time":{"created":1,"completed":2},
+                    "content":[{"type":"tool","id":"tool","name":"read","executed":provider_executed,
+                        "state":{"status":"completed","input":{},"content":[]}}]});
+                let row = answer(&row, "latest-user");
                 let expected = provider_executed.then(|| "completed".to_owned());
                 assert_eq!(
-                    outcome(&rows.iter().collect::<Vec<_>>(), false, Some("latest-user"))
-                        .map(|(state, _)| state),
+                    outcome(&[&row], false, Some("latest-user")).map(|(state, _)| state),
                     expected,
-                    "{finish}, providerExecuted={provider_executed}"
+                    "{finish}, provider executed: {provider_executed}"
                 );
             }
         }
@@ -2569,11 +2673,9 @@ mod loop_tests {
 
     #[test]
     fn loop_finish_matches_the_pinned_opencode_break_conditions() {
-        let mut value = json!({"info":{"id":"answer","role":"assistant","parentID":"user","finish":"stop","time":{"created":1,"completed":2}},"parts":[]});
-        let finishes = |value: &Value, latest| {
-            let rows = parse_rows(vec![RawValue::from_string(value.to_string()).unwrap()]);
-            loop_finished(&rows[0], latest)
-        };
+        let mut value = json!({"id":"answer","type":"assistant","finish":"stop",
+            "time":{"created":1,"completed":2},"content":[]});
+        let finishes = |value: &Value, latest| loop_finished(&answer(value, "user"), latest);
         for (finish, expected) in [
             (json!("stop"), true),
             (json!("length"), true),
@@ -2583,27 +2685,22 @@ mod loop_tests {
             (Value::Null, false),
             (json!(""), false),
         ] {
-            value["info"]["finish"] = finish;
+            value["finish"] = finish;
             assert_eq!(finishes(&value, Some("user")), expected, "{value}");
         }
-        value["info"]["finish"] = json!("stop");
+        value["finish"] = json!("stop");
         assert!(!finishes(&value, Some("newer-user")));
         assert!(!finishes(&value, None));
-        value["parts"] =
-            json!([{"type":"tool","state":{"status":"error"},"metadata":{"interrupted":true}}]);
-        assert!(
-            finishes(&value, Some("user")),
-            "an orphaned interrupted tool needs no continuation"
-        );
-        value["parts"][0]["metadata"]["interrupted"] = json!(false);
-        assert!(!finishes(&value, Some("user")));
-        value["parts"][0]["metadata"]["interrupted"] = json!(true);
-        value["parts"][0]["state"]["status"] = json!("completed");
+        value["content"] = json!([{"type":"tool","id":"call","name":"read",
+            "state":{"status":"completed","input":{},"content":[]}}]);
         assert!(
             !finishes(&value, Some("user")),
-            "only interrupted error parts are orphaned"
+            "a call the host runs needs another step"
         );
-        value["parts"][0]["metadata"]["providerExecuted"] = json!(true);
-        assert!(finishes(&value, Some("user")));
+        value["content"][0]["executed"] = json!(true);
+        assert!(
+            finishes(&value, Some("user")),
+            "a call the provider ran needs no further step"
+        );
     }
 }

@@ -17,11 +17,6 @@ struct Activity {
     version: u64,
     entries: u64,
     idle_since: Option<u64>,
-    /// A dead step was retired with the host idle, and the host hasn't been busy since:
-    /// its loop for the open run is over, so the run's stall is due now, not after the
-    /// idle backstop's wait. Messages the module takes in afterwards (catching up on what
-    /// the host stored before the step died) don't revive the loop; only a busy host does.
-    dead_step: bool,
 }
 
 impl Lifecycle {
@@ -176,6 +171,7 @@ impl Runner {
                         no_tools: false,
                         submit: None,
                         agent: None,
+                        host_text_rules: None,
                     },
                     host: Some(thalamus_harness::contract::SessionHandle {
                         id: thalamus_harness::contract::SessionId(request.session_id.clone()),
@@ -313,26 +309,11 @@ impl Runner {
         }
         if state != host::HostState::Idle {
             activity.idle_since = None;
-            if state == host::HostState::Busy {
-                activity.dead_step = false;
-            }
             return None;
         }
         let since = *activity.idle_since.get_or_insert(now);
         let stall_ms = now.saturating_sub(since.max(activity.event_at).max(session.last_activity));
-        (activity.dead_step || stall_ms >= self.lifecycle.run_idle_ms).then_some(stall_ms)
-    }
-
-    /// A dead step was retired on an idle host: a still-open run will get no further step
-    /// from it, so the next stall check ends that run without the idle backstop's wait,
-    /// unless the host has been busy since.
-    pub(super) fn dead_step_retired(&self, reference: &str) {
-        let mut sessions = self
-            .lifecycle
-            .sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        sessions.entry(reference.into()).or_default().dead_step = true;
+        (stall_ms >= self.lifecycle.run_idle_ms).then_some(stall_ms)
     }
 
     pub(super) fn forget_host_activity(&self, reference: &str) {
@@ -341,61 +322,6 @@ impl Runner {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(reference);
-    }
-
-    /// Late proof attempts are diagnostics, never a rewrite of a terminal answer.
-    /// A send has no general terminal timestamp, so its lateness is unknown unless
-    /// its run ended or its recorded expiry supplies that timestamp.
-    /// Returns true when the proof must be ignored.
-    pub(super) fn late_landing_proof(
-        &self,
-        tx: &store::Tx<'_>,
-        reference: &str,
-        send: &SendRecord,
-        owner: &str,
-        now: u64,
-    ) -> rusqlite::Result<bool> {
-        let run: Option<RunRecord> = tx.run_state(owner)?;
-        // A proof can name a different run, but delayed evidence must not move
-        // work out of the send's already-ended run.
-        let bound: Option<RunRecord> = if !send.run_id.is_empty() && send.run_id != owner {
-            tx.run_state(&send.run_id)?
-        } else {
-            None
-        };
-        let ended = bound
-            .as_ref()
-            .filter(|run| run.terminal())
-            .or_else(|| run.as_ref().filter(|run| run.terminal()));
-        let send_ended = send.state != SendState::Accepted
-            || send.delivered.as_ref().is_some_and(|delivered| {
-                delivered.is_delivered()
-                    || (delivered.r#as == "unknown" && send.reconcile_deadline_ms.is_none())
-            });
-        if !send_ended && ended.is_none() {
-            return Ok(false);
-        }
-        let ended_at = ended.and_then(|run| run.ended_at).or_else(|| {
-            if send.state == SendState::Expired {
-                send.ordered.as_ref().and_then(|order| order.expires_at_ms)
-            } else {
-                None
-            }
-        });
-        let late_ms = ended_at.map(|at| now.saturating_sub(at));
-        self.late_landing_proofs
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let owner = ended.map_or(owner, |run| run.run_id.as_str());
-        if let Some(late_ms) = late_ms {
-            tracing::warn!(target: "runner", reason = "late_landing_proof_for_ended_run",
-                session = reference, run = owner, send_id = %send.send_id,
-                late_ms = late_ms, late_ms_known = true, "late landing proof ignored");
-        } else {
-            tracing::warn!(target: "runner", reason = "late_landing_proof_for_ended_run",
-                session = reference, run = owner, send_id = %send.send_id,
-                late_ms_known = false, "late landing proof ignored");
-        }
-        Ok(true)
     }
 
     /// Acquire the mutation lock so first-need crash reconciliation uses the same
@@ -425,8 +351,7 @@ impl Runner {
                 return Ok(None);
             };
             if !current.parked || current.ended_reason.is_some() {
-                self.finish_parked_recovery(reference, &mut current, guard)
-                    .await?;
+                self.finish_parked_recovery(reference, &mut current)?;
                 return Ok(Some(current));
             }
             if current.lineage_no != previous.lineage_no
@@ -454,8 +379,7 @@ impl Runner {
                 .ok_or_else(|| Refusal::transient("session vanished while its host resumed"))?
                 .0;
         }
-        self.finish_parked_recovery(reference, &mut session, guard)
-            .await?;
+        self.finish_parked_recovery(reference, &mut session)?;
         self.host_activity(reference);
         Ok(Some(session))
     }
@@ -498,8 +422,7 @@ impl Runner {
                 .ok_or_else(|| Refusal::transient("session vanished while its host resumed"))?
                 .0;
         }
-        self.finish_parked_recovery(reference, &mut session, guard)
-            .await?;
+        self.finish_parked_recovery(reference, &mut session)?;
         self.host_activity(reference);
         Ok(Some(session))
     }
@@ -561,14 +484,12 @@ impl Runner {
         Ok(())
     }
 
-    pub(super) async fn finish_parked_recovery(
+    pub(super) fn finish_parked_recovery(
         &self,
         reference: &str,
         session: &mut SessionRecord,
-        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<(), Error> {
         if session.parked_recovery && !session.parked && session.ended_reason.is_none() {
-            self.seal_cut(reference, session, guard).await?;
             *session = self
                 .store
                 .write(reference, |tx| tx.clear_parked_recovery())?
@@ -585,9 +506,6 @@ impl Runner {
                 return Ok(false);
             }
             self.store.snapshot(reference, |tx| {
-                let no_entries = |value: &Value| {
-                    value.is_null() || value.as_object().is_some_and(|entries| entries.is_empty())
-                };
                 let (_, transport) = tx.transport()?;
                 let runs: Vec<super::read::RunMeta> = tx.run_summaries()?;
                 let restored = tx
@@ -616,7 +534,6 @@ impl Runner {
                     && !tx.sources_in_flight()?
                     && tx.pending_call_mids()?.is_empty()
                     && tx.prepared_cut::<Value>()?.is_none()
-                    && no_entries(&transport["native_pending"])
                     && transport["cut_ready"] != true)
             })
         };
@@ -774,7 +691,6 @@ impl Runner {
         let pending = self.store.snapshot(reference, |tx| {
             let runs: Vec<RunRecord> = tx.live_runs()?;
             let sends: Vec<SendRecord> = tx.live_sends()?;
-            let (_, transport) = tx.transport()?;
             Ok(runs
                 .iter()
                 .any(|run| run.lineage == session.lineage && !run.terminal())
@@ -784,9 +700,6 @@ impl Runner {
                         && (send.delivered.as_ref().is_none_or(|d| d.r#as == "pending")
                             || send.reconcile_deadline_ms.is_some())
                 })
-                || transport["native_pending"]
-                    .as_object()
-                    .is_some_and(|m| !m.is_empty())
                 || tx.commands_pending()?)
         })?;
         if !pending

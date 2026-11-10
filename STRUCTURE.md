@@ -46,6 +46,7 @@ Inside `crates/thalamus-harness-module/src/`:
 | `head_tools.rs`, `native_tools.rs`, `native_tools/` | Plan tool catalogs and calls through tool providers. |
 | `routing.rs`, `routing/` | The routing relay for account choices. |
 | `session_events.rs`, `session_events/` | Session-event publication and `events_get`. |
+| `agent_streams.rs`, `agent_streams/` | Per-agent chat history streams to Engram's session-door: the frame format, the OpenCode 2 record and Pi/Claude Code file producers, the durable cursor, pacing, and the `agent_streams.restore` operation. |
 | `high_water.rs`, `removals.rs`, `restore_install.rs`, `engram_catalog.rs` | Restore detection, the removals journal, `restore-install` and the backup catalog. |
 | `moved_view.rs`, `session_rows.rs`, `move_sessions.rs` | Offline commands that help move a session onto the runner; `move-sessions` copies sessions another runner hosted into this module's store. |
 | `claude_code.rs`, `claude_code/` | The Claude Code host: one process per session, the session-file reader, the loopback gateway, the MCP tool server, tool names, and the roots file Astrocyte reads. |

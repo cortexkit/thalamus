@@ -53,9 +53,3 @@ pub(crate) fn parts(row: &Value) -> Result<Vec<(String, Value)>, String> {
         })
         .collect())
 }
-
-/// Whether a stored row is a Pi journal entry rather than an OpenCode message: Pi rows
-/// carry a top-level `type` and no `info`.
-pub(crate) fn is_row(value: &Value) -> bool {
-    value.get("info").is_none() && value["type"].is_string()
-}

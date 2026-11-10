@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import type { StoredRow } from "../host.ts";
-import { RENDER_EPOCH_ERROR_RESULTS, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withRides } from "../render.ts";
+import { RENDER_EPOCH_ERROR_RESULTS, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutParts, withRides } from "../render.ts";
 import type { Message, Part, ResultValue } from "../render.ts";
 import { load } from "../vendor/compaction-view/index.mjs";
 import type { HostPlan, PlanItem, PlanPart, Ride } from "../wire.ts";
@@ -54,6 +54,25 @@ test("each request message is traced to its row and parts", () => {
     ["a1", ["3"]],
     ["u2", ["text"]],
   ]);
+});
+
+test("a signed floor's drop takes only the named parts out of OpenCode's own messages", () => {
+  // The reasoning item of a1 (part "0") is signed reasoning the floor retired.
+  const out = withoutParts(messages, rows, { a1: ["0"] });
+  assert.equal(out.length, messages.length);
+  assert.deepEqual(out[1]!.content, (messages[1]!.content as readonly Part[]).slice(1));
+  // Every other message is OpenCode's own object, unchanged.
+  for (const index of [0, 2, 3]) assert.equal(out[index], messages[index]);
+  // No drop, or one naming nothing the request carries: the messages as built.
+  assert.equal(withoutParts(messages, rows, undefined), messages);
+  assert.equal(withoutParts(messages, rows, {}), messages);
+  assert.deepEqual(withoutParts(messages, rows, { gone: ["0"] }), messages);
+  // A message left with no part isn't sent at all.
+  const only = fake<StoredRow[]>([{ id: "a9", type: "assistant", content: [{ type: "reasoning", text: "alone" }] }]);
+  const alone = fake<Message[]>([
+    { id: "a9", role: "assistant", content: [{ type: "reasoning", text: "alone", providerMetadata: { anthropic: { signature: "s" } } }] },
+  ]);
+  assert.deepEqual(withoutParts(alone, only, { a9: ["0"] }), []);
 });
 
 test("the plan's inserts, drops, replaces and numbers are applied to OpenCode's own messages", () => {

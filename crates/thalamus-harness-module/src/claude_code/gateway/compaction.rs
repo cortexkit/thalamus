@@ -1,0 +1,412 @@
+//! A main-thread request of a session whose plan names a compaction provider, rendered
+//! from the session's compaction view, as
+//! `.cortexkit/internal-docs/designs/claude-code-compaction.md` (section 2) lays out.
+//!
+//! For each such request the gateway:
+//! 1. takes Claude Code's compaction marker out of the request's first message, when it
+//!    starts with one, and puts back the messages Claude Code dropped at the marker that
+//!    the view still renders ([`taken_marker`], [`super::GatewaySessions::marker_messages`]).
+//!    So the messages after a marker are exactly what they would have been without one;
+//! 2. finds the entry each message is, by Claude Code's content hash of it, waiting up to
+//!    [`super::NEWEST_WAIT`] for the session file to hold the newest ones; a message still
+//!    unknown refuses the step, so a request is never sent unrendered;
+//! 3. asks the session for the step's render plan, and renders it over the messages
+//!    (`anthropic.rs`), with the plan notes and turn notes the request lists;
+//! 4. puts its own cache markers on the messages: one at the end of the view's settled
+//!    part, one on the newest message. The `system` and `tools` markers stay as Claude Code
+//!    wrote them, and so does the billing header, the first `system` block.
+//!
+//! A step the gateway can't render is refused with [`super::COMPACTION_UNAVAILABLE`], and
+//! one the runner refused with the runner's code.
+
+use super::anthropic::{self, Message};
+use super::render::Rendering;
+use super::request;
+use super::scan::{self, Edits, Malformed, Span};
+use super::{
+    GatewaySessions, HostedSession, KnownMessage, WrittenMarker, COMPACTION_UNAVAILABLE,
+    NEWEST_WAIT,
+};
+use crate::claude_code::journal::message_hash;
+use std::time::{Duration, Instant};
+
+/// The record Claude Code 2.1.318 merges after a compaction marker, first: the caveat
+/// Claude Code writes before a command's own records, as its session file holds it
+/// (`.cortexkit/internal-docs/investigations/claude-code-2.1.318-compaction.md`,
+/// section 3).
+pub(super) const CAVEAT_RECORD: &str = "<local-command-caveat>The command below was run directly in Claude Code, not sent to you as a request, and its output goes straight to the user. It's recorded here as context for later messages.</local-command-caveat>";
+
+/// The record Claude Code 2.1.318 merges third: the compaction command's output. The space
+/// after `Compacted` is Claude Code's own.
+pub(super) const COMPACTED_RECORD: &str = "<local-command-stdout>Compacted </local-command-stdout>";
+
+/// How a marker's text starts.
+const MARKER_START: &str = "<thalamus-marker ";
+
+/// How often the session's history is asked again for a message it doesn't hold yet.
+const POLL: Duration = Duration::from_millis(20);
+
+/// The marker the runner asks for, as its text: `<thalamus-marker id="<id>" checkpoint="<n>"/>`.
+pub(super) fn marker_text(marker: &WrittenMarker) -> String {
+    format!(
+        "<thalamus-marker id=\"{}\" checkpoint=\"{}\"/>",
+        marker.id, marker.checkpoint
+    )
+}
+
+/// The marker `text` is, exactly; `None` for any other text.
+fn parse_marker(text: &str) -> Option<WrittenMarker> {
+    let rest = text.strip_prefix("<thalamus-marker id=\"")?;
+    let (id, rest) = rest.split_once('"')?;
+    let digits = rest.strip_prefix(" checkpoint=\"")?.strip_suffix("\"/>")?;
+    if id.is_empty() || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let marker = WrittenMarker {
+        id: id.to_owned(),
+        checkpoint: digits.parse().ok()?,
+    };
+    // A checkpoint written with leading zeros is another text than the runner's.
+    (marker_text(&marker) == text).then_some(marker)
+}
+
+/// The record Claude Code 2.1.318 merges second after `marker`: the compaction command's
+/// own line, its arguments being the marker.
+pub(super) fn command_record(marker: &str) -> String {
+    format!(
+        "<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args>{marker}</command-args>"
+    )
+}
+
+/// A compaction step refused: the code its run ends with, and why.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Refused {
+    pub code: String,
+    pub why: String,
+}
+
+/// The messages of a request rendered from the session's compaction view.
+#[derive(Debug)]
+pub(super) struct Compacted {
+    /// The request with its tools and messages as the model sees them, and the
+    /// continuations a run's output cap held and Claude Code's image notes out on a session
+    /// that takes them out ([`HostedSession::continuations_out`],
+    /// [`HostedSession::image_notes`]): what the plan text and output cap are then rendered
+    /// into.
+    pub body: Vec<u8>,
+    /// The `after` of every plan note whose message the request doesn't carry.
+    pub missing: Vec<String>,
+    /// The call key of every turn note whose call's result the request doesn't carry.
+    pub unplaced: Vec<String>,
+}
+
+/// A marker taken out of a request's first message.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Taken {
+    pub marker: WrittenMarker,
+    /// The first message without the marker and the records merged after it; `None` when
+    /// nothing else was in it.
+    pub rest: Option<Vec<u8>>,
+}
+
+/// The marker at the head of `first`, a request's first message as Claude Code sent it,
+/// taken out with the three records Claude Code merges after it: its caveat, the command's
+/// line and its output, each matched exactly. Claude Code merges consecutive user messages
+/// by adding a line feed to a text followed by another text, so the marker and the first
+/// two records end in one, and the output does when the next prompt starts with text.
+/// `Ok(None)` when the message doesn't start with a marker; `Err` when it does but the
+/// rest isn't that shape.
+pub(super) fn taken_marker(first: &[u8]) -> Result<Option<Taken>, String> {
+    let message = Message::parse(first.to_vec())?;
+    if message.role != "user" {
+        return Ok(None);
+    }
+    let texts: Vec<Option<String>> = message
+        .blocks
+        .iter()
+        .map(|block| {
+            anthropic::without_cache_marker(block)
+                .ok()
+                .filter(|plain| anthropic::kind(plain).as_deref() == Some("text"))
+                .filter(|plain| member_count(plain) == 2)
+                .and_then(|plain| anthropic::text(&plain))
+        })
+        .collect();
+    let Some(Some(head)) = texts.first() else {
+        return Ok(None);
+    };
+    if !head.starts_with(MARKER_START) {
+        return Ok(None);
+    }
+    let shape = |why: &str| {
+        Err(format!(
+            "the request's first message starts with a compaction marker, but {why}"
+        ))
+    };
+    let Some(marker) = head.strip_suffix('\n').and_then(parse_marker) else {
+        return shape("its first block isn't a marker the runner writes, followed by a line feed");
+    };
+    let text = marker_text(&marker);
+    let next_is_text = texts.get(4).is_some_and(Option::is_some);
+    let records = [
+        format!("{CAVEAT_RECORD}\n"),
+        format!("{}\n", command_record(&text)),
+        format!("{COMPACTED_RECORD}{}", if next_is_text { "\n" } else { "" }),
+    ];
+    for (at, record) in records.iter().enumerate() {
+        if texts.get(at + 1).and_then(Option::as_deref) != Some(record.as_str()) {
+            return shape(&format!(
+                "its block {} isn't the record Claude Code merges there",
+                at + 1
+            ));
+        }
+    }
+    let rest = message.blocks[4..].to_vec();
+    Ok(Some(Taken {
+        marker,
+        rest: (!rest.is_empty())
+            .then(|| message.with_blocks(&rest))
+            .transpose()?,
+    }))
+}
+
+/// How many members the block has.
+fn member_count(block: &[u8]) -> usize {
+    scan::root(block)
+        .ok()
+        .filter(|root| scan::is_object(block, root))
+        .and_then(|root| scan::object(block, &root).ok())
+        .map_or(0, |members| members.len())
+}
+
+fn walk(Malformed(at): Malformed) -> String {
+    format!("the request body could not be walked at byte {at}")
+}
+
+/// Where the body's `messages` array is, and its items' bytes.
+fn split(body: &[u8]) -> Result<(Span, Vec<Vec<u8>>), String> {
+    let top = scan::object(body, &scan::root(body).map_err(walk)?).map_err(walk)?;
+    let messages = scan::member(&top, "messages")
+        .filter(|messages| scan::is_array(body, &messages.value))
+        .ok_or("the request has no messages")?;
+    let items = scan::array(body, &messages.value).map_err(walk)?;
+    Ok((
+        messages.value.clone(),
+        items.into_iter().map(|item| body[item].to_vec()).collect(),
+    ))
+}
+
+/// The body with `messages` as its `messages` array, at `span`.
+fn spliced(body: &[u8], span: &Span, messages: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+    let mut array = b"[".to_vec();
+    array.extend(messages.join(&b","[..]));
+    array.push(b']');
+    let mut edits = Edits::default();
+    edits.replace(span.clone(), array);
+    edits.apply(body).map_err(walk)
+}
+
+/// Refuse the step for `why`: the run ends with [`COMPACTION_UNAVAILABLE`].
+async fn refuse(sessions: &dyn GatewaySessions, session: &str, why: String) -> Refused {
+    tracing::warn!(target: "claude_code", session, reason = %why,
+        "a model step was refused: it can't be rendered from the session's compaction view");
+    sessions
+        .compaction_refused(session, COMPACTION_UNAVAILABLE, &why)
+        .await;
+    Refused {
+        code: COMPACTION_UNAVAILABLE.to_owned(),
+        why,
+    }
+}
+
+/// What the session's history knows of each of `hashes`, asked again until it knows them
+/// all or [`NEWEST_WAIT`] has passed. `Err` names why not.
+async fn known(
+    sessions: &dyn GatewaySessions,
+    session: &str,
+    hashes: &[String],
+) -> Result<Vec<KnownMessage>, String> {
+    let started = Instant::now();
+    loop {
+        let known = sessions.known_messages(session, hashes).await?;
+        if known.len() != hashes.len() {
+            return Err("the session's history answered for another number of messages".into());
+        }
+        let unknown = known.iter().position(Option::is_none);
+        let Some(unknown) = unknown else {
+            return Ok(known.into_iter().flatten().collect());
+        };
+        if started.elapsed() >= NEWEST_WAIT {
+            return Err(format!(
+                "message {} of the request ({}) isn't in the session file after {} ms",
+                unknown + 1,
+                hashes[unknown],
+                NEWEST_WAIT.as_millis()
+            ));
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// Render the messages of `body`, a main-thread request as Claude Code sent it, from the
+/// session's compaction view, with the plan notes and turn notes `rendering` lists. `None`
+/// when the session's plan names no compaction provider after all and the request holds
+/// no marker: it is then rendered as any other.
+pub(super) async fn messages(
+    sessions: &dyn GatewaySessions,
+    hosted: &HostedSession,
+    body: &[u8],
+    rendering: &Rendering,
+) -> Result<Option<Compacted>, Refused> {
+    let session = hosted.session_ref.as_str();
+    match restored(sessions, hosted, body).await {
+        Ok(Some(ready)) => rendered(sessions, session, ready, rendering).await,
+        Ok(None) => Ok(None),
+        Err(Unrestored::Refused(refused)) => Err(refused),
+        Err(Unrestored::Why(why)) => Err(refuse(sessions, session, why).await),
+    }
+}
+
+enum Unrestored {
+    /// The runner refused the step.
+    Refused(Refused),
+    /// The gateway can't render the step, for this reason.
+    Why(String),
+}
+
+impl From<String> for Unrestored {
+    fn from(why: String) -> Self {
+        Self::Why(why)
+    }
+}
+
+/// A request ready to render: its body with the marker taken out and the tools and
+/// messages as the model sees them, its messages walked, what the history knows of each,
+/// and the plan.
+struct Ready {
+    body: Vec<u8>,
+    span: Span,
+    messages: Vec<Message>,
+    known: Vec<KnownMessage>,
+    plan: crate::neutral::plan::HostPlan,
+}
+
+async fn restored(
+    sessions: &dyn GatewaySessions,
+    hosted: &HostedSession,
+    body: &[u8],
+) -> Result<Option<Ready>, Unrestored> {
+    let session = hosted.session_ref.as_str();
+    let (span, mut sent) = split(body)?;
+    let taken = match sent.first() {
+        Some(first) => taken_marker(first)?,
+        None => None,
+    };
+    let marked = taken.is_some();
+    if let Some(taken) = taken {
+        let mut messages = sessions
+            .marker_messages(session, &taken.marker)
+            .await
+            .map_err(|why| {
+                format!(
+                    "the messages before marker {} can't be put back: {why}",
+                    taken.marker.id
+                )
+            })?;
+        messages.extend(taken.rest);
+        messages.extend(sent.drain(1..));
+        sent = messages;
+    }
+    // Each message's entry is named by Claude Code's hash of it as Claude Code sends it.
+    let hashes = sent
+        .iter()
+        .map(|message| {
+            serde_json::from_slice(message)
+                .map(|message| message_hash(&message))
+                .map_err(|_| "a message of the request is not JSON".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let known = known(sessions, session, &hashes).await?;
+    // The tools and messages as the model sees them, and on a session whose host-text
+    // rules say so, without the continuations a run's output cap held and Claude Code's
+    // image notes, as the history reads the messages.
+    let body = spliced(body, &span, &sent)?;
+    let mut body = request::to_model_names(&body)?.body;
+    if hosted.continuations_out {
+        body = request::strip_held_continuations(&body)?;
+    }
+    if let Some(notes) = &hosted.image_notes {
+        body = request::strip_image_notes(&body, notes)?;
+    }
+    let (span, items) = split(&body)?;
+    let messages = items
+        .into_iter()
+        .map(Message::parse)
+        .collect::<Result<Vec<_>, _>>()?;
+    let plan = match sessions.compaction_step(session, now_ms()).await {
+        Ok(Some(plan)) => plan,
+        Ok(None) if !marked => return Ok(None),
+        Ok(None) => {
+            return Err(Unrestored::Why(
+                "the request's first message holds a compaction marker, but the session's plan names no compaction provider"
+                    .to_owned(),
+            ))
+        }
+        Err(code) => {
+            return Err(Unrestored::Refused(Refused {
+                code,
+                why: "the session's compaction refused the step".to_owned(),
+            }))
+        }
+    };
+    Ok(Some(Ready {
+        body,
+        span,
+        messages,
+        known,
+        plan,
+    }))
+}
+
+async fn rendered(
+    sessions: &dyn GatewaySessions,
+    session: &str,
+    ready: Ready,
+    rendering: &Rendering,
+) -> Result<Option<Compacted>, Refused> {
+    let render = || -> Result<Compacted, String> {
+        let mut out = anthropic::render_anthropic(&ready.messages, &ready.known, &ready.plan)?;
+        let (missing, unplaced) =
+            anthropic::place_notes(&mut out, &rendering.notes, &rendering.sends)?;
+        // Claude Code's own marker, with whatever lifetime it asks for, else the default.
+        let marker = ready
+            .messages
+            .iter()
+            .flat_map(Message::cache_markers)
+            .next_back()
+            .unwrap_or_else(|| br#"{"type":"ephemeral"}"#.to_vec());
+        anthropic::cache_markers(&mut out, anthropic::run_start(&ready.messages), &marker)?;
+        let messages: Vec<Vec<u8>> = out.into_iter().map(|message| message.bytes).collect();
+        Ok(Compacted {
+            body: spliced(&ready.body, &ready.span, &messages)?,
+            missing,
+            unplaced,
+        })
+    };
+    match render() {
+        Ok(compacted) => Ok(Some(compacted)),
+        Err(why) => Err(refuse(sessions, session, why).await),
+    }
+}
+
+/// This machine's clock, in milliseconds since the epoch.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+#[cfg(test)]
+mod tests;

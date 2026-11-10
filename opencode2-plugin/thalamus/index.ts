@@ -27,7 +27,7 @@ import type {
 } from "./host.ts";
 import { branchMessages, differingParts, FORK_BASE_UNAVAILABLE, rebuildFromMarker, servedDigest, servedParts, servedRows } from "./fork.ts";
 import { rememberHostMedia } from "./host-media.ts";
-import { carriesRides, placePlanNotes, renderWithPlan, UNRECORDED_RENDER_EPOCH, withRides } from "./render.ts";
+import { carriesRides, placePlanNotes, renderWithPlan, UNRECORDED_RENDER_EPOCH, withoutParts, withRides } from "./render.ts";
 import type { Message } from "./render.ts";
 import { restoreRow } from "./restore.ts";
 import { installRouting, rememberCache, rememberTurnNotes, toolCallStarted } from "./routing.ts";
@@ -736,6 +736,14 @@ export function createThalamus({
         rows = [...below.rows, ...rows];
       }
       event.messages = asRequestMessages(renderWithPlan(messages, rows, surface.plan, await clean(), epoch));
+    }
+    // A session without a compaction plan leaves out the signed reasoning its signed floor
+    // retired (a changed tool set makes the model provider refuse it): the parts the
+    // rides-only plan's `drop` names, on this request and every later one.
+    const drop = surface.plan ? undefined : surface.ride_plan?.drop;
+    if (drop && Object.keys(drop).length > 0) {
+      rows ??= await ctx.session.context({ sessionID: event.sessionID });
+      event.messages = asRequestMessages(withoutParts(event.messages, rows, drop));
     }
     // The sends the module delivered with a tool result follow that result, on this
     // request and every later one, so the request's bytes never change. They come only

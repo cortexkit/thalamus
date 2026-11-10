@@ -47,8 +47,9 @@ fn just_before(cursor: &Cursor) -> Cursor {
 /// announced reply is in flight while unstored. Pi runs a reply's calls before the
 /// runner stores the reply, and holds the reply's start back until then, so a Pi reply
 /// is in flight while any of its calls runs, and its first control may be a call's
-/// start. A reply whose calls belong to a run no longer active is left from an earlier
-/// run, not a step of this one.
+/// start. A Claude Code answer is stored, and its calls started, while they run, and is in
+/// flight until the results of all of them are stored. A reply whose calls belong to a run
+/// no longer active is left from an earlier run, not a step of this one.
 fn step_in_flight(tx: &store::Tx<'_>) -> rusqlite::Result<Option<(u64, u64)>> {
     let active: Vec<String> = tx
         .live_runs::<RunRecord>()?
@@ -60,10 +61,36 @@ fn step_in_flight(tx: &store::Tx<'_>) -> rusqlite::Result<Option<(u64, u64)>> {
         return Ok(None);
     }
     let (_, state) = tx.transport()?;
-    let Some(controls) = state["canonical_controls"].as_object() else {
-        return Ok(None);
-    };
     let mut newest = None;
+    // Where an answer is stored before its calls' results, which come in a later message
+    // (`EntryCodec::answer_stored_before_its_results`), each call the answer started
+    // finishes only once the message holding its result is stored (`record_anthropic`
+    // keeps those calls until then): an answer with a call of an active run not finished
+    // yet is in flight.
+    let results_later = tx
+        .session::<SessionGlance>()?
+        .and_then(|session| store::entry_codec::for_harness(&session.harness).ok())
+        .is_some_and(|codec| codec.answer_stored_before_its_results());
+    let mut open: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let unfinished = state[ANTHROPIC_CALLS]
+        .as_object()
+        .filter(|_| results_later)
+        .into_iter()
+        .flatten();
+    for (call, recorded) in unfinished {
+        let (Some(mid), Some(run)) = (recorded["mid"].as_str(), recorded["run"].as_str()) else {
+            continue;
+        };
+        if active.iter().any(|active| active == run) {
+            open.entry(mid).or_default().push(call.clone());
+        }
+    }
+    for (mid, calls) in open {
+        newest = newest.max(tx.controls_start(mid, true, &calls)?);
+    }
+    let Some(controls) = state["canonical_controls"].as_object() else {
+        return Ok(newest);
+    };
     for (mid, recorded) in controls {
         if recorded["started"] != true {
             continue;
@@ -678,16 +705,7 @@ pub(super) struct DisplayState {
     /// the transcript cleans it: the session renders tags and does not answer its
     /// structured output as final text.
     pub(super) clean_text: bool,
-    /// Live events dropped since the intake last read these counts: ones from an older
-    /// source position, and text deltas for a part this state never saw.
-    pub(super) dropped_old: usize,
-    pub(super) dropped_unknown_part: usize,
     active: std::collections::BTreeSet<String>,
-    /// Ids of messages whose `message.updated` gave a role other than `assistant` (a
-    /// user's own message, say): their parts never stream, and `finish_display` removes
-    /// the id once the message is finished into history.
-    not_assistant: std::collections::BTreeSet<String>,
-    source: Option<(String, u64)>,
     /// The last production order given to an ordered live frame or control. It starts
     /// from the clock in microseconds, so orders keep rising across a restart.
     pub(super) order: u64,
@@ -702,11 +720,7 @@ impl Default for DisplayState {
             parts: BTreeMap::new(),
             raw: BTreeMap::new(),
             clean_text: false,
-            dropped_old: 0,
-            dropped_unknown_part: 0,
             active: Default::default(),
-            not_assistant: Default::default(),
-            source: None,
         }
     }
 }
@@ -737,95 +751,6 @@ impl DisplayState {
         self.order += 1;
         self.order
     }
-    fn observe(&mut self, event: &Value) {
-        if let (Some(id), Some(seq)) = (
-            event["_source"]["id"].as_str(),
-            event["_source"]["seq"].as_u64(),
-        ) {
-            if let Some((prior, last)) = &self.source {
-                if prior == id && (seq < *last || (seq == *last && event["_snapshot"] != true)) {
-                    self.dropped_old += 1;
-                    return;
-                }
-                // A new event source (a restarted plugin or stream) makes any live parts
-                // the old one left stale. If neither parts nor active messages are live,
-                // a source change has nothing to clear, so no reset goes out.
-                if prior != id {
-                    let live = !self.parts.is_empty() || !self.active.is_empty();
-                    self.parts.clear();
-                    self.raw.clear();
-                    self.active.clear();
-                    if live {
-                        let _ = self.sender.send(json!({"type":"display_reset"}));
-                    }
-                }
-            }
-            self.source = Some((id.to_owned(), seq));
-        }
-        let props = &event["properties"];
-        match event["type"].as_str().unwrap_or("") {
-            "message.updated" => {
-                let Some(mid) = props["info"]["id"].as_str() else {
-                    return;
-                };
-                if props["info"]["role"] != "assistant" {
-                    // The live display streams only what the model writes. A user's own
-                    // message reaches readers through the transcript, and display frames
-                    // carry no role, so its text must never stream as if the model wrote it.
-                    self.not_assistant.insert(mid.to_owned());
-                } else if props["info"]["time"]["completed"].is_null() {
-                    self.active.insert(mid.to_owned());
-                }
-            }
-            "message.part.updated" => {
-                let part = &props["part"];
-                let (Some(mid), Some(id), Some(kind), Some(text)) = (
-                    part["messageID"].as_str(),
-                    part["id"].as_str(),
-                    part["type"].as_str(),
-                    part["text"].as_str(),
-                ) else {
-                    return;
-                };
-                if !matches!(kind, "text" | "reasoning") || self.not_assistant.contains(mid) {
-                    return;
-                }
-                self.active.insert(mid.to_owned());
-                self.show(mid, id, kind, text.to_owned());
-            }
-            "message.part.delta" => {
-                let (Some(mid), Some(part), Some(delta)) = (
-                    props["messageID"].as_str(),
-                    props["partID"].as_str(),
-                    props["delta"].as_str(),
-                ) else {
-                    return;
-                };
-                if props["field"] != "text" || self.not_assistant.contains(mid) {
-                    return;
-                }
-                let key = (mid.to_owned(), part.to_owned());
-                let kind = self.parts.get(&key).and_then(|whole| {
-                    whole["type"]
-                        .as_str()?
-                        .strip_suffix("_delta")
-                        .map(str::to_owned)
-                });
-                match (kind, self.raw.get(&key)) {
-                    (Some(kind), Some(raw)) => {
-                        let raw = format!("{raw}{delta}");
-                        self.show(mid, part, &kind, raw);
-                    }
-                    _ => {
-                        self.dropped_unknown_part += 1;
-                        let _ = self.sender.send(json!({"type":"display_gap","dropped":1}));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
     /// Take one canonical display frame (`text_delta`, `reasoning_delta` or
     /// `display_reset`) from an extension that streams its own live text, as Pi's does.
     /// Deltas extend the part's text as reported; a reset drops every live part, and
@@ -913,15 +838,10 @@ impl DisplayState {
         self.raw.retain(|(message, _), _| message != mid);
     }
 
-    /// Show a live part's text as the host now reports it: readers get only what
-    /// extends the text they were shown, or a reset and the whole text when it no
-    /// longer extends it.
-    fn show(&mut self, mid: &str, id: &str, kind: &str, raw: String) {
-        self.show_as(mid, false, id, kind, raw, None);
-    }
-
-    /// `show` for a part keyed by `mid` or, when `live`, by a `live_id`; an ordered
-    /// frame carries its production order to the subscription's merge.
+    /// Show a live part's text as the host now reports it, keyed by `mid` or, when
+    /// `live`, by a `live_id`: readers get only what extends the text they were shown, or
+    /// a reset and the whole text when it no longer extends it. An ordered frame carries
+    /// its production order to the subscription's merge.
     fn show_as(
         &mut self,
         mid: &str,
@@ -1014,9 +934,15 @@ fn message_control(tx: &mut store::Tx<'_>, event: Value) {
 /// assigned and its role (runner contract `live_events`). A call OpenCode 2 left neither completed nor failed was cut off, so it
 /// finishes `interrupted`. A call whose start went out while it ran (`record_canonical`)
 /// doesn't start again, and one a run's end already finished doesn't finish again.
+/// A call that didn't complete in a run a caller stopped (`run.cancel`, `session.stop_all`
+/// or an interrupting send, all of which mark the run `cancel_requested`) finishes
+/// `cancelled`, as the contract's live outcome names a call stopped because a caller
+/// asked; OpenCode 2's own text for the stopped call says nothing the runner relies on.
+/// `owner` is the run the message belongs to, when the runner knows it.
 pub(super) fn record_stored_opencode2(
     tx: &mut store::Tx<'_>,
     message: &Value,
+    owner: Option<&str>,
     order: Option<u64>,
 ) -> rusqlite::Result<()> {
     // Its live text went out under earlier orders, so readers get it before these.
@@ -1055,9 +981,11 @@ pub(super) fn record_stored_opencode2(
         };
         let recorded = live.as_ref().map(|recorded| &recorded["tools"][call]);
         let key = super::call_identity::opencode2_key(message, item);
+        // The same times the call's tool time on `session.read` and its display row carry.
+        let (ran, completed) = super::read::opencode2_tool_times(item);
         if recorded.is_none_or(|recorded| recorded["started"] != true) {
             let mut started = json!({"type":"tool_started","mid":mid,"tool_call_id":call});
-            if let Some(at) = item["time"]["ran"].as_u64() {
+            if let Some(at) = ran {
                 started["started_at"] = json!(at);
             }
             if let Some(key) = &key {
@@ -1068,8 +996,18 @@ pub(super) fn record_stored_opencode2(
         if recorded.is_some_and(|recorded| recorded["finished"] == true) {
             continue;
         }
+        // The call's run: the one its start was kept under while it ran, else the
+        // message's own.
+        let run = recorded
+            .and_then(|recorded| recorded["run_id"].as_str())
+            .or(owner)
+            .map(|run| tx.run_state::<RunRecord>(run))
+            .transpose()?
+            .flatten();
+        let stopped = run.is_some_and(|run| run.cancel_requested || run.state == "cancelled");
         let outcome = match item["state"]["status"].as_str() {
             Some("completed") => "ok",
+            _ if stopped => "cancelled",
             Some("error") => "error",
             _ => "interrupted",
         };
@@ -1083,7 +1021,7 @@ pub(super) fn record_stored_opencode2(
             .sum();
         let mut finished = json!({"type":"tool_finished","mid":mid,"tool_call_id":call,
             "outcome":outcome,"output_bytes":output_bytes});
-        if let Some(at) = item["time"]["completed"].as_u64() {
+        if let Some(at) = completed {
             finished["finished_at"] = json!(at);
         }
         if let Some(key) = &key {
@@ -1215,16 +1153,15 @@ fn tool_sources(
 /// Record one canonical control frame (`{kind: "control", event}`) from a host extension
 /// that reports its own message and tool lifecycle, as Pi's does, or from OpenCode 2's
 /// driver, which reports a reply's start and each of its calls' start while the reply is
-/// written: the same controls `record_message` derives from OpenCode's native messages.
+/// written.
 /// Each control goes out once per message and call, however often the extension replays
 /// it after a reconnect. The extension's own run frames are dropped, since the runner
 /// starts and ends runs.
 ///
-/// This lifecycle is kept in `canonical_controls`, apart from `live_controls`, because
-/// an entry there never holds the session off a run boundary: the stored entries, not
-/// these hints, decide when a run is over. A run's end clears it, except an OpenCode 2
-/// message one of whose calls started here: that entry stays until the message is
-/// stored.
+/// This lifecycle is kept in `canonical_controls`. An entry there never holds the
+/// session off a run boundary: the stored entries, not these hints, decide when a run is
+/// over. A run's end clears it, except an OpenCode 2 message one of whose calls started
+/// here: that entry stays until the message is stored.
 ///
 /// Each control is written with `order`, its place among the live text frames, so a
 /// subscription merges the two lanes in the order the extension sent them.
@@ -1502,7 +1439,7 @@ fn canonical_live_id(event: &Value) -> Option<&str> {
 
 /// What a stored entry of a Claude Code session (an `anthropic-messages` body, `{role,
 /// content}`, which names no id, run or time) needs beside its body to have its
-/// lifecycle recorded ([`record_message`]).
+/// lifecycle recorded ([`record_anthropic`]).
 pub(super) struct AnthropicEntry<'a> {
     /// The id the entry is stored under: its provider message id, or its content hash.
     pub mid: &'a str,
@@ -1521,9 +1458,12 @@ pub(super) struct AnthropicEntry<'a> {
 const ANTHROPIC_CALLS: &str = "anthropic_calls";
 
 /// Record the lifecycle of a Claude Code entry the runner just stored, keyed by the
-/// entry's id, since its body names none. Claude Code stores an answer only once the
-/// request after it is sent, after its calls ran, so everything about the entry is known
-/// now and goes out at once, after the words its answer streamed live:
+/// entry's id, since its body names none. Claude Code runs an answer's calls before it
+/// writes the answer, and the host stores the answer as soon as it is written whole, while
+/// the calls run (`claude_code::host`): so the answer and its calls start together, and
+/// each call finishes once the message holding its result is stored, which comes after.
+/// Everything about an entry is known when it is stored, so it goes out at once, after the
+/// words its answer streamed live:
 ///
 /// - a user message holding call results first finishes the calls it answers
 ///   (`tool_finished`): what became of each call, from its record while one is kept,
@@ -1536,7 +1476,7 @@ const ANTHROPIC_CALLS: &str = "anthropic_calls";
 /// shutdown sealed, or one sealed at the next start after a crash, whose rows a later
 /// module took in), is served on reads but publishes nothing: no event of a run follows
 /// its end.
-fn record_anthropic(
+pub(super) fn record_anthropic(
     tx: &mut store::Tx<'_>,
     message: &Value,
     entry: &AnthropicEntry<'_>,
@@ -1666,234 +1606,7 @@ fn anthropic_live_outcome(
     (outcome, bytes.unwrap_or(0))
 }
 
-/// Reconstruct lifecycle controls from the same native message used by window ingest.
-/// The small pending map deduplicates hook retries until the finished entry replaces it.
-/// A Claude Code entry, whose body names no id, is recorded by the id it is stored under
-/// (`entry`, [`record_anthropic`]).
-pub(super) fn record_message(
-    tx: &mut store::Tx<'_>,
-    message: &Value,
-    finished: bool,
-    entry: Option<&AnthropicEntry<'_>>,
-) -> rusqlite::Result<()> {
-    if let Some(entry) = entry {
-        return record_anthropic(tx, message, entry);
-    }
-    let Some(mid) = message["info"]["id"].as_str() else {
-        return Ok(());
-    };
-    if tx.source_retired(mid)? {
-        return Ok(());
-    }
-    if finished && tx.message_assignment(mid)?.is_none() {
-        tx.defer_native_input(mid, message, true)?;
-    } else {
-        tx.note_pending_native(mid, message)?;
-    }
-    let (_, mut state) = tx.transport()?;
-    if !state["live_controls"].is_object() {
-        state["live_controls"] = json!({});
-    }
-    let mut recorded = state["live_controls"][mid].take();
-    if !recorded.is_object() {
-        recorded = json!({"tools":{}});
-    }
-    // The role decides whether this entry can hold the session off a run boundary.
-    if let Some(role) = message["info"]["role"].as_str() {
-        recorded["role"] = json!(role);
-    }
-    // A user message starts only once it is stored: a reader acting on its start reads
-    // its display row by `mid`, with the sender of the send that wrote it (runner
-    // contract `message_senders`). The runner names a send's message before writing it,
-    // so the stored row already has that sender. Until then the message stays in
-    // `live_controls`, and the write that stores it sends its start and finish.
-    if recorded["role"] == "user" && tx.message_assignment(mid)?.is_none() {
-        state["live_controls"][mid] = recorded;
-        tx.put_transport(&state)?;
-        return Ok(());
-    }
-    if recorded["started"] != true {
-        message_control(tx, json!({"type":"message_started","mid":mid}));
-        recorded["started"] = json!(true);
-    }
-    for part in message["parts"].as_array().into_iter().flatten() {
-        if part["type"] != "tool" {
-            continue;
-        }
-        let Some(call) = part["callID"].as_str() else {
-            continue;
-        };
-        let tool = &part["state"];
-        let status = tool["status"].as_str().unwrap_or("");
-        if status == "pending" || status.is_empty() {
-            continue;
-        }
-        let position = recorded["tools"]
-            .as_object()
-            .into_iter()
-            .flat_map(|tools| tools.values())
-            .filter_map(|tool| tool["position"].as_u64())
-            .max()
-            .map_or(0, |position| position + 1);
-        let previous = &mut recorded["tools"][call];
-        if !previous.is_object() {
-            *previous = json!({});
-        }
-        if previous["started"] != true {
-            if !finished {
-                let owner = message["info"]["parentID"]
-                    .as_str()
-                    .map(|parent| tx.mid_owner(parent))
-                    .transpose()?
-                    .flatten()
-                    .map(|(run, _)| run)
-                    .or_else(|| state["last_user_run"].as_str().map(str::to_owned))
-                    .or(tx
-                        .live_runs::<RunRecord>()?
-                        .last()
-                        .map(|run| run.run_id.clone()));
-                let Some(owner) = owner else { continue };
-                previous["run_id"] = json!(owner);
-                let position = previous["position"].as_u64().unwrap_or(position) as u32;
-                previous["position"] = json!(position);
-                let (Some(name), Some(input)) = (part["tool"].as_str(), tool.get("input")) else {
-                    continue;
-                };
-                let session = tx
-                    .session::<SessionRecord>()?
-                    .ok_or(rusqlite::Error::InvalidQuery)?;
-                let ordinal = tx.entry_catalog(&session.lineage)?.end;
-                let source = cortexkit_role_llm_runner::tool_calls::RunToolCall::new(
-                    call,
-                    name,
-                    input.clone(),
-                    "indeterminate",
-                    ordinal,
-                )
-                .with_position(position);
-                let mut source = source;
-                source.call_key = super::call_identity::key(part).map(str::to_owned);
-                tx.put_live_call(&owner, mid, &source)?;
-            }
-            // Arguments live in the unfinished-call table or the finished window,
-            // never in the durable metadata log that survives a cut.
-            let mut event = json!({"type":"tool_started","mid":mid,"tool_call_id":call});
-            if let Some(key) = super::call_identity::key(part) {
-                event["call_key"] = json!(key);
-            }
-            if let Some(time) = tool["time"]["start"].as_u64() {
-                event["started_at"] = json!(time);
-            }
-            message_control(tx, event);
-            previous["started"] = json!(true);
-        }
-        if matches!(status, "completed" | "error") && previous["finished"] != true {
-            let output = if status == "completed" {
-                &tool["output"]
-            } else {
-                &tool["error"]
-            };
-            let owner = previous["run_id"]
-                .as_str()
-                .map(str::to_owned)
-                .or(message["info"]["parentID"]
-                    .as_str()
-                    .map(|parent| tx.mid_owner(parent))
-                    .transpose()?
-                    .flatten()
-                    .map(|(run, _)| run))
-                .or_else(|| state["last_user_run"].as_str().map(str::to_owned));
-            let run = owner
-                .as_deref()
-                .map(|owner| tx.run_state::<RunRecord>(owner))
-                .transpose()?
-                .flatten();
-            let outcome = if previous["denied"] == true {
-                "denied"
-            } else {
-                tool_outcome(tool, run.as_ref())
-            };
-            let mut event = json!({"type":"tool_finished","mid":mid,"tool_call_id":call,"outcome":outcome,
-                "output_bytes":tool["output_bytes"].as_u64().unwrap_or_else(|| output.as_str().map_or(0, |s| s.len() as u64))});
-            if let Some(key) = super::call_identity::key(part) {
-                event["call_key"] = json!(key);
-            }
-            if let Some(time) = tool["time"]["end"].as_u64() {
-                event["finished_at"] = json!(time);
-            }
-            message_control(tx, event);
-            previous["finished"] = json!(true);
-        }
-    }
-    if finished {
-        let assigned = tx.message_assignment(mid)?;
-        tx.event(json!({"event":{"type":"message_finished","mid":mid},"runner_event":"message","mid":mid,"ordinal":assigned.map(|a| a.ordinal),"role":message["info"]["role"]}));
-        state["live_controls"]
-            .as_object_mut()
-            .expect("object")
-            .remove(mid);
-    } else {
-        state["live_controls"][mid] = recorded;
-    }
-    tx.put_transport(&state)?;
-    Ok(())
-}
-
-fn tool_outcome(state: &Value, run: Option<&RunRecord>) -> &'static str {
-    if state["status"] == "completed" {
-        return "ok";
-    }
-    let error = state["error"].as_str().unwrap_or("");
-    if error.contains("THALAMUS_TOOL_REFUSED") || error.contains("THALAMUS_TOOL_NOT_EXECUTED") {
-        "denied"
-    } else if error.contains("Tool execution aborted") || error.contains("AbortError") {
-        if run.is_some_and(|run| run.cancel_requested || run.state == "cancelled") {
-            "cancelled"
-        } else if run.is_some_and(|run| run.state == "interrupted") {
-            "interrupted"
-        } else {
-            "error"
-        }
-    } else {
-        "error"
-    }
-}
-
 impl Runner {
-    /// Overflow snapshots use the existing bounded live-message chunk transport.
-    /// Their producer position prevents a delayed delta from being appended twice.
-    pub(super) fn restore_live_display(&self, session: &str, message: &Value) {
-        if !message["_live_source"].is_object() {
-            return;
-        }
-        let Some(mid) = message["info"]["id"].as_str() else {
-            return;
-        };
-        if !matches!(
-            self.store
-                .snapshot(session, |tx| tx.message_assignment(mid)),
-            Ok(None)
-        ) {
-            return;
-        }
-        let clean_text = self
-            .session(session)
-            .ok()
-            .flatten()
-            .is_some_and(|record| cleans_model_text(&record));
-        let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
-        let state = states.entry(session.to_owned()).or_default();
-        state.clean_text = clean_text;
-        state.observe(&json!({"type":"message.updated","properties":{"info":message["info"]},"_source":message["_live_source"],"_snapshot":true}));
-        for part in message["parts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|part| part["type"] == "text" || part["type"] == "reasoning")
-        {
-            state.observe(&json!({"type":"message.part.updated","properties":{"part":part},"_source":message["_live_source"],"_snapshot":true}));
-        }
-    }
     pub(super) fn forget_display(&self, session: &str) {
         self.live_events
             .lock()
@@ -1904,7 +1617,6 @@ impl Runner {
     pub(super) fn finish_display(&self, session: &str, mid: &str, message: &Value) {
         let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(state) = states.get_mut(session) {
-            state.not_assistant.remove(mid);
             let parts = state.parts.len();
             let was_live = state.active.remove(mid);
             state.parts.retain(|(message, _), _| message != mid);
@@ -1946,121 +1658,10 @@ impl Runner {
         if !batch.batch.is_empty() || batch.gap {
             self.host_activity(session);
         }
-        if batch.batch.iter().any(|event| event["kind"].is_string()) {
-            return self.ingest_canonical(session, &record, batch);
-        }
-        let mut late_text: BTreeMap<String, usize> = BTreeMap::new();
-        let valid = self
-            .store
-            .write(session, |tx| {
-                let (_, mut transport) = tx.transport()?;
-                if transport["lineage"].is_null() {
-                    // Host events can arrive before the first window open. Bind
-                    // their control identities now so opening that same lineage
-                    // does not mistake them for state from an older lineage.
-                    transport["lineage"] = json!(record.lineage);
-                    tx.put_transport(&transport)?;
-                }
-                let mut valid = Vec::new();
-                for (index, event) in batch.batch.iter().enumerate() {
-                    let props = &event["properties"];
-                    let mid = props["info"]["id"]
-                        .as_str()
-                        .or(props["part"]["messageID"].as_str())
-                        .or(props["messageID"].as_str());
-                    let Some(mid) = mid else { continue };
-                    let retired = tx.source_retired(mid)?;
-                    let in_history = tx.message_assignment(mid)?.is_some();
-                    if retired || in_history {
-                        // Only a message already in history has its text in the
-                        // transcript; a retired source's events are just dropped.
-                        let text = event["type"] == "message.part.delta"
-                            || (event["type"] == "message.part.updated"
-                                && matches!(
-                                    props["part"]["type"].as_str(),
-                                    Some("text" | "reasoning")
-                                ));
-                        let text = in_history && text;
-                        if text {
-                            *late_text.entry(mid.to_owned()).or_default() += 1;
-                        }
-                        continue;
-                    }
-                    valid.push(index);
-                    match event["type"].as_str().unwrap_or("") {
-                        "message.updated" => {
-                            let info = &props["info"];
-                            let Some(mid) = info["id"].as_str() else {
-                                continue;
-                            };
-                            if tx.message_assignment(mid)?.is_none() {
-                                record_message(tx, &json!({"info":info,"parts":[]}), false, None)?;
-                            }
-                        }
-                        "message.part.updated" => {
-                            let part = &props["part"];
-                            let Some(mid) = part["messageID"].as_str() else {
-                                continue;
-                            };
-                            if part["type"] == "tool" && tx.message_assignment(mid)?.is_none() {
-                                record_message(
-                                    tx,
-                                    &json!({"info":{"id":mid},"parts":[part]}),
-                                    false,
-                                    None,
-                                )?;
-                            }
-                        }
-                        "tool.denied" => {
-                            let (Some(mid), Some(call)) =
-                                (props["messageID"].as_str(), props["callID"].as_str())
-                            else {
-                                continue;
-                            };
-                            if tx.message_assignment(mid)?.is_none() {
-                                let (_, mut state) = tx.transport()?;
-                                state["live_controls"][mid]["tools"][call]["denied"] = json!(true);
-                                tx.put_transport(&state)?;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                Ok(valid)
-            })
-            .map_err(super::window::unreadable!())?;
-        // Text events for a message already finished into history are dropped, so its
-        // text reaches readers only from the transcript (events of a retired source are
-        // dropped too, but aren't counted: it has no transcript text). A finished
-        // message's final text update usually arrives just after it finishes, so one
-        // late text event is normal; more than one is text that never streamed live.
-        for (mid, events) in late_text.into_iter().filter(|(_, events)| *events > 1) {
-            tracing::info!(target: "thalamus-harness.display", session, mid, events, waited_ms,
-                "live text arrived after its message finished; readers get it from the transcript");
-        }
-        let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
-        let state = states.entry(session.to_owned()).or_default();
-        state.clean_text = cleans_model_text(&record);
-        if batch.gap {
-            let _ = state.sender.send(json!({"type":"display_gap","dropped":1}));
-        }
-        for index in valid {
-            state.observe(&batch.batch[index]);
-        }
-        let (old, unknown_part) = (
-            std::mem::take(&mut state.dropped_old),
-            std::mem::take(&mut state.dropped_unknown_part),
-        );
-        drop(states);
-        // A gap or a dropped event can mean live text never reached readers; normally
-        // none happen.
-        if batch.gap || old > 0 || unknown_part > 0 {
-            tracing::info!(target: "thalamus-harness.display", session, plugin_gap = batch.gap,
-                older_position = old, unknown_part, events = batch.batch.len(),
-                "live display events were lost or dropped");
-        }
-        self.store.window_changed(session);
-        Ok(())
+        // Every host sends canonical frames (`{kind, event}`): Pi's extension, and the
+        // OpenCode 2 driver and the Claude Code host from their own streams. OpenCode 1's
+        // plugin was the only one that sent its own events in its own shape.
+        self.ingest_canonical(session, &record, batch)
     }
 
     /// Take a batch of canonical frames (`{kind, event}`) from an extension that reports
@@ -2213,6 +1814,79 @@ impl Runner {
     }
 }
 
+/// The Claude Code calls of each run whose answer was stored and whose result isn't yet,
+/// by run: each call's `tool_use` id ([`ANTHROPIC_CALLS`]).
+pub(super) fn open_anthropic_calls(
+    tx: &store::Tx<'_>,
+) -> rusqlite::Result<BTreeMap<String, Vec<String>>> {
+    let (_, state) = tx.transport()?;
+    let mut open: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (id, call) in state[ANTHROPIC_CALLS].as_object().into_iter().flatten() {
+        if let Some(run) = call["run"].as_str() {
+            open.entry(run.to_owned()).or_default().push(id.clone());
+        }
+    }
+    Ok(open)
+}
+
+/// Finish the Claude Code calls that run `run`, ending at its step limit (`max_steps`),
+/// leaves waiting for their results, ahead of its end: [`finish_cut_calls`], with what the
+/// host's gate recorded when it refused each (`refusals`, by call key).
+pub(super) fn finish_calls_cut_at_step_limit(
+    tx: &mut store::Tx<'_>,
+    run: &str,
+    refusals: &HashMap<String, super::host::StepLimitRefusal>,
+) -> rusqlite::Result<()> {
+    let (_, mut state) = tx.transport()?;
+    if finish_cut_calls(tx, &mut state, run, refusals) {
+        tx.put_transport(&state)?;
+    }
+    Ok(())
+}
+
+/// Finish `denied` each Claude Code call of run `run` that `state` still holds waiting for
+/// its result, as the run ends at its step limit: the calls of the run's last allowed
+/// step, which the module's gate refuses unrun. A call whose refusal its gate recorded
+/// (`refusals`, by call key) finishes at the time it was refused, with the size of the
+/// refusal the model reads; one without finishes with neither. Claude Code writes a
+/// refused call's result before it ends its turn, so a call is left waiting only when that
+/// result never came: a warning names it. True when a call was finished.
+fn finish_cut_calls(
+    tx: &mut store::Tx<'_>,
+    state: &mut Value,
+    run: &str,
+    refusals: &HashMap<String, super::host::StepLimitRefusal>,
+) -> bool {
+    let Some(calls) = state
+        .get_mut(ANTHROPIC_CALLS)
+        .and_then(Value::as_object_mut)
+    else {
+        return false;
+    };
+    let open: Vec<String> = calls
+        .iter()
+        .filter(|(_, call)| call["run"] == run)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in &open {
+        let call = calls.remove(id).unwrap_or_default();
+        let key = call["key"].as_str().unwrap_or_default();
+        let refusal = refusals.get(key);
+        tracing::warn!(target: "runner", run, call = key, gate_recorded = refusal.is_some(),
+            "a call refused at its run's step limit had no result stored when the run ended; it finishes denied with the run");
+        let mut finished = json!({"type": "tool_finished", "mid": call["mid"],
+            "tool_call_id": id, "outcome": cortexkit_role_llm_runner::live::tool_outcomes::DENIED,
+            "output_bytes": refusal.map_or(0, |refusal| serde_json::to_vec(&refusal.content)
+                .expect("a refusal is JSON").len() as u64),
+            "call_key": key});
+        if let Some(refusal) = refusal {
+            finished["finished_at"] = json!(refusal.at_ms);
+        }
+        message_control(tx, finished);
+    }
+    !open.is_empty()
+}
+
 /// A terminal run cannot leave a live tool looking as though it is still running.
 /// The host supplied no completed result or finish time for these calls.
 pub(super) fn record_run_end(tx: &mut store::Tx<'_>, endings: &[Value]) -> rusqlite::Result<()> {
@@ -2231,6 +1905,13 @@ pub(super) fn record_run_end(tx: &mut store::Tx<'_>, endings: &[Value]) -> rusql
             "error" => Some("error"),
             _ => None,
         };
+        // A run ending at its step limit finishes each Claude Code call it leaves waiting
+        // for its result `denied`: the gate refused it unrun. The runner normally finishes
+        // those first, with what the gate recorded (`finish_calls_cut_at_step_limit`);
+        // one left here gets neither a time nor a size.
+        if ending["state"] == cortexkit_role_llm_runner::run::states::MAX_STEPS {
+            changed |= finish_cut_calls(tx, &mut state, run, &HashMap::new());
+        }
         // A Claude Code call of the run whose result was never stored (the process exited
         // while it ran, say) finishes with the run: no event of the run follows its end.
         if let Some(calls) = state
@@ -2259,12 +1940,7 @@ pub(super) fn record_run_end(tx: &mut store::Tx<'_>, endings: &[Value]) -> rusql
         };
         for (mid, call) in tx.live_tool_ids(run)? {
             let key = tx.live_tool(&mid, &call)?.and_then(|call| call.call_key);
-            let map = if state["canonical_controls"][&mid]["tools"][&call]["started"] == true {
-                "canonical_controls"
-            } else {
-                "live_controls"
-            };
-            let previous = &mut state[map][&mid]["tools"][&call];
+            let previous = &mut state["canonical_controls"][&mid]["tools"][&call];
             if previous["started"] != true || previous["finished"] == true {
                 continue;
             }
@@ -2329,17 +2005,10 @@ pub(super) fn record_legacy_message(
         .as_str()
         .ok_or(rusqlite::Error::InvalidQuery)?
         .to_owned();
-    let (_, mut state) = tx.transport()?;
-    if state["live_controls"][&mid]["started"] != true {
-        message_control(tx, json!({"type":"message_started","mid":mid}));
-    }
+    message_control(tx, json!({"type":"message_started","mid":mid}));
     event["runner_event"] = json!("message");
     event["event"] = json!({"type":"message_finished","mid":mid});
     tx.event(event);
-    if let Some(pending) = state["live_controls"].as_object_mut() {
-        pending.remove(&mid);
-    }
-    tx.put_transport(&state)?;
     Ok(())
 }
 
@@ -2417,9 +2086,9 @@ mod display_state_tests {
         );
     }
 
-    fn part(source: &str, seq: u64, text: &str) -> Value {
-        json!({"type":"message.part.updated","_source":{"id":source,"seq":seq},
-            "properties":{"part":{"messageID":"m","id":"p","type":"text","text":text}}})
+    /// A canonical display frame extending message `m`'s text part `p` by `delta`.
+    fn text(delta: &str) -> Value {
+        json!({"type":"text_delta","mid":"m","part":"p","delta":delta})
     }
 
     /// OpenCode 2 stores a reply only once its calls return, so its driver sends a call's
@@ -2681,42 +2350,19 @@ mod display_state_tests {
         assert_eq!(controls(&late), Vec::<Value>::new(), "{late:?}");
     }
 
-    /// A source change resets the live display only when the old source left something
-    /// live: with nothing live, there is nothing for a reader to drop.
-    #[test]
-    fn a_new_event_source_resets_only_a_display_that_holds_live_text() {
-        let mut state = DisplayState::default();
-        let mut frames = state.sender.subscribe();
-        state.observe(
-            &json!({"type":"session.status","_source":{"id":"first","seq":1},"properties":{}}),
-        );
-        state.observe(
-            &json!({"type":"session.status","_source":{"id":"second","seq":1},"properties":{}}),
-        );
-        assert!(frames.try_recv().is_err(), "an empty display was reset");
-        state.observe(&part("second", 2, "live"));
-        assert_eq!(frames.try_recv().unwrap()["type"], "text_delta");
-        state.observe(&part("third", 1, "again"));
-        assert_eq!(frames.try_recv().unwrap()["type"], "display_reset");
-    }
-
     /// On a session that renders tags, the live lane shows the model's text cleaned of
     /// tag markers, as the transcript shows it: a marker the model is still writing is
     /// held back, and a finished one never reaches readers.
     #[test]
     fn a_tag_marker_the_model_writes_never_streams() {
-        let delta = |seq: u64, text: &str| {
-            json!({"type":"message.part.delta","_source":{"id":"plugin","seq":seq},
-                "properties":{"messageID":"m","partID":"p","field":"text","delta":text}})
-        };
         let mut state = DisplayState {
             clean_text: true,
             ..DisplayState::default()
         };
         let mut frames = state.sender.subscribe();
-        state.observe(&part("plugin", 1, "§6"));
-        state.observe(&delta(2, "0§ Tides"));
-        state.observe(&delta(3, " make"));
+        state.canonical(&text("§6"));
+        state.canonical(&text("0§ Tides"));
+        state.canonical(&text(" make"));
         let mut shown = String::new();
         while let Ok(frame) = frames.try_recv() {
             assert_eq!(frame["type"], "text_delta", "{frame}");
@@ -2727,29 +2373,8 @@ mod display_state_tests {
         // A session that doesn't render tags shows the model's text as written.
         let mut raw = DisplayState::default();
         let mut frames = raw.sender.subscribe();
-        raw.observe(&part("plugin", 1, "§60§ Tides"));
+        raw.canonical(&text("§60§ Tides"));
         assert_eq!(frames.try_recv().unwrap()["delta"], "§60§ Tides");
-    }
-
-    /// A user's own message never streams on the live display: display frames carry no
-    /// role, so a reader would draw its text as the model's.
-    #[test]
-    fn a_user_message_never_streams_on_the_live_display() {
-        let mut state = DisplayState::default();
-        let mut frames = state.sender.subscribe();
-        state.observe(
-            &json!({"type":"message.updated","_source":{"id":"plugin","seq":1},
-            "properties":{"info":{"id":"m","role":"user","time":{"created":1}}}}),
-        );
-        state.observe(&part("plugin", 2, "the user's own words"));
-        state.observe(
-            &json!({"type":"message.part.delta","_source":{"id":"plugin","seq":3},
-            "properties":{"messageID":"m","partID":"p","field":"text","delta":" and more"}}),
-        );
-        assert!(
-            frames.try_recv().is_err(),
-            "a user message streamed on the live display"
-        );
     }
 
     /// A stored assistant message hands over by its `message_finished` event, never by a
@@ -2763,11 +2388,11 @@ mod display_state_tests {
             let mut states = f.runner.live_events.lock().unwrap();
             let state = states.entry(session.into()).or_default();
             let frames = state.sender.subscribe();
-            state.observe(&part("plugin", 1, "live"));
+            state.canonical(&text("live"));
             frames
         };
         assert_eq!(frames.try_recv().unwrap()["type"], "text_delta");
-        let finished = json!({"info":{"id":"m","role":"assistant"}});
+        let finished = json!({"id":"m","type":"assistant"});
         f.runner.finish_display(session, "m", &finished);
         assert!(
             frames.try_recv().is_err(),
@@ -2775,10 +2400,7 @@ mod display_state_tests {
         );
         {
             let mut states = f.runner.live_events.lock().unwrap();
-            states
-                .get_mut(session)
-                .unwrap()
-                .observe(&part("plugin", 2, "removed"));
+            states.get_mut(session).unwrap().canonical(&text("removed"));
         }
         assert_eq!(frames.try_recv().unwrap()["type"], "text_delta");
         f.runner.finish_display(session, "m", &Value::Null);

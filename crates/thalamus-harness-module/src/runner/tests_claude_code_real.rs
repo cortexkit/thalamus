@@ -20,11 +20,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use subc_protocol::BindIdentity;
 
+mod agent_streams;
+mod compaction;
+mod compaction_live;
 mod groups;
+mod host_parts;
 mod limits;
 mod live;
 mod media;
 mod notices;
+mod pages;
 mod rendering;
 mod retention;
 mod selection;
@@ -150,6 +155,20 @@ impl Rig {
     /// [`Self::start_with`], keeping the module's folders, its store and the stand-in's
     /// record in `root`.
     async fn start_at(root: PathBuf, hook: Option<&str>, plans: &Value) -> Self {
+        let executable = PathBuf::from(
+            std::env::var_os("THALAMUS_CLAUDE_CODE_BIN")
+                .expect("set THALAMUS_CLAUDE_CODE_BIN to Claude Code 2.1.318"),
+        );
+        Self::start_running(root, hook, plans, executable).await
+    }
+
+    /// [`Self::start_at`], with the host starting `executable` as Claude Code.
+    async fn start_running(
+        root: PathBuf,
+        hook: Option<&str>,
+        plans: &Value,
+        executable: PathBuf,
+    ) -> Self {
         let level = std::env::var("THALAMUS_TEST_LOG_LEVEL")
             .ok()
             .and_then(|level| level.parse().ok())
@@ -159,10 +178,6 @@ impl Rig {
             .with_ansi(false)
             .with_test_writer()
             .try_init();
-        let executable = PathBuf::from(
-            std::env::var_os("THALAMUS_CLAUDE_CODE_BIN")
-                .expect("set THALAMUS_CLAUDE_CODE_BIN to Claude Code 2.1.318"),
-        );
         std::fs::create_dir_all(&root).unwrap();
         let out = root.join("standin");
         let (server, port) = standin(&out, plans);
@@ -1470,6 +1485,563 @@ async fn real_claude_code_reports_each_steps_model_and_usage() {
     }
 }
 
+/// An answer streamed as Anthropic does, under provider message id `message`: reasoning
+/// when `thinking` is given, then `text` when given, ending the turn. With `reported`, the
+/// response's final usage reports that many of its output tokens as thinking
+/// (`output_tokens_details.thinking_tokens`); without, it reports none.
+fn reasoned_reply(
+    message: &str,
+    thinking: Option<&str>,
+    text: Option<&str>,
+    reported: Option<u64>,
+) -> crate::claude_code::gateway::tests::Reply {
+    stopped_reply(message, thinking, text, reported, "end_turn", 6)
+}
+
+/// [`reasoned_reply`], stopping with `stop` after `output_tokens` output tokens.
+fn stopped_reply(
+    message: &str,
+    thinking: Option<&str>,
+    text: Option<&str>,
+    reported: Option<u64>,
+    stop: &str,
+    output_tokens: u64,
+) -> crate::claude_code::gateway::tests::Reply {
+    let mut events = vec![
+        json!({"type": "message_start", "message": {"id": message, "type": "message",
+            "role": "assistant", "model": "claude-haiku-5-5", "content": [],
+            "stop_reason": null, "usage": {"input_tokens": 10, "output_tokens": 1}}}),
+    ];
+    let mut index = 0;
+    if let Some(thinking) = thinking {
+        events.extend([
+            json!({"type": "content_block_start", "index": index,
+                "content_block": {"type": "thinking", "thinking": ""}}),
+            json!({"type": "content_block_delta", "index": index,
+                "delta": {"type": "thinking_delta", "thinking": thinking}}),
+            json!({"type": "content_block_delta", "index": index,
+                "delta": {"type": "signature_delta", "signature": "test-signature"}}),
+            json!({"type": "content_block_stop", "index": index}),
+        ]);
+        index += 1;
+    }
+    if let Some(text) = text {
+        events.extend([
+            json!({"type": "content_block_start", "index": index,
+                "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": index,
+                "delta": {"type": "text_delta", "text": text}}),
+            json!({"type": "content_block_stop", "index": index}),
+        ]);
+    }
+    let mut usage = json!({"output_tokens": output_tokens});
+    if let Some(reported) = reported {
+        usage["output_tokens_details"] = json!({"thinking_tokens": reported});
+    }
+    events.extend([
+        json!({"type": "message_delta", "delta": {"stop_reason": stop,
+            "stop_sequence": null}, "usage": usage}),
+        json!({"type": "message_stop"}),
+    ]);
+    let mut reply = text_reply("");
+    reply.body = events
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
+        .collect::<String>()
+        .into_bytes();
+    reply
+}
+
+/// The rows Claude Code wrote to the session's file.
+fn session_rows(rig: &Rig, binding: &super::Binding) -> Vec<Value> {
+    let reference = binding.session_ref().unwrap();
+    let locator = rig
+        .runner
+        .store
+        .snapshot(&reference, |tx| tx.content_locator())
+        .unwrap()
+        .unwrap();
+    let super::store::harness_content::ContentLocator::ClaudeCode { file, .. } = locator else {
+        panic!("not Claude Code")
+    };
+    std::fs::read_to_string(file)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// Kit case `run_usage_counts_reported_steps`: Claude Code writes
+/// `output_tokens_details.thinking_tokens: 0` beside every answer, whether or not the
+/// provider reported any. A run's reasoning tokens are what the provider's response
+/// reported, as the gateway saw it: absent from the run (and its model) whose only step
+/// reported none, and the reported count for the run whose step reported some.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_reports_reasoning_tokens_only_when_the_provider_did() {
+    let rig = Rig::start("real-claude-code-reasoning-usage").await;
+    let routed = rig.route_through_gateway().await;
+    routed.answer([
+        reasoned_reply("msg_unreported", None, Some("No reasoning counted."), None),
+        reasoned_reply(
+            "msg_reported",
+            Some("weighing it"),
+            Some("Reasoning counted."),
+            Some(4),
+        ),
+    ]);
+    let binding = rig.binding("cc-reasoning-usage");
+    let unreported = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "answer plainly", "send_id": "cc-1", "model": model(),
+                "plan": plan()}),
+        )
+        .await;
+    let status = settle(&rig.runner, &binding, &unreported, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    read_when_answered(&rig, &binding, "No reasoning counted.").await;
+    // What Claude Code wrote beside the answer the provider reported no reasoning for.
+    let written: Vec<Value> = session_rows(&rig, &binding)
+        .into_iter()
+        .filter(|row| row["type"] == "assistant" && row["message"]["id"] == "msg_unreported")
+        .map(|row| row["message"]["usage"].clone())
+        .collect();
+    eprintln!("REASONING_USAGE written={}", json!(written));
+    let reported = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "answer with reasoning", "send_id": "cc-2", "model": model()}),
+        )
+        .await;
+    let status = settle(&rig.runner, &binding, &reported, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    read_when_answered(&rig, &binding, "Reasoning counted.").await;
+    for (run, expected) in [(&unreported, None), (&reported, Some(4))] {
+        let result = rig
+            .call(&binding, "run.result", json!({"run_id": run}))
+            .await;
+        let usage = &result["usage"];
+        assert_eq!(usage["steps"], 1, "{result}");
+        assert_eq!(usage["unreported_steps"], 0, "{result}");
+        assert_eq!(
+            usage.get("reasoning_tokens").cloned(),
+            expected.map(|n| json!(n)),
+            "{result}"
+        );
+        assert_eq!(
+            usage["by_model"][0].get("reasoning_tokens").cloned(),
+            expected.map(|n| json!(n)),
+            "{result}"
+        );
+    }
+}
+
+/// The text of each `system` block of request `body`.
+fn system_texts(body: &Value) -> Vec<String> {
+    match &body["system"] {
+        Value::String(text) => vec![text.clone()],
+        Value::Array(blocks) => blocks
+            .iter()
+            .map(|block| block["text"].as_str().unwrap_or_default().to_owned())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The bodies the stand-in provider received behind the gateway, in order.
+fn received(routed: &Routed) -> Vec<Value> {
+    routed
+        .upstream
+        .received
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|got| serde_json::from_slice(&got.body).ok())
+        .collect()
+}
+
+/// Kit case `run_result_completed_final_text` on a plan that names no system text: Claude
+/// Code, launched with an empty system prompt, sends only its own two fixed lines (the
+/// billing header and its SDK line), and the request goes to the model as they are. The
+/// run completes with its answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_runs_a_plan_with_no_system_text() {
+    let rig = Rig::start("real-claude-code-plain-plan").await;
+    let routed = rig.route_through_gateway().await;
+    routed.answer([text_reply("Plainly answered.")]);
+    let binding = rig.binding("cc-plain-plan");
+    let mut plain = plan();
+    plain["system_text_items"] = json!([]);
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "answer plainly", "send_id": "cc-1", "model": model(),
+                "plan": plain}),
+        )
+        .await;
+    let status = settle(&rig.runner, &binding, &run, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let sent = received(&routed);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let system = system_texts(&sent[0]);
+    assert_eq!(system.len(), 2, "{system:?}");
+    assert!(
+        system[0].starts_with("x-anthropic-billing-header: cc_version=2.1.318."),
+        "{system:?}"
+    );
+    assert_eq!(
+        system[1], "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+        "{system:?}"
+    );
+    let result = rig
+        .call(&binding, "run.result", json!({"run_id": run}))
+        .await;
+    assert_eq!(
+        result["final_message"]["text"], "Plainly answered.",
+        "{result}"
+    );
+}
+
+/// Kit cases `max_output_tokens_caps_response` and `finish_reason_output_cap`: a run held
+/// to an output cap of 3 whose answer stops at `max_tokens`. Claude Code 2.1.318 then asks
+/// the model to go on, with a user message of its own whose text is exactly
+/// [`crate::claude_code::gateway::OUTPUT_CAP_CONTINUATION`]. That request never reaches
+/// the model: the provider was asked once, and the run ends `completed` at the cap, its
+/// one step finished `length`. On the next turn Claude Code merges that continuation and
+/// the interrupt marker the held request left in front of the person's prompt; neither
+/// reaches the model or any read of a session this build creates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_ends_a_run_cut_at_its_output_cap_without_going_on() {
+    use crate::claude_code::gateway::OUTPUT_CAP_CONTINUATION;
+    let rig = Rig::start("real-claude-code-output-cap").await;
+    let routed = rig.route_through_gateway().await;
+    routed.answer([
+        stopped_reply(
+            "msg_capped",
+            None,
+            Some("one two three"),
+            None,
+            "max_tokens",
+            3,
+        ),
+        text_reply("Went on past the cap."),
+        text_reply("Went on past the cap."),
+        text_reply("Went on past the cap."),
+    ]);
+    let binding = rig.binding("cc-output-cap");
+    let reference = binding.session_ref().unwrap();
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "bounded response", "send_id": "cc-1", "model": model(),
+                "plan": plan(), "generation": {"max_output_tokens": 3}}),
+        )
+        .await;
+    let status = settle(&rig.runner, &binding, &run, 120).await;
+    // Every request Claude Code wrote after the capped answer, forwarded or held.
+    let mut written: Vec<Value> = crate::claude_code::gateway::FORWARDED
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(session, _, _)| *session == reference)
+        .filter_map(|(_, body, _)| serde_json::from_slice(body).ok())
+        .collect();
+    written.extend(
+        crate::claude_code::gateway::HELD
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(session, _)| *session == reference)
+            .filter_map(|(_, body)| serde_json::from_slice(body).ok()),
+    );
+    let continuations: Vec<Value> = written
+        .iter()
+        .filter(|body| body["messages"].to_string().contains("one two three"))
+        .map(|body| body["messages"].as_array().unwrap().last().unwrap().clone())
+        .collect();
+    eprintln!("OUTPUT_CAP continuations={}", json!(continuations));
+    assert!(
+        !continuations.is_empty(),
+        "Claude Code never went on: {written:?}"
+    );
+    for last in &continuations {
+        assert_eq!(last["role"], "user", "{last}");
+        // One text block, which Claude Code marks for caching as the request's last.
+        let blocks = last["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1, "{last}");
+        assert_eq!(blocks[0]["type"], "text", "{last}");
+        assert_eq!(blocks[0]["text"], OUTPUT_CAP_CONTINUATION, "{last}");
+    }
+    let sent = received(&routed);
+    assert_eq!(
+        sent.len(),
+        1,
+        "the continuation reached the model: {sent:?}"
+    );
+    assert_eq!(sent[0]["max_tokens"], 3, "{}", sent[0]);
+    assert_eq!(status["state"], "completed", "{status}");
+    let result = rig
+        .call(&binding, "run.result", json!({"run_id": run}))
+        .await;
+    assert_eq!(result["finish"], "length", "{result}");
+    assert_eq!(result["usage"]["steps"], 1, "{result}");
+    assert_eq!(result["usage"]["output_tokens"], 3, "{result}");
+    // The next turn, after the held request. Claude Code merges its continuation and the
+    // interrupt marker the held request left in front of the person's prompt; a session
+    // this build creates takes both out, so the model sees the capped answer and the
+    // prompt alone, and every read shows the same.
+    let next = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "and next?", "send_id": "cc-2", "model": model()}),
+        )
+        .await;
+    let next_status = settle(&rig.runner, &binding, &next, 120).await;
+    assert_eq!(next_status["state"], "completed", "{next_status}");
+    let sent = received(&routed);
+    let messages = sent.last().unwrap()["messages"].as_array().unwrap().clone();
+    eprintln!("OUTPUT_CAP_NEXT sent={}", json!(messages));
+    let read = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true}),
+        )
+        .await;
+    let display = rig
+        .call(
+            &binding,
+            "session.history",
+            json!({"limit": 50, "form": "display"}),
+        )
+        .await;
+    for shown in [
+        json!(messages).to_string(),
+        read.to_string(),
+        display.to_string(),
+    ] {
+        assert!(!shown.contains("Output token limit hit"), "{shown}");
+        assert!(!shown.contains("[Request interrupted by user]"), "{shown}");
+    }
+    let said: Vec<(Value, String)> = messages
+        .iter()
+        .filter(|message| message["role"] != "system")
+        .map(|message| {
+            let text = match &message["content"] {
+                Value::String(text) => text.clone(),
+                content => content
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|block| block["text"].as_str().unwrap_or_default())
+                    .collect(),
+            };
+            (message["role"].clone(), text)
+        })
+        .collect();
+    assert_eq!(
+        said,
+        [
+            (json!("user"), "bounded response".to_owned()),
+            (json!("assistant"), "one two three".to_owned()),
+            (json!("user"), "and next?".to_owned()),
+        ],
+        "{messages:?}"
+    );
+    let next_prompt = entries(&read)
+        .into_iter()
+        .find(|entry| entry["send_id"] == "cc-2")
+        .unwrap_or_else(|| panic!("no entry for the second prompt: {read}"));
+    assert_eq!(next_prompt["message"]["content"], "and next?", "{read}");
+}
+
+/// A model answer, response `message`, that calls `echo` once per `(tool_use id,
+/// arguments)` of `calls`, in order, and stops for their results, streamed as Anthropic
+/// does.
+fn calls_reply(
+    message: &str,
+    calls: &[(&str, Value)],
+) -> crate::claude_code::gateway::tests::Reply {
+    let mut events = vec![json!({"type": "message_start", "message": {"id": message,
+        "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "content": [],
+        "stop_reason": null, "usage": {"input_tokens": 10, "output_tokens": 1}}})];
+    for (index, (id, input)) in calls.iter().enumerate() {
+        events.extend([
+            json!({"type": "content_block_start", "index": index,
+                "content_block": {"type": "tool_use", "id": id, "name": "echo", "input": {}}}),
+            json!({"type": "content_block_delta", "index": index,
+                "delta": {"type": "input_json_delta", "partial_json": input.to_string()}}),
+            json!({"type": "content_block_stop", "index": index}),
+        ]);
+    }
+    events.extend([
+        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use",
+            "stop_sequence": null}, "usage": {"output_tokens": 5}}),
+        json!({"type": "message_stop"}),
+    ]);
+    let mut reply = text_reply("");
+    reply.body = events
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
+        .collect::<String>()
+        .into_bytes();
+    reply
+}
+
+/// Kit case `run_tool_calls_listed_in_dispatch_order`, as far as Claude Code 2.1.318
+/// allows it: the run's first step calls `echo` twice, and its second step calls it again
+/// under the first call's `tool_use` id, with other arguments. Claude Code sends that
+/// later answer to the model as "[Tool use interrupted]" in its next request, so the
+/// model could never see the call's result: the gate refuses it unrun, nothing of it
+/// reaches the tool provider, and it has no record. The run still completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_refuses_a_tool_use_id_a_later_step_uses_again() {
+    let rig = Rig::start("real-claude-code-reused-id").await;
+    let routed = rig.route_through_gateway().await;
+    routed.answer([
+        calls_reply(
+            "msg_first",
+            &[
+                ("toolu_b", json!({"text": "one"})),
+                ("toolu_a", json!({"text": "two"})),
+            ],
+        ),
+        calls_reply("msg_again", &[("toolu_b", json!({"text": "three"}))]),
+        text_reply("Done."),
+        text_reply("Done."),
+    ]);
+    let binding = rig.binding("cc-reused-id");
+    let reference = binding.session_ref().unwrap();
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "call echo twice, then again", "send_id": "cc-1",
+                "model": model(), "plan": plan()}),
+        )
+        .await;
+    let status = settle(&rig.runner, &binding, &run, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let mut ran = rig.echo_keys();
+    ran.sort();
+    assert_eq!(ran, ["msg_first/toolu_a", "msg_first/toolu_b"]);
+    assert_eq!(
+        rig.runner
+            .tool_call_record(&reference, "msg_again/toolu_b")
+            .unwrap(),
+        None
+    );
+    // Claude Code asked for the call, and stored the gate's refusal as its result.
+    let refused: Vec<Value> = session_rows(&rig, &binding)
+        .into_iter()
+        .filter(|row| row["type"] == "user")
+        .flat_map(|row| {
+            row["message"]["content"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter(|block| {
+            block["type"] == "tool_result"
+                && block["tool_use_id"] == "toolu_b"
+                && block
+                    .to_string()
+                    .contains(crate::claude_code::mcp::AMBIGUOUS)
+        })
+        .collect();
+    assert_eq!(refused.len(), 1, "{:?}", session_rows(&rig, &binding));
+}
+
+/// Kit case `media_descriptors_frame_budget`'s ending on Claude Code 2.1.318: a step whose
+/// two calls carry 2.2 MB of arguments each, an answer the provider counts at 1.1 million
+/// output tokens. Claude Code's own context guard (it runs with automatic compaction off)
+/// then refuses the next request without sending it, writing a
+/// `<synthetic>` answer "Prompt is too long". The run ends promptly as an error a reader
+/// can act on, `context_overflow`, and that synthetic answer never reads as the model's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_ends_a_run_its_context_guard_refuses_as_context_overflow() {
+    let rig = Rig::start("real-claude-code-context-guard").await;
+    let routed = rig.route_through_gateway().await;
+    let mut huge = calls_reply(
+        "msg_huge",
+        &[
+            ("toolu_huge_a", json!({"text": "a".repeat(2_200_000)})),
+            ("toolu_huge_b", json!({"text": "b".repeat(2_200_000)})),
+        ],
+    );
+    // The provider counts the answer's 4.4 MB of arguments as output, as a real one would:
+    // Claude Code's guard counts the context from the usage its last response reported.
+    huge.body = String::from_utf8(huge.body)
+        .unwrap()
+        .replace("\"output_tokens\":5}", "\"output_tokens\":1100000}")
+        .into_bytes();
+    routed.answer([huge, text_reply("Never asked.")]);
+    let binding = rig.binding("cc-context-guard");
+    let result = rig
+        .turn(
+            &binding,
+            json!({"prompt": "call echo with huge text", "send_id": "cc-1",
+                "model": {"provider": "anthropic", "model": "claude-opus-5-script-1"},
+                "plan": plan()}),
+        )
+        .await;
+    let read = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50}),
+        )
+        .await;
+    let synthetic: Vec<Value> = session_rows(&rig, &binding)
+        .into_iter()
+        .filter(|row| row["message"]["model"] == "<synthetic>")
+        .map(|row| {
+            json!({"error": row["error"], "api_error": row["isApiErrorMessage"],
+            "content": row["message"]["content"]})
+        })
+        .collect();
+    let shown: Vec<Value> = entries(&read)
+        .into_iter()
+        .map(|entry| {
+            json!({"role": entry["role"], "mid": entry["mid"],
+            "text": entry["message"].to_string().chars().take(120).collect::<String>()})
+        })
+        .collect();
+    eprintln!(
+        "CONTEXT_GUARD requests={} result={result} synthetic={} read={}",
+        received(&routed).len(),
+        json!(synthetic),
+        json!(shown)
+    );
+    assert_eq!(received(&routed).len(), 1, "the guard sent nothing more");
+    assert_eq!(synthetic.len(), 1, "{synthetic:?}");
+    assert_eq!(result["state"], "error", "{result}");
+    assert_eq!(result["error"]["class"], "permanent", "{result}");
+    assert_eq!(
+        result["error"]["provider_code"],
+        cortexkit_role_llm_runner::errors::provider_codes::CONTEXT_OVERFLOW,
+        "{result}"
+    );
+    assert!(
+        !read.to_string().contains("Prompt is too long"),
+        "the synthetic answer reads as the model's: {read}"
+    );
+}
+
 /// A model switch can remove earlier thinking blocks. Identity must come from a row
 /// or a tool-use id, never from the earlier assistant's position in the request. The
 /// second run selects another model for itself (`head_selection`), which the mod's
@@ -2616,4 +3188,352 @@ async fn real_claude_code_start_refused_after_launch_leaves_no_session() {
         rig.host.hosted(&id.to_string()).as_deref(),
         Some(reference.as_str())
     );
+}
+
+/// Payer records through the module's gateway (`crate::payer`): the session is declared in
+/// the payer store before its first request, and each request the gateway forwards to the
+/// stand-in model gets one `main` row naming the login the gateway chose (the stand-in
+/// vault's first subscription) and Anthropic's `request-id` as `step_ref`, which is
+/// exactly the `requestId` Claude Code stores on that reply's entry. A turn with a plan
+/// tool call sends two requests, so two rows, one per stored reply, in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_gateway_writes_a_payer_row_per_forwarded_request() {
+    let rig = Rig::start("real-claude-code-payer").await;
+    let payer = crate::payer::Payer::open(&rig.root, None).unwrap();
+    rig.runner.enable_payer(payer.clone()).unwrap();
+    let _gateway = rig.through_gateway().await;
+    let binding = rig.binding("cc-payer");
+    let reference = binding.session_ref().unwrap();
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] call echo please", "send_id": "cc-payer-1",
+                "model": model(), "plan": plan()}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let record = rig.runner.session(&reference).unwrap().unwrap();
+    let native = record.host.as_ref().unwrap().native_id.0.clone();
+    type Stored = (
+        String,
+        Option<String>,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        i64,
+    );
+    let rows = || -> Vec<Stored> {
+        payer
+            .store()
+            .with_read(|c| {
+                c.prepare(
+                    "SELECT request_kind, step_ref, harness, session, auth_selection, account_ref,
+                            charge_basis, usage_json, recorded_at_ms FROM payer_record ORDER BY seq",
+                )?
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
+                        r.get(6)?, r.get(7)?, r.get(8)?))
+                })?
+                .collect()
+            })
+            .unwrap()
+    };
+    // The reply entries Claude Code stored, by the `requestId` it gave each.
+    let file = media::session_file(&rig, &reference);
+    let stored: Vec<String> = {
+        let mut ids: Vec<String> = Vec::new();
+        for line in std::fs::read_to_string(&file).unwrap().lines() {
+            let Ok(entry) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if entry["type"] != "assistant" {
+                continue;
+            }
+            if let Some(id) = entry["requestId"].as_str() {
+                if !ids.iter().any(|known| known == id) {
+                    ids.push(id.to_owned());
+                }
+            }
+        }
+        ids
+    };
+    assert_eq!(
+        stored.len(),
+        2,
+        "two replies, each under its request id: {stored:?}"
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    while rows().len() < stored.len() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the payer rows never came: {:?}",
+            rows()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let rows = rows();
+    let named: Vec<Option<String>> = rows.iter().map(|row| row.1.clone()).collect();
+    let expected: Vec<Option<String>> = stored.iter().cloned().map(Some).collect();
+    assert_eq!(
+        named, expected,
+        "one row per forwarded request, under its request id"
+    );
+    for row in &rows {
+        assert_eq!(row.0, "main", "{row:?}");
+        assert_eq!(
+            (row.2.as_str(), row.3.as_str()),
+            ("claude-code", native.as_str())
+        );
+        assert_eq!(
+            (row.4.as_str(), row.5.as_deref()),
+            (crate::claude_code::gateway::tests::ONE, Some("acct-1")),
+            "the login the gateway chose"
+        );
+        assert_eq!(row.6, None, "the vault states no charge basis");
+        assert_eq!(row.7, None, "a main row's usage is the transcript's");
+    }
+    let declared: (Option<String>, i64) = payer
+        .store()
+        .with_read(|c| {
+            c.query_row(
+                "SELECT owner_principal, declared_at_ms FROM payer_session WHERE harness='claude-code' AND session=?1",
+                [&native],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        declared.0,
+        crate::payer::owner_principal(&serde_json::to_value(&record.owner).unwrap())
+    );
+    assert!(
+        rows.iter().all(|row| declared.1 <= row.8),
+        "the session was declared before any of its rows: {declared:?} {rows:?}"
+    );
+}
+
+/// An answer that thinks with a signature, then says something, streamed as Anthropic
+/// does: `marker` is in the thinking's text (`Thought <marker>`), its signature
+/// (`SIG_<marker>`) and the text (`Said <marker>`), and names the message.
+fn signed_reply(marker: &str) -> crate::claude_code::gateway::tests::Reply {
+    let events = [
+        json!({"type":"message_start","message":{"id":format!("msg_{marker}"),"type":"message","role":"assistant","model":"claude-haiku-5-5","content":[],"stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":format!("Thought {marker}")}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":format!("SIG_{marker}")}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":format!("Said {marker}")}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":5}}),
+        json!({"type":"message_stop"}),
+    ];
+    let mut reply = text_reply("");
+    reply.body = events
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
+        .collect::<String>()
+        .into_bytes();
+    reply
+}
+
+/// An answer saying `text`, under its own message id.
+fn named_reply(id: &str, text: &str) -> crate::claude_code::gateway::tests::Reply {
+    let mut reply = text_reply(text);
+    reply.body = String::from_utf8(reply.body)
+        .unwrap()
+        .replace("msg_routed", id)
+        .into_bytes();
+    reply
+}
+
+/// [`plan`], offering `tools` from `prefrontal-core`.
+fn plan_with(tools: &[&str]) -> Value {
+    let mut plan = plan();
+    plan["composition"]["providers"][0]["tools"] = tools
+        .iter()
+        .map(|name| json!({"name": name, "capabilities": ["prefrontal-core:knowhow.read/v1"]}))
+        .collect();
+    plan["composition_digest"] = json!(cortexkit_role_tool_provider::catalog::composition_digest(
+        &plan["composition"]
+    )
+    .unwrap());
+    plan
+}
+
+/// `value` without its prompt-cache breakpoints: Claude Code moves them to the newest
+/// messages on each request, which the provider's cache allows, so they are not part of
+/// what has to stay the same.
+fn uncached(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| key.as_str() != "cache_control")
+                .map(|(key, value)| (key.clone(), uncached(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(uncached).collect()),
+        other => other.clone(),
+    }
+}
+
+/// The main-thread requests the stand-in provider received holding `marker`, as sent,
+/// without their cache breakpoints ([`uncached`]).
+fn main_requests(routed: &Routed, marker: &str) -> Vec<Value> {
+    routed
+        .upstream
+        .received
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|got| serde_json::from_slice::<Value>(&got.body).ok())
+        .filter(|body| {
+            body["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty())
+        })
+        .filter(|body| body["messages"].to_string().contains(marker))
+        .map(|body| uncached(&body))
+        .collect()
+}
+
+/// The signed floor (llm-runner §11.1.1) on real Claude Code 2.1.318, through the
+/// module's gateway, on Claude Haiku 5.5. Claude Code's floor follows the tools its
+/// requests offer, as the gateway reads them. A plan change that adds a tool, which Claude
+/// Code offers at its next run's first request, moves the floor in the write before that
+/// request goes, and the request already leaves the earlier signed reasoning out; the
+/// answer's text and later reasoning are kept. A plan change that takes the tool away
+/// again moves no floor while Claude Code still offers it, and a module restart on the
+/// same tools moves nothing and sends the same history bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_a_tool_change_strips_earlier_signed_reasoning() {
+    let mut rig = Rig::start("real-claude-code-signed-floor").await;
+    let routed = rig.route_through_gateway().await;
+    routed.answer([
+        signed_reply("CCFLOOR"),
+        named_reply("msg_second", "second answer"),
+        named_reply("msg_third", "third answer"),
+        signed_reply("CCTWO"),
+        named_reply("msg_fifth", "fifth answer"),
+        named_reply("msg_sixth", "sixth answer"),
+    ]);
+    let binding = rig.binding("cc-signed-floor");
+    let reference = binding.session_ref().unwrap();
+    let turn = |prompt: &str, send_id: &str| json!({"prompt": prompt, "send_id": send_id});
+    let refresh = |tools: &[&str], generation: u64| json!({"plan": plan_with(tools), "policy": "immediately", "generation": generation});
+    let mut first = turn("first turn", "first");
+    first["model"] = model();
+    first["plan"] = plan_with(&["echo"]);
+    assert_eq!(rig.turn(&binding, first).await["state"], "completed");
+    read_when_answered(&rig, &binding, "Said CCFLOOR").await;
+    assert_eq!(
+        rig.turn(&binding, turn("second turn", "second")).await["state"],
+        "completed"
+    );
+    let before = main_requests(&routed, "second turn").remove(0);
+    assert!(before.to_string().contains("SIG_CCFLOOR"), "{before}");
+    assert!(!before["tools"].to_string().contains("knowhow"), "{before}");
+    assert_eq!(rig.runner.stored_floor(&reference), None);
+
+    // The plan adds `knowhow`, which Claude Code offers from its next run on.
+    let reply = rig
+        .call(
+            &binding,
+            "session.refresh",
+            refresh(&["echo", "knowhow"], 1),
+        )
+        .await;
+    assert_eq!(reply["accepted_generation"], 1, "{reply}");
+    assert_eq!(
+        rig.turn(&binding, turn("third turn", "third")).await["state"],
+        "completed"
+    );
+    let third = main_requests(&routed, "third turn").remove(0);
+    assert!(third["tools"].to_string().contains("knowhow"), "{third}");
+    for retired in ["SIG_CCFLOOR", "Thought CCFLOOR"] {
+        assert!(
+            !third.to_string().contains(retired),
+            "the first request offering the new tools carries {retired}: {third}"
+        );
+    }
+    assert!(
+        third.to_string().contains("Said CCFLOOR"),
+        "the answer's text went too: {third}"
+    );
+    let floor = rig
+        .runner
+        .stored_floor(&reference)
+        .expect("the request offering other tools recorded no floor");
+    assert_eq!(floor.through_mid, "msg_second");
+
+    assert_eq!(
+        rig.turn(&binding, turn("fourth turn", "fourth")).await["state"],
+        "completed"
+    );
+    read_when_answered(&rig, &binding, "Said CCTWO").await;
+    assert_eq!(
+        rig.turn(&binding, turn("fifth turn", "fifth")).await["state"],
+        "completed"
+    );
+    let fifth = main_requests(&routed, "fifth turn").remove(0);
+    assert!(fifth.to_string().contains("SIG_CCTWO"), "{fifth}");
+    assert!(!fifth.to_string().contains("SIG_CCFLOOR"), "{fifth}");
+
+    // The plan takes `knowhow` away again; Claude Code goes on offering it, so nothing
+    // moves.
+    let reply = rig
+        .call(&binding, "session.refresh", refresh(&["echo"], 2))
+        .await;
+    assert_eq!(reply["accepted_generation"], 2, "{reply}");
+    assert_eq!(
+        rig.turn(&binding, turn("sixth turn", "sixth")).await["state"],
+        "completed"
+    );
+    let baseline = rig.call(&binding, "session.baseline", json!({})).await;
+    assert_eq!(baseline["baseline"]["applied_generation"], 2, "{baseline}");
+    let sixth = main_requests(&routed, "sixth turn").remove(0);
+    assert!(
+        sixth["tools"].to_string().contains("knowhow"),
+        "Claude Code stopped offering the removed tool: {sixth}"
+    );
+    assert!(
+        sixth.to_string().contains("SIG_CCTWO"),
+        "a request offering the same tools left signed reasoning out: {sixth}"
+    );
+    // The digest beside the floor follows the plan in effect; the floor stays put.
+    let floor_now = rig.runner.stored_floor(&reference).expect("the floor went");
+    assert_eq!(
+        (&floor_now.through_mid, floor_now.through_ordinal),
+        (&floor.through_mid, floor.through_ordinal),
+        "a plan change whose tools Claude Code didn't offer moved the floor"
+    );
+    let floor = floor_now;
+
+    // A restart, on the same tools: nothing moves, and the history goes out with the same
+    // bytes.
+    rig.restart().await;
+    let routed = rig.route_through_gateway().await;
+    routed.answer([named_reply("msg_seventh", "seventh answer")]);
+    assert_eq!(
+        rig.turn(&binding, turn("seventh turn", "seventh")).await["state"],
+        "completed"
+    );
+    let seventh = main_requests(&routed, "seventh turn").remove(0);
+    let shared = sixth["messages"].as_array().unwrap().len() - 1;
+    assert_eq!(
+        seventh["messages"].as_array().unwrap()[..shared],
+        sixth["messages"].as_array().unwrap()[..shared],
+        "the history before the restart renders other bytes"
+    );
+    assert_eq!(rig.runner.stored_floor(&reference), Some(floor));
 }

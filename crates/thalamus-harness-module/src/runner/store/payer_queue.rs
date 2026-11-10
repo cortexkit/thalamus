@@ -1,0 +1,615 @@
+//! The payer records' queue in the runner store (the `runner_payer_queue` group), and the
+//! runner's side of the payer store ([`crate::payer`]).
+//!
+//! - `harness_runner_payer_report`: OpenCode 2 and Pi `primary` reports waiting for the
+//!   transcript row their reply became ([`crate::payer::matching`]), per session in
+//!   arrival order, each with its request group.
+//! - `harness_runner_payer_awaiting`: Pi rows stored before their report arrived, by the
+//!   provider response id the report will carry, with the step key the row is recorded
+//!   under.
+//! - `harness_runner_payer_outbox`: payer rows decided and not yet written to the payer
+//!   store, in the order they were decided. Keyed by attempt, not by session: a row
+//!   decided as its session retires is still written.
+//!
+//! They live here, written in the same transaction as the runner's records, so a restart
+//! loses no report and no decision. Its own namespace, so an older build that doesn't
+//! know these tables still opens the store.
+use super::*;
+use crate::payer::{
+    matching::{self, Decision, End, Queued, RowCounts},
+    report::{kinds, names, Class, Read, Report, Row},
+    Payer,
+};
+use crate::runner::Runner;
+use serde_json::json;
+
+#[cfg(test)]
+#[path = "payer_queue_tests.rs"]
+mod tests;
+
+pub(crate) const NAMESPACE: &str = "runner_payer_queue";
+pub(crate) const VERSION: u32 = 1;
+pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
+    version: VERSION,
+    statements: "CREATE TABLE harness_runner_payer_report (
+        session_ref TEXT NOT NULL, attempt_id TEXT NOT NULL, arrival INTEGER NOT NULL,
+        request_group INTEGER NOT NULL, harness TEXT NOT NULL, session TEXT NOT NULL,
+        report TEXT NOT NULL, received_at_ms INTEGER NOT NULL,
+        PRIMARY KEY(session_ref, attempt_id)) WITHOUT ROWID;
+    CREATE TABLE harness_runner_payer_awaiting (
+        session_ref TEXT NOT NULL, response_id TEXT NOT NULL, step_ref TEXT NOT NULL,
+        stored_at_ms INTEGER NOT NULL,
+        PRIMARY KEY(session_ref, response_id)) WITHOUT ROWID;
+    CREATE TABLE harness_runner_payer_outbox (
+        seq INTEGER PRIMARY KEY, attempt_id TEXT NOT NULL UNIQUE, row TEXT NOT NULL);",
+}];
+
+pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
+    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
+        return Err("runner payer queue schema ahead".into());
+    }
+    Ok(())
+}
+
+/// The feed name the Pi host's rows carry.
+const PI: &str = "pi";
+/// The feed name the OpenCode 2 host's rows carry.
+const OPENCODE: &str = "opencode";
+/// The feed name the Claude Code host's rows carry.
+const CLAUDE_CODE: &str = "claude-code";
+
+impl Tx<'_> {
+    fn payer_fork(&self) -> rusqlite::Result<Option<crate::runner::fork::ForkRecord>> {
+        match self.fork_of_child(self.session_ref)? {
+            Some(id) => self.fork(&id),
+            None => Ok(None),
+        }
+    }
+
+    /// The session's payer identity: the feed name of its host, and the host's own session
+    /// id (the one it had before, while a relaunching host has no handle). A stored fork
+    /// child uses its own OpenCode id even though only its parent has a runner record.
+    /// `None` for an unknown session or a host the payer store doesn't cover.
+    fn payer_host(&self) -> rusqlite::Result<Option<(&'static str, String)>> {
+        let row: Option<(Option<String>, Option<String>)> = self
+            .tx
+            .query_row(
+                "SELECT json_extract(record,'$.harness'), json_extract(record,'$.host.native_id')
+                 FROM harness_runner_session WHERE session_ref=?1",
+                [self.session_ref],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((Some(harness), native)) = row else {
+            return Ok(self.payer_fork()?.map(|fork| (OPENCODE, fork.child)));
+        };
+        let Some(feed) = crate::payer::feed_name(&harness) else {
+            return Ok(None);
+        };
+        let session = native.filter(|id| !id.is_empty()).or_else(|| {
+            self.payer
+                .and_then(|payer| payer.known(self.session_ref))
+                .map(|known| known.session)
+        });
+        Ok(session.map(|session| (feed, session)))
+    }
+
+    /// Queue `rows` for the payer store.
+    fn payer_out(&self, rows: &[Row]) -> rusqlite::Result<()> {
+        for row in rows {
+            self.tx.execute(
+                "INSERT OR IGNORE INTO harness_runner_payer_outbox(attempt_id,row) VALUES (?1,?2)",
+                params![row.attempt_id, super::encode(row)?],
+            )?;
+        }
+        if let Some(payer) = self.payer.filter(|_| !rows.is_empty()) {
+            payer.mark_dirty();
+        }
+        Ok(())
+    }
+
+    /// Take a billing report of this session, received at `now`: a row-less kind goes out
+    /// at once; a Claude Code request goes out tied to its own `request-id`; an OpenCode 2
+    /// or Pi `primary` waits for its row.
+    pub(crate) fn take_billing(&self, report: &Report, now: u64) -> rusqlite::Result<()> {
+        let Some((harness, session)) = self.payer_host()? else {
+            tracing::debug!(target: "payer", session = %self.session_ref,
+                "a billing report names no session the payer store covers; dropped");
+            return Ok(());
+        };
+        let Some(class) = report.class() else {
+            tracing::warn!(target: "payer", session = %self.session_ref, kind = %report.request_kind,
+                "a billing report names a request kind no payer row may carry; dropped");
+            return Ok(());
+        };
+        match class {
+            Class::RowLess(kind) => {
+                self.payer_out(&[Row::row_less(report, harness, &session, kind)])
+            }
+            // The gateway's own report: Claude Code stores a reply it got, whole or cut,
+            // under the response's `request-id`, so the row names it at once. A request
+            // the provider refused, or whose answer Claude Code never got, has no entry.
+            Class::Primary if harness == CLAUDE_CODE => {
+                let stored = report.completed() || report.outcome == names::CUT;
+                let row = if stored {
+                    Row::main(
+                        report,
+                        harness,
+                        &session,
+                        report.provider_request_id.clone(),
+                    )
+                } else {
+                    Row::row_less(report, harness, &session, kinds::FAILED_BEFORE_ROW)
+                };
+                self.payer_out(&[row])
+            }
+            // A finished session stores no more rows, so its report goes out as a leftover
+            // now rather than wait for one.
+            Class::Primary if self.payer_session_done()? => {
+                let item = Queued {
+                    arrival: 0,
+                    group: 0,
+                    received_at_ms: now,
+                    harness: harness.to_owned(),
+                    session,
+                    report: report.clone(),
+                };
+                self.payer_out(&matching::group_rows(&[item], 0, End::Leftover))
+            }
+            Class::Primary => self.queue_report(report, harness, &session, now),
+        }
+    }
+
+    /// Put a `primary` report in the session's queue, in its request group: attempt 1 starts
+    /// a new request, a later attempt joins the newest. A Pi report whose row is already
+    /// stored is matched to it at once.
+    fn queue_report(
+        &self,
+        report: &Report,
+        harness: &str,
+        session: &str,
+        now: u64,
+    ) -> rusqlite::Result<()> {
+        let (arrival, newest): (i64, Option<i64>) = self.tx.query_row(
+            "SELECT COALESCE(MAX(arrival),0)+1, MAX(request_group)
+             FROM harness_runner_payer_report WHERE session_ref=?1",
+            [self.session_ref],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let group = match newest {
+            Some(newest) if report.attempt > 1 => newest,
+            Some(newest) => newest + 1,
+            None => 1,
+        };
+        let added = self.tx.execute(
+            "INSERT OR IGNORE INTO harness_runner_payer_report
+             (session_ref,attempt_id,arrival,request_group,harness,session,report,received_at_ms)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                self.session_ref,
+                report.attempt_id,
+                arrival,
+                group,
+                harness,
+                session,
+                super::encode(report)?,
+                now as i64
+            ],
+        )?;
+        if added == 0 || harness != PI {
+            return Ok(());
+        }
+        let Some(response) = &report.provider_response_id else {
+            return Ok(());
+        };
+        let step_ref: Option<String> = self
+            .tx
+            .query_row(
+                "SELECT step_ref FROM harness_runner_payer_awaiting WHERE session_ref=?1 AND response_id=?2",
+                params![self.session_ref, response],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(step_ref) = step_ref {
+            self.tx.execute(
+                "DELETE FROM harness_runner_payer_awaiting WHERE session_ref=?1 AND response_id=?2",
+                params![self.session_ref, response],
+            )?;
+            self.pi_match(response, &step_ref)?;
+        }
+        Ok(())
+    }
+
+    /// The session's queued reports.
+    fn payer_queued(&self) -> rusqlite::Result<Vec<Queued>> {
+        let mut query = self.tx.prepare(
+            "SELECT arrival, request_group, received_at_ms, harness, session, report
+             FROM harness_runner_payer_report WHERE session_ref=?1",
+        )?;
+        let rows = query
+            .query_map([self.session_ref], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(arrival, group, received, harness, session, report)| {
+                Ok(Queued {
+                    arrival,
+                    group,
+                    received_at_ms: received.max(0) as u64,
+                    harness,
+                    session,
+                    report: super::decode(&report)?,
+                })
+            })
+            .collect()
+    }
+
+    /// Send `group`'s rows to the outbox, its report at `last` ending as `end`, and take
+    /// the group out of the queue.
+    fn payer_resolve(&self, group: &[Queued], last: usize, end: End<'_>) -> rusqlite::Result<()> {
+        let Some(first) = group.first() else {
+            return Ok(());
+        };
+        self.payer_out(&matching::group_rows(group, last, end))?;
+        self.tx.execute(
+            "DELETE FROM harness_runner_payer_report WHERE session_ref=?1 AND request_group=?2",
+            params![self.session_ref, first.group],
+        )?;
+        Ok(())
+    }
+
+    /// Match the queued Pi report carrying `response` to the row recorded as `step_ref`:
+    /// that report is its request's final attempt, and the other reports of its group
+    /// earlier ones. Whether one was queued.
+    fn pi_match(&self, response: &str, step_ref: &str) -> rusqlite::Result<bool> {
+        let queued = self.payer_queued()?;
+        let Some(group) = queued
+            .iter()
+            .find(|item| item.report.provider_response_id.as_deref() == Some(response))
+            .map(|item| item.group)
+        else {
+            return Ok(false);
+        };
+        let groups = matching::groups(queued);
+        let Some(members) = groups.iter().find(|members| members[0].group == group) else {
+            return Ok(false);
+        };
+        let last = members
+            .iter()
+            .position(|item| item.report.provider_response_id.as_deref() == Some(response))
+            .unwrap_or(members.len() - 1);
+        self.payer_resolve(members, last, End::Matched(step_ref))?;
+        Ok(true)
+    }
+
+    /// A finished step of this session was stored for the first time: give its payer row
+    /// its `step_ref`. Only OpenCode 2 and Pi steps are matched here; the gateway names
+    /// Claude Code's itself. Nothing is done while the payer store isn't open.
+    pub(super) fn payer_on_step(&self, mid: &str, row: &Value) -> rusqlite::Result<()> {
+        let Some(payer) = self.payer else {
+            return Ok(());
+        };
+        let Some((harness, _)) = self.payer_host()? else {
+            return Ok(());
+        };
+        match harness {
+            OPENCODE => self.opencode2_step(payer, mid, row),
+            PI => self.pi_step(payer, mid, row),
+            _ => Ok(()),
+        }
+    }
+
+    /// Fork answers live on the shared server, not in runner steps. The fork reader
+    /// supplies the same assistant rows and usage counts the normal step path matches.
+    pub(crate) fn payer_on_fork_rows(&self, rows: &[Value]) -> rusqlite::Result<()> {
+        if self.payer_fork()?.is_none() {
+            return Ok(());
+        }
+        for row in rows.iter().filter(|row| row["type"] == "assistant") {
+            if let Some(mid) = row["id"].as_str().filter(|mid| !mid.is_empty()) {
+                self.payer_on_step(mid, row)?;
+            }
+        }
+        self.payer_flush(None)
+    }
+
+    fn opencode2_step(&self, payer: &Payer, mid: &str, row: &Value) -> rusqlite::Result<()> {
+        let groups = matching::groups(self.payer_queued()?);
+        let row = RowCounts::opencode2(row);
+        match matching::on_row(&groups, &row) {
+            Decision::Nothing => Ok(()),
+            Decision::Matched { group, leftovers } => {
+                for members in &groups {
+                    let id = members[0].group;
+                    if leftovers.contains(&id) {
+                        self.payer_resolve(members, members.len() - 1, End::Leftover)?;
+                    } else if id == group {
+                        self.payer_resolve(members, members.len() - 1, End::Matched(mid))?;
+                    }
+                }
+                Ok(())
+            }
+            Decision::Mismatch { group } => {
+                let Some(members) = groups.iter().find(|members| members[0].group == group) else {
+                    return Ok(());
+                };
+                let last = members.len() - 1;
+                payer.count_mismatch();
+                tracing::warn!(target: "payer", session = %self.session_ref, message = %mid,
+                    attempt_id = %members[last].report.attempt_id,
+                    report = ?members[last].report.total(), row = ?row,
+                    "no queued billing report agrees with the stored row; the oldest goes out unmatched");
+                self.payer_resolve(members, last, End::Unmatched)
+            }
+        }
+    }
+
+    fn pi_step(&self, payer: &Payer, mid: &str, row: &Value) -> rusqlite::Result<()> {
+        let Some(response) = row["message"]["responseId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+        else {
+            return Ok(());
+        };
+        let Ok(step_ref) =
+            crate::runner::step_events::harness_step_ref(crate::pi_head::HARNESS, row, mid)
+        else {
+            return Ok(());
+        };
+        if self.pi_match(response, &step_ref)? {
+            return Ok(());
+        }
+        // The report hasn't come yet: the row waits for it, for as long as a report waits
+        // for its row.
+        self.tx.execute(
+            "INSERT OR REPLACE INTO harness_runner_payer_awaiting(session_ref,response_id,step_ref,stored_at_ms)
+             VALUES (?1,?2,?3,?4)",
+            params![self.session_ref, response, step_ref, payer.now() as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Send the session's queued requests out as leftovers ([`crate::payer::matching`]):
+    /// every one when `cutoff` is `None` (the session is done or retiring), otherwise
+    /// those whose newest report arrived at or before `cutoff`. Pi rows still waiting for
+    /// their report are forgotten the same way.
+    pub(crate) fn payer_flush(&self, cutoff: Option<u64>) -> rusqlite::Result<()> {
+        for members in matching::groups(self.payer_queued()?) {
+            let newest = members
+                .iter()
+                .map(|item| item.received_at_ms)
+                .max()
+                .unwrap_or(0);
+            if cutoff.is_none_or(|cutoff| newest <= cutoff) {
+                self.payer_resolve(&members, members.len() - 1, End::Leftover)?;
+            }
+        }
+        self.tx.execute(
+            "DELETE FROM harness_runner_payer_awaiting WHERE session_ref=?1 AND (?2 IS NULL OR stored_at_ms<=?2)",
+            params![self.session_ref, cutoff.map(|cutoff| cutoff as i64)],
+        )?;
+        Ok(())
+    }
+
+    /// As the session's lifetime is retired, before its tables are erased: its queued
+    /// requests go out as leftovers, so retiring it loses none. A store older than these
+    /// tables (an older copy of the store, onto which `crate::removals` replays this
+    /// retirement) has nothing queued.
+    pub(super) fn payer_retire(&self) -> rusqlite::Result<()> {
+        let exists: bool = self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_runner_payer_report')",
+            [],
+            |r| r.get(0),
+        )?;
+        if exists {
+            self.payer_flush(None)?;
+        }
+        Ok(())
+    }
+
+    /// Up to `limit` outbox rows, oldest first, with their outbox positions.
+    fn payer_outbox(&self, limit: usize) -> rusqlite::Result<Vec<(i64, Row)>> {
+        let mut query = self
+            .tx
+            .prepare("SELECT seq, row FROM harness_runner_payer_outbox ORDER BY seq LIMIT ?1")?;
+        let rows = query
+            .query_map([limit as i64], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(seq, row)| Ok((seq, super::decode(&row)?)))
+            .collect()
+    }
+
+    /// The sessions with queued reports or waiting Pi rows that may be due to go out:
+    /// one past `cutoff`, or a session that is done or no longer recorded.
+    fn payer_due(&self, cutoff: u64) -> rusqlite::Result<Vec<String>> {
+        let mut query = self.tx.prepare(
+            "SELECT DISTINCT q.session_ref FROM (
+                SELECT session_ref, received_at_ms AS at FROM harness_runner_payer_report
+                UNION ALL SELECT session_ref, stored_at_ms FROM harness_runner_payer_awaiting) q
+             LEFT JOIN harness_runner_session s ON s.session_ref=q.session_ref
+             WHERE q.at<=?1 OR s.session_ref IS NULL
+                OR json_extract(s.record,'$.expired_at') IS NOT NULL
+                OR json_extract(s.record,'$.ended_reason') IS NOT NULL",
+        )?;
+        let rows = query
+            .query_map([cutoff as i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(rows)
+    }
+
+    /// Whether this session is done: ended for good, or no longer recorded.
+    fn payer_session_done(&self) -> rusqlite::Result<bool> {
+        if let Some(fork) = self.payer_fork()? {
+            return Ok(fork.finished_at_ms.is_some() || fork.child_deleted);
+        }
+        Ok(self
+            .tx
+            .query_row(
+                "SELECT json_extract(record,'$.expired_at') IS NOT NULL
+                     OR json_extract(record,'$.ended_reason') IS NOT NULL
+                 FROM harness_runner_session WHERE session_ref=?1",
+                [self.session_ref],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(true))
+    }
+
+    /// Every session record, in the form [`Payer::observe`] reads: its harness, host
+    /// session, owner and whether it ended.
+    fn payer_records(&self) -> rusqlite::Result<Vec<(String, Value)>> {
+        let mut query = self.tx.prepare(
+            "SELECT session_ref, json_extract(record,'$.harness'), json_extract(record,'$.host.native_id'),
+                    json_extract(record,'$.owner'),
+                    json_extract(record,'$.expired_at') IS NOT NULL OR json_extract(record,'$.ended_reason') IS NOT NULL
+             FROM harness_runner_session",
+        )?;
+        let rows = query
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, bool>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .map(|(session_ref, harness, native, owner, done)| {
+                let owner = owner
+                    .and_then(|owner| serde_json::from_str::<Value>(&owner).ok())
+                    .unwrap_or(Value::Null);
+                let record = json!({
+                    "harness": harness,
+                    "host": {"native_id": native},
+                    "owner": owner,
+                    "ended_reason": if done { json!("done") } else { Value::Null },
+                });
+                (session_ref, record)
+            })
+            .collect())
+    }
+}
+
+impl Runner {
+    /// Open the runner's side of the payer store: every session already recorded is
+    /// declared before any of its requests goes out, and [`crate::payer::run`] starts
+    /// writing the runner's decided rows.
+    pub(crate) fn enable_payer(self: &Arc<Self>, payer: Arc<Payer>) -> Result<(), Error> {
+        for (session_ref, record) in self.store.read("", |tx| tx.payer_records())? {
+            payer.observe(&session_ref, &record);
+        }
+        for fork in self
+            .store
+            .read("", |tx| tx.all_forks::<crate::runner::fork::ForkRecord>())?
+        {
+            payer.observe_fork(&fork);
+        }
+        *self.store.payer.write().unwrap_or_else(|p| p.into_inner()) = Some(payer.clone());
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(crate::payer::run(Arc::downgrade(self), payer));
+            }
+            Err(_) => {
+                tracing::warn!(target: "payer", "no runtime to write payer rows on; they wait in the runner store");
+            }
+        }
+        Ok(())
+    }
+
+    /// The payer store, when it is open.
+    pub(crate) fn payer(&self) -> Option<Arc<Payer>> {
+        self.store
+            .payer
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Take a routing report of `session_ref` that is a billing report, and say whether it
+    /// was one. A billing report is never handed on to routing, whatever becomes of it.
+    pub(crate) fn take_billing_report(&self, session_ref: &str, report: &Value) -> bool {
+        let report = match Report::read(report) {
+            Read::NotBilling => return false,
+            Read::Early => return true,
+            Read::Malformed(member) => {
+                tracing::warn!(target: "payer", session = %session_ref, member,
+                    "a billing report lacks a member its payer row needs, or has it in the wrong type; dropped");
+                return true;
+            }
+            Read::Billing(report) => report,
+        };
+        let Some(payer) = self.payer() else {
+            return true;
+        };
+        let now = payer.now();
+        if let Err(error) = self
+            .store
+            .write(session_ref, |tx| tx.take_billing(&report, now))
+        {
+            tracing::warn!(target: "payer", session = %session_ref, %error,
+                "a billing report could not be queued; its request goes without a payer row");
+        }
+        true
+    }
+
+    /// One round of the payer writer: send out the requests past [`crate::payer::WAIT_MS`]
+    /// and those of finished sessions, then write the outbox to the payer store
+    /// ([`Store::payer_drain`]). Returns how many rows were written.
+    pub(crate) fn payer_round(&self, payer: &Payer) -> Result<usize, Error> {
+        for fork in self
+            .store
+            .read("", |tx| tx.all_forks::<crate::runner::fork::ForkRecord>())?
+        {
+            payer.observe_fork(&fork);
+        }
+        let cutoff = payer.now().saturating_sub(crate::payer::WAIT_MS);
+        for session_ref in self.store.read("", |tx| tx.payer_due(cutoff))? {
+            self.store.write(&session_ref, |tx| {
+                let cutoff = (!tx.payer_session_done()?).then_some(cutoff);
+                tx.payer_flush(cutoff)
+            })?;
+        }
+        self.store.payer_drain(payer)
+    }
+}
+
+impl Store {
+    /// Write the outbox to the payer store in batches, oldest first, deleting each batch
+    /// once the payer store has it. Returns how many rows were new there.
+    pub(crate) fn payer_drain(&self, payer: &Payer) -> Result<usize, Error> {
+        let mut written = 0;
+        loop {
+            let batch = self.read("", |tx| tx.payer_outbox(crate::payer::BATCH))?;
+            let Some(&(through, _)) = batch.last() else {
+                break;
+            };
+            let rows: Vec<Row> = batch.iter().map(|(_, row)| row.clone()).collect();
+            written += payer.insert(&rows)?;
+            self.write("", |tx| {
+                tx.tx.execute(
+                    "DELETE FROM harness_runner_payer_outbox WHERE seq<=?1",
+                    [through],
+                )?;
+                Ok(())
+            })?;
+            if batch.len() < crate::payer::BATCH {
+                break;
+            }
+        }
+        Ok(written)
+    }
+}

@@ -175,6 +175,24 @@ pub struct SetupState {
     /// step instead of being sent in a loop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_at_ms: Option<u64>,
+    /// Whether the provider's catalog entry listed `compaction-entry-speaks-for/v1` when
+    /// the runner last called Setup (compaction contract W1.4): only then do the entries
+    /// it is sent carry the agent each relayed message speaks for. Read again at every
+    /// Setup and kept until the next, across restarts of this module. Omitted while
+    /// false, so a session no such provider serves stores what it stored before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub entry_speaks_for: bool,
+    /// Whether the provider's catalog entry listed `compaction-signed-floor/v1` when the
+    /// runner last called Setup (compaction contract W1.4, W3.5): only then do Setup and
+    /// conditions carry the session's signed floor. Read at every Setup and kept until
+    /// the next. Omitted while false, so a session no such provider serves stores what it
+    /// stored before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signed_floor: bool,
+    /// Whether the provider declared `compaction-notes-tokens/v1` at its latest
+    /// Setup. False keeps the persistent notes in the notice's system count.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notes_tokens: bool,
 }
 
 pub struct CompactionStore(Arc<SqliteStore>);

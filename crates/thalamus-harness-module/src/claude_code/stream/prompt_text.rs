@@ -30,6 +30,37 @@ pub const MARK: char = '\u{E000}';
 /// so a Claude Code update has to pass that test again.
 pub const STEER_WRAPPER: &str = "The user sent a new message while you were working:\n";
 
+/// The text Claude Code 2.1.318 puts after a steer's words when it hands the steer to the
+/// model mid-turn, in exactly this wording: with [`STEER_WRAPPER`] before the words, it is
+/// the whole of the `role: system` message Claude Code sends for the steer.
+/// `real_claude_code_each_senders_send_starts_a_row_naming_it` proves the wording.
+pub const STEER_TAIL: &str = "\n\nThis is how Claude Code surfaces messages the user sends mid-turn \u{2014} within the running turn, often alongside the next tool result, rather than as a separate conversation turn. Address the message above as you continue this turn.";
+
+/// The words of the steer `message` carries, when it is exactly the message Claude Code
+/// 2.1.318 sends the model for one steer mid-turn: a `role: system` message whose whole
+/// content is one text (its string content, or one whole text block) made of
+/// [`STEER_WRAPPER`], the words and [`STEER_TAIL`]. `message` is as read, the host's mark
+/// already taken off ([`restore_message`]). `None` for any other message.
+pub fn steer_words(message: &Value) -> Option<&str> {
+    if message["role"] != "system" {
+        return None;
+    }
+    let text = match &message["content"] {
+        Value::String(text) => text.as_str(),
+        Value::Array(blocks) => match blocks.as_slice() {
+            [block] => match crate::claude_code::journal::image_note::block_of(block) {
+                crate::claude_code::journal::image_note::Block::Text(text) => text,
+                _ => return None,
+            },
+            _ => return None,
+        },
+        _ => return None,
+    };
+    text.strip_prefix(STEER_WRAPPER)?
+        .strip_suffix(STEER_TAIL)
+        .filter(|words| !words.is_empty())
+}
+
 /// The text to write to Claude Code for a person's prompt or steer `text`: with one
 /// [`MARK`] in front when it starts with `/`, with the mark itself, or with
 /// [`STEER_WRAPPER`], and as sent otherwise.
@@ -306,5 +337,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Claude Code's mid-turn message for one steer gives the steer's words, as sent; any
+    /// other message, or one that differs from Claude Code's wording by a character, gives
+    /// none.
+    #[test]
+    fn a_steers_words_come_only_from_claude_codes_exact_mid_turn_message() {
+        let wrapped = |words: &str| format!("{STEER_WRAPPER}{words}{STEER_TAIL}");
+        let as_blocks =
+            json!({"role": "system", "content": [{"type": "text", "text": wrapped("go on")}]});
+        assert_eq!(steer_words(&as_blocks), Some("go on"));
+        let as_string = json!({"role": "system", "content": wrapped("two\nlines")});
+        assert_eq!(steer_words(&as_string), Some("two\nlines"));
+        for other in [
+            json!({"role": "user", "content": wrapped("go on")}),
+            json!({"role": "system", "content": wrapped("")}),
+            json!({"role": "system", "content": format!("{}go on{STEER_TAIL}", &STEER_WRAPPER[1..])}),
+            json!({"role": "system", "content": format!("{STEER_WRAPPER}go on{}", &STEER_TAIL[..STEER_TAIL.len() - 1])}),
+            json!({"role": "system", "content": [{"type": "text", "text": wrapped("a")},
+                {"type": "text", "text": "more"}]}),
+            json!({"role": "system", "content": [{"type": "text", "text": wrapped("a"),
+                "citations": []}]}),
+        ] {
+            assert_eq!(steer_words(&other), None, "{other}");
+        }
+        assert!(STEER_TAIL.contains("mid-turn \u{2014} within the running turn"));
     }
 }

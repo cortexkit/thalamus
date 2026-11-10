@@ -45,6 +45,12 @@ impl EntryCodec for Anthropic {
         true
     }
 
+    /// A client sends a call's result in a `user` message after the answer that made the
+    /// call, and the Claude Code host stores that answer while the call runs.
+    fn answer_stored_before_its_results(&self) -> bool {
+        true
+    }
+
     fn decode<'a>(&self, value: &'a Value) -> DecodedEntry<'a> {
         #[cfg(test)]
         super::DECODES.set(super::DECODES.get() + 1);
@@ -90,6 +96,7 @@ impl EntryCodec for Anthropic {
             // messages created after the head was hosted count) from taking one of
             // these for a person's turn: nobody types into a hosted Claude Code session.
             created: 0,
+            finished_at: None,
             native: true,
             settled: true,
             turn: is_turn(value),

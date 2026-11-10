@@ -69,6 +69,7 @@ LOCAL_HOST_BINARY = {
     # showed under that number, with the app's client_message_id.
     "thalamus-harness-module pi_head::open::tests::real_pi_tag_read_answers_a_person_message",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_applies_a_plan_change_at_the_next_run",
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_a_tool_change_strips_earlier_signed_reasoning",
     # The same Pi: a deferred plan change keeps the old surface on the same model and
     # applies at the run after the person switches Pi to another model.
     "thalamus-harness-module pi_head::open::tests::real_pi_head_applies_a_deferred_plan_change_when_the_model_changes",
@@ -107,6 +108,7 @@ LOCAL_HOST_BINARY = {
     # listing turn_system first rides its tool result while the model takes no turn notes,
     # then lands as a note listed with the same anchor and text on every later request.
     "thalamus-harness-module pi_head::open::tests::real_pi_head_turn_notes_reach_the_auth_plugin_on_every_later_request",
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_billing_report_matches_its_row_by_response_id",
     # The same Pi: a plan tool call Pi would run on a coerced copy of its arguments (a
     # null for a required string) never reaches the provider and the model reads why; a
     # valid call reaches it exactly as the model wrote it.
@@ -163,6 +165,21 @@ LOCAL_HOST_BINARY = {
     # tools, and reads them back.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_runs_a_turn_and_stores_it",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_sessions_each_get_their_own_plan_tools",
+    # Agent streams on each real host (OpenCode 2 in THALAMUS_OPENCODE2_BIN, Pi in PI_BIN,
+    # Claude Code in THALAMUS_CLAUDE_CODE_BIN, each with python3): a head streamed to a
+    # stand-in session door through turns with a tool call and an edit, its harness data
+    # deleted and rebuilt from the stream, and its next model request byte for byte the
+    # one sent before; and an OpenCode 2 turn that completes while the door answers nothing.
+    "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_session_is_rebuilt_exactly_from_its_stream",
+    "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_a_turn_never_waits_on_a_stalled_stream",
+    "thalamus-harness-module pi_head::open::tests::agent_streams::real_pi_session_file_is_rebuilt_exactly_from_its_stream",
+    # Pi in PI_BIN with python3: the module's store a turn ahead of a Pi session file
+    # rebuilt from its stream, as a restore can leave it. The extension's resync succeeds,
+    # the runner serves the history the file holds and raises its history version once
+    # (the counter readers watch to learn that earlier history was rewritten, as after an
+    # undo), and the repeated turn's request is byte for byte the one the file gave before.
+    "thalamus-harness-module pi_head::open::tests::agent_streams::real_pi_resyncs_a_store_a_turn_ahead_of_its_rebuilt_session_file",
+    "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_session_file_is_rebuilt_exactly_from_its_stream",
     # A plan offering apply_patch and write but no edit, as the AFT tool provider's catalog
     # does for GPT models, is admitted on a GPT model id, and its apply_patch call runs in
     # the module with no permission prompt and its result reaching the model.
@@ -198,6 +215,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_plan_change_waits_as_a_note_until_its_reconcile_point",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_route_without_a_note_form_applies_a_system_change_and_holds_tools",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_model_change_applies_a_waiting_plan_change",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_tool_change_strips_earlier_signed_reasoning",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_tool_change_strips_earlier_signed_reasoning_under_a_view",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_records_the_pages_apps_read",
     # A tool call held by its provider when the module stops is answered from its durable
     # record after the module comes back, and reaches the provider exactly once.
@@ -231,6 +250,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_routes_retry_after_a_stop_answers_the_same_and_commits_nothing_twice",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_report_queued_while_the_module_was_away_is_applied_once",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_replay_reads_tool_calls_by_page",
+    # Display rows and reads with display facts give each OpenCode 2 call the same times.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_display_rows_and_reads_agree_on_each_calls_times",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_refused_step_ends_its_run_without_a_model_call",
     # A moved head whose applied view was dropped, and a request over the model's window
     # whose ride brought no view, end `compaction_unavailable` with no model request.
@@ -249,6 +270,10 @@ LOCAL_HOST_BINARY = {
     # The same server: a running tool call's start reaches a subscriber while the call
     # runs, before its finish, and a replay from the start taken mid-call carries it.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_running_calls_start_reaches_subscribers_while_it_runs",
+    # The same server: a call its run's owner stopped while its provider held it finishes
+    # `cancelled` live, reads `failed` on run.tool_calls, and `unanswered: cancelled` on
+    # its tool time and display row.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_call_a_caller_stopped_finishes_cancelled",
     # The same server: a live attach while a call runs first replays the running step's
     # controls (its reply's start and the call's start) before the display snapshot, and
     # a live attach with the run over replays nothing.
@@ -273,6 +298,9 @@ LOCAL_HOST_BINARY = {
     # session started by a send, reaches the model as AFT's notice text, riding the next
     # tool result or starting a run on an idle session, never as raw JSON.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_background_completion_reaches_the_model_as_afts_notice",
+    # The same server, restarted: an idle session's route to AFT opens again with no
+    # tool call, so a completion pushed after the restart starts a run carrying it.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_completion_after_a_restart_wakes_an_idle_session",
     # The same server: rides are served as notices on their carrying message and
     # announced live, and a send's display marks are kept, served and refused before any
     # write.
@@ -286,6 +314,7 @@ LOCAL_HOST_BINARY = {
     # of its run, tool_wait() names a held plan tool call, and the plugin's touches move the
     # module's cache clock, a warm one counting as no step or spend.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_cache_policy_reaches_the_auth_plugin_and_its_touches_move_the_clock",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_billing_reports_match_their_stored_rows_in_the_payer_store",
     # The same server started with the module's vault relay switched on and a stand-in vault
     # behind it: a stand-in auth plugin reads its share through the accessor the bridge
     # plugin installs, gets the vault's receipt field for field and not_found outside it.
@@ -308,6 +337,9 @@ LOCAL_HOST_BINARY = {
     # marked notice (core's inbox bundles), steered in, started on an idle session or
     # ridden on a tool result, reach session.entries as notices naming the owner.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_the_owners_notices_reach_compaction_as_notices",
+    # Another agent's words relayed as a notice reach a compaction provider that declares
+    # compaction-entry-speaks-for/v1 with the agent named on their entry.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_relayed_agent_notice_reaches_compaction_as_the_agents_words",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_display_rows_name_each_messages_sender",
     # Each module-sent message names its send's own key beside its sender on opted-in
     # reads and raw history, and an unkeyed send from a plan-named sender is refused.
@@ -316,6 +348,7 @@ LOCAL_HOST_BINARY = {
     # that number, with the app's client_message_id, also after a cut took the message
     # out of later requests; a call made after the cut gets unknown_tag.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_tag_read_answers_a_person_message_through_a_cut",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_tag_read_of_a_native_synthetic_message_says_host_with_the_switch_on",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_sends_an_upload_in_the_prompt_and_reads_it_back",
     # A stored photo reads back with media: "media_refs" as the descriptors media_ref, on
     # session.read and raw session.history, and its bytes by that ref's digest.
@@ -392,6 +425,7 @@ LOCAL_HOST_BINARY = {
     # billing roots file before its first model request, and deleted only once Astrocyte's
     # read watermark is past its done time plus the grace period.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_children_are_billed_before_they_go",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_payer_rows_join_the_childs_stored_answers",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_gone_or_undeletable_fork_child_is_settled",
     # THALAMUS_CLAUDE_CODE_BIN (Claude Code 2.1.318, staged by probes/claude-code-linux/
     # fetch.sh) and python3 (probes/claude-code-linux/standin.py as the model): the module
@@ -435,6 +469,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_declares_its_session_to_astrocyte_before_its_first_request",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_model_switch_records_rewritten_rows_and_blobs",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_text_only_thinking_rewrite_keeps_provider_identity_once",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_a_tool_change_strips_earlier_signed_reasoning",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_retry_usage_is_counted_once_and_survives_restart",
     # The first rig: a session stored with content-hash answer ids moves to provider
     # message ids in one write at the next start; that write interrupted after each step
@@ -452,6 +487,7 @@ LOCAL_HOST_BINARY = {
     # never as one of Claude Code's own commands: the host marks it, the gateway and the
     # session-file reader take the mark off.
     "thalamus-harness-module runner::tests_claude_code_real::groups::real_claude_code_takes_a_slash_send_as_plain_user_text",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_gateway_writes_a_payer_row_per_forwarded_request",
     # The send-side groups a Claude Code session serves from the shared runner, each
     # against the conformance kit's cases: marks and client message ids, wake directives,
     # the rich UI stamp, user commands, sender succession, a granted interrupt, the
@@ -465,12 +501,16 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::groups::real_claude_code_a_run_a_module_shutdown_cut_records_why",
     "thalamus-harness-module runner::tests_claude_code_real::groups::real_claude_code_retract_withdraws_only_a_send_not_yet_handed_over",
     # Live events on session.subscribe: a tool turn followed as it happens, a run its
-    # Claude Code process's death ended, a module sender named on its message, and a
-    # response cut mid-stream and followed by another request.
+    # Claude Code process's death ended, a module sender named on its message, a response
+    # cut mid-stream and followed by another request, a running call's start reaching
+    # subscribers (and a mid-call attach) while it runs, and the order Claude Code runs a
+    # call and writes its answer in, which publishing the running call's start rests on.
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_subscriber_follows_a_tool_turn_as_it_happens",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_process_exit_ends_its_run_once_after_its_rows",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_senders_message_names_it_when_it_starts",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_cut_and_retried_response_leaves_only_the_stored_answer",
+    "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_running_calls_start_reaches_subscribers_while_it_runs",
+    "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_writes_an_answer_after_running_its_call_and_before_it_returns",
     # Requests rendered from the plan: the plan-text block a launch and a resume send, where
     # Claude Code's control message stands, a plan note joined to it, a change applied at
     # its reconcile point (across a restart and a --resume relaunch), a request without
@@ -496,15 +536,19 @@ LOCAL_HOST_BINARY = {
     # run's end settles its record, publishes nothing, and is what reads list.
     "thalamus-harness-module runner::tests_claude_code_real::stop_all::real_claude_code_stop_all_stops_a_long_mutating_call_and_ends_the_turn_once",
     "thalamus-harness-module runner::tests_claude_code_real::stop_all::real_claude_code_a_result_after_stop_alls_run_end_settles_the_record_and_publishes_nothing",
+    "thalamus-harness-module runner::tests_claude_code_real::host_parts::real_claude_code_marks_the_interrupt_marker_only_with_the_switch_on",
     # Photos and files on Claude Code: a send's uploads reach the model as stdin image
     # and document blocks with their bytes (an unsupported type refused before sending),
     # a send of files alone lands where Claude Code first sent it, media bytes are read
     # from Claude Code's session file after a restart and refused like the session's text
-    # once the file is gone, and a steered photo reaches the running turn.
+    # once the file is gone, and a steered photo reaches the running turn. Claude Code's
+    # note naming its saved copy of a photo leaves the requests and reads of a session this
+    # build created, and stays, byte for byte, on one an earlier build created.
     "thalamus-harness-module runner::tests_claude_code_real::media::real_claude_code_sends_photos_and_a_document_as_stdin_blocks_with_their_bytes",
     "thalamus-harness-module runner::tests_claude_code_real::media::real_claude_code_lands_a_send_of_files_alone",
     "thalamus-harness-module runner::tests_claude_code_real::media::real_claude_code_reads_media_from_the_session_file_and_refuses_it_once_the_file_is_gone",
     "thalamus-harness-module runner::tests_claude_code_real::media::real_claude_code_takes_a_steered_photo_into_the_running_turn",
+    "thalamus-harness-module runner::tests_claude_code_real::media::real_claude_code_image_notes_leave_only_new_sessions",
     # Retention on Claude Code: an expired session's reads answer expired at once, while
     # its folder and session file stay until Astrocyte's acknowledgement lists it and an
     # hour has passed since it became done, across module restarts, the acknowledgement
@@ -526,6 +570,18 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_ends_a_run_when_a_required_tools_change_cant_be_installed",
     "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_checks_a_runs_first_request_against_the_tools_change",
     "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_goes_ahead_on_a_route_change_with_a_tools_change_pending",
+    # The conformance kit's Claude Code defects: Claude Code's own ask for visible output
+    # read as host text, each sender's send starting a row named for it, a run cut at its
+    # output cap ending there, Claude Code's context guard ending a run as
+    # context_overflow, a reused tool_use id refused unrun, reasoning tokens reported only
+    # when the provider did, and a plan with no system text running.
+    "thalamus-harness-module runner::tests_claude_code_real::host_parts::real_claude_code_marks_its_ask_for_visible_output_as_host_text",
+    "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_each_senders_send_starts_a_row_naming_it",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_ends_a_run_cut_at_its_output_cap_without_going_on",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_ends_a_run_its_context_guard_refuses_as_context_overflow",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_refuses_a_tool_use_id_a_later_step_uses_again",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_reports_reasoning_tokens_only_when_the_provider_did",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_runs_a_plan_with_no_system_text",
     # Each run's model and effort (head selection): set by the mod's turn.step hook from
     # what the module writes before the run's prompt, a request without them held at the
     # gateway, selections Claude Code can't run refused, and a plan's model taking effect
@@ -534,6 +590,28 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::selection::real_claude_code_holds_a_request_that_doesnt_carry_its_runs_selection",
     "thalamus-harness-module runner::tests_claude_code_real::selection::real_claude_code_refuses_a_selection_it_cant_run",
     "thalamus-harness-module runner::tests_claude_code_real::selection::real_claude_code_applies_a_plan_model_change_at_the_next_run_start",
+    # The gateway rig, and the first rig for the legacy-id upgrade: records the sample set
+    # runner-pages-claude-code-v1 (the reads, display histories, heads and live frames of
+    # thirteen cases) into THALAMUS_RECORD_DIR when that is set, refusing to write one that
+    # holds an email address or a machine's home or temporary folder.
+    "thalamus-harness-module runner::tests_claude_code_real::pages::real_claude_code_records_the_pages_apps_read",
+    # Compaction on Claude Code: the host's table of model limits held to Claude Code
+    # 2.1.318's own window (as its get_context_usage control request reports it) and the
+    # max_tokens its request journal records; and the runner's marker written through
+    # /compact, counted written, with the history numbered on across it after a module
+    # restart and --resume; every request rendered from the view by the gateway across the
+    # marker and the resume, refusals included; and a session without a compaction provider
+    # forwarded byte for byte as the capture taken before the gateway rendered views.
+    "thalamus-harness-module runner::tests_claude_code_real::compaction::real_claude_code_reports_the_model_limits_the_host_lists",
+    "thalamus-harness-module runner::tests_claude_code_real::compaction::real_claude_code_writes_the_runners_marker_and_numbers_on_across_it",
+    "thalamus-harness-module runner::tests_claude_code_real::compaction::real_claude_code_renders_each_request_from_its_view_across_a_marker_and_a_resume",
+    "thalamus-harness-module runner::tests_claude_code_real::compaction::real_claude_code_without_a_compaction_provider_forwards_as_before",
+    # The same rig with --features test-support, run by hand: THALAMUS_CC_LIVE=1 sends one
+    # short session to Anthropic (claude-haiku-5-5) on Claude Code's own sign-in, through
+    # the gateway's pass-through mode, with a compaction view handed over mid tool loop;
+    # THALAMUS_TEST_CLAUDE_CODE_UPSTREAM=standin sends it to the stand-in model instead.
+    # Without either it refuses to run.
+    "thalamus-harness-module runner::tests_claude_code_real::compaction_live::real_claude_code_renders_a_view_mid_tool_loop_on_a_live_model",
     # THALAMUS_OMP_BIN names private OMP 18.11.1 dist/cli.js; THALAMUS_BUN_BIN names
     # Bun 1.4.2. Empty private HOME/cwd, no tools, loopback fake model; never user quota.
     "thalamus-harness-omp host::tests::real_omp_private_host",
@@ -615,6 +693,11 @@ LOCAL_BENCHMARKS = {
     # in release mode with --nocapture: the per-step cost a compaction runner must keep
     # flat as a session grows.
     "thalamus-harness-module pi_head::open::tests::pi_step_cost_at_1k_and_150k_entries",
+    # The same per-step cost for a Claude Code session under a compaction view, part by
+    # part (the gateway's step path, the host's pass, the notice and the provider's read),
+    # at 1,000, 150,000 and 500,000 entries taking turns step by step, in release mode with
+    # --nocapture; THALAMUS_COST_OUT names the folder its raw data goes to.
+    "thalamus-harness-module runner::tests_claude_code::step_cost::claude_code_step_cost_at_1k_150k_and_500k_entries",
     # How the module's memory and time grow as a long Pi history is handed over in batches.
     "thalamus-harness-module pi_head::open::tests::pi_history_handover_memory",
     # How long session.adopt takes on a Pi head while a 117,000-entry journal is handed
@@ -656,6 +739,10 @@ LOCAL_BENCHMARKS = {
     # What reading a Pi head's stdout costs for a reply streamed as 1,000 and 150,000
     # text-update records, in release mode with --nocapture.
     "thalamus-harness-module pi_hosted::rpc::tests::stdout_read_cost_at_1k_and_150k_records",
+    # What the routing observation outbox adds to each account observation: one insert
+    # when it is made and one delete once routing has it, each in its own transaction on
+    # a file-backed store, over 5,000 observations, in release mode with --nocapture.
+    "thalamus-harness-module routing::tests::outbox_write_cost_per_observation",
 }
 
 # Explicit capacity proofs, run on Linux with --ignored --nocapture. 175,000 synthetic

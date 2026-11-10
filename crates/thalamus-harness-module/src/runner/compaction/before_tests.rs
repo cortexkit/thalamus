@@ -1,10 +1,10 @@
 //! A `session.entries` read that needs entries from before the session's window is
 //! answered from just those entries, read from the host one at a time, with the same
-//! bytes reading the whole transcript gives: for every selector, on OpenCode 2's rows
-//! and Pi's, with the facts an entry takes from beside its own message among them (the
-//! module's send that delivered a prompt, the view a reply was written under, a send
-//! delivered with a tool's result, a tool result Pi stores in the message after its
-//! call) and the part numbers earlier requests recorded.
+//! bytes reading the whole transcript gives: for every selector, on OpenCode 2's rows,
+//! Pi's and Claude Code's, with the facts an entry takes from beside its own message among
+//! them (the module's send that delivered a prompt, the view a reply was written under, a
+//! send delivered with a tool's result, a tool result Pi or Claude Code stores in a message
+//! after its call) and the part numbers earlier requests recorded.
 //!
 //! Two reads come first, since a provider makes both whenever it sets a session up, so a
 //! module restart makes them on every session at once: the newest summary's end, the
@@ -292,6 +292,15 @@ async fn pi_reads_before_the_window_answer_as_the_whole_transcript() {
     reads_before_the_window_answer_as_the_whole_transcript(Shape::Pi).await;
 }
 
+/// Claude Code's host serves a message as the body a model request carried, not as the
+/// row its compaction maps, so the rows read before the window come from its transcript
+/// rows alone ([`crate::runner::host::Host::transcript_rows`]), each tool result from the
+/// message after its call.
+#[tokio::test]
+async fn claude_code_reads_before_the_window_answer_as_the_whole_transcript() {
+    reads_before_the_window_answer_as_the_whole_transcript(Shape::ClaudeCode).await;
+}
+
 /// Hand over a view whose cut is the newest model step's own row before row `before`:
 /// a step that called a tool, whose result Pi stores in the row after it. Answers the
 /// cut's row.
@@ -399,7 +408,7 @@ async fn the_cut_message_costs_one_message_read(shape: Shape) {
 
     let ends = params(mids(&[&mid(second), &mid(first)]), true, None);
     let (answer, messages) = served_beside_the_window(&rig, second, &ends).await;
-    let results_apart = usize::from(shape == Shape::Pi);
+    let results_apart = usize::from(shape != Shape::Opencode2);
     assert_eq!(messages, 2 + results_apart, "two summaries' ends");
     assert_eq!(answer["entries"].as_array().unwrap().len(), 2, "{answer}");
     same_bytes("two summaries' ends", &answer, &whole(&rig, &ends).await);
@@ -413,6 +422,11 @@ async fn opencode2_the_cut_message_costs_one_message_read() {
 #[tokio::test]
 async fn pi_the_cut_message_costs_one_message_read() {
     the_cut_message_costs_one_message_read(Shape::Pi).await;
+}
+
+#[tokio::test]
+async fn claude_code_the_cut_message_costs_one_message_read() {
+    the_cut_message_costs_one_message_read(Shape::ClaudeCode).await;
 }
 
 /// A provider setting a session up pages, in compact form and 512 KiB at a time, from
@@ -475,6 +489,11 @@ async fn opencode2_a_page_from_the_cut_on_costs_the_cut_message_and_the_window()
 #[tokio::test]
 async fn pi_a_page_from_the_cut_on_costs_the_cut_message_and_the_window() {
     a_page_from_the_cut_on_costs_the_cut_message_and_the_window(Shape::Pi).await;
+}
+
+#[tokio::test]
+async fn claude_code_a_page_from_the_cut_on_costs_the_cut_message_and_the_window() {
+    a_page_from_the_cut_on_costs_the_cut_message_and_the_window(Shape::ClaudeCode).await;
 }
 
 /// The number of entries in the session's window after `base`'s cut.
@@ -868,7 +887,7 @@ async fn long_session(shape: Shape, rows: usize, kept: usize) -> Rig {
     history.extend(shape.prompt(history.len(), 1_000 + history.len() as u64));
     let mut rig = Rig::new(shape, history).await;
     rig.index();
-    rig.step(&system, &tools).await;
+    rig.set_up(&system, &tools).await;
     rig.hand_over(kept).await;
     rig.step(&system, &tools).await;
     rig

@@ -142,6 +142,13 @@ class Mock(BaseHTTPRequestHandler):
                 "tool_calls": [{"id": "call_each", "type": "function", "function": {
                     "name": "bash", "arguments": '{"command":"printf EACH_TOOL","description":"Print a probe marker"}'}}]}
             answer["choices"][0]["finish_reason"] = "tool_calls"
+        elif "EDIT_TURN" in asked:
+            # One call to the `edit` tool in the turn that asks for it: a session's
+            # history then holds an edit as well as a shell call.
+            answer["choices"][0]["message"] = {"role": "assistant", "content": None,
+                "tool_calls": [{"id": "call_edit", "type": "function", "function": {
+                    "name": "edit", "arguments": '{"filePath":"notes.txt","oldString":"draft","newString":"final"}'}}]}
+            answer["choices"][0]["finish_reason"] = "tool_calls"
         elif last.get("role") == "user" and "ABSENT_TOOL_PROBE" in json.dumps(last.get("content")):
             # A call to a tool the session does not offer; OpenCode must answer it with an
             # error result instead of failing the run.
@@ -224,24 +231,39 @@ class Mock(BaseHTTPRequestHandler):
         last = next((m for m in reversed(messages) if m.get("role") == "user"), {})
         asked = json.dumps(last.get("content"))
         named = re.search(r"CALL_TOOL:([A-Za-z0-9_]+)", asked)
+        signed = re.search(r"THINK_SIGNED:([A-Za-z0-9_]+)", asked)
+        # Each block as (its start, its deltas).
+        blocks = []
         if named and '"tool_result"' not in asked:
-            block = {"type": "tool_use", "id": "toolu_probe_%d" % len(Mock.requests), "name": named.group(1),
-                     "input": {}}
-            delta = {"type": "input_json_delta", "partial_json": json.dumps(
-                {"command": "printf PROBE_TOOL", "description": "Print a probe marker"})}
+            blocks.append(({"type": "tool_use", "id": "toolu_probe_%d" % len(Mock.requests), "name": named.group(1),
+                            "input": {}},
+                           [{"type": "input_json_delta", "partial_json": json.dumps(
+                               {"command": "printf PROBE_TOOL", "description": "Print a probe marker"})}]))
             stop = "tool_use"
+        elif signed:
+            # Signed reasoning, as Anthropic streams a thinking block: its text and its
+            # signature carry the prompt's marker, so a test finds both in later requests.
+            marker = signed.group(1)
+            blocks.append(({"type": "thinking", "thinking": ""},
+                           [{"type": "thinking_delta", "thinking": "Thought " + marker},
+                            {"type": "signature_delta", "signature": "SIG_" + marker}]))
+            blocks.append(({"type": "text", "text": ""}, [{"type": "text_delta", "text": "Said " + marker}]))
+            stop = "end_turn"
         else:
-            block = {"type": "text", "text": ""}
-            delta = {"type": "text_delta", "text": "PROBE_DONE"}
+            blocks.append(({"type": "text", "text": ""}, [{"type": "text_delta", "text": "PROBE_DONE"}]))
             stop = "end_turn"
         usage = {"input_tokens": 1, "output_tokens": 0}
         events = [
             ("message_start", {"type": "message_start", "message": {"id": "msg_probe", "type": "message",
                 "role": "assistant", "model": body.get("model", "probe"), "content": [], "stop_reason": None,
                 "stop_sequence": None, "usage": usage}}),
-            ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": block}),
-            ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": delta}),
-            ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        ]
+        for index, (block, deltas) in enumerate(blocks):
+            events.append(("content_block_start", {"type": "content_block_start", "index": index, "content_block": block}))
+            for delta in deltas:
+                events.append(("content_block_delta", {"type": "content_block_delta", "index": index, "delta": delta}))
+            events.append(("content_block_stop", {"type": "content_block_stop", "index": index}))
+        events += [
             ("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None},
                 "usage": {"output_tokens": 1}}),
             ("message_stop", {"type": "message_stop"}),

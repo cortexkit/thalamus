@@ -1,7 +1,7 @@
 # The llm-runner surface
 
 The `thalamus-harness` module serves the CortexKit `llm-runner/v1` role, as defined by
-`cortexkit-role-llm-runner` (pinned at `=0.8.31` in `Cargo.toml`), for OpenCode 2
+`cortexkit-role-llm-runner` (pinned at `=0.8.35` in `Cargo.toml`), for OpenCode 2
 sessions and Pi heads alike. This document says what it declares to each harness's
 sessions and how this runner behaves where the contract leaves a choice; the contract
 crate defines every op, member and code.
@@ -26,7 +26,7 @@ from that harness's lists in `runner.rs`, and the `role.describe` tests pin them
 |---|---|---|
 | major | `llm-runner/v1`, stability `alpha` | the same |
 | ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` | `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.head`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `run.tool_calls`, `session.export`, `session.stop_all` |
-| capabilities | `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `refresh_relaunch`, `plan_notes`, `head_selection`, `notices`, `message_marks`, `notice_keep`, `tag_read`, `history_intake`, `call_yield`, `notice_yield`, `stop_all`, `fork_answer`, `admission_reports` | `plans`, `adopt`, `queue`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `session_change`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_keep`, `tag_read`, `head_selection`, `call_yield`, `notice_yield`, `stop_all`, `admission_reports` |
+| capabilities | `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `refresh_relaunch`, `plan_notes`, `head_selection`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `history_intake`, `call_yield`, `notice_yield`, `stop_all`, `fork_answer`, `admission_reports` | `plans`, `adopt`, `queue`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `session_change`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `head_selection`, `call_yield`, `notice_yield`, `stop_all`, `admission_reports` |
 | `delivery_order_modes` | `tool_result`, `turn_system_cleared`, `steer`, `idle_start` (`turn_system` in place of `turn_system_cleared` only with `runner::TURN_SYSTEM_CLEARED` off; see Sends and runs) | the same |
 | `max_bytes` | default 1 MiB, maximum 3 MiB | the same |
 | `session_capabilities_from` | `admission` | the same |
@@ -129,9 +129,9 @@ provider is refused on its route as `compaction_not_permitted` with reason
 `no_compaction_item`. Any other change to the item (another provider, preset or
 `params`, or no item) is refused `invalid_params {field: "plan.compaction_item"}`. A
 change to whether the session is interactive is refused on its own, as
-`invalid_params {field: "plan", problem: "fixed_member_changed"}`. On Claude Code, whose
-host renders no view, a plan naming a compaction provider is refused
-`invalid_params {field: "plan.compaction_item"}`, at admission and in a change alike.
+`invalid_params {field: "plan", problem: "fixed_member_changed"}`. A plan naming a
+compaction provider is admitted on OpenCode 2, Pi and Claude Code alike: each host
+renders its steps from a compaction view.
 
 On OpenCode 2 the owner may also choose `notes_until_rebuild` (`plan_notes`), with a
 short `system_note` when the system text changes. The change waits for the reconcile
@@ -228,6 +228,28 @@ prompt.
   With no call waiting, the send is an ordinary steer. A handed-back call's late result
   reaches the model as the same notice for either reason, which says the call was handed
   back so a new message could go in.
+- **Relayed agent notices** (`notice_with_speaks_for`, both hosts). Under
+  `message_marks`, a send from the scope owner may carry `speaks_for` and `notice: true`
+  together (another agent's words relayed as an automatic message), and `speaks_for` may
+  name the agent (`name`, 1-64 printable ASCII bytes, for display only). The name is kept
+  with the send's mark and served wherever the mark is: reads, raw history, display rows,
+  riding `notices` facts and `notice_delivered` events. It is part of the send's retry
+  identity: a resend whose name is added, removed or changed is refused `send_id_reuse`
+  naming `speaks_for`. Claude Code doesn't declare the group, so there both marks
+  together are refused naming `notice`, and a name naming `speaks_for.name`.
+- **Provider notices.** A tool provider whose manifest declares `session-notices/v1`
+  (the `aft` module) pushes a session's notices, such as a background command's
+  completion, on the route the session's tool calls reach it by. Each one reaches the
+  session as a send from that provider with the `notice` mark, when the plan names the
+  provider as a sender. The module keeps that route open whether or not a tool call
+  runs, for every live session it hosts whose plan names the provider as a sender and
+  runs its tools. It opens the route when the module starts, when a tool call or a plan
+  change freezes the session's tools, and again whenever the route closes, as it does
+  when the provider or the module restarts: it waits 1 s before opening a closed route
+  again, and doubles the wait after each open that fails, up to 60 s. The route binds
+  exactly as the session's tool calls do, so the provider hands over the completions it
+  held while no route was open. A completion handed over again is the same send and
+  reaches the session once.
 - **Stop everything** (`stop_all`, both hosts). `session.stop_all {request_id, run_id?}`,
   from the owner or a plan sender granted `interrupt`, ends the addressed run (or the
   running one) as an immediate `run.cancel` does. Once that run's end is stored, it asks
@@ -338,6 +360,29 @@ digest of when the message arrived (a Pi message its journal does not hold yet i
 served from the copy the runner keeps until it does). A body that no longer has that digest is refused,
 never served under the same id. Only finished messages are entries.
 
+Text a host writes into a session's messages on its own, which nobody sent, can be kept
+from the model and from readers alike. A session is recorded, when it is created, with
+the version of its host's rules for such text (`host_text_rules` on its stored launch;
+absent is version 0, which changes nothing), and keeps that version, so a deploy never
+changes what an existing session's requests or reads hold. On Claude Code, version 1
+takes out the note Claude Code 2.1.318 adds after a prompt's photos, naming the copy it
+saved in the session's private folder: `[Image: source: <path>]` and `[Image source:
+<path>]` go, and a shrunk photo's note keeps only its size sentence, `[Image: original
+WxH, displayed at wxh. Multiply coordinates by F to map to original image.]`. The
+gateway takes the notes out of every request it forwards, and the session-file reader
+out of every message it reads, by one rule, so the model and every read see the same
+messages. A note's text typed by the person stays. Version 2 takes out two more things
+the same way, on both sides by one rule each. The same notes Claude Code writes inside a
+tool's result, after the result's images, go as they do from a prompt. And when a run's
+output cap held Claude Code's own request to go on with a cut answer (see Claude Code
+notes), Claude Code merges that continuation, `Output token limit hit. Resume directly —
+…`, and the `[Request interrupted by user]` marker the held request left in front of the
+person's next prompt; that exact adjacent pair, each with the line feed the merge adds
+and a text block after it, goes, so neither the model nor a reader sees an instruction
+the run never gave or a stop the person never made. A real stop's marker on its own, and
+a continuation Claude Code sends on its own when no cap held the run, stay. A session an
+earlier build created keeps its version, and with it these texts.
+
 A message a module's send wrote names that module as `sender`, and, beside it, the
 `send_id` that send carried (`send_ids`, both hosts): on `session.read` with
 `include_display_facts: true`, and on every raw `session.history` entry. It is the value
@@ -347,6 +392,25 @@ history version. Every send is keyed: an unkeyed `session.send` is refused befor
 anything is stored, as `invalid_params` naming `send_id` from the session's owner and as
 `scope_owner_mismatch` from anyone else (llm-runner §9 lets a runner refuse unkeyed
 non-owner sends). So no `submission_id` ever stands in for a send's `send_id`.
+
+The parts of a user message the host wrote, not the person (llm-runner 0.8.33's host
+facts), are marked while the module's switch `runner::HOST_PARTS` is on, as it ships.
+With it off, no read, display row, `tag_read` answer or live frame carries one. With it
+on, a Claude Code session marks its interrupt markers (`host_code`
+`interrupted` or `interrupted_for_tool_use`; Claude Code 2.1.318 writes them as
+`[Request interrupted by user]` and `[Request interrupted by user for tool use]`, with a
+line feed only where it merged a later message after one) and the note Claude Code adds
+below an uploaded image, as far as the module keeps it in reads (no code), found from Claude Code's own rows, never from the text alone: a person's
+prompt of the same text is never marked. It also marks the words Claude Code 2.1.318
+adds when an answer held only reasoning, `[Your previous response had no visible
+output. Please continue and produce a user-visible response.]` (`host_code`
+`no_visible_output`), which it writes as a meta row of its own and merges into the user
+message before that answer. `session.read` with `include_display_facts`
+lists them as `host_parts` by stored part key, and the display row marks the same parts
+`host`. On OpenCode 2 a `tag_read` answer resolving into a native `synthetic` message says
+`host`; OpenCode 2's user messages have no per-part flag to mark. Pi marks nothing. Raw
+`session.history` entries carry no host facts. The facts are computed at each read and
+never stored, and model requests don't change.
 
 Every entry of the active path is numbered when it is stored, from 1. Pages are bounded
 by count, bytes and the 4 MiB frame; a single message too large for one frame is
@@ -400,17 +464,30 @@ Every model request is rendered from the applied view. A turn whose provider man
 view of the session (its Setup was refused or went unanswered, and no view is applied)
 ends `error` with `compaction_unavailable` before any model call.
 
-A Pi session's Setup names `child_harness: "opencode2"`, so the provider creates the
-sessions it runs for the session's work (its summarizers) on OpenCode 2: Pi's host can't
-create sessions. OpenCode 2 sessions name none. Every Setup sends `view_anchor: true`:
-the runner checks a view's checksum over its `built_through` and `new_signed` and plans
+A Pi or Claude Code session's Setup names `child_harness: "opencode2"`, so the provider
+creates the sessions it runs for the session's work (its summarizers) on OpenCode 2:
+Pi's host can't create sessions, and a Claude Code session always runs as a full Claude
+Code launch with the plan's tools, never as the one-off, tool-free request a summarizer
+needs. OpenCode 2 sessions name none. Every Setup sends `view_anchor: true`, which tells
+the provider it may send views with `built_through` and `new_signed`: the runner checks a view's checksum over its `built_through` and `new_signed` and plans
 a `new_signed: "strip"` view through the view library's `plan_view`, so the provider may
-send both members. `session.applied_view` answers
+send both members; on Claude Code the gateway leaves the signed parts such a plan drops
+out of the request. `session.applied_view` answers
 `applied_by`, the module the daemon attested for the call that handed the applied view
 over, or the session's provider for a view a ride answered; a view applied by an earlier
 build, and a moved session's first view, answer without it. A plan change may add a
 compaction item to a session without one; removing the item, or changing its provider,
 preset or params, is refused with `invalid_params` naming `plan.compaction_item`.
+
+An entry for a user message whose send was marked `speaks_for` carries
+`speaks_for {agent_id, name?}`, copied from the stored send, so the provider reads the
+words as that agent's, never the person's. It goes only to a provider whose catalog entry
+listed `compaction-entry-speaks-for/v1` when the runner last called Setup: each Setup
+reads the daemon's catalog again and keeps the answer, across module restarts, until the
+next Setup; a catalog that can't be read counts as no declaration. Any other provider gets
+entries byte for byte as before. The member is in no checksum, so marks stored before
+entries carried them are served on old messages too, with no digest, history version or
+view changing, and gaining one sends no notice.
 
 A session that gains a provider by a plan change sends it Setup at its first model
 request after the change applies, naming the history already there. On OpenCode 2 that
@@ -421,6 +498,14 @@ Setup answers `ready`, requests render the existing history unreduced until the
 provider applies its first view, and a request that wouldn't fit asks the provider for a
 view first (an `over_limit` ride). The flow is described in the
 [architecture](../ARCHITECTURE.md#compaction).
+
+On Claude Code the module's gateway renders each main-thread request from the view, and
+the host has Claude Code store the view's marker through its `/compact` command. A step
+the gateway can't render from the view (a message of the request the session file
+doesn't hold within 2 s, or a marker in a shape other than Claude Code 2.1.318's) is
+answered with HTTP 400 `invalid_request_error`, which Claude Code doesn't retry, and the
+run ends `error` with `compaction_unavailable`; nothing reaches the model. A Claude Code
+session whose plan names no compaction provider sends its requests as before.
 
 ## Retention
 
@@ -492,7 +577,7 @@ head (sends it nothing more), calls `session.export {session_ref}` on the sessio
 route, and hands the file it names to Broca's `session.import`. Only the session's owner
 may call it, and `session_ref` must be the route's own session.
 
-- **Files.** Both are written owner-only under a temporary name and renamed into place,
+- **Files.** All three are written owner-only under temporary names and renamed into place,
   in Broca's import folder, `<data home>/cortexkit/broca/import-sources/` (the data home
   as every CortexKit store resolves it: `XDG_DATA_HOME`, else the platform's data folder),
   created owner-only when missing.
@@ -504,13 +589,32 @@ may call it, and `session_ref` must be the route's own session.
     A send that wrote a message is `{mid, send_id, client_message_id?, sender, marks?,
     delivered_as, template?}`; a send that rode a tool result is listed by the carrying
     call's `call_key` instead of `mid`, with the `text` it carried. `sender` is the
-    sending module's id; `marks` holds only `speaks_for {agent_id}` and `notice`;
+    sending module's id; `marks` holds only `speaks_for {agent_id, name?}` and `notice`;
     `delivered_as` is `queue` (a plain or interrupting send), `steer`, `idle_start` or
     `tool_result`; `template` names the plan template a send was rendered from. Only
     messages and calls the history still holds are listed. A turn note
     (`turn_system_cleared`, or `turn_system` for one landed with that switch off)
     has no row: it is shown only until the next user message, and the first request
     after the move starts with one.
+  - The call facts, `<name>.calls.json`: `{"calls": [...]}`, one object per tool call
+    in the exported history's order. Each has `mid`, `tool_call_id`, `call_key`, and only
+    the facts reads serve
+    for that call: `call_carrier`, `schema_pin`, `started_at`, `finished_at` and
+    `unanswered`. When present, `unanswered` is the string reason the provider never
+    answered the call, such as `not_executed` for a step-limit refusal.
+    A draft tool item that never received a served `call_key` is not
+    listed: no call identity was minted for it. Values come from the same builder as
+    `session.read`'s `tool_times`;
+    missing facts stay absent, including pins for calls dispatched before pins were
+    recorded. `mid` is exactly the native export's message id (the Pi entry holding the
+    `toolCall`), and `tool_call_id` is the call's id in that message. Both come from the
+    message and call used to serve the key, never by parsing the opaque `call_key`.
+    Readers join the side file to the native export by (`mid`, `tool_call_id`). No other
+    member is included. A call's identity is
+    (`call_carrier`, `call_key`), with `thalamus-harness` as the effective carrier when
+    the member is absent; each identity appears once, without adding the default carrier
+    to the row. Both side files are published before the native export, and removed if
+    publishing a later file fails. The snapshot recheck covers their facts too.
 - **Answer.** `{path, sha256, messages, newest_mid, tag_floor}` on OpenCode 2, where
   `messages` counts the export's `messages` list, and `{path, sha256, bytes, newest_mid,
   tag_floor}` on Pi. `sha256` is the export file's digest, `newest_mid` the newest
@@ -518,6 +622,8 @@ may call it, and `session_ref` must be the route's own session.
   the highest part number any of the session's model requests showed, messages since
   undone included, and at least a moved head's numbering checkpoint; `null` when the
   session's requests show no numbers.
+  The digest and counts cover only the native export, not either sibling side file;
+  neither side file adds a reply member.
 - **Refusals.** Nothing is written when it is refused. `session_not_held` while
   anything is still on its way to the session: a run whose prompt hasn't reached the
   host, an ordered send still waiting for the point it may go out at (such as the next
@@ -530,6 +636,66 @@ may call it, and `session_ref` must be the route's own session.
   message that arrived meanwhile refuses it as `session_not_held`
   (`changed_during_export`). A host that can't export (Claude Code) refuses
   `unsupported`.
+
+## Claude Code notes
+
+How a Claude Code 2.1.318 session meets the parts of the runner contract where Claude
+Code does something of its own. The conformance kit runs against it with
+`KIT_HOST=claude-code` (`probes/harness-llm-runner-conformance/README.md`).
+
+- **A plan with no system text.** Claude Code is launched with an empty system prompt,
+  and its requests then carry only its own two fixed lines, the billing header and its SDK
+  line. The gateway sends such a request as it is; one carrying any other system text is
+  still held with `plan_text_missing`.
+- **The output cap.** When an answer stops at `max_tokens` under the run's
+  `generation.max_output_tokens`, Claude Code asks the model to go on with its own words
+  (`Output token limit hit. Resume directly — …`). The gateway recognises that exact
+  request, never forwards it, stops the turn, and the run ends `completed` with finish
+  `length`. On the next turn Claude Code merges those words and the interrupt marker the
+  stop left in front of the person's prompt; host-text rules 2 take that pair out (see
+  Reads).
+- **Reused `tool_use` ids.** A model may name a call with a `tool_use` id an earlier step
+  used. Claude Code 2.1.318 sends that later answer to the model as `[Tool use
+  interrupted]` in its next request (the session file's `api-request-blob` rows show it),
+  so the model could never see the call's result. The module's tool gate refuses such a
+  call unrun, `thalamus: tool_use id is ambiguous; not run`, and nothing reaches the tool
+  provider. The kit's `run_tool_calls_listed_in_dispatch_order` therefore fails on Claude
+  Code by design.
+- **`run.tool_calls`.** A finished call names the ordinal of the message holding its
+  result (`result_ordinal`).
+- **A steer that joins a running turn.** Claude Code hands it to the model as a `role:
+  system` message of its own: `The user sent a new message while you were working:`, the
+  steer's words, then a sentence about how it surfaces such messages. The history keeps
+  that message as Claude Code sent it, and the model gets it unchanged. The reads apps
+  use (`session.read`, `session.history` entries and display rows) serve it as the
+  sender's own message when the delivery of a send that joined the run landed at it with
+  exactly its words: `role: user`, with that send's `sender`, `send_id` and
+  `client_message_id`. Its display row has one part, `"0"`, holding the words alone:
+  Claude Code's wrapper is left out of the app row, because the stored message is one
+  block under the one part key `"0"`, and splitting it would need part keys no stored
+  message has. `session.entries`, digests, ids and ordinals stay as stored. A wrapper no
+  recorded steer matches stays a system message.
+- **Reasoning tokens.** Claude Code writes `thinking_tokens: 0` beside every answer, so a
+  step's reasoning count is taken from the provider's response as the gateway saw it, and
+  is absent when the response reported none.
+- **An answer of reasoning alone.** Claude Code leaves it out of its next request and asks
+  the model again (`[Your previous response had no visible output. …]`); the model's
+  answer to that is the run's final message. The module leaves Claude Code's retry alone,
+  because holding it would make Claude Code drop the answer from every later request and
+  put a stop the person never made in front of the next prompt. Those words read as host
+  text (`no_visible_output`). The kit's `run_result_completed_no_text_is_empty` fails on
+  Claude Code by design.
+- **Tool results with media.** The default read serves a tool result holding an image as
+  the one text its parts make, each image's marker in its place, as on OpenCode 2. A
+  result whose model-visible bytes pass 64 KiB is discarded as `tool_result_too_large` on
+  every host; an image counts only in a result that decodes as `tool-result/v1`.
+- **Claude Code's own context guard.** Automatic compaction is off, so when the context
+  Claude Code counts from its last response's usage is over the model's window, it
+  refuses the next request without sending it and writes a `<synthetic>` answer "Prompt is
+  too long". The run ends `error`, class `permanent`, `context_overflow` (detail
+  `blocking_limit`), and that synthetic answer never reads as the model's. The kit's
+  `media_descriptors_frame_budget` ends this way on Claude Code: its step carries 4.4 MB of
+  tool arguments, so its second turn is never asked.
 
 ## Refusals
 

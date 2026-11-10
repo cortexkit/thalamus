@@ -21,6 +21,7 @@ pub mod logging;
 #[path = "../../../tests/support/tracing.rs"]
 mod test_tracing;
 
+pub mod agent_streams;
 pub mod bridge;
 pub mod claude_code;
 pub mod cli;
@@ -40,6 +41,7 @@ pub mod moved_view;
 pub mod native_tools;
 pub mod neutral;
 pub mod opencode2;
+pub(crate) mod payer;
 pub mod pi_head;
 pub mod pi_hosted;
 pub mod preflight;

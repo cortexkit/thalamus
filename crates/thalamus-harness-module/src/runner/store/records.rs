@@ -29,6 +29,11 @@ pub(crate) struct SendFacts {
     pub send_id: Option<String>,
     pub client_message_id: Option<String>,
     pub marks: cortexkit_role_llm_runner::message_marks::MessageMarks,
+    /// The text the send's delivery handed the host.
+    pub text: Option<String>,
+    /// How the send was delivered once it landed (`turn`, `step` or `unknown`), when it
+    /// has.
+    pub delivered_as: Option<String>,
 }
 
 #[cfg(test)]
@@ -124,7 +129,8 @@ pub(super) fn view_encoded(bytes: usize) {
 /// it reads every send of the session for each message.
 pub(crate) const MESSAGE_SEND_FACTS: &str = "SELECT COALESCE(json_extract(s.record,'$.sender'),json_extract(s.record,'$.ordered.sender')), \
      json_extract(s.record,'$.client_message_id'), json_extract(s.record,'$.marks'), \
-     json_extract(s.record,'$.send_id') \
+     json_extract(s.record,'$.send_id'), json_extract(d.receipt,'$.request.text'), \
+     json_extract(s.record,'$.delivered.as') \
      FROM harness_delivery d INDEXED BY harness_delivery_message \
      CROSS JOIN harness_runner_send s INDEXED BY harness_runner_send_delivery \
      WHERE json_extract(d.receipt,'$.host_metadata.message_id')=?2 \
@@ -142,16 +148,19 @@ pub(crate) const DELIVERY_AWAITING_BINDING: &str = "SELECT EXISTS(SELECT 1 \
 /// [`Tx::delivered_messages`]'s query for one message. `CROSS JOIN` keeps the delivery as
 /// the outer loop: the other order walks every send of the session. `+d.id` drops the
 /// column's text affinity, without which SQLite can't match the send index's expression
-/// and reads every send of the session for each delivery. The last column is the send's
+/// and reads every send of the session for each delivery. The fifth column is the send's
 /// `notice` mark, counted only on a record that says it counts (`notice_maps`): a record
 /// written before that field existed reads as unmarked, so its message maps as it did.
+/// The last is the send's `speaks_for` mark as stored (JSON), on every record that has
+/// one, however old: the mark has been kept since sends could carry it.
 pub(crate) const DELIVERED_MESSAGE: &str =
     "SELECT json_extract(d.receipt,'$.host_metadata.message_id'), \
      COALESCE(json_extract(s.record,'$.sender'),json_extract(s.record,'$.ordered.sender')), \
      json_extract(s.record,'$.ordered.template'), \
      COALESCE(json_extract(s.record,'$.marks.keep'),0), \
      COALESCE(json_extract(s.record,'$.marks.notice'),0) \
-     AND COALESCE(json_extract(s.record,'$.notice_maps'),0) \
+     AND COALESCE(json_extract(s.record,'$.notice_maps'),0), \
+     json_extract(s.record,'$.marks.speaks_for') \
      FROM harness_delivery d INDEXED BY harness_delivery_message \
      CROSS JOIN harness_runner_send s INDEXED BY harness_runner_send_delivery \
      WHERE json_extract(d.receipt,'$.host_metadata.message_id')=?2 \
@@ -347,25 +356,16 @@ impl Tx<'_> {
     }
 
     pub(crate) fn live_source_mids(&self) -> rusqlite::Result<Vec<String>> {
-        let mut mids: std::collections::BTreeSet<String> = self.tx.prepare("SELECT native_mid FROM harness_runner_live_call WHERE session_ref=?1 UNION SELECT mid FROM harness_runner_native_pending WHERE session_ref=?1")?.query_map([self.session_ref], |row|row.get(0))?.collect::<rusqlite::Result<_>>()?;
-        if let Some(controls) = self.transport()?.1["live_controls"].as_object() {
-            mids.extend(controls.keys().cloned());
-        }
-        Ok(mids.into_iter().collect())
+        self.tx.prepare("SELECT DISTINCT native_mid FROM harness_runner_live_call WHERE session_ref=?1 ORDER BY native_mid")?.query_map([self.session_ref], |row|row.get(0))?.collect()
     }
 
-    /// Whether any source is still in flight for a run boundary: a live tool call, an
-    /// unfinished native message, or a live entry for anything but a user message. A
-    /// user message is complete once OpenCode stores it; its entry only records that its
-    /// start was announced until a batch takes it in, and a step refused before any
-    /// batch can leave it there for good. An entry whose role isn't recorded still
-    /// counts.
+    /// Whether any source is still in flight for a run boundary: a live tool call.
     pub(crate) fn sources_in_flight(&self) -> rusqlite::Result<bool> {
-        let rows: bool = self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_live_call WHERE session_ref=?1) OR EXISTS(SELECT 1 FROM harness_runner_native_pending WHERE session_ref=?1)", [self.session_ref], |row| row.get(0))?;
-        Ok(rows
-            || self.transport()?.1["live_controls"]
-                .as_object()
-                .is_some_and(|controls| controls.values().any(|entry| entry["role"] != "user")))
+        self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_live_call WHERE session_ref=?1)",
+            [self.session_ref],
+            |row| row.get(0),
+        )
     }
 
     pub(crate) fn source_retired(&self, mid: &str) -> rusqlite::Result<bool> {
@@ -376,27 +376,15 @@ impl Tx<'_> {
         if mids.is_empty() {
             return Ok(());
         }
-        let (_, mut state) = self.transport()?;
         for mid in mids {
             self.clear_live_message(mid)?;
-            self.forget_pending_native(mid)?;
-            if let Some(pending) = state["native_pending"].as_object_mut() {
-                pending.remove(mid);
-                if pending.is_empty() {
-                    state.as_object_mut().unwrap().remove("native_pending");
-                }
-            }
             // Native IDs are never reused. Keep only an ID fence so a delayed
             // plugin update cannot recreate a source that cleanup removed.
             self.tx.execute(
                 "INSERT OR IGNORE INTO harness_runner_retired_source VALUES (?1,?2)",
                 params![self.session_ref, mid],
             )?;
-            if let Some(controls) = state["live_controls"].as_object_mut() {
-                controls.remove(mid);
-            }
         }
-        self.put_transport(&state)?;
         Ok(())
     }
 
@@ -484,118 +472,8 @@ impl Tx<'_> {
     }
 
     pub(crate) fn pending_call_mids(&self) -> rusqlite::Result<Vec<String>> {
-        self.tx.prepare("SELECT native_mid FROM harness_runner_call WHERE session_ref=?1 AND outcome='pending' UNION SELECT mid FROM harness_runner_native_pending WHERE session_ref=?1")?
+        self.tx.prepare("SELECT native_mid FROM harness_runner_call WHERE session_ref=?1 AND outcome='pending'")?
             .query_map([self.session_ref], |row| row.get(0))?.collect()
-    }
-
-    pub(crate) fn note_pending_native(&self, mid: &str, message: &Value) -> rusqlite::Result<()> {
-        if (message["info"]["role"] == "assistant"
-            && !message["info"]["time"]["completed"].is_number()
-            && !message["info"]["error"].is_object())
-            || message["parts"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|part| part["type"] == "tool" && part["state"]["status"] == "pending")
-        {
-            self.defer_native_input(
-                mid,
-                message,
-                message["info"]["time"]["completed"].is_number(),
-            )?;
-        } else if !message["info"]["role"].is_null() {
-            self.forget_pending_native(mid)?;
-        }
-        // A report carrying only one of a message's parts (a tool part's update, with
-        // no role) says nothing about whether the message has finished. OpenCode keeps
-        // updating a running call's title and metadata, so forgetting here would drop the
-        // fence of an assistant still running and let a later message take its ordinal
-        // ahead of it.
-        Ok(())
-    }
-
-    pub(crate) fn forget_pending_native(&self, mid: &str) -> rusqlite::Result<()> {
-        self.tx.execute(
-            "DELETE FROM harness_runner_native_pending WHERE session_ref=?1 AND mid=?2",
-            params![self.session_ref, mid],
-        )?;
-        let (_, mut state) = self.transport()?;
-        if state["native_pending"]
-            .as_object_mut()
-            .and_then(|map| map.remove(mid))
-            .is_some()
-        {
-            if state["native_pending"]
-                .as_object()
-                .is_some_and(|map| map.is_empty())
-            {
-                state.as_object_mut().unwrap().remove("native_pending");
-            }
-            self.put_transport(&state)?;
-        }
-        Ok(())
-    }
-
-    /// Keep a native write's identity and existing creation time without giving it
-    /// a transcript ordinal. Receipts and owners do not prove a finished prefix.
-    pub(crate) fn defer_native_input(
-        &self,
-        mid: &str,
-        message: &Value,
-        settled: bool,
-    ) -> rusqlite::Result<()> {
-        self.tx.execute(
-            "INSERT OR IGNORE INTO harness_runner_native_pending(session_ref,mid) VALUES (?1,?2)",
-            params![self.session_ref, mid],
-        )?;
-        let (_, mut state) = self.transport()?;
-        if !state["native_pending"].is_object() {
-            state["native_pending"] = serde_json::json!({});
-        }
-        let previous = &state["native_pending"][mid];
-        let parent = message["info"]
-            .get("parentID")
-            .cloned()
-            .unwrap_or_else(|| previous["parent"].clone());
-        let pending = serde_json::json!({"created":message["info"]["time"]["created"].as_u64().or_else(||previous["created"].as_u64()).unwrap_or(0),"role":message["info"]["role"],"parent":parent,"settled":settled || previous["settled"]==true});
-        if previous == &pending {
-            return Ok(());
-        }
-        state["native_pending"][mid] = pending;
-        self.put_transport(&state)?;
-        Ok(())
-    }
-
-    pub(crate) fn unfinished_native_before(&self, message: &Value) -> rusqlite::Result<bool> {
-        if message["info"]["thalamus_delivery"]["mode"] == "tool_result" {
-            return Ok(false);
-        }
-        let Some(mid) = message["info"]["id"].as_str() else {
-            return Err(rusqlite::Error::InvalidQuery);
-        };
-        let created = message["info"]["time"]["created"].as_u64().unwrap_or(0);
-        let (_, state) = self.transport()?;
-        for (other, fence) in state["native_pending"].as_object().into_iter().flatten() {
-            if self.message_assignment(other)?.is_some() {
-                continue;
-            }
-            if other == mid {
-                if fence["settled"] != true
-                    && !message["info"]["time"]["completed"].is_number()
-                    && !message["info"]["error"].is_object()
-                {
-                    return Ok(true);
-                }
-            } else if fence["parent"].as_str() == Some(mid) {
-                continue;
-            } else if fence["created"].as_u64().unwrap_or(0) == 0
-                || created == 0
-                || (fence["created"].as_u64().unwrap_or(0), other.as_str()) < (created, mid)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     /// Where each of a run's calls sits, in slot order: the message that holds it and
@@ -815,18 +693,6 @@ impl Tx<'_> {
     ) -> rusqlite::Result<Option<(String, Option<String>)>> {
         self.tx.query_row("SELECT run_id,delivered_as FROM harness_runner_mid_owner WHERE session_ref=?1 AND mid=?2",params![self.session_ref,mid],|row| Ok((row.get(0)?,row.get(1)?))).optional()
     }
-    pub(crate) fn has_active_run(&self, lineage: &str) -> rusqlite::Result<bool> {
-        // Keep the live-state predicate so SQLite can use the partial index,
-        // then distinguish an active run from accepted future inputs.
-        self.tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM harness_runner_run WHERE session_ref=?1
-             AND json_extract(summary,'$.lineage')=?2
-             AND json_extract(summary,'$.state') IN ('active','pending')
-             AND json_extract(summary,'$.state')='active')",
-            params![self.session_ref, lineage],
-            |row| row.get(0),
-        )
-    }
     /// The facts kept beside user message `mid` from the send that wrote it: its sender,
     /// the sender's key for that send, its `client_message_id` and its display marks.
     pub(crate) fn message_send_facts(&self, mid: &str) -> rusqlite::Result<SendFacts> {
@@ -837,14 +703,23 @@ impl Tx<'_> {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<String>,
+            Option<String>,
         );
         let found: Option<Row> = self
             .tx
             .query_row(MESSAGE_SEND_FACTS, params![self.session_ref, mid], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
             })
             .optional()?;
-        let Some((sender, client_message_id, marks, record_key)) = found else {
+        let Some((sender, client_message_id, marks, record_key, text, delivered_as)) = found else {
             return Ok(SendFacts::default());
         };
         Ok(SendFacts {
@@ -860,30 +735,43 @@ impl Tx<'_> {
                 .map(|marks| decode(&marks))
                 .transpose()?
                 .unwrap_or_default(),
+            text,
+            delivered_as,
         })
     }
     /// The deliveries that wrote any of `mids`, each with its send's sender, template,
-    /// keep mark and whether its notice mark counts for mapping. It reads only those
-    /// messages' deliveries, through the index of deliveries by the message they wrote,
-    /// so its cost follows `mids`, not every send the session had.
+    /// keep mark and whether its notice mark counts for mapping, and beside it the
+    /// send's `speaks_for` mark, when it has one. It reads only those messages'
+    /// deliveries, through the index of deliveries by the message they wrote, so its cost
+    /// follows `mids`, not every send the session had.
     pub(crate) fn delivered_messages(
         &self,
         mids: &[&str],
-    ) -> rusqlite::Result<Vec<super::DeliveredMessage>> {
+    ) -> rusqlite::Result<
+        Vec<(
+            super::DeliveredMessage,
+            Option<cortexkit_role_llm_runner::message_marks::SpeaksFor>,
+        )>,
+    > {
         let mut out = Vec::new();
         let mut statement = self.tx.prepare_cached(DELIVERED_MESSAGE)?;
         for mid in mids {
             let rows = statement.query_map(params![self.session_ref, mid], |row| {
                 Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
+                    (
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ),
+                    row.get::<_, Option<String>>(5)?,
                 ))
             })?;
             for row in rows {
-                out.push(row?);
+                let (delivered, speaks_for) = row?;
+                let speaks_for = speaks_for.map(|mark| decode(&mark)).transpose()?;
+                out.push((delivered, speaks_for));
             }
         }
         Ok(out)
@@ -946,11 +834,6 @@ impl Tx<'_> {
         delivered: Option<&str>,
     ) -> rusqlite::Result<()> {
         self.tx.execute("INSERT INTO harness_runner_mid_owner(session_ref,mid,run_id,delivered_as) VALUES (?1,?2,?3,?4) ON CONFLICT(session_ref,mid) DO UPDATE SET run_id=excluded.run_id,delivered_as=COALESCE(excluded.delivered_as,delivered_as)",params![self.session_ref,mid,run,delivered])?;
-        let (_, mut state) = self.transport()?;
-        if state["last_user_mid"] == mid && state["last_user_run"] != run {
-            state["last_user_run"] = json!(run);
-            self.put_transport(&state)?;
-        }
         Ok(())
     }
     pub(crate) fn window_landings(

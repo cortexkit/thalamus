@@ -11,10 +11,16 @@
 //! [`crate::claude_code::tool_names`]. The `DeferredToolPlaceholder` tool Claude Code
 //! always offers is taken out. A person's prompt or steer that Claude Code holds with the
 //! mark the host put in front of it, so Claude Code wouldn't take it for one of its
-//! commands, loses that mark ([`crate::claude_code::stream::prompt_text`]). Every other
-//! byte goes on as Claude Code wrote it.
+//! commands, loses that mark ([`crate::claude_code::stream::prompt_text`]). On a session
+//! whose host-text rules say so, the note Claude Code adds naming its saved copy of each
+//! image is taken out of the request as sent ([`strip_image_notes`]), and so are Claude
+//! Code's continuation of an answer a run's output cap cut and the interrupt marker its
+//! held request left, merged in front of the next prompt ([`strip_held_continuations`]).
+//! Every other byte goes on as Claude Code wrote it.
 
 use super::scan::{self, Edits, Malformed, Span};
+use crate::claude_code::journal::held_continuation;
+use crate::claude_code::journal::image_note::{self, Block, Change, Notes};
 use crate::claude_code::stream::prompt_text;
 use crate::claude_code::tool_names;
 use hyper::{http::request::Parts, HeaderMap, Method};
@@ -202,6 +208,234 @@ pub(super) fn to_model_names(body: &[u8]) -> Result<ModelRequest, String> {
 
     let body = edits.apply(body).map_err(walk)?;
     Ok(ModelRequest { body, offered })
+}
+
+/// Take Claude Code's image notes out of `body`, a request about to be sent, by the
+/// session's rule ([`image_note`]), changing only those blocks' bytes: a note that goes is
+/// removed with its separator, and the cache marker Claude Code put on it (it marks a
+/// request's last block) moves to the nearest block kept before it, so the request keeps
+/// its cache breakpoint; a shrunk image's note keeps its block with only its size
+/// sentence. On a session whose rule takes notes out of tool results, each `tool_result`
+/// block's content is changed the same way. The session-file reader takes the same notes
+/// out of every message it reads ([`image_note::Notes::strip_message`]).
+pub(super) fn strip_image_notes(body: &[u8], notes: &Notes) -> Result<Vec<u8>, String> {
+    strip_blocks(body, notes.takes_tool_results(), |blocks| {
+        notes.plan(blocks)
+    })
+}
+
+/// Take the continuations a run's output cap held out of `body`, a request about to be
+/// sent, by the rule the session-file reader takes them out of every message it reads
+/// with ([`held_continuation::plan`]): each pair of Claude Code's continuation and the
+/// interrupt marker after it, merged in front of a person's prompt, is removed with its
+/// separators, and every other byte stays.
+pub(super) fn strip_held_continuations(body: &[u8]) -> Result<Vec<u8>, String> {
+    strip_blocks(body, false, |blocks| {
+        held_continuation::plan(blocks)
+            .into_iter()
+            .map(|at| (at, Change::Remove))
+            .collect()
+    })
+}
+
+/// Change the blocks of each user message of `body` that `plan` names, by position, as
+/// [`strip_image_notes`] describes, changing only those blocks' bytes. With `nested`, the
+/// content of each `tool_result` block of a user message is planned and changed the same
+/// way.
+fn strip_blocks(
+    body: &[u8],
+    nested: bool,
+    plan: impl Fn(&[Block<'_>]) -> Vec<(usize, Change)>,
+) -> Result<Vec<u8>, String> {
+    let walk = |Malformed(at)| format!("the request body could not be walked at byte {at}");
+    let top = scan::object(body, &scan::root(body).map_err(walk)?).map_err(walk)?;
+    let mut edits = Edits::default();
+    let Some(messages) = scan::member(&top, "messages").filter(|m| scan::is_array(body, &m.value))
+    else {
+        return Ok(body.to_vec());
+    };
+    for message in scan::array(body, &messages.value).map_err(walk)? {
+        if !scan::is_object(body, &message) {
+            continue;
+        }
+        let fields = scan::object(body, &message).map_err(walk)?;
+        let user = scan::member(&fields, "role")
+            .and_then(|role| scan::string(body, &role.value))
+            .is_some_and(|role| role == "user");
+        let Some(content) = scan::member(&fields, "content")
+            .filter(|content| user && scan::is_array(body, &content.value))
+        else {
+            continue;
+        };
+        let items = scan::array(body, &content.value).map_err(walk)?;
+        edit_blocks(body, &items, &plan, &mut edits).map_err(walk)?;
+        if !nested {
+            continue;
+        }
+        for item in &items {
+            if !scan::is_object(body, item) {
+                continue;
+            }
+            let fields = scan::object(body, item).map_err(walk)?;
+            let result = scan::member(&fields, "type")
+                .and_then(|kind| scan::string(body, &kind.value))
+                .is_some_and(|kind| kind == "tool_result");
+            let Some(content) = scan::member(&fields, "content")
+                .filter(|content| result && scan::is_array(body, &content.value))
+            else {
+                continue;
+            };
+            let blocks = scan::array(body, &content.value).map_err(walk)?;
+            edit_blocks(body, &blocks, &plan, &mut edits).map_err(walk)?;
+        }
+    }
+    if edits.is_empty() {
+        return Ok(body.to_vec());
+    }
+    edits.apply(body).map_err(walk)
+}
+
+/// Add to `edits` the changes `plan` names among `items`, one list of blocks of `body`.
+fn edit_blocks(
+    body: &[u8],
+    items: &[Span],
+    plan: &impl Fn(&[Block<'_>]) -> Vec<(usize, Change)>,
+    edits: &mut Edits,
+) -> Result<(), Malformed> {
+    // Each block's kind, its members, and the text of a whole text block.
+    let mut members = Vec::with_capacity(items.len());
+    let mut texts: Vec<Option<String>> = Vec::with_capacity(items.len());
+    let mut kinds = Vec::with_capacity(items.len());
+    for item in items {
+        let fields = if scan::is_object(body, item) {
+            scan::object(body, item)?
+        } else {
+            Vec::new()
+        };
+        let kind = scan::member(&fields, "type").and_then(|kind| scan::string(body, &kind.value));
+        let whole = fields
+            .iter()
+            .all(|member| image_note::TEXT_MEMBERS.contains(&member.key.as_str()));
+        texts.push(
+            scan::member(&fields, "text")
+                .filter(|_| whole && kind.as_deref() == Some("text"))
+                .and_then(|text| scan::string(body, &text.value)),
+        );
+        kinds.push(kind);
+        members.push(fields);
+    }
+    let blocks: Vec<Block<'_>> = kinds
+        .iter()
+        .zip(&texts)
+        .map(|(kind, text)| match (kind.as_deref(), text) {
+            (Some("image"), _) => Block::Image,
+            (Some("document"), _) => Block::Document,
+            (Some("text"), Some(text)) => Block::Text(text),
+            _ => Block::Other,
+        })
+        .collect();
+    let changes = plan(&blocks);
+    let removed: Vec<usize> = changes
+        .iter()
+        .filter(|(_, change)| *change == Change::Remove)
+        .map(|(at, _)| *at)
+        .collect();
+    for (at, change) in &changes {
+        if let Change::Text(text) = change {
+            if let Some(literal) = scan::member(&members[*at], "text") {
+                edits.replace(literal.value.clone(), encoded(text));
+            }
+        }
+    }
+    let mut marked = Vec::new();
+    for &at in &removed {
+        let Some(marker) = scan::member(&members[at], "cache_control") else {
+            continue;
+        };
+        let Some(kept) = (0..at).rev().find(|before| !removed.contains(before)) else {
+            continue;
+        };
+        if marked.contains(&kept) || scan::member(&members[kept], "cache_control").is_some() {
+            continue;
+        }
+        marked.push(kept);
+        let mut added = br#","cache_control":"#.to_vec();
+        added.extend_from_slice(&body[marker.value.clone()]);
+        let close = items[kept].end - 1;
+        edits.replace(close..close, added);
+    }
+    for span in scan::removals(items, &removed) {
+        edits.remove(span);
+    }
+    Ok(())
+}
+
+/// Take out of `body`, a request about to be sent, every `thinking` block whose
+/// `signature` and every `redacted_thinking` block whose `data` is in `retired`: the
+/// signed reasoning the session's signed floor leaves out of every request (llm-runner
+/// §11.1.1, [`super::GatewaySessions::signed_floor`]). Only those blocks' bytes change: each
+/// goes with its separator, and a message left with no block goes the same way. A
+/// signature names its block wherever the rendering left it, so this runs on the request
+/// as rendered.
+pub(super) fn strip_signed(body: &[u8], retired: &BTreeSet<String>) -> Result<Vec<u8>, String> {
+    if retired.is_empty() {
+        return Ok(body.to_vec());
+    }
+    let walk = |Malformed(at)| format!("the request body could not be walked at byte {at}");
+    let top = scan::object(body, &scan::root(body).map_err(walk)?).map_err(walk)?;
+    let Some(messages) = scan::member(&top, "messages").filter(|m| scan::is_array(body, &m.value))
+    else {
+        return Ok(body.to_vec());
+    };
+    let mut edits = Edits::default();
+    let items = scan::array(body, &messages.value).map_err(walk)?;
+    let mut emptied = Vec::new();
+    for (at, message) in items.iter().enumerate() {
+        if !scan::is_object(body, message) {
+            continue;
+        }
+        let fields = scan::object(body, message).map_err(walk)?;
+        let Some(content) =
+            scan::member(&fields, "content").filter(|content| scan::is_array(body, &content.value))
+        else {
+            continue;
+        };
+        let blocks = scan::array(body, &content.value).map_err(walk)?;
+        let mut removed = Vec::new();
+        for (index, block) in blocks.iter().enumerate() {
+            if !scan::is_object(body, block) {
+                continue;
+            }
+            let fields = scan::object(body, block).map_err(walk)?;
+            let kind =
+                scan::member(&fields, "type").and_then(|kind| scan::string(body, &kind.value));
+            let seal = match kind.as_deref() {
+                Some("thinking") => "signature",
+                Some("redacted_thinking") => "data",
+                _ => continue,
+            };
+            if scan::member(&fields, seal)
+                .and_then(|seal| scan::string(body, &seal.value))
+                .is_some_and(|seal| retired.contains(&seal))
+            {
+                removed.push(index);
+            }
+        }
+        if !blocks.is_empty() && removed.len() == blocks.len() {
+            emptied.push(at);
+            continue;
+        }
+        for span in scan::removals(&blocks, &removed) {
+            edits.remove(span);
+        }
+    }
+    for span in scan::removals(&items, &emptied) {
+        edits.remove(span);
+    }
+    if edits.is_empty() {
+        return Ok(body.to_vec());
+    }
+    edits.apply(body).map_err(walk)
 }
 
 /// Take the host's mark off the string literal at `literal`, the first text of a message
@@ -431,5 +665,156 @@ mod tests {
             restore_message(message);
         }
         assert_eq!(read, serde_json::from_str::<Value>(&expected).unwrap());
+    }
+
+    /// Claude Code's image notes come out of a request by the session's rule, changing
+    /// only their own bytes: the first and third forms go with their separator, a shrunk
+    /// image's note keeps its size sentence, and the cache marker on the last note moves
+    /// to the block now last. The person's own identical text, a note naming another
+    /// folder, a note with no image before it and every other message stay as written. The
+    /// session-file reader takes the same notes out of the same messages.
+    #[test]
+    fn image_notes_come_out_as_the_session_file_reader_takes_them_out() {
+        use super::strip_image_notes;
+        use crate::claude_code::journal::image_note::Notes;
+        let folder = "/data/claude-code/sessions/s";
+        let saved = |n: u32| format!("{folder}/tmp/claude-999/-p/s/images/{n}.png");
+        let image = r#"{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}"#;
+        let plain = format!("[Image: source: {}]", saved(1));
+        let shrunk = format!("[Image: source: {}, original 4032x3024, displayed at 1568x1176. Multiply coordinates by 2.57 to map to original image.]", saved(2));
+        let sizeless = format!("[Image source: {}]", saved(3));
+        let elsewhere = "[Image: source: /data/claude-code/sessions/other/tmp/images/1.png]";
+        let body = format!(
+            r#"{{"tools":[],"messages":[
+ {{"role":"user","content":[{{"type":"text","text":"{plain}"}},{image},{{"type":"text","text":"{plain}"}}]}},
+ {{"role":"assistant","content":[{{"type":"text","text":"Seen."}}]}},
+ {{"role":"user","content":[{{"type":"text","text":"{elsewhere}"}}]}},
+ {{"role":"assistant","content":[{image},{{"type":"text","text":"{plain}"}}]}},
+ {{"role":"user","content":[{image},{{"type":"text","text":"{elsewhere}"}}]}},
+ {{"role":"assistant","content":[{{"type":"text","text":"Seen."}}]}},
+ {{"role":"user","content":[{{"type":"text","text":"Look."}},{image},{image},{image},{{"type":"text","text":"{plain}"}},{{"type":"text","text":"{shrunk}"}},{{"cache_control":{{"type":"ephemeral"}},"text":"{sizeless}","type":"text"}}]}}]}}"#
+        );
+        let kept = "[Image: original 4032x3024, displayed at 1568x1176. Multiply coordinates by 2.57 to map to original image.]";
+        let expected = format!(
+            r#"{{"tools":[],"messages":[
+ {{"role":"user","content":[{{"type":"text","text":"{plain}"}},{image}]}},
+ {{"role":"assistant","content":[{{"type":"text","text":"Seen."}}]}},
+ {{"role":"user","content":[{{"type":"text","text":"{elsewhere}"}}]}},
+ {{"role":"assistant","content":[{image},{{"type":"text","text":"{plain}"}}]}},
+ {{"role":"user","content":[{image},{{"type":"text","text":"{elsewhere}"}}]}},
+ {{"role":"assistant","content":[{{"type":"text","text":"Seen."}}]}},
+ {{"role":"user","content":[{{"type":"text","text":"Look."}},{image},{image},{image},{{"type":"text","text":"{kept}","cache_control":{{"type":"ephemeral"}}}}]}}]}}"#
+        );
+        let notes = Notes::new(std::path::Path::new(folder));
+        let sent = String::from_utf8(strip_image_notes(body.as_bytes(), &notes).unwrap()).unwrap();
+        assert_eq!(sent, expected);
+        // The reader takes out the same notes.
+        let mut read: Value = serde_json::from_str(&body).unwrap();
+        for message in read["messages"].as_array_mut().unwrap() {
+            notes.strip_message(message);
+        }
+        assert_eq!(read, serde_json::from_str::<Value>(&expected).unwrap());
+        // A session whose rule names another folder sends every byte as written.
+        let other = Notes::new(std::path::Path::new("/data/claude-code/sessions/t"));
+        assert_eq!(
+            strip_image_notes(body.as_bytes(), &other).unwrap(),
+            body.as_bytes()
+        );
+    }
+
+    /// The turn after a held continuation, as a real Claude Code 2.1.318 sends it: the
+    /// continuation and the interrupt marker merged in front of the person's prompt go,
+    /// separators and all, and so does nothing else: not a real stop's marker, not a
+    /// continuation Claude Code sends on its own. The reader takes out the same blocks.
+    #[test]
+    fn held_continuations_come_out_as_the_session_file_reader_takes_them_out() {
+        use super::strip_held_continuations;
+        use crate::claude_code::journal::held_continuation::{self, CONTINUATION};
+        let body = format!(
+            r#"{{"tools":[],"messages":[
+ {{"role":"user","content":"bounded response"}},
+ {{"role":"assistant","content":[{{"type":"text","text":"one two three"}}]}},
+ {{"role":"user","content":[{{"type":"text","text":"{CONTINUATION}\n"}},{{"type":"text","text":"[Request interrupted by user]\n"}},{{"cache_control":{{"type":"ephemeral"}},"text":"and next?","type":"text"}}]}},
+ {{"role":"assistant","content":[{{"type":"text","text":"Sure."}}]}},
+ {{"role":"user","content":[{{"type":"text","text":"[Request interrupted by user]\n"}},{{"type":"text","text":"go on"}}]}},
+ {{"role":"assistant","content":[{{"type":"text","text":"Cut"}}]}},
+ {{"role":"user","content":[{{"type":"text","text":"{CONTINUATION}"}}]}}]}}"#
+        );
+        let expected = format!(
+            r#"{{"tools":[],"messages":[
+ {{"role":"user","content":"bounded response"}},
+ {{"role":"assistant","content":[{{"type":"text","text":"one two three"}}]}},
+ {{"role":"user","content":[{{"cache_control":{{"type":"ephemeral"}},"text":"and next?","type":"text"}}]}},
+ {{"role":"assistant","content":[{{"type":"text","text":"Sure."}}]}},
+ {{"role":"user","content":[{{"type":"text","text":"[Request interrupted by user]\n"}},{{"type":"text","text":"go on"}}]}},
+ {{"role":"assistant","content":[{{"type":"text","text":"Cut"}}]}},
+ {{"role":"user","content":[{{"type":"text","text":"{CONTINUATION}"}}]}}]}}"#
+        );
+        let sent = String::from_utf8(strip_held_continuations(body.as_bytes()).unwrap()).unwrap();
+        assert_eq!(sent, expected);
+        let mut read: Value = serde_json::from_str(&body).unwrap();
+        for message in read["messages"].as_array_mut().unwrap() {
+            held_continuation::strip_message(message);
+        }
+        assert_eq!(read, serde_json::from_str::<Value>(&expected).unwrap());
+    }
+
+    /// On a session whose rule takes notes out of tool results, the note Claude Code
+    /// writes inside a tool's result after its image goes from the request, separators and
+    /// all, as the reader takes it out; a rule for user messages alone sends it as written.
+    #[test]
+    fn notes_in_tool_results_come_out_as_the_session_file_reader_takes_them_out() {
+        use super::strip_image_notes;
+        use crate::claude_code::journal::image_note::Notes;
+        let folder = "/data/claude-code/sessions/s";
+        let note = format!("[Image: source: {folder}/tmp/claude-999/-p/s/images/1.png]");
+        let image = r#"{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}"#;
+        let body = format!(
+            r#"{{"tools":[],"messages":[{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"toolu_1","content":[{{"type":"text","text":"before-media"}},{image},{{"type":"text","text":"{note}"}},{{"type":"text","text":"after-media"}}]}},{{"type":"text","text":"go on"}}]}}]}}"#
+        );
+        let expected = format!(
+            r#"{{"tools":[],"messages":[{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"toolu_1","content":[{{"type":"text","text":"before-media"}},{image},{{"type":"text","text":"after-media"}}]}},{{"type":"text","text":"go on"}}]}}]}}"#
+        );
+        let notes = Notes::new(std::path::Path::new(folder)).in_tool_results();
+        let sent = String::from_utf8(strip_image_notes(body.as_bytes(), &notes).unwrap()).unwrap();
+        assert_eq!(sent, expected);
+        let mut read: Value = serde_json::from_str(&body).unwrap();
+        notes.strip_message(&mut read["messages"][0]);
+        assert_eq!(read, serde_json::from_str::<Value>(&expected).unwrap());
+        let user_only = Notes::new(std::path::Path::new(folder));
+        assert_eq!(
+            strip_image_notes(body.as_bytes(), &user_only).unwrap(),
+            body.as_bytes()
+        );
+    }
+
+    #[test]
+    fn the_floor_takes_out_only_the_signed_blocks_it_retires() {
+        use super::strip_signed;
+        let body = r#"{"model":"claude-fable-5-2","messages":[{"role":"user","content":"go"},
+ {"role":"assistant","content":[{"type":"thinking","thinking":"old","signature":"SIG_OLD"}, {"type":"text","text":"done"}]},
+ {"role":"assistant","content":[{"type":"redacted_thinking","data":"RED_OLD"},{"type":"thinking","thinking":"only","signature":"SIG_ALONE"}]},
+ {"role":"user","content":[{"type":"text","text":"more"}]},
+ {"role":"assistant","content":[{"type":"thinking","thinking":"new","signature":"SIG_NEW"},{"type":"tool_use","id":"t","name":"echo","input":{}}]}]}"#;
+        let retired = ["SIG_OLD", "RED_OLD", "SIG_ALONE"]
+            .map(str::to_owned)
+            .into();
+        let expected = r#"{"model":"claude-fable-5-2","messages":[{"role":"user","content":"go"},
+ {"role":"assistant","content":[{"type":"text","text":"done"}]},
+ {"role":"user","content":[{"type":"text","text":"more"}]},
+ {"role":"assistant","content":[{"type":"thinking","thinking":"new","signature":"SIG_NEW"},{"type":"tool_use","id":"t","name":"echo","input":{}}]}]}"#;
+        let out = strip_signed(body.as_bytes(), &retired).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
+        serde_json::from_str::<Value>(expected).unwrap();
+        // Nothing retired, or nothing the request carries: the bytes are as written.
+        assert_eq!(
+            strip_signed(body.as_bytes(), &Default::default()).unwrap(),
+            body.as_bytes()
+        );
+        let other = ["SIG_ELSEWHERE"].map(str::to_owned).into();
+        assert_eq!(
+            strip_signed(body.as_bytes(), &other).unwrap(),
+            body.as_bytes()
+        );
     }
 }

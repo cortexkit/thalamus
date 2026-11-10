@@ -86,12 +86,16 @@ impl Outbox {
     /// revert emptied still gets its notice, with no `newest`. With `counting`, the
     /// carried entries get their token counts, and a notice carrying any count, its
     /// conditions' `system_tokens` and `tools_tokens` included, names their family.
+    /// `speaks_for` is whether the provider declared entry attribution at its last Setup:
+    /// without it the carried entries leave out whose words they carry
+    /// ([`super::speaks_for_as_declared`]), before the budget below weighs them.
     pub fn next(
         &mut self,
         entries: &[Entry],
         applied_view: Option<AppliedView>,
         conditions: Conditions,
         counting: Option<&Counting<'_>>,
+        speaks_for: bool,
     ) -> Option<NoticeRequest> {
         if self.in_flight || !self.dirty {
             return None;
@@ -118,6 +122,7 @@ impl Outbox {
             .filter(|entry| entry.ordinal >= resend_from)
             .map(|entry| {
                 let mut compact = super::compact(entry);
+                super::speaks_for_as_declared(&mut compact, speaks_for);
                 if let Some(counting) = counting {
                     counting.add(entry, &mut compact);
                 }
@@ -134,7 +139,8 @@ impl Outbox {
         }
         let counted = carried.iter().any(carries_counts)
             || conditions.system_tokens.is_some()
-            || conditions.tools_tokens.is_some();
+            || conditions.tools_tokens.is_some()
+            || conditions.notes_tokens.is_some();
         let mut events = Vec::new();
         self.sending_changed_from = self.changed_from.take();
         if let Some(from) = self.sending_changed_from {

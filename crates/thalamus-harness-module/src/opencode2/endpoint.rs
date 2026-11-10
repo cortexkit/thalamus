@@ -21,6 +21,7 @@
 //!   request.
 use super::Opencode2Host;
 use crate::bridge::shim_v4::{self, Transport};
+use crate::runner::request_rides::RidePlan;
 use crate::runner::Runner;
 use hyper::StatusCode;
 use serde_json::{json, Value};
@@ -344,6 +345,19 @@ impl Endpoint {
             return (StatusCode::UNAUTHORIZED, json!({"error": "not_admitted"}));
         }
         let session = value["session_id"].as_str().unwrap_or_default().to_owned();
+        // Billing can arrive after a fork's question ends. Keep accepting it for a
+        // stored child, without opening the fork's other routing operations while idle.
+        if path == ROUTING
+            && value["op"] == "report"
+            && matches!(
+                crate::payer::report::Report::read(&value["report"]),
+                crate::payer::report::Read::Billing(_)
+            )
+            && self.runner.fork_child(&session)
+        {
+            self.runner.take_billing_report(&session, &value["report"]);
+            return (StatusCode::OK, json!({}));
+        }
         // A fork's child session asking its question now: answered for the fork
         // (`runner::fork`), never as a hosted session.
         if let Some(flight) = self.host.forks().flight(&session) {
@@ -536,7 +550,12 @@ impl Endpoint {
                 // surface below.
                 if step && first {
                     self.runner
-                        .run_start_reconcile(reference, route.as_deref(), form)
+                        .run_start_reconcile(
+                            reference,
+                            route.as_deref(),
+                            form,
+                            crate::runner::plan_notes::RunStart::Runner,
+                        )
                         .await
                         .map_err(|_| "shim_unavailable")?;
                 }
@@ -579,7 +598,11 @@ impl Endpoint {
                         let rendered = self.first_of(reference, plan.as_ref())?;
                         if self
                             .runner
-                            .reconcile_on_first_change(reference, &rendered)
+                            .reconcile_on_first_change(
+                                reference,
+                                &rendered,
+                                crate::runner::plan_notes::RunStart::Runner,
+                            )
                             .await
                             .map_err(|_| "shim_unavailable")?
                         {
@@ -623,12 +646,8 @@ impl Endpoint {
                     // A session with no plan still carries every send its history put on
                     // a tool result: the plugin renders them from a rides-only plan.
                     if surface.get("plan").is_none() {
-                        match self.runner.request_ride_plan(reference) {
-                            Ok(Some(rides)) => {
-                                surface["ride_plan"] =
-                                    serde_json::to_value(&rides).map_err(|_| "shim_unavailable")?;
-                            }
-                            Ok(None) => {}
+                        let rides = match self.runner.request_ride_plan(reference) {
+                            Ok(rides) => rides,
                             Err(error) => {
                                 tracing::warn!(target: "opencode2", %session, %error,
                                     "a model step was refused: its tool-result sends could not be read");
@@ -636,6 +655,25 @@ impl Endpoint {
                                     json!({"managed": true, "refused": "tool_result_unrecorded"}),
                                 );
                             }
+                        };
+                        // The signed reasoning the session's signed floor leaves out goes in
+                        // the same plan, which the plugin takes out of OpenCode's messages.
+                        // A run's first request offered a change renders under its floor.
+                        let offered = surface["generation"]
+                            .as_u64()
+                            .filter(|_| surface["install"] == true);
+                        let drops = match self.runner.floor_drops(reference, offered).await {
+                            Ok(drops) => drops,
+                            Err(refusal) => {
+                                tracing::warn!(target: "opencode2", %session, error = %refusal.message,
+                                    "a model step was refused: what its signed floor leaves out could not be read");
+                                return Ok(json!({"managed": true,
+                                    "refused": crate::runner::signed_floor::SIGNED_FLOOR_UNAVAILABLE}));
+                            }
+                        };
+                        if let Some(plan) = RidePlan::with_drops(rides, &drops) {
+                            surface["ride_plan"] =
+                                serde_json::to_value(&plan).map_err(|_| "shim_unavailable")?;
                         }
                     }
                     // The session's live turn notes, which the plugin hands to the auth

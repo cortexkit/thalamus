@@ -66,7 +66,7 @@ impl Rig {
 }
 
 /// The typed event of each frame a subscription has sent so far, after `seen`.
-async fn follow(rig: &Rig, subscription: &mut Subscription, seen: &mut Vec<Value>) {
+pub(super) async fn follow(rig: &Rig, subscription: &mut Subscription, seen: &mut Vec<Value>) {
     for frame in rig.runner.poll_later(subscription).await.unwrap() {
         seen.push(frame["event"].clone());
     }
@@ -100,7 +100,7 @@ fn has(kind: &'static str, mid: &'static str) -> impl Fn(&[Value]) -> bool {
 
 /// Where the first event of `kind` for message `mid` (any message for `None`) is, by
 /// `tool_call_id` too when given.
-fn at(seen: &[Value], kind: &str, mid: Option<&str>, call: Option<&str>) -> usize {
+pub(super) fn at(seen: &[Value], kind: &str, mid: Option<&str>, call: Option<&str>) -> usize {
     seen.iter()
         .position(|event| {
             event["type"] == kind
@@ -726,4 +726,324 @@ async fn a_sealed_runs_later_rows_are_served_and_publish_nothing() {
             "{name}: {replayed:#?}"
         );
     }
+}
+
+/// An answer whose call runs is stored as soon as Claude Code has written all of its rows,
+/// not when the request carrying the call's result is sent: the answer's start and its
+/// call's start reach a subscriber while the call runs, before any finish, and a `live`
+/// subscription opened then is replayed them ahead of the step as it stands. Rows written
+/// so far that don't yet hold the whole response the gateway saw aren't taken in. Once the
+/// result is stored the call finishes, under the key it started with, and nothing starts
+/// twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_is_stored_and_its_call_started_while_the_call_runs() {
+    let rig = played("cc-live-running").await;
+    let reference = rig.reference();
+    let mut subscription = rig
+        .runner
+        .subscribe(&rig.binding, &json!({"from": "start"}))
+        .await
+        .unwrap();
+    let mut seen = Vec::new();
+    let prompt = says("user", "run echo please");
+    let uuid = rig.send("run echo please", "running-1").await;
+    rig.took(&uuid, &prompt, "running-1");
+    // The gateway saw the response make its call, and come whole with two blocks.
+    let gateway = rig.host.as_ref() as &dyn GatewaySessions;
+    gateway.tool_use(&reference, "msg_running", "toolu_running");
+    gateway.response_complete(&reference, "msg_running", 2);
+    // The module hands the call to the tool provider that serves it.
+    let key = "msg_running/toolu_running";
+    rig.runner.plan_call_dispatched(&reference, key);
+    let call = json!({"type":"tool_use","id":"toolu_running","name":"echo","input":{"text":"hi"}});
+    let row = |content: Value, second: u8| {
+        let mut row: Value = serde_json::from_str(&facts_row(
+            "msg_running",
+            content,
+            second,
+            "tool_use",
+            10,
+            2,
+        ))
+        .unwrap();
+        row["requestRef"] = json!("running-1");
+        row.to_string()
+    };
+    // Claude Code has written the answer's text, not yet its call: it isn't taken in.
+    rig.append(&[row(json!([{"type":"text","text":"Calling echo."}]), 1)]);
+    rig.catch_up().await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !rig.runner.holds_message(&reference, "msg_running").unwrap(),
+        "the answer was taken in before all of its rows were written"
+    );
+    // The row of its call is written while the call runs: the answer is stored, and the
+    // call starts.
+    rig.append(&[row(json!([call]), 2)]);
+    until(
+        &rig,
+        &mut subscription,
+        &mut seen,
+        "the call's start while it runs",
+        has("tool_started", "msg_running"),
+    )
+    .await;
+    let started = seen[at(&seen, "tool_started", Some("msg_running"), None)].clone();
+    assert_eq!(started["tool_call_id"], "toolu_running", "{started}");
+    assert_eq!(started["call_key"], key, "{started}");
+    assert_eq!(started["name"], "echo", "{started}");
+    assert_eq!(started["arguments"], r#"{"text":"hi"}"#, "{started}");
+    assert_eq!(started["started_at"], 1_767_225_602_000u64, "{started}");
+    assert!(
+        at(&seen, "message_started", Some("msg_running"), None)
+            < at(&seen, "tool_started", Some("msg_running"), None),
+        "{seen:#?}"
+    );
+    assert!(
+        !seen.iter().any(|event| event["type"] == "tool_finished"),
+        "{seen:#?}"
+    );
+    // The answer is stored while its call runs, before the call's result is sent: the
+    // call still counts as awaiting its result, so a send that asks to go out with the
+    // next tool result (a ride) still goes out with this one.
+    rig.catch_up().await;
+    assert_eq!(
+        rig.runner.plan_calls_out(&reference),
+        1,
+        "storing the answer while its call ran stopped the call counting as awaiting its result"
+    );
+    // A subscriber attaching now is replayed the answer's controls, its start first, then
+    // the step as it stands.
+    let mut attached = rig
+        .runner
+        .subscribe(&rig.binding, &json!({"from": "live"}))
+        .await
+        .unwrap();
+    let mut replayed = Vec::new();
+    until(
+        &rig,
+        &mut attached,
+        &mut replayed,
+        "the attach's replay",
+        |seen| seen.iter().any(|event| event["type"] == "display_reset"),
+    )
+    .await;
+    let kinds: Vec<&str> = replayed
+        .iter()
+        .filter_map(|event| event["type"].as_str())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "message_started",
+            "tool_started",
+            "message_finished",
+            "display_reset"
+        ],
+        "{replayed:#?}"
+    );
+    assert_eq!(replayed[1], started, "{replayed:#?}");
+    // The call returns: Claude Code writes its result and sends the request carrying it.
+    let answer =
+        json!({"role":"assistant","content":[{"type":"text","text":"Calling echo."},call]});
+    let result = json!({"role":"user","content":[
+        {"type":"tool_result","tool_use_id":"toolu_running","content":"echo: hi"}]});
+    rig.append(&[
+        json!({"type":"user","timestamp":"2026-01-01T00:00:03.000Z","message":result}).to_string(),
+        request("running-2", Some("running-1"), 1, &[&answer, &result]),
+    ]);
+    for (events, subscription) in [
+        (&mut seen, &mut subscription),
+        (&mut replayed, &mut attached),
+    ] {
+        until(
+            &rig,
+            subscription,
+            events,
+            "the call's finish",
+            has("tool_finished", "msg_running"),
+        )
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        rig.catch_up().await;
+        follow(&rig, subscription, events).await;
+        for kind in [
+            "message_started",
+            "tool_started",
+            "message_finished",
+            "tool_finished",
+        ] {
+            assert_eq!(
+                all(events, kind, "msg_running").len(),
+                1,
+                "{kind}: {events:#?}"
+            );
+        }
+        let finished = &events[at(events, "tool_finished", Some("msg_running"), None)];
+        assert_eq!(finished["call_key"], key, "{finished}");
+        assert_eq!(finished["tool_call_id"], "toolu_running", "{finished}");
+        assert_eq!(finished["outcome"], "ok", "{finished}");
+        assert!(
+            at(events, "tool_started", Some("msg_running"), None)
+                < at(events, "tool_finished", Some("msg_running"), None),
+            "{events:#?}"
+        );
+    }
+    // The message holding the call's result is stored: the call awaits it no longer.
+    assert_eq!(rig.runner.plan_calls_out(&reference), 0);
+}
+
+/// Take in what the session file holds until the runner holds message `mid`.
+async fn until_held(rig: &Rig, reference: &str, mid: &str) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        rig.catch_up().await;
+        if rig.runner.holds_message(reference, mid).unwrap() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{mid} wasn't taken in"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// Rows the host reads but leaves for a later pass count as read when it first read them.
+/// The turn's final answer is left out while only its first row is written. A call
+/// handed out after that read, before the rest of the answer comes, stays awaiting its
+/// result when the whole answer is stored. The call before it, whose result was stored
+/// earlier, was dropped then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_left_for_a_later_pass_count_as_read_when_first_read() {
+    let rig = played("cc-live-left").await;
+    let reference = rig.reference();
+    let prompt = says("user", "run echo please");
+    let uuid = rig.send("run echo please", "left-1").await;
+    rig.took(&uuid, &prompt, "left-1");
+    let row = |mid: &str, content: Value, second: u8, stop: &str, request: &str| {
+        let mut row: Value =
+            serde_json::from_str(&facts_row(mid, content, second, stop, 10, 2)).unwrap();
+        row["requestRef"] = json!(request);
+        row.to_string()
+    };
+    // The first answer makes a call, which is handed to its tool.
+    let gateway = rig.host.as_ref() as &dyn GatewaySessions;
+    gateway.tool_use(&reference, "msg_first", "toolu_first");
+    gateway.response_complete(&reference, "msg_first", 1);
+    rig.runner
+        .plan_call_dispatched(&reference, "msg_first/toolu_first");
+    let call = json!({"type":"tool_use","id":"toolu_first","name":"echo","input":{"text":"hi"}});
+    rig.append(&[row("msg_first", json!([call]), 1, "tool_use", "left-1")]);
+    until_held(&rig, &reference, "msg_first").await;
+    assert_eq!(rig.runner.plan_calls_out(&reference), 1);
+    // The call returns: its result is written and sent, and stored, so the call awaits
+    // it no longer.
+    let answer = json!({"role":"assistant","content":[call]});
+    let result = json!({"role":"user","content":[
+        {"type":"tool_result","tool_use_id":"toolu_first","content":"echo: hi"}]});
+    rig.append(&[
+        json!({"type":"user","timestamp":"2026-01-01T00:00:03.000Z","message":result}).to_string(),
+        request("left-2", Some("left-1"), 1, &[&answer, &result]),
+    ]);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while rig.runner.plan_calls_out(&reference) != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the result wasn't stored"
+        );
+        rig.catch_up().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // The final answer comes in two rows; only the first is written, so it is read and
+    // left for a later pass.
+    gateway.response_complete(&reference, "msg_final", 2);
+    rig.append(&[row(
+        "msg_final",
+        json!([{"type":"text","text":"Echo said hi."}]),
+        4,
+        "end_turn",
+        "left-2",
+    )]);
+    rig.catch_up().await;
+    assert!(!rig.runner.holds_message(&reference, "msg_final").unwrap());
+    // A call is handed out after that read.
+    rig.runner
+        .plan_call_dispatched(&reference, "msg_later/toolu_later");
+    rig.append(&[row(
+        "msg_final",
+        json!([{"type":"text","text":"Done."}]),
+        5,
+        "end_turn",
+        "left-2",
+    )]);
+    until_held(&rig, &reference, "msg_final").await;
+    assert_eq!(
+        rig.runner.plan_calls_out(&reference),
+        1,
+        "storing the answer dropped a call handed out after its first row was read"
+    );
+}
+
+/// Rows another reader of the session's file read first count as read when that reader
+/// read them, not when the host's pass hands them over. With the host's passes held, a
+/// read for the session's compaction takes in a call's result and the turn's final answer,
+/// and a call is handed out after that read; the pass that then stores the answer keeps
+/// that call awaiting its result, and drops the one whose result it stores.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_another_reader_read_first_count_as_read_when_it_read_them() {
+    use crate::claude_code::host::PAUSED_PASSES;
+    let rig = played("cc-live-other-reader").await;
+    let reference = rig.reference();
+    let prompt = says("user", "run echo please");
+    let uuid = rig.send("run echo please", "other-1").await;
+    rig.took(&uuid, &prompt, "other-1");
+    let row = |mid: &str, content: Value, second: u8, stop: &str, request: &str| {
+        let mut row: Value =
+            serde_json::from_str(&facts_row(mid, content, second, stop, 10, 2)).unwrap();
+        row["requestRef"] = json!(request);
+        row.to_string()
+    };
+    // The first answer makes a call, which is handed to its tool; the pass storing the
+    // whole answer leaves no row it read unhanded.
+    let gateway = rig.host.as_ref() as &dyn GatewaySessions;
+    gateway.tool_use(&reference, "msg_first", "toolu_first");
+    gateway.response_complete(&reference, "msg_first", 1);
+    rig.runner
+        .plan_call_dispatched(&reference, "msg_first/toolu_first");
+    let call = json!({"type":"tool_use","id":"toolu_first","name":"echo","input":{"text":"hi"}});
+    rig.append(&[row("msg_first", json!([call]), 1, "tool_use", "other-1")]);
+    until_held(&rig, &reference, "msg_first").await;
+    assert_eq!(rig.runner.plan_calls_out(&reference), 1);
+    // With the host's passes held, the call's result, the request sending it and the
+    // turn's final answer are written, and another reader takes them in.
+    PAUSED_PASSES.lock().unwrap().insert(reference.clone());
+    let answer = json!({"role":"assistant","content":[call]});
+    let result = json!({"role":"user","content":[
+        {"type":"tool_result","tool_use_id":"toolu_first","content":"echo: hi"}]});
+    gateway.response_complete(&reference, "msg_final", 1);
+    rig.append(&[
+        json!({"type":"user","timestamp":"2026-01-01T00:00:03.000Z","message":result}).to_string(),
+        request("other-2", Some("other-1"), 1, &[&answer, &result]),
+        row(
+            "msg_final",
+            json!([{"type":"text","text":"Echo said hi."}]),
+            4,
+            "end_turn",
+            "other-2",
+        ),
+    ]);
+    crate::runner::host::Host::transcript_rows(rig.host.as_ref(), &rig.key, &rig.handle, &[])
+        .await
+        .unwrap();
+    // A call is handed out after that read; then the host's passes run again.
+    rig.runner
+        .plan_call_dispatched(&reference, "msg_later/toolu_later");
+    PAUSED_PASSES.lock().unwrap().remove(&reference);
+    until_held(&rig, &reference, "msg_final").await;
+    assert_eq!(
+        rig.runner.plan_calls_out(&reference),
+        1,
+        "storing the answer dropped a call handed out after another reader read its rows"
+    );
 }

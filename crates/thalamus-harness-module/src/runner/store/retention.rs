@@ -9,6 +9,8 @@ const CONTENT_TABLES: &[&str] = &[
     "harness_runner_call_dispatch",
     "harness_runner_tool_call",
     "harness_runner_yielded_call",
+    "harness_runner_signed_floor",
+    "harness_runner_offered_tools",
     "harness_runner_stop_all",
     "harness_runner_request_answers",
     "harness_runner_restore_calls",
@@ -49,6 +51,12 @@ const CONTENT_TABLES: &[&str] = &[
     "harness_runner_session_usage",
     "harness_runner_model_digest",
     "harness_runner_content_source",
+    // A retiring session's queued payer reports go out to the payer outbox first
+    // (`Tx::payer_retire`), so erasing them loses no payer row.
+    "harness_runner_payer_report",
+    "harness_runner_payer_awaiting",
+    "harness_runner_agent_stream",
+    "harness_runner_agent_stream_id",
 ];
 
 pub(super) fn enable(db: &SqliteStore) -> Result<(), Error> {
@@ -147,6 +155,7 @@ impl Tx<'_> {
     }
 
     pub fn erase_session_tables(&self) -> rusqlite::Result<()> {
+        self.payer_retire()?;
         for table in CONTENT_TABLES {
             // The removals journal replays this erase onto restored copies of the store,
             // before migrations run; a copy older than a table has nothing in it.

@@ -130,11 +130,6 @@ fn write_chunk(
     Ok(())
 }
 
-fn file(mime: &str, data: &[u8]) -> serde_json::Value {
-    use base64::Engine;
-    serde_json::json!({"type":"file", "mime":mime, "url":format!("data:{};base64,{}", mime, base64::engine::general_purpose::STANDARD.encode(data))})
-}
-
 impl Tx<'_> {
     pub(crate) fn upload(&self, id: &str) -> rusqlite::Result<Option<Upload>> {
         self.tx.query_row("SELECT mime,size,sha256,committed_at,received,digest_state,gone FROM harness_runner_upload WHERE session_ref=?1 AND upload_id=?2", params![self.session_ref,id], upload_row).optional()
@@ -258,29 +253,12 @@ impl super::Store {
             .db
             .with_conn(|conn| delivery_uploads(conn, delivery_id))?)
     }
-    pub(crate) fn delivery_files(
-        &self,
-        delivery_id: &str,
-    ) -> Result<Vec<serde_json::Value>, String> {
-        self.db
-            .with_conn(|conn| delivery_files(conn, delivery_id))
-            .map_err(|e| e.to_string())
-    }
     /// The type of each file the send behind delivery `delivery_id` attached, in order,
     /// without reading the files' bytes. Empty for a send that attached none.
     pub(crate) fn delivery_upload_types(&self, delivery_id: &str) -> Result<Vec<String>, Error> {
         Ok(self
             .db
             .with_conn(|conn| delivery_upload_types(conn, delivery_id))?)
-    }
-}
-
-impl super::Tx<'_> {
-    pub(crate) fn delivery_files(
-        &self,
-        delivery_id: &str,
-    ) -> rusqlite::Result<Vec<serde_json::Value>> {
-        delivery_files(self.tx, delivery_id)
     }
 }
 
@@ -337,25 +315,4 @@ fn delivery_upload_types(
             )
         })
         .collect()
-}
-
-fn delivery_files(
-    conn: &rusqlite::Connection,
-    delivery_id: &str,
-) -> rusqlite::Result<Vec<serde_json::Value>> {
-    let row: Option<(String, String)> = conn
-        .query_row(
-            "SELECT session_ref,uploads FROM harness_runner_upload_send WHERE delivery_id=?1",
-            [delivery_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let Some((session, ids)) = row else {
-        return Ok(Vec::new());
-    };
-    let ids: Vec<String> = decode(&ids)?;
-    ids.into_iter().map(|id| {
-                let (mime, size): (String, u64) = conn.query_row("SELECT mime,size FROM harness_runner_upload WHERE session_ref=?1 AND upload_id=?2 AND committed_at IS NOT NULL AND gone=0", params![session,id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                Ok(file(&mime, &chunk_range(conn, &session, &id, 0, size)?))
-            }).collect()
 }

@@ -72,6 +72,12 @@ impl Tx<'_> {
         if self.tx.changes() == 0 {
             return Ok(());
         }
+        // The step's payer row, matched once, the first time the step is stored. A payer
+        // fault never costs the step its record.
+        if let Err(error) = self.payer_on_step(step.mid, step.row) {
+            tracing::warn!(target: "payer", session = %self.session_ref, %error,
+                "a stored step could not be matched to its payer row");
+        }
         let mut usage = self
             .session_usage()?
             .unwrap_or_else(|| SessionUsage::new(step.run_id));
@@ -121,25 +127,6 @@ impl Tx<'_> {
         if let Some(notice) = crate::runner::step_events::notice(&session, run.as_ref(), step) {
             hints.borrow_mut().push(notice);
         }
-    }
-
-    /// The index row of the newest user message the lineage holds (one row, never
-    /// history), its body there only when the runner holds it: the caller reads the rest
-    /// back from the harness after its transaction.
-    pub(crate) fn newest_user_index(
-        &self,
-        lineage: &str,
-    ) -> rusqlite::Result<Option<super::entries::Entry>> {
-        self.tx
-            .query_row(
-                &format!(
-                    "SELECT {} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND role='user' ORDER BY ordinal DESC LIMIT 1",
-                    super::entries::COLUMNS
-                ),
-                params![self.session_ref, lineage],
-                super::entries::extract,
-            )
-            .optional()
     }
 
     /// The session's spend so far, or `None` before its first counted step.

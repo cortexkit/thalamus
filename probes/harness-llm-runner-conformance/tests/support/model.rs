@@ -216,8 +216,16 @@ pub fn model_id(state: &mut State, session: &str) -> String {
     let n = state.sessions.len();
     // OpenCode 2.2.3 sends a system message placed inside the conversation as one only to
     // Claude 5 and later on the Anthropic protocol, so the plan-note cases, whose notes
-    // take that form, run under a Claude 5 id.
-    let id = if session.contains("plan_notes_") {
+    // take that form, run under a Claude 5 id. Claude Code takes only full Claude model
+    // ids (`claude-` and then lowercase letters, digits, `-` or `.`), so every one of its
+    // sessions runs under one.
+    let id = if session.contains("signed_tool_") {
+        // The signed-tool-change cases need a route whose rules bind signed reasoning to
+        // the request prefix, which the view library reports for Opus 5.5.
+        bound_claude_id(n)
+    } else if session.contains("plan_notes_")
+        || super::host::Host::selected() == super::host::Host::ClaudeCode
+    {
         claude_id(n)
     } else {
         format!("script-{n}")
@@ -232,6 +240,22 @@ pub fn model_id(state: &mut State, session: &str) -> String {
 /// The Claude 5 model id of script `n`, which the Anthropic-protocol provider lists.
 pub fn claude_id(n: usize) -> String {
     format!("claude-opus-5-script-{n}")
+}
+
+/// The Claude Opus 5.5 model id of script `n`, which the Anthropic-protocol provider lists:
+/// a model that binds signed reasoning to the request prefix.
+pub fn bound_claude_id(n: usize) -> String {
+    format!("claude-opus-5-5-script-{n}")
+}
+
+/// The signature the scripted model gives reasoning whose text is `text`: one carrying a
+/// marker the signed-tool-change cases look for when the text is `SIGNED_<marker>`
+/// (`SIGNATURE_<marker>`), and the fixed `conformance` otherwise.
+fn signature_of(text: &str) -> String {
+    text.strip_prefix("SIGNED_").map_or_else(
+        || "conformance".to_owned(),
+        |marker| format!("SIGNATURE_{marker}"),
+    )
 }
 
 pub fn install(shared: &Shared, session: &str, script: Script) {
@@ -555,7 +579,7 @@ pub fn anthropic_events(turn: &ScriptedTurn, cut: bool) -> Vec<(&'static str, Va
                 json!({"type":"thinking","thinking":""}),
                 vec![
                     json!({"type":"thinking_delta","thinking":text}),
-                    json!({"type":"signature_delta","signature":"conformance"}),
+                    json!({"type":"signature_delta","signature":signature_of(text)}),
                 ],
             ),
             ScriptedPart::ToolCall(call) => {
@@ -594,6 +618,19 @@ pub fn anthropic_events(turn: &ScriptedTurn, cut: bool) -> Vec<(&'static str, Va
     ));
     events.push(("message_stop", json!({"type":"message_stop"})));
     events
+}
+
+/// Makes an Anthropic answer's `message_start` message look like one Anthropic sends
+/// Claude Code: an id no other answer has, and the model the request named. Claude Code
+/// stores each answer under its id, and the module serves a Claude Code session's
+/// messages by those ids and each step's model from them, so answers sharing one id
+/// would overwrite each other. OpenCode 2's answers keep the fixed id and model, as
+/// before.
+fn claude_code_answer(message: &mut Value, model: &str) {
+    static ANSWERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = ANSWERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    message["id"] = json!(format!("msg_conformance_{n}"));
+    message["model"] = json!(model);
 }
 
 pub struct Model {
@@ -668,6 +705,7 @@ fn catalog_capabilities(shared: &Shared, body: &Value) -> Result<(String, &'stat
 }
 
 fn serve(mut request: tiny_http::Request, shared: Shared) {
+    let claude_code = super::host::Host::selected() == super::host::Host::ClaudeCode;
     let mut bytes = Vec::new();
     request.as_reader().read_to_end(&mut bytes).unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
@@ -852,8 +890,14 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
         turn.map(|(turn, cut)| {
             let turn = &turn;
             let mut payload = String::new();
-            if request.url().ends_with("/messages") {
-                for (event, data) in anthropic_events(turn, cut) {
+            // Anthropic Messages requests: OpenCode's provider posts to `/v1/messages`, and
+            // Claude Code's gateway to `/v1/messages?beta=true`.
+            let path = request.url().split('?').next().unwrap_or_default();
+            if path.ends_with("/messages") {
+                for (event, mut data) in anthropic_events(turn, cut) {
+                    if event == "message_start" && claude_code {
+                        claude_code_answer(&mut data["message"], &model);
+                    }
                     payload.push_str(&format!("event: {event}\ndata: {data}\n\n"));
                 }
                 return (payload, "text/event-stream");
@@ -1187,4 +1231,20 @@ fn a_capped_request_gets_a_cut_answer_reporting_at_most_the_cap() {
     // Under or without the cap, the scripted answer goes out whole.
     assert_eq!(capped(&turn, Some(7)), (turn.clone(), false));
     assert_eq!(capped(&turn, None), (turn.clone(), false));
+}
+
+/// Every answer Claude Code is sent has an id of its own and names the model the request
+/// asked for, as Anthropic's do: the module keys a Claude Code session's messages by them.
+#[test]
+fn claude_code_answers_have_distinct_ids_and_the_requested_model() {
+    let start = |turn: &ScriptedTurn| {
+        let (_, mut data) = anthropic_events(turn, false).remove(0);
+        claude_code_answer(&mut data["message"], "claude-opus-5-script-7");
+        data["message"].clone()
+    };
+    let turn = ScriptedTurn::new(vec![ScriptedPart::Text("same answer".into())]);
+    let (first, second) = (start(&turn), start(&turn));
+    assert_ne!(first["id"], second["id"]);
+    assert!(first["id"].as_str().unwrap().starts_with("msg_"));
+    assert_eq!(first["model"], "claude-opus-5-script-7");
 }

@@ -58,6 +58,24 @@ pub(crate) trait HarnessContent: Send + Sync {
     ) -> Result<HashMap<String, crate::bridge::shim_v4::StepFacts>, String> {
         Ok(HashMap::new())
     }
+    /// The result the harness stored for each of `calls` (tool call ids of message `mid`)
+    /// apart from that message, keyed by call id: for Claude Code, the `tool_result` block
+    /// of the user row it wrote for the call. A call with no stored result is absent, and
+    /// so is every call of a harness that keeps a call's result on the message making it.
+    fn call_results(&self, _mid: &str, _calls: &[&str]) -> Result<HashMap<String, Value>, String> {
+        Ok(HashMap::new())
+    }
+    /// The parts of each named user message the harness wrote rather than the person
+    /// (llm-runner `host_parts`), by message id: each part's stored key, in stored order,
+    /// with the contract's host code when the part has one. Only parts the harness's own
+    /// records identify exactly are named. A message with none, and one the store doesn't
+    /// hold, is absent. Every harness but Claude Code names none.
+    fn host_parts(
+        &self,
+        _mids: &[&str],
+    ) -> Result<HashMap<String, Vec<cortexkit_role_llm_runner::read::HostPart>>, String> {
+        Ok(HashMap::new())
+    }
     /// [`Self::messages`], awaited instead of blocking the calling thread. A harness read
     /// over HTTP (OpenCode 2's) runs on its own runtime and is awaited here. By default
     /// the read happens before the answer is returned, which suits a local file read.
@@ -284,11 +302,14 @@ impl ContentSources {
             .cloned()
     }
 
-    /// The reader for `session_ref`, opened from `locator` the first time.
+    /// The reader for `session_ref`, opened from `locator` the first time, for a session
+    /// recorded with host-text rules `host_text_rules` (0 when it was recorded with none;
+    /// `runner::host::Launch::host_text_rules`).
     pub(crate) fn reader(
         &self,
         session_ref: &str,
         locator: &ContentLocator,
+        host_text_rules: u32,
     ) -> Result<Arc<dyn HarnessContent>, String> {
         let mut open = self.open.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(reader) = open.get(session_ref) {
@@ -305,7 +326,7 @@ impl ContentSources {
                 session: session.clone(),
                 server: server.clone(),
             }),
-            ContentLocator::ClaudeCode { file, .. } => claude_code_journal(file),
+            ContentLocator::ClaudeCode { file, .. } => claude_code_journal(file, host_text_rules),
         };
         open.insert(session_ref.to_owned(), reader.clone());
         Ok(reader)
@@ -546,10 +567,15 @@ struct ClaudeCodeJournal {
     journal: Mutex<crate::claude_code::journal::Journal>,
 }
 
-/// A reader of the Claude Code session file `file`.
-pub(crate) fn claude_code_journal(file: &std::path::Path) -> Arc<dyn HarnessContent> {
+/// A reader of the Claude Code session file `file`, for a session recorded with host-text
+/// rules `rules`: from version 1 on it takes Claude Code's image notes out of every message
+/// it reads, as the gateway takes them out of the session's model requests
+/// ([`crate::claude_code::journal::image_note`]).
+pub(crate) fn claude_code_journal(file: &std::path::Path, rules: u32) -> Arc<dyn HarnessContent> {
     Arc::new(ClaudeCodeJournal {
-        journal: Mutex::new(crate::claude_code::journal::Journal::new(file)),
+        journal: Mutex::new(crate::claude_code::journal::Journal::for_session(
+            file, rules,
+        )),
     })
 }
 
@@ -568,6 +594,52 @@ impl HarnessContent for ClaudeCodeJournal {
                     .map_err(|error| error.to_string())
             })
             .collect()
+    }
+    fn call_results(&self, mid: &str, calls: &[&str]) -> Result<HashMap<String, Value>, String> {
+        let mut journal = self.journal.lock().map_err(|_| "journal mutex poisoned")?;
+        journal.refresh().map_err(|error| error.to_string())?;
+        let mut results = HashMap::new();
+        for call in calls {
+            if let Some(block) = journal
+                .result_block(mid, call)
+                .map_err(|error| error.to_string())?
+            {
+                results.insert((*call).to_owned(), block);
+            }
+        }
+        Ok(results)
+    }
+    /// A message's host parts are the blocks Claude Code wrote into it
+    /// ([`crate::claude_code::journal::Journal::host_blocks`]), keyed by their position in
+    /// the served message, as its stored parts are.
+    fn host_parts(
+        &self,
+        mids: &[&str],
+    ) -> Result<HashMap<String, Vec<cortexkit_role_llm_runner::read::HostPart>>, String> {
+        use cortexkit_role_llm_runner::read::HostPart;
+        let mut journal = self.journal.lock().map_err(|_| "journal mutex poisoned")?;
+        journal.refresh().map_err(|error| error.to_string())?;
+        let mut found = HashMap::new();
+        for mid in mids {
+            let blocks = journal
+                .host_blocks(mid)
+                .map_err(|error| error.to_string())?;
+            if blocks.is_empty() {
+                continue;
+            }
+            let parts = blocks
+                .into_iter()
+                .map(|block| {
+                    let part = HostPart::new(block.index.to_string());
+                    match block.code {
+                        Some(code) => part.with_host_code(code),
+                        None => part,
+                    }
+                })
+                .collect();
+            found.insert((*mid).to_owned(), parts);
+        }
+        Ok(found)
     }
     fn profile(&self) -> &'static str {
         crate::compaction::ANTHROPIC_SERIALIZER_PROFILE
@@ -1007,7 +1079,9 @@ mod tests {
             file,
             session: "pi-1".into(),
         };
-        let reader = ContentSources::default().reader("ref", &locator).unwrap();
+        let reader = ContentSources::default()
+            .reader("ref", &locator, 0)
+            .unwrap();
         assert_eq!(reader.profile(), "pi");
         let found = reader.messages(&["u", "a", "absent"]).unwrap();
         assert_eq!(found["a"], reply, "an unedited entry is served as stored");

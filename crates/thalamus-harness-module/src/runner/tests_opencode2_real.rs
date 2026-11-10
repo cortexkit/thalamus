@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use subc_protocol::BindIdentity;
 
+mod agent_streams;
+
 struct Kill(std::process::Child);
 impl Drop for Kill {
     fn drop(&mut self) {
@@ -77,8 +79,9 @@ fn stand_in_model(repo: &std::path::Path) -> (Kill, u16) {
 struct Pushes(std::sync::Mutex<Vec<(String, String, tokio::sync::mpsc::Sender<Value>)>>);
 
 impl Pushes {
-    /// Push `frame` on the newest route `module` opened for bound session `session`, as
-    /// a tool provider pushes a frame on its own.
+    /// Push `frame` on the newest route `module` opened for bound session `session` whose
+    /// pushes someone still takes, as a tool provider pushes a frame on its own. A route
+    /// opened for one command request (`user_commands`) takes no pushes.
     async fn push(&self, module: &str, session: &str, frame: Value) {
         let route = self
             .0
@@ -86,10 +89,19 @@ impl Pushes {
             .unwrap()
             .iter()
             .rev()
-            .find(|(m, s, _)| m == module && s == session)
+            .find(|(m, s, route)| m == module && s == session && !route.is_closed())
             .map(|(_, _, route)| route.clone())
             .unwrap_or_else(|| panic!("{module} opened no route for {session}"));
         route.send(frame).await.unwrap();
+    }
+
+    /// How many routes `module` opened for bound session `session` still take pushes.
+    fn listening(&self, module: &str, session: &str) -> usize {
+        let routes = self.0.lock().unwrap();
+        routes
+            .iter()
+            .filter(|(m, s, route)| m == module && s == session && !route.is_closed())
+            .count()
     }
 }
 
@@ -114,6 +126,11 @@ impl crate::native_tools::Provider for Pushing {
         &self,
         capability: &str,
     ) -> Result<Vec<String>, crate::native_tools::Outcome> {
+        // AFT's manifest declares that it pushes session notices on a session's tool
+        // route, so the module keeps each live session's route to it open.
+        if capability == "session-notices/v1" {
+            return Ok(vec!["aft".into()]);
+        }
         self.inner.modules_providing(capability).await
     }
     async fn execution_modes(
@@ -222,6 +239,8 @@ impl Rig {
                     "probe": {"name": "Probe", "limit": {"context": 32768, "output": 1024}},
                     "blind": {"name": "Blind", "limit": {"context": 32768, "output": 1024},
                         "modalities": {"input": ["text"], "output": ["text"]}},
+                    // `wide` holds a long window ([`wide_model`]).
+                    "wide": {"name": "Wide", "limit": {"context": 1_000_000, "output": 32_000}},
                 },
             }},
         });
@@ -648,6 +667,14 @@ impl Rig {
 
 pub(super) fn model() -> Value {
     json!({"provider": "probe", "model": "probe"})
+}
+
+/// A stand-in model with a window of 1,000,000 tokens, for a head whose compaction
+/// provider's view keeps more history than `probe`'s 32,768 tokens hold. The runner never
+/// sends a request over the model's usable window that the provider brought no view for,
+/// so a view that is to go out as it is must fit the model, as Magic Context's views do.
+fn wide_model() -> Value {
+    json!({"provider": "probe", "model": "wide"})
 }
 
 /// The tool names a captured model request offered, sorted.
@@ -4050,6 +4077,73 @@ async fn wait_until(what: &str, done: impl Fn() -> bool) {
     }
 }
 
+/// When the module restarts, an idle session's route to AFT opens again with no tool
+/// call, so a background command's completion AFT pushes after the restart still reaches
+/// the session: it starts a run whose model request carries AFT's notice. Before the
+/// module kept these routes open, none opened until the session's next tool call, and an
+/// idle session never heard of the completion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_completion_after_a_restart_wakes_an_idle_session() {
+    let mut rig = Rig::start("real-opencode2-notice-restart").await;
+    let bound = "ses_noticerestart1";
+    let binding = rig.binding(bound);
+    let reference = binding.session_ref().unwrap();
+    let mut named = plan(&["aft", "prefrontal-core"]);
+    named["senders"] = json!([{"module": "aft", "idle_start": true}]);
+    let started = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "Say hello.", "send_id": "first", "model": model(), "plan": named}),
+        )
+        .await;
+    let run_id = started["run_id"].clone();
+    assert!(!run_id.is_null(), "{started}");
+    let status = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(
+        rig.pushes.listening("aft", bound),
+        0,
+        "a turn with no tool call opened a route to aft that takes pushes"
+    );
+
+    rig.restart().await;
+    wait_until(
+        "the restarted module never opened the idle session's route to aft",
+        || rig.pushes.listening("aft", bound) == 1,
+    )
+    .await;
+    let output = "RESTART_OUTPUT";
+    rig.pushes
+        .push(
+            "aft",
+            bound,
+            json!({"type": "bash_completed", "task_id": "bgb-restart", "session_id": bound,
+                "status": "completed", "exit_code": 0, "command": "make",
+                "output_preview": output, "output_truncated": false,
+                "tokens_skipped": false, "live_descendants": null}),
+        )
+        .await;
+    let aft_sends = || -> usize {
+        let sends: Vec<Value> = rig.runner.store.read(&reference, |tx| tx.sends()).unwrap();
+        sends.iter().filter(|send| send["sender"] == "aft").count()
+    };
+    wait_until("the runner never took the completion", || aft_sends() == 1).await;
+    let notice = serde_json::to_string(&format!(
+        "<system-reminder>\n[BACKGROUND BASH COMPLETED]\n- task bgb-restart (exit 0)\n    {output}\n</system-reminder>"
+    ))
+    .unwrap();
+    let notice = notice.trim_matches('"');
+    wait_until("no model request carried the completion's notice", || {
+        rig.captures()
+            .iter()
+            .any(|request| request["body"]["messages"].to_string().contains(notice))
+    })
+    .await;
+    rig.running.shutdown().await;
+}
+
 /// A real OpenCode 2.2.3 turn of two model steps (a `bash` call, then the answer)
 /// publishes one step hint per step (`step.finished.v1`, `runner::step_events`), each a
 /// body a reader decodes from the live subject, naming the step's stored message and
@@ -4394,9 +4488,10 @@ async fn real_opencode2_a_ride_is_a_notice_on_its_carrying_message() {
 
 /// A send's display marks (llm-runner `message_marks`) are kept with the send and
 /// served beside its sender on opted-in reads, raw history and display rows, never in
-/// the stored message or a default read. Both marks at once, or `speaks_for` from a
-/// sender that doesn't own the session's scope, are refused naming the member, before
-/// anything is written.
+/// the stored message or a default read. An agent name the contract's grammar refuses,
+/// or `speaks_for` from a sender that doesn't own the session's scope, is refused naming
+/// the member, before anything is written. (Both marks at once are accepted here, since
+/// OpenCode 2 declares `notice_with_speaks_for`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_marks_are_served_and_refused_before_any_write() {
@@ -4495,14 +4590,14 @@ async fn real_opencode2_marks_are_served_and_refused_before_any_write() {
                 .unwrap_err()
         }
     };
-    let both = refusal(
-        json!({"prompt": "Both.", "send_id": "marks-3",
-            "speaks_for": {"agent_id": "agent-a"}, "notice": true}),
+    let misnamed = refusal(
+        json!({"prompt": "Misnamed.", "send_id": "marks-3",
+            "speaks_for": {"agent_id": "agent-a", "name": "x".repeat(65)}, "notice": true}),
         &binding,
     )
     .await;
-    assert_eq!(both.code, "invalid_params");
-    assert_eq!(both.detail.unwrap()["field"], "notice");
+    assert_eq!(misnamed.code, "invalid_params");
+    assert_eq!(misnamed.detail.unwrap()["field"], "speaks_for.name");
     let mut phone = binding.clone();
     phone.principal = Some(subc_protocol::Principal::Reserved {
         module_id: "occipital".into(),
@@ -4808,6 +4903,131 @@ async fn real_opencode2_the_owners_notices_reach_compaction_as_notices() {
     assert_eq!(ridden.len(), 1, "{page}");
     assert_eq!(ridden[0]["sender"], "prefrontal-core", "{page}");
     assert_eq!(ridden[0]["text"], "INBOX_RIDE", "{page}");
+    rig.running.shutdown().await;
+}
+
+/// Another agent's words relayed into a head as a notice (llm-runner
+/// `notice_with_speaks_for`) reach a compaction provider that declares
+/// `compaction-entry-speaks-for/v1` as that agent's words, on real OpenCode 2. The user
+/// entry the relayed send wrote carries `speaks_for` with the agent's name beside its
+/// notice origin, in full and compact `session.entries` pages and in the notices the
+/// provider is sent. The owner's own prompt carries no agent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_relayed_agent_notice_reaches_compaction_as_the_agents_words() {
+    let mc = Arc::new(super::test_providers::Mc::default());
+    mc.provides
+        .lock()
+        .unwrap()
+        .push(cortexkit_role_compaction::COMPACTION_ENTRY_SPEAKS_FOR_PROVIDES.into());
+    let rig = Rig::start_with("real-opencode2-relayed-agent", Some(mc.clone())).await;
+    let binding = rig.binding("ses_relayedagent1");
+    let mut managed = plan(&["prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "OWNER_TURN first.", "send_id": "owner-turn",
+                "model": model(), "plan": managed}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let speaker = json!({"agent_id": "agent-a", "name": "Ada"});
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "RELAYED_WORDS from agent a.", "send_id": "relayed",
+                "delivery": ["idle_start"], "notice": true, "speaks_for": speaker}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(
+        !mc.calls_to("compaction.setup").is_empty(),
+        "{:?}",
+        mc.calls.lock().unwrap()
+    );
+
+    let mut provider = binding.clone();
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    let mut relayed_mid = None;
+    for detail in ["full", "compact"] {
+        let page = rig
+            .call(
+                &provider,
+                "session.entries",
+                json!({"select": {"by": "after"}, "detail": detail}),
+            )
+            .await;
+        let entries = page["entries"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{page}"));
+        let user = |text: &str| -> Vec<&Value> {
+            entries
+                .iter()
+                .filter(|entry| {
+                    entry["role"] == "user" && entry["parts"].to_string().contains(text)
+                })
+                .collect()
+        };
+        let relayed = user("RELAYED_WORDS");
+        assert_eq!(relayed.len(), 1, "{detail}: {page}");
+        assert_eq!(relayed[0]["speaks_for"], speaker, "{detail}: {page}");
+        assert_eq!(
+            relayed[0]["notice"],
+            json!({"sender": "prefrontal-core"}),
+            "{detail}: {page}"
+        );
+        relayed_mid = relayed[0]["mid"].as_str().map(str::to_owned);
+        let turn = user("OWNER_TURN first.");
+        assert_eq!(turn.len(), 1, "{detail}: {page}");
+        assert!(turn[0].get("speaks_for").is_none(), "{detail}: {page}");
+        let named: Vec<&Value> = entries
+            .iter()
+            .filter(|entry| entry.get("speaks_for").is_some())
+            .collect();
+        assert_eq!(named.len(), 1, "{detail}: {page}");
+    }
+    // A notice carries the relayed entry with its agent too; notices go out in the
+    // background after each write, so wait for one that carries it.
+    let relayed_mid = relayed_mid.unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let noticed: Vec<Value> = mc
+            .calls_to("compaction.notice")
+            .iter()
+            .flat_map(|notice| {
+                notice["params"]["entries"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .filter(|entry| entry["mid"] == relayed_mid.as_str())
+            .collect();
+        if let Some(entry) = noticed.first() {
+            assert!(
+                noticed.iter().all(|entry| entry["speaks_for"] == speaker),
+                "{noticed:?}"
+            );
+            assert_eq!(
+                entry["notice"],
+                json!({"sender": "prefrontal-core"}),
+                "{entry}"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no notice carried the relayed entry: {:?}",
+            mc.calls_to("compaction.notice")
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     rig.running.shutdown().await;
 }
 /// A tool call its provider holds, as Basal's codemode holds a call until a person
@@ -5507,6 +5727,25 @@ async fn real_opencode2_replay_reads_tool_calls_by_page() {
         .subscribe(&binding, &json!({"from": "start"}))
         .await
         .unwrap_or_else(|refusal| panic!("session.subscribe refused: {refusal:?}"));
+    // The counters are every reader's, not the replay's: the watcher's sweep decodes each
+    // session's whole record every second, and a turn that just ended can still have
+    // reads going in the background. With the watcher stopped, wait until neither
+    // counter has moved for a second, so the counts below are the replay's own.
+    rig._watcher.abort();
+    let mut settled = counts();
+    let settled_by = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let now = counts();
+        if now == settled {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < settled_by,
+            "the session's background reads never stopped"
+        );
+        settled = now;
+    }
     let before = counts();
     let mut started = Vec::new();
     let mut kinds = Vec::new();
@@ -5566,6 +5805,93 @@ async fn real_opencode2_replay_reads_tool_calls_by_page() {
         "a {served}-message page read bodies {} times",
         counts().1 - reads
     );
+    rig.running.shutdown().await;
+}
+
+/// Every tool call on an OpenCode 2 display row carries the same times as the call's tool
+/// time on a `session.read` with display facts, to the millisecond: when OpenCode started
+/// running it and when it ended, as OpenCode stored them on the call. A session with two
+/// calls, one in each turn, shows both, each with both times.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_display_rows_and_reads_agree_on_each_calls_times() {
+    let rig = Rig::start("real-opencode2-call-times").await;
+    let binding = rig.binding("ses_calltimes0000001");
+    for turn in 0..2 {
+        let mut send = json!({"prompt": format!("EACH_TOOL {turn}, then answer."),
+            "send_id": format!("times-{turn}")});
+        if turn == 0 {
+            send["model"] = model();
+            send["plan"] = plan(&["aft", "prefrontal-core"]);
+        }
+        let done = rig.turn(&binding, send).await;
+        assert_eq!(done["state"], "completed", "{done}");
+    }
+    let facts = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true}),
+        )
+        .await;
+    let display = rig
+        .call(
+            &binding,
+            "session.history",
+            json!({"limit": 50, "form": "display"}),
+        )
+        .await;
+    // Each call as `[message id, call id, started_at, finished_at]`, sorted, so the two
+    // pages' orders don't matter.
+    let mut read: Vec<Value> = facts["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|entry| {
+            entry["tool_times"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|time| {
+                    json!([
+                        entry["mid"],
+                        time["tool_call_id"],
+                        time["started_at"],
+                        time["finished_at"]
+                    ])
+                })
+        })
+        .collect();
+    let mut shown: Vec<Value> = display["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|entry| {
+            entry["row"]["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|part| part["type"] == "tool_call")
+                .map(|part| {
+                    json!([
+                        entry["mid"],
+                        part["tool_call_id"],
+                        part["started_at"],
+                        part["finished_at"]
+                    ])
+                })
+        })
+        .collect();
+    read.sort_by_key(Value::to_string);
+    shown.sort_by_key(Value::to_string);
+    assert_eq!(read.len(), 2, "one call in each turn: {facts}");
+    for call in &read {
+        assert!(
+            call[2].is_u64() && call[3].is_u64(),
+            "OpenCode stored both times of a finished call: {call}"
+        );
+    }
+    assert_eq!(shown, read, "{display}");
     rig.running.shutdown().await;
 }
 
@@ -6107,6 +6433,132 @@ async fn real_opencode2_a_running_calls_start_reaches_subscribers_while_it_runs(
         1,
         "{kinds:?}"
     );
+    rig.running.shutdown().await;
+}
+
+/// A call its run's owner stopped while its provider still ran it (`run.cancel`) finishes
+/// `cancelled` on the live stream, as the contract names a call stopped because a caller
+/// asked, whichever comes first of the run's end and the reply OpenCode stores with the
+/// call aborted. `run.tool_calls` still lists it `failed`: it was dispatched, and its stored
+/// result is an error. Its provider never answered it, so its tool time on a display-facts
+/// read and its display row say `unanswered: cancelled`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_call_a_caller_stopped_finishes_cancelled() {
+    let rig = Rig::start("real-opencode2-stopped-call").await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    // The provider holds the call until the test ends: it never answers it.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let binding = rig.binding("ses_stoppedcall01");
+    let reference = binding.session_ref().unwrap();
+    let mut live = rig
+        .runner
+        .subscribe(&binding, &json!({"from": "live"}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.subscribe refused: {refusal:?}"));
+    let send = json!({"prompt": "TOOL_TURN, then answer.", "send_id": "stopped-call-1",
+        "model": model(), "plan": plan(&["aft", "prefrontal-core"])});
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let run_id = loop {
+        let reply = rig.call(&binding, "session.send", send.clone()).await;
+        if !reply["run_id"].is_null() {
+            break reply["run_id"].clone();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no run started: {reply}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    let mut events = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !events.iter().any(|e: &Value| e["type"] == "tool_started") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no tool start while the call ran: {events:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        typed_events(&rig.runner, &mut live, &mut events);
+    }
+    let started = events
+        .iter()
+        .find(|e| e["type"] == "tool_started")
+        .unwrap()
+        .clone();
+    let holder = started["mid"].as_str().unwrap().to_owned();
+    let call = started["tool_call_id"].clone();
+    rig.call(&binding, "run.cancel", json!({"run_id": run_id}))
+        .await;
+    let status = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(status["state"], "cancelled", "{status}");
+    wait_until("the stopped reply was never stored", || {
+        rig.runner.message_stored(&reference, &holder).unwrap()
+    })
+    .await;
+    let finished = |events: &[Value]| -> Vec<Value> {
+        events
+            .iter()
+            .filter(|e| e["type"] == "tool_finished" && e["tool_call_id"] == call)
+            .cloned()
+            .collect()
+    };
+    for _ in 0..40 {
+        typed_events(&rig.runner, &mut live, &mut events);
+        if !finished(&events).is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    typed_events(&rig.runner, &mut live, &mut events);
+    let finished = finished(&events);
+    assert_eq!(finished.len(), 1, "{events:?}");
+    assert_eq!(finished[0]["outcome"], "cancelled", "{}", finished[0]);
+    let calls = rig
+        .call(&binding, "run.tool_calls", json!({"run_id": run_id}))
+        .await;
+    assert_eq!(calls["calls"][0]["outcome"], "failed", "{calls}");
+    let facts = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true}),
+        )
+        .await;
+    let times: Vec<Value> = facts["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|entry| entry["tool_times"].as_array().cloned().unwrap_or_default())
+        .filter(|time| time["tool_call_id"] == call)
+        .collect();
+    assert_eq!(times.len(), 1, "{facts}");
+    assert_eq!(times[0]["unanswered"], "cancelled", "{}", times[0]);
+    let display = rig
+        .call(
+            &binding,
+            "session.history",
+            json!({"limit": 50, "form": "display"}),
+        )
+        .await;
+    let parts: Vec<Value> = display["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|entry| {
+            entry["row"]["parts"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter(|part| part["type"] == "tool_call" && part["tool_call_id"] == call)
+        .collect();
+    assert_eq!(parts.len(), 1, "{display}");
+    assert_eq!(parts[0]["unanswered"], "cancelled", "{}", parts[0]);
     rig.running.shutdown().await;
 }
 
@@ -7904,6 +8356,11 @@ impl CostHead {
     /// Start and adopt a head on seeded session `id` with a compaction plan, and wait until
     /// the runner holds its newest message. Also returns the module's CPU for that intake.
     async fn start(rig: &Rig, id: &str, size: usize) -> (Self, u64) {
+        Self::start_on(rig, id, size, model()).await
+    }
+
+    /// [`Self::start`], with the head running on `model`.
+    async fn start_on(rig: &Rig, id: &str, size: usize, model: Value) -> (Self, u64) {
         let binding = rig.binding(id);
         let mut managed = plan(&["prefrontal-core"]);
         managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
@@ -7911,7 +8368,7 @@ impl CostHead {
             .call(
                 &binding,
                 "harness.host_start",
-                json!({"send_id": "start", "plan": managed, "model": model()}),
+                json!({"send_id": "start", "plan": managed, "model": model}),
             )
             .await;
         assert_eq!(started["started"], true, "{started}");
@@ -9129,7 +9586,10 @@ impl tracing::Subscriber for StepAnswers {
 /// carrying about 3 KB of text; each is adopted under a compaction provider whose view
 /// keeps the newest 100, 500 or 1,000 messages. Every turn adds a prompt and a reply, and
 /// goes through the runner's `session.send` and the plugin's step route as in production;
-/// a new view cuts back to the same size every `COST_EVERY` turns. Each step's time is
+/// a new view cuts back to the same size every `COST_EVERY` turns. The heads run on a
+/// model whose window holds even the 1,000-message view ([`wide_model`]): the runner
+/// withholds a request over the model's window that the provider brought no view for, so
+/// each view here fits the model, as Magic Context's do. Each step's time is
 /// read from the `step answer` line the module logs for it (the whole answer, and its
 /// compaction part), and each turn's requests to the server from the reads of the
 /// window, with the module's CPU for the whole turn. `THALAMUS_COST_TURNS` measured turns
@@ -9174,7 +9634,7 @@ async fn opencode2_step_compaction_cost_by_window_size() {
     // A restart opens a new runner, which takes the scripted provider again.
     super::test_providers::attach_to_runner(&rig.runner, &rig.store, &mc);
     for window in windows {
-        let (mut head, _) = CostHead::start(&rig, &id(window), SIZE).await;
+        let (mut head, _) = CostHead::start_on(&rig, &id(window), SIZE, wide_model()).await;
         let native = native_of(&rig, &head.binding);
         // The requests reads of the window made to the server, and the messages they took.
         let reads = || {
@@ -12894,6 +13354,92 @@ async fn real_opencode2_fork_children_are_billed_before_they_go() {
     rig.running.shutdown().await;
 }
 
+/// A fork's billing reports join the assistant messages in the child's shared-server
+/// transcript, using the fork parent's owner but never the parent's session or message ids.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_fork_payer_rows_join_the_childs_stored_answers() {
+    let folder = crate::tests::scratch::scratch("real-opencode2-fork-payer-auth");
+    let plugin = folder.join("plugin");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("package.json"),
+        r#"{"name":"payer-billing-stand-in","private":true,"type":"module","main":"./index.mjs"}"#,
+    )
+    .unwrap();
+    std::fs::write(plugin.join("index.mjs"), PAYER_BILLING_STAND_IN).unwrap();
+    let hosts = crate::opencode2::Hosts {
+        plugins: vec![plugin],
+        env: std::collections::BTreeMap::from([(
+            "THALAMUS_TEST_PAYER".to_owned(),
+            folder.to_string_lossy().into_owned(),
+        )]),
+        ..Default::default()
+    };
+    let rig = Rig::start_hosting("real-opencode2-fork-payer", None, hosts).await;
+    let payer = crate::payer::Payer::open_declaring(&rig.root, None, ["opencode"].into()).unwrap();
+    rig.runner.enable_payer(payer.clone()).unwrap();
+    let binding = rig.binding("ses_fork_payer");
+    let mut head_plan = plan(&["aft", "prefrontal-core"]);
+    head_plan["fork_callers"] = json!(["reserved:prefrontal-core"]);
+    let status = rig.turn(&binding, json!({"prompt": "Head turn.", "send_id": "head-1", "model": model(), "plan": head_plan})).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let fork = rig.call(&binding, "session.fork_prepare", json!({})).await["fork_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let child = format!("ses_fork{}", fork.trim_start_matches("fork_"));
+    let declared: (Option<String>, i64) = payer.store().with_read(|c| c.query_row(
+        "SELECT owner_principal, declared_at_ms FROM payer_session WHERE harness='opencode' AND session=?1",
+        [&child], |r| Ok((r.get(0)?, r.get(1)?)))).unwrap();
+    assert_eq!(declared.0.as_deref(), Some("prefrontal-core"));
+    for (id, question) in [
+        ("first", "First billed question."),
+        ("second", "Second billed question."),
+    ] {
+        let answer = fork_ask(&rig, &binding, &fork, id, question).await.unwrap();
+        assert_eq!(answer["finish"], "end_turn", "{answer}");
+    }
+    let rows = || -> Vec<(Option<String>, String, i64)> {
+        payer.store().with_read(|c| c.prepare(
+            "SELECT step_ref, auth_selection, recorded_at_ms FROM payer_record WHERE harness='opencode' AND session=?1 AND request_kind='main' ORDER BY seq"
+        )?.query_map([&child], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect()).unwrap()
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    while rows().len() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "fork payer rows never came: {:?}; reported {:?}",
+            rows(),
+            std::fs::read_to_string(folder.join("reported.jsonl")).unwrap_or_default()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let stored: Vec<String> = server_store(&rig)
+        .prepare(
+            "SELECT id FROM session_message WHERE session_id=?1 AND type='assistant' ORDER BY seq",
+        )
+        .unwrap()
+        .query_map([&child], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(stored.len(), 2, "the child has two actual stored answers");
+    let rows = rows();
+    assert_eq!(
+        rows.iter().map(|row| row.0.clone()).collect::<Vec<_>>(),
+        stored.into_iter().map(Some).collect::<Vec<_>>()
+    );
+    for row in rows {
+        assert_eq!(row.1, "vault:stand-in");
+        assert!(
+            declared.1 <= row.2,
+            "child declared before its requests: {declared:?} {row:?}"
+        );
+    }
+    rig.running.shutdown().await;
+}
+
 /// A finished fork's child that someone deleted behind the runner's back is gone, which
 /// is all deleting it was for: its item leaves the billing roots file and the fork's
 /// records go, with no attempt repeated. A child whose delete keeps failing is tried
@@ -13246,6 +13792,147 @@ async fn real_opencode2_tag_read_answers_a_person_message_through_a_cut() {
     rig.running.shutdown().await;
 }
 
+/// A native `synthetic` message is host text by its own role (llm-runner 0.8.32). An
+/// attached client writes one into a real OpenCode 2.2.3 session through the server's own
+/// `synthetic` route, the model is shown it under a number, and a later call cites it.
+/// With the runner's host-parts switch on (`runner::HOST_PARTS`) the `tag_read` answer says
+/// `host: true`, with no code, and nothing else about the answer changes; reads and display
+/// rows still carry no host facts, since the message's role already says it. With the
+/// switch off (as shipped) the answer is as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_tag_read_of_a_native_synthetic_message_says_host_with_the_switch_on() {
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_with("real-opencode2-synthetic-host", Some(mc.clone())).await;
+    let binding = rig.binding("ses_synthhost1");
+    let reference = binding.session_ref().unwrap();
+    let mut managed = plan(&["aft", "prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First turn.", "send_id": "synth-1", "model": model(),
+                "plan": managed}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let native = rig
+        .runner
+        .session(&reference)
+        .unwrap()
+        .unwrap()
+        .host
+        .unwrap()
+        .native_id
+        .0;
+    let notice = json!({"text": "SYNTHETIC_NOTE to cite.", "description": "A client's notice",
+        "delivery": "steer", "resume": false});
+    let written = server_api(
+        &rig,
+        "POST",
+        &format!("/api/session/{native}/synthetic"),
+        Some(&notice),
+    );
+    assert!(written.get("error").is_none(), "{written}");
+    let citing = rig
+        .turn(
+            &binding,
+            json!({"prompt": "TOOL_TURN cite the note.", "send_id": "synth-2"}),
+        )
+        .await;
+    assert_eq!(citing["state"], "completed", "{citing}");
+
+    let facts = json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true});
+    let read = rig.call(&binding, "session.read", facts.clone()).await;
+    let note = read["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| {
+            entry["message"]["type"] == "synthetic"
+                && entry["message"].to_string().contains("SYNTHETIC_NOTE")
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("no synthetic entry: {read}"));
+    let note_mid = note["mid"].as_str().unwrap().to_owned();
+    let tag: u64 = rig
+        .store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT number FROM runner_part_number WHERE session_ref=?1 AND mid=?2 AND part='text'",
+                rusqlite::params![reference, note_mid],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+        .unwrap() as u64;
+    let shown = rig
+        .captures()
+        .into_iter()
+        .find(|request| {
+            request["body"]["messages"]
+                .to_string()
+                .contains("TOOL_TURN cite the note.")
+        })
+        .expect("the citing turn's request");
+    assert!(
+        shown["body"]["messages"]
+            .to_string()
+            .contains(&format!("\u{a7}{tag}\u{a7}")),
+        "the request didn't show number {tag}: {shown}"
+    );
+    let key: String = rig
+        .store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT call_key FROM harness_runner_tool_call WHERE session_ref=?1 ORDER BY changed_at",
+                [&reference],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    let selector = json!({"tag": tag, "call_key": key});
+
+    assert!(rig.runner.host_parts_on(), "on as shipped");
+    rig.runner.set_host_parts(false);
+    let off = rig.call(&binding, "session.read", selector.clone()).await;
+    assert_eq!(off["entry"]["mid"], json!(note_mid), "{off}");
+    assert!(
+        off.get("host").is_none() && off.get("host_code").is_none(),
+        "{off}"
+    );
+
+    rig.runner.set_host_parts(true);
+    let on = rig.call(&binding, "session.read", selector.clone()).await;
+    assert_eq!(on["host"], true, "{on}");
+    assert!(on.get("host_code").is_none(), "{on}");
+    let mut unmarked = on.clone();
+    unmarked.as_object_mut().unwrap().remove("host");
+    assert_eq!(unmarked, off, "only the host fact is added");
+    let decoded: cortexkit_role_llm_runner::read::TagReadAnswer =
+        serde_json::from_value(on.clone()).unwrap();
+    assert!(decoded.host && decoded.host_code.is_none());
+    // OpenCode 2 marks no part of any read or display row: its user messages carry no
+    // per-part flag, and a synthetic message's role already says it is host text.
+    let read_on = rig.call(&binding, "session.read", facts.clone()).await;
+    assert_eq!(read_on, read, "no read carries host_parts on OpenCode 2");
+    let display = rig
+        .call(
+            &binding,
+            "session.history",
+            json!({"limit": 50, "form": "display"}),
+        )
+        .await;
+    for entry in display["messages"].as_array().unwrap() {
+        for part in entry["row"]["parts"].as_array().unwrap() {
+            assert!(part.get("host").is_none(), "{entry}");
+        }
+    }
+    rig.runner.set_host_parts(false);
+    let again = rig.call(&binding, "session.read", selector).await;
+    assert_eq!(again, off, "off again");
+    rig.running.shutdown().await;
+}
+
 /// A server reaching the vault through the module's relay loads the vault accessor plugin
 /// first, before the auth plugins and the Thalamus plugin. That plugin registers no hook,
 /// so it can't change a model request: the same turns, on a server with it and on one
@@ -13523,4 +14210,402 @@ async fn real_opencode2_a_report_queued_while_the_module_was_away_is_applied_onc
         rig.runner.outbox_answered()
     );
     rig.running.shutdown().await;
+}
+
+/// A stand-in for common-auth's `billing` report on OpenCode 2 (`crate::payer`), loaded
+/// into the shared server the way the real auth plugins are. On each model request of the
+/// probe provider it reports one billing record through the routing accessor, with the
+/// request's kind, as the real plugin does once the request ends. The stand-in model
+/// reports one input and one output token for every answer (`probes/opencode/probe.py`),
+/// which OpenCode stores on the reply, so the `primary` report gives those counts and is
+/// matched by them. Every other kind (a title) reports counts of its own.
+const PAYER_BILLING_STAND_IN: &str = r#"import { appendFileSync } from "node:fs";
+import { join } from "node:path";
+
+const folder = process.env.THALAMUS_TEST_PAYER;
+let sent = 0;
+
+export default {
+  id: "payer-billing-stand-in",
+  async setup(ctx) {
+    if (!folder) return;
+    await ctx.session.hook("http.request", async (draft) => {
+      const handle = globalThis[Symbol.for("cortexkit.routing")]?.(draft.sessionID);
+      if (!handle) return;
+      sent += 1;
+      const report = {
+        kind: "billing", attempt_id: `stand-in-${draft.sessionID}-${sent}`,
+        request_kind: draft.kind, credential_id: "vault:stand-in", account_id: "acct-stand-in",
+        provider: "probe", model: "probe", provider_request_id: `req_stand_in_${sent}`,
+        status: 200, outcome: "completed", attempt: 1,
+        usage: draft.kind === "primary" ? { input: 1, output: 1 } : { input: 11, output: 2 },
+        // Cache facts, which the module takes and ignores for now.
+        cache_ttl_ms: 300000, warming: { on: false },
+      };
+      handle.report(report);
+      appendFileSync(join(folder, "reported.jsonl"), `${JSON.stringify(report)}\n`);
+    }, { providerID: "probe" });
+  },
+};
+"#;
+
+/// Payer records on a real OpenCode 2 server: the session is declared in the payer store
+/// before its first request, and each stand-in `billing` report ([`PAYER_BILLING_STAND_IN`])
+/// for a `primary` request comes out as a `main` row whose `step_ref` is the id of the
+/// assistant message OpenCode stored for it, one per turn, in order. A report of any other
+/// kind is recorded with its own usage and no `step_ref`, since it has no transcript row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_billing_reports_match_their_stored_rows_in_the_payer_store() {
+    let folder = crate::tests::scratch::scratch("real-opencode2-payer-auth");
+    let plugin = folder.join("plugin");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("package.json"),
+        r#"{"name": "payer-billing-stand-in", "private": true, "type": "module", "main": "./index.mjs"}"#,
+    )
+    .unwrap();
+    std::fs::write(plugin.join("index.mjs"), PAYER_BILLING_STAND_IN).unwrap();
+    let hosts = crate::opencode2::Hosts {
+        plugins: vec![plugin],
+        env: std::collections::BTreeMap::from([(
+            "THALAMUS_TEST_PAYER".to_owned(),
+            folder.to_string_lossy().into_owned(),
+        )]),
+        ..Default::default()
+    };
+    let rig = Rig::start_hosting("real-opencode2-payer", None, hosts).await;
+    // As a configuration naming OpenCode in `payer.declare` does.
+    let payer = crate::payer::Payer::open_declaring(&rig.root, None, ["opencode"].into()).unwrap();
+    rig.runner.enable_payer(payer.clone()).unwrap();
+    let binding = rig.binding("ses_payer000001");
+    let reference = binding.session_ref().unwrap();
+    for (n, prompt) in ["Say hello.", "Say hello again."].iter().enumerate() {
+        let status = rig
+            .turn(
+                &binding,
+                json!({"prompt": prompt, "send_id": format!("payer-{n}"), "model": model(),
+                    "plan": plan(&["aft", "prefrontal-core"])}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{status}");
+    }
+    let native = native_of(&rig, &binding);
+    type Stored = (
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        i64,
+    );
+    let rows =
+        || -> Vec<Stored> {
+            payer
+                .store()
+                .with_read(|c| {
+                    c.prepare(
+                    "SELECT attempt_id, request_kind, step_ref, harness, session, auth_selection,
+                            account_ref, usage_json, recorded_at_ms FROM payer_record ORDER BY seq",
+                )?
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
+                        r.get(6)?, r.get(7)?, r.get(8)?))
+                })?
+                .collect()
+                })
+                .unwrap()
+        };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    while rows().iter().filter(|row| row.1 == "main").count() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the payer rows never came: {:?}; reported {:?}",
+            rows(),
+            std::fs::read_to_string(folder.join("reported.jsonl")).unwrap_or_default()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let stored: Vec<(String, String)> = server_store(&rig)
+        .prepare(
+            "SELECT id, data FROM session_message WHERE session_id=?1 AND type='assistant' ORDER BY seq",
+        )
+        .unwrap()
+        .query_map([&native], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let assistants: Vec<String> = stored.iter().map(|(id, _)| id.clone()).collect();
+    // What OpenCode stored on each reply, for a failure to show beside the reports.
+    let tokens: Vec<Value> = stored
+        .iter()
+        .map(|(_, data)| serde_json::from_str::<Value>(data).unwrap_or_default()["tokens"].clone())
+        .collect();
+    let rows = rows();
+    let main: Vec<Option<String>> = rows
+        .iter()
+        .filter(|row| row.1 == "main")
+        .map(|row| row.2.clone())
+        .collect();
+    let expected: Vec<Option<String>> = assistants.iter().cloned().map(Some).collect();
+    assert_eq!(
+        main, expected,
+        "each primary report names its stored row: {rows:?}; the replies' tokens {tokens:?}"
+    );
+    for row in &rows {
+        assert_eq!(
+            (row.3.as_str(), row.4.as_str()),
+            ("opencode", native.as_str()),
+            "{row:?}"
+        );
+        assert_eq!(
+            (row.5.as_str(), row.6.as_deref()),
+            ("vault:stand-in", Some("acct-stand-in"))
+        );
+        if row.1 == "main" {
+            assert_eq!(row.7, None, "a main row carries no usage: {row:?}");
+        } else {
+            assert_eq!(
+                row.2, None,
+                "a request with no transcript row names none: {row:?}"
+            );
+            assert_eq!(
+                row.7.as_deref(),
+                Some(r#"{"usage":{"input_tokens":11,"output_tokens":2}}"#),
+                "{row:?}"
+            );
+        }
+    }
+    let record = rig.runner.session(&reference).unwrap().unwrap();
+    let owner = crate::payer::owner_principal(&serde_json::to_value(&record.owner).unwrap());
+    let declared: (Option<String>, i64) = payer
+        .store()
+        .with_read(|c| {
+            c.query_row(
+                "SELECT owner_principal, declared_at_ms FROM payer_session WHERE harness='opencode' AND session=?1",
+                [&native],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(declared.0, owner);
+    assert!(
+        rows.iter().all(|row| declared.1 <= row.8),
+        "the session was declared before any of its rows: {declared:?} {rows:?}"
+    );
+    rig.running.shutdown().await;
+}
+
+/// The signed floor (llm-runner §11.1.1) on real OpenCode 2.2.3, to Claude Opus 5.5 over
+/// Anthropic Messages, whose signed reasoning the stand-in writes with a marker in its
+/// text and signature (`THINK_SIGNED:<marker>`). A plan change that removes a tool leaves
+/// the signed reasoning from before it out of the first request offering the new tools,
+/// and of every later one; reasoning written after the change is kept; a module restart
+/// sends the same history bytes. `view`: the session has a compaction provider, which
+/// applies a view editing before the floor after the change (accepted: the floor covers
+/// the signed part it would otherwise break); without it, the plugin strips through the
+/// rides-only plan.
+async fn signed_floor_on_opencode2(view: bool) {
+    use cortexkit_role_compaction::view::{Edit, EditOp, View};
+    let label = if view {
+        "real-opencode2-floor-view"
+    } else {
+        "real-opencode2-floor"
+    };
+    let mc = view.then(|| Arc::new(super::test_providers::Mc::default()));
+    let mut rig = Rig::start_full(label, mc, Default::default(), true, None).await;
+    let binding = rig.binding("ses_signedfloor");
+    let claude = json!({"provider": "claude", "model": "claude-opus-5-5"});
+    let mut first_plan = plan(&["aft", "prefrontal-core"]);
+    if view {
+        first_plan["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    }
+    let turn = |prompt: &str, send_id: &str| json!({"prompt": prompt, "send_id": send_id});
+    let mut first = turn("THINK_SIGNED:FLOORONE First turn.", "first");
+    first["model"] = claude.clone();
+    first["plan"] = first_plan.clone();
+    assert_eq!(rig.turn(&binding, first).await["state"], "completed");
+    assert_eq!(
+        rig.turn(&binding, turn("Second turn.", "second")).await["state"],
+        "completed"
+    );
+    let carrying = |rig: &Rig, marker: &str| -> Vec<Value> {
+        claude_requests(rig)
+            .into_iter()
+            .filter(|request| request["messages"].to_string().contains(marker))
+            .collect()
+    };
+    let before = carrying(&rig, "Second turn.").remove(0);
+    assert!(before.to_string().contains("SIG_FLOORONE"), "{before}");
+    assert!(before.to_string().contains("Thought FLOORONE"), "{before}");
+
+    // A reorder of the plan's tool items alone (its composition must stay as it is): the
+    // model's tool set stays, so no floor.
+    let mut reordered = first_plan.clone();
+    reordered["tool_items"] = reordered_items(&reordered);
+    let reply = rig
+        .call(
+            &binding,
+            "session.refresh",
+            json!({"plan": reordered, "policy": "immediately", "generation": 1}),
+        )
+        .await;
+    assert_eq!(reply["accepted_generation"], 1, "{reply}");
+    assert_eq!(
+        rig.turn(&binding, turn("Reordered turn.", "reordered"))
+            .await["state"],
+        "completed"
+    );
+    let kept = carrying(&rig, "Reordered turn.").remove(0);
+    let reference = binding.session_ref().unwrap();
+    assert_eq!(
+        rig.runner
+            .session(&reference)
+            .unwrap()
+            .unwrap()
+            .baseline
+            .applied_generation,
+        1
+    );
+    assert!(
+        rig.runner.stored_floor(&reference).is_none(),
+        "a reorder alone recorded a floor"
+    );
+    assert!(
+        kept.to_string().contains("SIG_FLOORONE"),
+        "a reorder stripped: {kept}"
+    );
+    assert_eq!(claude_tools(&kept), claude_tools(&before));
+
+    // The plan takes `bash` away.
+    let mut changed = without_tool(first_plan.clone(), "bash");
+    changed["tool_items"] = reordered_items(&changed);
+    let reply = rig
+        .call(
+            &binding,
+            "session.refresh",
+            json!({"plan": changed, "policy": "immediately", "generation": 2}),
+        )
+        .await;
+    assert_eq!(reply["accepted_generation"], 2, "{reply}");
+    assert_eq!(
+        rig.turn(&binding, turn("Third turn.", "third")).await["state"],
+        "completed"
+    );
+    let after = carrying(&rig, "Third turn.").remove(0);
+    assert!(
+        !claude_tools(&after).contains(&"bash".to_owned()),
+        "{after}"
+    );
+    for retired in ["SIG_FLOORONE", "Thought FLOORONE"] {
+        assert!(
+            !after.to_string().contains(retired),
+            "the first request with the new tools carries {retired}: {after}"
+        );
+    }
+    assert!(
+        after.to_string().contains("Said FLOORONE"),
+        "the answer's text went too: {after}"
+    );
+    let floor = rig
+        .runner
+        .stored_floor(&reference)
+        .expect("the tool change recorded no floor");
+
+    if view {
+        // A view leaving out the first prompt edits before the floor's signed part.
+        let mut provider = binding.clone();
+        provider.role_versions = Some(std::collections::BTreeMap::from([(
+            "compaction-runner".to_owned(),
+            "v1".to_owned(),
+        )]));
+        provider.principal = Some(subc_protocol::Principal::Reserved {
+            module_id: "magic-context".into(),
+        });
+        let page = rig
+            .call(
+                &provider,
+                "session.entries",
+                json!({"select": {"by": "after"}, "detail": "full"}),
+            )
+            .await;
+        let prompt = page["entries"][0]["mid"].as_str().unwrap().to_owned();
+        let edit = Edit::new(
+            1,
+            EditOp::Drop {
+                mid: prompt,
+                part: None,
+            },
+        );
+        let accepted = rig
+            .call(
+                &provider,
+                "session.apply_view",
+                json!({"view": View::seal(1, vec![edit])}),
+            )
+            .await;
+        assert_eq!(accepted["answer"], "accepted", "{accepted}");
+    }
+
+    // Reasoning written after the change is kept; the floor's stays out.
+    assert_eq!(
+        rig.turn(
+            &binding,
+            turn("THINK_SIGNED:FLOORTWO Fourth turn.", "fourth")
+        )
+        .await["state"],
+        "completed"
+    );
+    assert_eq!(
+        rig.turn(&binding, turn("Fifth turn.", "fifth")).await["state"],
+        "completed"
+    );
+    let fifth = carrying(&rig, "Fifth turn.").remove(0);
+    assert!(fifth.to_string().contains("SIG_FLOORTWO"), "{fifth}");
+    assert!(!fifth.to_string().contains("SIG_FLOORONE"), "{fifth}");
+    if view {
+        assert!(
+            !fifth.to_string().contains("First turn."),
+            "the view didn't apply: {fifth}"
+        );
+    }
+
+    // A restart renders the same history bytes, under the same floor.
+    rig.restart().await;
+    assert_eq!(rig.runner.stored_floor(&reference), Some(floor));
+    assert_eq!(
+        rig.turn(&binding, turn("Sixth turn.", "sixth")).await["state"],
+        "completed"
+    );
+    let sixth = carrying(&rig, "Sixth turn.").remove(0);
+    let shared = fifth["messages"].as_array().unwrap().len() - 1;
+    assert_eq!(
+        sixth["messages"].as_array().unwrap()[..shared],
+        fifth["messages"].as_array().unwrap()[..shared],
+        "the history before the restart renders other bytes"
+    );
+    assert!(!sixth.to_string().contains("SIG_FLOORONE"), "{sixth}");
+    rig.running.shutdown().await;
+}
+
+/// `plan`'s tool items in reverse order, as the reorder above left them.
+fn reordered_items(plan: &Value) -> Value {
+    let mut items = plan["tool_items"].clone();
+    items.as_array_mut().unwrap().reverse();
+    items
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_tool_change_strips_earlier_signed_reasoning() {
+    signed_floor_on_opencode2(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_tool_change_strips_earlier_signed_reasoning_under_a_view() {
+    signed_floor_on_opencode2(true).await;
 }

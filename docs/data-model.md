@@ -6,7 +6,8 @@ one SQLite store that the daemon provisions and names in the storage descriptor 
 store, then opens it through `cortexkit-store` under the daemon's single-writer lease.
 Its data folder is listed in the [module surface](module-surface.md). Sessions another
 runner hosted come into the store only through the offline `move-sessions` command
-([module surface](module-surface.md#33-moving-sessions-in-from-another-runner)).
+([module surface](module-surface.md#33-moving-sessions-in-from-another-runner)). Who
+paid for each model request is kept apart, in the payer store Astrocyte reads (§6).
 
 ## 1. What the store holds, and what it doesn't
 
@@ -40,10 +41,13 @@ fails when a fresh start records any chain or version the list lacks.
 | Chains | Owner | What they hold |
 |---|---|---|
 | `harness_ledger`, `harness_delivery_message`, `harness_delivery_handed`, `harness_late_results` | `thalamus-harness::ledger` | Delivery receipts and their indexes; see the [delivery receipt contract](delivery-receipt-contract.md). |
-| `harness_runner`, `runner_window`, `runner_entry_indexes`, `runner_event_lineage`, `runner_history_rewrite`, `runner_session_parts`, `runner_display_rules`, `runner_call_identity`, `runner_output_refs`, `runner_output_ref_index`, `runner_uploads`, `runner_media`, `runner_media_backfill`, `runner_model_digest`, `runner_session_usage`, `runner_tool_calls`, `runner_yielded_calls`, `runner_stop_all`, `runner_request_answers`, `runner_restore_calls`, `runner_user_commands`, `runner_retention`, `harness_runner_cleanup` | The runner | Session, send and run records, the event log, the message index and the records hung off it. |
+| `harness_runner`, `runner_window`, `runner_entry_indexes`, `runner_event_lineage`, `runner_history_rewrite`, `runner_session_parts`, `runner_display_rules`, `runner_call_identity`, `runner_output_refs`, `runner_output_ref_index`, `runner_uploads`, `runner_media`, `runner_media_backfill`, `runner_model_digest`, `runner_session_usage`, `runner_tool_calls`, `runner_yielded_calls`, `runner_stop_all`, `runner_request_answers`, `runner_restore_calls`, `runner_user_commands`, `runner_retention`, `harness_runner_cleanup`, `runner_signed_floor` | The runner | Session, send and run records, the event log, the message index and the records hung off it. `runner_signed_floor` holds each session's signed floor (llm-runner §11.1.1) beside its record: the entry it goes through and the tools digest it was recorded under. It is a table of its own so a rollback build, which rewrites session records with only the members it knows, never drops it. |
 | `runner_compaction_session`, `runner_compaction_progress`, `runner_part_numbers`, `runner_reply_view`, `runner_history_floor` | Compaction | Views, the notice outbox and whether the provider has accepted the session's Setup, part numbers, the view each reply was produced under, the highest history version served. |
 | `harness_events` | Session events | Published event bodies, kept for seven days and at most 10,000 bodies. |
+| `runner_agent_streams` | Agent streams | Each streamed agent session's place in its Engram stream (`harness_runner_agent_stream`): the container, the durable end Engram acknowledged with the SHA-256 state there, the producer's position in the harness data, and every frame end admitted but not yet in the cloud, so a stream can be checked against Engram and resent from an end it holds. `harness_runner_agent_stream_id` lists the record ids an OpenCode 2 stream holds, with each payload's size and SHA-256. No message body is stored. Applied at every start; written only while `agent_streams.enabled` is on. |
+| `runner_routing_outbox` | The routing relay | Account observations (`route.account_observe`) not yet sent to routing, keyed by event id and kept in the order they happened. A row is deleted once routing has it or routing itself refuses it, never on the daemon's refusal, and waits while routing is away, across a stop and across a crash. A row whose answer couldn't be read, that the daemon refuses for a reason no wait changes, or that can't be read back is kept, marked parked, and tried again at the next start. |
 | `high_water` | `thalamus-high-water` | The store's restore marker (§4). |
+| `runner_payer_queue` | Payer records (§6) | OpenCode 2 and Pi `billing` reports waiting for the transcript row their reply became, Pi rows waiting for their report, and payer rows decided but not yet written to the payer store. |
 | `harness_shim` | An earlier step protocol's journal | Nothing writes it any more; it is still applied at start so a store that holds it opens, and a rollback build still finds it. |
 
 The `harness_ledger` chain's versions:
@@ -121,3 +125,42 @@ opens the store read-only. Exit codes: `0` safe, `1` refused, `2` could not meas
 which must be treated as refused. Its cases are tested by
 `probes/test_rollback_floor_check.py`. The procedure is in
 [deploy and roll back](deploy-and-rollback.md).
+
+## 6. The payer store
+
+Who paid for each model request the module's sessions send is kept in a second SQLite
+store, `<data>/thalamus-harness/payer/payer.db`, apart from `store.db`. Astrocyte reads
+it, read-only, under the contract in astrocyte's
+`docs/thalamus-payer-records-contract.md` (version 1): its DDL, its field names and its
+deletion rule are the contract's. The module is its only writer (`crate::payer`).
+
+- **Schema.** The `payer` namespace of that store's own `cortexkit_schema_version`
+  creates `payer_meta` (`schema_version` `1`, `incarnation`), `payer_session` and
+  `payer_record`. It is not a chain of `store.db`, so `--migration-chains` doesn't list
+  it; a build that predates it never opens the file.
+- **Incarnation.** A random id written when the store is created. The store has its
+  own `store.high-water` beside it, and a start that finds an older copy restored
+  writes a new incarnation and moves `payer_record`'s `seq` past every number handed
+  out, so Astrocyte reads the copy again from its lowest `seq`.
+- **Sessions.** `payer_session` is written for the hosts the module configuration's
+  `payer.declare` names ([module surface](module-surface.md#21-configuration); Claude
+  Code alone by default): in the runner write that records a session with its host
+  session (created, adopted or relaunched), and at start for every session already
+  recorded, so it exists before the session's first request goes out, and a host added
+  to the setting has its live sessions declared at the start that adds it.
+  `harness` is the step feed's host name (`claude-code`, `opencode`, `pi`), `session`
+  the host's own session id, `owner_principal` the attested owner. Rows of a host the
+  setting leaves out are written all the same.
+- **Rows.** One `payer_record` per request that reached the provider. The Claude Code
+  gateway reports each request it forwarded, with Anthropic's `request-id` as
+  `step_ref`. OpenCode 2's and Pi's auth plugins send a `billing` report through the
+  routing accessor; `primary` reports wait in `runner_payer_queue` for their stored row
+  (OpenCode 2 by usage, Pi by the provider's response id), and every other kind goes
+  out at once with its own `usage_json`. Decided rows wait in the same namespace's
+  outbox until a background writer copies them to `payer.db`, so a restart loses none,
+  and nothing on a request's path waits for either store.
+- **Deletion.** A finished session's rows are deleted once Astrocyte's `watermark.get`
+  is at or past each row's `recorded_at_ms` plus 60 seconds; its `payer_session` row
+  goes with its last row. A live session's rows stay.
+- **Retention in `store.db`.** A retired session's queued reports go out to the outbox
+  as leftovers, and its queue rows are erased with its other content tables.

@@ -16,9 +16,10 @@
 use std::collections::HashMap;
 
 use cortexkit_role_compaction::part::{Delivered, Part};
-use cortexkit_role_compaction::read::{Entry, NoticeOrigin};
+use cortexkit_role_compaction::read::{Entry, NoticeOrigin, SpeaksFor};
 use cortexkit_role_compaction::view::AppliedView;
 
+pub mod claude_code;
 pub mod counts;
 pub mod notices;
 pub mod opencode2;
@@ -45,9 +46,17 @@ pub struct Known {
     pub generated_under: HashMap<String, AppliedView>,
     /// Sends delivered with a tool result, by the carrying call's key, in delivery order:
     /// `<message id>/<call id>` on OpenCode 2, which keeps no id of its own for a call
-    /// and lets a model reuse a call id in a later step; the call's id on Pi, whose
+    /// and lets a model reuse a call id in a later step, and on Claude Code, whose call
+    /// ids the host keys by the answer that made them; the call's id on Pi, whose
     /// provider ids are unique.
     pub delivered: HashMap<String, Vec<Delivered>>,
+    /// For a user-role message a module's send delivered with a `speaks_for` mark, by
+    /// message id: the agent whose words the message carries (llm-runner
+    /// `message_marks`), with the agent's name when the send gave one. Mapping puts it
+    /// on the entry (`Entry::speaks_for`) whatever the provider declared; what a provider
+    /// is sent leaves it out unless the provider declared it at Setup
+    /// ([`speaks_for_as_declared`]).
+    pub speaks_for: HashMap<String, SpeaksFor>,
 }
 
 /// A host message that can't be mapped: the session's transcript can't be read as
@@ -89,4 +98,14 @@ pub fn compact(entry: &Entry) -> Entry {
     let mut compact = entry.clone();
     compact.parts = entry.parts.iter().map(Part::compact).collect();
     compact
+}
+
+/// `entry` as a provider that didn't declare `compaction-entry-speaks-for/v1` at its
+/// last Setup is sent it: without the agent the entry carries words for (compaction
+/// contract W1.4), so the entry is byte for byte what it was before the member existed.
+/// The member is in no checksum, so nothing else about the entry changes.
+pub fn speaks_for_as_declared(entry: &mut Entry, declared: bool) {
+    if !declared {
+        entry.speaks_for = None;
+    }
 }

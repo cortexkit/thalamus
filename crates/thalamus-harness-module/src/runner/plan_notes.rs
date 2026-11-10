@@ -45,6 +45,21 @@ use super::{Error, Refusal, RunRecord, Runner};
 /// How long a deferred change may wait for a reconcile point before it applies anyway.
 pub(crate) const PENDING_CEILING_MS: u64 = 6 * 60 * 60 * 1000;
 
+/// Who says that a model request is its run's first, where the reconcile point is checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunStart {
+    /// The runner's own run state: the request is its run's first unless the run the
+    /// runner holds active already made one.
+    Runner,
+    /// The host, which asks only at a run's start. Pi asks from `before_agent_start`,
+    /// which Pi 1.5.0 emits once per run, before the run's first request, and never for a
+    /// message joining a running one. The runner may still hold Pi's previous run active
+    /// then: it ends that run only once the extension's report of the run's final reply
+    /// lands, which Pi doesn't wait for before starting the next run. So the runner's run
+    /// state can't tell this start from a later request of that previous run.
+    Host,
+}
+
 /// Why a pending change applied when it did, as the log and the `plan_applied` event
 /// name it.
 pub(crate) mod reasons {
@@ -181,6 +196,71 @@ pub(crate) struct PlanNote {
 pub(crate) struct ListedNote {
     pub after: String,
     pub texts: Vec<String>,
+}
+
+/// A run's prospective first-request note, before the host delivers it. A step takes
+/// its preview once; later requests use the delivered, listed note. After a restart
+/// a missing preview is normal and never prevents a request. A run cancelled before
+/// stepping can leave one inert entry per session, replaced at its next run start.
+/// A run whose form produces no note still records a known zero until its first step.
+#[derive(Default)]
+pub(crate) struct Previews(std::sync::Mutex<std::collections::HashMap<String, Preview>>);
+
+struct Preview {
+    run_id: String,
+    generation: Option<u64>,
+    note: Option<PlanNote>,
+}
+
+impl Previews {
+    fn record(
+        &self,
+        session: &str,
+        run: Option<&str>,
+        generation: Option<u64>,
+        note: Option<PlanNote>,
+    ) {
+        let mut previews = self.0.lock().expect("plan-note previews");
+        previews.remove(session);
+        if let Some(run_id) = run {
+            previews.insert(
+                session.to_owned(),
+                Preview {
+                    run_id: run_id.to_owned(),
+                    generation,
+                    note,
+                },
+            );
+        }
+    }
+
+    pub(super) fn take(&self, session: &str, run: Option<&str>) -> Option<PlanNote> {
+        self.0
+            .lock()
+            .expect("plan-note previews")
+            .remove(session)
+            .filter(|preview| Some(preview.run_id.as_str()) == run)
+            .and_then(|preview| preview.note)
+    }
+
+    fn peek(&self, session: &str, run: Option<&str>) -> Option<PlanNote> {
+        self.0
+            .lock()
+            .expect("plan-note previews")
+            .get(session)
+            .filter(|preview| Some(preview.run_id.as_str()) == run)
+            .and_then(|preview| preview.note.clone())
+    }
+
+    fn knows(&self, session: &str, run: Option<&str>, generation: Option<u64>) -> bool {
+        self.0
+            .lock()
+            .expect("plan-note previews")
+            .get(session)
+            .is_some_and(|preview| {
+                Some(preview.run_id.as_str()) == run && preview.generation == generation
+            })
+    }
 }
 
 /// The wire protocol a request goes out in, as far as notes care.
@@ -321,6 +401,57 @@ pub(crate) fn listed(change: &ChangeState) -> Vec<ListedNote> {
 }
 
 impl Runner {
+    pub(super) fn take_plan_note_preview(&self, session_ref: &str) -> Option<PlanNote> {
+        self.plan_note_preview(session_ref, true)
+    }
+
+    pub(super) fn peek_plan_note_preview(&self, session_ref: &str) -> Option<PlanNote> {
+        self.plan_note_preview(session_ref, false)
+    }
+
+    /// Before the host reports the first request's route and note form, an eligible
+    /// pending note has an unknown size, not zero. A recorded no-note preview is a
+    /// known zero; requests after the run's first one use only the listed notes.
+    pub(super) fn plan_note_count_known(
+        &self,
+        session_ref: &str,
+        change: &ChangeState,
+        preview: Option<&PlanNote>,
+    ) -> bool {
+        let run = self.active_run(session_ref);
+        preview.is_some()
+            || self.compaction().is_some_and(|compaction| {
+                compaction.sessions.plan_note_previews.knows(
+                    session_ref,
+                    run.as_ref().map(|run| run.run_id.as_str()),
+                    change.pending.as_ref().map(|pending| pending.generation),
+                )
+            })
+            || self.pending_note_texts(session_ref, change).is_empty()
+    }
+
+    fn plan_note_preview(&self, session_ref: &str, consume: bool) -> Option<PlanNote> {
+        let run = self.active_run(session_ref);
+        let compaction = self.compaction()?;
+        let previews = &compaction.sessions.plan_note_previews;
+        let run_id = run.as_ref().map(|run| run.run_id.as_str());
+        let preview = if consume {
+            previews.take(session_ref, run_id)
+        } else {
+            previews.peek(session_ref, run_id)
+        }?;
+        let session = self.session(session_ref).ok().flatten()?;
+        self.plan_note_candidate(
+            session_ref,
+            &session.change,
+            Some(&preview.route),
+            Some(&preview.form),
+        )
+        .ok()
+        .flatten()
+        .filter(|note| note.run_id == preview.run_id)
+    }
+
     /// Whether the session's active run already made a model request: the reconcile
     /// point and notes are settled only at a run's first request.
     fn run_requested(&self, session_ref: &str, change: &ChangeState) -> bool {
@@ -341,11 +472,13 @@ impl Runner {
     /// system text and the route has no note form. Either is recorded, and the change is
     /// then offered with the surface. `route` is `provider/model`; `form` the note form
     /// the route takes ([`note_form`]). The route is kept for the next run's comparison.
+    /// `start` says who knows that this is a run's start ([`RunStart`]).
     pub(crate) async fn run_start_reconcile(
         &self,
         session_ref: &str,
         route: Option<&str>,
         form: Option<&str>,
+        start: RunStart,
     ) -> Result<(), Refusal> {
         let _guard = self.lock(session_ref).await;
         let Some(mut session) = self.session(session_ref)? else {
@@ -357,7 +490,8 @@ impl Runner {
             .last_request
             .as_ref()
             .and_then(|mark| mark.route.clone());
-        let requested = self.run_requested(session_ref, &session.change);
+        let requested =
+            start == RunStart::Runner && self.run_requested(session_ref, &session.change);
         let reason = match &session.change.pending {
             Some(pending)
                 if !requested
@@ -393,9 +527,49 @@ impl Runner {
                 .get_or_insert_with(Default::default)
                 .route = Some(route.to_owned());
         }
+        // A switch to another model or route rewrites the prompt anyway, so a model that
+        // binds signed reasoning to the prefix starts it with a floor at the newest entry
+        // (llm-runner §11.1.1). That also retires reasoning from before a tool change this
+        // build never saw. The route only counts as switched against one a request of this
+        // session went to before, so a restart or a deploy never moves the floor.
+        let switched = previous.is_some()
+            && previous.as_deref() != route
+            && route
+                .and_then(|route| route.split_once('/'))
+                .is_some_and(|(_, model)| super::signed_floor::binds(Some(model)));
         if session.change != before {
-            self.store
-                .write(session_ref, |tx| tx.put_session(&session, now))?;
+            let digest = super::signed_floor::offered_tools(&session).digest();
+            let floored = self.store.write(session_ref, |tx| {
+                let floored = switched && super::signed_floor::record(tx, &session, digest)?;
+                tx.put_session(&session, now)?;
+                Ok(floored.then(|| tx.signed_floor()).transpose()?.flatten())
+            })?;
+            if let Some(floor) = floored {
+                tracing::info!(target: "runner", session = %session_ref, ?previous, ?route,
+                    through = %floor.through_mid,
+                    "a run went to another model that binds signed reasoning; signed reasoning before it is left out from now on");
+            }
+        }
+        if let Some(compaction) = self.compaction() {
+            let note = session.compaction.as_ref().and_then(|_| {
+                self.plan_note_candidate(session_ref, &session.change, route, form)
+                    .ok()
+                    .flatten()
+            });
+            let run = session
+                .compaction
+                .as_ref()
+                .and_then(|_| self.active_run(session_ref));
+            compaction.sessions.plan_note_previews.record(
+                session_ref,
+                run.as_ref().map(|run| run.run_id.as_str()),
+                session
+                    .change
+                    .pending
+                    .as_ref()
+                    .map(|pending| pending.generation),
+                note,
+            );
         }
         Ok(())
     }
@@ -404,10 +578,12 @@ impl Runner {
     /// change that hasn't reached its reconcile point does now when the request differs
     /// from the session's previous one at or before its first history message. Answers
     /// whether it did, so the caller offers the change with this request's surface.
+    /// `start` says who knows that this is a run's start ([`RunStart`]).
     pub(crate) async fn reconcile_on_first_change(
         &self,
         session_ref: &str,
         first: &First,
+        start: RunStart,
     ) -> Result<bool, Refusal> {
         let _guard = self.lock(session_ref).await;
         let Some(mut session) = self.session(session_ref)? else {
@@ -423,7 +599,7 @@ impl Runner {
             .and_then(|mark| mark.first.as_ref());
         if pending.policy == cortexkit_role_llm_runner::rungs::IMMEDIATELY
             || session.change.reconcile.is_some()
-            || self.run_requested(session_ref, &session.change)
+            || (start == RunStart::Runner && self.run_requested(session_ref, &session.change))
             || !previous.is_some_and(|previous| first.rewrites_from(previous))
         {
             return Ok(false);
@@ -510,58 +686,93 @@ impl Runner {
         let Some(mut session) = self.session(session_ref)? else {
             return Ok(());
         };
-        let Some(pending) = session.change.pending.as_ref() else {
-            return Ok(());
-        };
-        if pending.policy != NOTES_UNTIL_REBUILD
-            || session.change.flush_requested
-            || session.change.reconcile.is_some()
-            || aged(&session.change, self.now())
-            || self.run_requested(session_ref, &session.change)
-            || session
-                .change
-                .notes
-                .iter()
-                .any(|note| note.generation == pending.generation && note.lost_at_ms.is_none())
-        {
-            return Ok(());
+        let note = self.plan_note_candidate(session_ref, &session.change, route, form);
+        if let Some(compaction) = self.compaction() {
+            compaction
+                .sessions
+                .plan_note_previews
+                .record(session_ref, None, None, None);
         }
-        let texts = note_texts(pending);
-        let (Some(form), false) = (form, texts.is_empty()) else {
-            return Ok(());
+        let note = match note {
+            Ok(Some(note)) => note,
+            Ok(None) => return Ok(()),
+            Err(run_id) => {
+                tracing::warn!(target: "runner", session = %session_ref, run = %run_id,
+                    "a plan note waits for a later run: this run's starting message isn't known");
+                return Ok(());
+            }
         };
-        let Some(run) = self.active_run(session_ref) else {
-            return Ok(());
-        };
-        let Some(after) = run.start_message.clone() else {
-            tracing::warn!(target: "runner", session = %session_ref, run = %run.run_id,
-                "a plan note waits for a later run: this run's starting message isn't known");
-            return Ok(());
-        };
-        let generation = pending.generation;
-        let now = self.now();
-        session.change.notes.push(PlanNote {
-            generation,
-            run_id: run.run_id.clone(),
-            after: after.clone(),
-            texts,
-            form: form.to_owned(),
-            route: route.unwrap_or_default().to_owned(),
-            at_ms: now,
-            lost_at_ms: None,
-        });
+        let generation = note.generation;
+        let run_id = note.run_id.clone();
+        let after = note.after.clone();
+        let form = note.form.clone();
+        let now = note.at_ms;
+        session.change.notes.push(note);
         self.store.write(session_ref, |tx| {
             tx.put_session(&session, now)?;
             tx.event(
                 json!({"event": "plan_note_delivered", "generation": generation,
-                "run_id": run.run_id, "after": after, "form": form}),
+                "run_id": run_id, "after": after, "form": form}),
             );
             Ok(())
         })?;
         // Note text is the owner's plan text: never logged.
-        tracing::info!(target: "runner", session = %session_ref, generation, run = %run.run_id,
+        tracing::info!(target: "runner", session = %session_ref, generation, run = %run_id,
             %form, "delivered a plan note after the run's starting message");
         Ok(())
+    }
+
+    /// The same read-only eligibility and text selection for delivery and its sizing
+    /// preview. A refresh during a run waits: only the next run's first request can
+    /// deliver it, because `run_requested` excludes a run that already sent a request.
+    fn plan_note_candidate(
+        &self,
+        session_ref: &str,
+        change: &ChangeState,
+        route: Option<&str>,
+        form: Option<&str>,
+    ) -> Result<Option<PlanNote>, String> {
+        let texts = self.pending_note_texts(session_ref, change);
+        let (Some(form), false) = (form, texts.is_empty()) else {
+            return Ok(None);
+        };
+        let Some(run) = self.active_run(session_ref) else {
+            return Ok(None);
+        };
+        let after = run.start_message.ok_or_else(|| run.run_id.clone())?;
+        Ok(Some(PlanNote {
+            generation: change
+                .pending
+                .as_ref()
+                .expect("note text requires a pending change")
+                .generation,
+            run_id: run.run_id,
+            after,
+            texts,
+            form: form.to_owned(),
+            route: route.unwrap_or_default().to_owned(),
+            at_ms: self.now(),
+            lost_at_ms: None,
+        }))
+    }
+
+    fn pending_note_texts(&self, session_ref: &str, change: &ChangeState) -> Vec<String> {
+        let Some(pending) = change.pending.as_ref() else {
+            return Vec::new();
+        };
+        if pending.policy != NOTES_UNTIL_REBUILD
+            || change.flush_requested
+            || change.reconcile.is_some()
+            || aged(change, self.now())
+            || self.run_requested(session_ref, change)
+            || change
+                .notes
+                .iter()
+                .any(|note| note.generation == pending.generation && note.lost_at_ms.is_none())
+        {
+            return Vec::new();
+        }
+        note_texts(pending)
     }
 
     /// Puts the notes a model request lists in its answer, `plan_notes`: none on a
@@ -658,3 +869,40 @@ impl Runner {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod preview_tests {
+    use super::{PlanNote, Previews};
+
+    #[test]
+    fn previews_belong_to_one_session_and_run_and_are_taken_once() {
+        let previews = Previews::default();
+        let note = |run: &str| PlanNote {
+            generation: 2,
+            run_id: run.into(),
+            after: "user".into(),
+            texts: vec!["note".into()],
+            form: "system".into(),
+            route: "anthropic/claude-opus-5".into(),
+            at_ms: 1,
+            lost_at_ms: None,
+        };
+        previews.record("one", Some("old"), Some(2), Some(note("old")));
+        previews.record("two", Some("other"), Some(2), Some(note("other")));
+        assert!(previews.take("one", Some("new")).is_none());
+        assert!(previews.take("one", Some("old")).is_none());
+        assert_eq!(previews.peek("two", Some("other")), Some(note("other")));
+        assert_eq!(previews.peek("two", Some("other")), Some(note("other")));
+        assert_eq!(previews.take("two", Some("other")), Some(note("other")));
+        assert!(previews.take("two", Some("other")).is_none());
+        previews.record("one", Some("old"), Some(2), Some(note("old")));
+        previews.record("one", Some("new"), Some(2), Some(note("new")));
+        assert_eq!(previews.take("one", Some("new")), Some(note("new")));
+        previews.record("one", Some("no-note"), Some(2), None);
+        assert!(previews.knows("one", Some("no-note"), Some(2)));
+        assert!(!previews.knows("one", Some("no-note"), Some(3)));
+        assert!(previews.peek("one", Some("no-note")).is_none());
+        assert!(previews.take("one", Some("no-note")).is_none());
+        assert!(!previews.knows("one", Some("no-note"), Some(2)));
+    }
+}

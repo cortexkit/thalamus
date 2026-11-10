@@ -82,11 +82,51 @@ test("Claude Code's system prompt sections and attribution lines are dropped", a
     { text: "" });
 });
 
-test("a compaction is refused without a model call", async () => {
-  const answer = await hooks().get("session.compact")({}, { trigger: "auto", messages: [] }, unreached);
-  assert.equal(typeof answer.skip, "string");
-  assert.ok(answer.skip.length > 0);
-  assert.equal(answer.messages, undefined);
+// The marker the module writes after `/compact`, as Claude Code hands it to the hook.
+const MARKER = '<thalamus-marker id="0b8f5c1e-7d2a-4c1b-9e3f-5a6b7c8d9e0f" checkpoint="42"/>';
+
+test("the module's marker is stored as the compaction's only message, without a model call", async () => {
+  const compact = hooks().get("session.compact");
+  const messages = [{ role: "user", text: "a prompt", toolUses: [], handle: "row-1" },
+    { role: "assistant", text: "an answer", toolUses: [], handle: "row-2" }];
+  const answer = await compact({}, { trigger: "manual", instructions: MARKER, messages }, unreached);
+  // Exactly this shape: one user message holding the marker, none of the history kept,
+  // and the empty `toolUses` list, without which Claude Code refuses the answer and asks
+  // the model for a summary instead.
+  assert.deepEqual(answer, { messages: [{ role: "user", text: MARKER, toolUses: [] }] });
+  assert.ok(Array.isArray(answer.messages[0].toolUses));
+  assert.equal(answer.messages[0].toolUses.length, 0);
+  assert.equal(answer.skip, undefined);
+  assert.equal(answer.messages[0].handle, undefined);
+  const zero = MARKER.replace('checkpoint="42"', 'checkpoint="0"');
+  assert.deepEqual(await compact({}, { trigger: "manual", instructions: zero, messages: [] }, unreached),
+    { messages: [{ role: "user", text: zero, toolUses: [] }] });
+});
+
+test("any compaction but the module's marker is refused without a model call", async () => {
+  const compact = hooks().get("session.compact");
+  const refused = [
+    // A `/compact` with no text, or with a person's.
+    undefined, "", "keep the file names",
+    // A marker with anything around it, or two of them.
+    ` ${MARKER}`, `${MARKER} `, `${MARKER}\nsecond line`, `text ${MARKER}`, `${MARKER}${MARKER}`,
+    // Not the module's marker form.
+    '<thalamus-marker id="" checkpoint="4"/>', '<thalamus-marker id="m1" checkpoint=""/>',
+    '<thalamus-marker id="m1" checkpoint="-4"/>', '<thalamus-marker id="m1" checkpoint="4">',
+    '<thalamus-marker id="a"b" checkpoint="4"/>', '<thalamus-marker checkpoint="4" id="m1"/>',
+    // Not text.
+    7, null, { text: MARKER }, [MARKER],
+  ];
+  for (const trigger of ["manual", "auto", "plugin", "precompute"]) {
+    for (const instructions of refused) {
+      const e = { trigger, messages: [] };
+      if (instructions !== undefined) e.instructions = instructions;
+      const answer = await compact({}, e, unreached);
+      assert.equal(typeof answer.skip, "string", `${trigger} ${String(instructions)}`);
+      assert.ok(answer.skip.length > 0);
+      assert.equal(answer.messages, undefined);
+    }
+  }
 });
 
 test("no hook throws, whatever its input", async () => {

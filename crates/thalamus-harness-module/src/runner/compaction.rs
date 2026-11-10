@@ -119,6 +119,14 @@ impl Runner {
                     .and_then(|run| run.model))
             })
             .map_err(|error| unavailable(format!("the session's runs are unreadable: {error}")))?;
+        // The floor the session's views are checked under and Setup names; a step reads it
+        // again with its catch-up ([`Runner::render_floor`]).
+        let signed_floor = self
+            .store
+            .read(&reference, |tx| tx.signed_floor())
+            .map_err(|error| {
+                unavailable(format!("the session's signed floor is unreadable: {error}"))
+            })?;
         let model = running
             .map(|run| crate::management::OpenModel {
                 provider: run.provider,
@@ -152,9 +160,11 @@ impl Runner {
             context_window,
             output_reserve,
             surface: None,
+            notes_tokens: None,
             fills: Default::default(),
             detects_cache_expiry,
             child_harness: child_harness(&session.harness).map(str::to_owned),
+            signed_floor,
         }))
     }
 
@@ -468,7 +478,7 @@ impl Runner {
     /// them when `after` is `None`), from the host, or from the harness's store for a
     /// host that doesn't list its transcript (Pi, whose extension hands entries over as
     /// they finish). `None` when `after` isn't on the path any more.
-    async fn host_rows(
+    pub(super) async fn host_rows(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -507,7 +517,7 @@ impl Runner {
     /// `rows` as numbered entries. Read as `window` says: the window's entries continue
     /// its cut's ordinals and numbers; the whole transcript is numbered from the first
     /// entry, as a moved session's numbering says ([`crate::neutral::number_session`]).
-    async fn map_rows(
+    pub(super) async fn map_rows(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -523,6 +533,9 @@ impl Runner {
         let mapped = match session.harness.as_str() {
             crate::opencode2::HARNESS => crate::neutral::opencode2::entries(rows, first, &known),
             "pi" => crate::neutral::pi::entries(rows, first, &known),
+            crate::claude_code::HARNESS => {
+                crate::neutral::claude_code::entries(rows, first, &known)
+            }
             other => {
                 return Err(unavailable(format!(
                     "no compaction entry mapping for harness {other}"
@@ -614,6 +627,20 @@ impl Runner {
                     },
                 )
             }
+            crate::claude_code::HARNESS => {
+                let results = crate::neutral::claude_code::results(rows);
+                mapped.entries_sized(
+                    session_ref,
+                    &scope,
+                    rows,
+                    first,
+                    base.checkpoint,
+                    |mid, entry| crate::neutral::claude_code::inputs(mid, entry, &known, &results),
+                    |index, row, ordinal| {
+                        crate::neutral::claude_code::entry(index, row, ordinal, &known, &results)
+                    },
+                )
+            }
             other => {
                 return Err(unavailable(format!(
                     "no compaction entry mapping for harness {other}"
@@ -626,8 +653,9 @@ impl Runner {
 
     /// What the runner knows of the session's messages beyond the host's rows: which
     /// user messages a module's send delivered (a notice: a sender other than the
-    /// session's owner, or a template send), and which view each reply was produced
-    /// under. The owner's own prompts are the session's turns, not notices.
+    /// session's owner, or a template send), whose words each one carries when its send
+    /// said so (`speaks_for`), and which view each reply was produced under. The owner's
+    /// own prompts are the session's turns, not notices.
     pub(super) async fn compaction_known<R: std::borrow::Borrow<Value>>(
         &self,
         session_ref: &str,
@@ -646,6 +674,14 @@ impl Runner {
             .store
             .read(session_ref, |tx| tx.delivered_messages(&mids))
             .map_err(|error| unavailable(format!("the runner store is unreadable: {error}")))?;
+        // Every stored mark counts, a send's from before entries carried it included: the
+        // mark is in no checksum, so serving it moves no digest, history version or view.
+        let (delivered, speakers): (Vec<_>, Vec<_>) = delivered.into_iter().unzip();
+        known.speaks_for = delivered
+            .iter()
+            .zip(speakers)
+            .filter_map(|((mid, ..), speaks_for)| Some((mid.clone(), speaks_for?)))
+            .collect();
         known.notices = notice_origins(owner, delivered);
         // Sends delivered with a tool result (llm-runner's `tool_result` delivery): the
         // carrying tool part lists them in its `delivered` list, in delivery order, as
@@ -669,6 +705,7 @@ impl Runner {
         }
         // Each host stamps a reply when its model starts writing it, after its request
         // was rendered: OpenCode 2 as the row's creation, Pi as the message's own time.
+        // Claude Code's is stamped when its last row is written, once its response came.
         let replies: Vec<(String, u64)> = match session.harness.as_str() {
             crate::opencode2::HARNESS => rows
                 .iter()
@@ -687,6 +724,16 @@ impl Runner {
                     Some((
                         row["id"].as_str()?.to_owned(),
                         row["message"]["timestamp"].as_u64()?,
+                    ))
+                })
+                .collect(),
+            crate::claude_code::HARNESS => rows
+                .iter()
+                .filter(|row| row["type"] == "message" && row["role"] == "assistant")
+                .filter_map(|row| {
+                    Some((
+                        row["id"].as_str()?.to_owned(),
+                        row["time"]["created"].as_u64()?,
                     ))
                 })
                 .collect(),
@@ -846,6 +893,26 @@ impl Runner {
         let compaction = self
             .compaction()
             .expect("checked by implements_compaction_for");
+        let plan = compaction
+            .sessions
+            .next_plan(session_ref, &facts, &entries, window.as_ref())
+            .await
+            .map_err(unavailable)?;
+        let preview = self.peek_plan_note_preview(session_ref);
+        let notes = notes::Notes::read(
+            self,
+            session_ref,
+            &session,
+            &entries,
+            preview.as_ref(),
+            &facts.model.model,
+            false,
+        )?;
+        facts.notes_tokens = self
+            .plan_note_count_known(session_ref, &session.change, preview.as_ref())
+            .then(|| {
+                u64::try_from(notes.size(&entries, &plan).persistent_bytes / 4).unwrap_or(u64::MAX)
+            });
         // The host's own compaction marker for the applied view's cut: recorded once it's
         // in the transcript and finished, so this notice reports it, and asked for when
         // due.
@@ -941,6 +1008,19 @@ impl Runner {
                 "session": session.session,
             },
         })))
+    }
+
+    /// The id of the last message the session's applied view cuts, `None` when it has no
+    /// view applied or its view cuts nothing: where the messages a host's compaction
+    /// marker cut off start being kept again.
+    pub(crate) fn compaction_cut(&self, session_ref: &str) -> Result<Option<String>, Refusal> {
+        let compaction = self
+            .compaction()
+            .ok_or_else(|| unavailable("this module holds no compaction state"))?;
+        compaction
+            .sessions
+            .applied_cut(session_ref)
+            .map_err(unavailable)
     }
 
     /// The host's stored messages below compaction marker `marker` that the applied
@@ -1102,6 +1182,7 @@ impl Runner {
         rendered_at_ms: Option<u64>,
         offered: Option<u64>,
     ) -> Result<Option<StepPlan>, Refusal> {
+        let preview = self.take_plan_note_preview(session_ref);
         let _total = span("total");
         let loading = span("session");
         let mut session = self
@@ -1123,6 +1204,9 @@ impl Runner {
         let Some(mut facts) = facts else {
             return Ok(None);
         };
+        // A run's first request offered a change that moves the floor renders under the
+        // floor that change records once the host confirms it.
+        facts.signed_floor = self.render_floor(session_ref, &session, offered)?;
         let refuse = |runner: &Runner, refusal: Refusal| {
             runner.refuse_step(session_ref, super::steps::COMPACTION_UNAVAILABLE);
             refusal
@@ -1152,6 +1236,15 @@ impl Runner {
                 Err(refusal) => return Err(refuse(self, refusal)),
             };
         facts.fills = fills;
+        let notes = notes::Notes::read(
+            self,
+            session_ref,
+            &session,
+            &entries,
+            preview.as_ref(),
+            &facts.model.model,
+            offered.is_some(),
+        )?;
         let now = self.now();
         let last = compaction
             .last_requests
@@ -1179,7 +1272,7 @@ impl Runner {
         };
         let mut step = compaction
             .sessions
-            .before_step_sized(
+            .before_step_sized_with_notes(
                 session_ref,
                 &facts,
                 route.as_ref(),
@@ -1187,6 +1280,7 @@ impl Runner {
                 &entries,
                 window.as_ref(),
                 sizes.as_ref(),
+                &|plan| notes.size(&entries, plan),
             )
             .await;
         // The window stopped being the session's history (its first view didn't apply, or
@@ -1203,6 +1297,15 @@ impl Runner {
                 Err(refusal) => return Err(refuse(self, refusal)),
             };
             entries = whole;
+            let notes = notes::Notes::read(
+                self,
+                session_ref,
+                &session,
+                &entries,
+                preview.as_ref(),
+                &facts.model.model,
+                offered.is_some(),
+            )?;
             let facts = Facts {
                 fills: step_fills(&session.harness, &rows),
                 ..facts.clone()
@@ -1213,7 +1316,16 @@ impl Runner {
             };
             step = compaction
                 .sessions
-                .before_step(session_ref, &facts, route.as_ref(), &before, &entries, None)
+                .before_step_sized_with_notes(
+                    session_ref,
+                    &facts,
+                    route.as_ref(),
+                    &before,
+                    &entries,
+                    None,
+                    None,
+                    &|plan| notes.size(&entries, plan),
+                )
                 .await;
         }
         // A write that came while Setup was answered found no Setup answered yet, so its
@@ -1621,9 +1733,12 @@ fn transcript_unreadable(unreadable: crate::neutral::Unreadable) -> Refusal {
 /// host can't create sessions, and the provider never guesses it from host names. Pi's
 /// host here runs only the sessions a Pi process attaches, so it can't start one for a
 /// provider; this module also hosts OpenCode 2, whose host can, so a Pi session's children
-/// run there. OpenCode 2 sessions create their own.
+/// run there. A Claude Code session's run there too: a Claude Code session is started with
+/// the plan's tools and Claude Code's own launch around it, so it is no clean one-shot
+/// session without tools, which a summarizer needs. OpenCode 2 sessions create their own.
 fn child_harness(harness: &str) -> Option<&'static str> {
-    (harness == crate::pi_head::HARNESS).then_some(crate::opencode2::HARNESS)
+    (harness == crate::pi_head::HARNESS || harness == crate::claude_code::HARNESS)
+        .then_some(crate::opencode2::HARNESS)
 }
 
 /// The fill of each step among `rows`, a session's host rows on `harness`, whose usage
@@ -1770,10 +1885,13 @@ mod before;
 mod before_tests;
 #[cfg(test)]
 mod cost_tests;
+mod notes;
 #[cfg(test)]
 mod reuse_tests;
 #[cfg(test)]
 pub(super) mod rig;
+#[cfg(test)]
+mod speaks_for_tests;
 #[cfg(test)]
 mod undo_tests;
 #[cfg(test)]

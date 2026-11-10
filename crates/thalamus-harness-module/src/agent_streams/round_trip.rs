@@ -1,0 +1,164 @@
+//! What the real-host round trips share. Each host's round trip lives beside that host's
+//! own test rig (`runner::tests_opencode2_real`, `runner::tests_claude_code_real` and
+//! `pi_head::open::tests`) and uses these: the runner's sessions streamed to a stand-in
+//! session door by the producer, driven a round at a time, and the restore that rebuilds
+//! their harness data from those streams.
+use super::cursor::Cursors;
+use super::door::{Door, Transport};
+use super::frame::Decoder;
+use super::producer::{Driver, Head, Heads, Hosts, Parts};
+use super::restore::{ImportHost, Replay, RestoreHeads, RunnerRecords};
+use super::stand_in::StandInDoor;
+use super::{container_ref, Pacing, RestoreRequest, Restorer};
+use crate::runner::Runner;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// The sessions a round trip streams, found where the runner records their harness data,
+/// as the module's own heads are. They are listed by reference rather than picked out as
+/// agent heads, since the rigs' sessions aren't launched for an agent. A test that
+/// restarts its runner hands the new one over with [`Self::set_runner`].
+pub(crate) struct Listed {
+    runner: Mutex<Arc<Runner>>,
+    sessions: Vec<String>,
+}
+
+impl Listed {
+    pub(crate) fn new(runner: &Arc<Runner>, sessions: &[&str]) -> Arc<Self> {
+        Arc::new(Self {
+            runner: Mutex::new(runner.clone()),
+            sessions: sessions.iter().map(|s| (*s).to_owned()).collect(),
+        })
+    }
+
+    pub(crate) fn set_runner(&self, runner: &Arc<Runner>) {
+        *self.runner.lock().unwrap() = runner.clone();
+    }
+
+    fn records(&self) -> RunnerRecords {
+        RunnerRecords(Arc::downgrade(&self.runner.lock().unwrap()))
+    }
+}
+
+#[async_trait::async_trait]
+impl Heads for Listed {
+    async fn heads(&self) -> Result<Vec<Head>, crate::Error> {
+        let records = self.records();
+        Ok(self
+            .sessions
+            .iter()
+            .filter_map(|session| records.head(session))
+            .collect())
+    }
+}
+
+impl RestoreHeads for Listed {
+    fn head(&self, session_ref: &str) -> Option<Head> {
+        self.records().head(session_ref)
+    }
+}
+
+/// The hosts of sessions kept in files: no session info, and one version for the header.
+pub(crate) struct FileHosts(pub String);
+
+#[async_trait::async_trait]
+impl Hosts for FileHosts {
+    async fn session_info(&self, _native: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(None)
+    }
+    async fn version(&self, _head: &Head) -> Option<String> {
+        Some(self.0.clone())
+    }
+}
+
+/// The stand-in door whose cloud copy keeps up with every admit, the cursor store, and the
+/// producer a round trip streams through.
+pub(crate) struct Streaming {
+    pub door: Arc<StandInDoor>,
+    store: Arc<cortexkit_store::SqliteStore>,
+    _ledger: crate::management::SharedLedger,
+    _dir: tempfile::TempDir,
+    listed: Arc<Listed>,
+    driver: Option<Driver>,
+}
+
+impl Streaming {
+    pub(crate) fn start(listed: Arc<Listed>, hosts: Arc<dyn Hosts>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
+        let door = Arc::new(StandInDoor::uploading());
+        let driver = Driver::new(Parts {
+            store: store.clone(),
+            door: door.clone(),
+            heads: listed.clone(),
+            hosts,
+            pacing: Pacing {
+                sweep: Duration::ZERO,
+                poll: Duration::ZERO,
+                backoff_start: Duration::ZERO,
+                backoff_max: Duration::ZERO,
+                ..Pacing::default()
+            },
+            restored: false,
+            stops: Arc::new(|reason| assert!(reason.is_none(), "a stream stopped: {reason:?}")),
+        })
+        .unwrap();
+        Self {
+            door,
+            store,
+            _ledger: ledger,
+            _dir: dir,
+            listed,
+            driver: Some(driver),
+        }
+    }
+
+    /// Stream everything the sessions' harness data holds now; no stream may stop.
+    pub(crate) async fn settle(&mut self) {
+        let driver = self.driver.as_mut().expect("the streams were stopped");
+        driver.settle().await;
+        for session in &self.listed.sessions {
+            assert_eq!(driver.stopped(session), None, "{session}'s stream stopped");
+        }
+    }
+
+    /// Stop streaming: whatever the harness data gains from here on stays out of the
+    /// streams.
+    pub(crate) fn stop(&mut self) {
+        self.driver = None;
+    }
+
+    /// What `session_ref`'s stream replays to, read from the door's floor.
+    pub(crate) fn replay(&self, session_ref: &str) -> Replay {
+        let (floor, bytes) = self.door.stream(&container_ref(session_ref));
+        let mut replay = Replay::default();
+        let mut decoder = Decoder::new(floor);
+        for frame in decoder.feed(&bytes).unwrap() {
+            replay.apply(frame).unwrap();
+        }
+        decoder.finish().unwrap();
+        replay
+    }
+
+    /// Rebuild `session_ref`'s missing harness data from its stream, as `restore-agents`
+    /// has the module do: a dry run lists the session for a rebuild and changes nothing,
+    /// the run rebuilds it, and a second dry run then finds it present.
+    pub(crate) async fn restore(&self, session_ref: &str, opencode2: Option<Arc<dyn ImportHost>>) {
+        let restorer = Restorer {
+            door: Door::new(self.door.clone() as Arc<dyn Transport>),
+            cursors: Arc::new(Cursors::open(self.store.clone()).unwrap()),
+            heads: self.listed.clone(),
+            opencode2,
+        };
+        let request = |dry_run| RestoreRequest {
+            dry_run,
+            sessions: Some(vec![session_ref.to_owned()]),
+        };
+        let plan = restorer.run(request(true)).await.unwrap();
+        assert_eq!(plan["sessions"][0]["action"], "rebuild", "{plan}");
+        let done = restorer.run(request(false)).await.unwrap();
+        assert_eq!(done["sessions"][0]["action"], "rebuilt", "{done}");
+        let again = restorer.run(request(true)).await.unwrap();
+        assert_eq!(again["sessions"][0]["action"], "present", "{again}");
+    }
+}

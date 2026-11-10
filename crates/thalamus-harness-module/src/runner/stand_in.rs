@@ -97,6 +97,13 @@ pub(crate) struct StandInHost {
     /// The runner session each runner key serves.
     references: Mutex<BTreeMap<String, String>>,
     runner: Mutex<Option<Weak<Runner>>>,
+    /// Run once by the next read of a session's state, after the host has answered it and
+    /// before the runner has its answer: what happens while the runner reads the host
+    /// with the session's lock released.
+    pub during_next_state: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Run once by the next report of what the host stored that finds messages to hand
+    /// over, after it has read them and before it hands them over.
+    pub during_next_report: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl StandInHost {
@@ -125,6 +132,8 @@ impl StandInHost {
             history_ids_listed: std::sync::atomic::AtomicUsize::new(0),
             references: Mutex::default(),
             runner: Mutex::new(None),
+            during_next_state: Mutex::new(None),
+            during_next_report: Mutex::new(None),
         })
     }
     /// The runner whose sessions this host reports to.
@@ -301,6 +310,8 @@ impl host::Host for StandInHost {
         let Some(reference) = self.references.lock().unwrap().get(key).cloned() else {
             return Ok(());
         };
+        // Noted before the rows are read, as the OpenCode 2 driver does.
+        let read_at = runner.dispatch_mark();
         let rows = self
             .sessions
             .lock()
@@ -329,7 +340,11 @@ impl host::Host for StandInHost {
         let batch: crate::bridge::shim_v4::Batch = serde_json::from_value(
             json!({"lineage": lineage, "messages": fresh, "steps": [], "base": null}),
         )?;
-        crate::bridge::shim_v4::WindowIngest::batch(runner.as_ref(), &reference, batch).await?;
+        let during = self.during_next_report.lock().unwrap().take();
+        if let Some(during) = during {
+            during();
+        }
+        runner.batch_read_at(&reference, batch, read_at).await?;
         Ok(())
     }
     /// Every model is selectable here, routed as OpenCode 2 routes its provider.
@@ -611,16 +626,19 @@ impl host::Host for StandInHost {
         }
         let sessions = self.sessions.lock().unwrap();
         let s = sessions.get(&session.0).ok_or(ReadError::NotAdmitted)?;
-        Ok((
-            if s.ended {
-                HostState::Ended
-            } else if s.busy {
-                HostState::Busy
-            } else {
-                HostState::Idle
-            },
-            None,
-        ))
+        let state = if s.ended {
+            HostState::Ended
+        } else if s.busy {
+            HostState::Busy
+        } else {
+            HostState::Idle
+        };
+        drop(sessions);
+        let during = self.during_next_state.lock().unwrap().take();
+        if let Some(during) = during {
+            during();
+        }
+        Ok((state, None))
     }
     async fn delete(&self, _key: &str, session: &SessionId) -> bool {
         if let Some(s) = self.sessions.lock().unwrap().get_mut(&session.0) {

@@ -1,0 +1,265 @@
+//! The payer store's file: `<data>/thalamus-harness/payer/payer.db`, written by this module
+//! alone and read by Astrocyte (contract `docs/thalamus-payer-records-contract.md` in
+//! astrocyte, version 1).
+//!
+//! It is a store of its own, beside the runner's `store.db`: Astrocyte opens it read-only
+//! and closes it after every read, so it never meets the runner's long-lived connections,
+//! and its rows hold only payer facts. Its tables are the contract's DDL, created by this
+//! namespace's migrations; a build that predates this store never opens the file.
+use super::report::Row;
+use cortexkit_store::{Isolation, Migration, SqliteStore, StorageBackend, StorageDescriptor};
+use rusqlite::{params, OptionalExtension, Transaction};
+use std::{path::Path, sync::Arc};
+use thalamus_high_water::{HighWater, Scrub};
+
+pub(crate) const NAMESPACE: &str = "payer";
+pub(crate) const VERSION: u32 = 1;
+
+/// The contract's tables, word for word, and the two meta rows written when the store is
+/// created: the schema version, and the store's first incarnation, a random id.
+pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
+    version: VERSION,
+    statements: "CREATE TABLE payer_meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE payer_session (
+  harness         TEXT NOT NULL,
+  session         TEXT NOT NULL,
+  owner_principal TEXT,
+  declared_at_ms  INTEGER NOT NULL,
+  PRIMARY KEY (harness, session)
+);
+CREATE TABLE payer_record (
+  seq                  INTEGER PRIMARY KEY AUTOINCREMENT,
+  attempt_id           TEXT NOT NULL UNIQUE,
+  harness              TEXT NOT NULL,
+  session              TEXT NOT NULL,
+  request_kind         TEXT NOT NULL,
+  step_ref             TEXT,
+  recorded_at_ms       INTEGER NOT NULL,
+  provider             TEXT NOT NULL,
+  model                TEXT NOT NULL,
+  charge_basis         TEXT,
+  auth_selection       TEXT NOT NULL,
+  account_ref          TEXT,
+  outcome              TEXT,
+  provider_request_id  TEXT,
+  provider_response_id TEXT,
+  usage_json           TEXT
+);
+INSERT INTO payer_meta(key, value) VALUES ('schema_version', '1');
+INSERT INTO payer_meta(key, value) VALUES ('incarnation', lower(hex(randomblob(16))));",
+}];
+
+/// The payer store's one counter family: every `payer_record` row inserted is counted on
+/// it, so the restore check sees a copy older than the rows it handed out.
+pub(crate) const ROWS: thalamus_high_water::Family = thalamus_high_water::Family {
+    name: "payer_records",
+    block: 4_096,
+    unbounded: thalamus_high_water::Unbounded::WallClock,
+};
+pub(crate) const FAMILIES: &[thalamus_high_water::Family] = &[ROWS];
+
+/// How long after a row was written Astrocyte's watermark must have passed it before
+/// the row may be deleted.
+pub(crate) const GRACE_MS: u64 = 60_000;
+
+/// Where the payer store lives under the module's data root.
+pub(crate) fn path(module_root: &Path) -> std::path::PathBuf {
+    module_root.join("payer").join("payer.db")
+}
+
+/// Open the payer store at `path`, creating it on first use, and run its restore check.
+/// A restore of an older copy gives the store a new incarnation, so Astrocyte reads it
+/// again from the lowest `seq` instead of skipping the rows the copy reuses numbers for.
+pub(crate) fn open(path: &Path) -> Result<(Arc<SqliteStore>, Arc<HighWater>), crate::Error> {
+    let directory = path.parent().ok_or("payer store path has no parent")?;
+    std::fs::create_dir_all(directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let store = Arc::new(cortexkit_store::open_sqlite(&StorageDescriptor {
+        module_id: crate::MODULE_ID.into(),
+        storage_namespace: format!("{}-payer", crate::MODULE_ID),
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: path.to_string_lossy().into_owned(),
+        },
+    })?);
+    if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
+        return Err("payer store schema ahead".into());
+    }
+    let handle = thalamus_high_water::check(
+        &store,
+        &thalamus_high_water::Config::new(crate::MODULE_ID, path, FAMILIES),
+    )?
+    .finish(store.clone(), repair)?;
+    if handle.report().is_warning() {
+        tracing::warn!(target: "payer", path = %path.display(), report = ?handle.report(),
+            "payer store restored from an older copy, or its restore check found an anomaly");
+    }
+    Ok((store, handle))
+}
+
+/// The repair a restore check runs when the store is an older copy: a new incarnation,
+/// and `seq` moved past every number the lost rows may have taken, so no number is
+/// handed out twice under one incarnation either.
+fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO payer_meta(key, value) VALUES ('incarnation', lower(hex(randomblob(16))))
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [],
+    )?;
+    let seq: Option<i64> = tx
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name='payer_record'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(seq) = seq {
+        let raised = scrub.raise(ROWS.name).apply(seq.max(0) as u64);
+        tx.execute(
+            "UPDATE sqlite_sequence SET seq=?1 WHERE name='payer_record'",
+            [i64::try_from(raised).unwrap_or(i64::MAX)],
+        )?;
+    }
+    Ok(())
+}
+
+/// The store's current incarnation.
+#[cfg(test)]
+pub(crate) fn incarnation(store: &SqliteStore) -> Result<String, crate::Error> {
+    Ok(store.with_read(|conn| {
+        conn.query_row(
+            "SELECT value FROM payer_meta WHERE key='incarnation'",
+            [],
+            |r| r.get(0),
+        )
+    })?)
+}
+
+/// Record that `session` of `harness` exists, owned by `owner`, before any of its
+/// requests is written. A session declared again keeps its first declaration time; its
+/// owner follows the latest declaration (an adopted head's owner is its adopter).
+pub(crate) fn declare(
+    store: &SqliteStore,
+    harness: &str,
+    session: &str,
+    owner: Option<&str>,
+    now_ms: u64,
+) -> Result<(), crate::Error> {
+    store.with_conn_fenced(|tx| {
+        tx.execute(
+            "INSERT INTO payer_session(harness, session, owner_principal, declared_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(harness, session) DO UPDATE SET owner_principal=excluded.owner_principal
+             WHERE owner_principal IS NOT excluded.owner_principal",
+            params![harness, session, owner, now_ms as i64],
+        )?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Write `rows` in one transaction at `now_ms`. A row whose `attempt_id` is already
+/// stored is left as it is: a row is never rewritten once written. Returns how many rows
+/// were new.
+pub(crate) fn insert(
+    store: &SqliteStore,
+    high_water: &HighWater,
+    rows: &[Row],
+    now_ms: u64,
+) -> Result<usize, crate::Error> {
+    let mut failure = None;
+    let written = store.with_conn_fenced(|tx| {
+        let mut written = 0;
+        for row in rows {
+            written += tx.execute(
+                "INSERT OR IGNORE INTO payer_record(attempt_id, harness, session, request_kind,
+                    step_ref, recorded_at_ms, provider, model, charge_basis, auth_selection,
+                    account_ref, outcome, provider_request_id, provider_response_id, usage_json)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                params![
+                    row.attempt_id,
+                    row.harness,
+                    row.session,
+                    row.request_kind,
+                    row.step_ref,
+                    now_ms as i64,
+                    row.provider,
+                    row.model,
+                    row.charge_basis,
+                    row.auth_selection,
+                    row.account_ref,
+                    row.outcome,
+                    row.provider_request_id,
+                    row.provider_response_id,
+                    row.usage_json,
+                ],
+            )?;
+        }
+        if written > 0 {
+            if let Err(error) = high_water.admit(tx, ROWS.name, written as u64) {
+                failure = Some(error);
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+        }
+        Ok(written)
+    });
+    match (written, failure) {
+        (_, Some(error)) => Err(error.into()),
+        (written, None) => Ok(written?),
+    }
+}
+
+/// Every session the store holds rows or a declaration for.
+pub(crate) fn sessions(store: &SqliteStore) -> Result<Vec<(String, String)>, crate::Error> {
+    Ok(store.with_read(|conn| {
+        let mut query = conn.prepare(
+            "SELECT harness, session FROM payer_session
+             UNION SELECT harness, session FROM payer_record",
+        )?;
+        let rows = query
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+        Ok(rows)
+    })?)
+}
+
+/// Delete what Astrocyte has read of the finished sessions `done`: each row its watermark
+/// is at or past [`GRACE_MS`] after, and a session's declaration once no row of it is
+/// left. A declaration with no rows at all goes once the watermark has passed it the same
+/// way. Returns how many rows were deleted.
+pub(crate) fn delete_read(
+    store: &SqliteStore,
+    done: &[(String, String)],
+    watermark_ms: u64,
+) -> Result<usize, crate::Error> {
+    if done.is_empty() {
+        return Ok(0);
+    }
+    let bound = i64::try_from(watermark_ms.saturating_sub(GRACE_MS)).unwrap_or(i64::MAX);
+    let read_through = watermark_ms >= GRACE_MS;
+    Ok(store.with_conn_fenced(|tx| {
+        let mut deleted = 0;
+        if !read_through {
+            return Ok(0);
+        }
+        for (harness, session) in done {
+            deleted += tx.execute(
+                "DELETE FROM payer_record WHERE harness=?1 AND session=?2 AND recorded_at_ms<=?3",
+                params![harness, session, bound],
+            )?;
+            tx.execute(
+                "DELETE FROM payer_session WHERE harness=?1 AND session=?2 AND declared_at_ms<=?3
+                 AND NOT EXISTS(SELECT 1 FROM payer_record WHERE harness=?1 AND session=?2)",
+                params![harness, session, bound],
+            )?;
+        }
+        Ok(deleted)
+    })?)
+}

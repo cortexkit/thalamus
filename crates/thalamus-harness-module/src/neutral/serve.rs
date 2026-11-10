@@ -52,7 +52,8 @@ pub struct RefusedView {
 /// for the route, the session's provider: a view it hands over is recorded as applied by
 /// it (W5.6). `entries` are the session's numbered entries on the active path: its whole
 /// transcript when `window` is `None`, else the window after `window`'s cut. `counting`
-/// counts the entries a page carries ([`read`]). `Ok(None)` when the window can't answer
+/// counts the entries a page carries ([`read`]). `floor` is the session's signed floor as
+/// a view's check takes it. `Ok(None)` when the window can't answer
 /// (a read of entries before it, a view naming one), and nothing changed: answer again
 /// from the whole transcript.
 #[allow(clippy::too_many_arguments)]
@@ -63,6 +64,7 @@ pub fn serve(
     entries: &[Entry],
     window: Option<&WindowBase>,
     rules: &ProviderRules,
+    floor: cortexkit_compaction_view::rules::Floor<'_>,
     stored: &mut Stored,
     counting: Option<&Counting<'_>>,
 ) -> Result<Option<Served>, Refusal> {
@@ -91,7 +93,13 @@ pub fn serve(
                     return Ok(None);
                 }
             }
-            let page = read(entries, stored.views.applied_name(), &request, counting);
+            let page = read(
+                entries,
+                stored.views.applied_name(),
+                &request,
+                counting,
+                stored.setup.entry_speaks_for,
+            );
             answer(serde_json::to_value(page).map_err(internal)?, false)
         }
         ops::SESSION_APPLY_VIEW => {
@@ -104,7 +112,7 @@ pub fn serve(
             let accepted =
                 stored
                     .views
-                    .accept_from(Some(caller), request.view, entries, window, rules);
+                    .accept_from(Some(caller), request.view, entries, window, rules, floor);
             let (reply, changed, refused_view) = match accepted {
                 Ok(()) => (ApplyViewAnswer::Accepted, true, None),
                 Err(Fit::Refused(refusal)) => {
@@ -253,10 +261,11 @@ pub fn before_window(
 /// read's first on, in order, as far as they were read, fills its page before their
 /// last: the read then stops inside them, so no entry after them changes its answer.
 /// When it doesn't, the page may take more, and more must be read. Sizes are judged
-/// without token counts: counts only make each entry larger, so a page that stops
-/// inside `entries` without them stops inside them with them too.
+/// without token counts or the agent an entry speaks for: either only makes each entry
+/// larger, so a page that stops inside `entries` without them stops inside them with
+/// them too.
 pub fn page_ends_within(request: &ReadRequest, entries: &[Entry]) -> bool {
-    read(entries, None, request, None).entries.len() < entries.len()
+    read(entries, None, request, None, false).entries.len() < entries.len()
 }
 
 /// Whether a read selecting `select` is answered by the window `entries` after `base`'s

@@ -86,10 +86,18 @@ pub(crate) struct ChangeState {
     pub tools_digest: Option<String>,
     /// The host stopped a run before a model request because the run couldn't use the
     /// plan's surface: a required change's in-place install failed at the run's start,
-    /// or the surface changed after the run started (`Host::reinstalls_in_place`). The
-    /// next run to end ends `error` with `host_relaunch_failed` and this reason.
+    /// or the surface changed after the run started (`Host::reinstalls_in_place`). That
+    /// run ends `error` with `host_relaunch_failed` and this reason: the run
+    /// [`Self::relaunch_abort_run`] names, or else the next run to end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relaunch_abort: Option<String>,
+    /// The run [`Self::relaunch_abort`] stops, when the runner could name it: the run
+    /// starting when a required change's install failed. Pi can start that run while the
+    /// runner still holds the previous one active, waiting for its reply to land, so the
+    /// next run to end may be that previous one. Absent, the next run to end takes the
+    /// abort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relaunch_abort_run: Option<String>,
     /// When the oldest change still pending was accepted. A refresh replacing a pending
     /// one keeps it, so replacing a change never postpones the six-hour reconcile point.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -933,7 +941,15 @@ impl Runner {
                 }
             }
         }
-        self.commit_change(session_ref, session, &pending, pending.tools_changed, None)?;
+        let run_id = self.active_run_id(session_ref);
+        self.commit_change(
+            session_ref,
+            session,
+            &pending,
+            pending.tools_changed,
+            run_id,
+            None,
+        )?;
         self.set_up_added_provider(session_ref, &pending).await;
         Ok(true)
     }
@@ -956,15 +972,16 @@ impl Runner {
     }
 
     /// Put `pending` in effect on `session`, whose host now runs it, and record it.
-    /// `restarted` says whether its host was restarted on it. `answer`, when the change
-    /// answers a plugin's request, is kept in the same write
-    /// ([`super::store::Tx::keep_answer_here`]).
+    /// `restarted` says whether its host was restarted on it; `run_id` names the run it
+    /// applies to, when the runner knows it. `answer`, when the change answers a plugin's
+    /// request, is kept in the same write ([`super::store::Tx::keep_answer_here`]).
     fn commit_change(
         &self,
         session_ref: &str,
         mut session: SessionRecord,
         pending: &PendingPlan,
         restarted: bool,
+        run_id: Option<String>,
         answer: Option<&Value>,
     ) -> Result<(), crate::Error> {
         let system_changed = session.launch.bootstrap.system.as_deref()
@@ -974,6 +991,12 @@ impl Runner {
         // compaction provider; a flush still rebuilds the prefix.
         let surface_changed = pending.tools_changed || system_changed;
         let drop_prefix = surface_changed || session.change.flush_requested;
+        // Whether the change retires the signed reasoning before it (llm-runner §11.1.1),
+        // judged against the tools in effect before they are replaced below.
+        let moves_floor = !self
+            .host_for(&session)
+            .is_ok_and(|host| host.observes_offered_tools())
+            && super::signed_floor::change_moves(&session, pending);
         session.launch.bootstrap.make_mut().system = pending.system.as_deref().cloned();
         session.launch.selections = pending.selections.clone();
         super::rich_ui::freeze(session.frozen.make_mut(), pending.rich_ui.as_ref());
@@ -1033,13 +1056,21 @@ impl Runner {
         session.change.pending_since_ms = None;
         session.change.ride_due |= surface_changed;
         let now = self.now();
-        let run_id = self.active_run_id(session_ref);
-        self.store.write(session_ref, |tx| {
+        let tools_digest = super::signed_floor::offered_tools(&session).digest();
+        let floored = self.store.write(session_ref, |tx| {
             if drop_prefix {
                 tx.drop_system_prefix()?;
             }
             if starts_cleaning {
                 tx.unmark_replies_resealed()?;
+            }
+            // The floor goes in this same write, so no request ever carries the new tools
+            // without it. A change that moves none keeps the floor's digest that of the
+            // tools in effect.
+            let floored =
+                moves_floor && super::signed_floor::record(tx, &session, tools_digest.clone())?;
+            if !floored {
+                super::signed_floor::keep_digest(tx, tools_digest.clone())?;
             }
             tx.put_session(&session, now)?;
             tx.event(
@@ -1049,8 +1080,13 @@ impl Runner {
             if let Some(answer) = answer {
                 tx.keep_answer_here(answer, session.plan_identity.as_deref(), now)?;
             }
-            Ok(())
+            Ok(floored.then(|| tx.signed_floor()).transpose()?.flatten())
         })?;
+        if let Some(floor) = floored {
+            tracing::info!(target: "runner", session = %session_ref, generation = pending.generation,
+                through = %floor.through_mid,
+                "a plan change changed the model's tools; signed reasoning before it is left out from now on");
+        }
         // Whether the session's replies are served cleaned is remembered per session;
         // the next read asks the record again.
         if starts_cleaning {
@@ -1116,6 +1152,41 @@ impl Runner {
         Ok(surface(&session))
     }
 
+    /// The run a host is starting: the one pending run whose starting prompt the host
+    /// already holds (handed over, or landed in a report the runner hasn't taken in yet).
+    /// `None` when no pending run qualifies, or more than one does.
+    fn starting_run(&self, session_ref: &str) -> Result<Option<String>, crate::Error> {
+        let pending = self.store.snapshot(session_ref, |tx| {
+            let mut pending = Vec::new();
+            for run in tx
+                .live_runs::<RunRecord>()?
+                .into_iter()
+                .filter(|run| run.state == "pending")
+            {
+                if let Some(send) = tx.send::<super::SendRecord>(&run.send_id)? {
+                    pending.push((run.run_id, send.delivery_id));
+                }
+            }
+            Ok(pending)
+        })?;
+        let mut held = Vec::new();
+        for (run, delivery) in pending {
+            let receipt = self
+                .receipts
+                .record(&thalamus_harness::contract::DeliveryId(delivery))?;
+            if receipt.is_some_and(|receipt| {
+                matches!(
+                    receipt.state,
+                    thalamus_harness::ledger::ReceiptState::HandedToHost
+                        | thalamus_harness::ledger::ReceiptState::Landed { .. }
+                )
+            }) {
+                held.push(run);
+            }
+        }
+        Ok(<[String; 1]>::try_from(held).ok().map(|[run]| run))
+    }
+
     /// The run the runner holds active for the session, if any.
     pub(crate) fn active_run_id(&self, session_ref: &str) -> Option<String> {
         self.store
@@ -1157,6 +1228,9 @@ impl Runner {
             return Ok(());
         }
         session.change.relaunch_abort = Some(reason.to_owned());
+        // The starting run isn't named here: the next run to end takes the abort, as it
+        // always has.
+        session.change.relaunch_abort_run = None;
         tracing::warn!(target: "runner", session = %session_ref, reason,
             "the host stopped a run before its model request: it couldn't use the plan's surface");
         let now = self.now();
@@ -1205,6 +1279,19 @@ impl Runner {
                 }
                 surface(&applied)
             };
+            // The change applies to the run the host is starting, which the runner holds
+            // active only once that run's prompt lands. A run it holds active that already
+            // made a model request is an earlier one whose end it hasn't seen yet (Pi starts
+            // its next run without waiting for that, `plan_notes::RunStart::Host`), so the
+            // change names no run then.
+            let requested = session
+                .change
+                .last_request
+                .as_ref()
+                .and_then(|mark| mark.run_id.clone());
+            let run_id = self
+                .active_run_id(session_ref)
+                .filter(|run| Some(run) != requested.as_ref());
             // The added provider's next Setup is recorded before the change applies: a
             // repeat of this report after the module stopped between the two finds no
             // pending change once it has applied, and would never record it. Recorded
@@ -1215,12 +1302,25 @@ impl Runner {
                 return Err(Refusal::transient("the module stopped"));
             }
             // The change, its event and this answer are kept in one write.
-            self.commit_change(session_ref, session, &pending, false, Some(&applied))
-                .map_err(|error| Refusal::transient(&error.to_string()))?;
+            self.commit_change(
+                session_ref,
+                session,
+                &pending,
+                false,
+                run_id,
+                Some(&applied),
+            )
+            .map_err(|error| Refusal::transient(&error.to_string()))?;
             return Ok(applied);
         }
         if pending.required {
             session.change.relaunch_abort = Some(reason.to_owned());
+            // The host stops the run it is starting, whose prompt it already holds. With
+            // no such run to name (a turn a person typed into Pi has no run until its
+            // prompt is stored), the next run to end takes the abort.
+            session.change.relaunch_abort_run = self
+                .starting_run(session_ref)
+                .map_err(|error| Refusal::transient(&error.to_string()))?;
         }
         let mut answer = surface(&session);
         if pending.required {

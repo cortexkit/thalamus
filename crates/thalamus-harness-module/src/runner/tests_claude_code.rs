@@ -8,12 +8,14 @@ use super::*;
 use crate::claude_code::journal::Journal;
 use thalamus_harness::contract::SessionId;
 
+mod host_parts;
 mod kit;
 mod limits;
 mod live;
 mod media;
 mod notices;
 mod retention;
+mod step_cost;
 mod stop_all;
 mod tool_calls;
 mod tools;
@@ -123,6 +125,7 @@ impl Rig {
             no_tools: false,
             submit: None,
             agent: None,
+            host_text_rules: None,
         };
         let key = "claude-code-key".to_owned();
         let launched = host::Host::launch(host.as_ref(), &key, &launch, None)
@@ -342,6 +345,40 @@ async fn reads_history_and_ingest_agree_on_each_entrys_id() {
     assert_eq!(rig.runner.stored_mids(&rig.reference()).unwrap(), ids);
 }
 
+/// Every media mode reads a Claude Code session, `session.read` with display facts and raw
+/// `session.history` alike, and names each entry by the id the host gave it. A Claude Code
+/// body names no id, so a `descriptors` read takes each entry's id from the index, as
+/// every other mode does.
+#[tokio::test]
+async fn every_media_mode_reads_each_entry_under_the_id_the_host_gave_it() {
+    let rig = Rig::new(SESSION).await;
+    rig.catch_up().await;
+    let ids: Vec<String> = rig
+        .journal_entries()
+        .iter()
+        .map(|e| e.mid.clone())
+        .collect();
+    assert_eq!(ids.len(), 13);
+    for media in [
+        None,
+        Some("inline"),
+        Some("blocks"),
+        Some("descriptors"),
+        Some("media_refs"),
+    ] {
+        let mut read = json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true});
+        let mut history = json!({"limit": 50});
+        if let Some(media) = media {
+            read["media"] = json!(media);
+            history["media"] = json!(media);
+        }
+        let page = rig.call("session.read", read).await;
+        assert_eq!(mids(&page), ids, "session.read, media {media:?}");
+        let page = rig.call("session.history", history).await;
+        assert_eq!(mids(&page), ids, "session.history, media {media:?}");
+    }
+}
+
 /// While the session file only grows, each pass takes in what follows the entries the
 /// host already handed over, without reading the runner's whole entry index: that read
 /// costs time in proportion to the history's length, and a busy session makes a pass
@@ -399,6 +436,37 @@ async fn a_growing_history_is_taken_in_without_rereading_the_whole_index() {
         "index reads over {} passes, {rewrites} of them over a rewrite",
         cuts.len()
     );
+}
+
+/// The host's follower takes in what the session file gained even when another reader of
+/// the session read those lines first: the gateway asking which entry each message of a
+/// request is, or a read for the session's compaction, refreshes the same journal. The
+/// follower's timed pass does the whole pass only when the file grew or the session was
+/// marked as changed (by a delivery, a stdout event or a catch-up), so without the journal
+/// telling it of lines another reader took in, a run's prompt read that way would wait
+/// for one of those.
+#[tokio::test]
+async fn the_follower_takes_in_lines_another_reader_read_first() {
+    let whole = before_resume();
+    let lines: Vec<&str> = whole.lines().collect();
+    let rig = Rig::new(&(lines[..lines.len() / 2].join("\n") + "\n")).await;
+    rig.catch_up().await;
+    let reference = rig.reference();
+    let before = rig.runner.stored_mids(&reference).unwrap();
+    std::fs::write(&rig.file, &whole).unwrap();
+    let expected: Vec<String> = rig.journal_entries().into_iter().map(|e| e.mid).collect();
+    assert!(expected.len() > before.len(), "the file gained no entry");
+    // Another reader refreshes the session's journal before the follower's next pass.
+    rig.host.known_messages(&reference, &[]).await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while rig.runner.stored_mids(&reference).unwrap() != expected {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the follower never took in what another reader read first: {:?}",
+            rig.runner.stored_mids(&reference).unwrap()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
 /// The describe a Claude Code session's caller gets passes the contract crate's

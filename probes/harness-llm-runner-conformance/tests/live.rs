@@ -1,6 +1,10 @@
 #![cfg(target_os = "linux")]
+#[path = "support/claude_code.rs"]
+mod claude_code;
 #[path = "support/crash.rs"]
 mod crash;
+#[path = "support/host.rs"]
+mod host;
 #[path = "support/model.rs"]
 mod model;
 #[path = "support/native.rs"]
@@ -11,7 +15,7 @@ mod rig;
 mod route;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires private pinned CK_SUBC_BIN, THALAMUS_SUBCONSCIOUS_ROOT and stock THALAMUS_OPENCODE2_BIN; see README"]
+#[ignore = "requires private pinned CK_SUBC_BIN, THALAMUS_SUBCONSCIOUS_ROOT and stock THALAMUS_OPENCODE2_BIN (or KIT_HOST=claude-code and THALAMUS_CLAUDE_CODE_BIN); see README"]
 async fn real_runner_preflight_spawn() {
     use cortexkit_role_harness::Harness;
 
@@ -39,7 +43,7 @@ async fn real_runner_preflight_spawn() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires private pinned CK_SUBC_BIN, THALAMUS_SUBCONSCIOUS_ROOT and stock THALAMUS_OPENCODE2_BIN; see README"]
+#[ignore = "requires private pinned CK_SUBC_BIN, THALAMUS_SUBCONSCIOUS_ROOT and stock THALAMUS_OPENCODE2_BIN (or KIT_HOST=claude-code and THALAMUS_CLAUDE_CODE_BIN); see README"]
 async fn real_runner_conformance() {
     let subject = rig::Subject::new();
     // Remote checkout ancestors can belong to a different uid. The daemon only
@@ -107,7 +111,11 @@ async fn real_runner_conformance() {
             let completed_exchange = state.requests.iter().any(|request| {
                 request["messages"].as_array().is_some_and(|messages| {
                     messages.iter().any(|m| {
-                        m["role"] == "tool" && m.to_string().contains("PREFLIGHT_ECHO_RESULT")
+                        // An OpenAI-compatible tool message, or an Anthropic Messages user
+                        // message holding a `tool_result` block (Claude Code's gateway).
+                        let result = m["role"] == "tool"
+                            || (m["role"] == "user" && m.to_string().contains("\"tool_result\""));
+                        result && m.to_string().contains("PREFLIGHT_ECHO_RESULT")
                     })
                 })
             });

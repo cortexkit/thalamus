@@ -104,6 +104,9 @@ impl Runner {
         };
         self.store
             .write(&session_ref, |tx| tx.put_fork(&fork_id, &child, &record))?;
+        if let Some(payer) = self.payer() {
+            payer.observe_fork(&record);
+        }
         if let Err(error) = self.publish_billing(None) {
             tracing::warn!(target: "runner", session = %session_ref, %error,
                 "a fork's session couldn't be declared for billing; no fork is prepared");
@@ -154,6 +157,9 @@ impl Runner {
         let forks = host.forks();
         let fork = self.fork_of_caller(binding, &request.fork_id)?;
         self.fork_recover(host, &fork).await?;
+        if let Some(payer) = self.payer() {
+            payer.observe_fork(&fork);
+        }
         let stored: Option<AskRecord> = self.store.read(&fork.session_ref, |tx| {
             tx.fork_ask(&fork.fork_id, &request.ask_id)
         })?;
@@ -340,6 +346,7 @@ impl Runner {
                 let rows = fork_rows_after(client, &fork.child, question_mid)
                     .await
                     .unwrap_or_default();
+                self.fork_payer_rows(fork, &rows);
                 let mut decided = decide(question_mid, &[]);
                 decided.reply.usage = decide(question_mid, &rows).reply.usage;
                 return Ok(decided);
@@ -355,6 +362,7 @@ impl Runner {
             let refused = flight.refusal();
             if let Some(refusal) = &refused {
                 if REFUSALS.contains(&refusal.code.as_str()) {
+                    self.fork_payer_rows(fork, &[]);
                     return Err(refusal.clone());
                 }
                 tracing::warn!(target: "runner", fork = %fork.fork_id, code = %refusal.code,
@@ -371,6 +379,7 @@ impl Runner {
                         || row.get("error").is_some_and(|e| !e.is_null())
                 });
             if settled || seen_active || refused.is_some() || elapsed > START_LIMIT {
+                self.fork_payer_rows(fork, &rows);
                 return Ok(decide(question_mid, &rows));
             }
         }
@@ -805,6 +814,16 @@ impl Runner {
             .ok()
             .flatten()
             .is_some()
+    }
+
+    fn fork_payer_rows(&self, fork: &ForkRecord, rows: &[Value]) {
+        if let Err(error) = self
+            .store
+            .write(&fork.child, |tx| tx.payer_on_fork_rows(rows))
+        {
+            tracing::warn!(target: "payer", child = %fork.child, %error,
+                "a fork's stored answer could not be matched to its payer reports");
+        }
     }
 }
 

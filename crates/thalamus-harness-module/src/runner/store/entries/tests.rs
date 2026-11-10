@@ -54,9 +54,8 @@ fn raw(mid: &str, bytes: usize) -> String {
     raw_text(mid, &"x".repeat(bytes))
 }
 fn raw_text(mid: &str, text: &str) -> String {
-    serde_json::json!({"info":{"id":mid,"sessionID":"native","role":"assistant",
-        "parentID":"parent","time":{"created":100,"completed":101},"finish":"stop"},
-        "parts":[{"id":format!("part_{mid}"),"type":"text","text":text}]})
+    serde_json::json!({"id":mid,"type":"assistant","time":{"created":100,"completed":101},
+        "finish":"stop","content":[{"type":"text","text":text}]})
     .to_string()
 }
 fn seed(store: &Store, count: usize) -> Vec<String> {
@@ -418,7 +417,7 @@ fn entry_tag_rendered_round_trips_for_the_writing_run() {
 #[test]
 fn first_seen_raw_bytes_and_timestamp_are_never_reencoded() {
     let (_, store) = fixture();
-    let original = " { \"parts\": [{\"text\":\"\\u0061 / ü\", \"type\":\"text\"}], \"info\": {\"role\":\"assistant\",\"id\":\"first\"} } \n";
+    let original = " { \"content\": [{\"text\":\"\\u0061 / ü\", \"type\":\"text\"}], \"type\":\"assistant\", \"id\":\"first\", \"time\": {\"created\":1} } \n";
     store
         .write("session", |tx| {
             tx.append_entries(
@@ -611,8 +610,8 @@ fn stores_175000_entries_beyond_single_value_limit_and_pages() {
             let size = match n % 100 { 0..=59 => 512, 60..=89 => 4096, 90..=98 => 32768, _ => 600_000 };
             // Include the completed-tool long tail, not just large uniform text rows.
             if n % 100 >= 90 {
-                serde_json::json!({"info":{"id":mid,"sessionID":"native","role":"assistant","parentID":"parent","providerID":"fake","modelID":"synthetic","finish":"tool-calls","time":{"created":1,"completed":2},"tokens":{"input":1,"output":1}},
-                    "parts":[{"id":format!("part_{mid}"),"type":"tool","callID":format!("call_{mid}"),"tool":"synthetic","state":{"status":"completed","input":{"path":"synthetic"},"output":synthetic_payload(size),"time":{"start":1,"end":2}}}]}).to_string()
+                serde_json::json!({"id":mid,"type":"assistant","model":{"providerID":"fake","id":"synthetic"},"finish":"tool-calls","time":{"created":1,"completed":2},"tokens":{"input":1,"output":1},
+                    "content":[{"type":"tool","id":format!("call_{mid}"),"name":"synthetic","time":{"created":1,"ran":1,"completed":2},"state":{"status":"completed","input":{"path":"synthetic"},"content":[{"type":"text","text":synthetic_payload(size)}]}}]}).to_string()
             } else { raw_text(mid, &synthetic_payload(size)) }
         }).collect();
         raw_bytes += rows.iter().map(String::len).sum::<usize>();
@@ -647,7 +646,7 @@ fn stores_175000_entries_beyond_single_value_limit_and_pages() {
             assert_eq!(page.entries[99].mid, "msg_170099");
             let tool: serde_json::Value = serde_json::from_str(&page.entries[99].raw).unwrap();
             assert_eq!(
-                tool["parts"][0]["state"]["output"],
+                tool["content"][0]["state"]["content"][0]["text"],
                 synthetic_payload(600_000)
             );
             let visits = take_visits();
@@ -693,9 +692,9 @@ fn synthetic_payload(size: usize) -> String {
 
 /// A raw assistant step reporting `input` uncached input tokens.
 fn step_raw(mid: &str, input: u64) -> String {
-    serde_json::json!({"info":{"id":mid,"role":"assistant","parentID":"parent","providerID":"p","modelID":"m",
-        "time":{"created":1,"completed":2},"finish":"stop","tokens":{"input":input,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}},
-        "parts":[{"id":format!("part_{mid}"),"type":"text","text":"t"}]})
+    serde_json::json!({"id":mid,"type":"assistant","model":{"providerID":"p","id":"m"},
+        "time":{"created":1,"completed":2},"finish":"stop","tokens":{"input":input,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+        "content":[{"type":"text","text":"t"}]})
     .to_string()
 }
 
@@ -766,6 +765,18 @@ fn forget_summaries(db: &SqliteStore) {
     .unwrap();
 }
 
+/// Record that session `session` is hosted by `harness`: a summary rebuilt from stored
+/// entries reads them by that host's codec. Only the harness is recorded.
+fn name_host(db: &SqliteStore, harness: &str) {
+    db.with_conn(|c| {
+        c.execute(
+            "INSERT INTO harness_runner_session(session_ref,record,updated_at) VALUES ('session',?1,0)",
+            [serde_json::json!({ "harness": harness }).to_string()],
+        )
+    })
+    .unwrap();
+}
+
 #[test]
 fn entries_stored_without_summaries_get_them_when_the_store_opens() {
     let (path, db) = database("entry-projection-open");
@@ -773,6 +784,7 @@ fn entries_stored_without_summaries_get_them_when_the_store_opens() {
     store
         .write("session", |tx| tx.create_lineage("lineage"))
         .unwrap();
+    name_host(&db, crate::opencode2::HARNESS);
     append_steps(&store, "lineage", &[("a", 3), ("b", 4)]);
     let expected = facts(&store, "lineage");
     forget_summaries(&db);
@@ -785,6 +797,7 @@ fn entries_stored_without_summaries_get_them_when_the_store_opens() {
 #[test]
 fn an_append_after_lost_summaries_rebuilds_them_first() {
     let (db, store) = fixture();
+    name_host(&db, crate::opencode2::HARNESS);
     append_steps(&store, "lineage", &[("a", 3), ("b", 4)]);
     forget_summaries(&db);
     append_steps(&store, "lineage", &[("c", 5)]);
@@ -795,13 +808,64 @@ fn an_append_after_lost_summaries_rebuilds_them_first() {
     );
 }
 
+/// A Pi step, as Pi's journal stores it, that reported `input` uncached input tokens.
+fn pi_step_raw(mid: &str, input: u64) -> String {
+    serde_json::json!({"type":"message","id":mid,"parentId":null,
+        "timestamp":"2026-01-01T00:00:00.000Z",
+        "message":{"role":"assistant","provider":"p","model":"m","stopReason":"stop",
+            "usage":{"input":input,"output":1,"cacheRead":0,"cacheWrite":0},
+            "content":[{"type":"text","text":"t"}],"timestamp":1}})
+    .to_string()
+}
+
+/// A summary rebuilt from a Pi session's stored entries reads each by Pi's own codec, so
+/// its steps and their tokens count again, as they did when the entries were stored.
+#[test]
+fn a_pi_sessions_lost_summaries_are_rebuilt_from_its_own_entries() {
+    let (db, store) = fixture();
+    name_host(&db, crate::pi_head::HARNESS);
+    let append = |steps: &[(&str, u64)]| {
+        store
+            .write("session", |tx| {
+                for (mid, tokens) in steps {
+                    let raw = pi_step_raw(mid, *tokens);
+                    tx.append_entries_as(
+                        crate::compaction::PI_SERIALIZER_PROFILE,
+                        "lineage",
+                        &[input(mid, &raw)],
+                        SourceCheckpoint::default(),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    };
+    append(&[("a", 3), ("b", 4)]);
+    let stored = facts(&store, "lineage");
+    assert_eq!(
+        (stored.usage.steps, stored.usage.input_tokens),
+        (2, Some(7))
+    );
+    forget_summaries(&db);
+    append(&[("c", 5)]);
+    let rebuilt = facts(&store, "lineage");
+    assert_eq!(
+        (
+            rebuilt.usage.steps,
+            rebuilt.usage.input_tokens,
+            rebuilt.final_assistant
+        ),
+        (3, Some(12), Some(3))
+    );
+}
+
 /// The stored descriptor record of `lineage`'s entry at `ordinal`, as JSON for comparison.
 fn record(store: &Store, lineage: &str, ordinal: u64) -> Option<serde_json::Value> {
     store
         .snapshot("session", |tx| {
             tx.described_entry(
                 crate::runner::store::entry_codec::for_profile(
-                    crate::compaction::SERIALIZER_PROFILE,
+                    crate::compaction::OPENCODE2_SERIALIZER_PROFILE,
                 )?,
                 lineage,
                 ordinal,

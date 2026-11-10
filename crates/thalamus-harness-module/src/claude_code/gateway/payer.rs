@@ -1,0 +1,176 @@
+//! The gateway's payer rows: one per request it forwarded to the provider, failures
+//! included, written once the provider's answer ends (`crate::payer`). A request the
+//! gateway holds or refuses never reaches the provider and gets none.
+//!
+//! The gateway hands each row to the runner as a `billing` report, the shape the auth
+//! plugins of the other hosts send, through the routing accessor it already reports
+//! routing's answers through. The runner writes it to the payer store from its own store,
+//! so a restart loses none. Its `provider_request_id` is Anthropic's `request-id`
+//! response header, which Claude Code stores on the reply's entry as `requestId`: the
+//! row's `step_ref` exactly, with no matching needed. Everything here runs after the
+//! response, on its own task; it never delays or fails the request it reports.
+use super::{
+    credential::Chosen,
+    stream::{Completed, Finish, Live, LiveFrame, ResponseOutcome},
+    GatewaySessions, HostedSession,
+};
+use crate::payer::report::names;
+use hyper::HeaderMap;
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+
+/// The provider the gateway sends to.
+const PROVIDER: &str = "anthropic";
+
+/// One forwarded request, from the provider's answer until its response ends.
+pub(super) struct Attempt {
+    sessions: Arc<dyn GatewaySessions>,
+    session_ref: String,
+    /// The report as far as it is known once the provider answered.
+    report: Value,
+    /// The provider's message id (`msg_…`), once the response named it.
+    message: Mutex<Option<String>>,
+    /// The row went to the runner.
+    sent: std::sync::atomic::AtomicBool,
+}
+
+/// The request `hosted` sent as `model` on the login `chosen` was answered with `status`
+/// and `headers`.
+pub(super) fn answered(
+    sessions: &Arc<dyn GatewaySessions>,
+    hosted: &HostedSession,
+    chosen: &Chosen,
+    model: &str,
+    status: u16,
+    headers: &HeaderMap,
+) -> Arc<Attempt> {
+    let request_id = headers
+        .get("request-id")
+        .and_then(|value| value.to_str().ok())
+        .filter(|id| !id.is_empty());
+    let mut report = json!({
+        names::KIND: names::BILLING,
+        names::ATTEMPT_ID: uuid::Uuid::new_v4().to_string(),
+        // Every request the gateway forwards is a main-thread request
+        // (`request::main_thread`): its reply is the session's next transcript entry.
+        names::REQUEST_KIND: names::PRIMARY,
+        names::CREDENTIAL_ID: chosen.lease.account.credential_id,
+        names::ACCOUNT_ID: chosen.lease.account.account_id,
+        names::PROVIDER: PROVIDER,
+        names::MODEL: model,
+        names::STATUS: status,
+        names::ATTEMPT: 1,
+    });
+    if let Some(request_id) = request_id {
+        report[names::PROVIDER_REQUEST_ID] = request_id.into();
+    }
+    // A plan on the chosen vault record states a subscription basis. OAuth or the
+    // credential's category alone cannot: an OAuth login may be a metered Console one.
+    if chosen.lease.account.plan_tier.is_some() {
+        report[names::CHARGE_BASIS] = "subscription_included".into();
+    }
+    Arc::new(Attempt {
+        sessions: sessions.clone(),
+        session_ref: hosted.session_ref.clone(),
+        report,
+        message: Mutex::default(),
+        sent: Default::default(),
+    })
+}
+
+impl Attempt {
+    fn message(&self, message: &str) {
+        let mut known = self.message.lock().unwrap_or_else(|p| p.into_inner());
+        if known.is_none() && !message.is_empty() {
+            *known = Some(message.to_owned());
+        }
+    }
+
+    /// The response ended with `outcome`: the row goes to the runner.
+    fn finished(&self, outcome: &ResponseOutcome) {
+        let answered = (200..300).contains(&outcome.status);
+        let ended = match (answered, outcome.complete) {
+            (true, true) => names::COMPLETED,
+            (true, false) => names::CUT,
+            (false, _) => names::FAILED,
+        };
+        self.send(ended);
+    }
+
+    /// The provider refused the request, and the gateway sends it again on a renewed
+    /// token: the refused request's row goes to the runner now.
+    pub(super) fn refused(&self) {
+        self.send(names::FAILED);
+    }
+
+    fn send(&self, ended: &str) {
+        if self.sent.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let mut report = self.report.clone();
+        report[names::OUTCOME] = ended.into();
+        if let Some(message) = self
+            .message
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            report[names::PROVIDER_RESPONSE_ID] = message.into();
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!(target: "payer", session = %self.session_ref,
+                "a forwarded request's payer row had no runtime to go out on");
+            return;
+        };
+        let (sessions, session_ref) = (self.sessions.clone(), self.session_ref.clone());
+        runtime.spawn(async move {
+            sessions
+                .route_account(&session_ref, json!({"op": "report", "report": report}))
+                .await;
+        });
+    }
+}
+
+/// A response Claude Code never got (the gateway refused the provider's answer, such as a
+/// compressed one it couldn't read): the request reached the provider, so its row goes
+/// out, as one that left no transcript entry.
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        self.send(names::FAILED);
+    }
+}
+
+/// `inner`, telling `attempt` how the response ended first.
+pub(super) fn on_finish(attempt: Option<Arc<Attempt>>, inner: Finish) -> Finish {
+    match attempt {
+        None => inner,
+        Some(attempt) => Box::new(move |outcome| {
+            attempt.finished(&outcome);
+            inner(outcome)
+        }),
+    }
+}
+
+/// `inner`, telling `attempt` the response's message id first.
+pub(super) fn on_completed(attempt: Option<Arc<Attempt>>, inner: Completed) -> Completed {
+    match attempt {
+        None => inner,
+        Some(attempt) => Box::new(move |message, blocks, usage| {
+            attempt.message(message);
+            inner(message, blocks, usage)
+        }),
+    }
+}
+
+/// `inner`, telling `attempt` the message id a streamed response starts with first.
+pub(super) fn on_live(attempt: Option<Arc<Attempt>>, inner: Live) -> Live {
+    match attempt {
+        None => inner,
+        Some(attempt) => Box::new(move |frame| {
+            if let LiveFrame::Started { message } = &frame {
+                attempt.message(message);
+            }
+            inner(frame)
+        }),
+    }
+}

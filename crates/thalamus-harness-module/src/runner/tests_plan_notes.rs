@@ -4,7 +4,7 @@
 //! history rewrite by itself. And a runner that doesn't declare `plan_notes` refuses its
 //! policy and note.
 use super::*;
-use crate::runner::plan_notes::{First, PENDING_CEILING_MS};
+use crate::runner::plan_notes::{First, RunStart, PENDING_CEILING_MS};
 use std::sync::atomic::Ordering;
 
 /// A session admitted with the worker plan whose first run has ended.
@@ -121,7 +121,7 @@ async fn a_first_request_rewriting_the_first_message_applies_the_change() {
     deferred(&f, 1).await;
     assert!(!f
         .runner
-        .reconcile_on_first_change(&reference, &first("m1"))
+        .reconcile_on_first_change(&reference, &first("m1"), RunStart::Runner)
         .await
         .unwrap());
     assert!(
@@ -130,7 +130,7 @@ async fn a_first_request_rewriting_the_first_message_applies_the_change() {
     );
     assert!(f
         .runner
-        .reconcile_on_first_change(&reference, &first("m9"))
+        .reconcile_on_first_change(&reference, &first("m9"), RunStart::Runner)
         .await
         .unwrap());
     assert!(boundary(&f, &reference).await, "the change didn't apply");

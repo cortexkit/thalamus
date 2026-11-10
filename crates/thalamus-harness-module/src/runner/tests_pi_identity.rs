@@ -36,6 +36,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "run_tool_calls",
         "notices",
         "message_marks",
+        "notice_with_speaks_for",
         "notice_keep",
         "tag_read",
         "head_selection",
@@ -125,6 +126,7 @@ async fn pi_runner_registers_only_the_refusing_head_host() {
         no_tools: false,
         submit: None,
         agent: None,
+        host_text_rules: None,
     };
     let refused = runner.hosts["pi"]
         .launch("key", &launch, None)

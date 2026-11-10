@@ -35,6 +35,7 @@ mod head_selection;
 pub(crate) mod held_ends;
 mod history;
 pub mod host;
+mod host_parts;
 mod io_phase;
 mod lifecycle;
 mod lineage;
@@ -56,6 +57,8 @@ mod run_params;
 mod send;
 mod session_change;
 mod session_lock;
+pub mod signed_floor;
+mod steer_rows;
 mod step_events;
 mod step_transform;
 pub(crate) mod steps;
@@ -87,6 +90,8 @@ mod tests_dispatch_size;
 #[cfg(test)]
 mod tests_fill_reading;
 #[cfg(test)]
+mod tests_head_tools;
+#[cfg(test)]
 mod tests_message_marks;
 #[cfg(test)]
 mod tests_notices;
@@ -110,6 +115,7 @@ mod user_commands;
 mod window;
 mod window_ingest;
 
+pub(crate) use dispatched_calls::DispatchMark;
 pub(crate) use lineage::{Undo, UndoWitness};
 pub(crate) use retention::{backfill_removals, replay_removal};
 pub use subscribe::Subscription;
@@ -366,6 +372,11 @@ pub const GROUPS_PI: &[&str] = &[
     // A send may say whose words it carries (`speaks_for`) or that it is the module's own
     // automatic message (`notice`); the marks are kept with the send's record.
     groups::MESSAGE_MARKS,
+    // A send may carry both marks at once, an agent's words relayed as an automatic
+    // message, and name the agent (`speaks_for.name`); the name is kept with the mark and
+    // served wherever the mark is, and a compaction provider that declares
+    // `compaction-entry-speaks-for/v1` gets the mark on the message's entry.
+    groups::NOTICE_WITH_SPEAKS_FOR,
     // The scope owner may mark its notice as carrying the person's own words (`keep`),
     // kept with the send's marks and served beside `notice`, and on the compaction entry,
     // so a compaction provider never drops it on its own.
@@ -419,6 +430,37 @@ pub const GROUPS_PI: &[&str] = &[
 /// before llm-runner 0.8.29 can't decode. A build that ships with it on may roll back only
 /// to a build that decodes the name (llm-runner 0.8.29 or later).
 pub(crate) const TURN_SYSTEM_CLEARED: bool = true;
+
+/// Whether reads mark the parts of a user message that the host wrote, not the person
+/// (llm-runner 0.8.33's host facts, `runner::host_parts`): a session.read with display
+/// facts lists them as `host_parts`, a display row marks them `host` (with `host_code` for
+/// a known marker), and a `tag_read` answer resolving to one says `host`. Marked are only
+/// the parts the runner knows the host wrote: Claude Code's interrupt markers and image
+/// notes, and on OpenCode 2 a tag that resolves into a native `synthetic` message.
+///
+/// On, because every reader that quotes or draws a user's words applies the facts, as the
+/// contract's readers-first rule requires: the phone and desktop apps, Occipital, core's
+/// verified words and Magic Context. Off, no read, display row, `tag_read` answer or live
+/// frame carries a host fact, and every reply is byte for byte what it was before the facts
+/// existed. The facts are computed at each read and never stored, so turning it on or off
+/// needs no migration and leaves nothing a rollback build can't read.
+pub(crate) const HOST_PARTS: bool = true;
+
+/// The environment variable that turns [`HOST_PARTS`] on in a test build (one compiled
+/// with the `test-support` feature), for tests that run the module as its own process,
+/// where no test code can set the switch. Set to `1` to turn it on. A shipped build never reads it.
+#[cfg(feature = "test-support")]
+pub(crate) const HOST_PARTS_TEST_ENV: &str = "THALAMUS_TEST_HOST_PARTS";
+
+/// [`HOST_PARTS`] as a new runner applies it: the constant, or on in a test build whose
+/// environment sets [`HOST_PARTS_TEST_ENV`] to `1`.
+fn host_parts_switch() -> bool {
+    #[cfg(feature = "test-support")]
+    if std::env::var_os(HOST_PARTS_TEST_ENV).is_some_and(|value| value == "1") {
+        return true;
+    }
+    HOST_PARTS
+}
 
 /// The delivery list mode OpenCode 2 and Pi turn notes land as: `turn_system_cleared`
 /// when `cleared` (the switch [`TURN_SYSTEM_CLEARED`]), `turn_system` otherwise.
@@ -581,6 +623,11 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // A send may say whose words it carries (`speaks_for`) or that it is the module's own
     // automatic message (`notice`); the marks are kept with the send's record.
     groups::MESSAGE_MARKS,
+    // A send may carry both marks at once, an agent's words relayed as an automatic
+    // message, and name the agent (`speaks_for.name`); the name is kept with the mark and
+    // served wherever the mark is, and a compaction provider that declares
+    // `compaction-entry-speaks-for/v1` gets the mark on the message's entry.
+    groups::NOTICE_WITH_SPEAKS_FOR,
     // The scope owner may mark its notice as carrying the person's own words (`keep`),
     // kept with the send's marks and served beside `notice`, and on the compaction entry,
     // so a compaction provider never drops it on its own.
@@ -1626,6 +1673,13 @@ pub struct Runner {
     /// [`TURN_SYSTEM_CLEARED`] as this runner applies it: the constant, unless a unit test
     /// set it otherwise (`Runner::set_turn_system_cleared`).
     turn_system_cleared: std::sync::atomic::AtomicBool,
+    /// [`HOST_PARTS`] as this runner applies it ([`host_parts_switch`]), unless a unit
+    /// test set it otherwise (`Runner::set_host_parts`).
+    host_parts: std::sync::atomic::AtomicBool,
+    /// The parts each session's signed floor leaves out of a request rendered without a
+    /// compaction view, kept while nothing they were read from can change
+    /// ([`signed_floor::FloorDrops`]).
+    floor_drops: signed_floor::FloorDrops,
     /// How many times compaction read a session's transcript from its host, for tests
     /// that check a path doesn't read it.
     #[cfg(test)]
@@ -1896,6 +1950,8 @@ impl Runner {
             history_read_retries: std::sync::atomic::AtomicU64::new(0),
             history_changing_refusals: std::sync::atomic::AtomicU64::new(0),
             turn_system_cleared: std::sync::atomic::AtomicBool::new(TURN_SYSTEM_CLEARED),
+            host_parts: std::sync::atomic::AtomicBool::new(host_parts_switch()),
+            floor_drops: Default::default(),
             #[cfg(test)]
             transcript_reads: std::sync::atomic::AtomicU64::new(0),
         }))
@@ -1913,6 +1969,19 @@ impl Runner {
     #[cfg(test)]
     pub(crate) fn set_turn_system_cleared(&self, on: bool) {
         self.turn_system_cleared
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether this runner's reads carry host facts ([`HOST_PARTS`]).
+    pub(crate) fn host_parts_on(&self) -> bool {
+        self.host_parts.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Turns [`HOST_PARTS`] on or off for this runner alone, so one test build can check
+    /// both settings.
+    #[cfg(test)]
+    pub(crate) fn set_host_parts(&self, on: bool) {
+        self.host_parts
             .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 

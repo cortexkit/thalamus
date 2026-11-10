@@ -424,21 +424,9 @@ pub(super) fn has_media_refs(message: &Value) -> bool {
     fn items(value: &Value) -> &[Value] {
         value.as_array().map_or(&[], Vec::as_slice)
     }
-    message["parts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|part| {
-            (part["type"] == "file" && part["url"]["type"] == "media_ref")
-                || (part["type"] == "tool"
-                    && part["state"]["attachments"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|file| file["url"]["type"] == "media_ref"))
-        })
-        // An OpenCode 2 row keeps media in a user row's files and in tool result blocks.
-        || items(&message["files"]).iter().any(opencode2_ref)
+    // An OpenCode 2 row keeps media in a user row's files and in tool result blocks; it is
+    // the only host whose sessions declare `media_refs`.
+    items(&message["files"]).iter().any(opencode2_ref)
         || items(&message["content"]).iter().any(|item| {
             item["type"] == "tool" && items(&item["state"]["content"]).iter().any(opencode2_ref)
         })
@@ -577,9 +565,11 @@ fn inline_opencode2(message: &Value) -> Option<Value> {
 }
 
 /// [`inline`] for a Claude Code message, a Messages API body: each image or document block
-/// carrying its bytes, among the message's blocks or in a tool result's, becomes a text
-/// block holding its marker, in its place. A block naming its file by URL stays as stored,
-/// as does every other block.
+/// carrying its bytes among the message's blocks becomes a text block holding its marker,
+/// in its place. A tool result holding such a block becomes the one text block a text-only
+/// result is stored as: its text blocks and its media blocks' markers, in stored order,
+/// joined, as OpenCode 2's tool results are ([`inline_opencode2`]). A block naming its file
+/// by URL stays as stored, as does every other block.
 fn inline_anthropic(message: &Value) -> Option<Value> {
     fn marker(block: &Value) -> Option<String> {
         if !matches!(block["type"].as_str(), Some("image" | "document"))
@@ -606,9 +596,27 @@ fn inline_anthropic(message: &Value) -> Option<Value> {
                 *block = json!({"type": "text", "text": text});
                 changed = true;
             } else if block["type"] == "tool_result" {
-                if let Some(nested) = block.get_mut("content").and_then(Value::as_array_mut) {
-                    changed |= replace(nested);
+                let Some(nested) = block["content"].as_array() else {
+                    continue;
+                };
+                let markers: Vec<Option<String>> = nested.iter().map(marker).collect();
+                if markers.iter().all(Option::is_none) {
+                    continue;
                 }
+                let texts: Vec<String> = nested
+                    .iter()
+                    .zip(markers)
+                    .filter_map(|(block, marker)| {
+                        marker.or_else(|| {
+                            (block["type"] == "text")
+                                .then(|| block["text"].as_str().map(str::to_owned))
+                                .flatten()
+                        })
+                    })
+                    .collect();
+                block["content"] =
+                    json!([{"type": "text", "text": wire::join_tool_result(&texts)}]);
+                changed = true;
             }
         }
         changed

@@ -80,6 +80,20 @@ pub fn interrupt_line(request: &str) -> String {
         .to_string()
 }
 
+/// The stdin line running `command`, one of Claude Code's own commands (a line starting
+/// with `/`), under `uuid`. Written as it is: only the host ever writes a command, and a
+/// person's text goes through [`prompt_line`], which keeps it from being taken for one.
+pub fn command_line(uuid: &str, command: &str) -> String {
+    json!({
+        "type": "user",
+        "message": {"role": "user", "content": command},
+        "parent_tool_use_id": null,
+        "session_id": "",
+        "uuid": uuid,
+    })
+    .to_string()
+}
+
 /// How far Claude Code got with a prompt (`command_lifecycle.state`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Progress {
@@ -156,12 +170,30 @@ pub fn ending(result: &Value) -> TurnEnding {
     if let Some(error) = api_error(result, &message) {
         return TurnEnding::Failed(Box::new(error));
     }
+    if reason == BLOCKING_LIMIT {
+        let mut error = cortexkit_role_llm_runner::run::RunError::new(
+            "permanent",
+            message,
+            cortexkit_role_llm_runner::errors::provider_codes::CONTEXT_OVERFLOW,
+        );
+        error.provider_detail_code = Some(BLOCKING_LIMIT.to_owned());
+        return TurnEnding::Failed(Box::new(error));
+    }
     TurnEnding::Failed(Box::new(cortexkit_role_llm_runner::run::RunError::new(
         "provider",
         message,
         if code.is_empty() { "error" } else { code },
     )))
 }
+
+/// The `terminal_reason` Claude Code 2.1.318 ends a turn with when its own context guard
+/// refuses the next request without sending it, the context it counts from its last
+/// response's usage being over the model's window: it writes a `<synthetic>` answer
+/// "Prompt is too long", as
+/// `real_claude_code_ends_a_run_its_context_guard_refuses_as_context_overflow` shows on
+/// the real binary. Like a provider's own `prompt_too_long`, it is the contract's context
+/// overflow.
+const BLOCKING_LIMIT: &str = "blocking_limit";
 
 /// The run error of a turn that ended on an API error, read from the structured fields
 /// Claude Code puts on its `result` (never from the message text): the HTTP status
@@ -354,6 +386,28 @@ mod tests {
             long.provider_detail_code.as_deref(),
             Some("prompt_too_long")
         );
+        // Claude Code's own context guard refused the request unsent: also the context
+        // overflow, whatever subtype the result carries.
+        for subtype in ["success", "error_during_execution"] {
+            let mut guarded = json!({"type": "result", "subtype": subtype, "is_error": true,
+                "terminal_reason": "blocking_limit", "result": "Prompt is too long"});
+            if subtype != "success" {
+                guarded.as_object_mut().unwrap().remove("is_error");
+            }
+            let TurnEnding::Failed(error) = ending(&guarded) else {
+                panic!("a failed turn");
+            };
+            assert_eq!(
+                (error.class.as_str(), error.provider_code.as_str()),
+                ("permanent", "context_overflow")
+            );
+            assert_eq!(
+                error.provider_detail_code.as_deref(),
+                Some("blocking_limit")
+            );
+            assert_eq!(error.message, "Prompt is too long");
+            assert_eq!(error.status, None);
+        }
         // Claude Code's typed kind, or else the server's own code, is the finer detail.
         let spent = failed(
             json!({"api_error_status": 429, "api_error": "usage_limit_reached",

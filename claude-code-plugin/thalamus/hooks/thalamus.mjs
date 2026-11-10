@@ -45,6 +45,30 @@ const KEPT_ATTACHMENTS = new Set(["queued_command"]);
 // The reason a compaction is refused with, which Claude Code logs.
 const NOT_COMPACTED = "thalamus: this session's compaction belongs to the runner";
 
+// A compaction marker as the module writes it after `/compact`, one line:
+// `<thalamus-marker id="<id>" checkpoint="<n>"/>`. The id is the module's (a UUID), and the
+// checkpoint the highest part number before the marker's cut.
+const MARKER = /^<thalamus-marker id="[A-Za-z0-9._:-]+" checkpoint="[0-9]+"\/>$/;
+
+// What `session.compact` answers. Only the module writes a `/compact` line Claude Code
+// takes as its command: a person's is escaped and reaches the model as text. The module's
+// line carries one marker, which Claude Code hands over as `instructions`. The marker is
+// stored as the compaction's only message: no model call, no message of the history kept
+// (the one answer a `--resume` reads back as it was), and the `toolUses` list Claude Code
+// requires on every message. Anything else is refused, so Claude Code's own compaction,
+// which would ask the model for a summary, never runs.
+export function compact(e) {
+  try {
+    const instructions = e?.instructions;
+    if (typeof instructions === "string" && MARKER.test(instructions)) {
+      return { messages: [{ role: "user", text: instructions, toolUses: [] }] };
+    }
+  } catch {
+    // An input this hook can't read is refused below.
+  }
+  return { skip: NOT_COMPACTED };
+}
+
 // What `prompt.attachment` answers: the attachment's text when it is kept, `null` to leave
 // it out of the request.
 export async function attachment(e, next) {
@@ -160,12 +184,10 @@ export function register(on) {
 
   on("attribution.text", () => ({ text: "" }));
 
-  // Compaction. Claude Code runs a hosted session with compaction switched off
-  // (DISABLE_COMPACT=1), so this hook does not fire today. Were a compaction to start
-  // anyway, it is refused: Claude Code's own would ask the model for a summary of the
-  // session, and a hosted session is compacted only by the runner. The runner's compaction
-  // (answering `/compact` with the runner's marker text and no model call) goes here.
-  on("session.compact", () => ({ skip: NOT_COMPACTED }));
+  // Compaction. Claude Code never compacts a hosted session by itself
+  // (DISABLE_AUTO_COMPACT=1), so this hook fires only for a `/compact` line: the module's
+  // marker, stored as `compact` says, and anything else refused.
+  on("session.compact", ($, e) => compact(e));
 
   // The run's model and effort (see `selected` above).
   on("session.append", async ($, e, next) => {

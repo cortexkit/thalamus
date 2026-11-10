@@ -225,7 +225,7 @@ async fn a_repeated_call_key_runs_once_and_is_answered_its_stored_result() {
     let mut again = again.into_body();
     read_until(&mut again, |text| text.contains("notifications/progress")).await;
     // The process exits and is started again with `--resume` while the call runs.
-    served.server.revoke(&hosted.session);
+    served.server.revoke(&hosted.session, &first);
     let resumed = served
         .server
         .admit(&hosted.session, hosted.tools(&hosted.lane, &keys));
@@ -362,8 +362,9 @@ async fn a_call_without_a_key_or_whose_result_is_stored_is_refused_unrun() {
 /// A call that the run's last allowed step (`stop_when.max_steps`) makes is refused unrun
 /// with the fixed text the model reads, and nothing is recorded, though nothing of the
 /// step is stored yet: its step comes from the session's own numbering of the run's
-/// responses ([`CallKeys::step_of`]). A call of an earlier step runs, and so does one of
-/// a response the session never numbered.
+/// responses ([`CallKeys::step_of`]). The session's keys are told of the refusal, with the
+/// answer the model reads. A call of an earlier step runs, and so does one of a response
+/// the session never numbered.
 #[tokio::test]
 async fn a_call_of_the_runs_last_allowed_step_is_refused_unrun() {
     use crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT;
@@ -402,6 +403,13 @@ async fn a_call_of_the_runs_last_allowed_step_is_refused_unrun() {
     assert_eq!(hosted.runs("bash"), 0, "the last step's call ran");
     assert_eq!(hosted.record("msg_last/toolu_last"), None);
     assert_eq!(
+        *keys.refused.lock().unwrap(),
+        [(
+            "msg_last/toolu_last".to_owned(),
+            reply::refusal(NOT_EXECUTED_AT_STEP_LIMIT)["content"].clone()
+        )]
+    );
+    assert_eq!(
         answer_of(
             url.clone(),
             token.clone(),
@@ -418,6 +426,11 @@ async fn a_call_of_the_runs_last_allowed_step_is_refused_unrun() {
     assert_eq!(
         hosted.sent_keys("bash"),
         ["msg_first/toolu_first", "msg_unseen/toolu_unseen"]
+    );
+    assert_eq!(
+        keys.refused.lock().unwrap().len(),
+        1,
+        "a call that ran was refused"
     );
 }
 

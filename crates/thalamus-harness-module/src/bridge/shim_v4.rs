@@ -267,20 +267,10 @@ pub struct BatchAck {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reopen: bool,
     pub assigned: Vec<Assigned>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub acknowledged_proofs: Vec<ProofAck>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub acknowledged_withdrawals: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cut_ready: Option<bool>,
-}
-#[derive(Debug, Serialize)]
-pub struct ProofAck {
-    pub id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub entry: Option<Assigned>,
 }
 impl From<Vec<Assigned>> for BatchAck {
     fn from(assigned: Vec<Assigned>) -> Self {
@@ -317,14 +307,6 @@ pub struct Step {
     pub included_through_mid: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cut_declined: bool,
-    #[serde(default)]
-    pub staged: Vec<String>,
-    #[serde(default)]
-    pub landings: Vec<AppliedLanding>,
-    #[serde(default)]
-    pub steers: Vec<String>,
-    #[serde(default)]
-    pub withdrawn: Vec<String>,
     #[serde(default)]
     pub live: Option<Value>,
     #[serde(default)]
@@ -404,16 +386,6 @@ pub struct PermissionDecisionFacts {
     pub reason_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_source: Option<String>,
-}
-#[derive(Debug, Deserialize, Serialize)]
-pub struct AppliedLanding {
-    pub id: String,
-    pub slot: String,
-    pub mid: String,
-    pub part: u32,
-    pub call_key: String,
-    pub rendered_sha256: String,
-    pub tag: Option<u64>,
 }
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Refusal {
@@ -739,11 +711,11 @@ impl Transport {
                     serde_json::from_reader(std::io::BufReader::new(&mut upload.file))
                         .map_err(|_| "invalid_message")?;
             }
-            // The message names its own id: an OpenCode message as `info.id`, a Pi
-            // journal entry as its top-level `id`. Ingest then decodes it with the
-            // session's own codec, which checks the id against the harness's shape.
-            let named = message["message"]["info"]["id"] == message["mid"]
-                || message["message"]["id"] == message["mid"];
+            // The message names its own id at its top level, as the entries of Pi, the
+            // only host whose batches come through this bridge, do. Ingest then decodes
+            // it with the session's own codec, which checks the id against the
+            // harness's shape.
+            let named = message["message"]["id"] == message["mid"];
             if !valid_id(&message["mid"]) || !named {
                 return Err("invalid_message");
             }
@@ -1189,7 +1161,7 @@ mod tests {
     #[tokio::test]
     async fn chunk_corruption_is_refused() {
         let (transport, fake) = fixture();
-        let raw = br#"{"info":{"id":"m"},"parts":[]}"#;
+        let raw = br#"{"id":"m","content":[]}"#;
         let hash = format!("{:x}", Sha256::digest(raw));
         let id = uuid::Uuid::new_v4().to_string();
         let mut corrupt = raw.to_vec();
@@ -1206,7 +1178,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn chunk_and_batch_refuse_store_busy_when_staging_stays_held_and_write_nothing() {
         let (transport, fake) = fixture();
-        let raw = br#"{"info":{"id":"m"},"parts":[]}"#;
+        let raw = br#"{"id":"m","content":[]}"#;
         let hash = format!("{:x}", Sha256::digest(raw));
         let id = uuid::Uuid::new_v4().to_string();
         // Another request holds the staging map for longer than the bridge waits.
@@ -1263,9 +1235,8 @@ mod tests {
     #[tokio::test]
     async fn dropped_ack_replays_without_duplicate_ordinals() {
         let (transport, fake) = fixture();
-        let value = batch(
-            json!([{"mid":"m","digest":"d","tags":[],"message":{"info":{"id":"m"},"parts":[]}}]),
-        );
+        let value =
+            batch(json!([{"mid":"m","digest":"d","tags":[],"message":{"id":"m","content":[]}}]));
         let first = transport.request("s", BATCH, value.clone()).await.unwrap();
         let retry = transport.request("s", BATCH, value).await.unwrap();
         assert_eq!(first, retry);
@@ -1331,7 +1302,7 @@ mod tests {
     async fn tool_output_of_200_mib_arrives_intact_through_chunks() {
         let (transport, fake) = fixture();
         let id = uuid::Uuid::new_v4().to_string();
-        let prefix = br#"{"info":{"id":"m"},"parts":[{"type":"tool","state":{"output":""#;
+        let prefix = br#"{"id":"m","content":[{"type":"tool","state":{"output":""#;
         let suffix = br#""}}]}"#;
         let body = vec![b'x'; 512 * 1024];
         let mut digest = Sha256::new();
@@ -1365,7 +1336,9 @@ mod tests {
             .unwrap();
         transport.request("s", BATCH, request).await.unwrap();
         let rows = fake.rows.lock().unwrap();
-        let output = rows["m"].1["parts"][0]["state"]["output"].as_str().unwrap();
+        let output = rows["m"].1["content"][0]["state"]["output"]
+            .as_str()
+            .unwrap();
         assert_eq!(output.len(), 200 * 1024 * 1024);
         assert!(output.bytes().all(|b| b == b'x'));
         assert_eq!(rows.len(), 1);
@@ -1392,8 +1365,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let message =
-            json!([{"mid":"m","digest":"d","tags":[],"message":{"info":{"id":"m"},"parts":[]}}]);
+        let message = json!([{"mid":"m","digest":"d","tags":[],"message":{"id":"m","content":[]}}]);
         let mut request = batch(message.clone());
         request["steps"] = json!([]);
         request["steps_upload_id"] = json!(id);
@@ -1473,7 +1445,7 @@ mod step_facts_compatibility_tests {
         // must not change either the empty step or a previously serialized usage report.
         assert_eq!(
             serde_json::to_string(&Step::default()).unwrap(),
-            r#"{"included_through_mid":null,"staged":[],"landings":[],"steers":[],"withdrawn":[],"live":null,"passed":[]}"#
+            r#"{"included_through_mid":null,"live":null,"passed":[]}"#
         );
         let facts = StepFacts {
             mid: "message-1".into(),

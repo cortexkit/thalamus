@@ -29,7 +29,7 @@ fn opencode2_tools(message: &Value) -> impl Iterator<Item = &Value> {
 /// Whether `message` is a Pi journal entry: an id and type at the top level, and the
 /// RFC 3339 `timestamp` Pi writes on every entry (an OpenCode 2 row has `time` instead).
 pub(crate) fn is_pi_entry(message: &Value) -> bool {
-    message.get("info").is_none() && message["type"].is_string() && message["timestamp"].is_string()
+    message["type"].is_string() && message["timestamp"].is_string()
 }
 
 /// A Pi assistant entry's tool calls (its `toolCall` content blocks), in the order the
@@ -196,6 +196,18 @@ impl CallKeys {
         self.served(index, mid, own, || imported)
     }
 
+    /// The served key of Claude Code call `id` in the answer whose provider message id is
+    /// `mid`: this module's own key, `<mid>/<id>`, or, for a call a moved session's previous
+    /// runner held, the key that runner gave it, with that runner as its carrier.
+    pub(crate) fn claude_code(
+        &self,
+        index: Index<'_>,
+        mid: &str,
+        id: &str,
+    ) -> rusqlite::Result<Keyed> {
+        self.derived(index, mid, format!("{mid}/{id}"))
+    }
+
     fn served(
         &self,
         index: Index<'_>,
@@ -262,14 +274,8 @@ impl CallKeys {
                 })
                 .collect();
         }
-        Ok(message["parts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|part| part["type"] == "tool")
-            .filter_map(|part| part["callID"].as_str().map(|id| (part, id)))
-            .map(|(part, id)| (id.to_owned(), key(part).map(|key| Keyed::own(key.into()))))
-            .collect())
+        // No other host's message keeps its calls in a form read here.
+        Ok(Vec::new())
     }
 }
 
@@ -296,17 +302,6 @@ pub(crate) fn dispatch_of(
     Ok(None)
 }
 
-/// Pending arguments are not prepared yet. Once OpenCode hands the durable part
-/// to execution, its id names that call independently of a reused model callID.
-pub(super) fn key(part: &Value) -> Option<&str> {
-    matches!(
-        part["state"]["status"].as_str(),
-        Some("running" | "completed" | "error")
-    )
-    .then(|| part["id"].as_str().filter(|key| !key.is_empty()))
-    .flatten()
-}
-
 pub(super) fn attribution_for_entry(
     tx: &store::Tx<'_>,
     keys: &CallKeys,
@@ -319,18 +314,20 @@ pub(super) fn attribution_for_entry(
             .as_array()
             .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"))
     {
-        return Ok(message["content"]
+        return message["content"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|block| block["type"] == "tool_use")
             .filter_map(|block| block["id"].as_str())
             .map(|id| {
+                let keyed = keys.claude_code(&index_of(tx), mid, id)?;
                 let mut call = ToolCallAttribution::new(id);
-                call.call_key = Some(format!("{mid}/{id}"));
-                call
+                call.call_key = Some(keyed.key);
+                call.call_carrier = keyed.carrier;
+                Ok(call)
             })
-            .collect());
+            .collect();
     }
     attribution(tx, keys, message)
 }
@@ -381,24 +378,8 @@ pub(super) fn attribution(
             })
             .collect();
     }
-    message["parts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|part| part["type"] == "tool")
-        .filter_map(|part| part["callID"].as_str().map(|id| (part, id)))
-        .map(|(part, id)| {
-            let mut call = ToolCallAttribution::new(id);
-            if let Some(key) = key(part) {
-                call.call_key = Some(key.into());
-                if let Some((module, _)) = tx.call_dispatch(key)? {
-                    call.dispatched_to = Some(module);
-                    call.indeterminate = part["state"]["status"] == "running";
-                }
-            }
-            Ok(call)
-        })
-        .collect()
+    // No other host's message keeps its calls in a form read here.
+    Ok(Vec::new())
 }
 
 pub(super) fn display(
@@ -433,6 +414,9 @@ pub(super) fn display(
             if let Some(why) = super::read::opencode2_unanswered(item) {
                 call.unanswered = Some(why.to_owned());
             }
+            // The call's times are the ones its tool time on `session.read` carries: those
+            // OpenCode stored on the item, each absent when OpenCode recorded none.
+            (call.started_at, call.finished_at) = super::read::opencode2_tool_times(item);
             call.schema_pin = match &keyed {
                 Some(keyed) => dispatch_of(tx, keyed, &id, false)?.map(|(_, pin)| pin),
                 None => None,
@@ -442,24 +426,6 @@ pub(super) fn display(
         }
         return Ok(());
     }
-    let parts = message["parts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|part| part["type"] == "tool");
-    let shown = row.parts.iter_mut().filter_map(|part| match part {
-        cortexkit_role_llm_runner::display::DisplayPart::ToolCall(call) => Some(call),
-        _ => None,
-    });
-    for (part, call) in parts.zip(shown) {
-        call.call_key = key(part).map(str::to_owned);
-        call.schema_pin = call
-            .call_key
-            .as_deref()
-            .map(|key| tx.call_dispatch(key))
-            .transpose()?
-            .flatten()
-            .map(|(_, pin)| pin);
-    }
+    // No other host's message keeps its calls in a form read here.
     Ok(())
 }

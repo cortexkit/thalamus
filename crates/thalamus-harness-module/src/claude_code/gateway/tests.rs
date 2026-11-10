@@ -99,6 +99,16 @@ struct Sessions {
     answered: Mutex<Vec<(String, u16, Option<f64>)>>,
     /// Whether the session's process was started offering the model no tool.
     offers_none: std::sync::atomic::AtomicBool,
+    /// What the session's requests are rendered from; `None` sends them as written.
+    rendering: Mutex<Option<Rendering>>,
+    /// The compaction step's answer on a session that compacts; `None` for one that
+    /// doesn't.
+    step: Mutex<Option<Result<crate::neutral::plan::HostPlan, String>>>,
+    /// What the session's history knows, by message hash: an identical message repeated
+    /// is known once for each time it stands in the history, in order.
+    known: Mutex<HashMap<String, Vec<KnownMessage>>>,
+    /// Every compaction step the gateway refused itself: its code and why.
+    refused_steps: Mutex<Vec<(String, String)>>,
 }
 
 impl Sessions {
@@ -109,6 +119,26 @@ impl Sessions {
             .iter()
             .filter(|(_, call)| call["op"] == op)
             .map(|(_, call)| call.clone())
+            .collect()
+    }
+
+    /// The reports routing hears. The gateway's billing reports travel the same accessor,
+    /// but the runner takes each one before routing could see it
+    /// (`Runner::take_billing_report`), so they are left out.
+    fn routing_reports(&self) -> Vec<Value> {
+        self.calls("report")
+            .into_iter()
+            .filter(|call| call["report"]["kind"] != "billing")
+            .collect()
+    }
+
+    /// The billing report of each request the gateway forwarded to the provider, in the
+    /// order the reports came.
+    fn billing_reports(&self) -> Vec<Value> {
+        self.calls("report")
+            .into_iter()
+            .filter(|call| call["report"]["kind"] == "billing")
+            .map(|call| call["report"].clone())
             .collect()
     }
 
@@ -181,6 +211,51 @@ impl GatewaySessions for Sessions {
             .lock()
             .unwrap()
             .push((session_ref.to_owned(), status, retry_after_secs));
+    }
+
+    async fn render_plan(&self, _session_ref: &str, _request: &MainRequest<'_>) -> RenderPlan {
+        match self.rendering.lock().unwrap().clone() {
+            Some(rendering) => RenderPlan::Render(rendering),
+            None => RenderPlan::AsWritten,
+        }
+    }
+
+    async fn compacts(&self, _session_ref: &str) -> bool {
+        self.step.lock().unwrap().is_some()
+    }
+
+    async fn known_messages(
+        &self,
+        _session_ref: &str,
+        hashes: &[String],
+    ) -> Result<Vec<Option<KnownMessage>>, String> {
+        let known = self.known.lock().unwrap();
+        Ok(hashes
+            .iter()
+            .enumerate()
+            .map(|(at, hash)| {
+                let repeat = hashes[..at]
+                    .iter()
+                    .filter(|earlier| *earlier == hash)
+                    .count();
+                known.get(hash).and_then(|known| known.get(repeat)).cloned()
+            })
+            .collect())
+    }
+
+    async fn compaction_step(
+        &self,
+        _session_ref: &str,
+        _at_ms: u64,
+    ) -> Result<Option<crate::neutral::plan::HostPlan>, String> {
+        self.step.lock().unwrap().clone().transpose()
+    }
+
+    async fn compaction_refused(&self, _session_ref: &str, code: &str, why: &str) {
+        self.refused_steps
+            .lock()
+            .unwrap()
+            .push((code.to_owned(), why.to_owned()));
     }
 }
 
@@ -469,6 +544,10 @@ struct Rig {
 }
 
 async fn rig() -> Rig {
+    rig_with_vault(FakeVault::new()).await
+}
+
+async fn rig_with_vault(vault: FakeVault) -> Rig {
     let provider = provider().await;
     let sessions = Arc::new(Sessions::default());
     let secret = LaunchSecret::generate();
@@ -477,10 +556,12 @@ async fn rig() -> Rig {
         HostedSession {
             session_ref: SESSION_REF.to_owned(),
             launch_secret: secret.clone(),
+            image_notes: None,
+            continuations_out: false,
         },
     );
     sessions.answer([chosen("acct-1", ONE)]);
-    let vault = Arc::new(FakeVault::new());
+    let vault = Arc::new(vault);
     let gateway = Gateway::start(GatewayConfig {
         upstream: Upstream::plain_http(&provider.authority).unwrap(),
         sessions: sessions.clone(),
@@ -657,7 +738,7 @@ async fn captured_requests_reach_the_provider_renamed_and_otherwise_unchanged() 
                "hold_wait_max_s": credential::HOLD_WAIT_MAX.as_secs()})
     );
     let reports = eventually(|| {
-        let reports = rig.sessions.calls("report");
+        let reports = rig.sessions.routing_reports();
         (reports.len() == requests.len()).then_some(reports)
     })
     .await;
@@ -674,6 +755,37 @@ async fn captured_requests_reach_the_provider_renamed_and_otherwise_unchanged() 
     sequences.sort_unstable();
     sequences.dedup();
     assert_eq!(sequences.len(), requests.len());
+
+    // Each forwarded request has its billing report, for its payer row: the login the
+    // gateway sent on, and the provider's request id, which names the reply's entry.
+    let billed = eventually(|| {
+        let billed = rig.sessions.billing_reports();
+        (billed.len() == requests.len()).then_some(billed)
+    })
+    .await;
+    for report in &billed {
+        assert_eq!(report["request_kind"], "primary", "{report}");
+        assert_eq!(report["outcome"], "completed", "{report}");
+        assert_eq!(report["status"], 200, "{report}");
+        assert_eq!(
+            (&report["credential_id"], &report["account_id"]),
+            (&json!(ONE), &json!("acct-1")),
+            "{report}"
+        );
+        assert_eq!(report["provider_request_id"], "req_standin_1", "{report}");
+        assert!(report.get("charge_basis").is_none(), "{report}");
+    }
+    let mut attempts: Vec<&str> = billed
+        .iter()
+        .map(|report| report["attempt_id"].as_str().unwrap())
+        .collect();
+    attempts.sort_unstable();
+    attempts.dedup();
+    assert_eq!(
+        attempts.len(),
+        requests.len(),
+        "each request is its own attempt"
+    );
 
     let outcomes = rig.sessions.outcomes.lock().unwrap();
     assert_eq!(outcomes.len(), requests.len());
@@ -819,6 +931,8 @@ async fn a_request_without_its_sessions_launch_secret_is_refused() {
         HostedSession {
             session_ref: "ses_ref_2".to_owned(),
             launch_secret: other.clone(),
+            image_notes: None,
+            continuations_out: false,
         },
     );
     let main = &main_requests()[0];
@@ -906,14 +1020,27 @@ async fn without_a_router_or_a_run_the_session_keeps_one_subscription_and_never_
     for got in rig.provider.received.lock().unwrap().iter() {
         assert_eq!(got.headers["authorization"], "Bearer token-one");
     }
-    // An account routing didn't choose is not reported to routing.
+    // An account routing didn't choose is not reported to routing; each request sent on
+    // it still has its billing report, naming the login it went out on.
+    let billed = eventually(|| {
+        let billed = rig.sessions.billing_reports();
+        (billed.len() == 2).then_some(billed)
+    })
+    .await;
+    for report in &billed {
+        assert_eq!(report["credential_id"], ONE, "{report}");
+        assert_eq!(report["outcome"], "completed", "{report}");
+    }
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(rig.sessions.calls("report").is_empty());
+    assert!(rig.sessions.routing_reports().is_empty());
 
     rig.sessions.answer([chosen("acct-paid", API_KEY)]);
     let refused = rig.send_captured(main, |_| {}).await;
     assert_eq!(refused.status, StatusCode::BAD_REQUEST);
     assert_eq!(rig.received(), 2);
+    // A request refused before it was sent reached no provider, so it has no report.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(rig.sessions.billing_reports().len(), 2);
     assert!(!rig
         .vault
         .reads
@@ -1048,6 +1175,8 @@ async fn a_routing_refusal_spends_no_account() {
             hosted: HostedSession {
                 session_ref: SESSION_REF.to_owned(),
                 launch_secret: secret.clone(),
+                image_notes: None,
+                continuations_out: false,
             },
             relay: crate::routing::Relay::new(router.clone()),
         }),
@@ -1148,9 +1277,21 @@ async fn a_spent_subscription_window_is_reported_to_routing() {
             .collect(),
         }
     );
-    assert!(rig.sessions.calls("report").is_empty());
+    assert!(rig.sessions.routing_reports().is_empty());
     let outcome = eventually(|| rig.sessions.outcomes.lock().unwrap().pop()).await;
     assert_eq!((outcome.1.status, outcome.1.complete), (429, false));
+    // The refused request reached the provider, so it has its billing report, as a
+    // request that failed.
+    let billed = eventually(|| rig.sessions.billing_reports().pop()).await;
+    assert_eq!(
+        (
+            &billed["status"],
+            &billed["outcome"],
+            &billed["credential_id"]
+        ),
+        (&json!(429), &json!("failed"), &json!(ONE)),
+        "{billed}"
+    );
 }
 
 /// A 429 that names no spent window (a plain rate limit) is
@@ -1220,7 +1361,25 @@ async fn an_account_the_gateway_chose_itself_is_never_reported() {
             eventually(|| (rig.sessions.outcomes.lock().unwrap().len() == 2).then_some(())).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(rig.sessions.limits.lock().unwrap().is_empty());
-        assert!(rig.sessions.calls("report").is_empty());
+        assert!(rig.sessions.routing_reports().is_empty());
+        // Both requests reached the provider, so each has its billing report: the refused
+        // one as failed, the served one as completed.
+        let billed = eventually(|| {
+            let billed = rig.sessions.billing_reports();
+            (billed.len() == 2).then_some(billed)
+        })
+        .await;
+        let mut ended: Vec<(u64, &str)> = billed
+            .iter()
+            .map(|report| {
+                (
+                    report["status"].as_u64().unwrap(),
+                    report["outcome"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        ended.sort_unstable();
+        assert_eq!(ended, [(200, "completed"), (429, "failed")], "{billed:?}");
     }
 }
 
@@ -1426,4 +1585,479 @@ fn launch_secrets_are_random_and_match_only_themselves() {
     assert!(!a.matches(b.expose().as_bytes()));
     assert!(!a.matches(&a.expose().as_bytes()[1..]));
     assert!(!format!("{a:?}").contains(a.expose()));
+}
+
+/// Set `sessions` up to compact the captured request `captured`: rendered from the plan
+/// text it carries, every message known to the session's history (each block its own
+/// part, a call by its id, a result no part), and a plan keeping every entry as it is.
+fn compacting(sessions: &Sessions, captured: &Captured) {
+    let value: Value = serde_json::from_str(&captured.body).unwrap();
+    let plan_text = value["system"][2]["text"].as_str().unwrap().to_owned();
+    *sessions.rendering.lock().unwrap() = Some(Rendering {
+        plan_text: plan_text.clone(),
+        plan_text_from: "the test",
+        system: plan_text,
+        notes: Vec::new(),
+        sends: Vec::new(),
+        answers: Vec::new(),
+        max_tokens: None,
+    });
+    let mut items = Vec::new();
+    let mut known = sessions.known.lock().unwrap();
+    for (at, message) in value["messages"].as_array().unwrap().iter().enumerate() {
+        let mid = format!("m{at}");
+        let blocks = match &message["content"] {
+            Value::Array(blocks) => blocks.clone(),
+            _ => vec![message["content"].clone()],
+        };
+        let parts = blocks
+            .iter()
+            .enumerate()
+            .map(|(index, block)| match block["type"].as_str() {
+                Some("tool_result") => None,
+                Some("tool_use") => block["id"].as_str().map(str::to_owned),
+                _ => Some(index.to_string()),
+            })
+            .collect();
+        known
+            .entry(crate::claude_code::journal::message_hash(message))
+            .or_default()
+            .push(KnownMessage {
+                mid: mid.clone(),
+                ordinal: at as u64 + 1,
+                parts,
+            });
+        items.push(json!({"item": "entry", "mid": mid, "ordinal": at + 1, "parts": []}));
+    }
+    *sessions.step.lock().unwrap() = Some(Ok(crate::neutral::plan::HostPlan {
+        items: serde_json::from_value(Value::Array(items)).unwrap(),
+        drop: Default::default(),
+        through: Some(format!(
+            "m{}",
+            value["messages"].as_array().unwrap().len() - 1
+        )),
+        last_tag: 0,
+    }));
+}
+
+/// A request rendered from the session's compaction view goes out with Claude Code's
+/// `system` blocks, billing header included, and its tool list's markers as Claude Code
+/// wrote them, and with the gateway's own two markers on its messages: at the end of the
+/// part before the newest run's prompt, and on the newest message. Every other byte of
+/// its messages is what Claude Code sends for them.
+#[tokio::test]
+async fn a_compacted_request_keeps_claude_codes_system_and_tools_and_carries_the_gateways_message_markers(
+) {
+    let rig = rig().await;
+    let captured = &main_requests()[3];
+    compacting(&rig.sessions, captured);
+    let answer = rig.send_captured(captured, |_| {}).await;
+    assert_eq!(
+        answer.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    let sent: Value =
+        serde_json::from_slice(&rig.provider.received.lock().unwrap()[0].body).unwrap();
+    let written: Value = serde_json::from_str(&model_view(&captured.body)).unwrap();
+    assert_eq!(sent["system"], written["system"]);
+    assert!(sent["system"][0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("x-anthropic-billing-header: cc_version=2.1.318."));
+    assert_eq!(sent["tools"], written["tools"]);
+    let served = |body: &Value| -> Vec<Value> {
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(crate::claude_code::journal::served_form)
+            .collect()
+    };
+    assert_eq!(served(&sent), served(&written));
+    let mut marked = Vec::new();
+    for (at, message) in sent["messages"].as_array().unwrap().iter().enumerate() {
+        for (index, block) in message["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if block.get("cache_control").is_some() {
+                marked.push((at, index));
+            }
+        }
+    }
+    // Message 5 is the answer before the newest run's prompt (message 6), and message 10
+    // the request's last.
+    assert_eq!(marked, [(5, 0), (10, 0)]);
+    assert!(rig.sessions.refused_steps.lock().unwrap().is_empty());
+}
+
+/// A compaction step that is refused, by the runner or by the gateway, is answered at
+/// once with an invalid-request error naming the refusal, which Claude Code doesn't
+/// retry; nothing reaches the provider. A refusal the gateway makes itself is told to the
+/// module, which ends the run with its code.
+#[tokio::test]
+async fn a_refused_compaction_step_is_answered_with_an_error_claude_code_doesnt_retry() {
+    let rig = rig().await;
+    let captured = &main_requests()[0];
+    compacting(&rig.sessions, captured);
+    *rig.sessions.step.lock().unwrap() = Some(Err("compaction_unavailable".to_owned()));
+    let answer = rig.send_captured(captured, |_| {}).await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(answer.headers["x-should-retry"], "false");
+    let error: Value = serde_json::from_slice(&answer.body).unwrap();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("refused (compaction_unavailable)"),
+        "{message}"
+    );
+    assert!(rig.sessions.refused_steps.lock().unwrap().is_empty());
+
+    // A message the session's history never learns of.
+    rig.sessions.known.lock().unwrap().clear();
+    let started = Instant::now();
+    let answer = rig.send_captured(captured, |_| {}).await;
+    assert!(started.elapsed() >= NEWEST_WAIT);
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(answer.headers["x-should-retry"], "false");
+    let error: Value = serde_json::from_slice(&answer.body).unwrap();
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("isn't in the session file"), "{message}");
+    let refused = rig.sessions.refused_steps.lock().unwrap().clone();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].0, COMPACTION_UNAVAILABLE);
+    assert_eq!(rig.received(), 0);
+    assert!(rig.vault.reads.lock().unwrap().is_empty());
+}
+
+/// The pass-through mode, which sends Claude Code's own credential upstream instead of
+/// one from the vault, is compiled only into a build with the `test-support` feature: the
+/// one declaration of its module carries that feature's `cfg`. Nothing else can name the
+/// module's items in a build without the feature, since a default build (which the gate
+/// compiles) would fail to.
+#[test]
+fn the_pass_through_mode_is_built_only_with_test_support() {
+    let lines: Vec<&str> = include_str!("mod.rs").lines().map(str::trim).collect();
+    let declared: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.ends_with("mod pass_through;"))
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(declared.len(), 1, "one declaration of the module");
+    assert_eq!(lines[declared[0]], "mod pass_through;", "a private module");
+    assert_eq!(
+        lines[declared[0] - 1],
+        "#[cfg(feature = \"test-support\")]",
+        "the module is built only with test-support"
+    );
+}
+
+#[cfg(feature = "test-support")]
+mod pass_through;
+/// What one part of a measured compaction step cost: the process's CPU time over it and the
+/// wall time it took, both in microseconds, and the minor page faults the process took
+/// meanwhile.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Spent {
+    pub cpu_us: u64,
+    pub wall_us: u64,
+    pub minor_faults: u64,
+}
+
+/// The process counters a measurement reads around each part: its CPU time in microseconds,
+/// and its minor page faults so far.
+pub(crate) struct Clocks<'a> {
+    pub cpu_us: &'a dyn Fn() -> u64,
+    pub minor_faults: &'a dyn Fn() -> u64,
+}
+
+/// Measures one part of a step. The page faults are read outside the CPU clock's readings,
+/// so reading them costs the part nothing.
+struct Meter<'a> {
+    clocks: &'a Clocks<'a>,
+    faults_at: u64,
+    cpu_at: u64,
+    wall_at: Instant,
+}
+
+impl<'a> Meter<'a> {
+    fn start(clocks: &'a Clocks<'a>) -> Self {
+        let faults_at = (clocks.minor_faults)();
+        Self {
+            clocks,
+            faults_at,
+            cpu_at: (clocks.cpu_us)(),
+            wall_at: Instant::now(),
+        }
+    }
+
+    fn stop(self) -> Spent {
+        let cpu_us = (self.clocks.cpu_us)().saturating_sub(self.cpu_at);
+        let wall_us = u64::try_from(self.wall_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+        Spent {
+            cpu_us,
+            wall_us,
+            minor_faults: (self.clocks.minor_faults)().saturating_sub(self.faults_at),
+        }
+    }
+}
+
+/// The parts [`measured_compaction_step`] times, in the order they run.
+pub(crate) const STEP_PARTS: [&str; 8] = [
+    // Claude Code's marker taken out of the first message, and the messages it dropped put
+    // back from the session file (`GatewaySessions::marker_messages`).
+    "marker_restore",
+    // Claude Code's content hash of every message of the request.
+    "message_hashes",
+    // The entry each message is, found by its hash (`GatewaySessions::known_messages`).
+    "known_messages",
+    // The request with its messages put back, the plan's tool names and the messages walked.
+    "request_prepare",
+    // The runner's compaction step: the render plan (`GatewaySessions::compaction_step`).
+    "compaction_step",
+    // The plan rendered over the messages (`anthropic::render_anthropic`, then the notes,
+    // here none).
+    "render_anthropic",
+    // The gateway's own cache markers (`anthropic::cache_markers`).
+    "cache_markers",
+    // The rendered messages written back into the request.
+    "splice",
+];
+
+/// A compaction step measured part by part ([`STEP_PARTS`]), the number of messages the
+/// request carried once the marker's messages were put back, and the body it rendered.
+pub(crate) struct MeasuredStep {
+    pub parts: Vec<(&'static str, Spent)>,
+    pub messages: usize,
+    pub body: Vec<u8>,
+}
+
+/// Where a request body's `messages` array is, and its items' bytes.
+fn split_messages(body: &[u8]) -> Result<(scan::Span, Vec<Vec<u8>>), String> {
+    let walk = |scan::Malformed(at)| format!("the request body could not be walked at byte {at}");
+    let top = scan::object(body, &scan::root(body).map_err(walk)?).map_err(walk)?;
+    let messages = scan::member(&top, "messages")
+        .filter(|messages| scan::is_array(body, &messages.value))
+        .ok_or("the request has no messages")?;
+    let items = scan::array(body, &messages.value).map_err(walk)?;
+    Ok((
+        messages.value.clone(),
+        items.into_iter().map(|item| body[item].to_vec()).collect(),
+    ))
+}
+
+/// `body` with `messages` as its `messages` array, at `span`.
+fn splice_messages(
+    body: &[u8],
+    span: &scan::Span,
+    messages: &[Vec<u8>],
+) -> Result<Vec<u8>, String> {
+    let mut array = b"[".to_vec();
+    array.extend(messages.join(&b","[..]));
+    array.push(b']');
+    let mut edits = scan::Edits::default();
+    edits.replace(span.clone(), array);
+    edits
+        .apply(body)
+        .map_err(|scan::Malformed(at)| format!("the request body could not be walked at byte {at}"))
+}
+
+/// The request body of the first main-thread request Claude Code 2.1.318 sent in the
+/// capture: its system blocks, tools and settings, for a measurement that replaces its
+/// messages.
+pub(crate) fn captured_main_request() -> Value {
+    serde_json::from_str(&main_requests()[0].body).unwrap()
+}
+
+/// The compaction step the gateway takes for `body`, a main-thread request as Claude Code
+/// sent it, on a session whose plan names a compaction provider, with no plan notes or turn
+/// notes: `compaction::messages` taken one part at a time, in its order and with its calls,
+/// so each part's cost is measured alone, read from `clocks`. Unlike `compaction::messages`, it asks the session's history once rather
+/// than waiting for messages it doesn't hold yet, and a step it can't render is an `Err`
+/// rather than a refusal recorded against the run. [`compaction_step_body`] renders the
+/// same request through `compaction::messages` itself, so a measurement can check that the
+/// two agree.
+pub(crate) async fn measured_compaction_step(
+    sessions: &dyn GatewaySessions,
+    hosted: &HostedSession,
+    body: &[u8],
+    clocks: &Clocks<'_>,
+) -> Result<MeasuredStep, String> {
+    let session = hosted.session_ref.as_str();
+    let mut parts = Vec::with_capacity(STEP_PARTS.len());
+
+    let meter = Meter::start(clocks);
+    let (span, mut sent) = split_messages(body)?;
+    let taken = match sent.first() {
+        Some(first) => compaction::taken_marker(first)?,
+        None => None,
+    };
+    if let Some(taken) = taken {
+        let mut messages = sessions.marker_messages(session, &taken.marker).await?;
+        messages.extend(taken.rest);
+        messages.extend(sent.drain(1..));
+        sent = messages;
+    }
+    parts.push(("marker_restore", meter.stop()));
+
+    let meter = Meter::start(clocks);
+    let hashes = sent
+        .iter()
+        .map(|message| {
+            serde_json::from_slice(message)
+                .map(|message| crate::claude_code::journal::message_hash(&message))
+                .map_err(|_| "a message of the request is not JSON".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    parts.push(("message_hashes", meter.stop()));
+
+    let meter = Meter::start(clocks);
+    let known = sessions.known_messages(session, &hashes).await?;
+    parts.push(("known_messages", meter.stop()));
+    let known = known
+        .into_iter()
+        .enumerate()
+        .map(|(at, known)| {
+            known.ok_or_else(|| {
+                format!(
+                    "message {} of the request ({}) isn't in the session's history",
+                    at + 1,
+                    hashes[at]
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let meter = Meter::start(clocks);
+    let spliced = splice_messages(body, &span, &sent)?;
+    let mut prepared = request::to_model_names(&spliced)?.body;
+    if let Some(notes) = &hosted.image_notes {
+        prepared = request::strip_image_notes(&prepared, notes)?;
+    }
+    let (span, items) = split_messages(&prepared)?;
+    let messages = items
+        .into_iter()
+        .map(anthropic::Message::parse)
+        .collect::<Result<Vec<_>, _>>()?;
+    parts.push(("request_prepare", meter.stop()));
+
+    let meter = Meter::start(clocks);
+    let at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        });
+    let plan = sessions
+        .compaction_step(session, at_ms)
+        .await
+        .map_err(|code| format!("the runner refused the step: {code}"))?
+        .ok_or("the session's plan names no compaction provider")?;
+    parts.push(("compaction_step", meter.stop()));
+
+    let meter = Meter::start(clocks);
+    let mut out = anthropic::render_anthropic(&messages, &known, &plan)?;
+    anthropic::place_notes(&mut out, &[], &[])?;
+    parts.push(("render_anthropic", meter.stop()));
+
+    let meter = Meter::start(clocks);
+    let marker = messages
+        .iter()
+        .flat_map(anthropic::Message::cache_markers)
+        .next_back()
+        .unwrap_or_else(|| br#"{"type":"ephemeral"}"#.to_vec());
+    anthropic::cache_markers(&mut out, anthropic::run_start(&messages), &marker)?;
+    parts.push(("cache_markers", meter.stop()));
+
+    let meter = Meter::start(clocks);
+    let rendered: Vec<Vec<u8>> = out.into_iter().map(|message| message.bytes).collect();
+    let body = splice_messages(&prepared, &span, &rendered)?;
+    parts.push(("splice", meter.stop()));
+
+    Ok(MeasuredStep {
+        parts,
+        messages: sent.len(),
+        body,
+    })
+}
+
+/// The body `compaction::messages` renders for `body`, with no plan notes or turn notes:
+/// what [`measured_compaction_step`] must render too. `None` when the session's plan names
+/// no compaction provider; `Err` with the refusal's code and reason.
+pub(crate) async fn compaction_step_body(
+    sessions: &dyn GatewaySessions,
+    hosted: &HostedSession,
+    body: &[u8],
+) -> Result<Option<Vec<u8>>, String> {
+    let rendering = render::Rendering {
+        plan_text: String::new(),
+        plan_text_from: "a step-cost measurement",
+        system: String::new(),
+        notes: Vec::new(),
+        sends: Vec::new(),
+        answers: Vec::new(),
+        max_tokens: None,
+    };
+    compaction::messages(sessions, hosted, body, &rendering)
+        .await
+        .map(|compacted| compacted.map(|compacted| compacted.body))
+        .map_err(|refused| format!("{}: {}", refused.code, refused.why))
+}
+
+async fn stored_charge_basis(plan_tier: Option<&str>) -> Option<String> {
+    let mut vault = FakeVault::new();
+    for row in &mut vault.rows {
+        // Another subscription's plan must never price the selected credential.
+        row.plan_tier = if row.id == ONE {
+            plan_tier.map(str::to_owned)
+        } else {
+            Some("max_5x".into())
+        };
+    }
+    let rig = rig_with_vault(vault).await;
+    assert_eq!(
+        rig.send_captured(&main_requests()[0], |_| {}).await.status,
+        StatusCode::OK
+    );
+    let reports = eventually(|| {
+        let reports = rig.sessions.billing_reports();
+        (reports.len() == 1).then_some(reports)
+    })
+    .await;
+    assert_eq!(reports[0]["credential_id"], ONE);
+    let report = match crate::payer::report::Report::read(&reports[0]) {
+        crate::payer::report::Read::Billing(report) => report,
+        other => panic!("{other:?}"),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let payer = crate::payer::Payer::open(dir.path(), None).unwrap();
+    let row = crate::payer::report::Row::main(
+        &report,
+        "claude-code",
+        SESSION,
+        Some("req_standin_1".into()),
+    );
+    assert_eq!(payer.insert(&[row]).unwrap(), 1);
+    payer
+        .store()
+        .with_read(|c| c.query_row("SELECT charge_basis FROM payer_record", [], |r| r.get(0)))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_chosen_vault_plan_tier_writes_subscription_included() {
+    assert_eq!(
+        stored_charge_basis(Some("max_20x")).await.as_deref(),
+        Some("subscription_included")
+    );
+}
+
+#[tokio::test]
+async fn a_chosen_vault_record_without_a_plan_tier_writes_null_basis() {
+    assert_eq!(stored_charge_basis(None).await, None);
+    assert_eq!(stored_charge_basis(Some(" ")).await, None);
 }

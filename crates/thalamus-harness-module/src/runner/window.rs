@@ -226,13 +226,12 @@ impl Runner {
             .unwrap_or(false);
         self.store
             .write(session_ref, |tx| {
-                let mut edits = if rides_per_request {
+                let edits = if rides_per_request {
                     Vec::new()
                 } else {
                     let sends: Vec<super::SendRecord> = tx.window_landings(&session.lineage)?;
                     super::tool_result::appends(&sends, &session.lineage, tx)?
                 };
-                super::recovery::hide_dropped(&tx.crash_edits()?, &mut edits);
                 let version = if edits.is_empty() {
                     0
                 } else {
@@ -270,33 +269,6 @@ impl Runner {
         view_after: Option<Option<u64>>,
         acked_override: Option<Value>,
     ) -> Result<(u64, OpenState), &'static str> {
-        // The delivery ledger shares the store connection. Resolve ids before
-        // opening the window transaction, rather than nesting a ledger read in it.
-        let sends: Vec<super::SendRecord> = self
-            .store
-            .read(session_ref, |tx| tx.live_sends())
-            .map_err(unreadable!())?;
-        let steer_mids = {
-            let ledger = &self.receipts;
-            let mut mids = std::collections::BTreeMap::new();
-            for send in sends.iter().filter(|send| send.delivery == "steer") {
-                if let Some(ids) = ledger
-                    .record(&thalamus_harness::contract::DeliveryId(
-                        send.delivery_id.clone(),
-                    ))
-                    .map_err(unreadable!())?
-                    .and_then(|r| r.host_metadata)
-                {
-                    mids.insert(send.send_id.clone(), ids.message_id.0);
-                }
-            }
-            mids
-        };
-        #[cfg(test)]
-        if let Some((reached, resume)) = WINDOW_STATE_PAUSE.with(std::cell::Cell::take) {
-            reached.send(()).ok();
-            resume.recv().ok();
-        }
         self.store.write(session_ref, |tx| {
             let session: SessionRecord = tx.session()?.ok_or(rusqlite::Error::InvalidQuery)?;
             let head = tx.window_head(&session.lineage)?;
@@ -310,65 +282,6 @@ impl Runner {
                 json!({"mid":ack.mid,"ordinal":ack.ordinal,"last_part_id":ack.last_part_id,"last_digest":ack.digest})
             })) };
             let limits = super::run_params::of_session(&session.frozen);
-            let mut sends = tx.live_sends::<super::SendRecord>()?;
-            let has_active_run = tx.has_active_run(&session.lineage)?;
-            let mut pending = std::collections::BTreeMap::new();
-            let mut withdrawals = Vec::new();
-            let mut steers = Vec::new();
-            let mut latest = std::collections::BTreeMap::new();
-            let eligible = |send: &&super::SendRecord| send.lineage == session.lineage && send.state == super::SendState::Accepted && send.delivered.as_ref().is_none_or(|d| d.r#as == "pending");
-            for send in sends.iter().filter(eligible) {
-                let Some(order) = &send.ordered else { continue };
-                if order.withdraw_requested { withdrawals.push(json!({"id":order.proof_id,"mid":steer_mids.get(&send.send_id)})); continue; }
-                let slot = super::tool_result::slot(send).ok_or(rusqlite::Error::InvalidQuery)?;
-                if matches!(send.delivery.as_str(), "" | "steer") { latest.insert(slot.clone(), order.proof_id.clone()); }
-                if send.delivery == "steer" && !send.delivered.as_ref().is_some_and(|d| d.is_delivered()) {
-                    if let Some(mid) = steer_mids.get(&send.send_id) {
-                        steers.push(json!({"id":order.proof_id,"mid":mid,"slot":slot}));
-                    }
-                }
-                if !send.delivery.is_empty() || send.prompt.is_none() { continue; }
-                // An idle tool-result offer would defer fallback until the next
-                // owner's model step, racing that step's final response.
-                if has_active_run && !order.tool_result_passed && order.modes.first() == Some(&cortexkit_role_llm_runner::delivery_order::Mode::ToolResult) {
-                    let files = tx.delivery_files(&send.delivery_id)?;
-                    let file_message = if files.is_empty() { Value::Null } else {
-                        let native = session.host.as_ref().map_or("", |host| host.native_id.0.as_str());
-                        let raw = super::tool_result::entry(&send.send_id, native, &super::tool_result::entry_mid(&send.send_id), "", "", send.accepted_at, files);
-                        let mut message: Value = serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
-                        message["parts"].as_array_mut().ok_or(rusqlite::Error::InvalidQuery)?.retain(|part| part["type"] == "file");
-                        message
-                    };
-                    pending.insert(slot.clone(), json!({"id":order.proof_id,"slot":slot,"text":send.prompt,"fallback":order.modes.len()>1,
-                        "file_message":file_message}));
-                }
-            }
-            let swap_masks: Vec<_> = steers.iter().filter(|steer| latest.get(steer["slot"].as_str().unwrap()).is_some_and(|id| steer["id"] != *id)).filter_map(|steer| steer["mid"].as_str().map(str::to_owned)).collect();
-            steers.retain(|steer| latest.get(steer["slot"].as_str().unwrap()).is_some_and(|id| steer["id"] == *id));
-            pending.retain(|slot, value| latest.get(slot).is_some_and(|id| value["id"] == *id));
-            let offered: std::collections::BTreeSet<_> = pending.values().chain(&steers).filter_map(|value| value["id"].as_str().map(str::to_owned)).collect();
-            for send in &mut sends {
-                if send.ordered.as_ref().is_some_and(|order|offered.contains(&order.proof_id)) {
-                    if let Some(order) = send.ordered.as_mut().filter(|order| !order.offered) { order.offered = true; tx.put_send(&send.send_id, send)?; }
-                }
-            }
-            let prior_masks: std::collections::BTreeSet<_> = state["withdrawal_masks"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
-            let masks: Vec<_> = withdrawals.iter().filter_map(|withdrawal| withdrawal["mid"].as_str().map(str::to_owned)).chain(swap_masks).collect();
-            if masks.iter().cloned().collect::<std::collections::BTreeSet<_>>() != prior_masks {
-                let permanent: std::collections::BTreeSet<_> = tx.crash_edits()?.into_iter().filter(|edit| edit.part_key == "*").map(|edit| edit.mid).collect();
-                let view=tx.stored_view(&session.lineage)?.unwrap_or_else(|| json!({"view_version":0,"edits":[]}));
-                let mut edits=view["edits"].as_array().cloned().unwrap_or_default();
-                edits.retain(|edit| !(edit["op"] == "remove_message" && edit["mid"].as_str().is_some_and(|mid| prior_masks.contains(mid) && !permanent.contains(mid))));
-                for mid in &masks {
-                    if !edits.iter().any(|edit| edit["op"] == "remove_message" && edit["mid"] == *mid) { edits.push(json!({"op":"remove_message","mid":mid})); }
-                }
-                let typed: Vec<crate::bridge::shim::Edit> = serde_json::from_value(json!(edits)).map_err(|_| rusqlite::Error::InvalidQuery)?;
-                tx.put_view(&session.lineage,&json!({"view_version":super::tool_result::version(&typed),"edits":typed}))?;
-                let (_,updated)=tx.transport()?;
-                state["view_seq"]=updated["view_seq"].clone();
-                state["view_version"]=updated["view_version"].clone();
-            }
-            state["withdrawal_masks"] = json!(masks);
             state["first_ordinal"] = json!(head.first_ordinal);
             state["cut_ready"] = json!(state["cut_ready"] == true);
             state["cut"] = json!(head.cut);
@@ -379,7 +292,6 @@ impl Runner {
             let newest = tx.newest_entry_run(&session.lineage)?.flatten();
             let mut run: Option<super::read::RunMeta> = match newest.as_deref() { Some(id) => tx.run_state(id)?, None => None };
             if run.is_none() {run=tx.live_runs::<super::read::RunMeta>()?.into_iter().rev().find(|run|run.state=="active");}
-            if state["native_unlimited"]==true {run=None;}
             let facts=match &run {Some(run)=>tx.run_facts(&session.lineage,&run.run_id)?,None=>None};
             let steps=facts.as_ref().map_or(0,|facts|facts.completed_steps);
             // Wire limits must be exact JavaScript integers. OpenCode still applies
@@ -391,11 +303,6 @@ impl Runner {
             // announces either. Until a model step has captured OpenCode's array, the plugin
             // holds event-learned messages, so none is numbered ahead of that history.
             state["capture_first"] = json!(session.head || state["host_captured"] == false);
-            let mut ordered_pending=Vec::new();
-            for send in &sends {if let Some(slot)=super::tool_result::slot(send) {if let Some(landing)=pending.remove(&slot) {ordered_pending.push(landing);}}}
-            state["pending_landings"] = json!(ordered_pending);
-            state["withdrawals"] = json!(withdrawals);
-            state["pending_steers"] = json!(steers);
             state["surface_changed"] = json!(session.change.ride_due);
             let seq = tx.put_transport(&state)?;
             let mut fields = state.as_object().cloned().ok_or(rusqlite::Error::InvalidQuery)?;
@@ -410,16 +317,6 @@ impl Runner {
     }
 }
 
-#[cfg(test)]
-type Pause = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
-
-#[cfg(test)]
-thread_local! {
-    /// A test parks this thread's next window-state build here, just before its
-    /// transaction, and resumes it with the sender: anything the build read before its
-    /// transaction can then be overtaken by a commit made while it waits.
-    pub(super) static WINDOW_STATE_PAUSE: std::cell::Cell<Option<Pause>> = const { std::cell::Cell::new(None) };
-}
 impl Runner {
     /// Whether the runner has stored the host message `mid` in `session_ref`.
     pub(crate) fn message_stored(
@@ -598,13 +495,11 @@ impl WindowIngest for Runner {
             .store
             .snapshot(session, |tx| {
                 let record: SessionRecord = tx.session()?.ok_or(rusqlite::Error::InvalidQuery)?;
-                let mut edits = super::tool_result::appends(
+                super::tool_result::appends(
                     &tx.window_landings(&record.lineage)?,
                     &record.lineage,
                     tx,
-                )?;
-                super::recovery::hide_dropped(&tx.crash_edits()?, &mut edits);
-                Ok(edits)
+                )
             })
             .map_err(unreadable!())?;
         let version = if view.is_empty() {
@@ -624,11 +519,14 @@ impl WindowIngest for Runner {
         Ok(state)
     }
 
+    /// Rows handed over here were read by the host before it called: in another process
+    /// (the Pi extension, the OpenCode plugin), or by a host that doesn't say when it
+    /// began. Where the hand-outs of calls stand on arrival, before the wait for the
+    /// session's lock, is the earliest point the runner itself knows
+    /// ([`Runner::batch_read_at`]).
     async fn batch(&self, session_ref: &str, batch: Batch) -> Result<BatchAck, &'static str> {
-        let guard = self.bridge_lock(session_ref).await?;
-        let mut guard = Some(guard);
-        self.batch_locked(session_ref, batch, true, &mut guard)
-            .await
+        let read_at = self.dispatch_mark();
+        self.batch_read_at(session_ref, batch, read_at).await
     }
 
     async fn refuse_message(

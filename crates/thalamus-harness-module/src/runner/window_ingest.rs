@@ -1,21 +1,42 @@
 //! Ordered native-window ingestion, shared by the bridge and pending-prefix drain.
+use super::dispatched_calls::DispatchMark;
 use super::window::unreadable;
 use super::{store, Runner};
-use crate::bridge::shim_v4::{Assigned, Batch, BatchAck, ProofAck};
+use crate::bridge::shim_v4::{Assigned, Batch, BatchAck};
 use serde_json::{json, Value};
 
 impl Runner {
+    /// Take in `batch`, rows of the host read with the session's lock released. `read_at`
+    /// is where the hand-outs of calls stood when that read began
+    /// ([`super::dispatched_calls`]): a reply stored now drops only the calls handed out
+    /// before it.
     pub(super) async fn batch_locked(
         &self,
         session_ref: &str,
         batch: Batch,
         observe: bool,
         guard: &mut Option<super::session_lock::SessionGuard>,
+        read_at: DispatchMark,
     ) -> Result<BatchAck, &'static str> {
         // Reads can ingest newly finished host messages while installing a shorter
         // context window. Heap-allocate intake's large future so those nested async
         // calls do not overflow the executor thread's stack.
-        Box::pin(self.batch_locked_inner(session_ref, batch, observe, guard, None)).await
+        Box::pin(self.batch_locked_inner(session_ref, batch, observe, guard, None, read_at)).await
+    }
+
+    /// [`crate::bridge::shim_v4::WindowIngest::batch`] for rows the host began reading at
+    /// `read_at` ([`Runner::dispatch_mark`], noted before the read): a host that reads its
+    /// rows itself says when it began, so a call handed out while it read, or while the
+    /// batch waited for the session's lock, stays out when the batch stores a reply.
+    pub(crate) async fn batch_read_at(
+        &self,
+        session_ref: &str,
+        batch: Batch,
+        read_at: DispatchMark,
+    ) -> Result<BatchAck, &'static str> {
+        let mut guard = Some(self.bridge_lock(session_ref).await?);
+        self.batch_locked(session_ref, batch, true, &mut guard, read_at)
+            .await
     }
 
     /// [`Self::batch_locked`] for a host that rewrote the session's history after its
@@ -29,8 +50,10 @@ impl Runner {
         rewrite: super::lineage::PrefixRewrite,
         batch: Batch,
         guard: &mut Option<super::session_lock::SessionGuard>,
+        read_at: DispatchMark,
     ) -> Result<BatchAck, &'static str> {
-        Box::pin(self.batch_locked_inner(session_ref, batch, true, guard, Some(rewrite))).await
+        Box::pin(self.batch_locked_inner(session_ref, batch, true, guard, Some(rewrite), read_at))
+            .await
     }
 
     async fn batch_locked_inner(
@@ -40,6 +63,7 @@ impl Runner {
         observe: bool,
         guard: &mut Option<super::session_lock::SessionGuard>,
         rewrite: Option<super::lineage::PrefixRewrite>,
+        read_at: DispatchMark,
     ) -> Result<BatchAck, &'static str> {
         let mut session = self
             .session(session_ref)
@@ -63,7 +87,7 @@ impl Runner {
                 self.settle_deferred_turns(session_ref, &session)
                     .map_err(unreadable!())?;
                 let moving = self
-                    .plan_surviving_prefix(session_ref, session, rewrite.count)
+                    .plan_surviving_prefix(session_ref, session, rewrite.count, guard)
                     .await?;
                 session = moving.session.clone();
                 Some((moving, rewrite.earlier_ids))
@@ -89,111 +113,16 @@ impl Runner {
                 .await?;
             return Ok(ack);
         }
-        // Live payloads use the same bounded chunk transport, but never acquire
-        // a transcript ordinal. Only a later finished message can enter history.
-        let (live, finished): (Vec<_>, Vec<_>) = std::mem::take(&mut batch.messages)
-            .into_iter()
-            .partition(|message| message.live);
-        batch.messages = finished;
-        for message in live {
-            if self
-                .store
-                .snapshot(session_ref, |tx| tx.source_retired(&message.mid))
-                .map_err(unreadable!())?
-            {
-                continue;
-            }
-            if message.message["info"]["id"] != message.mid
-                || message.message["info"]["role"] != "assistant"
-            {
-                return Err("invalid_message");
-            }
-            batch.steps.push(crate::bridge::shim_v4::Step {
-                live: Some(message.message),
-                ..Default::default()
-            });
-        }
-        for message in &mut batch.messages {
-            if !message.point_read
-                || self
-                    .store
-                    .snapshot(session_ref, |tx| tx.message_assignment(&message.mid))
-                    .map_err(unreadable!())?
-                    .is_some()
-            {
-                continue;
-            }
-            let host = session.host.as_ref().ok_or("host_missing")?;
-            let raw = self
-                .session_io(
-                    session_ref,
-                    guard,
-                    self.host_for(&session)
-                        .map_err(|_| "host_missing")?
-                        .message(&session.key, &host.id, &message.mid),
-                )
-                .await
-                .map_err(|_| "reopen")?
-                .map_err(|_| "final_message_unavailable")?
-                .ok_or("final_message_missing")?;
-            let value: Value = serde_json::from_str(raw.get()).map_err(|_| "invalid_message")?;
-            if (!value["info"]["time"]["completed"].is_number()
-                && !value["info"]["error"].is_object())
-                || value["parts"].as_array().into_iter().flatten().any(|part| {
-                    part["type"] == "tool"
-                        && !matches!(
-                            part["state"]["status"].as_str(),
-                            Some("completed" | "error")
-                        )
-                })
-            {
-                return Err("final_message_unfinished");
-            }
-            message.digest = store::transcript::digest(&value);
-            message.message = value;
-        }
-        // A restart can replay a persisted landing before the queued carrier batch
-        // reached the module. Recover that one named message, never the host list.
-        if let Some(mid) = batch
-            .steps
+        // A message the host is still writing (`live`), or one the module would have to
+        // read back from the host itself (`point_read`), was only ever sent by OpenCode 1's
+        // plugin. No host sends either now: Pi's extension never sets them, and the
+        // OpenCode 2 driver and the Claude Code host build their batches without them.
+        if batch
+            .messages
             .iter()
-            .flat_map(|s| &s.landings)
-            .map(|l| &l.mid)
-            .find(|mid| {
-                !batch.messages.iter().any(|m| &m.mid == *mid)
-                    && self
-                        .store
-                        .snapshot(session_ref, |tx| tx.message_assignment(mid))
-                        .ok()
-                        .flatten()
-                        .is_none()
-            })
-            .cloned()
+            .any(|message| message.live || message.point_read)
         {
-            let host = session.host.as_ref().ok_or("host_missing")?;
-            let raw = self
-                .session_io(
-                    session_ref,
-                    guard,
-                    self.host_for(&session)
-                        .map_err(|_| "host_missing")?
-                        .message(&session.key, &host.id, &mid),
-                )
-                .await
-                .map_err(|_| "reopen")?
-                .map_err(|_| "carrier_unavailable")?
-                .ok_or("carrier_missing")?;
-            let message: Value = serde_json::from_str(raw.get()).map_err(|_| "invalid_message")?;
-            batch.messages.push(crate::bridge::shim_v4::Message {
-                live: false,
-                point_read: false,
-                mid,
-                digest: store::transcript::digest(&message),
-                edit: None,
-                message,
-                tags: vec![],
-                tag_rendered: None,
-            });
+            return Err("invalid_message");
         }
         let now = self.now();
         let codec = store::entry_codec::for_session(&session).map_err(unreadable!())?;
@@ -278,45 +207,13 @@ impl Runner {
                 .store
                 .snapshot(session_ref, |tx| tx.delivery_awaiting_binding())
                 .map_err(unreadable!())?;
-        let mut sends: Vec<super::SendRecord> = self
+        let sends: Vec<super::SendRecord> = self
             .store
             .read(session_ref, |tx| tx.live_sends())
             .map_err(unreadable!())?;
-        let mut known: std::collections::BTreeSet<_> = sends
-            .iter()
-            .filter_map(|send| super::tool_result::proof_id(send).map(str::to_owned))
-            .collect();
-        let proof_ids: std::collections::BTreeSet<_> = batch
-            .steps
-            .iter()
-            .flat_map(|step| {
-                step.steers
-                    .iter()
-                    .chain(step.landings.iter().map(|proof| &proof.id))
-            })
-            .cloned()
-            .collect();
-        let withdrawals: std::collections::BTreeSet<_> = batch
-            .steps
-            .iter()
-            .flat_map(|step| &step.withdrawn)
-            .cloned()
-            .collect();
-        for id in proof_ids.iter().chain(&withdrawals) {
-            if known.insert(id.clone()) {
-                if let Some(send) = self
-                    .store
-                    .read(session_ref, |tx| tx.send_by_proof(id))
-                    .map_err(unreadable!())?
-                {
-                    sends.push(send);
-                }
-            }
-        }
-        let (mut messages, steer_receipts) = {
+        let mut messages = {
             let ledger = &self.receipts;
             let mut messages = std::collections::BTreeMap::new();
-            let mut steers = std::collections::BTreeMap::new();
             for send in &sends {
                 if let Some(receipt) = ledger
                     .record(&thalamus_harness::contract::DeliveryId(
@@ -325,25 +222,20 @@ impl Runner {
                     .map_err(unreadable!())?
                 {
                     if let Some(ids) = receipt.host_metadata {
-                        steers.insert(send.send_id.clone(), ids.message_id.0.clone());
                         messages.insert(ids.message_id.0, send.run_id.clone());
                     }
                 }
             }
-            (messages, steers)
+            messages
         };
         let mut deliveries = self.entry_deliveries(&sends).map_err(unreadable!())?;
         let (mut current, fresh_users, mut active_run) = self
             .store
             .snapshot(session_ref, |tx| {
-                let state = tx.transport()?.1;
-                let current = match state.get("last_user_run") {
-                    Some(value) => value.as_str().map(str::to_owned),
-                    None => match &moving {
-                        // The new line isn't written yet.
-                        Some((moving, _)) => moving.newest_kept_run(),
-                        None => tx.newest_entry_run(&session.lineage)?.flatten(),
-                    },
+                let current = match &moving {
+                    // The new line isn't written yet.
+                    Some((moving, _)) => moving.newest_kept_run(),
+                    None => tx.newest_entry_run(&session.lineage)?.flatten(),
                 };
                 let active_run = if session.head {
                     tx.live_runs::<super::RunRecord>()?
@@ -396,7 +288,7 @@ impl Runner {
         // completed is a new loop, and so a new run, not part of the active one. A turn
         // typed before it completed was folded into the running loop and joins it.
         let mut latest_user: Option<String> = None;
-        let mut loop_ended_at: Option<i64> = None;
+        let mut loop_ended_at: Option<u64> = None;
         // Whether the newest user turn came after the loop before it ended.
         let mut new_loop = false;
         // Turns that would start or join a person's run while a delivery handed to the host
@@ -405,9 +297,9 @@ impl Runner {
         // delivery is, or the delivery settles unsent (`settle_deferred_turns`).
         let mut deferred: Vec<Value> = Vec::new();
         for (m, entry) in batch.messages.iter().zip(&decoded) {
-            let info = &m.message["info"];
             if entry.role == Some("user") && entry.turn {
-                let created = info["time"]["created"].as_i64();
+                // A turn whose body names no time can't be placed after the loop's end.
+                let created = (entry.created > 0).then_some(entry.created);
                 new_loop = session.head
                     && loop_ended_at.is_some_and(|ended| created.is_some_and(|at| at >= ended));
                 if new_loop {
@@ -416,13 +308,19 @@ impl Runner {
                 loop_ended_at = None;
                 latest_user = Some(m.mid.clone());
             } else if session.head && entry.role == Some("assistant") {
-                let rows = super::read::parse_rows(vec![serde_json::value::RawValue::from_string(
-                    m.message.to_string(),
-                )
-                .map_err(unreadable!())?]);
+                let mut rows =
+                    super::read::parse_rows(vec![serde_json::value::RawValue::from_string(
+                        m.message.to_string(),
+                    )
+                    .map_err(unreadable!())?]);
+                // No host's reply names the user turn it answers: a reply after this
+                // batch's newest turn answers it.
+                for row in &mut rows {
+                    row.parent = latest_user.clone();
+                }
                 let rows: Vec<&super::read::Row> = rows.iter().collect();
                 if super::read::outcome(&rows, false, latest_user.as_deref()).is_some() {
-                    loop_ended_at = info["time"]["completed"].as_i64();
+                    loop_ended_at = entry.finished_at;
                 }
             }
             // A user row nobody took a turn with (a host's own switch note) belongs to the
@@ -487,14 +385,13 @@ impl Runner {
             .zip(&tags)
             .zip(&batch.messages)
             .zip(&owners)
+            .zip(&decoded)
             .map(
-                |(((raw, tags), message), owner)| store::window::WindowInput {
+                |((((raw, tags), message), owner), entry)| store::window::WindowInput {
                     entry: store::transcript::NewEntry {
                         raw,
-                        written_at: restored(&message.mid).map_or_else(
-                            || super::read::written_at(&message.message["info"]["time"], now),
-                            |removed| removed.written_at,
-                        ),
+                        written_at: restored(&message.mid)
+                            .map_or_else(|| entry.written_at(now), |removed| removed.written_at),
                         run_id: owner.as_deref(),
                         // A message a rewrite removed and stores again is the same message:
                         // it keeps how its removed entry says it was delivered, which only
@@ -522,14 +419,13 @@ impl Runner {
                 },
             )
             .collect();
-        let mut landed = false;
         let mut closed_result = false;
         let mut reply_stored = false;
         // OpenCode 2 messages stored now get their control events in production order
         // with the live text the session's replies streamed, so a reader sees a reply's
         // words before the message finishes (`subscribe::record_stored_opencode2`). So do
         // Claude Code's, whose answers stream through the module's gateway
-        // (`subscribe::record_message`).
+        // (`subscribe::record_anthropic`).
         let claude_code = session.harness == crate::claude_code::HARNESS;
         let stored_order =
             (session.harness == crate::opencode2::HARNESS || claude_code).then(|| {
@@ -586,35 +482,6 @@ impl Runner {
                             .map(|a| a.is_none() && seen.insert(message.mid.clone()))
                     })
                     .collect::<rusqlite::Result<_>>()?;
-                for ((message, owner), fresh) in batch.messages.iter().zip(&owners).zip(&fresh) {
-                    if *fresh && message.message["info"]["role"] == "user" {
-                        if let Some(owner) = owner {
-                            tx.bind_mid_owner(
-                                &message.mid,
-                                owner,
-                                deliveries.get(&message.mid).map(String::as_str),
-                            )?;
-                        }
-                    }
-                }
-                // A live predecessor is a fence even when the same batch also
-                // carries a later finished user message.
-                for live in batch.steps.iter().filter_map(|step| step.live.as_ref()) {
-                    if let Some(mid) = live["info"]["id"].as_str() {
-                        tx.note_pending_native(mid, live)?;
-                    }
-                }
-                for message in &batch.messages {
-                    if tx.transport()?.1["native_pending"]
-                        .get(&message.mid)
-                        .is_some()
-                    {
-                        let settled = message.message["info"]["role"] != "assistant"
-                            || message.message["info"]["time"]["completed"].is_number()
-                            || message.message["info"]["error"].is_object();
-                        tx.defer_native_input(&message.mid, &message.message, settled)?;
-                    }
-                }
                 let assigned = tx.ingest_decoded_window(&session, &inputs, &decoded, None)?;
                 if moving.is_some() {
                     super::lineage::rewrite_step(session_ref, super::lineage::RewriteStep::Stored)?;
@@ -673,8 +540,6 @@ impl Runner {
                 for (at, message) in batch.messages.iter().enumerate() {
                     if !assigned.iter().any(|entry| entry.mid == message.mid) {
                         fresh[at] = false;
-                    } else {
-                        tx.note_pending_native(&message.mid, &message.message)?;
                     }
                 }
                 // Only a turn this write stored waits for its owner; one left unstored is
@@ -701,77 +566,22 @@ impl Runner {
                     state[DEFERRED_TURNS] = json!(waiting);
                     tx.put_transport(&state)?;
                 }
-                if batch
-                    .messages
-                    .iter()
-                    .zip(&fresh)
-                    .any(|(message, fresh)| *fresh && message.message["info"]["role"] == "user")
-                {
-                    let (_, mut state) = tx.transport()?;
-                    state["lineage"] = json!(session.lineage);
-                    if let Some(at) =
-                        batch
-                            .messages
-                            .iter()
-                            .zip(&fresh)
-                            .rposition(|(message, fresh)| {
-                                *fresh && message.message["info"]["role"] == "user"
-                            })
-                    {
-                        state["last_user_mid"] = json!(batch.messages[at].mid);
-                        state["last_user_run"] = json!(owners[at]);
-                    }
-                    for (at, (message, fresh)) in batch.messages.iter().zip(&fresh).enumerate() {
-                        if *fresh && message.message["info"]["role"] == "user" {
-                            state["last_native_user_mid"] = json!(message.mid);
-                            // No send's limits bind a person's own turn.
-                            state["native_unlimited"] = json!(
-                                owners[at].is_none()
-                                    || person_runs.iter().any(|(_, mid)| *mid == message.mid)
-                            );
-                        }
-                    }
-                    tx.put_transport(&state)?;
-                }
                 for ((message, fresh), owner) in batch.messages.iter().zip(&fresh).zip(&owners) {
                     if *fresh {
                         super::call_records::results_stored(tx, codec, &message.message, now)?;
-                        if message.message["info"]["role"] == "assistant"
-                            && tx.output_ref_request(&message.mid)?.is_none()
-                        {
-                            let ordinal = tx.message_assignment(&message.mid)?.map(|a| a.ordinal);
-                            let mut preceding = None;
-                            for step in &batch.steps {
-                                if let Some(through) = step.included_through_mid.as_deref() {
-                                    if let Some(at) = tx
-                                        .message_assignment(through)?
-                                        .map(|a| a.ordinal)
-                                        .filter(|at| Some(*at) < ordinal)
-                                    {
-                                        if preceding
-                                            .as_ref()
-                                            .is_none_or(|(previous, _)| at > *previous)
-                                        {
-                                            preceding = Some((at, through));
-                                        }
-                                    }
-                                }
-                            }
-                            if preceding.is_some() {
-                                tx.capture_output_ref_request(&session)?;
-                            }
-                        }
                         super::output_refs::record(tx, &session, &message.message)?;
                         if session.harness == crate::opencode2::HARNESS {
                             super::subscribe::record_stored_opencode2(
                                 tx,
                                 &message.message,
+                                owner.as_deref(),
                                 stored_order,
                             )?;
-                        } else {
+                        } else if claude_code {
                             // A Claude Code body names no id: its lifecycle is recorded
                             // under the id it is stored as, with the facts its rows gave.
-                            let entry = claude_code.then(|| super::subscribe::AnthropicEntry {
+                            // Pi's extension reports its own lifecycle as canonical frames.
+                            let entry = super::subscribe::AnthropicEntry {
                                 mid: &message.mid,
                                 owner: owner.as_deref(),
                                 order: stored_order,
@@ -780,13 +590,8 @@ impl Runner {
                                     .iter()
                                     .flat_map(|step| &step.step_facts)
                                     .find(|facts| facts.mid == message.mid),
-                            });
-                            super::subscribe::record_message(
-                                tx,
-                                &message.message,
-                                true,
-                                entry.as_ref(),
-                            )?;
+                            };
+                            super::subscribe::record_anthropic(tx, &message.message, &entry)?;
                         }
                     }
                 }
@@ -799,46 +604,27 @@ impl Runner {
                 {
                     tx.capture_output_ref_request(&session)?;
                 }
-                for live in batch.steps.iter().filter_map(|step| step.live.as_ref()) {
-                    let Some(mid) = live["info"]["id"].as_str() else {
-                        continue;
-                    };
-                    super::output_refs::record(tx, &session, live)?;
-                    tx.note_pending_native(mid, live)?;
-                    if tx.message_assignment(mid)?.is_some() {
-                        continue;
-                    }
-                    super::subscribe::record_message(tx, live, false, None)?;
-                    let owner = match live["info"]["parentID"].as_str() {
-                        Some(parent) => messages
-                            .get(parent)
-                            .cloned()
-                            .or(tx.mid_owner(parent)?.map(|(owner, _)| owner)),
-                        None => current.clone(),
-                    };
-                    let Some(owner) = owner else { continue };
-                    let Some(run) = tx.run_state::<super::RunRecord>(&owner)? else {
-                        continue;
-                    };
-                    if run.terminal() || run.calls_lineage_changed {
-                        continue;
-                    }
-                    for call in super::tool_calls::unfinished_calls(
-                        codec,
-                        live,
-                        tx.entry_catalog(&session.lineage)?.end,
-                        &session.registrations,
-                    ) {
-                        tx.put_live_call(&owner, mid, &call)?;
-                        closed_result |= tx.upsert_call(&owner, mid, &call)?;
-                    }
-                }
                 // A finished reply stored now is the session's newest: from here on its
-                // stored history says whether a tool result is still to be sent.
-                reply_stored = fresh
-                    .iter()
-                    .zip(&decoded)
-                    .any(|(fresh, entry)| *fresh && entry.run_facts.step);
+                // stored history says whether a tool result is still to be sent. Not so
+                // where an answer is stored before its calls' results, which come in a later
+                // message (`EntryCodec::answer_stored_before_its_results`): there the calls
+                // handed to their tools still count as awaiting their results
+                // (`dispatched_calls`) until a message holding results, or an answer that
+                // made no call, is stored.
+                let results_later = codec.answer_stored_before_its_results();
+                reply_stored = fresh.iter().zip(&decoded).zip(&batch.messages).any(
+                    |((fresh, entry), message)| {
+                        *fresh
+                            && if results_later {
+                                results_of_handed_out_calls_sent(
+                                    &message.message,
+                                    entry.run_facts.step,
+                                )
+                            } else {
+                                entry.run_facts.step
+                            }
+                    },
+                );
                 for (((message, assigned), owner), fresh) in batch
                     .messages
                     .iter()
@@ -866,12 +652,8 @@ impl Runner {
                         closed_result |= tx.upsert_call(owner, &message.mid, &call)?;
                     }
                 }
-                landed =
-                    self.window_step_evidence(tx, &session, &batch.steps, &steer_receipts, now)?;
+                self.window_step_evidence(tx, &batch.steps)?;
                 let (_, mut state) = tx.transport()?;
-                if landed {
-                    state["view_dirty"] = json!(true);
-                }
                 state["ingest_error"] = Value::Null;
                 if state["refusal"]["reason"] == "window_ingest_failed" {
                     state["refusal"] = Value::Null;
@@ -893,14 +675,6 @@ impl Runner {
                     )?;
                     state["render_seq"] = json!(render_seq);
                     state["last_step"] = json!(step);
-                }
-                let confirmed: Vec<_> = batch
-                    .steps
-                    .iter()
-                    .flat_map(|s| s.landings.iter().map(|l| &l.id))
-                    .collect();
-                if !confirmed.is_empty() {
-                    state["confirmed_landings"] = json!(confirmed);
                 }
                 if let Some(refusal) = batch.refusal {
                     tx.refuse_window(&refusal.reason, now)?;
@@ -950,17 +724,11 @@ impl Runner {
         for message in &batch.messages {
             self.finish_display(session_ref, &message.mid, &message.message);
         }
-        for live in batch.steps.iter().filter_map(|step| step.live.as_ref()) {
-            if !batch
-                .messages
-                .iter()
-                .any(|message| message.mid == live["info"]["id"])
-            {
-                self.restore_live_display(session_ref, live);
-            }
-        }
+        // The calls handed out before the rows were read belong to the steps the stored
+        // reply ended. One handed out since belongs to a step the rows don't show yet,
+        // and stays.
         if reply_stored {
-            self.dispatched_calls.forget(session_ref);
+            self.dispatched_calls.forget_before(session_ref, read_at);
         }
         if closed_result {
             #[cfg(feature = "runner-crash-hooks")]
@@ -969,61 +737,11 @@ impl Runner {
         if observe {
             Box::pin(self.observe_locked(session_ref, guard)).await;
         }
-        let (acknowledged_proofs, acknowledged_withdrawals) = self
-            .store
-            .snapshot(session_ref, |tx| {
-                let mut proofs = Vec::new();
-                let mut hidden = Vec::new();
-                for id in &proof_ids {
-                    let Some(send) = tx.send_by_proof::<super::SendRecord>(id)? else {
-                        continue;
-                    };
-                    if !send.delivered.as_ref().is_some_and(|delivered| {
-                        matches!(delivered.r#as.as_str(), "step" | "unknown")
-                    }) {
-                        continue;
-                    }
-                    let mid = send
-                        .ordered
-                        .as_ref()
-                        .and_then(|order| order.tool_result.as_ref())
-                        .map(|landing| landing.entry_mid.as_str())
-                        .or_else(|| steer_receipts.get(&send.send_id).map(String::as_str));
-                    let entry = mid
-                        .map(|mid| tx.message_assignment(mid))
-                        .transpose()?
-                        .flatten()
-                        .map(|assigned| Assigned {
-                            mid: assigned.mid,
-                            ordinal: assigned.ordinal,
-                        });
-                    proofs.push(ProofAck {
-                        id: id.clone(),
-                        entry,
-                    });
-                }
-                for id in &withdrawals {
-                    if let Some(send) = tx.send_by_proof::<super::SendRecord>(id)? {
-                        if matches!(
-                            send.state,
-                            super::SendState::Retracted
-                                | super::SendState::Superseded
-                                | super::SendState::Expired
-                        ) {
-                            hidden.push(id.clone());
-                        }
-                    }
-                }
-                Ok((proofs, hidden))
-            })
-            .map_err(unreadable!())?;
         self.store.window_changed(session_ref);
         Ok(BatchAck {
             staged: assigned.len() != batch.messages.len(),
             reopen: false,
             assigned,
-            acknowledged_proofs,
-            acknowledged_withdrawals,
             seq: Some(commit_seq),
             cut_ready,
         })
@@ -1079,8 +797,8 @@ impl Runner {
                 let Some(entry) = tx.entry_index_by_mid(&session.lineage, mid)? else {
                     continue;
                 };
-                let (owner, started) = match tx.delivered_run(mid)?.or(entry.run_id) {
-                    Some(owner) => (owner, false),
+                let owner = match tx.delivered_run(mid)?.or(entry.run_id) {
+                    Some(owner) => owner,
                     None if awaiting => {
                         waiting.push(turn.clone());
                         continue;
@@ -1099,7 +817,7 @@ impl Runner {
                             ));
                         }
                         active = Some(run_id.clone());
-                        (run_id, started)
+                        run_id
                     }
                 };
                 let moved = tx.attribute_turn(&session.lineage, mid, &owner, codec)?;
@@ -1120,12 +838,6 @@ impl Runner {
                             tx.upsert_call(&owner, &entry.mid, &call)?;
                         }
                     }
-                }
-                // No send's limits bind a person's own turn.
-                let (_, mut state) = tx.transport()?;
-                if state["last_native_user_mid"] == mid {
-                    state["native_unlimited"] = json!(started);
-                    tx.put_transport(&state)?;
                 }
                 settled = true;
             }
@@ -1200,6 +912,26 @@ fn person_run(
     }
 }
 
+/// Whether storing `message`, a Messages API body (`{role, content}`) of a harness that
+/// stores an answer before its calls' results
+/// ([`store::entry_codec::EntryCodec::answer_stored_before_its_results`]), means every
+/// tool call the module ran for the session since its newest stored reply has had its
+/// result sent: it holds results, or it is an answer, a model step (`step`), that made no call.
+/// An answer that made calls says nothing of the kind: its calls' results are sent in a
+/// later message.
+fn results_of_handed_out_calls_sent(message: &Value, step: bool) -> bool {
+    let has = |kind: &str| {
+        message["content"]
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == kind))
+    };
+    match message["role"].as_str() {
+        Some("user") => has("tool_result"),
+        Some("assistant") => step && !has("tool_use"),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 impl Runner {
     /// Each entry of `session_ref`'s current history line with the run it belongs to,
@@ -1230,6 +962,16 @@ impl Runner {
     pub(crate) fn person_run_of(&self, session_ref: &str, mid: &str) -> String {
         let lineage = self.session(session_ref).unwrap().unwrap().lineage;
         person_run_id(session_ref, &lineage, mid)
+    }
+
+    /// The session events `session_ref` has stored, oldest first.
+    pub(crate) fn event_log(&self, session_ref: &str) -> Vec<Value> {
+        self.store
+            .events_after(session_ref, None, 100_000)
+            .unwrap()
+            .into_iter()
+            .map(|(_, event)| event)
+            .collect()
     }
 }
 
@@ -1450,3 +1192,7 @@ mod pi_served_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tests_pi_rows.rs"]
+mod pi_rows_tests;

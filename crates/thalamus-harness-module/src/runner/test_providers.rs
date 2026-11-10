@@ -23,6 +23,11 @@ pub(crate) struct Mc {
     /// While set, calls are answered but not kept in `calls`, so a long measurement's
     /// memory counts the runner, not this log.
     pub unrecorded: AtomicBool,
+    /// The capabilities the daemon's catalog lists for this provider, which the runner
+    /// reads at each Setup (`compaction-entry-speaks-for/v1`, say).
+    pub provides: Mutex<Vec<String>>,
+    /// While set, the catalog can't be read.
+    pub catalog_down: AtomicBool,
 }
 
 impl Mc {
@@ -87,6 +92,19 @@ impl Route for SessionRoute {
         self.mc
             .answer(&body, &self.harness, &self.session)
             .map_err(|_| CallError::Failed("scripted provider unavailable".into()))
+    }
+
+    async fn provides(&self, capability: &str) -> Result<bool, String> {
+        if self.mc.catalog_down.load(Ordering::SeqCst) {
+            return Err("the scripted catalog can't be read".into());
+        }
+        Ok(self
+            .mc
+            .provides
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|provided| provided == capability))
     }
 }
 

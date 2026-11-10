@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs a named subset of the official kit's cases on Linux, under the resource watchdog.
-# Usage: KIT_CASES=case_a,case_b probes/harness-llm-runner-conformance/filtered-kit.sh
+# Usage: [KIT_HOST=claude-code] KIT_CASES=case_a,case_b probes/harness-llm-runner-conformance/filtered-kit.sh
+# KIT_HOST=claude-code runs the cases on Claude Code instead of OpenCode 2.
 # The kit has no case-selection API, so this extracts the exact crate the lockfile pins,
 # checks its checksum, and filters only the loop over CASES; case bodies are unchanged.
 set -euo pipefail
@@ -62,12 +63,15 @@ for path in root.rglob('*'):
 text = '\n'.join(selected).replace(str(root), '<scratch>') + '\n'
 (evidence / 'cut-trace.log').write_text(text)
 # KIT_KEEP_LOGS=1 keeps every log file the case scratch held (the harness module's
-# included), since the scratch is removed below.
+# included), since the scratch is removed below, and each Claude Code session folder's
+# launch prompt and session files (`.txt`, `.jsonl`), which record what Claude Code was
+# started with and the requests it made.
 if os.environ.get('KIT_KEEP_LOGS') == '1':
     import shutil
     kept = evidence / 'logs'
     for path in root.rglob('*'):
-        if path.is_file() and not path.is_symlink() and ('.log' in path.name or 'stderr' in path.name or 'logs' in path.parts):
+        claude_code = 'claude-code' in path.parts and path.suffix in ('.txt', '.jsonl')
+        if path.is_file() and not path.is_symlink() and ('.log' in path.name or 'stderr' in path.name or 'logs' in path.parts or claude_code):
             target = kept / path.relative_to(root)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, target)
@@ -98,8 +102,21 @@ git -C "$work/sub" init --quiet
 git -C "$source_repository" rev-parse --path-format=absolute --git-path objects > "$work/sub/.git/objects/info/alternates"
 git -C "$work/sub" update-ref --no-deref HEAD "$pin"
 export THALAMUS_SUBCONSCIOUS_ROOT="$work/sub"
-"$root/probes/opencode-linux/fetch.sh" "$work/opencode"
-export THALAMUS_OPENCODE2_BIN="$work/opencode/opencode"
+# KIT_HOST=claude-code runs the kit's sessions on Claude Code instead of OpenCode 2.
+case "${KIT_HOST:-opencode2}" in
+opencode2)
+    "$root/probes/opencode-linux/fetch.sh" "$work/opencode"
+    export THALAMUS_OPENCODE2_BIN="$work/opencode/opencode"
+    ;;
+claude-code)
+    "$root/probes/claude-code-linux/fetch.sh" "$work/claude-code"
+    export THALAMUS_CLAUDE_CODE_BIN="$work/claude-code/claude"
+    ;;
+*)
+    echo "KIT_HOST=$KIT_HOST: name opencode2 or claude-code" >&2
+    exit 2
+    ;;
+esac
 cargo build --locked --manifest-path "$work/sub/Cargo.toml" --bin ck-subc --bin ck-bus -j 8 \
     --target-dir "$CARGO_TARGET_DIR/daemon-$pin" --message-format=json-render-diagnostics \
     > "$evidence/daemon-build.jsonl"

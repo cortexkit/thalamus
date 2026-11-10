@@ -67,6 +67,29 @@ test("neutral queue defers encoding, uses host ids and sends no model digest", a
   } finally { queue.close(); }
 });
 
+test("neutral queue keeps a refusal for a message's own content by name and never resends it", async () => {
+  for (const reason of ["message_too_large", "invalid_request", "invalid_message"]) {
+    let sent = 0;
+    const queue = createQueue({ ...codec, client: batchClient(async () => {
+      sent++;
+      return { accepted: false, reason };
+    }) });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      queue.configure({ lineage: "line" });
+      queue.enqueue({ messages: [{ message: entry("e1") }], steps: [] });
+      // A retried refusal leaves the queue waiting on its backoff, so it never goes idle.
+      const idle = await Promise.race([
+        queue.idle().then(() => true),
+        new Promise<boolean>((done) => { timer = setTimeout(() => done(false), 2000); }),
+      ]);
+      assert.equal(idle, true, `${reason} was retried`);
+      assert.equal(queue.refusal, reason);
+      assert.equal(sent, 1, `${reason} was sent again`);
+    } finally { clearTimeout(timer); queue.close(); }
+  }
+});
+
 test("neutral queue resync uses the host id accessor and preserves render evidence", async () => {
   const batches: Observed[] = [];
   const queue = createQueue({ ...codec, client: batchClient(async (batch) => {

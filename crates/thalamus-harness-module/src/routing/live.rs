@@ -8,14 +8,36 @@ enum Failure {
     Transport,
     /// No module provides the capability asked for.
     Unprovided,
+    /// The target module's own refusal of the call: an error it answered on the route.
     Refusal(Value),
+    /// The daemon refused the call before the target's handler saw it: it refused to
+    /// open the route (or relayed the target's refusal to bind it), or answered on the
+    /// route with one of [`DAEMON_ROUTE_CODES`].
+    Daemon(Value),
 }
+
+/// The codes the daemon itself answers with on an open route (subconscious
+/// `RouterError::to_error_frame` and its request forwarding): the route ended or went
+/// stale, the target is draining for a reload, the target's reply was too large to
+/// deliver, or the daemon's own backend failed. An error carrying one of these is the
+/// daemon's, never the target module's answer, even when the daemon didn't mark it as
+/// its own.
+const DAEMON_ROUTE_CODES: &[&str] = &[
+    "unknown_channel",
+    "stale_route_epoch",
+    "module_reloading",
+    "frame_too_large",
+    "backend_error",
+];
 
 fn failure(error: CallError) -> Failure {
     if let Some(body) = error.route_open_refusal() {
-        return Failure::Refusal(json!({"code":body.code,"detail":body.detail}));
+        return Failure::Daemon(json!({"code":body.code,"detail":body.detail}));
     }
     match error {
+        CallError::Module(body) if DAEMON_ROUTE_CODES.contains(&body.code.as_str()) => {
+            Failure::Daemon(json!({"code":body.code,"detail":body.detail}))
+        }
         CallError::Module(body) => Failure::Refusal(json!({"code":body.code,"detail":body.detail})),
         CallError::CapabilityUnprovided { .. } => Failure::Unprovided,
         CallError::CapabilityAmbiguous { .. } | CallError::InvalidCapabilityIdentifier { .. } => {
@@ -218,7 +240,9 @@ impl Provider for Live {
         // any other failure leaves routing unanswered, not absent.
         let module = result.map_err(|failure| match failure {
             Failure::Unprovided => Undiscovered::NoRouter,
-            Failure::Transport | Failure::Refusal(_) => Undiscovered::Unavailable,
+            Failure::Transport | Failure::Refusal(_) | Failure::Daemon(_) => {
+                Undiscovered::Unavailable
+            }
         })?;
         let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
         if cached
@@ -231,9 +255,12 @@ impl Provider for Live {
         Ok(module)
     }
 
-    async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, Value> {
-        let identity = self.identity.clone().ok_or(Value::Null)?;
-        let connection = self.connection().await.map_err(|_| Value::Null)?;
+    async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, CallFailure> {
+        let identity = self.identity.clone().ok_or(CallFailure::Unreachable)?;
+        let connection = self
+            .connection()
+            .await
+            .map_err(|_| CallFailure::Unreachable)?;
         let mut flight = InFlight {
             live: self,
             connection: connection.clone(),
@@ -259,19 +286,34 @@ impl Provider for Live {
             .await;
         flight.armed = matches!(&result, Err(Failure::Transport));
         let reply = result.map_err(|error| match error {
-            Failure::Refusal(body) => {
-                if body["code"] == "unknown_module" {
+            // A refusal naming a code is routing's own.
+            Failure::Refusal(body) if body["code"].is_string() => CallFailure::Refused(body),
+            Failure::Daemon(body) if body["code"].is_string() => {
+                // No module of that id is registered any more, it was removed, or it isn't
+                // running: routing may be back under another id (a renamed module runs
+                // under its new id while the old entry stays stopped), so the next
+                // discovery asks again. Asking again costs one lookup when it is the same
+                // module after all.
+                if body["code"] == "unknown_module"
+                    || body["code"] == "module_removed"
+                    || body["code"] == "target_unavailable"
+                {
                     self.forget_provider(&connection, module);
                 }
-                body
+                CallFailure::Daemon(body)
             }
-            Failure::Transport | Failure::Unprovided => Value::Null,
+            // No module, or more than one, could take the call: nothing answered it.
+            Failure::Refusal(_) | Failure::Daemon(_) | Failure::Transport | Failure::Unprovided => {
+                CallFailure::Unreachable
+            }
         })?;
-        let body: Value = serde_json::from_slice(&reply).map_err(|_| Value::Null)?;
+        // From here an answer came back, so one that can't be read is unreadable, not
+        // unanswered.
+        let body: Value = serde_json::from_slice(&reply).map_err(|_| CallFailure::Unreadable)?;
         if body.as_object().is_none_or(|o| o.len() != 1) {
-            return Err(Value::Null);
+            return Err(CallFailure::Unreadable);
         }
-        body.get("result").cloned().ok_or(Value::Null)
+        body.get("result").cloned().ok_or(CallFailure::Unreadable)
     }
 }
 

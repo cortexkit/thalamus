@@ -224,6 +224,42 @@ fn a_reader_following_the_file_as_it_grows_gives_the_same_ids() {
     assert_eq!(seen_requests, 6);
 }
 
+/// Lines one reader's refresh took in are still news to the host's pass over the journal
+/// ([`Journal::take_grown`]): a read for the gateway or the session's compaction that
+/// refreshes first doesn't hide a new prompt from the pass that hands it to the runner.
+/// A line cut in two is no news until its end is written, and news is told once.
+#[test]
+fn lines_another_reader_took_in_are_news_to_the_next_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read-by-others.jsonl");
+    let mut journal = Journal::new(&path);
+    assert!(!journal.take_grown(), "no file yet");
+    let mut out = std::fs::File::create(&path).unwrap();
+    let (first, rest) = SESSION.split_at(SESSION.find('\n').unwrap() + 1);
+    out.write_all(first.as_bytes()).unwrap();
+    out.write_all(&rest.as_bytes()[..5]).unwrap();
+    out.flush().unwrap();
+    // Another reader refreshes first; the pass's own refresh then reads nothing new.
+    assert!(journal.refresh().unwrap());
+    assert!(!journal.refresh().unwrap());
+    assert!(
+        journal.take_grown(),
+        "the pass missed the line another reader read"
+    );
+    assert!(!journal.take_grown(), "the same lines were news twice");
+    // More of the cut line, still without its end: no news.
+    out.write_all(&rest.as_bytes()[5..6]).unwrap();
+    out.flush().unwrap();
+    assert!(!journal.refresh().unwrap());
+    assert!(!journal.take_grown(), "half a line was news");
+    // The rest of the cut line, read by another reader first again.
+    let end = rest.find('\n').unwrap() + 1;
+    out.write_all(&rest.as_bytes()[6..end]).unwrap();
+    out.flush().unwrap();
+    assert!(journal.refresh().unwrap());
+    assert!(journal.take_grown());
+}
+
 #[test]
 fn a_prompt_lands_in_the_first_request_that_carried_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -304,6 +340,166 @@ fn a_prompt_of_files_alone_lands_in_the_first_message_carrying_them() {
         journal.landing("p0", "first", &[]).unwrap(),
         Some(message_hash(&first))
     );
+}
+
+/// On a session recorded with host-text rules from version 1 on, every read serves the
+/// photo's message without the note Claude Code added naming its saved copy, while the
+/// entry keeps the id Claude Code's hash gives it and the prompt still lands there. A
+/// session recorded with none serves the note as Claude Code wrote it.
+#[test]
+fn a_session_recorded_with_host_text_rules_reads_without_image_notes() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("sessions").join("s");
+    let file = super::super::process::session_file(
+        &folder,
+        std::path::Path::new("/work/project"),
+        uuid::Uuid::nil(),
+    );
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let image = json!({"type": "image", "source": {"type": "base64",
+        "media_type": "image/png", "data": "iVBORw0KGgo="}});
+    let saved = folder.join("tmp/claude-999/-work-project/s/images/1.png");
+    let note = json!({"type": "text", "text": format!("[Image: source: {}]", saved.display())});
+    let said = json!({"type": "text", "text": "What is in this photo?"});
+    let first = json!({"role": "user", "content": "first"});
+    let answer = json!({"role": "assistant", "content": [{"type": "text", "text": "Done."}]});
+    let photo = json!({"role": "user", "content": [said, image, note]});
+    let row = |uuid: &str, content: Value, meta: bool| {
+        let mut row = json!({"type": "user", "uuid": uuid,
+            "message": {"role": "user", "content": content}});
+        if meta {
+            row["isMeta"] = json!(true);
+        }
+        row.to_string()
+    };
+    let text = [
+        row("p0", json!("first"), false),
+        blob(&first),
+        request("r0", None, 0, &[&first]),
+        blob(&answer),
+        row("m1", json!([said, image]), false),
+        row("m1-note", json!([note]), true),
+        blob(&photo),
+        request("r1", Some("r0"), 1, &[&answer, &photo]),
+    ]
+    .join("\n")
+        + "\n";
+    std::fs::write(&file, text).unwrap();
+    let read = |rules: u32| {
+        let mut journal = Journal::for_session(&file, rules);
+        journal.refresh().unwrap();
+        let mids: Vec<String> = journal
+            .entries(false)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.mid)
+            .collect();
+        let landed = journal
+            .landing("m1", "What is in this photo?", &["image"])
+            .unwrap();
+        let bodies = journal
+            .bodies(&mids.iter().map(String::as_str).collect::<Vec<_>>())
+            .unwrap();
+        (mids, landed, bodies)
+    };
+    let (mids, landed, bodies) = read(1);
+    assert_eq!(mids[2], message_hash(&photo));
+    assert_eq!(landed.as_deref(), Some(mids[2].as_str()));
+    assert_eq!(
+        bodies[&mids[2]],
+        json!({"role": "user", "content": [said, image]})
+    );
+    let (old_mids, old_landed, old_bodies) = read(0);
+    assert_eq!((old_mids.clone(), old_landed), (mids.clone(), landed));
+    assert_eq!(old_bodies[&mids[2]], photo);
+    assert_eq!(
+        Journal::new(&file).image_notes,
+        None,
+        "a reader with no rules takes nothing out"
+    );
+    for mid in &mids[..2] {
+        assert_eq!(bodies[mid], old_bodies[mid]);
+    }
+}
+
+/// On a session recorded with host-text rules from version 2 on, the turn after a run
+/// its output cap held reads without Claude Code's continuation and the interrupt marker
+/// its held request left, merged in front of the person's prompt: the entry keeps the id
+/// Claude Code's hash gives it, the prompt still lands there, and the marker it no longer
+/// serves isn't marked as host text. A session recorded with version 1 serves the message
+/// as Claude Code wrote it, its marker marked.
+#[test]
+fn a_session_recorded_with_rules_2_reads_without_held_continuations() {
+    use super::held_continuation::CONTINUATION;
+    use super::host_parts::{HostBlock, INTERRUPTED_MARKER};
+    let dir = tempfile::tempdir().unwrap();
+    let file = super::super::process::session_file(
+        &dir.path().join("sessions").join("s"),
+        std::path::Path::new("/work/project"),
+        uuid::Uuid::nil(),
+    );
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let text = |text: &str| json!({"type": "text", "text": text});
+    let first = json!({"role": "user", "content": "bounded response"});
+    let cut = json!({"role": "assistant", "content": [text("one two three")]});
+    let next = json!({"role": "user", "content": [text(&format!("{CONTINUATION}\n")),
+        text(&format!("{INTERRUPTED_MARKER}\n")), text("and next?")]});
+    let row = |uuid: &str, content: Value| {
+        json!({"type": "user", "uuid": uuid, "message": {"role": "user", "content": content}})
+            .to_string()
+    };
+    let lines = [
+        row("p0", json!("bounded response")),
+        blob(&first),
+        request("r0", None, 0, &[&first]),
+        blob(&cut),
+        row("c1", json!([text(CONTINUATION)])),
+        row("i1", json!([text(INTERRUPTED_MARKER)])),
+        row("p1", json!("and next?")),
+        blob(&next),
+        request("r1", Some("r0"), 1, &[&cut, &next]),
+    ]
+    .join("\n")
+        + "\n";
+    std::fs::write(&file, lines).unwrap();
+    let read = |rules: u32| {
+        let mut journal = Journal::for_session(&file, rules);
+        journal.refresh().unwrap();
+        let mids: Vec<String> = journal
+            .entries(false)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.mid)
+            .collect();
+        let landed = journal.landing("p1", "and next?", &[]).unwrap();
+        let bodies = journal
+            .bodies(&mids.iter().map(String::as_str).collect::<Vec<_>>())
+            .unwrap();
+        let marked = journal.host_blocks(&mids[2]).unwrap();
+        (mids, landed, bodies, marked)
+    };
+    let (mids, landed, bodies, marked) = read(2);
+    assert_eq!(mids[2], message_hash(&next));
+    assert_eq!(landed.as_deref(), Some(mids[2].as_str()));
+    // Served as Claude Code serves a message of one text block: as its text.
+    assert_eq!(
+        bodies[&mids[2]],
+        json!({"role": "user", "content": "and next?"})
+    );
+    assert_eq!(marked, []);
+    let (old_mids, old_landed, old_bodies, old_marked) = read(1);
+    assert_eq!((old_mids.clone(), old_landed), (mids.clone(), landed));
+    assert_eq!(old_bodies[&mids[2]], next);
+    assert_eq!(
+        old_marked,
+        [HostBlock {
+            index: 1,
+            code: Some(cortexkit_role_llm_runner::display::host_codes::INTERRUPTED)
+        }]
+    );
+    for mid in &mids[..2] {
+        assert_eq!(bodies[mid], old_bodies[mid]);
+    }
 }
 
 /// A journal line for a blob holding `message`.

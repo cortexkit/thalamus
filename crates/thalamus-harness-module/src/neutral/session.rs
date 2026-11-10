@@ -92,6 +92,9 @@ pub struct Facts {
     /// host for the session's newest request, sent on notices only. The host renders
     /// them into the provider's request, so they are estimates.
     pub surface: Option<SurfaceCounts>,
+    /// Persistent notes the next request renders, estimated at four UTF-8 bytes a
+    /// token. Cleared turn reminders are excluded. Only notices use this count.
+    pub notes_tokens: Option<u64>,
     /// The fill of each step whose usage isn't how full the window was, read from the
     /// host rows the session's entries were mapped from ([`fill`]). Empty, every step's
     /// usage is its fill reading.
@@ -103,6 +106,11 @@ pub struct Facts {
     /// The harness Setup names for the sessions the provider creates for this session's
     /// work (`child_harness`, W5.1), when the session's own host can't create them.
     pub child_harness: Option<String>,
+    /// The session's signed floor its requests render under
+    /// ([`crate::runner::signed_floor`]): every plan leaves out the signed parts at or
+    /// before it on a route that binds them, and Setup and conditions name it to a
+    /// provider that declared `compaction-signed-floor/v1`.
+    pub signed_floor: Option<crate::runner::signed_floor::Floor>,
 }
 
 /// The token counts of a request's system text and tool definitions.
@@ -131,6 +139,11 @@ impl Facts {
         super::setup::rules(&self.model)
     }
 
+    /// The session's signed floor as the view library's checks take it.
+    fn check_floor(&self) -> cortexkit_compaction_view::rules::Floor<'_> {
+        crate::runner::signed_floor::check_floor(self.signed_floor.as_ref())
+    }
+
     /// The session's conditions for a notice or ride over `entries`, its numbered
     /// entries. `last_prompt_tokens` is the prompt size of the newest request with a
     /// measured one: the fill reading of the newest assistant entry that has one
@@ -146,18 +159,26 @@ impl Facts {
     /// A session moved here (`moved`) counts only replies after its move: a reply from
     /// before it measured a request another host sent, over history the provider's
     /// first view has since cut, so until one arrives it sends no measurement.
+    ///
+    /// The session's signed floor goes on them only for a provider that declared
+    /// `compaction-signed-floor/v1` at its latest Setup (`floor_declared`, compaction
+    /// contract W1.4).
     fn conditions(
         &self,
         entries: &[Entry],
         moved: Option<&Moved>,
         steps: &prompt_view::Recent,
+        floor_declared: bool,
     ) -> Conditions {
-        let conditions = Conditions::new(
+        let mut conditions = Conditions::new(
             self.model.clone(),
             self.context_window,
             self.output_reserve,
             self.rules(),
         );
+        if let Some(floor) = &self.signed_floor {
+            conditions = conditions.with_signed_floor(floor.contract(), floor_declared);
+        }
         let own = moved
             .and_then(|moved| entries.iter().position(|entry| entry.mid == moved.through))
             .map_or(entries, |at| &entries[at + 1..]);
@@ -175,25 +196,49 @@ impl Facts {
         }
     }
 
-    /// A notice's conditions: [`Self::conditions`] and, when known, the newest request's
-    /// system-text and tool-definition counts, marked inexact because the host renders
-    /// them. Rides never carry these.
+    /// A notice's conditions: [`Self::conditions`], the newest request's system-text
+    /// and tool-definition counts, and the persistent notes the next request carries.
+    /// A declaring provider gets notes separately; others get them in the system
+    /// count. All are inexact because the host renders them. A ride request (the runner
+    /// asking the provider for a new view just before a model request) omits all three.
     fn notice_conditions(
         &self,
         entries: &[Entry],
         moved: Option<&Moved>,
         steps: &prompt_view::Recent,
+        floor_declared: bool,
+        notes_declared: bool,
     ) -> Conditions {
-        let conditions = self.conditions(entries, moved, steps);
+        let mut conditions = self.conditions(entries, moved, steps, floor_declared);
+        if let Some(notes) = self.notes_tokens {
+            conditions =
+                conditions.with_notes_tokens(SurfaceTokens::new(notes, false), notes_declared);
+        }
         match self.surface {
-            Some(counts) => conditions
-                .with_system_tokens(SurfaceTokens::new(counts.system, false))
-                .with_tools_tokens(SurfaceTokens::new(counts.tools, false)),
+            Some(counts) => {
+                let conditions =
+                    conditions.with_tools_tokens(SurfaceTokens::new(counts.tools, false));
+                if !notes_declared && self.notes_tokens.is_none() {
+                    // An unknown note count also makes the legacy combined count
+                    // unknown; the tool definitions remain independently countable.
+                    return conditions;
+                }
+                conditions.with_system_tokens(SurfaceTokens::new(
+                    counts.system.saturating_add(if notes_declared {
+                        0
+                    } else {
+                        self.notes_tokens.unwrap_or(0)
+                    }),
+                    false,
+                ))
+            }
             None => conditions,
         }
     }
 
-    fn setup_session(&self) -> Session<'_> {
+    /// What Setup describes; `floor_declared` says whether the provider declared
+    /// `compaction-signed-floor/v1`, which the session's floor goes to only then.
+    fn setup_session(&self, floor_declared: bool) -> Session<'_> {
         Session {
             preset: &self.preset,
             model: &self.model,
@@ -201,6 +246,11 @@ impl Facts {
             output_reserve: self.output_reserve,
             detects_cache_expiry: self.detects_cache_expiry,
             child_harness: self.child_harness.as_deref(),
+            signed_floor: self
+                .signed_floor
+                .as_ref()
+                .filter(|_| floor_declared)
+                .map(crate::runner::signed_floor::Floor::contract),
         }
     }
 }
@@ -258,6 +308,7 @@ pub struct Compaction {
     /// The view each session's latest step answers rendered with, which names the view
     /// behind the prompt size a notice or ride reports ([`prompt_view`]).
     steps: prompt_view::RenderedSteps,
+    pub(crate) plan_note_previews: crate::runner::plan_notes::Previews,
     /// Set by tests that compare requests built from kept entries with requests built
     /// afresh, on the runner that builds them afresh: the view library's plan is then
     /// also run again rather than taken from the estimate.
@@ -276,6 +327,7 @@ impl Compaction {
             mapped: mapped::MappedWindows::default(),
             counts: super::counts::Cache::default(),
             steps: prompt_view::RenderedSteps::default(),
+            plan_note_previews: Default::default(),
             #[cfg(test)]
             fresh: std::sync::atomic::AtomicBool::new(false),
         }
@@ -427,7 +479,17 @@ impl Compaction {
     }
 
     /// Call Setup now. `newest` is the session's newest entry, `None` for an empty
-    /// transcript.
+    /// transcript. Each Setup also reads, from the daemon's catalog, whether the provider
+    /// declares `compaction-entry-speaks-for/v1` (compaction contract W1.4), and every
+    /// entry served to it until the next Setup follows that answer. A catalog that can't
+    /// be read counts as no declaration: an entry then goes without its agent, as it went
+    /// before the member existed, rather than with a member the provider may not read.
+    ///
+    /// The catalog is read the same way for `compaction-signed-floor/v1` before Setup is
+    /// sent, since Setup itself carries the session's signed floor only to a provider that
+    /// declares it; conditions follow the same answer until the next Setup.
+    /// The separate note-count declaration is also read at each Setup and kept for
+    /// notices until the next one; an unreadable catalog keeps the legacy combined count.
     pub async fn setup(
         &self,
         session_ref: &str,
@@ -440,10 +502,38 @@ impl Compaction {
             let _guard = self.lock(session_ref).lock_owned().await;
             self.read(session_ref)?.views.applied_name()
         };
-        let request = super::setup::request(&facts.setup_session(), applied, newest, now_ms);
-        let outcome = provider::setup(route, &request).await;
+        let signed_floor = route
+            .provides(cortexkit_role_compaction::COMPACTION_SIGNED_FLOOR_PROVIDES)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::info!(target: "runner", session_ref, provider = %facts.provider, %error,
+                    "the catalog couldn't say whether the compaction provider takes the signed floor; it isn't sent until the next Setup");
+                false
+            });
+        let request =
+            super::setup::request(&facts.setup_session(signed_floor), applied, newest, now_ms);
+        // Both calls leave the module with the session's lock released, as every call to
+        // another module does here: that lock also orders the session's model steps. What
+        // they answer is stored under the lock below.
+        let (outcome, declared, notes_declared) = tokio::join!(
+            provider::setup(route, &request),
+            route.provides(cortexkit_role_compaction::COMPACTION_ENTRY_SPEAKS_FOR_PROVIDES),
+            route.provides(cortexkit_role_compaction::COMPACTION_NOTES_TOKENS_PROVIDES)
+        );
+        let entry_speaks_for = declared.unwrap_or_else(|error| {
+            tracing::info!(target: "runner", session_ref, provider = %facts.provider, %error,
+                "the catalog couldn't say whether the compaction provider takes entry attribution; its entries go without it until the next Setup");
+            false
+        });
         let _guard = self.lock(session_ref).lock_owned().await;
         let mut stored = self.load(session_ref)?;
+        stored.setup.entry_speaks_for = entry_speaks_for;
+        stored.setup.signed_floor = signed_floor;
+        stored.setup.notes_tokens = notes_declared.unwrap_or_else(|error| {
+            tracing::info!(target: "runner", session_ref, provider = %facts.provider, %error,
+                "the catalog couldn't say whether the provider takes separate note counts; they stay in the system count until the next Setup");
+            false
+        });
         match &outcome {
             SetupOutcome::Ready => {
                 stored.setup.ready = true;
@@ -865,12 +955,15 @@ impl Compaction {
                     entries,
                     stored.views.moved.as_ref(),
                     &self.steps.of(session_ref),
+                    stored.setup.signed_floor,
+                    stored.setup.notes_tokens,
                 );
                 let counting = self.counts.counting(&facts.model);
+                let speaks_for = stored.setup.entry_speaks_for;
                 let Some(notice) =
                     stored
                         .outbox
-                        .next(entries, applied, conditions, Some(&counting))
+                        .next(entries, applied, conditions, Some(&counting), speaks_for)
                 else {
                     return Ok(());
                 };
@@ -941,14 +1034,54 @@ impl Compaction {
         window: Option<&WindowBase>,
         sizes: Option<&mapped::PartSizes>,
     ) -> Result<StepPlan, String> {
+        self.before_step_sized_with_notes(
+            session_ref,
+            facts,
+            route,
+            before,
+            entries,
+            window,
+            sizes,
+            &|_| super::plan::NoteSize::default(),
+        )
+        .await
+    }
+
+    /// [`Self::before_step_sized`], counting the notes each candidate plan renders.
+    /// The callback uses a snapshot prepared before the step: no host or store work
+    /// runs while the step holds its session lock.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn before_step_sized_with_notes(
+        &self,
+        session_ref: &str,
+        facts: &Facts,
+        route: &dyn Route,
+        before: &Before<'_>,
+        entries: &[Entry],
+        window: Option<&WindowBase>,
+        sizes: Option<&mapped::PartSizes>,
+        notes: &(dyn Fn(&HostPlan) -> super::plan::NoteSize + Sync),
+    ) -> Result<StepPlan, String> {
         let rules = facts.rules();
         // A pending view that still fits applies first: the request renders from it, so
         // whether the request fits is judged under it.
-        let (ready, failed_at, applied, applied_view, plan_version, moved, requests) = {
+        let (
+            ready,
+            failed_at,
+            applied,
+            applied_view,
+            plan_version,
+            moved,
+            requests,
+            floor_declared,
+        ) = {
             let _guard = self.lock(session_ref).lock_owned().await;
             let _span = span("step_state");
             let mut stored = self.load(session_ref)?;
-            if let Some((version, refusal)) = stored.views.at_step_boundary(entries, window, &rules)
+            if let Some((version, refusal)) =
+                stored
+                    .views
+                    .at_step_boundary(entries, window, &rules, facts.check_floor())
             {
                 log_refused(session_ref, version, &refusal, "step boundary");
                 stored.outbox.event(Event::ViewRefused { version, refusal });
@@ -963,6 +1096,7 @@ impl Compaction {
                 stored.views.applied_plan_version(),
                 stored.views.moved.clone(),
                 stored.requests.clone(),
+                stored.setup.signed_floor,
             )
         };
         // A failed Setup is called again at the next step, never twice in one.
@@ -989,6 +1123,14 @@ impl Compaction {
                 .expect("set-up set")
                 .insert(session_ref.to_owned());
         }
+        // Whether the provider takes the signed floor in conditions, as its latest Setup
+        // found: read again when this step may have just called Setup.
+        let floor_declared = if ready {
+            floor_declared
+        } else {
+            let _guard = self.lock(session_ref).lock_owned().await;
+            self.load(session_ref)?.setup.signed_floor
+        };
         // The request sends the history the applied view renders, not the whole
         // transcript: a long session whose view keeps a fraction of it isn't over its
         // window. `before.request_tokens` holds the rest of the request.
@@ -998,12 +1140,21 @@ impl Compaction {
         // below changes the applied view: run once here for the estimate, and taken as
         // the request's plan when the view stays. The estimate counts each kept part
         // whole, so it is the same under every plan version (`plan::rendered_tokens`).
-        let planned =
-            super::plan::host_plan(entries, applied_view.as_ref(), plan_version, window, &rules);
+        let floor = facts.signed_floor.as_ref();
+        let planned = super::plan::host_plan(
+            entries,
+            applied_view.as_ref(),
+            plan_version,
+            window,
+            &rules,
+            floor,
+        );
         let estimate = surface.saturating_add(match &planned {
-            Ok(plan) => super::plan::plan_tokens_sized(entries, plan, sizes),
+            Ok(plan) => super::plan::request_tokens_sized(entries, plan, sizes, notes(plan)),
             // As `rendered_tokens` estimates a view that doesn't fit: without it.
-            Err(_) => super::plan::rendered_tokens_sized(entries, None, window, &rules, sizes),
+            Err(_) => super::plan::host_plan(entries, None, plan_version, window, &rules, floor)
+                .map(|plan| super::plan::request_tokens_sized(entries, &plan, sizes, notes(&plan)))
+                .unwrap_or(0),
         });
         let mut before = before.clone();
         before.request_tokens = measured_estimate(entries, &facts.fills, &requests, estimate);
@@ -1032,7 +1183,12 @@ impl Compaction {
                 let mut request = RideRequest::new(
                     ride.causes.clone(),
                     ride.deadline_ms,
-                    facts.conditions(entries, moved.as_ref(), &self.steps.of(session_ref)),
+                    facts.conditions(
+                        entries,
+                        moved.as_ref(),
+                        &self.steps.of(session_ref),
+                        floor_declared,
+                    ),
                 );
                 if let Some(applied) = applied.clone() {
                     request = request.with_applied_view(applied);
@@ -1061,24 +1217,31 @@ impl Compaction {
                 // The ride went to the session's provider, the one module the runner asks
                 // for its views, so that module handed this view over.
                 let by = Some(facts.provider.as_str());
-                let refused =
-                    match stored
-                        .views
-                        .accept_from(by, view.clone(), entries, window, &rules)
-                    {
-                        Ok(()) => None,
-                        Err(Fit::Refused(refusal)) => Some(refusal),
-                        // It names a message before the window: checked over the whole
-                        // transcript at the next step, which reads it for this pending view.
-                        Err(Fit::Outside(_)) => stored.views.accept_unchecked_from(by, view).err(),
-                    };
+                let refused = match stored.views.accept_from(
+                    by,
+                    view.clone(),
+                    entries,
+                    window,
+                    &rules,
+                    facts.check_floor(),
+                ) {
+                    Ok(()) => None,
+                    Err(Fit::Refused(refusal)) => Some(refusal),
+                    // It names a message before the window: checked over the whole
+                    // transcript at the next step, which reads it for this pending view.
+                    Err(Fit::Outside(_)) => stored.views.accept_unchecked_from(by, view).err(),
+                };
                 if let Some(refusal) = refused {
                     log_refused(session_ref, version, &refusal, "ride answer");
                     stored.outbox.event(Event::ViewRefused { version, refusal });
                 }
             }
         }
-        if let Some((version, refusal)) = stored.views.at_step_boundary(entries, window, &rules) {
+        if let Some((version, refusal)) =
+            stored
+                .views
+                .at_step_boundary(entries, window, &rules, facts.check_floor())
+        {
             log_refused(session_ref, version, &refusal, "step boundary");
             stored.outbox.event(Event::ViewRefused { version, refusal });
         }
@@ -1106,6 +1269,7 @@ impl Compaction {
                 version,
                 window,
                 &rules,
+                floor,
             ),
         };
         let plan = match planned {
@@ -1131,6 +1295,7 @@ impl Compaction {
                     stored.views.applied_plan_version(),
                     window,
                     &rules,
+                    floor,
                 )
                 .map_err(|refusal| format!("transcript doesn't plan: {refusal:?}"))?
             }
@@ -1149,16 +1314,16 @@ impl Compaction {
         // answer may have just replaced.
         let estimate = if stored.views.applied.as_ref().map(|view| view.version)
             == applied_view.as_ref().map(|view| view.version)
+            && version == plan_version
         {
             estimate
         } else {
             let _span = span("estimate");
-            surface.saturating_add(super::plan::rendered_tokens_sized(
+            surface.saturating_add(super::plan::request_tokens_sized(
                 entries,
-                stored.views.applied.as_ref(),
-                window,
-                &rules,
+                &plan,
                 sizes,
+                notes(&plan),
             ))
         };
         // Some requests never go out, whatever else the step found: one that would send
@@ -1242,12 +1407,19 @@ impl Compaction {
         let _guard = self.lock(session_ref).lock_owned().await;
         let mut views = self.read(session_ref)?.views;
         let rules = facts.rules();
-        views.at_step_boundary(entries, window, &rules);
+        let floor = facts.signed_floor.as_ref();
+        views.at_step_boundary(entries, window, &rules, facts.check_floor());
         let version = views.applied_plan_version();
-        let mut plan =
-            super::plan::host_plan(entries, views.applied.as_ref(), version, window, &rules)
-                .or_else(|_| super::plan::host_plan(entries, None, PLAN_VERSION, window, &rules))
-                .map_err(|refusal| format!("transcript doesn't plan: {refusal:?}"))?;
+        let mut plan = super::plan::host_plan(
+            entries,
+            views.applied.as_ref(),
+            version,
+            window,
+            &rules,
+            floor,
+        )
+        .or_else(|_| super::plan::host_plan(entries, None, PLAN_VERSION, window, &rules, floor))
+        .map_err(|refusal| format!("transcript doesn't plan: {refusal:?}"))?;
         if let (Some(moved), None) = (&views.moved, window) {
             plan.last_tag = last_number_after(entries, moved);
         }
@@ -1343,9 +1515,14 @@ impl Compaction {
     ) -> Result<(), InstallRefusal> {
         let _guard = self.lock(session_ref).lock_owned().await;
         let mut stored = self.load(session_ref).map_err(InstallRefusal::Store)?;
-        stored
-            .views
-            .install_moved(view, checkpoint, entries, window, &facts.rules())?;
+        stored.views.install_moved(
+            view,
+            checkpoint,
+            entries,
+            window,
+            &facts.rules(),
+            facts.check_floor(),
+        )?;
         self.save(session_ref, &mut stored)
             .map_err(InstallRefusal::Store)
     }
@@ -1379,6 +1556,7 @@ impl Compaction {
             entries,
             window,
             &facts.rules(),
+            facts.check_floor(),
             &mut stored,
             Some(&self.counts.counting(&facts.model)),
         )?

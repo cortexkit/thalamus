@@ -127,6 +127,17 @@ pub fn session_file(folder: &Path, project: &Path, session: uuid::Uuid) -> PathB
         .join(format!("{session}.jsonl"))
 }
 
+/// The private folder of the session whose Claude Code session file is `file`, when `file`
+/// is where [`session_file`] puts one: `<folder>/config/projects/<project>/<id>.jsonl`.
+pub fn session_folder(file: &Path) -> Option<PathBuf> {
+    let projects = file.parent()?.parent()?;
+    let config = projects.parent()?;
+    let laid_out = file.extension()? == "jsonl"
+        && projects.file_name()? == "projects"
+        && config_dir(config.parent()?) == config;
+    laid_out.then(|| config.parent().map(Path::to_path_buf))?
+}
+
 impl Spec {
     /// Claude Code's arguments for this start.
     pub fn arguments(&self) -> Vec<String> {
@@ -223,10 +234,13 @@ pub fn environment(folder: &Path) -> BTreeMap<String, String> {
             RUN_SELECTION_ENV.to_owned(),
             path(run_selection_file(folder)),
         ),
-        // Neither `/compact` nor automatic compaction may run: this host doesn't serve
-        // compaction, and a compaction Claude Code ran itself would rewrite the history
-        // the runner holds.
-        ("DISABLE_COMPACT".to_owned(), "1".to_owned()),
+        // Claude Code never compacts on its own: a compaction it ran itself would rewrite
+        // the history the runner holds. `/compact` stays a command, so the host can write
+        // the runner's compaction markers through it. A person's `/compact` never reaches
+        // it as one: the host escapes a prompt Claude Code would take for a command
+        // ([`super::stream::prompt_text`]). `DISABLE_COMPACT` would turn the runner's
+        // `/compact` line into text the model reads instead.
+        ("DISABLE_AUTO_COMPACT".to_owned(), "1".to_owned()),
         // Write the request journal whatever Claude Code's own feature flags say: the
         // session's history is read from it.
         ("CLAUDE_CODE_ELEGANT_MEADOW".to_owned(), "1".to_owned()),
@@ -703,7 +717,10 @@ pub(crate) mod tests {
         );
         assert!(env["XDG_CONFIG_HOME"].starts_with("/data/claude-code/sessions/s/home"));
         assert_eq!(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:4100");
-        assert_eq!(env["DISABLE_COMPACT"], "1");
+        // Claude Code never compacts by itself, and `/compact` stays a command for the
+        // host's markers: `DISABLE_COMPACT` would turn the marker line into model text.
+        assert_eq!(env["DISABLE_AUTO_COMPACT"], "1");
+        assert!(!env.contains_key("DISABLE_COMPACT"));
         assert_eq!(env["CLAUDE_CODE_ELEGANT_MEADOW"], "1");
         assert_eq!(env["DISABLE_AUTOUPDATER"], "1");
         assert_eq!(env["ANTHROPIC_API_KEY"], "thalamus-launch-0123");
@@ -968,6 +985,23 @@ pub(crate) mod tests {
             ),
             Path::new("/f/config/projects/-tmp-ccx-cwd/7301f099-9c3b-4b76-80af-c0cd2eab8105.jsonl")
         );
+        assert_eq!(
+            session_folder(&session_file(
+                Path::new("/f/s"),
+                Path::new("/tmp/ccx/cwd"),
+                uuid::Uuid::nil()
+            )),
+            Some(PathBuf::from("/f/s"))
+        );
+        for other in [
+            "/f/s/config/projects/p/x.json",
+            "/f/s/config/other/p/x.jsonl",
+            "/f/s/home/projects/p/x.jsonl",
+            "projects/p/x.jsonl",
+            "x.jsonl",
+        ] {
+            assert_eq!(session_folder(Path::new(other)), None, "{other}");
+        }
         assert_eq!(parse_version("2.1.318 (Claude Code)\n"), Some("2.1.318"));
         assert_eq!(parse_version("2.1.319"), None);
     }

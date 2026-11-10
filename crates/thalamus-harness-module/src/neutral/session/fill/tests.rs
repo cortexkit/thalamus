@@ -151,9 +151,11 @@ fn facts(fills: StepFills) -> Facts {
         context_window: 1_000_000,
         output_reserve: 32_000,
         surface: None,
+        notes_tokens: None,
         fills,
         detects_cache_expiry: false,
         child_harness: None,
+        signed_floor: None,
     }
 }
 
@@ -167,7 +169,7 @@ fn mapped(rows: &[Value]) -> Vec<Entry> {
 /// as the runner reads them.
 fn last_prompt_tokens(rows: &[Value]) -> Value {
     let conditions =
-        facts(opencode2::fills(rows)).conditions(&mapped(rows), None, &Default::default());
+        facts(opencode2::fills(rows)).conditions(&mapped(rows), None, &Default::default(), false);
     serde_json::to_value(conditions).unwrap()["last_prompt_tokens"].clone()
 }
 
@@ -376,7 +378,8 @@ fn pi_steps_read_their_usage() {
         Some(HANDOFF_BILLED)
     );
     assert_eq!(StepFills::default().reading(step), Some(HANDOFF_BILLED));
-    let conditions = facts(StepFills::default()).conditions(&entries, None, &Default::default());
+    let conditions =
+        facts(StepFills::default()).conditions(&entries, None, &Default::default(), false);
     assert_eq!(
         serde_json::to_value(conditions).unwrap()["last_prompt_tokens"],
         HANDOFF_BILLED

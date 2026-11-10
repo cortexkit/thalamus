@@ -10,27 +10,50 @@
 //! 3. shows the model the plan's tool names instead of Claude Code's MCP names, changing
 //!    only those bytes (`request.rs`), renders the plan's system text, plan notes and the
 //!    sends delivered with tool results into it from the runner's records (`render.rs`),
+//!    takes out Claude Code's notes naming its saved copy of each image on a session whose
+//!    host-text rules say so (`request.rs`),
 //!    and checks the result meets the provider's rules (`outbound.rs`). A request that
-//!    can't be rendered is held, never forwarded, and the module stops its turn;
+//!    can't be rendered is held, never forwarded, and the module stops its turn. On a
+//!    session whose plan names a compaction provider, the messages are rendered from the
+//!    session's compaction view instead, Claude Code's compaction marker taken out again
+//!    (`compaction.rs`, `anthropic.rs`); a step that can't be rendered is refused;
 //! 4. sends it with a Claude subscription routing chose, read from the vault, never with
 //!    Claude Code's key or the launch secret (`credential.rs`, `forward.rs`);
 //! 5. streams the response back with tool calls renamed to Claude Code's names, reading
 //!    the usage it reports (`stream.rs`).
 //!
 //! The module tells the gateway about its sessions through [`GatewaySessions`].
+//!
+//! A build with the `test-support` feature also has a pass-through mode for live tests
+//! (`pass_through.rs`): each request goes out with the credential Claude Code itself
+//! sent, from its own sign-in, in place of step 4. Every other step runs as above. A
+//! shipped build doesn't have the mode.
 
+mod anthropic;
+mod compaction;
 mod credential;
 mod forward;
 mod outbound;
+#[cfg(feature = "test-support")]
+mod pass_through;
+mod payer;
 mod render;
 mod request;
 mod scan;
+// Test builds only: a gateway sending to a loopback stand-in model with a fixed test
+// account (`stand_in.rs`). A shipped build has none of it.
+#[cfg(feature = "test-support")]
+pub mod stand_in;
 mod stream;
 #[cfg(test)]
 pub(crate) mod tests;
 
 pub use credential::Vault;
 pub use forward::Upstream;
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) use pass_through::ANSWERED;
+#[cfg(feature = "test-support")]
+pub use pass_through::LAUNCH_KEY_HEADER;
 pub use render::{
     answers_to_tell, first_entry, fresh_result, turn_prompt, FreshResult, Note, Rendering,
     ResultSend, PLAN_TEXT_MISSING,
@@ -69,6 +92,12 @@ const MAX_CONNECTIONS: usize = 256;
 /// given after this, a refusal it doesn't retry, reaches it only if the stop failed.
 pub const HELD_FOR: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long the gateway waits for the session's history to hold every message of a
+/// request it renders from the session's compaction view: Claude Code writes the newest
+/// ones (the prompt, or the tool results the request carries) to its session file around
+/// when it sends the request.
+pub const NEWEST_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// One forwarded request, for tests: its session, its body as Claude Code wrote it apart
 /// from tool names (what a gateway that renders nothing sends), and the body sent.
 #[cfg(test)]
@@ -82,6 +111,12 @@ pub(crate) static FORWARDED: std::sync::Mutex<Vec<Forwarded>> = std::sync::Mutex
 /// apart from tool names.
 #[cfg(test)]
 pub(crate) static HELD: std::sync::Mutex<Vec<(String, Vec<u8>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Every request of a hosted session a test's gateways refused themselves: the session,
+/// the status answered and why.
+#[cfg(test)]
+pub(crate) static REFUSED: std::sync::Mutex<Vec<(String, u16, String)>> =
     std::sync::Mutex::new(Vec::new());
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -107,6 +142,12 @@ impl LaunchSecret {
     /// The secret as Claude Code is given it (`ANTHROPIC_API_KEY`).
     pub fn expose(&self) -> &str {
         &self.0
+    }
+
+    /// Whether `other` is this same secret: the one a launch was given, told apart from a
+    /// later launch's.
+    pub fn is(&self, other: &Self) -> bool {
+        self.matches(other.0.as_bytes())
     }
 
     /// Whether `presented` is this secret, compared in time that doesn't depend on
@@ -135,6 +176,16 @@ pub struct HostedSession {
     pub session_ref: String,
     /// The secret the session's running Claude Code was launched with.
     pub launch_secret: LaunchSecret,
+    /// The rule taking Claude Code's image notes out of each request the session sends,
+    /// set for sessions created since that change (their stored launch records it); the
+    /// session-file reader takes them out
+    /// of its history by the same rule ([`crate::claude_code::journal::image_note`]).
+    pub image_notes: Option<crate::claude_code::journal::image_note::Notes>,
+    /// Whether each request the session sends has the continuations a run's output cap
+    /// held taken out, as its host-text rules say; the session-file reader takes them out
+    /// of its history by the same rule
+    /// ([`crate::claude_code::journal::held_continuation`]).
+    pub continuations_out: bool,
 }
 
 /// A main-thread request as the model will see it, for the session's render plan.
@@ -172,6 +223,11 @@ pub enum RenderPlan {
     /// held like one without its plan-text block, the module stops the turn, and the run
     /// ends `max_steps` ([`MAX_STEPS_REACHED`]).
     HeldAtStepLimit(String),
+    /// The request is Claude Code going on with an answer the run's output cap cut
+    /// ([`continues_cut_answer`]; `why` says so): it is held like one without its
+    /// plan-text block, the module stops the turn, and the run ends `completed` at the cap
+    /// ([`OUTPUT_LIMIT_REACHED`]).
+    HeldAtOutputCap(String),
 }
 
 /// The reason code a request held for its tools is reported with
@@ -189,6 +245,69 @@ pub const EFFORT_MISMATCH: &str = "effort_mismatch";
 /// The reason code a request is held with when its run already took the steps its step
 /// limit allows (`stop_when.max_steps`): the request would be one step too many.
 pub const MAX_STEPS_REACHED: &str = "max_steps_reached";
+
+/// The reason code a request is held with when it is Claude Code going on with an answer
+/// the run's output cap (`generation.max_output_tokens`) cut: the cap forbids the rest of
+/// that answer, so the run ends at the cap instead ([`OUTPUT_CAP_CONTINUATION`]).
+pub const OUTPUT_LIMIT_REACHED: &str = "output_limit_reached";
+
+/// The text Claude Code 2.1.318 sends, as the last text block of a user message of its
+/// own, to ask the model to go on after an answer stopped at `max_tokens`. Kept beside the
+/// rule that takes it out of the turns after a held one
+/// ([`crate::claude_code::journal::held_continuation`]).
+pub use crate::claude_code::journal::held_continuation::CONTINUATION as OUTPUT_CAP_CONTINUATION;
+
+/// Whether `sent`, a main-thread request as Claude Code wrote it, is Claude Code going on
+/// with an answer that stopped at `max_tokens`: its last message is a user message holding
+/// only [`OUTPUT_CAP_CONTINUATION`], exactly. A person's prompt of the same words is no
+/// such request: Claude Code sends its per-turn `role: system` message after a prompt.
+pub fn continues_cut_answer(sent: &Value) -> bool {
+    let Some(last) = sent["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+    else {
+        return false;
+    };
+    if last["role"] != "user" {
+        return false;
+    }
+    match &last["content"] {
+        Value::String(text) => text == OUTPUT_CAP_CONTINUATION,
+        Value::Array(blocks) => matches!(blocks.as_slice(),
+            [block] if block["type"] == "text" && block["text"] == OUTPUT_CAP_CONTINUATION),
+        _ => false,
+    }
+}
+
+/// The reason code a run ends with when the gateway refuses one of its compaction steps
+/// itself: a message the session's history doesn't hold, a marker it can't take out, or a
+/// plan it can't render over the request. The runner's own refusals carry their own code.
+pub const COMPACTION_UNAVAILABLE: &str = "compaction_unavailable";
+
+/// One message of a request on a session whose plan names a compaction provider, as the
+/// session's history knows it ([`GatewaySessions::known_messages`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KnownMessage {
+    /// The entry the message is: the provider's `msg_` id for an answer, the history's own
+    /// id for any other message.
+    pub mid: String,
+    /// The entry's ordinal in the session's transcript, as the render plan numbers it.
+    pub ordinal: u64,
+    /// The contract part id of each of the message's content blocks, in order, with string
+    /// content read as one text block and, on a session that takes Claude Code's image
+    /// notes out ([`HostedSession::image_notes`]), those notes taken out. `None` for a
+    /// block that is no part of this entry: a `tool_result` (it belongs to its call's tool
+    /// part, in the answer just before it), or a block that carries nothing.
+    pub parts: Vec<Option<String>>,
+}
+
+/// A compaction marker Claude Code put at the head of a request's first message, as the
+/// runner asked for it with `/compact <thalamus-marker id="<id>" checkpoint="<n>"/>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrittenMarker {
+    pub id: String,
+    pub checkpoint: u64,
+}
 
 /// What the gateway asks the module about the sessions it serves.
 #[async_trait]
@@ -246,11 +365,11 @@ pub trait GatewaySessions: Send + Sync {
     }
 
     /// A main-thread request of the session was held, never forwarded, because it can't
-    /// be rendered from the session's plan or doesn't carry its run's model and effort;
-    /// `reason` is a code ([`PLAN_TEXT_MISSING`], [`TOOLS_MISMATCH`], [`MODEL_MISMATCH`],
-    /// [`EFFORT_MISMATCH`], [`MAX_STEPS_REACHED`]). The module stops the session's running
-    /// turn. The request is answered only after [`HELD_FOR`], once Claude Code has dropped
-    /// it.
+    /// be rendered from the session's plan, doesn't carry its run's model and effort, or
+    /// would take its run past one of its limits; `reason` is a code ([`PLAN_TEXT_MISSING`],
+    /// [`TOOLS_MISMATCH`], [`MODEL_MISMATCH`], [`EFFORT_MISMATCH`], [`MAX_STEPS_REACHED`],
+    /// [`OUTPUT_LIMIT_REACHED`]). The module stops the session's running turn. The request
+    /// is answered only after [`HELD_FOR`], once Claude Code has dropped it.
     async fn held(&self, _session_ref: &str, _reason: &str) {}
 
     /// The request left out the plan notes placed after these messages (by entry id):
@@ -272,14 +391,86 @@ pub trait GatewaySessions: Send + Sync {
     fn tool_use(&self, _session_ref: &str, _message: &str, _tool_use: &str) {}
 
     /// A main-thread response of the session, provider message id `message`, came whole
-    /// (through its `message_stop`): one model step of its run. Told before Claude Code is
-    /// given the response's end, so before it can send the request that follows.
-    fn response_complete(&self, _session_ref: &str, _message: &str) {}
+    /// (through its `message_stop`), holding `blocks` content blocks: one model step of its
+    /// run. Told before Claude Code is given the response's end, so before it can send the
+    /// request that follows.
+    fn response_complete(&self, _session_ref: &str, _message: &str, _blocks: usize) {}
+
+    /// The counts main-thread response `message` of the session reported, once it came
+    /// whole: told just after [`Self::response_complete`].
+    fn response_usage(&self, _session_ref: &str, _message: &str, _usage: &Usage) {}
 
     /// What a main-thread response of the session shows while it streams, in order
     /// ([`LiveFrame`]): its start, the text and reasoning the model writes, and its end.
     /// Called as the bytes pass, so it must not wait.
     fn live(&self, _session_ref: &str, _frame: LiveFrame) {}
+
+    /// Whether the session's main-thread requests render from its compaction view: its plan
+    /// names a compaction provider. Asked for each request whose render plan is
+    /// [`RenderPlan::Render`]; with `false`, the default, the request's messages go out as
+    /// Claude Code wrote them.
+    async fn compacts(&self, _session_ref: &str) -> bool {
+        false
+    }
+
+    /// What the session's history knows of a request's messages, each named by Claude
+    /// Code's content hash of it ([`crate::claude_code::journal::message_hash`]), in request
+    /// order: the entry each one is, or `None` while the session file doesn't hold it yet.
+    /// A message identical to an earlier one of the request is the entry its place among
+    /// those repeats names, as the session file's request journal names entries. The
+    /// history is read afresh at each call, and the gateway asks again while a message is
+    /// unknown, for at most [`NEWEST_WAIT`]. `Err` says why the history can't be read.
+    async fn known_messages(
+        &self,
+        _session_ref: &str,
+        hashes: &[String],
+    ) -> Result<Vec<Option<KnownMessage>>, String> {
+        Ok(vec![None; hashes.len()])
+    }
+
+    /// The messages Claude Code dropped from its history at `marker` that the session's
+    /// view still renders: those after the cut of the view the marker was written for, up
+    /// to the marker, oldest first. Each is given as the bytes Claude Code sends that
+    /// message in when it isn't a request's last message (no cache marker, and a user or
+    /// system message holding one plain text block written as that text), read from the
+    /// session file. `Err` says why they can't be given: the runner never asked for that
+    /// marker, or the file no longer holds a message.
+    async fn marker_messages(
+        &self,
+        _session_ref: &str,
+        _marker: &WrittenMarker,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        Err("the session writes no compaction markers".to_owned())
+    }
+
+    /// The session's compaction step for one main-thread request, rendered at `at_ms` by
+    /// this machine's clock, asked once every message of the request is known: the render
+    /// plan, `None` when the session's plan names no compaction provider, or the code the
+    /// runner refused the step with, which it has already recorded against the run.
+    async fn compaction_step(
+        &self,
+        _session_ref: &str,
+        _at_ms: u64,
+    ) -> Result<Option<crate::neutral::plan::HostPlan>, String> {
+        Ok(None)
+    }
+
+    /// The gateway refused a compaction step of the session itself, for the reason `why`:
+    /// its run ends `error` with `code` ([`COMPACTION_UNAVAILABLE`]).
+    async fn compaction_refused(&self, _session_ref: &str, _code: &str, _why: &str) {}
+
+    /// The signed reasoning the session's signed floor leaves out of every request
+    /// (llm-runner §11.1.1) that `sent`, a main-thread request as Claude Code sent it,
+    /// carries: the `signature` of each such `thinking` block and the `data` of each such
+    /// `redacted_thinking` block ([`request::strip_signed`]). Empty, the default, for a
+    /// session without a floor. `Err` says why it can't be told.
+    async fn signed_floor(
+        &self,
+        _session_ref: &str,
+        _sent: &Value,
+    ) -> Result<std::collections::BTreeSet<String>, String> {
+        Ok(Default::default())
+    }
 }
 
 /// What the gateway is started with.
@@ -298,15 +489,22 @@ pub struct Gateway {
 impl Gateway {
     /// Listen on a free loopback port.
     pub async fn start(config: GatewayConfig) -> std::io::Result<Self> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let address = listener.local_addr()?;
-        let state = Arc::new(State {
+        Self::listen(State {
             sessions: config.sessions,
             vault: config.vault,
             sender: forward::Sender::new(config.upstream)?,
             sequence: AtomicU64::new(0),
-        });
-        let accept = tokio::spawn(accept(listener, state));
+            #[cfg(feature = "test-support")]
+            pass_through: false,
+        })
+        .await
+    }
+
+    /// Listen on a free loopback port and serve each request with `state`.
+    async fn listen(state: State) -> std::io::Result<Self> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = listener.local_addr()?;
+        let accept = tokio::spawn(accept(listener, Arc::new(state)));
         Ok(Self { address, accept })
     }
 
@@ -328,6 +526,10 @@ struct State {
     sender: forward::Sender,
     /// Numbers routing reports, which routing tells apart by it.
     sequence: AtomicU64,
+    /// Whether requests go out with Claude Code's own credential instead of one from the
+    /// vault (`pass_through.rs`).
+    #[cfg(feature = "test-support")]
+    pass_through: bool,
 }
 
 async fn accept(listener: TcpListener, state: Arc<State>) {
@@ -364,7 +566,15 @@ async fn accept(listener: TcpListener, state: Arc<State>) {
 
 async fn handle(state: Arc<State>, request: Request<Incoming>) -> Response<GatewayBody> {
     let (parts, body) = request.into_parts();
-    let hosted = match authenticate(&*state.sessions, &parts.headers) {
+    #[cfg(feature = "test-support")]
+    let authenticated = if state.pass_through {
+        pass_through::authenticate(&*state.sessions, &parts.headers)
+    } else {
+        authenticate(&*state.sessions, &parts.headers)
+    };
+    #[cfg(not(feature = "test-support"))]
+    let authenticated = authenticate(&*state.sessions, &parts.headers);
+    let hosted = match authenticated {
         Ok(hosted) => hosted,
         Err(refusal) => {
             // Read the upload before answering, so the client gets the answer rather
@@ -380,6 +590,12 @@ async fn handle(state: Arc<State>, request: Request<Incoming>) -> Response<Gatew
     result.unwrap_or_else(|refusal| {
         tracing::info!(target: "claude_code", session = %hosted.session_ref,
             status = refusal.status.as_u16(), reason = %refusal.message, "the gateway refused a request");
+        #[cfg(test)]
+        REFUSED.lock().unwrap_or_else(|p| p.into_inner()).push((
+            hosted.session_ref.clone(),
+            refusal.status.as_u16(),
+            refusal.message.clone(),
+        ));
         refusal.response()
     })
 }
@@ -389,14 +605,6 @@ fn authenticate(
     sessions: &dyn GatewaySessions,
     headers: &HeaderMap,
 ) -> Result<HostedSession, Refusal> {
-    let claude_session = headers
-        .get(SESSION_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| Refusal::unauthorized("the request names no Claude Code session"))?;
-    let hosted = sessions
-        .session(claude_session)
-        .ok_or_else(|| Refusal::unauthorized("the session is not hosted by this module"))?;
     let presented = headers
         .get("x-api-key")
         .map(HeaderValue::as_bytes)
@@ -405,6 +613,24 @@ fn authenticate(
                 .get("authorization")
                 .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
         });
+    hosted_with_key(sessions, headers, presented)
+}
+
+/// The hosted session a request names in its session header, if `presented` is the
+/// secret that session's Claude Code was launched with.
+fn hosted_with_key(
+    sessions: &dyn GatewaySessions,
+    headers: &HeaderMap,
+    presented: Option<&[u8]>,
+) -> Result<HostedSession, Refusal> {
+    let claude_session = headers
+        .get(SESSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| Refusal::unauthorized("the request names no Claude Code session"))?;
+    let hosted = sessions
+        .session(claude_session)
+        .ok_or_else(|| Refusal::unauthorized("the session is not hosted by this module"))?;
     if !presented.is_some_and(|key| hosted.launch_secret.matches(key)) {
         return Err(Refusal::unauthorized(
             "the request does not carry the session's launch key",
@@ -450,37 +676,78 @@ async fn serve(
     // Kept only for the tests' record of what each request would have been sent as.
     #[cfg(test)]
     let written = request.body.clone();
+    // Whether Claude Code's image notes are already out of the request.
+    let mut notes_out = false;
     let sent = match plan {
         RenderPlan::AsWritten => request.body,
-        RenderPlan::Render(rendering) => match render::render(&request.body, &value, &rendering) {
-            Ok(rendered) => {
-                if let Some((written, sent)) = rendered.thinking_budget {
+        RenderPlan::Render(rendering) => {
+            // A session whose plan names a compaction provider has its messages rendered
+            // from its view first, from the request as Claude Code sent it; the rendering
+            // below then places its plan text and output cap, and Claude Code's image notes
+            // are already out.
+            let compacted = if state.sessions.compacts(&hosted.session_ref).await {
+                compaction::messages(&*state.sessions, hosted, &body, &rendering)
+                    .await
+                    .map_err(|refused| Refusal::step(&refused))?
+            } else {
+                None
+            };
+            if let Some(compacted) = &compacted {
+                if !compacted.missing.is_empty() {
                     state
                         .sessions
-                        .thinking_budget_lowered(&hosted.session_ref, written, sent);
-                }
-                if !rendered.missing.is_empty() {
-                    state
-                        .sessions
-                        .notes_missing(&hosted.session_ref, &rendered.missing)
+                        .notes_missing(&hosted.session_ref, &compacted.missing)
                         .await;
                 }
-                if !rendered.unplaced.is_empty() {
+                if !compacted.unplaced.is_empty() {
                     tracing::warn!(target: "claude_code", session = %hosted.session_ref,
-                        calls = ?rendered.unplaced,
-                        "sends that rode tool results were left out of a request: it doesn't carry those calls' results, or can't tell which answer holds them");
+                        calls = ?compacted.unplaced,
+                        "turn notes were left out of a request: it doesn't carry their calls' results");
                 }
-                rendered.body
             }
-            Err(render::Unrendered::PlanText(why)) => {
-                #[cfg(test)]
-                HELD.lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((hosted.session_ref.clone(), request.body.clone()));
-                return Err(hold(state, hosted, render::PLAN_TEXT_MISSING, &why).await);
+            let (input, top) = match &compacted {
+                Some(compacted) => (
+                    compacted.body.as_slice(),
+                    Rendering {
+                        notes: Vec::new(),
+                        sends: Vec::new(),
+                        answers: Vec::new(),
+                        ..rendering.clone()
+                    },
+                ),
+                None => (request.body.as_slice(), rendering),
+            };
+            match render::render(input, &value, &top) {
+                Ok(rendered) => {
+                    if let Some((written, sent)) = rendered.thinking_budget {
+                        state
+                            .sessions
+                            .thinking_budget_lowered(&hosted.session_ref, written, sent);
+                    }
+                    if !rendered.missing.is_empty() {
+                        state
+                            .sessions
+                            .notes_missing(&hosted.session_ref, &rendered.missing)
+                            .await;
+                    }
+                    if !rendered.unplaced.is_empty() {
+                        tracing::warn!(target: "claude_code", session = %hosted.session_ref,
+                            calls = ?rendered.unplaced,
+                            "sends that rode tool results were left out of a request: it doesn't carry those calls' results, or can't tell which answer holds them");
+                    }
+                    notes_out = compacted.is_some();
+                    rendered.body
+                }
+                Err(render::Unrendered::PlanText(why)) => {
+                    #[cfg(test)]
+                    HELD.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push((hosted.session_ref.clone(), request.body.clone()));
+                    return Err(hold(state, hosted, render::PLAN_TEXT_MISSING, &why).await);
+                }
+                Err(render::Unrendered::Malformed(why)) => return Err(Refusal::invalid(&why)),
             }
-            Err(render::Unrendered::Malformed(why)) => return Err(Refusal::invalid(&why)),
-        },
+        }
         RenderPlan::Unavailable(why) => return Err(Refusal::plan_unavailable(&why)),
         RenderPlan::Held(why) => {
             #[cfg(test)]
@@ -510,6 +777,41 @@ async fn serve(
                 .push((hosted.session_ref.clone(), request.body.clone()));
             return Err(hold(state, hosted, MAX_STEPS_REACHED, &why).await);
         }
+        RenderPlan::HeldAtOutputCap(why) => {
+            #[cfg(test)]
+            HELD.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((hosted.session_ref.clone(), request.body.clone()));
+            return Err(hold(state, hosted, OUTPUT_LIMIT_REACHED, &why).await);
+        }
+    };
+    // Taken out last, from the request as rendered: the rendering finds blocks by their
+    // position in the request Claude Code sent. A request rendered from its compaction view
+    // had them taken out before its view was applied.
+    let sent = if hosted.continuations_out && !notes_out {
+        request::strip_held_continuations(&sent).map_err(|error| Refusal::invalid(&error))?
+    } else {
+        sent
+    };
+    let sent = match &hosted.image_notes {
+        Some(notes) if !notes_out => {
+            request::strip_image_notes(&sent, notes).map_err(|error| Refusal::invalid(&error))?
+        }
+        _ => sent,
+    };
+    // The signed reasoning the session's signed floor retires goes the same way, by its
+    // own bytes wherever the rendering left its block. A request rendered from the view's
+    // plan already left it out.
+    let sent = match notes_out {
+        false => {
+            let retired = state
+                .sessions
+                .signed_floor(&hosted.session_ref, &value)
+                .await
+                .map_err(|why| Refusal::plan_unavailable(&why))?;
+            request::strip_signed(&sent, &retired).map_err(|error| Refusal::invalid(&error))?
+        }
+        true => sent,
     };
     outbound::check(&sent).map_err(|error| Refusal::invalid(&error))?;
     #[cfg(test)]
@@ -519,13 +821,20 @@ async fn serve(
         sent.clone(),
     ));
 
-    let mut chosen =
-        credential::choose(&*state.sessions, &state.vault, &hosted.session_ref, model).await?;
     let path = parts
         .uri
         .path_and_query()
         .map_or("/v1/messages", |path| path.as_str());
     let outbound = Bytes::from(sent);
+    // A live test's gateway sends the request with Claude Code's own credential, read from
+    // no vault and chosen by no routing; the checks above have run all the same.
+    #[cfg(feature = "test-support")]
+    if state.pass_through {
+        let response = pass_through::send(state, hosted, parts, path, outbound).await?;
+        return respond(state, hosted, response, request.offered, None);
+    }
+    let mut chosen =
+        credential::choose(&*state.sessions, &state.vault, &hosted.session_ref, model).await?;
     let mut renewed = false;
     let response = loop {
         let headers = forward::upstream_headers(&parts.headers, &chosen.lease.token)?;
@@ -540,6 +849,15 @@ async fn serve(
             renewed = true;
             if let Ok(fresh) = state.vault.lease(&chosen.lease.account, true).await {
                 if fresh.record_version > chosen.lease.record_version {
+                    payer::answered(
+                        &state.sessions,
+                        hosted,
+                        &chosen,
+                        model,
+                        status,
+                        response.headers(),
+                    )
+                    .refused();
                     chosen.lease = fresh;
                     continue;
                 }
@@ -549,6 +867,14 @@ async fn serve(
     };
 
     let status = response.status();
+    let attempt = payer::answered(
+        &state.sessions,
+        hosted,
+        &chosen,
+        model,
+        status.as_u16(),
+        response.headers(),
+    );
     let now = std::time::SystemTime::now();
     let retry_after_secs = credential::retry_wait_secs(status.as_u16(), response.headers(), now);
     log_answer(hosted, &chosen, status, response.headers());
@@ -577,6 +903,20 @@ async fn serve(
             });
         }
     }
+    respond(state, hosted, response, request.offered, Some(attempt))
+}
+
+/// The provider's `response` as Claude Code gets it: streamed through with the tool calls
+/// renamed to Claude Code's names (`offered` holds the plan's), and the session told of
+/// each call, each finished answer and each live frame as it passes.
+fn respond(
+    state: &State,
+    hosted: &HostedSession,
+    response: Response<Incoming>,
+    offered: std::collections::BTreeSet<String>,
+    attempt: Option<Arc<payer::Attempt>>,
+) -> Result<Response<GatewayBody>, Refusal> {
+    let status = response.status();
     let encoded = response
         .headers()
         .get("content-encoding")
@@ -602,16 +942,26 @@ async fn serve(
         response.into_body(),
         status.as_u16(),
         &content_type,
-        Arc::new(request.offered),
-        Box::new(move |outcome| sessions.response_finished(&session_ref, &outcome)),
+        Arc::new(offered),
+        payer::on_finish(
+            attempt.clone(),
+            Box::new(move |outcome| sessions.response_finished(&session_ref, &outcome)),
+        ),
     )
     .with_calls(Box::new(move |message, tool_use| {
         calls_to.tool_use(&calls_of, message, tool_use)
     }))
-    .with_completed(Box::new(move |message| {
-        steps_to.response_complete(&steps_of, message)
-    }))
-    .with_live(Box::new(move |frame| live_to.live(&live_of, frame)));
+    .with_completed(payer::on_completed(
+        attempt.clone(),
+        Box::new(move |message, blocks, usage| {
+            steps_to.response_complete(&steps_of, message, blocks);
+            steps_to.response_usage(&steps_of, message, usage);
+        }),
+    ))
+    .with_live(payer::on_live(
+        attempt,
+        Box::new(move |frame| live_to.live(&live_of, frame)),
+    ));
     let mut answer = Response::new(UnsyncBoxBody::new(tee));
     *answer.status_mut() = status;
     *answer.headers_mut() = headers;
@@ -704,6 +1054,21 @@ impl Refusal {
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             message,
+            false,
+        )
+    }
+
+    /// A compaction step that was refused, by the runner or by the gateway: the message
+    /// names its code and says why. Not retried: Claude Code ends the turn, and the run
+    /// ends with the code.
+    fn step(refused: &compaction::Refused) -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            &format!(
+                "the model step was refused ({}): {}",
+                refused.code, refused.why
+            ),
             false,
         )
     }

@@ -50,6 +50,17 @@ pub struct Launch {
     /// events take their `agent` header from here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// The version of the host's rules for text it writes into the session's messages on
+    /// its own, which the module takes out of what the model and readers see
+    /// ([`Host::host_text_rules`]). Set from the host when the session is created and never
+    /// changed, so a deploy never changes bytes an existing session already sent (which
+    /// would throw away its prompt cache) or the messages its readers were served. Absent is
+    /// version 0, the rules from before there were any, which change nothing. A host reads
+    /// only the versions it has rules for: for Claude Code, version 1 takes out the note
+    /// naming its saved copy of each image. Builds before this field ignore it when they
+    /// read a stored launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_text_rules: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -75,6 +86,15 @@ pub struct RunLimitSupport {
     pub no_tools: bool,
     pub max_output_tokens: bool,
     pub max_steps: bool,
+}
+
+/// What a host's own gate recorded when it refused a call of a run's last allowed step
+/// unrun (`stop_when.max_steps`): when it refused it, in Unix milliseconds, and the
+/// result content it answered the call with, which the model reads as the call's error.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StepLimitRefusal {
+    pub at_ms: u64,
+    pub content: Value,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +196,16 @@ pub trait Host: Send + Sync {
     fn reinstalls_in_place(&self) -> bool {
         false
     }
+    /// Whether the runner sees each model request's tools as the host sends them (a host
+    /// whose requests go through the module's gateway). Such a host's signed floor
+    /// (llm-runner §11.1.1) moves only when the tools a request offers differ from the
+    /// last request's ([`super::Runner::observe_offered_tools`]), never at a plan change:
+    /// the host may go on offering the tools it had, and a floor then would strip the
+    /// model's earlier reasoning for nothing. Every other host's floor moves in the write
+    /// that applies a change of the plan's tools.
+    fn observes_offered_tools(&self) -> bool {
+        false
+    }
     /// Whether a plan change that is due is put in effect between runs, at the idle
     /// boundary or before the send that starts the next run, rather than offered at that
     /// run's start (`run_start_surface`). Only for a host that `reinstalls_in_place`: the
@@ -252,6 +282,13 @@ pub trait Host: Send + Sync {
     fn reports_turn_endings(&self) -> bool {
         false
     }
+    /// The newest version of this host's rules for text it writes into a session's
+    /// messages on its own and the module keeps from the model and readers. A session this
+    /// host creates is recorded with it ([`Launch::host_text_rules`]), and keeps that
+    /// version for good. `None` for a host with no such rules.
+    fn host_text_rules(&self) -> Option<u32> {
+        None
+    }
     /// How the host's turn ended for a run whose deliveries are `deliveries` and whose
     /// newest prompt the runner holds is `latest_user`, for a host whose stored messages
     /// don't say how a step ended (an `anthropic-messages` body carries no finish reason)
@@ -287,6 +324,18 @@ pub trait Host: Send + Sync {
         _latest_user: Option<&str>,
     ) -> Option<TurnEnding> {
         None
+    }
+    /// The calls of the session's newest run that this host's own gate refused unrun
+    /// because the run's last allowed step made them (`stop_when.max_steps`), by call key,
+    /// as the gate recorded each refusal. A host whose stored messages hold a refused
+    /// call's result whenever its run ends at the limit records none. Kept in memory, it
+    /// must not block: the runner asks while it decides how the run ends.
+    fn step_limit_refusals(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+    ) -> std::collections::HashMap<String, StepLimitRefusal> {
+        std::collections::HashMap::new()
     }
     /// Bring the runner up to date with what the host stored for the session since its
     /// last look, before an operation reads or writes it: new messages, and messages a
@@ -466,6 +515,20 @@ pub trait Host: Send + Sync {
         session: &SessionId,
         mid: &str,
     ) -> Result<Option<Box<RawValue>>, ReadError>;
+    /// The rows of messages `mids` as [`Self::transcript`] lists them, by id, read for
+    /// those messages alone; an id the transcript doesn't hold is left out. For a host whose
+    /// [`Self::message`] serves a message in another form than the row its compaction maps
+    /// (Claude Code serves the body a model request carried), so a compaction read that
+    /// needs a few messages from before the session's window reads just their rows.
+    /// `Unsupported` where [`Self::message`] serves the row itself.
+    async fn transcript_rows(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _mids: &[&str],
+    ) -> Result<std::collections::HashMap<String, Value>, ReadError> {
+        Err(ReadError::Unsupported)
+    }
     /// The newest native messages, used only to recover an unfinished crash tail.
     async fn newest(&self, key: &str, session: &SessionId)
         -> Result<Vec<Box<RawValue>>, ReadError>;
@@ -556,5 +619,32 @@ pub trait Host: Send + Sync {
         _model: &OpenModel,
     ) -> Result<Option<(u64, Option<u64>)>, crate::Error> {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Launch;
+    use serde_json::json;
+
+    /// A stored launch from before host-text rules has version 0 (none), and one is stored
+    /// only when set, so a launch without it is stored exactly as before. Builds from
+    /// before the field ignore it when they read a stored launch that has it: their
+    /// `Launch` doesn't refuse members it doesn't know.
+    #[test]
+    fn host_text_rules_are_stored_only_when_set() {
+        let stored = json!({"session_ref": "s", "project_root": "/p",
+            "open_id": "00000000-0000-0000-0000-000000000000"});
+        let launch: Launch = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(launch.host_text_rules, None);
+        let written = serde_json::to_value(&launch).unwrap();
+        assert!(written.get("host_text_rules").is_none(), "{written}");
+        let ruled = Launch {
+            host_text_rules: Some(1),
+            ..launch
+        };
+        let written = serde_json::to_value(&ruled).unwrap();
+        assert_eq!(written["host_text_rules"], 1, "{written}");
+        assert_eq!(serde_json::from_value::<Launch>(written).unwrap(), ruled);
     }
 }

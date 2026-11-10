@@ -6,6 +6,11 @@ use cortexkit_role_llm_runner::tool_calls::{
     outcomes, RunToolCall, ToolCallsPage, ToolCallsRequest,
 };
 
+/// How many passes `run.tool_calls` makes while the session changes each time the lock
+/// is released for the harness to serve the run's messages, before it refuses the read as
+/// transient for the caller to ask again.
+const CALL_PASSES: usize = 3;
+
 /// The module a tool call went to: the session's native-tool registration that serves
 /// the call's tool name. The module's native-tool lane routes every call of a
 /// registered name to that registration's module (`NativeTools::execute`); a name no
@@ -73,36 +78,6 @@ pub(super) fn calls(
             if dispatched(stored) {
                 call.dispatched_to = dispatched_to(&stored.name, registrations);
             }
-            call
-        })
-        .collect()
-}
-
-/// The calls the host has dispatched from the assistant message it is still writing,
-/// which becomes transcript `ordinal` once it finishes. The runner has not ingested that
-/// message, so none of its results is in the runner's record yet: each call is
-/// `indeterminate` with no stored result, even one whose result the host already holds,
-/// and turns `succeeded` or `failed` once the finished message is ingested at the same
-/// place.
-///
-/// Only the leading dispatched calls are listed: a call the model is still writing may
-/// change its arguments, and a listed call's place and arguments never change, so
-/// nothing after it is listed until it is dispatched.
-pub(super) fn unfinished_calls(
-    codec: &dyn EntryCodec,
-    message: &Value,
-    ordinal: u64,
-    registrations: &[Registration],
-) -> Vec<RunToolCall> {
-    codec
-        .tool_calls(message)
-        .iter()
-        .take_while(|stored| dispatched(stored))
-        .enumerate()
-        .map(|(position, stored)| {
-            let mut call =
-                call(stored, outcomes::INDETERMINATE, ordinal).with_position(position as u32);
-            call.dispatched_to = dispatched_to(&stored.name, registrations);
             call
         })
         .collect()
@@ -313,7 +288,8 @@ struct StoredUse {
 
 impl Runner {
     /// Run `run`'s stored entries, the entries between them and the one after its last
-    /// ([`store::Tx::run_entry_window`]), each with its body read back from the harness.
+    /// ([`store::Tx::run_entry_window`]), each with its body read back from the harness
+    /// with the session's lock, held in `guard`, released ([`Runner::fill_each_unlocked`]).
     /// A reply of the run that can't be read as served may hold calls a list built from
     /// the window would leave out, so the whole read is refused `served_bytes_changed`,
     /// naming it.
@@ -322,6 +298,7 @@ impl Runner {
         session_ref: &str,
         session: &SessionRecord,
         run: &RunRecord,
+        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<Vec<WindowEntry>, Refusal> {
         let (window, read) = self.store.snapshot(session_ref, |tx| {
             let mut window = tx.run_entry_window(&session.lineage, &run.run_id)?;
@@ -339,8 +316,9 @@ impl Runner {
                 )
             })
             .collect();
-        let filled = store::entries::fill_each_later(window, read)
-            .await
+        let filled = self
+            .fill_each_unlocked(session_ref, guard, window, read)
+            .await?
             .map_err(|error| Refusal::from(Box::new(error) as Error))?;
         let mut held = Vec::with_capacity(places.len());
         for ((ordinal, mid, role, ours), entry) in places.into_iter().zip(filled) {
@@ -390,7 +368,8 @@ impl Runner {
     /// A Claude Code run's calls, rebuilt at each read from what Claude Code and the
     /// runner hold, never copied: every `tool_use` the run's stored replies hold, once
     /// each, in stored order (message order, then block order), keyed
-    /// `<message id>/<tool_use id>`, each with what became of it ([`anthropic_outcome`]).
+    /// `<message id>/<tool_use id>`, each with what became of it ([`anthropic_outcome`]),
+    /// or, while the run goes on, `indeterminate` until Claude Code has stored its result.
     /// While the run goes on, the calls already sent to their tools from the reply
     /// Claude Code is still writing follow, `indeterminate`, at the ordinal that reply
     /// will take: Claude Code's request journal stores a reply only once the next request
@@ -400,8 +379,9 @@ impl Runner {
         session_ref: &str,
         session: &SessionRecord,
         run: &RunRecord,
+        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<Vec<RunToolCall>, Refusal> {
-        let held = self.run_window(session_ref, session, run).await?;
+        let held = self.run_window(session_ref, session, run, guard).await?;
         let mut uses = Vec::new();
         for (index, entry) in held.iter().enumerate() {
             if !entry.ours || entry.role != "assistant" {
@@ -482,11 +462,19 @@ impl Runner {
                         .find(|facts| facts.call_id == call.id)
                 })
                 .and_then(|facts| facts.permission_decision.as_ref());
-            let (outcome, bytes) = anthropic_outcome(
-                record.as_ref(),
-                call.stored.as_ref().map(|(_, block)| block),
-                permission,
-            );
+            // While the run goes on, a call whose result Claude Code hasn't stored yet is
+            // open, whatever its record says: a finished call names the entry holding its
+            // result (`result_ordinal`), and its record ends as soon as its tool answers,
+            // before Claude Code's next request stores the result.
+            let (outcome, bytes) = if running && call.stored.is_none() {
+                (outcomes::INDETERMINATE, None)
+            } else {
+                anthropic_outcome(
+                    record.as_ref(),
+                    call.stored.as_ref().map(|(_, block)| block),
+                    permission,
+                )
+            };
             let mut listed = RunToolCall::new(
                 call.id.as_str(),
                 call.name.as_str(),
@@ -571,8 +559,9 @@ impl Runner {
         session_ref: &str,
         session: &SessionRecord,
         run: &RunRecord,
+        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<Vec<RunToolCall>, Refusal> {
-        let held = self.run_window(session_ref, session, run).await?;
+        let held = self.run_window(session_ref, session, run, guard).await?;
         let mut stored = Vec::new();
         for (index, entry) in held.iter().enumerate() {
             if !entry.ours || entry.role != "assistant" {
@@ -649,11 +638,27 @@ impl Runner {
     /// with no store connection held. A message is read once however often `mids` names
     /// it (a page can hold several calls of one reply): the body read hands out each
     /// message the harness returns once, so a second request for it would find it gone.
+    #[cfg(test)]
     pub(crate) async fn messages_by_mid(
         &self,
         session_ref: &str,
         lineage: &str,
         mids: &[&str],
+    ) -> Result<std::collections::HashMap<String, Option<Value>>, Refusal> {
+        self.messages_by_mid_under(session_ref, lineage, mids, None)
+            .await
+    }
+
+    /// [`Self::messages_by_mid`], for a caller holding the session's lock in `guard` when
+    /// it passes one: the lock is released while the harness answers
+    /// ([`Runner::fill_each_unlocked`]), and a session that changed meanwhile refuses the
+    /// read as stale ([`super::io_phase::stale_refusal`]).
+    async fn messages_by_mid_under(
+        &self,
+        session_ref: &str,
+        lineage: &str,
+        mids: &[&str],
+        guard: Option<&mut Option<super::session_lock::SessionGuard>>,
     ) -> Result<std::collections::HashMap<String, Option<Value>>, Refusal> {
         let mut wanted = mids.to_vec();
         wanted.sort_unstable();
@@ -667,9 +672,14 @@ impl Runner {
             Ok((found, read))
         })?;
         let ids: Vec<String> = found.iter().map(|entry| entry.mid.clone()).collect();
-        let filled = store::entries::fill_each_later(found, read)
-            .await
-            .map_err(|error| Refusal::from(Box::new(error) as Error))?;
+        let filled = match guard {
+            Some(guard) => {
+                self.fill_each_unlocked(session_ref, guard, found, read)
+                    .await?
+            }
+            None => store::entries::fill_each_later(found, read).await,
+        }
+        .map_err(|error| Refusal::from(Box::new(error) as Error))?;
         let mut messages = std::collections::HashMap::new();
         for (mid, entry) in ids.into_iter().zip(filled) {
             let message = entry
@@ -689,9 +699,39 @@ impl Runner {
         let request: ToolCallsRequest = decode_strict(params, &["run_id", "after", "limit"])?;
         request.check().map_err(Refusal::invalid)?;
         let session_ref = binding.session_ref()?;
-        let mut _guard = Some(self.lock(&session_ref).await);
-        self.observe_locked(&session_ref, &mut _guard).await;
+        let mut guard = Some(self.lock(&session_ref).await);
+        self.observe_locked(&session_ref, &mut guard).await;
         self.observed(&session_ref)?;
+        let mut passes = 1;
+        loop {
+            match self
+                .tool_calls_page(&session_ref, &request, &mut guard)
+                .await
+            {
+                // The session changed while its lock was released for the harness to serve
+                // the run's messages. The page's only write, its cursor, comes after those
+                // reads, so the pass wrote nothing: it runs again from the start, under the
+                // lock. Past `CALL_PASSES` the stale refusal goes out as it is: transient,
+                // so the caller asks again.
+                Err(refusal)
+                    if super::io_phase::stale_refusal(&refusal) && passes < CALL_PASSES =>
+                {
+                    passes += 1;
+                }
+                page => return page,
+            }
+        }
+    }
+
+    /// One pass of [`Self::tool_calls`] under the session's lock in `guard`, which reads
+    /// from the harness release ([`Runner::fill_each_unlocked`]).
+    async fn tool_calls_page(
+        &self,
+        session_ref: &str,
+        request: &ToolCallsRequest,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<Value, Refusal> {
+        let session_ref = session_ref.to_owned();
         let session = self.session(&session_ref)?.ok_or_else(|| {
             Refusal::new(errors::UNKNOWN_RUN, "the session has no such run", None)
         })?;
@@ -730,10 +770,12 @@ impl Runner {
         // read, and a Claude Code run's from what Claude Code and the runner hold, never
         // kept with the run; only the cursors handed out are kept.
         let rebuilt = if session.harness == crate::pi_head::HARNESS {
-            run.calls = self.pi_calls(&session_ref, &session, &run).await?;
+            run.calls = self.pi_calls(&session_ref, &session, &run, guard).await?;
             true
         } else if session.harness == crate::claude_code::HARNESS {
-            run.calls = self.anthropic_calls(&session_ref, &session, &run).await?;
+            run.calls = self
+                .anthropic_calls(&session_ref, &session, &run, guard)
+                .await?;
             true
         } else {
             false
@@ -770,7 +812,7 @@ impl Runner {
             .filter_map(|i| places.get(i).map(|(mid, _)| mid.as_str()))
             .collect();
         let messages = self
-            .messages_by_mid(&session_ref, &session.lineage, &wanted)
+            .messages_by_mid_under(&session_ref, &session.lineage, &wanted, Some(guard))
             .await?;
         let codec = store::entry_codec::for_session(&session)
             .map_err(|_| Refusal::transient("the session's harness has no entry codec"))?;

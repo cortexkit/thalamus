@@ -28,7 +28,11 @@
 //!   result instead, so the request still meets the provider's rules.
 //!
 //! A request with no plan-text block, or more than one, can't be rendered: which block
-//! holds the plan's words can't be told, so it is never forwarded.
+//! holds the plan's words can't be told, so it is never forwarded. A session whose plan
+//! names no system text is launched with an empty system prompt, for which Claude Code
+//! sends no block at all: its request goes out only when its `system` array is exactly
+//! Claude Code's own two fixed lines (its billing header, then its SDK line), and a plan
+//! text applied since is added after them.
 //!
 //! Every byte the rendering doesn't change is copied as Claude Code wrote it, so the
 //! provider's prompt cache sees the same prefix from request to request: the plan text,
@@ -37,7 +41,7 @@
 
 use super::request::encoded;
 use super::scan::{self, Edits, Malformed, Span};
-use crate::claude_code::journal::message_hash;
+use crate::claude_code::journal::entry_hash;
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -158,8 +162,19 @@ pub(super) fn render(
         Located::Malformed(at) => walk(at),
         Located::Not(why) => Unrendered::PlanText(why),
     })?;
-    if rendering.system != rendering.plan_text {
-        edits.replace(block, encoded(&rendering.system));
+    match block {
+        PlanBlock::Text(block) => {
+            if rendering.system != rendering.plan_text {
+                edits.replace(block, encoded(&rendering.system));
+            }
+        }
+        PlanBlock::Absent(last) => {
+            if !rendering.system.is_empty() {
+                let mut added = b",".to_vec();
+                added.extend(text_block(&rendering.system));
+                edits.replace(last.end..last.end, added);
+            }
+        }
     }
     let mut thinking_budget = None;
     if let Some(max_tokens) = rendering.max_tokens {
@@ -287,7 +302,7 @@ pub(super) fn render(
 }
 
 /// Add `texts` to the system message placed after the message at position `at`.
-fn follow<'a>(
+pub(super) fn follow<'a>(
     placed: &mut Vec<(usize, Vec<&'a str>)>,
     at: usize,
     texts: impl IntoIterator<Item = &'a str>,
@@ -371,6 +386,21 @@ fn append_to_result(
     texts: &[&str],
     edits: &mut Edits,
 ) -> Result<(), Malformed> {
+    let fields = scan::object(body, message)?;
+    let content = scan::member(&fields, "content").ok_or(Malformed(message.start))?;
+    let items = scan::array(body, &content.value)?;
+    let result = items.get(block).ok_or(Malformed(content.value.start))?;
+    append_to_block(body, result, texts, edits)
+}
+
+/// Append `texts` to the `tool_result` block at `result`, by the rule
+/// [`append_to_result`] follows.
+pub(super) fn append_to_block(
+    body: &[u8],
+    result: &Span,
+    texts: &[&str],
+    edits: &mut Edits,
+) -> Result<(), Malformed> {
     use cortexkit_role_llm_runner::rides::{append, Ride};
     let rides: Vec<Ride> = texts
         .iter()
@@ -385,10 +415,6 @@ fn append_to_result(
         item.extend_from_slice(b"\"}");
         item
     };
-    let fields = scan::object(body, message)?;
-    let content = scan::member(&fields, "content").ok_or(Malformed(message.start))?;
-    let items = scan::array(body, &content.value)?;
-    let result = items.get(block).ok_or(Malformed(content.value.start))?;
     let result_fields = scan::object(body, result)?;
     let Some(output) = scan::member(&result_fields, "content") else {
         let mut added = br#","content":["#.to_vec();
@@ -444,16 +470,91 @@ enum Located {
     Not(String),
 }
 
-/// The span of the string literal holding the plan-text block's text: the one `system`
-/// block whose text equals `rendering`'s plan text.
+/// Where the plan's system text goes in a request.
+enum PlanBlock {
+    /// The string literal of the plan-text block's text, which the plan's text replaces.
+    Text(Span),
+    /// The request sends no plan text (the session's plan names none): its `system` array
+    /// holds only Claude Code's own fixed lines, and the plan's text, when it has one by
+    /// now, is added as a block after the last of them, this span.
+    Absent(Span),
+}
+
+/// The first line of every `system` array Claude Code 2.1.318 sends, up to the build tag
+/// it ends its version with (`x-anthropic-billing-header: cc_version=2.1.318.126;
+/// cc_entrypoint=sdk-cli;`, the `126` varying from request to request).
+const BILLING_HEADER_HEAD: &str = "x-anthropic-billing-header: cc_version=2.1.318.";
+
+/// What the billing header line ends with after its build tag.
+const BILLING_HEADER_TAIL: &str = "; cc_entrypoint=sdk-cli;";
+
+/// The line Claude Code 2.1.318 sends after its billing header in a session started with
+/// `--system-prompt-file`, before the file's text.
+const SDK_LINE: &str = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
+
+/// Whether `text` is the billing header line Claude Code 2.1.318 writes: its fixed head, a
+/// build tag of letters and digits, and its fixed tail.
+fn billing_header(text: &str) -> bool {
+    text.strip_prefix(BILLING_HEADER_HEAD)
+        .and_then(|rest| rest.strip_suffix(BILLING_HEADER_TAIL))
+        .is_some_and(|tag| !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// Where the plan's system text goes in a request whose plan text is empty: after the
+/// last block, when the request's `system` array is exactly Claude Code's two fixed
+/// lines (its billing header, then its SDK line) and nothing else. Claude Code launched
+/// with an empty system prompt sends no block for it, so no block can be the plan-text
+/// block; any other system text is refused, since whose words it holds can't be told.
+fn absent_plan_text(
+    body: &[u8],
+    system: &scan::Member,
+    rendering: &Rendering,
+) -> Result<PlanBlock, Located> {
+    let refused = || {
+        Located::Not(format!(
+            "the plan text of {} is empty, and the request's system text is not only Claude Code's own fixed lines",
+            rendering.plan_text_from
+        ))
+    };
+    if !scan::is_array(body, &system.value) {
+        return Err(refused());
+    }
+    let items = scan::array(body, &system.value).map_err(Located::Malformed)?;
+    let mut texts = Vec::new();
+    for item in &items {
+        if !scan::is_object(body, item) {
+            return Err(refused());
+        }
+        let fields = scan::object(body, item).map_err(Located::Malformed)?;
+        let kind = scan::member(&fields, "type").and_then(|kind| scan::string(body, &kind.value));
+        let text = scan::member(&fields, "text").and_then(|text| scan::string(body, &text.value));
+        match (kind.as_deref(), text) {
+            (Some("text"), Some(text)) => texts.push(text),
+            _ => return Err(refused()),
+        }
+    }
+    match (texts.as_slice(), items.last()) {
+        ([header, sdk], Some(last)) if billing_header(header) && sdk == SDK_LINE => {
+            Ok(PlanBlock::Absent(last.clone()))
+        }
+        _ => Err(refused()),
+    }
+}
+
+/// Where the plan's system text goes ([`PlanBlock`]): the one `system` block whose text
+/// equals `rendering`'s plan text, or, when that text is empty, after Claude Code's own
+/// fixed lines ([`absent_plan_text`]).
 fn plan_text_block(
     body: &[u8],
     top: &[scan::Member],
     rendering: &Rendering,
-) -> Result<Span, Located> {
+) -> Result<PlanBlock, Located> {
     let launch = rendering.plan_text.as_str();
     let system = scan::member(top, "system")
         .ok_or_else(|| Located::Not("the request has no system text".to_owned()))?;
+    if launch.is_empty() {
+        return absent_plan_text(body, system, rendering);
+    }
     let mut matching = Vec::new();
     if scan::is_array(body, &system.value) {
         for item in scan::array(body, &system.value).map_err(Located::Malformed)? {
@@ -471,7 +572,7 @@ fn plan_text_block(
         matching.push(system.value.clone());
     }
     match matching.len() {
-        1 => Ok(matching.remove(0)),
+        1 => Ok(PlanBlock::Text(matching.remove(0))),
         0 => Err(Located::Not(format!(
             "no system block of the request equals the plan text of {}",
             rendering.plan_text_from
@@ -485,7 +586,9 @@ fn plan_text_block(
 
 /// Each message's entry id and role, in order: Claude Code's content hash of the
 /// message, with `.<n>` for the n-th repeat of an identical earlier message, as the
-/// session file's request journal names them.
+/// session file's request journal names them. The first message after a compaction marker
+/// is named without the marker and the records merged into it ([`entry_hash`]), so the
+/// prompt it carries is named as the entry it is.
 fn entry_ids(sent: &Value) -> Vec<(String, String)> {
     let mut seen: HashMap<String, usize> = HashMap::new();
     sent["messages"]
@@ -494,7 +597,7 @@ fn entry_ids(sent: &Value) -> Vec<(String, String)> {
         .unwrap_or_default()
         .iter()
         .map(|message| {
-            let hash = message_hash(message);
+            let hash = entry_hash(message);
             let repeats = seen.entry(hash.clone()).or_default();
             let id = if *repeats == 0 {
                 hash
@@ -630,7 +733,7 @@ fn role_of(body: &[u8], message: &Span) -> Option<String> {
 }
 
 /// A text block holding `text`.
-fn text_block(text: &str) -> Vec<u8> {
+pub(super) fn text_block(text: &str) -> Vec<u8> {
     let mut block = br#"{"type":"text","text":"#.to_vec();
     block.extend(encoded(text));
     block.push(b'}');
@@ -640,7 +743,7 @@ fn text_block(text: &str) -> Vec<u8> {
 /// Add `blocks` to the content of the system message at `message`, keeping its other
 /// members and its own content first. A string content becomes the one text block it
 /// stands for, followed by the blocks.
-fn join(
+pub(super) fn join(
     body: &[u8],
     message: &Span,
     blocks: &[Vec<u8>],
@@ -700,7 +803,7 @@ mod tests {
     }
 
     fn id(message: &Value) -> String {
-        message_hash(message)
+        crate::claude_code::journal::message_hash(message)
     }
 
     fn rendered(body: &str, rendering: &Rendering) -> Result<(String, Vec<String>), Unrendered> {
@@ -741,6 +844,72 @@ mod tests {
             out,
             r#"{"system":[{"type":"text","text":"billing"},{"type":"text","text":"New text é\n","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"go"}]}"#
         );
+    }
+
+    /// A session whose plan names no system text: Claude Code sends no block for it, only
+    /// its own billing header and SDK line, and such a request goes out byte for byte; a
+    /// plan applied since with a text of its own gets it as a block after those lines. A
+    /// request whose system text holds anything else is refused: a block more, one
+    /// changed, or a billing header of another build.
+    #[test]
+    fn a_plan_with_no_system_text_takes_only_claude_codes_own_lines() {
+        const HEADER: &str =
+            "x-anthropic-billing-header: cc_version=2.1.318.126; cc_entrypoint=sdk-cli;";
+        let body = |system: &[&str]| {
+            let blocks: Vec<String> = system
+                .iter()
+                .map(|text| {
+                    format!(
+                        r#"{{"type":"text","text":{},"cache_control":{{"type":"ephemeral"}}}}"#,
+                        serde_json::to_string(text).unwrap()
+                    )
+                })
+                .collect();
+            format!(
+                r#"{{"model":"m","system":[{}],"messages":[{{"role":"user","content":"go"}}]}}"#,
+                blocks.join(",")
+            )
+        };
+        let plain = |system: &str| Rendering {
+            plan_text: String::new(),
+            ..rendering(system, Vec::new())
+        };
+        let own = body(&[HEADER, SDK_LINE]);
+        let (out, _) = rendered(&own, &plain("")).unwrap();
+        assert_eq!(out, own);
+        let (out, _) = rendered(&own, &plain("Applied since.")).unwrap();
+        let sent: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            sent["system"],
+            json!([
+                {"type": "text", "text": HEADER, "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": SDK_LINE, "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "Applied since."},
+            ])
+        );
+        for refused in [
+            body(&[HEADER, SDK_LINE, "Someone's words."]),
+            body(&[HEADER]),
+            body(&[SDK_LINE]),
+            body(&[HEADER, "You are a Claude agent."]),
+            body(&[
+                "x-anthropic-billing-header: cc_version=2.1.319.126; cc_entrypoint=sdk-cli;",
+                SDK_LINE,
+            ]),
+            body(&[
+                "x-anthropic-billing-header: cc_version=2.1.318.; cc_entrypoint=sdk-cli;",
+                SDK_LINE,
+            ]),
+            format!(
+                r#"{{"system":{},"messages":[]}}"#,
+                serde_json::to_string(SDK_LINE).unwrap()
+            ),
+        ] {
+            assert!(
+                matches!(rendered(&refused, &plain("")), Err(Unrendered::PlanText(_))),
+                "{refused}"
+            );
+        }
     }
 
     /// A session's output cap replaces the `max_tokens` Claude Code wrote, and only those
@@ -1236,5 +1405,36 @@ mod tests {
             .unwrap()
             .push(json!({"role":"user","content":"next"}));
         assert_eq!(fresh_result(&prompt), None);
+    }
+
+    /// The first message Claude Code sends after a compaction marker merges the marker and
+    /// the command's records in front of the next prompt. The prompt it carries is named
+    /// as the session's history names it, without them: the run's prompt and the request's
+    /// first entry are that prompt's entry, so the run's start is found in the session file.
+    #[test]
+    fn the_prompt_merged_after_a_marker_is_named_as_its_entry() {
+        use crate::claude_code::journal::marker;
+        let text = marker::text("m1", 4);
+        let block = |text: String| json!({"type": "text", "text": text});
+        let prompt = json!({"type": "text", "text": "after the marker",
+            "cache_control": {"type": "ephemeral"}});
+        let sent = json!({"messages": [
+            {"role": "user", "content": [
+                block(format!("{text}\n")),
+                block(format!("{}\n", marker::CAVEAT)),
+                block(format!("{}\n", marker::command_record(&text))),
+                block(format!("{}\n", marker::COMPACTED)),
+                prompt.clone(),
+            ]},
+            {"role": "system", "content": []},
+        ]});
+        let entry = id(&json!({"role": "user", "content": [prompt]}));
+        assert_eq!(turn_prompt(&sent), Some(entry.clone()));
+        assert_eq!(first_entry(&sent), Some(entry));
+        // A message that only looks like one, its records not Claude Code's, is named whole.
+        let mut other = sent.clone();
+        other["messages"][0]["content"][3] =
+            block("<local-command-stdout>Compacted</local-command-stdout>\n".into());
+        assert_eq!(first_entry(&other), Some(id(&other["messages"][0])));
     }
 }

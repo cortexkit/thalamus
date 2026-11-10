@@ -1,37 +1,10 @@
-//! Where an OpenCode 1 message keeps its payloads, for `media: "descriptors"` reads.
-//!
-//! An entry is the host's own message row, `{info, parts}`, and its top-level parts are
-//! the `parts` array, keyed by position (`"0"`, `"1"`, …) exactly as the read entry's
-//! tags name them. The descriptors computed here are stored with the entry when it is
-//! stored ([`super::store::Tx::ingest_window`]); a read computes and stores them only
-//! for an entry that has none (one stored before records existed, or whose record could
-//! not be computed then).
-//!
-//! Payload locations, in message order:
-//!
-//! - a `file` part whose `url` is a `data:…;base64,…` URL is byte-backed media: the `url`
-//!   value becomes a `media_ref` in place, with no part key of its own (it is nested in
-//!   the part, which stays the unit for tags and digests). The part keeps its `id`,
-//!   `sessionID`, `messageID`, `type`, `mime`, `filename` and every other member. Any
-//!   other URL stays inline.
-//! - a `tool` part's `state.input` is the call's arguments (`args_ref`, with the tool's
-//!   name); each `state.attachments` entry with a data URL is media the same way as a
-//!   `file` part: its `url` becomes a `media_ref` and the attachment keeps its `id` and
-//!   every other member. The part's `callID`, `tool`, status and every other identity
-//!   stay as they are.
-//! - a `reasoning` part's `text` is reasoning data (`reasoning_ref`); its `metadata`,
-//!   where OpenCode keeps provider signatures and encrypted content, is kept verbatim.
-//! - every other string in the message is text and may become a nested `text_ref`: a
-//!   text part's `text`, a tool's `state.output`, `state.error`, and every string under
-//!   `state.metadata`, at any depth. That is how one OpenCode tool result carries several
-//!   payloads: OpenCode stores a tool's text as the single `state.output` string, and
-//!   messages written by older plugins, or moved in from a person's own OpenCode, can
-//!   carry a tool's structured result under `state.metadata` (the `aft` member, file
-//!   diffs), so each large string there is described separately. Member
-//!   names that identify or pair a value ([`crate::runner::descriptor::STRUCTURAL`]) are never described.
-use crate::runner::descriptor::Described;
+//! What an entry's descriptor record keeps beside it for `media: "descriptors"` reads:
+//! each top-level part's stored facts ([`StoredPart`]) and each byte-backed media payload
+//! ([`MediaPart`]). Each host's entry codec decides where its messages keep their parts and
+//! payloads (`store::entry_codec`); the records are computed when an entry is stored
+//! ([`super::store::Tx::ingest_window`]), and a read computes and stores one only for an
+//! entry that has none.
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 /// One top-level part as a descriptors read needs it without the inline part: its key,
 /// its content digest and, when it counts for a tag number, its kind in the tag
@@ -76,21 +49,3 @@ pub(crate) fn json_path(pointer: &str) -> String {
     }
     path
 }
-
-/// The descriptors of `message`, its parts' stored facts and its media payloads. `tag_rendered` is
-/// whether the run that wrote the message rendered tags: the descriptors are of the
-/// message as a read exposes it, with the model's text cleaned where that run rendered
-/// tags, and each part's counted kind is the one an inline read decides from the
-/// stored bytes. The media payloads are hashed here, once, for the descriptors and the
-/// media index alike.
-pub(crate) fn describe(
-    message: &Value,
-    tag_rendered: bool,
-) -> Result<(Described, Vec<StoredPart>, Vec<MediaPart>), String> {
-    super::store::entry_codec::for_profile(crate::compaction::SERIALIZER_PROFILE)
-        .map_err(|error| error.to_string())?
-        .describe(message, tag_rendered)
-}
-
-#[cfg(test)]
-mod tests;

@@ -444,6 +444,134 @@ async fn real_claude_code_a_senders_message_names_it_when_it_starts() {
     assert_eq!(entries(&raw)[0]["sender"], "occipital", "{raw}");
 }
 
+/// Kit case `message_senders_rows_name_their_sender`: a plan sender starts a run, then sends
+/// again into it while its model step is held, so Claude Code carries the second send into
+/// the running turn. Each of the two sends has a `message_started` whose display row, read
+/// by that `mid`, is a user row holding the send's words as one text part, naming the
+/// sender and the send's `client_message_id`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_each_senders_send_starts_a_row_naming_it() {
+    let rig = Rig::start("real-claude-code-live-two-sends").await;
+    let binding = rig.binding("cc-live-two-sends");
+    let mut session_plan = plan();
+    session_plan["senders"] = json!([{"module": "occipital", "idle_start": true}]);
+    let ready = rig
+        .turn(
+            &binding,
+            json!({"prompt": "owner words", "send_id": "two-0", "model": model(),
+                "plan": session_plan}),
+        )
+        .await;
+    assert_eq!(ready["state"], "completed", "{ready}");
+    let mut watch = Watch::live(&rig, &binding).await;
+    let phone = as_module(&binding, "occipital");
+    let start = "[[script:cc-steer]] phone starts";
+    let join = "phone joins the turn";
+    let run = rig
+        .start_run(
+            &phone,
+            json!({"prompt": start, "send_id": "two-1", "client_message_id": "client-start",
+                "delivery": ["steer", "idle_start"]}),
+        )
+        .await;
+    rig.wait_for_request("phone starts").await;
+    let joined = rig
+        .call(
+            &phone,
+            "session.send",
+            json!({"prompt": join, "send_id": "two-2", "client_message_id": "client-join",
+                "delivery": "steer"}),
+        )
+        .await;
+    // Claude Code takes a steer as a queued line; let it see the line before the held
+    // step answers.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    rig.release("release-steer");
+    watch.until_ended(&rig, &run).await;
+    let mut rows = Vec::new();
+    for event in watch.events() {
+        if event["type"] != "message_started" {
+            continue;
+        }
+        let page = rig
+            .call(
+                &binding,
+                "session.history",
+                json!({"from_mid": event["mid"], "limit": 1, "form": "display"}),
+            )
+            .await;
+        rows.push(entries(&page)[0].clone());
+    }
+    for (text, client) in [(start, "client-start"), (join, "client-join")] {
+        let row = rows
+            .iter()
+            .find(|entry| {
+                entry["row"]["parts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|part| part["type"] == "text" && part["text"] == text)
+            })
+            .unwrap_or_else(|| {
+                panic!("no started row holds {text:?} (joined: {joined}): {rows:#?}")
+            });
+        assert_eq!(row["row"]["role"], "user", "{row}");
+        assert_eq!(row["row"]["sender"], "occipital", "{row}");
+        assert_eq!(row["row"]["client_message_id"], client, "{row}");
+    }
+    // The steer joined the turn as Claude Code's own mid-turn message, which the model got
+    // and the history keeps as it is; apps read it as the phone's message, its row holding
+    // the words alone.
+    let steered = rows
+        .iter()
+        .find(|entry| entry["row"]["text"] == join)
+        .unwrap();
+    assert_eq!(
+        steered["row"]["parts"].as_array().unwrap().len(),
+        1,
+        "{steered}"
+    );
+    assert_eq!(steered["row"]["parts"][0]["part"], "0", "{steered}");
+    let mid = steered["mid"].clone();
+    for media in ["inline", "descriptors"] {
+        let read = rig
+            .call(
+                &binding,
+                "session.read",
+                json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true,
+                    "media": media}),
+            )
+            .await;
+        let entry = entries(&read)
+            .into_iter()
+            .find(|entry| entry["mid"] == mid)
+            .unwrap_or_else(|| panic!("no entry {mid}: {read}"));
+        assert_eq!(entry["role"], "user", "{entry}");
+        assert_eq!(entry["sender"], "occipital", "{entry}");
+        assert_eq!(entry["send_id"], "two-2", "{entry}");
+        assert_eq!(entry["client_message_id"], "client-join", "{entry}");
+        assert_eq!(
+            entry["message"]["role"], "system",
+            "stored as sent: {entry}"
+        );
+        let stored = entry["message"].to_string();
+        assert!(
+            stored.contains("The user sent a new message while you were working:"),
+            "{entry}"
+        );
+    }
+    let raw = rig
+        .call(
+            &binding,
+            "session.history",
+            json!({"from_mid": mid, "limit": 1}),
+        )
+        .await;
+    assert_eq!(entries(&raw)[0]["role"], "user", "{raw}");
+    assert_eq!(entries(&raw)[0]["sender"], "occipital", "{raw}");
+}
+
 /// A response cut mid-stream by an overload error, after some of its words streamed, is
 /// followed by another request, whose answer completes the turn. Whatever Claude Code
 /// keeps of the cut response, a subscriber is left holding exactly the messages stored
@@ -552,4 +680,355 @@ async fn real_claude_code_a_cut_and_retried_response_leaves_only_the_stored_answ
         "the cut answer's words went on: {seen:#?}"
     );
     watch.each_once_and_ended_last(&run);
+}
+
+/// What the host's early storing of an answer rests on, measured on Claude Code 2.1.318 so
+/// a version that changes it shows up here: Claude Code runs a call as soon as the model
+/// has written it, then writes the answer's rows (about 100 ms later), and writes them
+/// while the call still runs, long before it returns. Over four held calls, two streamed
+/// as a model writes and two at once, the session file gets the row holding the call's
+/// `tool_use` after the module's MCP server was asked to run the call, and before the call
+/// was let return; the module holds the answer before then too. Each round's times, in ms
+/// from the server being asked, are printed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_writes_an_answer_after_running_its_call_and_before_it_returns() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let ms = |at: SystemTime| at.duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+    let rig = Rig::start("real-claude-code-answer-written").await;
+    let routed = rig.route_through_gateway().await;
+    let binding = rig.binding("cc-answer-written");
+    routed.answer([answer("msg_written_ready", "Ready now.", None)]);
+    let ready = rig
+        .turn(
+            &binding,
+            json!({"prompt": "get ready", "send_id": "written-0", "model": model(), "plan": plan()}),
+        )
+        .await;
+    assert_eq!(ready["state"], "completed", "{ready}");
+    let reference = binding.session_ref().unwrap();
+    let file = super::media::session_file(&rig, &reference);
+    for round in 1..=4 {
+        let paced = round <= 2;
+        *routed.upstream.pace.lock().unwrap() = paced.then_some(PACE);
+        // A gate of its own each round: a permit given back stays in its semaphore.
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+        let message = format!("msg_written_{round}");
+        let tool_use = format!("toolu_written_{round}");
+        routed.answer([
+            answer(&message, "Calling echo now.", Some(&tool_use)),
+            answer(&format!("msg_written_done_{round}"), "Echo said hi.", None),
+        ]);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // When the file first held the row with the call's `tool_use`, read every 1 ms.
+        let watcher = std::thread::spawn({
+            let (file, done, tool_use) = (file.clone(), done.clone(), tool_use.clone());
+            move || {
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    let text = std::fs::read_to_string(&file).unwrap_or_default();
+                    let now = SystemTime::now();
+                    if text.lines().any(|line| {
+                        line.contains("\"type\":\"assistant\"") && line.contains(&tool_use)
+                    }) {
+                        return Some(now);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                None
+            }
+        });
+        let run = rig
+            .start_run(
+                &binding,
+                json!({"prompt": format!("call echo please, round {round}"),
+                    "send_id": format!("written-{round}"), "model": model()}),
+            )
+            .await;
+        rig.wait_for_echoes(round).await;
+        let mut held = None;
+        let release = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < release {
+            if held.is_none() && rig.runner.holds_message(&reference, &message).unwrap() {
+                held = Some(SystemTime::now());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let released = SystemTime::now();
+        gate.add_permits(1);
+        let status = super::super::tests::settle(&rig.runner, &binding, &run, 120).await;
+        assert_eq!(status["state"], "completed", "{status}");
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        let written = watcher.join().unwrap();
+        let dispatched = crate::claude_code::mcp::DISPATCH_TIMES
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(id, _)| *id == tool_use)
+            .map(|(_, at)| *at)
+            .expect("the server was asked to run the call");
+        let after = |at: Option<SystemTime>| at.map(|at| ms(at) - ms(dispatched));
+        eprintln!(
+            "round {round} (streamed as a model writes: {paced}): the row with the call was written at {:?} ms, the module held the answer at {:?} ms, the call was let return at {} ms",
+            after(written),
+            after(held),
+            ms(released) - ms(dispatched),
+        );
+        let written = written.expect("Claude Code never wrote the answer");
+        assert!(
+            dispatched <= written,
+            "round {round}: Claude Code wrote the answer before it ran the call"
+        );
+        assert!(
+            written < released,
+            "round {round}: Claude Code wrote the answer only after its call returned"
+        );
+        assert!(
+            held.is_some(),
+            "round {round}: the module didn't hold the answer while its call ran"
+        );
+    }
+}
+
+/// A call's start reaches subscribers while the call runs, as on OpenCode 2: Claude Code
+/// writes the answer that made the call while the call runs, and the module stores it
+/// then, so the answer's `message_started` and the call's `tool_started` go out while the
+/// provider still holds the call. The start carries the call's name and arguments, its key
+/// and the schema pin the gate dispatched it under, and the time Claude Code recorded the
+/// call at, as the stored call's display facts do. A subscription opened `live` while the
+/// call runs is replayed the answer's start and the call's start, and one opened from the
+/// start reads the call from the stored answer. Once the call returns, it finishes once,
+/// with the key it started under. A second call, which returns at once, before Claude Code
+/// has written its answer, still starts before it finishes: its finish waits for the
+/// answer too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_a_running_calls_start_reaches_subscribers_while_it_runs() {
+    let rig = Rig::start("real-claude-code-live-start").await;
+    let routed = rig.route_through_gateway().await;
+    let binding = rig.binding("cc-live-start");
+    routed.answer([answer("msg_start_ready", "Ready now.", None)]);
+    let ready = rig
+        .turn(
+            &binding,
+            json!({"prompt": "get ready", "send_id": "start-0", "model": model(), "plan": plan()}),
+        )
+        .await;
+    assert_eq!(ready["state"], "completed", "{ready}");
+    let reference = binding.session_ref().unwrap();
+    let mut watch = Watch::live(&rig, &binding).await;
+    *routed.upstream.pace.lock().unwrap() = Some(PACE);
+    // The call runs until the test lets it return.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    routed.answer([
+        answer(
+            "msg_start_held",
+            "Calling echo now.",
+            Some("toolu_start_held"),
+        ),
+        answer("msg_start_done", "Echo said hi.", None),
+    ]);
+    let echoes = rig.echo_keys().len();
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "call echo and wait", "send_id": "start-1", "model": model()}),
+        )
+        .await;
+    rig.wait_for_echoes(echoes + 1).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !watch
+        .events()
+        .iter()
+        .any(|event| event["type"] == "tool_started")
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no call start reached the subscriber while the call ran: {:#?}",
+            watch.events()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        watch.take(&rig).await;
+    }
+    let key = "msg_start_held/toolu_start_held";
+    let live_start = watch.events()[watch.at("tool_started", Some("msg_start_held"))].clone();
+    assert!(
+        !watch
+            .events()
+            .iter()
+            .any(|event| event["type"] == "tool_finished"),
+        "the call finished while it ran: {:#?}",
+        watch.events()
+    );
+    assert!(
+        watch.at("message_started", Some("msg_start_held"))
+            < watch.at("tool_started", Some("msg_start_held")),
+        "{:#?}",
+        watch.events()
+    );
+    let pin = rig
+        .runner
+        .tool_call_record(&reference, key)
+        .unwrap()
+        .map(|record| record.schema_pin)
+        .expect("the gate recorded the call");
+    assert_eq!(
+        live_start["tool_call_id"], "toolu_start_held",
+        "{live_start}"
+    );
+    assert_eq!(live_start["call_key"], key, "{live_start}");
+    assert_eq!(live_start["schema_pin"], pin, "{live_start}");
+    assert_eq!(live_start["name"], "echo", "{live_start}");
+    assert_eq!(live_start["arguments"], r#"{"text":"hi"}"#, "{live_start}");
+    assert!(live_start["started_at"].is_u64(), "{live_start}");
+
+    // Opened while the call runs: `live` is replayed the step's controls, the answer's
+    // start first, then the step as it stands; `start` reads the call from the stored
+    // answer.
+    let mut attached = Watch::live(&rig, &binding).await;
+    attached.take(&rig).await;
+    let replayed: Vec<&str> = attached
+        .events()
+        .iter()
+        .filter_map(|event| event["type"].as_str())
+        .collect();
+    assert_eq!(
+        replayed.first().copied(),
+        Some("message_started"),
+        "{:#?}",
+        attached.events()
+    );
+    assert_eq!(
+        attached.events()[attached.at("tool_started", Some("msg_start_held"))],
+        live_start,
+        "{:#?}",
+        attached.events()
+    );
+    assert!(
+        attached.at("tool_started", None) < attached.at("display_reset", None),
+        "{:#?}",
+        attached.events()
+    );
+    let mut from_start = Watch {
+        subscription: rig
+            .runner
+            .subscribe(&binding, &json!({"from": "start"}))
+            .await
+            .unwrap(),
+        seen: Vec::new(),
+    };
+    for _ in 0..20 {
+        from_start.take(&rig).await;
+    }
+    assert_eq!(
+        from_start.events()[from_start.at("tool_started", Some("msg_start_held"))],
+        live_start,
+        "{:#?}",
+        from_start.events()
+    );
+    assert!(
+        !from_start
+            .events()
+            .iter()
+            .any(|event| event["type"] == "display_gap"),
+        "{:#?}",
+        from_start.events()
+    );
+
+    // The call returns: it finishes once, under the key it started with, and the stored
+    // answer's display facts carry the same call.
+    gate.add_permits(1);
+    *rig.provider.tool_gate.lock().unwrap() = None;
+    for watch in [&mut watch, &mut attached, &mut from_start] {
+        watch.until_ended(&rig, &run).await;
+        let of_call = |kind: &str| {
+            watch
+                .events()
+                .iter()
+                .filter(|event| {
+                    event["type"] == kind && event["tool_call_id"] == "toolu_start_held"
+                })
+                .count()
+        };
+        assert_eq!(of_call("tool_started"), 1, "{:#?}", watch.events());
+        assert_eq!(of_call("tool_finished"), 1, "{:#?}", watch.events());
+        let finished = &watch.events()[watch.at("tool_finished", Some("msg_start_held"))];
+        assert_eq!(finished["call_key"], key, "{finished}");
+        assert_eq!(finished["mid"], "msg_start_held", "{finished}");
+        assert_eq!(finished["outcome"], "ok", "{finished}");
+        watch.each_once_and_ended_last(&run);
+    }
+    let read = entries(
+        &rig.call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 100, "include_display_facts": true}),
+        )
+        .await,
+    );
+    let stored = read
+        .iter()
+        .find(|entry| entry["mid"] == "msg_start_held")
+        .and_then(|entry| entry["tool_times"].as_array()?.first().cloned())
+        .unwrap_or_else(|| panic!("the answer's call has no display facts: {read:?}"));
+    assert_eq!(
+        stored["tool_call_id"], live_start["tool_call_id"],
+        "{stored}"
+    );
+    assert_eq!(stored["call_key"], live_start["call_key"], "{stored}");
+    assert_eq!(stored["schema_pin"], live_start["schema_pin"], "{stored}");
+    assert_eq!(stored["started_at"], live_start["started_at"], "{stored}");
+    let block = read
+        .iter()
+        .find(|entry| entry["mid"] == "msg_start_held")
+        .and_then(|entry| {
+            entry["message"]["content"]
+                .as_array()?
+                .iter()
+                .find(|block| block["type"] == "tool_use")
+                .cloned()
+        })
+        .unwrap_or_else(|| panic!("the stored answer holds no call: {read:?}"));
+    assert_eq!(
+        serde_json::to_string(&block["input"]).unwrap(),
+        live_start["arguments"],
+        "{block}"
+    );
+
+    // A call that returns at once, before its answer is written: it starts, then
+    // finishes, each once.
+    let mut fast = Watch::live(&rig, &binding).await;
+    routed.answer([
+        answer(
+            "msg_start_fast",
+            "Calling echo again.",
+            Some("toolu_start_fast"),
+        ),
+        answer("msg_start_fast_done", "Echo said hi again.", None),
+    ]);
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "call echo quickly", "send_id": "start-2", "model": model()}),
+        )
+        .await;
+    fast.until_ended(&rig, &run).await;
+    let of_call = |kind: &str| {
+        fast.events()
+            .iter()
+            .filter(|event| event["type"] == kind && event["tool_call_id"] == "toolu_start_fast")
+            .count()
+    };
+    assert_eq!(of_call("tool_started"), 1, "{:#?}", fast.events());
+    assert_eq!(of_call("tool_finished"), 1, "{:#?}", fast.events());
+    assert!(
+        fast.at("message_started", Some("msg_start_fast"))
+            < fast.at("tool_started", Some("msg_start_fast"))
+            && fast.at("tool_started", Some("msg_start_fast"))
+                < fast.at("tool_finished", Some("msg_start_fast")),
+        "{:#?}",
+        fast.events()
+    );
+    fast.each_once_and_ended_last(&run);
 }

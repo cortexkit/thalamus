@@ -12,6 +12,8 @@ mod body_reads;
 mod compaction_notices;
 #[path = "tests_036.rs"]
 mod contract_036;
+#[path = "tests_dispatched_reads.rs"]
+mod dispatched_reads;
 #[path = "tests_event_log.rs"]
 mod event_log;
 #[path = "../../tests/support/runner_fakes.rs"]
@@ -30,8 +32,12 @@ mod projections;
 mod recovery;
 #[path = "tests_retention.rs"]
 mod retention_tests;
+#[path = "tests_rollback_floor.rs"]
+mod rollback_floor;
 #[path = "tests_session_change.rs"]
 mod session_change;
+#[path = "tests_signed_floor.rs"]
+mod signed_floor_runner;
 #[path = "tests_subscribe.rs"]
 mod subscribe;
 #[path = "tests_undo.rs"]

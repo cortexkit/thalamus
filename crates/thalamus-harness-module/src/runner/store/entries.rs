@@ -32,6 +32,18 @@ pub(crate) enum EntryError {
     },
     /// The harness's store couldn't be read.
     ContentUnreadable(String),
+    /// The entry codec read no id from the row at `position` (counted from 0) of the
+    /// rows being stored, for the reason given.
+    IdUnreadable {
+        position: usize,
+        reason: &'static str,
+    },
+    /// The row at `position` of a history written whole, message `mid`, has no number
+    /// in the session's message index after it was stored.
+    Unnumbered {
+        position: usize,
+        mid: String,
+    },
 }
 impl std::fmt::Display for EntryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -47,11 +59,20 @@ impl std::fmt::Display for EntryError {
             Self::ContentMissing { mid } => write!(f, "content_missing: the harness no longer holds message {mid}"),
             Self::ServedBytesChanged { mid } => write!(f, "served_bytes_changed: message {mid} changed in the harness's store"),
             Self::ContentUnreadable(error) => write!(f, "content_unreadable: {error}"),
+            Self::IdUnreadable { position, reason } => {
+                write!(f, "entry_id_unreadable: row {position}: {reason}")
+            }
+            Self::Unnumbered { position, mid } => write!(
+                f,
+                "entry_unnumbered: row {position}, message {mid}, has no number after it was stored"
+            ),
         }
     }
 }
 impl std::error::Error for EntryError {}
-fn refusal(error: EntryError) -> rusqlite::Error {
+/// `error` as the error a store transaction returns, so its text is the one the store's
+/// failure reports and a caller can still read it back by type.
+pub(crate) fn refusal(error: EntryError) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(Box::new(error))
 }
 
@@ -380,6 +401,13 @@ pub(crate) fn fill_bodies(
         .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
     read.served(&mut entries, wanted, &mut found)?;
     Ok(entries)
+}
+
+/// Fill in each body of `entries` the runner doesn't hold from the bodies read lately,
+/// when `read` keeps them ([`BodyRead::cached`]), and say whether any must still come
+/// from the harness. A caller holding a session's lock releases it only for that read.
+pub(crate) fn needs_harness(entries: &mut [Entry], read: Option<&BodyRead>) -> bool {
+    read.is_some_and(|read| !read.wanted(entries).is_empty())
 }
 
 /// [`fill_bodies`], awaiting the harness instead of blocking the calling thread on it.
@@ -712,8 +740,26 @@ impl Tx<'_> {
             ))
         })?;
         sources
-            .reader(self.session_ref, &locator)
+            .reader(self.session_ref, &locator, self.host_text_rules()?)
             .map_err(|error| refusal(EntryError::ContentUnreadable(error)))
+    }
+
+    /// The host-text rules version the session was recorded with when it was created
+    /// (`host::Launch::host_text_rules`), which says what its reader takes out of the
+    /// messages it reads: 0 for a session recorded with none.
+    pub(crate) fn host_text_rules(&self) -> rusqlite::Result<u32> {
+        let rules: Option<i64> = self
+            .tx
+            .query_row(
+                "SELECT json_extract(record,'$.launch.host_text_rules') FROM harness_runner_session WHERE session_ref=?1",
+                params![self.session_ref],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(rules
+            .and_then(|rules| u32::try_from(rules).ok())
+            .unwrap_or(0))
     }
 
     /// Where this session's messages live in its harness's store, once recorded.
@@ -911,6 +957,7 @@ impl Tx<'_> {
 
     /// Allocate only from the catalog in the caller's session-serialized transaction.
     /// Duplicate MIDs refuse; retries must verify existing content before appending.
+    /// The messages are OpenCode 2 rows.
     #[cfg(test)]
     pub(crate) fn append_entries(
         &self,
@@ -919,7 +966,7 @@ impl Tx<'_> {
         source: SourceCheckpoint<'_>,
     ) -> rusqlite::Result<u64> {
         self.append_entries_as(
-            crate::compaction::SERIALIZER_PROFILE,
+            crate::compaction::OPENCODE2_SERIALIZER_PROFILE,
             lineage,
             inputs,
             source,
@@ -1125,9 +1172,7 @@ impl Tx<'_> {
     /// computed is logged and left out rather than refusing the entry: a descriptors
     /// read computes a missing record from the stored body once, the same way.
     /// `tag_rendered` is the entry's producing-run bit, which decides cleaning. The
-    /// message is described by its session's own codec, as intake describes it; a
-    /// session with no record is described as OpenCode 1, the only harness whose
-    /// entries were stored before records existed.
+    /// message is described by its session's own codec, as intake describes it.
     pub(crate) fn describe_entry(
         &self,
         lineage: &str,
@@ -1142,7 +1187,7 @@ impl Tx<'_> {
                 Ok(Some(harness)) => super::entry_codec::for_harness(&harness)
                     .map_err(|e| e.to_string())?
                     .describe(&message, tag_rendered),
-                Ok(None) => crate::runner::media::describe(&message, tag_rendered),
+                Ok(None) => Err("the session has no record to name its host".to_owned()),
                 Err(error) => Err(error.to_string()),
             });
         self.store_entry_description(lineage, ordinal, mid, described);
@@ -1150,7 +1195,7 @@ impl Tx<'_> {
 
     /// The harness this session's entries are stored under ([`Self::describe_entry`]),
     /// `None` for a session with no record.
-    fn entry_harness(&self) -> rusqlite::Result<Option<String>> {
+    pub(super) fn entry_harness(&self) -> rusqlite::Result<Option<String>> {
         Ok(self
             .tx
             .query_row(
@@ -1325,6 +1370,28 @@ impl Tx<'_> {
             .query_map(params![self.session_ref, lineage, run_id], extract)?
             .collect();
         found
+    }
+
+    /// The id and ordinal of the newest assistant entry on `lineage`, at or before ordinal
+    /// `at_most` when one is given, from the index columns alone: no body is read. `None`
+    /// when the line holds none.
+    pub(crate) fn newest_assistant_entry(
+        &self,
+        lineage: &str,
+        at_most: Option<u64>,
+    ) -> rusqlite::Result<Option<(String, u64)>> {
+        let at_most = i64::try_from(at_most.unwrap_or(i64::MAX as u64)).unwrap_or(i64::MAX);
+        self.tx.query_row("SELECT mid,ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND role='assistant' AND ordinal<=?3 ORDER BY ordinal DESC LIMIT 1",
+            params![self.session_ref, lineage, at_most], |r| Ok((r.get(0)?, r.get(1)?))).optional()
+    }
+
+    /// Whether `lineage` holds any entry.
+    pub(crate) fn line_holds_entries(&self, lineage: &str) -> rusqlite::Result<bool> {
+        self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2)",
+            params![self.session_ref, lineage],
+            |r| r.get(0),
+        )
     }
 
     pub(crate) fn newest_entry(&self, lineage: &str) -> rusqlite::Result<Option<Entry>> {

@@ -36,6 +36,13 @@ pub enum CallError {
 #[async_trait]
 pub trait Route: Send + Sync {
     async fn call(&self, body: Vec<u8>, deadline: Duration) -> Result<Vec<u8>, CallError>;
+
+    /// Whether the provider this route reaches lists `capability` in its manifest's
+    /// `capabilities.provides`, as the daemon's catalog lists it now; an error when the
+    /// catalog can't be read. A route that reaches no catalog knows of no declaration.
+    async fn provides(&self, _capability: &str) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

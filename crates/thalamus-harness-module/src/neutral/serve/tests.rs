@@ -53,6 +53,7 @@ fn an_accepted_view_waits_for_the_next_step_and_a_refused_one_changes_nothing() 
             &entries(),
             None,
             &rules,
+            cortexkit_compaction_view::rules::Floor::none(),
             stored,
             None,
         )
@@ -134,6 +135,7 @@ fn the_applied_view_and_entries_are_read_back() {
         &[],
         None,
         &rules,
+        cortexkit_compaction_view::rules::Floor::none(),
         &mut stored,
         None,
     )
@@ -148,6 +150,7 @@ fn the_applied_view_and_entries_are_read_back() {
         &entries(),
         None,
         &rules,
+        cortexkit_compaction_view::rules::Floor::none(),
         &mut stored,
         None,
     )
@@ -167,10 +170,20 @@ fn the_applied_view_is_read_back_with_the_module_that_handed_it_over() {
     let mut stored = Stored::default();
     let rules = opus_rules();
     let call = |stored: &mut Stored, method: &str, params: serde_json::Value| {
-        serve(MC, method, params, &entries(), None, &rules, stored, None)
-            .unwrap()
-            .expect("the whole transcript answers")
-            .answer
+        serve(
+            MC,
+            method,
+            params,
+            &entries(),
+            None,
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none(),
+            stored,
+            None,
+        )
+        .unwrap()
+        .expect("the whole transcript answers")
+        .answer
     };
     assert_eq!(
         call(&mut stored, "session.applied_view", json!({})),
@@ -188,7 +201,12 @@ fn the_applied_view_is_read_back_with_the_module_that_handed_it_over() {
         "a pending view isn't applied yet"
     );
     assert_eq!(
-        stored.views.at_step_boundary(&entries(), None, &rules),
+        stored.views.at_step_boundary(
+            &entries(),
+            None,
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none()
+        ),
         None
     );
     assert_eq!(
@@ -231,6 +249,7 @@ fn a_window_answers_only_what_lies_inside_it() {
             window,
             Some(&base),
             &rules,
+            cortexkit_compaction_view::rules::Floor::none(),
             stored,
             None,
         )
@@ -253,6 +272,7 @@ fn a_window_answers_only_what_lies_inside_it() {
         window,
         Some(&base),
         &rules,
+        cortexkit_compaction_view::rules::Floor::none(),
         &mut stored,
         None,
     )
@@ -272,6 +292,7 @@ fn bad_requests_and_unknown_methods_are_refused_by_name() {
         &entries(),
         None,
         &rules,
+        cortexkit_compaction_view::rules::Floor::none(),
         &mut stored,
         None,
     )
@@ -284,6 +305,7 @@ fn bad_requests_and_unknown_methods_are_refused_by_name() {
         &entries(),
         None,
         &rules,
+        cortexkit_compaction_view::rules::Floor::none(),
         &mut stored,
         None,
     )
