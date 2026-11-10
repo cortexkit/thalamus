@@ -258,6 +258,199 @@ async fn dispatch(f: &Fixture, method: &str, params: Value) -> Value {
     serde_json::from_str(&reply).unwrap()
 }
 
+/// A host store that is not running until released, or holds one read while intake
+/// commits a batch. Reads before startup are counted even though they cannot succeed.
+#[derive(Default)]
+struct StartingStore {
+    rows: Served,
+    running: std::sync::atomic::AtomicBool,
+    reads: std::sync::atomic::AtomicUsize,
+    pause: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+}
+
+impl store::harness_content::HarnessContent for StartingStore {
+    fn profile(&self) -> &'static str {
+        crate::compaction::OPENCODE2_SERIALIZER_PROFILE
+    }
+
+    fn messages(&self, mids: &[&str]) -> Result<HashMap<String, Value>, String> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        if !self.running.load(Ordering::SeqCst) {
+            return Err("the OpenCode 2 server isn't running".into());
+        }
+        let rows = self.rows.lock().unwrap();
+        Ok(mids
+            .iter()
+            .filter_map(|mid| Some(((*mid).into(), rows.get(*mid)?.clone())))
+            .collect())
+    }
+
+    fn messages_later(
+        &self,
+        mids: Vec<String>,
+    ) -> futures_util::future::BoxFuture<'static, Result<HashMap<String, Value>, String>> {
+        let rows = self.messages(&mids.iter().map(String::as_str).collect::<Vec<_>>());
+        let pause = self.pause.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some((entered, released)) = pause {
+                let _ = entered.send(());
+                released.await.expect("release the host read");
+            }
+            rows
+        })
+    }
+}
+
+fn endpoint_key(f: &Fixture) -> String {
+    let Some(ContentLocator::Opencode2 { server, .. }) = f
+        .runner
+        .store
+        .snapshot(&key(), |tx| tx.content_locator())
+        .unwrap()
+    else {
+        panic!("the session has an OpenCode 2 store");
+    };
+    server
+}
+
+#[tokio::test]
+async fn observation_waits_for_host_startup_then_delivers_on_the_first_ready_pass() {
+    let f = fixture();
+    f.host.delivered_steers.store(true, Ordering::SeqCst);
+    let served = hosted(&f, 1).await;
+    dispatch(&f, "session.send", send("running", "running")).await;
+    f.observe(&key()).await;
+    let server = endpoint_key(&f);
+    let endpoint = crate::opencode2::server_endpoint(&server).unwrap();
+    crate::opencode2::publish_test_endpoint(&server, None);
+    let content = Arc::new(StartingStore {
+        rows: served,
+        ..Default::default()
+    });
+    f.runner.forget_cached_bodies(&key());
+    f.runner.store.install_test_reader(&key(), content.clone());
+    dispatch(
+        &f,
+        "session.send",
+        json!({"prompt":"later", "send_id":"later",
+        "delivery":["tool_result", "steer"]}),
+    )
+    .await;
+    for _ in 0..3 {
+        f.runner.observe(&key()).await;
+    }
+    assert_eq!(
+        content.reads.load(Ordering::SeqCst),
+        0,
+        "startup must not try an unreadable body"
+    );
+    let rows_before_ready = f.host.session(|s| s.rows.len());
+    assert!(
+        !f.host
+            .session(|s| s.rows.iter().any(|row| row.to_string().contains("later"))),
+        "the send waits for its delivery choice"
+    );
+
+    // Discard any wake-up left by setup so only readiness can notify the watcher.
+    let _ = futures_util::FutureExt::now_or_never(f.runner.wake.notified());
+    content.running.store(true, Ordering::SeqCst);
+    crate::opencode2::publish_test_endpoint(&server, Some(endpoint));
+    f.runner.host_ready();
+    assert!(
+        futures_util::FutureExt::now_or_never(f.runner.wake.notified()).is_some(),
+        "readiness must wake even a watcher that has not started yet"
+    );
+    f.runner.observe(&key()).await;
+    assert_eq!(
+        f.host.session(|s| s.rows.len()),
+        rows_before_ready + 1,
+        "the first ready pass delivers the waiting send; reads={}, sends={}, errors={:?}",
+        content.reads.load(Ordering::SeqCst),
+        serde_json::to_string(
+            &f.runner
+                .store
+                .read(&key(), |tx| tx.live_sends::<SendRecord>())
+                .unwrap()
+        )
+        .unwrap(),
+        f.runner.observation_errors.lock().unwrap(),
+    );
+    assert!(
+        content.reads.load(Ordering::SeqCst) > 0,
+        "delivery needed the newest reply"
+    );
+}
+
+#[tokio::test]
+async fn recovery_retries_in_place_when_intake_advances_during_a_body_read() {
+    let mut f = fixture();
+    hosted(&f, 1).await;
+    dispatch(&f, "session.send", send("running", "running")).await;
+    f.host.push(
+        json!({"id":"msg_step", "type":"assistant", "time":{"created":2000,"completed":2001},
+        "finish":"tool-calls", "content":[{"type":"text","text":"still working"}]}),
+    );
+    f.runner.catch_up(&key()).await;
+    f.restart();
+    let content = Arc::new(StartingStore::default());
+    content.running.store(true, Ordering::SeqCst);
+    content.rows.lock().unwrap().extend(f.host.session(|s| {
+        s.rows
+            .iter()
+            .map(|row| (row["id"].as_str().unwrap().to_owned(), row.clone()))
+            .collect::<HashMap<_, _>>()
+    }));
+    f.runner.forget_cached_bodies(&key());
+    f.runner.store.install_test_reader(&key(), content.clone());
+    let (entered, reading) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    *content.pause.lock().unwrap() = Some((entered, released));
+    let runner = f.runner.clone();
+    let recovering = tokio::spawn(async move { runner.recover().await });
+    tokio::time::timeout(std::time::Duration::from_secs(10), reading)
+        .await
+        .unwrap()
+        .unwrap();
+    // Commit a host backlog batch without starting a second observation. Recovery's
+    // in-flight snapshot must be discarded, then retried against the new message.
+    let mut guard = Some(
+        f.runner
+            .try_lock(&key())
+            .expect("recovery must release the session lock for the host read"),
+    );
+    let row = json!({"id":"msg_backlog", "type":"assistant", "time":{"created":2002,"completed":2003},
+        "finish":"tool-calls", "content":[{"type":"text","text":"backlog step"}]});
+    content
+        .rows
+        .lock()
+        .unwrap()
+        .insert("msg_backlog".into(), row.clone());
+    let batch = serde_json::from_value(json!({"lineage":f.runner.session(&key()).unwrap().unwrap().lineage,
+        "messages":[{"mid":"msg_backlog", "digest":store::transcript::digest(&row), "message":row, "tags":[]}],
+        "steps":[], "base":null})).unwrap();
+    f.runner
+        .batch_locked(&key(), batch, false, &mut guard, f.runner.dispatch_mark())
+        .await
+        .unwrap();
+    drop(guard);
+    release.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), recovering)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        f.runner.recovery_status()["pending"],
+        json!([]),
+        "a single intake race must finish without watcher backoff"
+    );
+}
+
 /// Host message bodies are read back from the harness with no store connection held. On
 /// OpenCode 2 each such read is an HTTP request to the one server every session shares: a
 /// read that held the store's single writer would hold up every other session's intake,

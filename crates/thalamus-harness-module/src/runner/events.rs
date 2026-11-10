@@ -298,6 +298,12 @@ impl Runner {
         self.observe(session_ref).await;
     }
 
+    /// Revisit outstanding work as soon as the host can serve its stored messages.
+    /// Queue a wake-up even if the watcher has not started yet, as during startup.
+    pub(crate) fn host_ready(&self) {
+        self.wake.notify_one();
+    }
+
     /// Bring `session_ref`'s records up to date. Callers hold its lock.
     pub(super) async fn observe_locked(
         &self,
@@ -642,9 +648,22 @@ impl Runner {
         Ok(())
     }
 
-    /// One failed session never prevents another session's recovery. Its lock spans
-    /// replay and sealing; its informational record commits before the first host I/O.
+    /// Intake can add message records while recovery reads the host without the session
+    /// lock. Start again from the new records before deferring to the watcher; a host
+    /// that keeps changing, or any other failure, still uses the watcher's backoff.
     async fn recover_session(&self, session_ref: &str) -> Result<(), Error> {
+        for attempt in 0..3 {
+            match self.recover_session_once(session_ref).await {
+                Err(error) if super::io_phase::stale(&error) && attempt < 2 => continue,
+                result => return result,
+            }
+        }
+        unreachable!("the last recovery attempt returns its result")
+    }
+
+    /// Commit the informational record before host I/O, releasing the session lock for
+    /// each host call and checking the records again when it returns.
+    async fn recover_session_once(&self, session_ref: &str) -> Result<(), Error> {
         let mut _guard = Some(self.lock(session_ref).await);
         let Some(mut session) = self
             .store
@@ -836,6 +855,17 @@ impl Runner {
         if session.parked {
             self.dispatched_calls.forget(session_ref);
             return Ok(host::HostState::Unknown);
+        }
+        // Startup can open the runner before the shared server publishes its endpoint.
+        // That is not an unreadable message: leave delivery choices untouched until
+        // the server is ready, when `host_ready` wakes the watcher without a backoff.
+        if let Some(store::harness_content::ContentLocator::Opencode2 { server, .. }) =
+            self.store
+                .snapshot(session_ref, |tx| tx.content_locator())?
+        {
+            if crate::opencode2::server_endpoint(&server).is_none() {
+                return Ok(host::HostState::Unknown);
+            }
         }
         // The record as this pass read it, before it releases the session lock for host
         // I/O; see `carry_concurrent_writes`. Boxed: the pass's future is held across
