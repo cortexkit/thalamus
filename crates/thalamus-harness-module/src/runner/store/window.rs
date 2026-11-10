@@ -213,15 +213,6 @@ impl Tx<'_> {
         .transpose()
     }
 
-    pub(crate) fn cut_at_marker(&self, mid: &str) -> rusqlite::Result<Option<WindowCut>> {
-        let raw: Option<String> = self.tx.query_row("SELECT cut FROM harness_runner_window WHERE session_ref=?1 AND json_extract(cut,'$.mid')=?2 LIMIT 1", params![self.session_ref,mid], |row| row.get(0)).optional()?;
-        raw.map(|raw| {
-            serde_json::from_str(&raw)
-                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
-        })
-        .transpose()
-    }
-
     pub(crate) fn set_window_cut(
         &self,
         lineage: &str,
@@ -243,6 +234,7 @@ impl Tx<'_> {
     /// Ingest a batch in the caller's session transaction. Assignment acknowledgements
     /// include retries, even when a cut already discarded their content. No entry body
     /// is reread to recognize an id; the index remains authoritative after a cut.
+    #[cfg(test)]
     pub(crate) fn ingest_window(
         &self,
         session: &SessionRecord,
@@ -273,7 +265,6 @@ impl Tx<'_> {
         self.require_window_session()?;
         let lineage = &session.lineage;
         let mut assigned = Vec::with_capacity(inputs.len());
-        let crash_edits = self.crash_edits()?;
         let mut messages = Vec::with_capacity(inputs.len());
         for (input, entry) in inputs.iter().zip(decoded) {
             let mid = entry
@@ -283,65 +274,13 @@ impl Tx<'_> {
                 .to_owned();
             messages.push((mid, entry, input));
         }
-        let (_, state) = self.transport()?;
-        let pending = state["native_pending"]
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
-        let positions: std::collections::BTreeMap<_, _> = messages
-            .iter()
-            .enumerate()
-            .map(|(at, (mid, _, _))| (mid.as_str(), at))
-            .collect();
-        let mut before = std::collections::BTreeSet::new();
-        let mut unfinished = std::collections::BTreeSet::new();
-        let mut outside = std::collections::BTreeSet::new();
-        for (mid, fence) in &pending {
-            if self.line_assignment(lineage, mid)?.is_some() {
-                continue;
-            }
-            if let Some(at) = positions.get(mid.as_str()) {
-                before.insert(*at);
-                if fence["settled"] != true {
-                    unfinished.insert(*at);
-                }
-            } else {
-                outside.insert((fence["created"].as_u64().unwrap_or(0), mid.as_str()));
-            }
-        }
-        for (position, (mid, entry, input)) in messages.iter().enumerate() {
+        for (mid, entry, input) in &messages {
             let mid = mid.as_str();
-            if crash_edits.iter().any(|edit| edit.mid == mid) {
-                for part in entry.native_parts.iter().flatten() {
-                    self.tx.execute("UPDATE harness_runner_crash_edit SET native_position=CASE WHEN content_digest IS NULL OR content_digest=?5 THEN ?4 ELSE NULL END WHERE session_ref=?1 AND native_mid=?2 AND part_key=?3", params![self.session_ref,mid,part.id,part.wire,part.digest])?;
-                }
-            }
             // A message the line holds already: a retry, or a host resending its history.
             // One whose number belongs to an entry another line removed is stored again.
             if let Some(existing) = self.line_assignment(lineage, mid)? {
                 assigned.push(existing);
                 continue;
-            }
-            let created = entry.created;
-            let native = entry.native;
-            // A response follows its parent input even when native creation
-            // timestamps tie; that unfinished response cannot fence its parent.
-            let blocked = native
-                && (unfinished.contains(&position)
-                    || before.first().is_some_and(|at| *at < position)
-                    || outside
-                        .iter()
-                        .find(|(_, other)| {
-                            pending
-                                .get(*other)
-                                .is_none_or(|fence| fence["parent"].as_str() != Some(mid))
-                        })
-                        .is_some_and(|key| key.0 == 0 || created == 0 || *key < (created, mid)));
-            if blocked {
-                for (id, message, _) in &messages[position..] {
-                    self.defer_native_input(id, message.value, message.settled)?;
-                }
-                break;
             }
             // The catalog retains the ordinal high-water mark even when the
             // retained window is empty.
@@ -354,10 +293,7 @@ impl Tx<'_> {
                 self.tx.execute("UPDATE harness_runner_lineage SET entry_count=?3,projection_through=?3 WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage,next])?;
                 self.tx.execute("INSERT INTO harness_runner_window(session_ref,lineage,first_ordinal) VALUES (?1,?2,?3) ON CONFLICT(session_ref,lineage) DO UPDATE SET first_ordinal=excluded.first_ordinal", params![self.session_ref,lineage,next])?;
             }
-            self.insert_entry(session, entry, input.entry, &crash_edits)?;
-            before.remove(&position);
-            unfinished.remove(&position);
-            self.forget_pending_native(mid)?;
+            self.insert_entry(session, entry, input.entry)?;
             for tag in input.tags {
                 self.tx.execute("INSERT INTO harness_runner_window_tag(session_ref,lineage,mid,part_id,n) VALUES (?1,?2,?3,?4,?5)", params![self.session_ref,lineage,mid,tag.part_id,tag.n])?;
             }

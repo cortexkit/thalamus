@@ -1,7 +1,6 @@
 //! Harness-specific extraction at the ingest boundary. Stored rows, not codecs, serve
 //! ordinary reads; the decoded facts travel with each new entry through its writers.
 mod anthropic;
-mod opencode;
 pub(crate) mod opencode2;
 pub(crate) mod pi;
 
@@ -123,7 +122,13 @@ pub(crate) struct DecodedEntry<'a> {
     pub native_parts: Option<Vec<NativePart>>,
     pub(in crate::runner) run_facts: EntryFacts,
     pub created: u64,
+    /// When the host finished writing the entry, in milliseconds since the epoch: a reply
+    /// once its model step ended, any other entry when it was written. `None` while the
+    /// entry is still being written, or when its body names no time.
+    pub finished_at: Option<u64>,
     pub native: bool,
+    /// Whether the host has finished writing the entry: a reply whose model step is still
+    /// running is not.
     pub settled: bool,
     /// Whether a `user`-role row is a turn someone took: a prompt, not a note the host
     /// writes for itself, such as OpenCode 2's record of a model or folder switch. Only a
@@ -131,9 +136,20 @@ pub(crate) struct DecodedEntry<'a> {
     pub turn: bool,
 }
 
+impl DecodedEntry<'_> {
+    /// When the host wrote the entry, as its body says; an entry whose body names no time
+    /// is taken as written at `observed_at`, when the runner received it.
+    pub(crate) fn written_at(&self, observed_at: u64) -> u64 {
+        if self.created > 0 {
+            self.created
+        } else {
+            observed_at
+        }
+    }
+}
+
 pub(crate) fn for_profile(profile: &str) -> rusqlite::Result<&'static dyn EntryCodec> {
     match profile {
-        crate::compaction::SERIALIZER_PROFILE => Ok(&opencode::OpenCode),
         crate::compaction::PI_SERIALIZER_PROFILE => Ok(&pi::Pi),
         crate::compaction::OPENCODE2_SERIALIZER_PROFILE => Ok(&opencode2::OpenCode2),
         crate::compaction::ANTHROPIC_SERIALIZER_PROFILE => Ok(&anthropic::Anthropic),

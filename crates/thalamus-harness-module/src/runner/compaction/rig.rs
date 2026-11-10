@@ -540,8 +540,8 @@ impl Rig {
                 let raws: Vec<String> = new
                     .iter()
                     .map(|entry| {
-                        json!({"info": {"id": entry.mid, "role": "user",
-                            "time": {"created": entry.written_at}}, "parts": []})
+                        json!({"id": entry.mid, "type": "user",
+                            "time": {"created": entry.written_at}})
                         .to_string()
                     })
                     .collect();

@@ -16,13 +16,6 @@
 use super::read::Row;
 use super::*;
 
-/// The error text OpenCode 1's plugin put on a tool call it blocked before execution
-/// because the run reached its step limit. The runner contract requires such a call to
-/// be recorded as never executed, so a stored call carrying it is still read that way.
-/// OpenCode 2's plugin marks such a call with
-/// `opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT` instead.
-pub(super) const NOT_EXECUTED: &str = "THALAMUS_TOOL_NOT_EXECUTED";
-
 /// The run limits a single send asks for: an output-token cap and a maximum number of
 /// model steps. Absent fields mean the send asks for no such limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -234,8 +227,8 @@ pub(super) fn check_follow(
     Ok(())
 }
 
-/// The model steps a run has completed: its finished, error-free answers. OpenCode 1
-/// writes one assistant message per model step.
+/// The model steps a run has completed: its finished, error-free answers. Each host
+/// writes one assistant entry per model step.
 fn completed_steps(rows: &[&Row]) -> u64 {
     rows.iter()
         .filter(|r| r.role == "assistant" && !r.summary && r.completed && r.error.is_none())
@@ -243,37 +236,12 @@ fn completed_steps(rows: &[&Row]) -> u64 {
 }
 
 /// Whether `row`, a finished model step, asked for a tool call that leads to another
-/// step. Read from the step's own tool parts, never from OpenCode's `finish`: OpenCode
-/// 1.18.35 copies `finish` from the provider's reported finish reason
-/// (`packages/opencode/src/session/processor.ts:457`), and a provider can report
-/// `unknown` for a step with no tool call, or `stop` for one with tool calls. OpenCode
-/// itself keeps looping on a tool part (`prompt.ts:1106-1116`) unless the provider ran
-/// the tool (`metadata.providerExecuted`), which needs no further model step.
-/// Cleanup-marked interrupted error parts are orphaned, not a request to continue.
+/// step. Read from the step's own tool calls, never from its finish reason: a provider
+/// can report `unknown` for a step with no tool call, or `stop` for one with tool calls,
+/// and the host keeps looping on a call it runs whatever the step's finish reason says.
+/// A call the provider ran itself needs no further model step.
 pub(super) fn requested_tool_call(row: &Row) -> bool {
-    let value: Value = serde_json::from_str(row.raw.get()).unwrap_or(Value::Null);
-    // An `anthropic-messages` body (Claude Code) is a bare `{role, content}` message whose
-    // `tool_use` blocks are calls Claude Code runs for the model, each needing a further
-    // step; the provider's own server tools use other block types.
-    if value.get("info").is_none() && value.get("type").is_none() && value["role"].is_string() {
-        return value["content"]
-            .as_array()
-            .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"));
-    }
-    // OpenCode 2 keeps a step's tool calls as `content` items; `executed` marks one the
-    // provider ran itself (`providerExecuted`), which needs no further step.
-    if let Some(content) = value["content"].as_array() {
-        return content
-            .iter()
-            .any(|item| item["type"] == "tool" && item["executed"] != true);
-    }
-    value["parts"].as_array().is_some_and(|parts| {
-        parts.iter().any(|part| {
-            part["type"] == "tool"
-                && part["metadata"]["providerExecuted"] != true
-                && !(part["state"]["status"] == "error" && part["metadata"]["interrupted"] == true)
-        })
-    })
+    row.calls_host_tools
 }
 
 /// The run's newest finished model step, when it finished without an error.
@@ -414,6 +382,36 @@ mod tests {
                 "msg_text".into(),
                 body(json!({"role": "assistant", "content": [{"type": "text", "text": "done"}]})),
             ),
+        ]);
+        assert!(requested_tool_call(&rows[0]));
+        assert!(!requested_tool_call(&rows[1]));
+        assert!(reached(Some(1), &[&rows[0]]));
+        assert!(!answered_at_limit(Some(1), &[&rows[0]]));
+        assert!(!reached(Some(1), &[&rows[1]]));
+        assert!(answered_at_limit(Some(1), &[&rows[1]]));
+    }
+
+    /// A Pi step that holds a `toolCall` block asked for a call Pi runs, which needs
+    /// another step, whatever its `stopReason` says: a run whose last allowed step it is
+    /// ends `max_steps`. A Pi step with only text ends such a run `completed`.
+    #[test]
+    fn a_pi_step_asks_for_another_step_by_its_tool_call_blocks() {
+        let entry = |id: &str, content: Value| {
+            serde_json::value::RawValue::from_string(
+                json!({"type": "message", "id": id, "parentId": null,
+                    "timestamp": "2026-10-31T10:00:00.000Z",
+                    "message": {"role": "assistant", "stopReason": "stop", "content": content}})
+                .to_string(),
+            )
+            .unwrap()
+        };
+        let rows = super::super::read::parse_rows(vec![
+            entry(
+                "e1",
+                json!([{"type": "text", "text": "calling"},
+                    {"type": "toolCall", "id": "call_1", "name": "read", "arguments": {}}]),
+            ),
+            entry("e2", json!([{"type": "text", "text": "done"}])),
         ]);
         assert!(requested_tool_call(&rows[0]));
         assert!(!requested_tool_call(&rows[1]));

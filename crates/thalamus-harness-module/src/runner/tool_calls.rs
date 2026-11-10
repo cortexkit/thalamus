@@ -78,36 +78,6 @@ pub(super) fn calls(
         .collect()
 }
 
-/// The calls the host has dispatched from the assistant message it is still writing,
-/// which becomes transcript `ordinal` once it finishes. The runner has not ingested that
-/// message, so none of its results is in the runner's record yet: each call is
-/// `indeterminate` with no stored result, even one whose result the host already holds,
-/// and turns `succeeded` or `failed` once the finished message is ingested at the same
-/// place.
-///
-/// Only the leading dispatched calls are listed: a call the model is still writing may
-/// change its arguments, and a listed call's place and arguments never change, so
-/// nothing after it is listed until it is dispatched.
-pub(super) fn unfinished_calls(
-    codec: &dyn EntryCodec,
-    message: &Value,
-    ordinal: u64,
-    registrations: &[Registration],
-) -> Vec<RunToolCall> {
-    codec
-        .tool_calls(message)
-        .iter()
-        .take_while(|stored| dispatched(stored))
-        .enumerate()
-        .map(|(position, stored)| {
-            let mut call =
-                call(stored, outcomes::INDETERMINATE, ordinal).with_position(position as u32);
-            call.dispatched_to = dispatched_to(&stored.name, registrations);
-            call
-        })
-        .collect()
-}
-
 /// The text of a stored `tool_result` block: its `content` when that is a string, or the
 /// text of the one text block its content array holds. `None` for any other content.
 fn result_text(block: &Value) -> Option<&str> {

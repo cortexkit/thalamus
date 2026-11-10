@@ -7,7 +7,7 @@
 //! of exactly the runs that gained or lost it. A summary records the last ordinal it
 //! folded, so a replayed append can never count an entry twice.
 use super::{entries::*, params, OptionalExtension, Tx};
-use crate::runner::usage::{facts, EntryFacts};
+use crate::runner::usage::EntryFacts;
 use cortexkit_role_llm_runner::run::RunUsage;
 use std::collections::BTreeMap;
 
@@ -116,7 +116,15 @@ impl Tx<'_> {
             }
             return Ok(decoded.run_facts);
         }
-        Ok(facts(value))
+        // Every other host's body holds its own run facts, read by the session's codec as
+        // intake read them.
+        let Some(harness) = self.entry_harness()? else {
+            // With no session record there is no host to read the bodies by: the line's
+            // entries count as no step, which a later write of the record corrects.
+            return Ok(EntryFacts::none());
+        };
+        let codec = super::entry_codec::for_harness(&harness)?;
+        Ok(super::entry_codec::decode_with_id(codec, value, mid).run_facts)
     }
     /// The run's newest real host user message, not a synthetic tool-result receipt.
     /// A later run's input must not veto this run's final answer. "Newest" is by when the
@@ -323,7 +331,8 @@ impl Tx<'_> {
             .iter()
             .map(|input| parse(input.raw))
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let codec = super::entry_codec::for_profile(crate::compaction::SERIALIZER_PROFILE)?;
+        let codec =
+            super::entry_codec::for_profile(crate::compaction::OPENCODE2_SERIALIZER_PROFILE)?;
         let decoded: Vec<_> = values.iter().map(|value| codec.decode(value)).collect();
         self.project_decoded_appended(lineage, start, inputs, &decoded.iter().collect::<Vec<_>>())
     }

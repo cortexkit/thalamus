@@ -1,9 +1,6 @@
 //! Routes to provider modules, and what the runner reads from each host's stored
-//! messages: OpenCode 2 rows (`opencode2`) and Pi journal rows (`pi`). `opencode` holds
-//! the OpenCode 1 message rules the descriptor fallback still decodes with
-//! (`runner::media::describe`).
+//! messages: OpenCode 2 rows (`opencode2`) and Pi journal rows (`pi`).
 pub mod client;
-pub mod opencode;
 pub(crate) mod pi;
 
 /// The harness the module's shared compaction route binds with: a route shared across
@@ -13,10 +10,6 @@ pub const RUNNER_BIND_HARNESS: &str = "runner";
 /// The plan-item param naming the schema of a `session.read` entry's `message`
 /// (llm-runner CONTRACT §4.4), which the runner declares on Setup.
 pub const SERIALIZER_PROFILE_PARAM: &str = "serializer_profile";
-/// OpenCode 1's message form, the profile the step-transform and compaction contracts name
-/// `opencode-aisdk`. No session declares it; only the descriptor fallback
-/// (`runner::media::describe`) still decodes with its codec.
-pub const SERIALIZER_PROFILE: &str = "opencode-aisdk";
 /// A Pi session's entries are Pi's own session-file entries, the profile the contracts
 /// name `pi`.
 pub const PI_SERIALIZER_PROFILE: &str = "pi";

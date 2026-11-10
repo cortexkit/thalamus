@@ -5,7 +5,6 @@
 //! summaries and indexes in `projections` instead.
 use super::{entries::*, params, OptionalExtension, Tx};
 use crate::runner::{RunRecord, SessionRecord};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -38,14 +37,6 @@ pub(crate) struct FullSnapshot {
     pub lineage: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct CrashEdit {
-    pub mid: String,
-    pub part_key: String,
-    pub content_digest: Option<String>,
-    pub native_position: Option<u32>,
-}
-
 impl Tx<'_> {
     pub(crate) fn native_part_position(
         &self,
@@ -56,57 +47,12 @@ impl Tx<'_> {
         self.tx.query_row("SELECT native_position FROM harness_runner_entry_part WHERE session_ref=?1 AND lineage=?2 AND mid=?3 AND native_id=?4",params![self.session_ref,lineage,mid,id],|row|row.get(0)).optional()
     }
 
-    pub(crate) fn refresh_crash_positions(
-        &self,
-        rows: &[Box<serde_json::value::RawValue>],
-    ) -> rusqlite::Result<()> {
-        for raw in rows {
-            let value: Value = serde_json::from_str(raw.get())
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-            let Some(mid) = value["info"]["id"].as_str() else {
-                continue;
-            };
-            for (at, part) in value["parts"].as_array().into_iter().flatten().enumerate() {
-                if let Some(id) = part["id"].as_str() {
-                    self.tx.execute("UPDATE harness_runner_crash_edit SET native_position=CASE WHEN content_digest IS NULL OR content_digest=?5 THEN ?4 ELSE NULL END WHERE session_ref=?1 AND native_mid=?2 AND part_key=?3", params![self.session_ref,mid,id,at,digest(part)])?;
-                }
-            }
-        }
-        Ok(())
-    }
     pub(crate) fn last_run_ordinal(
         &self,
         lineage: &str,
         run: &str,
     ) -> rusqlite::Result<Option<u64>> {
         self.tx.query_row("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND run_id=?3 ORDER BY ordinal DESC LIMIT 1", params![self.session_ref,lineage,run], |r| r.get(0)).optional()
-    }
-
-    pub(crate) fn crash_edits(&self) -> rusqlite::Result<Vec<CrashEdit>> {
-        let mut query = self.tx.prepare("SELECT native_mid,part_key,content_digest,native_position FROM harness_runner_crash_edit WHERE session_ref=?1 ORDER BY native_mid,part_key")?;
-        let result = query
-            .query_map([self.session_ref], |r| {
-                Ok(CrashEdit {
-                    mid: r.get(0)?,
-                    part_key: r.get(1)?,
-                    content_digest: r.get(2)?,
-                    native_position: r.get(3)?,
-                })
-            })?
-            .collect();
-        result
-    }
-
-    pub(crate) fn put_crash_edits(
-        &self,
-        transition: &str,
-        edits: &[CrashEdit],
-    ) -> rusqlite::Result<()> {
-        for edit in edits {
-            self.tx.execute("INSERT INTO harness_runner_crash_edit(session_ref,native_mid,part_key,transition_id,content_digest,native_position) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(session_ref,native_mid,part_key) DO UPDATE SET transition_id=excluded.transition_id,content_digest=excluded.content_digest,native_position=excluded.native_position",
-                params![self.session_ref, edit.mid, edit.part_key, transition, edit.content_digest, edit.native_position])?;
-        }
-        Ok(())
     }
 
     /// An append writes only the new entries. A replacement moves the session to a new
@@ -153,7 +99,6 @@ impl Tx<'_> {
             .iter()
             .map(|entry| (entry.mid.as_str(), entry))
             .collect();
-        let crash_edits = self.crash_edits()?;
         let codec = super::entry_codec::for_session(session)?;
         for (position, raw) in snapshot.history.iter().enumerate().skip(start) {
             let value = stored_entry(raw, codec.ids_from_index()).map_err(|problem| {
@@ -172,7 +117,7 @@ impl Tx<'_> {
             } else {
                 codec.decode(&value)
             };
-            let mid = decoded.mid.ok_or_else(|| {
+            let mid = decoded.mid.filter(|mid| !mid.is_empty()).ok_or_else(|| {
                 refusal(EntryError::IdUnreadable {
                     position,
                     reason: "the host's entry codec reads no id from it",
@@ -182,11 +127,6 @@ impl Tx<'_> {
             let prior = prior_entries.get(mid).copied();
             let catalog = self.entry_catalog(&session.lineage)?;
             let assigned = self.message_assignment(mid)?;
-            if assigned.is_none() && self.unfinished_native_before(&decoded)? {
-                return Err(rusqlite::Error::InvalidParameterName(
-                    "unfinished_native_prefix".into(),
-                ));
-            }
             let ordinal = assigned.as_ref().map_or(catalog.end, |a| a.ordinal);
             if ordinal < catalog.end {
                 // A message numbered earlier sits after messages appended in this pass: the
@@ -234,7 +174,6 @@ impl Tx<'_> {
                     delivered_as: delivered_as.as_deref(),
                     tag_rendered,
                 },
-                &crash_edits,
             )?;
         }
         if replacement {
@@ -290,8 +229,9 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// Append entries the runner itself writes after the lineage's existing entries,
-    /// without loading those entries. Returns the first new entry's ordinal.
+    /// Append entries after the lineage's existing entries, without loading those
+    /// entries. Returns the first new entry's ordinal.
+    #[cfg(test)]
     pub(crate) fn append_transcript(
         &self,
         session: &SessionRecord,
@@ -315,7 +255,6 @@ impl Tx<'_> {
         session: &SessionRecord,
         decoded: &super::entry_codec::DecodedEntry<'_>,
         new: NewEntry<'_>,
-        crash_edits: &[CrashEdit],
     ) -> rusqlite::Result<()> {
         let NewEntry {
             raw,
@@ -360,20 +299,7 @@ impl Tx<'_> {
             if part.id.is_empty() {
                 continue;
             }
-            let mut native_position = part.wire as u32;
-            {
-                let mut removed: Vec<_> = crash_edits
-                    .iter()
-                    .filter(|e| e.mid == mid)
-                    .filter_map(|e| e.native_position)
-                    .collect();
-                removed.sort_unstable();
-                for at in removed {
-                    if at <= native_position {
-                        native_position += 1;
-                    }
-                }
-            }
+            let native_position = part.wire as u32;
             self.tx.execute("INSERT INTO harness_runner_entry_part(session_ref,lineage,mid,wire_part,native_id,native_position,content_digest) VALUES (?1,?2,?3,?4,?5,?6,?7)", params![self.session_ref,session.lineage,mid,part.wire,part.id,native_position,part.digest])?;
         }
         Ok(())
@@ -402,10 +328,9 @@ impl Tx<'_> {
     }
 }
 
-/// A stored host message as JSON, with the members every reader relies on: a Pi
-/// journal row's top-level id, or an OpenCode message's id, role and parts. A body that
-/// names no id of its own (`ids_from_index`: a Messages API message, whose id is the
-/// index's) needs only its role and content.
+/// A stored host message as JSON. A body that names no id of its own (`ids_from_index`: a
+/// Messages API message, whose id is the index's) needs its role and content; any other
+/// body's id is read by its session's entry codec, which refuses a body it finds none in.
 pub(crate) fn stored_entry(text: &str, ids_from_index: bool) -> Result<Value, &'static str> {
     let message: Value = serde_json::from_str(text).map_err(|_| "not_json")?;
     if ids_from_index {
@@ -415,22 +340,6 @@ pub(crate) fn stored_entry(text: &str, ids_from_index: bool) -> Result<Value, &'
         if !(message["content"].is_string() || message["content"].is_array()) {
             return Err("content_missing");
         }
-        return Ok(message);
-    }
-    if crate::compaction::pi::is_row(&message) {
-        if message["id"].as_str().is_none_or(str::is_empty) {
-            return Err("message_id_missing");
-        }
-        return Ok(message);
-    }
-    if message["info"]["id"].as_str().is_none_or(str::is_empty) {
-        return Err("message_id_missing");
-    }
-    if !message["info"]["role"].is_string() {
-        return Err("role_missing");
-    }
-    if !message["parts"].is_array() {
-        return Err("parts_missing");
     }
     Ok(message)
 }

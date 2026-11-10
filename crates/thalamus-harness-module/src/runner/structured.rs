@@ -9,13 +9,10 @@
 //! naming `structured_output`. The contract asks callers to do exactly that once a
 //! session has used a schema, because dropping or changing it loses the cached prompt.
 //!
-//! `submit_tool`: the plugin offers `submit_result` with the schema as its input
-//! schema and answers it itself. The first call of a step counts; every call that
-//! reaches the tool gate after it in that step is refused before it runs, with the
-//! never-executed result naming `skipped_after_submit`, and the plugin refuses the run's
-//! next model step, so the run ends `completed` after the submitting step. OpenCode
-//! dispatches each call as its part finishes streaming, so a sibling the model emitted
-//! before `submit_result` has already run by then: only the calls after it are skipped.
+//! `submit_tool`: OpenCode 1's plugin offered `submit_result` with the schema as its
+//! input schema and answered it itself, so a run ended `completed` after the step that
+//! submitted. No host offers `submit_result` now (none reads the launch's `submit`
+//! definition), so no run ends by a submission and such a run's result reads `absent`.
 //!
 //! `final_text`: only on a run offered no tools, which the contract's own check
 //! enforces. The run's final text is parsed and validated.
@@ -135,8 +132,6 @@ fn errors(schema: &Value, value: &Value) -> Vec<String> {
 pub(super) enum Produced<'a> {
     /// The run ended any way other than completing with a value.
     Nothing,
-    /// The counted `submit_result` call's input.
-    Submitted(&'a Value),
     /// A completed `final_text` run's joined final text.
     FinalText(&'a str),
 }
@@ -160,7 +155,6 @@ pub(super) fn result(
     };
     let value = match produced {
         Produced::Nothing => return finish(base(validation::ABSENT), Vec::new()),
-        Produced::Submitted(value) => value.clone(),
         Produced::FinalText(text) => match serde_json::from_str::<Value>(text) {
             Ok(value) => value,
             Err(error) => {
@@ -183,47 +177,6 @@ pub(super) fn result(
     };
     finish(result, skipped)
 }
-
-/// The counted `submit_result` call in a finished assistant message, and the calls the
-/// plugin refused after it for that reason. `None` when the message has no
-/// `submit_result` call that completed.
-pub(super) fn submission(message: &Value) -> Option<(Value, Vec<SkippedSibling>)> {
-    let tools: Vec<&Value> = message["parts"]
-        .as_array()?
-        .iter()
-        .filter(|part| part["type"] == "tool")
-        .collect();
-    let counted = tools.iter().find(|part| {
-        part["tool"] == SUBMIT_RESULT_TOOL && part["state"]["status"] == "completed"
-    })?;
-    let input = counted["state"]
-        .get("input")
-        .cloned()
-        .unwrap_or(Value::Null);
-    let skipped = tools
-        .iter()
-        .filter(|part| skipped_after_submit(part))
-        .map(|part| {
-            SkippedSibling::new(
-                part["callID"].as_str().unwrap_or_default(),
-                part["tool"].as_str().unwrap_or_default(),
-            )
-        })
-        .collect();
-    Some((input, skipped))
-}
-
-/// Whether the plugin refused this call, unexecuted, because `submit_result` came first
-/// in its step.
-pub(super) fn skipped_after_submit(part: &Value) -> bool {
-    part["state"]["status"] == "error"
-        && part["state"]["error"].as_str().is_some_and(|e| {
-            e.contains(super::run_params::NOT_EXECUTED) && e.contains(SKIPPED_AFTER_SUBMIT)
-        })
-}
-
-const SKIPPED_AFTER_SUBMIT: &str =
-    cortexkit_role_llm_runner::errors::tool_result_reasons::SKIPPED_AFTER_SUBMIT;
 
 #[cfg(test)]
 mod tests {
@@ -297,36 +250,6 @@ mod tests {
     }
 
     #[test]
-    fn a_submitted_value_is_validated_and_siblings_are_listed_in_order() {
-        let message = json!({"parts":[
-            {"type":"tool","callID":"a","tool":"read","state":{"status":"completed","input":{},"output":"x"}},
-            {"type":"tool","callID":"s","tool":"submit_result","state":{"status":"completed","input":{"n":"no"},"output":"Result submitted. The task is complete."}},
-            {"type":"tool","callID":"b","tool":"bash","state":{"status":"error","input":{},"error":"THALAMUS_TOOL_NOT_EXECUTED: skipped_after_submit"}},
-            {"type":"tool","callID":"c","tool":"submit_result","state":{"status":"error","input":{"n":2},"error":"THALAMUS_TOOL_NOT_EXECUTED: skipped_after_submit"}},
-        ]});
-        let (value, skipped) = submission(&message).unwrap();
-        assert_eq!(value, json!({"n":"no"}));
-        assert_eq!(
-            skipped,
-            vec![
-                SkippedSibling::new("b", "bash"),
-                SkippedSibling::new("c", "submit_result")
-            ]
-        );
-        let request = submit(object_schema());
-        let failed = result(&request, Produced::Submitted(&value), skipped.clone());
-        assert_eq!(failed.validation, validation::FAILED);
-        assert_eq!(failed.value, Some(json!({"n":"no"})));
-        assert!(failed.errors.as_ref().unwrap()[0].starts_with("#/n: "));
-        assert_eq!(failed.well_formed(), Ok(()));
-        let passed = result(&request, Produced::Submitted(&json!({"n":3})), Vec::new());
-        assert_eq!(passed.validation, validation::PASSED);
-        assert_eq!(passed.skipped_siblings, Some(vec![]));
-        assert_eq!(passed.reason.as_deref(), Some(reasons::HOST_UNSUPPORTED));
-        assert_eq!(passed.well_formed(), Ok(()));
-    }
-
-    #[test]
     fn a_run_without_a_value_reports_absent_and_final_text_is_parsed() {
         let request = submit(object_schema());
         let absent = result(
@@ -345,13 +268,5 @@ mod tests {
         assert_eq!(prose.validation, validation::FAILED);
         assert_eq!(prose.value, None);
         assert_eq!(prose.well_formed(), Ok(()));
-    }
-
-    #[test]
-    fn no_submission_without_a_completed_submit_call() {
-        let message = json!({"parts":[
-            {"type":"tool","callID":"s","tool":"submit_result","state":{"status":"running","input":{"n":1}}},
-        ]});
-        assert!(submission(&message).is_none());
     }
 }

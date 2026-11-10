@@ -65,6 +65,9 @@ pub(super) struct Row {
     pub marker: bool,
     pub text: Vec<String>,
     pub tool_calls: Vec<String>,
+    /// The reply asked for a tool call the host runs for the model, so the model needs
+    /// another step for its result. A call the provider ran itself needs none.
+    pub calls_host_tools: bool,
 }
 
 pub(super) fn parse_rows(raw: Vec<Box<RawValue>>) -> Vec<Row> {
@@ -74,7 +77,7 @@ pub(super) fn parse_rows(raw: Vec<Box<RawValue>>) -> Vec<Row> {
             if anthropic_body(&value) {
                 return anthropic_row(raw, &value, String::new());
             }
-            if value.get("info").is_none() && value["type"].is_string() {
+            if value["type"].is_string() {
                 // Every Pi journal entry carries its RFC 3339 `timestamp`; an OpenCode 2
                 // row carries `time` in epoch milliseconds instead.
                 if value["timestamp"].is_string() {
@@ -82,28 +85,21 @@ pub(super) fn parse_rows(raw: Vec<Box<RawValue>>) -> Vec<Row> {
                 }
                 return opencode2_row(raw, &value);
             }
-            let info = &value["info"];
-            let parts = value["parts"].as_array().cloned().unwrap_or_default();
+            // No host's row has any other shape: only OpenCode 1's messages kept their
+            // facts under `info`. Such a row reads as nothing at all.
             Row {
-                id: info["id"].as_str().unwrap_or_default().to_owned(),
-                role: info["role"].as_str().unwrap_or_default().to_owned(),
-                parent: info["parentID"].as_str().map(str::to_owned),
-                time: info["time"].clone(),
-                finish: info["finish"].as_str().map(str::to_owned),
-                error: info.get("error").cloned(),
-                completed: info["time"]["completed"].is_number(),
-                summary: info["summary"] == true,
-                marker: crate::compaction::opencode::marker(&value),
-                text: parts
-                    .iter()
-                    .filter(|p| p["type"] == "text")
-                    .filter_map(|p| p["text"].as_str().map(str::to_owned))
-                    .collect(),
-                tool_calls: parts
-                    .iter()
-                    .filter(|p| p["type"] == "tool")
-                    .filter_map(|p| p["callID"].as_str().map(str::to_owned))
-                    .collect(),
+                id: String::new(),
+                role: String::new(),
+                parent: None,
+                time: Value::Null,
+                finish: None,
+                error: None,
+                completed: false,
+                summary: false,
+                marker: false,
+                text: Vec::new(),
+                tool_calls: Vec::new(),
+                calls_host_tools: false,
                 raw,
             }
         })
@@ -111,9 +107,9 @@ pub(super) fn parse_rows(raw: Vec<Box<RawValue>>) -> Vec<Row> {
 }
 
 /// Whether `value` is an `anthropic-messages` body: a bare `{role, content}` message, with
-/// no `info` (OpenCode 1) and no `type` (Pi, OpenCode 2).
+/// no `type` (Pi, OpenCode 2).
 fn anthropic_body(value: &Value) -> bool {
-    value.get("info").is_none() && value.get("type").is_none() && value["role"].is_string()
+    value.get("type").is_none() && value["role"].is_string()
 }
 
 /// An `anthropic-messages` body as a row. The body names no id, so the row takes `id`,
@@ -146,6 +142,9 @@ fn anthropic_row(raw: Box<RawValue>, value: &Value, id: String) -> Row {
             .filter(|block| block["type"] == "tool_use")
             .filter_map(|block| block["id"].as_str().map(str::to_owned))
             .collect(),
+        // Claude Code runs every `tool_use` block for the model; the provider's own server
+        // tools use other block types.
+        calls_host_tools: blocks.iter().any(|block| block["type"] == "tool_use"),
         raw,
     }
 }
@@ -214,6 +213,8 @@ fn pi_row(raw: Box<RawValue>, value: &Value) -> Row {
             .filter(|block| block["type"] == "toolCall")
             .filter_map(|block| block["id"].as_str().map(str::to_owned))
             .collect(),
+        // Pi runs every call its model asks for.
+        calls_host_tools: content.iter().any(|block| block["type"] == "toolCall"),
         raw,
     }
 }
@@ -257,6 +258,10 @@ fn opencode2_row(raw: Box<RawValue>, value: &Value) -> Row {
             .filter(|item| item["type"] == "tool")
             .filter_map(|item| item["id"].as_str().map(str::to_owned))
             .collect(),
+        // `executed` marks a call the provider ran itself (`providerExecuted`).
+        calls_host_tools: content
+            .iter()
+            .any(|item| item["type"] == "tool" && item["executed"] != true),
         raw,
     }
 }
@@ -273,11 +278,6 @@ pub(super) fn check_media_refs(media: Option<MediaMode>, declared: &[&str]) -> R
             .map_err(Refusal::invalid),
         _ => Ok(()),
     }
-}
-
-/// Host creation time when present; otherwise the durable observation time.
-pub(super) fn written_at(time: &Value, observed_at: u64) -> u64 {
-    time["created"].as_u64().unwrap_or(observed_at)
 }
 
 /// The run each row belongs to. A user row is attributed by its host id, which the
@@ -556,26 +556,8 @@ fn tool_times(
             })
             .collect();
     }
-    message["parts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|part| part["type"] == "tool")
-        .filter_map(|part| part["callID"].as_str().map(|id| (part, id)))
-        .map(|(part, id)| {
-            let time = &part["state"]["time"];
-            let mut call = ToolTime::new(id);
-            if let Some(start) = time["start"].as_u64() {
-                call = call.with_started_at(start);
-            }
-            if let Some(end) = time["end"].as_u64() {
-                call = call.with_finished_at(end);
-            }
-            let own = super::call_identity::key(part)
-                .map(|key| super::call_identity::Keyed::own(key.to_owned()));
-            keyed(call, &own, id)
-        })
-        .collect()
+    // No other host's message records its calls' times in a form read here.
+    Ok(Vec::new())
 }
 
 /// When OpenCode 2 started running tool item `item` and when the call ended, in Unix
@@ -1896,7 +1878,8 @@ impl Runner {
                 crate::runner::store::entry_codec::opencode2::model_role(base)
             }
             crate::claude_code::HARNESS => base["role"].as_str(),
-            _ => base["info"]["role"].as_str(),
+            // Only these hosts' sessions have an entry codec, which this read needed.
+            _ => None,
         }
         .unwrap_or_default();
         let rich_ui = entry_stamp(found.run_id.as_ref(), role)?;
@@ -1912,17 +1895,15 @@ impl Runner {
             found.run_id.as_deref(),
             options,
         )?;
-        // OpenCode 1 keeps a message's time under `info`, OpenCode 2 at the top level; a
-        // Pi entry's is the time Pi wrote it, from its own `timestamp`. A Messages API
-        // message has none.
+        // OpenCode 2 keeps a message's time at the top level; a Pi entry's is the time Pi
+        // wrote it, from its own `timestamp`. A Messages API message has none.
         let pi_time = (session.harness == "pi").then(|| {
             pi_entry_time(base).map_or(Value::Null, |created| json!({"created": created}))
         });
         let time = match session.harness.as_str() {
             "pi" => pi_time.as_ref().unwrap_or(&Value::Null),
             crate::opencode2::HARNESS => &base["time"],
-            crate::claude_code::HARNESS => &Value::Null,
-            _ => &base["info"]["time"],
+            _ => &Value::Null,
         };
         let completed_at = display_facts
             .then(|| completed_at(&session.harness, base, role, time))
@@ -2120,7 +2101,7 @@ impl Runner {
         if let Some(usage) = self.store.snapshot(&session_ref, |tx| tx.session_usage())? {
             meta = meta.with_usage(usage);
         }
-        if let Some(model) = self.head_model(&session_ref, &session).await? {
+        if let Some(model) = self.head_model(&session)? {
             meta = meta.with_model(model);
         }
         let declared = self
@@ -2140,14 +2121,10 @@ impl Runner {
 
     /// The model the session's next turn uses (`session.head.model`). On a harness with
     /// head selection, the session's selection, once a plan or the host recorded one: a
-    /// send that names no model runs under it. Otherwise the provider and model the
-    /// newest user message names when it names both, since the person may switch models
-    /// in their own client, and otherwise the model the session froze. Read from that one
-    /// stored row, never from history, with no store connection held while the harness
-    /// serves it.
-    async fn head_model(
+    /// send that names no model runs under it. Otherwise the model the session froze. (A
+    /// user message naming its own model was OpenCode 1's; no host's stored row names one.)
+    fn head_model(
         &self,
-        session_ref: &str,
         session: &SessionRecord,
     ) -> Result<Option<cortexkit_role_llm_runner::read::HeadModel>, Refusal> {
         use cortexkit_role_llm_runner::read::HeadModel;
@@ -2158,36 +2135,12 @@ impl Runner {
                 None => head,
             }));
         }
-        let newest = self
-            .store
-            .entry_later(session_ref, false, |tx| {
-                tx.newest_user_index(&session.lineage)
-            })
-            .await?
-            .map(|entry| entry.raw);
         let text = |value: &Value| {
             value
                 .as_str()
                 .filter(|text| !text.is_empty())
                 .map(str::to_owned)
         };
-        if let Some(raw) = newest {
-            let message: Value = serde_json::from_str(&raw)
-                .map_err(|_| Refusal::transient("stored message unreadable"))?;
-            let info = &message["info"];
-            if let (Some(provider), Some(model)) = (
-                text(&info["model"]["providerID"]),
-                text(&info["model"]["modelID"]),
-            ) {
-                let mut head = HeadModel::new(provider, model);
-                if let Some(variant) =
-                    text(&info["variant"]).or_else(|| text(&info["model"]["variant"]))
-                {
-                    head = head.with_variant(variant);
-                }
-                return Ok(Some(head));
-            }
-        }
         let frozen = session.frozen.get("model").unwrap_or(&Value::Null);
         Ok(match (text(&frozen["provider"]), text(&frozen["model"])) {
             (Some(provider), Some(model)) => {
@@ -2690,18 +2643,29 @@ mod loop_tests {
         assert_eq!(newer.provider_code, "provider.something-new");
     }
 
+    /// An OpenCode 2 row as `parse_rows` reads it, answering user row `parent` (the caller
+    /// that knows the run's newest user row sets that, as an OpenCode 2 row names none).
+    fn answer(value: &Value, parent: &str) -> Row {
+        let mut rows = parse_rows(vec![RawValue::from_string(value.to_string()).unwrap()]);
+        let mut row = rows.remove(0);
+        row.parent = Some(parent.to_owned());
+        row
+    }
+
     #[test]
     fn stop_and_length_finish_only_without_a_local_tool_continuation() {
         for finish in ["stop", "length"] {
             for provider_executed in [false, true] {
-                let row = json!({"info":{"id":"finished-tool","role":"assistant","parentID":"latest-user","finish":finish,"time":{"created":1,"completed":2}},"parts":[{"type":"tool","callID":"tool","tool":"read","metadata":{"providerExecuted":provider_executed},"state":{"status":"completed","input":{},"output":"done"}}]});
-                let rows = parse_rows(vec![RawValue::from_string(row.to_string()).unwrap()]);
+                let row = json!({"id":"finished-tool","type":"assistant","finish":finish,
+                    "time":{"created":1,"completed":2},
+                    "content":[{"type":"tool","id":"tool","name":"read","executed":provider_executed,
+                        "state":{"status":"completed","input":{},"content":[]}}]});
+                let row = answer(&row, "latest-user");
                 let expected = provider_executed.then(|| "completed".to_owned());
                 assert_eq!(
-                    outcome(&rows.iter().collect::<Vec<_>>(), false, Some("latest-user"))
-                        .map(|(state, _)| state),
+                    outcome(&[&row], false, Some("latest-user")).map(|(state, _)| state),
                     expected,
-                    "{finish}, providerExecuted={provider_executed}"
+                    "{finish}, provider executed: {provider_executed}"
                 );
             }
         }
@@ -2709,11 +2673,9 @@ mod loop_tests {
 
     #[test]
     fn loop_finish_matches_the_pinned_opencode_break_conditions() {
-        let mut value = json!({"info":{"id":"answer","role":"assistant","parentID":"user","finish":"stop","time":{"created":1,"completed":2}},"parts":[]});
-        let finishes = |value: &Value, latest| {
-            let rows = parse_rows(vec![RawValue::from_string(value.to_string()).unwrap()]);
-            loop_finished(&rows[0], latest)
-        };
+        let mut value = json!({"id":"answer","type":"assistant","finish":"stop",
+            "time":{"created":1,"completed":2},"content":[]});
+        let finishes = |value: &Value, latest| loop_finished(&answer(value, "user"), latest);
         for (finish, expected) in [
             (json!("stop"), true),
             (json!("length"), true),
@@ -2723,27 +2685,22 @@ mod loop_tests {
             (Value::Null, false),
             (json!(""), false),
         ] {
-            value["info"]["finish"] = finish;
+            value["finish"] = finish;
             assert_eq!(finishes(&value, Some("user")), expected, "{value}");
         }
-        value["info"]["finish"] = json!("stop");
+        value["finish"] = json!("stop");
         assert!(!finishes(&value, Some("newer-user")));
         assert!(!finishes(&value, None));
-        value["parts"] =
-            json!([{"type":"tool","state":{"status":"error"},"metadata":{"interrupted":true}}]);
-        assert!(
-            finishes(&value, Some("user")),
-            "an orphaned interrupted tool needs no continuation"
-        );
-        value["parts"][0]["metadata"]["interrupted"] = json!(false);
-        assert!(!finishes(&value, Some("user")));
-        value["parts"][0]["metadata"]["interrupted"] = json!(true);
-        value["parts"][0]["state"]["status"] = json!("completed");
+        value["content"] = json!([{"type":"tool","id":"call","name":"read",
+            "state":{"status":"completed","input":{},"content":[]}}]);
         assert!(
             !finishes(&value, Some("user")),
-            "only interrupted error parts are orphaned"
+            "a call the host runs needs another step"
         );
-        value["parts"][0]["metadata"]["providerExecuted"] = json!(true);
-        assert!(finishes(&value, Some("user")));
+        value["content"][0]["executed"] = json!(true);
+        assert!(
+            finishes(&value, Some("user")),
+            "a call the provider ran needs no further step"
+        );
     }
 }

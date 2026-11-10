@@ -109,6 +109,11 @@ impl EntryCodec for OpenCode2 {
                 usage: crate::runner::usage::step(value),
             },
             created: created.unwrap_or(0),
+            finished_at: if assistant {
+                value["time"]["completed"].as_u64()
+            } else {
+                created
+            },
             native: delivery["mode"] != "tool_result",
             settled,
             // OpenCode writes a model or folder switch as its own row the model sees as a
