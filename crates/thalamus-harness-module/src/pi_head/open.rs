@@ -203,6 +203,12 @@ impl Endpoint {
             return (StatusCode::NOT_FOUND, json!({"error":"unknown_route"}));
         }
         let session = value["session_id"].as_str().unwrap_or_default();
+        // A held Pi's report queue for its own session comes before that session is
+        // bound again: the session's recovery may be waiting for it, and the extension
+        // sends it before anything else, its attach included.
+        if path == shim_v4::PI_OUTBOX && self.host.holds_session(hash, session) {
+            return self.admitted(&path, value).await;
+        }
         if path != shim_v4::PI_OPEN && !self.host.bound_to(session, hash) {
             // Between a holder's `hello` and the end of its Pi's adoption, or of the
             // session's recovery here, the request waits: `503 recovering`, which the

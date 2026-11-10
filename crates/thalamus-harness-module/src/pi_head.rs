@@ -503,6 +503,21 @@ impl PiHeadHost {
         })
     }
 
+    /// Whether Pi session `session` is the one in the session file of the Pi, adopted by
+    /// this instance, whose launch token hashes to `hash`: what that Pi may speak for before
+    /// its session is attached again.
+    pub(crate) fn holds_session(&self, hash: &str, session: &str) -> bool {
+        let file = {
+            let hosted = self.hosted.lock().unwrap();
+            match hosted.get(hash) {
+                Some(pi) if pi.rpc.is_some() => pi.session_file.clone(),
+                _ => return false,
+            }
+        };
+        thalamus_harness_pi::session_file::read_header(&file)
+            .is_some_and(|header| header["id"].as_str() == Some(session))
+    }
+
     /// Whether the Pi whose launch token hashes to `hash` is a held Pi this module instance
     /// knows from its holder's record but hasn't adopted yet ([`Self::recovering_pi`]).
     pub(crate) fn held_unadopted(&self, hash: &str) -> bool {
