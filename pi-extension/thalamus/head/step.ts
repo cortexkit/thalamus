@@ -233,12 +233,15 @@ export function withRides(messages: readonly AgentMessage[], items: readonly Pla
 }
 
 // `messages`, Pi's own, without the parts `drop` names: by entry id, the contract part ids
-// (a block's tool-call id, else its position) that entry's message leaves out. A session's
-// signed floor (llm-runner §11.1.1) names this way the signed reasoning a changed tool set
-// retired, and a session without a compaction plan gets it in its rides-only plan
-// (`RidePlan.drop`). A context handler gets copies of Pi's messages, so each named entry's
-// message is found among them by its content as the module serves the entry, walking
-// Pi's active path back from the leaf; its signed blocks make it one of a kind. Only the
+// (a block's tool-call id, else its position) that entry's message leaves out. Once the
+// tools a session offers its model change, Anthropic rejects the signed reasoning
+// (thinking with a signature) written before the change, so the module names those parts
+// this way (the session's "signed floor"), and a session without a compaction plan gets
+// them in its rides-only plan (`RidePlan.drop`). A context handler gets copies of Pi's
+// messages, so each named entry's message is found among them by its content as the
+// module serves the entry, walking Pi's active path back from the leaf: a named message
+// holds a thinking block whose signature the provider minted for that one reply, so no
+// other message has the same content. Only the
 // named blocks go, in a copy; a message left with no block goes out not at all, and an
 // entry the request doesn't carry is left alone.
 export function withoutParts(messages: readonly AgentMessage[],
@@ -409,8 +412,8 @@ export function createStep({ queue, connection, helpers, clean = libraryClean, n
       if (answer?.per_request !== true) asking = false;
       if (!answer?.plan) {
         const items = answer?.ride_plan?.items;
-        // The signed reasoning the session's signed floor retired leaves Pi's messages
-        // first, on this request and every later one.
+        // Signed reasoning written before the session's tools changed, which the provider
+        // would now reject, leaves Pi's messages first, on this request and every later one.
         const drop = answer?.ride_plan?.drop;
         const strips = drop !== undefined && Object.keys(drop).length > 0;
         if (!carriesRides(items) && !strips) return undefined;

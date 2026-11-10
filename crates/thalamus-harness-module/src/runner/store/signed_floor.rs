@@ -1,9 +1,10 @@
-//! A session's signed floor (llm-runner §11.1.1, [`crate::runner::signed_floor`]), in a
-//! table of its own beside the session record. A build from before floors rewrites a
-//! session record with only the members it knows, so a floor kept in the record would be
-//! dropped by a rollback; this table it neither knows nor writes, so a rollback and a
-//! roll-forward keep the floor. The namespace is independent, so older builds still open
-//! the store.
+//! A session's signed floor ([`crate::runner::signed_floor`]: the point before which a
+//! changed tool set retired its signed reasoning), in a table of its own beside the session
+//! record. A build from before floors rewrites a session record with only the members it
+//! knows, so a floor kept in the record would be dropped by a rollback; this table it
+//! neither knows nor writes, so a rollback and a roll-forward keep the floor. Beside it, for a host whose requests the runner sees, the
+//! tools its last request offered, which the next request is compared with. The namespace
+//! is independent, so older builds still open the store.
 use super::*;
 use crate::runner::signed_floor::Floor;
 

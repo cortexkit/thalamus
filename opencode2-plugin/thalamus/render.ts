@@ -522,9 +522,10 @@ export function renderWithPlan(
 }
 
 // `messages` without the parts `drop` names: by stored row id, the contract part ids that
-// row's messages leave out. A session's signed floor (llm-runner §11.1.1) names this way
-// the signed reasoning a changed tool set retired, and a session without a compaction plan
-// gets it in its rides-only plan (`RidePlan.drop`). Each message is traced to the row it
+// row's messages leave out. Once the tools a session offers its model change, Anthropic
+// rejects the signed reasoning (thinking with a signature) written before the change, so
+// the module names those parts this way (the session's "signed floor"), and a session
+// without a compaction plan gets them in its rides-only plan (`RidePlan.drop`). Each message is traced to the row it
 // renders, as for a plan, and loses only the named parts, so every other byte goes out as
 // OpenCode built it; a message left with no part goes out not at all, as a plan leaves it.
 export function withoutParts(
