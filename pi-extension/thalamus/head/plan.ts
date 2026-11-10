@@ -29,7 +29,7 @@ type Rendered = AgentMessage & { content?: string | ContentBlock[] };
 
 const prefix = (tag: number) => `\u00a7${tag}\u00a7 `;
 const stale = () => Object.assign(new Error("plan_stale"), { code: "plan_stale" });
-const blockId = (block: ContentBlock | undefined, index: number) => (block?.type === "toolCall" && typeof block.id === "string" ? block.id : String(index));
+export const blockId = (block: ContentBlock | undefined, index: number) => (block?.type === "toolCall" && typeof block.id === "string" ? block.id : String(index));
 const isText = (block: ContentBlock | undefined): block is TextBlock => block?.type === "text";
 
 // A tool result's content with `instruction` applied: replaced text, kept attachments

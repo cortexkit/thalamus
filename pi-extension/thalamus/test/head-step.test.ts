@@ -268,6 +268,37 @@ test("a send delivered with a tool result follows that result, on Pi's own messa
   assert.equal(module.calls.length, 2, "a session carrying rides keeps asking");
 });
 
+test("a session without a plan leaves out the signed reasoning its signed floor's drop names", async () => {
+  const thinking = (text: string, sig: string) => ({ type: "thinking", thinking: text, thinkingSignature: sig });
+  const entries: TestEntry[] = [
+    message("u", null, "user", "go"),
+    { type: "message", id: "a", parentId: "u", message: { role: "assistant",
+      content: [thinking("old", "SIG_OLD"), { type: "toolCall", id: "toolu_1", name: "read", arguments: {} }] } },
+    result("r", "a", "toolu_1", "file text"),
+    { type: "message", id: "b", parentId: "r", message: { role: "assistant", content: [thinking("lone", "SIG_LONE")] } },
+    message("u2", "b", "user", "more"),
+    { type: "message", id: "c", parentId: "u2", message: { role: "assistant",
+      content: [thinking("new", "SIG_NEW"), { type: "text", text: "done" }] } },
+  ];
+  // Pi hands the context hook copies of its messages, in path order.
+  const pi = entries.map((entry) => structuredClone((entry as Observed).message));
+  const before = structuredClone(pi);
+  const ride_plan = { items: [], drop: { a: ["0"], b: ["0"] } };
+  const module = connection({ answer: { per_request: true, ride_plan } });
+  const step = makeStep({ queue, connection: module, helpers: { toMessages }, clean });
+  const messages = await step.render({ messages: pi }, manager(entries));
+  // `a` keeps its call; `b`, left with nothing, isn't sent; `c` is newer than the floor.
+  assert.deepEqual(messages.map((m: Observed) => m.role), ["user", "assistant", "toolResult", "user", "assistant"]);
+  assert.deepEqual(messages[1].content, [{ type: "toolCall", id: "toolu_1", name: "read", arguments: {} }]);
+  assert.deepEqual(messages[4], pi[5]);
+  const sent = JSON.stringify(messages);
+  assert.equal(sent.includes("SIG_OLD") || sent.includes("SIG_LONE"), false);
+  assert.equal(sent.includes("SIG_NEW"), true);
+  assert.deepEqual(pi, before, "Pi's own messages are not changed");
+  // The same entries and drop give the same request again.
+  assert.deepEqual(await step.render({ messages: pi }, manager(entries)), messages);
+});
+
 test("a planned request carries exactly the rides its plan lists", async () => {
   const entries = [
     message("u", null, "user", "go"),
