@@ -74,6 +74,7 @@ async fn setup_goes_out_as_the_contracts_op_and_reports_each_outcome() {
         output_reserve: 32_000,
         detects_cache_expiry: false,
         child_harness: None,
+        signed_floor: None,
     };
     let setup_request = request(&session, None, None, 7);
     let route = Canned::new(Ok(json!({"answer": "ready"})));

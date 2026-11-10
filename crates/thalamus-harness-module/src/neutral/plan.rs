@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::runner::signed_floor::{self, Floor};
 use cortexkit_compaction_view::render::{plan, plan_at, plan_view, plan_view_at, PlanItem};
 use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_compaction::rules::ProviderRules;
@@ -78,8 +79,9 @@ pub fn rendered_tokens(
     view: Option<&View>,
     window: Option<&WindowBase>,
     rules: &ProviderRules,
+    floor: Option<&Floor>,
 ) -> u64 {
-    rendered_tokens_sized(entries, view, window, rules, None)
+    rendered_tokens_sized(entries, view, window, rules, None, floor)
 }
 
 /// [`rendered_tokens`], counting each part's size from `sizes` when they are given for
@@ -90,12 +92,13 @@ pub fn rendered_tokens_sized(
     window: Option<&WindowBase>,
     rules: &ProviderRules,
     sizes: Option<&PartSizes>,
+    floor: Option<&Floor>,
 ) -> u64 {
     // The plan version only decides which rides render, and the estimate counts each
     // kept part whole, rides included, so any version gives the same estimate.
     let version = cortexkit_compaction_view::PLAN_VERSION;
-    let Ok(plan) = host_plan(entries, view, version, window, rules)
-        .or_else(|_| host_plan(entries, None, version, window, rules))
+    let Ok(plan) = host_plan(entries, view, version, window, rules, floor)
+        .or_else(|_| host_plan(entries, None, version, window, rules, floor))
     else {
         return 0;
     };
@@ -210,19 +213,33 @@ pub(crate) fn encoded<T: Serialize + ?Sized>(value: &T) -> usize {
 /// so the caller drops it and the provider builds another. A view that passed this check
 /// when it arrived shouldn't get here, because a revert that removes its anchor also
 /// removes every part newer than the anchor.
+///
+/// `floor` is the session's signed floor ([`crate::runner::signed_floor`]). Under `rules`
+/// that bind signed reasoning, the plan also leaves out every signed part at or before it:
+/// the view library's own `Drop` of each, planned after the view's edits, as
+/// [`crate::runner::signed_floor::drop_edits`] builds them. They exist only in this plan:
+/// the view, its checksum and its acceptance check never see them, and a view is never
+/// refused because of them.
 pub fn host_plan(
     entries: &[Entry],
     view: Option<&View>,
     plan_version: u32,
     window: Option<&WindowBase>,
     rules: &ProviderRules,
+    floor: Option<&Floor>,
 ) -> Result<HostPlan, ViewRefusal> {
     let checkpoint = window.map_or(0, |base| base.checkpoint);
-    let edits = match view {
+    let mut edits = match view {
         Some(view) => super::views::window_edits(view, entries, window)
             .map_err(|mid| ViewRefusal::UnknownMessage { mid })?,
         None => std::borrow::Cow::Borrowed(&[][..]),
     };
+    let checked = signed_floor::check_floor(floor);
+    if let Some(floor) = floor.filter(|_| signed_floor::strips_under(rules)) {
+        let drops =
+            signed_floor::drop_edits(entries, &floor.through_mid, floor.through_ordinal, &edits);
+        edits.to_mut().extend(drops);
+    }
     let items = {
         let _span = super::session::timing::span("plan/library");
         let planned = match plan_at(plan_version, entries, &edits) {
@@ -235,13 +252,13 @@ pub fn host_plan(
             // Most steps invalidate no signed part: the edits' own plan is the plan.
             Some(view)
                 if !cortexkit_compaction_view::rules::invalid_signed_parts(
-                    entries, &edits, rules,
+                    entries, &edits, rules, checked,
                 )
                 .is_empty() =>
             {
                 let planning = planning_view(view, edits);
-                let stripped = plan_view_at(plan_version, entries, &planning, rules)
-                    .unwrap_or_else(|| plan_view(entries, &planning, rules));
+                let stripped = plan_view_at(plan_version, entries, &planning, rules, checked)
+                    .unwrap_or_else(|| plan_view(entries, &planning, rules, checked));
                 stripped?.items
             }
             _ => planned.items,

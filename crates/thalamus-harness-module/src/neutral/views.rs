@@ -34,6 +34,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 use cortexkit_compaction_view::render::{check_carried, plan_view};
+use cortexkit_compaction_view::rules::Floor;
 use cortexkit_compaction_view::PLAN_VERSION;
 use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_compaction::rules::ProviderRules;
@@ -290,8 +291,9 @@ impl Views {
         entries: &[Entry],
         window: Option<&WindowBase>,
         rules: &ProviderRules,
+        floor: Floor<'_>,
     ) -> Result<(), Fit> {
-        self.accept_from(None, view, entries, window, rules)
+        self.accept_from(None, view, entries, window, rules, floor)
     }
 
     /// [`Self::accept`], recording `by`, the module that handed the view over
@@ -303,9 +305,10 @@ impl Views {
         entries: &[Entry],
         window: Option<&WindowBase>,
         rules: &ProviderRules,
+        floor: Floor<'_>,
     ) -> Result<(), Fit> {
         self.admissible(&view)?;
-        fits(&view, entries, window, rules)?;
+        fits(&view, entries, window, rules, floor)?;
         self.reaches_the_move(&view, entries, window)?;
         self.pending = Some(view);
         self.pending_by = by.map(str::to_owned);
@@ -443,6 +446,7 @@ impl Views {
         entries: &[Entry],
         window: Option<&WindowBase>,
         rules: &ProviderRules,
+        floor: Floor<'_>,
     ) -> Result<(), InstallRefusal> {
         if self.applied.is_some() || self.pending.is_some() || self.moved.is_some() {
             return Err(InstallRefusal::HasView);
@@ -456,13 +460,13 @@ impl Views {
                 .map(|entry| entry.ordinal),
         };
         let checked = self.clone();
-        self.accept(view, entries, window, rules)
+        self.accept(view, entries, window, rules, floor)
             .map_err(|fit| match fit {
                 Fit::Refused(refusal) => InstallRefusal::Refused(refusal),
                 Fit::Outside(mid) if window.is_some() => InstallRefusal::Outside(mid),
                 Fit::Outside(mid) => InstallRefusal::Refused(ViewRefusal::UnknownMessage { mid }),
             })?;
-        if let Some((_, refusal)) = self.at_step_boundary(entries, window, rules) {
+        if let Some((_, refusal)) = self.at_step_boundary(entries, window, rules, floor) {
             *self = checked;
             return Err(InstallRefusal::Refused(refusal));
         }
@@ -492,9 +496,10 @@ impl Views {
         entries: &[Entry],
         window: Option<&WindowBase>,
         rules: &ProviderRules,
+        floor: Floor<'_>,
     ) -> Option<(u64, ViewRefusal)> {
         let pending = self.pending.take()?;
-        let fit = fits(&pending, entries, window, rules)
+        let fit = fits(&pending, entries, window, rules, floor)
             .and_then(|()| self.reaches_the_move(&pending, entries, window));
         match fit {
             Ok(()) => {
@@ -649,14 +654,19 @@ pub fn cut_before_move(
 /// window starts after was made by the provider over messages it had already indexed, so
 /// a later view's `built_through` lies after that cut whenever it is still on the active
 /// path. And refusing is always allowed where stripping is.
+///
+/// `floor` is the session's signed floor as the library's checks take it
+/// ([`crate::runner::signed_floor::check_floor`]): signed parts at or before it count as
+/// already left out, so a view is never refused for keeping one (compaction contract W3.5).
 fn fits(
     view: &View,
     entries: &[Entry],
     window: Option<&WindowBase>,
     rules: &ProviderRules,
+    floor: Floor<'_>,
 ) -> Result<(), Fit> {
     let edits = window_edits(view, entries, window).map_err(Fit::Outside)?;
-    plan_view(entries, &planning_view(view, edits), rules)?;
+    plan_view(entries, &planning_view(view, edits), rules, floor)?;
     Ok(())
 }
 

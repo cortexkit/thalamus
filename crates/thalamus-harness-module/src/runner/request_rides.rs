@@ -110,6 +110,28 @@ fn entry(harness: &str, mid: &str, call_key: &str, text: &str, at: u64, mode: Mo
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct RidePlan {
     pub items: Vec<PlanItem>,
+    /// The parts the session's signed floor leaves out ([`super::signed_floor`]), in the
+    /// host plan's `drop` form: by message id, the ids of the parts each message leaves
+    /// out. The plugin takes them out of the host's messages. Left out when there are none.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub drop: BTreeMap<String, Vec<String>>,
+}
+
+impl RidePlan {
+    /// `rides` with the parts the session's signed floor leaves out, `drops`: `None` when
+    /// the plan would carry neither.
+    pub(crate) fn with_drops(
+        rides: Option<RidePlan>,
+        drops: &BTreeMap<String, Vec<String>>,
+    ) -> Option<RidePlan> {
+        if drops.is_empty() {
+            return rides;
+        }
+        Some(RidePlan {
+            items: rides.map(|rides| rides.items).unwrap_or_default(),
+            drop: drops.clone(),
+        })
+    }
 }
 
 /// The tool call whose result a model request sends for the first time, as a host that
@@ -213,6 +235,7 @@ fn ride_plan(
         .map_err(|refusal| format!("the rides don't plan: {refusal:?}"))?;
     Ok(Some(RidePlan {
         items: planned.items,
+        drop: BTreeMap::new(),
     }))
 }
 

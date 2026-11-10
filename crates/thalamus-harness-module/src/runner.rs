@@ -53,6 +53,7 @@ mod run_params;
 mod send;
 mod session_change;
 mod session_lock;
+pub mod signed_floor;
 mod step_events;
 mod step_transform;
 pub(crate) mod steps;
@@ -1445,6 +1446,13 @@ pub(crate) struct SessionRecord {
     /// session this module has always hosted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) imported_calls: Vec<call_identity::ImportedCalls>,
+    /// The session's signed floor (llm-runner §11.1.1, [`signed_floor`]): every request
+    /// leaves out the signed reasoning at or before it. Recorded in the write that installs
+    /// a changed tool set, or that records a switch to a model binding signed reasoning to
+    /// the prefix; never at a start or a deploy. Absent on every session without one, so a
+    /// build from before floors reads and writes the record as it always did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) signed_floor: Option<signed_floor::Floor>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1658,6 +1666,10 @@ pub struct Runner {
     /// [`HOST_PARTS`] as this runner applies it ([`host_parts_switch`]), unless a unit
     /// test set it otherwise (`Runner::set_host_parts`).
     host_parts: std::sync::atomic::AtomicBool,
+    /// The parts each session's signed floor leaves out of a request rendered without a
+    /// compaction view, kept while nothing they were read from can change
+    /// ([`signed_floor::FloorDrops`]).
+    floor_drops: signed_floor::FloorDrops,
     /// How many times compaction read a session's transcript from its host, for tests
     /// that check a path doesn't read it.
     #[cfg(test)]
@@ -1919,6 +1931,7 @@ impl Runner {
             history_changing_refusals: std::sync::atomic::AtomicU64::new(0),
             turn_system_cleared: std::sync::atomic::AtomicBool::new(TURN_SYSTEM_CLEARED),
             host_parts: std::sync::atomic::AtomicBool::new(host_parts_switch()),
+            floor_drops: Default::default(),
             #[cfg(test)]
             transcript_reads: std::sync::atomic::AtomicU64::new(0),
         }))

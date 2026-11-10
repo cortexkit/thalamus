@@ -3431,6 +3431,58 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         ClaudeCodeHost::known_messages(self, session_ref, hashes).await
     }
 
+    /// The parts the session's signed floor leaves out as the runner plans them with no
+    /// view (`Runner::floor_drops`), found in `sent` by the entry each message is and the
+    /// part id of each of its blocks.
+    async fn signed_floor(
+        &self,
+        session_ref: &str,
+        sent: &Value,
+    ) -> Result<std::collections::BTreeSet<String>, String> {
+        let runner = self.runner().ok_or("the runner isn't attached")?;
+        let drops = (runner.floor_drops(session_ref, None).await).map_err(|r| r.message)?;
+        let messages = sent["messages"].as_array().map_or(&[][..], Vec::as_slice);
+        if drops.is_empty() || messages.is_empty() {
+            return Ok(Default::default());
+        }
+        let hashes: Vec<String> = messages.iter().map(super::journal::message_hash).collect();
+        // What a floor covers is older than the request, so it is known once the history
+        // can be read at all: it is asked again only while its file is busy.
+        let started = std::time::Instant::now();
+        let known = loop {
+            let known = ClaudeCodeHost::known_messages(self, session_ref, &hashes).await?;
+            if known.iter().any(Option::is_some) {
+                break known;
+            }
+            if started.elapsed() >= super::gateway::NEWEST_WAIT {
+                return Err("the session's history couldn't be read for its signed floor".into());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        let mut retired = std::collections::BTreeSet::new();
+        for (message, known) in messages.iter().zip(known) {
+            let Some((retire, ids)) = known.and_then(|k| Some((drops.get(&k.mid)?, k.parts)))
+            else {
+                continue;
+            };
+            let blocks = message["content"].as_array().into_iter().flatten();
+            for (block, id) in blocks.zip(ids) {
+                let seal = match block["type"].as_str() {
+                    Some("thinking") => &block["signature"],
+                    Some("redacted_thinking") => &block["data"],
+                    _ => continue,
+                };
+                if let Some(seal) = seal
+                    .as_str()
+                    .filter(|_| id.is_some_and(|id| retire.contains(&id)))
+                {
+                    retired.insert(seal.to_owned());
+                }
+            }
+        }
+        Ok(retired)
+    }
+
     async fn marker_messages(
         &self,
         session_ref: &str,

@@ -38,7 +38,7 @@ macro_rules! session_members {
                 retention, last_activity, launches, expired_at, compaction,
                 lineage_generation, host_model, render_tags, awaiting_adopt, incarnation,
                 ended_reason, relaunch_failure, tool_result_step, turn_notes, head,
-                hosted_since, step_items, imported_calls],
+                hosted_since, step_items, imported_calls, signed_floor],
             launch: [session_ref, project_root, model, variant, bootstrap, selections, scope,
                 native_id, open_id, no_tools, submit, agent, host_text_rules],
             head_selection: [plan, current, asked],

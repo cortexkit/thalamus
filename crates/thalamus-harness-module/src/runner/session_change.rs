@@ -988,6 +988,9 @@ impl Runner {
         // compaction provider; a flush still rebuilds the prefix.
         let surface_changed = pending.tools_changed || system_changed;
         let drop_prefix = surface_changed || session.change.flush_requested;
+        // Whether the change retires the signed reasoning before it (llm-runner §11.1.1),
+        // judged against the tools in effect before they are replaced below.
+        let moves_floor = super::signed_floor::change_moves(&session, pending);
         session.launch.bootstrap.make_mut().system = pending.system.as_deref().cloned();
         session.launch.selections = pending.selections.clone();
         super::rich_ui::freeze(session.frozen.make_mut(), pending.rich_ui.as_ref());
@@ -1047,20 +1050,33 @@ impl Runner {
         session.change.pending_since_ms = None;
         session.change.ride_due |= surface_changed;
         let now = self.now();
-        self.store.write(session_ref, |tx| {
+        let floor_digest =
+            moves_floor.then(|| super::signed_floor::offered_tools(&session).digest());
+        let floored = self.store.write(session_ref, |tx| {
             if drop_prefix {
                 tx.drop_system_prefix()?;
             }
             if starts_cleaning {
                 tx.unmark_replies_resealed()?;
             }
+            // The floor goes in this same write, so no request ever carries the new tools
+            // without it.
+            let floored = match floor_digest {
+                Some(digest) => super::signed_floor::record(tx, &mut session, digest)?,
+                None => false,
+            };
             tx.put_session(&session, now)?;
             tx.event(
                 json!({"event": "plan_applied", "generation": pending.generation,
                 "restarted": restarted, "reason": reason, "run_id": run_id}),
             );
-            Ok(())
+            Ok(floored)
         })?;
+        if floored {
+            tracing::info!(target: "runner", session = %session_ref, generation = pending.generation,
+                through = ?session.signed_floor.as_ref().map(|floor| &floor.through_mid),
+                "a plan change changed the model's tools; signed reasoning before it is left out from now on");
+        }
         // Whether the session's replies are served cleaned is remembered per session;
         // the next read asks the record again.
         if starts_cleaning {

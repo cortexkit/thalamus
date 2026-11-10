@@ -79,6 +79,7 @@ fn a_view_becomes_items_with_the_parts_it_drops_named() {
         PLAN_VERSION,
         Some(&window(20)),
         &unbound(),
+        None,
     )
     .unwrap();
     let wire = serde_json::to_value(&plan).unwrap();
@@ -105,7 +106,15 @@ fn a_view_becomes_items_with_the_parts_it_drops_named() {
 #[test]
 fn with_no_view_everything_is_kept_and_an_empty_session_counts_from_the_checkpoint() {
     let entries = entries();
-    let plan = host_plan(&entries, None, PLAN_VERSION, Some(&window(20)), &unbound()).unwrap();
+    let plan = host_plan(
+        &entries,
+        None,
+        PLAN_VERSION,
+        Some(&window(20)),
+        &unbound(),
+        None,
+    )
+    .unwrap();
     assert_eq!(plan.items.len(), 4);
     assert!(plan.drop.is_empty());
     // A part the view drops still holds its number, so newer parts never reuse it.
@@ -141,6 +150,7 @@ fn with_no_view_everything_is_kept_and_an_empty_session_counts_from_the_checkpoi
         PLAN_VERSION,
         Some(&window(20)),
         &unbound(),
+        None,
     )
     .unwrap();
     // A message left with no part is left out whole.
@@ -154,7 +164,7 @@ fn with_no_view_everything_is_kept_and_an_empty_session_counts_from_the_checkpoi
         .collect();
     assert_eq!(named, ["u1", "a1", "u2", "u3"]);
     assert_eq!(plan.last_tag, 25);
-    let empty = host_plan(&[], None, PLAN_VERSION, Some(&window(7)), &unbound()).unwrap();
+    let empty = host_plan(&[], None, PLAN_VERSION, Some(&window(7)), &unbound(), None).unwrap();
     assert_eq!(
         (empty.items.len(), empty.through, empty.last_tag),
         (0, None, 7)
@@ -393,6 +403,7 @@ fn pi_render_case() -> Value {
         PLAN_VERSION,
         Some(&window(checkpoint)),
         &unbound(),
+        None,
     )
     .unwrap();
     json!({"name": "every_kind_with_a_cut_drops_and_replaces", "rows": rows,
@@ -414,7 +425,7 @@ fn an_estimate_counts_only_what_the_view_renders() {
         .push(json!({"id": "u1", "type": "user", "time": {"created": 3}, "text": "new question"}));
     let mut entries = opencode2::entries(&messages, 1, &Known::default()).unwrap();
     number(0, &mut entries);
-    let whole = super::rendered_tokens(&entries, None, None, &unbound());
+    let whole = super::rendered_tokens(&entries, None, None, &unbound(), None);
     assert!(whole > 20_000, "{whole}");
     let view = View::seal(
         1,
@@ -434,7 +445,7 @@ fn an_estimate_counts_only_what_the_view_renders() {
             ),
         ],
     );
-    let cut = super::rendered_tokens(&entries, Some(&view), None, &unbound());
+    let cut = super::rendered_tokens(&entries, Some(&view), None, &unbound(), None);
     assert!(
         (100..200).contains(&cut),
         "the cut history was counted: {cut}"
@@ -710,6 +721,7 @@ fn ride_cases(transcript: &RideTranscript) -> Vec<Value> {
                 version,
                 None,
                 &unbound(),
+                None,
             )
             .unwrap();
             let mut case = transcript.host.clone();

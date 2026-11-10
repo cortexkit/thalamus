@@ -182,6 +182,13 @@ pub struct SetupState {
     /// false, so a session no such provider serves stores what it stored before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub entry_speaks_for: bool,
+    /// Whether the provider's catalog entry listed `compaction-signed-floor/v1` when the
+    /// runner last called Setup (compaction contract W1.4, W3.5): only then do Setup and
+    /// conditions carry the session's signed floor. Read at every Setup and kept until
+    /// the next. Omitted while false, so a session no such provider serves stores what it
+    /// stored before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signed_floor: bool,
 }
 
 pub struct CompactionStore(Arc<SqliteStore>);

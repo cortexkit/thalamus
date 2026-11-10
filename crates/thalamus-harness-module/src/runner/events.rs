@@ -3431,6 +3431,8 @@ pub(crate) fn carry_concurrent_writes(
         head_selection: _,
         retention: _,
         compaction: _,
+        // A plan change applied or a route switch recorded meanwhile moves it forward.
+        signed_floor: _,
         // `session.adopt` of a head records its owner.
         owner: _,
         awaiting_adopt: _,
@@ -3504,6 +3506,9 @@ pub(crate) fn carry_concurrent_writes(
     // A plan change replaces the item's composition, or adds an item to a session that
     // had none; the pass itself never changes it.
     carry!(compaction);
+    // The floor only moves forward, and only another operation's write moves it: the pass
+    // never puts back the floor it read over a newer one.
+    carry!(signed_floor);
     // Expiry counts from the session's last activity, so the pass never moves it back to
     // the time it read before a send that landed meanwhile.
     session.last_activity = session.last_activity.max(stored.last_activity);

@@ -1340,6 +1340,13 @@ impl Tx<'_> {
         found
     }
 
+    /// The id and ordinal of the newest entry on `lineage`, from its index columns alone:
+    /// no body is read. `None` for an empty transcript.
+    pub(crate) fn newest_entry_id(&self, lineage: &str) -> rusqlite::Result<Option<(String, u64)>> {
+        self.tx.query_row("SELECT mid,ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 ORDER BY ordinal DESC LIMIT 1",
+            params![self.session_ref, lineage], |r| Ok((r.get(0)?, r.get(1)?))).optional()
+    }
+
     pub(crate) fn newest_entry(&self, lineage: &str) -> rusqlite::Result<Option<Entry>> {
         self.tx.query_row(&format!("SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 ORDER BY ordinal DESC LIMIT 1"),
             params![self.session_ref, lineage], extract).optional().and_then(|e| self.hydrate_one(e))

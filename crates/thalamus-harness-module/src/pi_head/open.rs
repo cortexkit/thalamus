@@ -404,17 +404,30 @@ impl Endpoint {
         };
         phases.mark("compaction");
         if answer.get("plan").is_none() {
-            match self.runner.request_ride_plan(reference) {
-                Ok(Some(rides)) => {
-                    answer["ride_plan"] =
-                        serde_json::to_value(&rides).map_err(|_| "shim_unavailable")?;
-                }
-                Ok(None) => {}
+            let rides = match self.runner.request_ride_plan(reference) {
+                Ok(rides) => rides,
                 Err(error) => {
                     tracing::warn!(target: "pi_head", session = %reference, %error,
                         "a model step was refused: its tool-result sends could not be read");
                     return Ok(json!({"refused": "tool_result_unrecorded"}));
                 }
+            };
+            // The signed reasoning the session's signed floor leaves out goes in the same
+            // plan, which the extension takes out of Pi's messages. Pi confirms a change
+            // at its run's start, before any request, so the record already holds it.
+            let drops = match self.runner.floor_drops(reference, None).await {
+                Ok(drops) => drops,
+                Err(refusal) => {
+                    tracing::warn!(target: "pi_head", session = %reference, error = %refusal.message,
+                        "a model step was refused: what its signed floor leaves out could not be read");
+                    return Ok(
+                        json!({"refused": crate::runner::signed_floor::SIGNED_FLOOR_UNAVAILABLE}),
+                    );
+                }
+            };
+            if let Some(plan) = crate::runner::request_rides::RidePlan::with_drops(rides, &drops) {
+                answer["ride_plan"] =
+                    serde_json::to_value(&plan).map_err(|_| "shim_unavailable")?;
             }
         }
         // The session's live turn notes, which the extension hands to the auth plugin;

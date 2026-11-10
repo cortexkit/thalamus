@@ -1590,6 +1590,7 @@ impl Runner {
             }),
             step_items,
             imported_calls: Vec::new(),
+            signed_floor: None,
         };
         if head.is_some() {
             // Until the record is written, a refusal undoes the launch, so a refused start
