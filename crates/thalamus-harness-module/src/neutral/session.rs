@@ -284,6 +284,7 @@ pub struct Compaction {
     /// The view each session's latest step answers rendered with, which names the view
     /// behind the prompt size a notice or ride reports ([`prompt_view`]).
     steps: prompt_view::RenderedSteps,
+    pub(crate) plan_note_previews: crate::runner::plan_notes::Previews,
     /// Set by tests that compare requests built from kept entries with requests built
     /// afresh, on the runner that builds them afresh: the view library's plan is then
     /// also run again rather than taken from the estimate.
@@ -302,6 +303,7 @@ impl Compaction {
             mapped: mapped::MappedWindows::default(),
             counts: super::counts::Cache::default(),
             steps: prompt_view::RenderedSteps::default(),
+            plan_note_previews: Default::default(),
             #[cfg(test)]
             fresh: std::sync::atomic::AtomicBool::new(false),
         }
@@ -999,6 +1001,34 @@ impl Compaction {
         window: Option<&WindowBase>,
         sizes: Option<&mapped::PartSizes>,
     ) -> Result<StepPlan, String> {
+        self.before_step_sized_with_notes(
+            session_ref,
+            facts,
+            route,
+            before,
+            entries,
+            window,
+            sizes,
+            &|_| super::plan::NoteSize::default(),
+        )
+        .await
+    }
+
+    /// [`Self::before_step_sized`], counting the notes each candidate plan renders.
+    /// The callback uses a snapshot prepared before the step: no host or store work
+    /// runs while the step holds its session lock.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn before_step_sized_with_notes(
+        &self,
+        session_ref: &str,
+        facts: &Facts,
+        route: &dyn Route,
+        before: &Before<'_>,
+        entries: &[Entry],
+        window: Option<&WindowBase>,
+        sizes: Option<&mapped::PartSizes>,
+        notes: &(dyn Fn(&HostPlan) -> super::plan::NoteSize + Sync),
+    ) -> Result<StepPlan, String> {
         let rules = facts.rules();
         // A pending view that still fits applies first: the request renders from it, so
         // whether the request fits is judged under it.
@@ -1087,11 +1117,11 @@ impl Compaction {
             floor,
         );
         let estimate = surface.saturating_add(match &planned {
-            Ok(plan) => super::plan::plan_tokens_sized(entries, plan, sizes),
+            Ok(plan) => super::plan::request_tokens_sized(entries, plan, sizes, notes(plan)),
             // As `rendered_tokens` estimates a view that doesn't fit: without it.
-            Err(_) => {
-                super::plan::rendered_tokens_sized(entries, None, window, &rules, sizes, floor)
-            }
+            Err(_) => super::plan::host_plan(entries, None, plan_version, window, &rules, floor)
+                .map(|plan| super::plan::request_tokens_sized(entries, &plan, sizes, notes(&plan)))
+                .unwrap_or(0),
         });
         let mut before = before.clone();
         before.request_tokens = measured_estimate(entries, &facts.fills, &requests, estimate);
@@ -1251,17 +1281,16 @@ impl Compaction {
         // answer may have just replaced.
         let estimate = if stored.views.applied.as_ref().map(|view| view.version)
             == applied_view.as_ref().map(|view| view.version)
+            && version == plan_version
         {
             estimate
         } else {
             let _span = span("estimate");
-            surface.saturating_add(super::plan::rendered_tokens_sized(
+            surface.saturating_add(super::plan::request_tokens_sized(
                 entries,
-                stored.views.applied.as_ref(),
-                window,
-                &rules,
+                &plan,
                 sizes,
-                floor,
+                notes(&plan),
             ))
         };
         // Some requests never go out, whatever else the step found: one that would send
