@@ -318,12 +318,12 @@ test("a module behind the holder that doesn't know the session gets it opened ag
   let known = false;
   const module = await holder(t, (path, body) => {
     if (path === "/pi/open") { known = true; return [200, opened(body)]; }
-    return known ? [200, answered(body, { accepted: true })] : [401, { error: "not_admitted" }];
+    return known ? [200, answered(body, { id: "marker-1" })] : [401, { error: "not_admitted" }];
   });
   const connector = createHeadConnector({ link: { origin: module.url, token: HOLDER_TOKEN }, ...fast });
   await connector.open(payload());
   known = false;
-  assert.equal((await connector.marker({})).accepted, true);
+  assert.equal((await connector.marker({})).id, "marker-1");
   const markers = module.received.filter((seen) => seen.path === "/pi/marker");
   assert.deepEqual(module.received.map((seen) => seen.path), ["/pi/open", "/pi/marker", "/pi/open", "/pi/marker"]);
   assert.equal(markers[0]!.text, markers[1]!.text, "the request after the open is the same bytes");
