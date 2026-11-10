@@ -2090,3 +2090,70 @@ fn runner_sign_in_outcomes_keep_times_across_resume_without_caching_failures() {
         serde_json::from_slice(&fs::read(state_dir.join(LOGINS_DONE)).unwrap()).unwrap();
     assert_eq!(done, serde_json::json!([["a", "vault"], ["b", "vault"]]));
 }
+
+#[test]
+fn runner_sign_in_sidecar_failures_do_not_block_the_login_pass() {
+    let scratch = Scratch(crate::test_scratch_dir("login-times-failures"));
+    fs::create_dir_all(scratch.path()).unwrap();
+    let executable = scratch.path().join("opencode");
+    fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    for scenario in ["corrupt", "unreadable", "staging"] {
+        let state_dir = scratch.path().join(scenario);
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(state_dir.join(LOGINS_DONE), br#"[["cached","vault"]]"#).unwrap();
+        let legacy_time = fs::metadata(state_dir.join(LOGINS_DONE))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        match scenario {
+            "corrupt" => fs::write(state_dir.join(LOGIN_TIMES), b"not json").unwrap(),
+            "unreadable" => fs::create_dir(state_dir.join(LOGIN_TIMES)).unwrap(),
+            // Directories force read/rename or staging-create failures without relying
+            // on the test process running with particular file permissions.
+            "staging" => fs::create_dir(state_dir.join(format!("{LOGIN_TIMES}.new"))).unwrap(),
+            _ => unreachable!(),
+        }
+        let config = HostConfig {
+            executable: executable.clone(),
+            state_dir: state_dir.clone(),
+            inventory_dir: scratch.path().join("inventory"),
+            plugins: vec![],
+            vault_accessor: None,
+            env: Default::default(),
+            auth: Default::default(),
+            logins: ["cached", "pending"]
+                .into_iter()
+                .map(|provider| Login {
+                    provider: provider.into(),
+                    method: "vault".into(),
+                    plugin: None,
+                })
+                .collect(),
+        };
+        let mut outcomes = Vec::new();
+        let failed =
+            login(&executable, &state_dir, &config, &mut outcomes).unwrap_or_else(|error| {
+                panic!("display-only {scenario} sidecar blocked the login pass: {error}")
+            });
+        assert!(failed.is_empty(), "{scenario}: {failed:?}");
+        assert_eq!(outcomes.len(), 2, "{scenario}");
+        assert_eq!(outcomes[0].checked_at, legacy_time, "{scenario}");
+        assert!(
+            outcomes
+                .iter()
+                .all(|outcome| outcome.signed_in && outcome.checked_at > 0),
+            "{scenario}"
+        );
+        let done: serde_json::Value =
+            serde_json::from_slice(&fs::read(state_dir.join(LOGINS_DONE)).unwrap()).unwrap();
+        assert_eq!(
+            done,
+            serde_json::json!([["cached", "vault"], ["pending", "vault"]]),
+            "{scenario}"
+        );
+    }
+}

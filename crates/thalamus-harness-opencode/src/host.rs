@@ -904,11 +904,19 @@ fn login(
         Err(error) => return Err(error.into()),
     };
     let times_file = state_dir.join(LOGIN_TIMES);
-    let mut times: std::collections::BTreeMap<String, u64> = match fs::read(&times_file) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|e| HostError::Health(format!("{LOGIN_TIMES} is unreadable: {e}")))?,
+    // Display timestamps must never stop the shared server from starting. The done
+    // record, not this optional sidecar, decides whether a login must run.
+    let read_times = fs::read(&times_file).and_then(|bytes| {
+        serde_json::from_slice(&bytes).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
+    });
+    let mut times: std::collections::BTreeMap<String, u64> = match read_times {
+        Ok(times) => times,
         Err(error) if error.kind() == io::ErrorKind::NotFound => Default::default(),
-        Err(error) => return Err(error.into()),
+        Err(error) => {
+            tracing::warn!(target: "opencode-host", file = LOGIN_TIMES, error_kind = ?error.kind(),
+                "login timestamps could not be read; using the done record's modification time");
+            Default::default()
+        }
     };
     // Old builds recorded no times. The successful record existed by its modification
     // time, so reporting working since that time claims nothing earlier.
@@ -1057,11 +1065,18 @@ fn login(
         times.insert(format!("{}/{}", each.provider, each.method), checked_at);
         let staged = state_dir.join(format!("{LOGIN_TIMES}.new"));
         let _ = fs::remove_file(&staged);
-        let mut file = private_file(&staged)?;
-        serde_json::to_writer(&mut file, &times).map_err(|e| HostError::Health(e.to_string()))?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(staged, &times_file)?;
+        let written = (|| -> io::Result<()> {
+            let mut file = private_file(&staged)?;
+            serde_json::to_writer(&mut file, &times).map_err(io::Error::from)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&staged, &times_file)
+        })();
+        if let Err(error) = written {
+            tracing::warn!(target: "opencode-host", file = LOGIN_TIMES, error_kind = ?error.kind(),
+                "login timestamps could not be written; keeping the in-memory outcome");
+            let _ = fs::remove_file(&staged);
+        }
     }
     fs::remove_file(&login_config)?;
     Ok(failed)
