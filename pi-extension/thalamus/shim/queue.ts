@@ -14,7 +14,10 @@ const BODY_LIMIT = "body_limit";
 // storage within the module's own deadline. Nothing was written, so the request is
 // retried on the queue's backoff like an unreachable module, never kept as a refusal.
 export const RETRYABLE_REFUSALS: ReadonlySet<string | undefined> = new Set(["session_busy", "store_busy"]);
-const TERMINAL_REFUSALS: ReadonlySet<string | undefined> = new Set(["message_too_large", "invalid_request"]);
+// Refusals the module answers for the request's own content, which fails the same way on
+// every retry. `invalid_message` names a message the module can't store (one whose id its
+// codec can't read, say).
+const TERMINAL_REFUSALS: ReadonlySet<string | undefined> = new Set(["message_too_large", "invalid_request", "invalid_message"]);
 
 // A message's place in the stored window, as the module acknowledged it.
 export type Cursor = { mid: string; ordinal: number };
