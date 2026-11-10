@@ -255,9 +255,9 @@ prompt.
   The remaining pushes keep their original order within each push kind and use AFT's
   notice text templates.
   Keys are recorded starting with `runner_provider_notice_keys` v1; its migration does
-  not backfill legacy batch send IDs. To prevent replay of older completions, AFT's
-  one-time cleanup marks completions pending at that cleanup as delivered without
-  pushing them again.
+  not backfill legacy batch send IDs. Older completions don't come back because AFT,
+  from its 0.64 release, marks every completion still pending when that release first
+  starts as delivered, without pushing it again.
   After intake commits and releases the session lock, the module calls
   `bash_ack_completions` on the same session's tool route with
   `{"task_ids": ["<task id>", "..."]}`. It acknowledges only valid completions that

@@ -291,11 +291,11 @@ ck.{acct}.live.thalamus-harness.step.finished.v1
 | `cache` | the step's cache lifetime and warming, from the billing report matched to the row before the hint was built: `ttl_ms` or `implicit`, and `warming` when the plugin sent them. Left out when no report was matched yet, or the report gave no usable `cache`. Absent means unknown. |
 | `started_at_ms`, `finished_at_ms` | OpenCode 2: the message's `time.created` and `time.completed`. Pi: the reply's `timestamp`, stamped as its model call starts, and its journal entry's `timestamp`, written as the reply ends. |
 
-Every other member is left out: the runner doesn't know a provider request id, an attempt id,
-`work_class`, the cache-write split by lifetime, request size, the context limit
-or content timings. `route_decision_id` is held back by llm-runner's readers-first rule until
-every reader of these hints decodes with llm-runner 0.8.7 or later (`SEND_ROUTE_DECISION_ID` in
-`runner/step_events.rs`).
+`route_decision_id` is the routing decision the step's run started under, when the run
+records one. Every other member of the hint is left out, because the runner doesn't know
+it: a provider request id, an attempt id, the kind of work the step did (`work_class`),
+the cache-write split by lifetime, the request size, the context limit, and content
+timings.
 
 ## Module publication and retrieval
 
