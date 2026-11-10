@@ -219,7 +219,7 @@ a session is one it doesn't know how to move. It prints a JSON report: per sessi
 old and new reference, the boundary entry and the rows copied from each table.
 ## 4. Management operations
 
-The module declares two management operations: `events_get` (query), described in
+The module declares three management operations: `events_get` (query), described in
 [session events](harness-session-events.md#events_get), and `agent_streams.restore`
 (mutate), which `restore-agents` calls. `agent_streams.restore` answers only an unscoped
 direct caller, the operator, as `ck` reaches the module; every module is refused
@@ -231,6 +231,21 @@ served on session-bound routes beside it (see
 [the llm-runner surface](harness-llm-runner.md)), and the `compaction-runner/v1` ops on
 the routes a session's compaction provider opens. Any other method is refused as
 `invalid_request`.
+
+`connectors.runner_sign_in` (query) returns a list of
+`{account, plugin, version?, signedIn, reason?, checkedAt, incarnation?, exitStatus?}`.
+It joins the current shared OpenCode 2 server's completed logins to vault
+`credential.list_scoped` rows using the relay's share rules. `plugin` is the relay id
+(for example `anthropic-auth`); `version` comes from its configured package.json.
+Each login may name its relay id in an optional `plugin` field; untagged logins
+produce no entries. All logins naming a plugin must have outcomes. If any of those logins failed,
+the returned sign-in status is failing, with a code only; `checkedAt` is the
+latest finish (epoch ms).
+No started server or no outcome means no entry, not success. The read never starts
+a server or prompts. It admits the `alfonso-desktop` operator-app stamp, a logged
+plain-direct development admission for this op only, unscoped `reserved:callosum`
+with a `fed-phone:` bind harness (never `fed-sim:`), and `reserved:cingulate`;
+others receive `caller_forbidden`. Pi and the Claude Code gateway are not included.
 
 ## 5. Health
 

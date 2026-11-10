@@ -106,6 +106,19 @@ pub struct HostConfig {
 pub struct Login {
     pub provider: String,
     pub method: String,
+    #[serde(default)]
+    pub plugin: Option<String>,
+}
+
+/// A finished unattended login. Failure codes never contain the command's output.
+#[derive(Clone, Debug)]
+pub struct LoginOutcome {
+    pub provider: String,
+    pub method: String,
+    pub signed_in: bool,
+    pub reason: Option<&'static str>,
+    pub checked_at: u64,
+    pub exit_status: Option<i32>,
 }
 
 /// How long one unattended login may take before the launch is refused.
@@ -273,6 +286,7 @@ pub struct HostHandle {
     endpoint: ServerEndpoint,
     version: String,
     process: Option<OwnedProcess>,
+    login_outcomes: Vec<LoginOutcome>,
 }
 
 /// A server paused by [`HostHandle::pause`]; it runs again when this drops.
@@ -300,6 +314,9 @@ struct OwnedProcess {
 }
 
 impl HostHandle {
+    pub fn login_outcomes(&self) -> &[LoginOutcome] {
+        &self.login_outcomes
+    }
     pub fn endpoint(&self) -> &ServerEndpoint {
         &self.endpoint
     }
@@ -861,6 +878,7 @@ impl ServerEndpoint {
 /// `[provider, method]` pairs, so a login added to the configuration later still runs
 /// when the host resumes, and one that ran is not run again.
 const LOGINS_DONE: &str = "logins-done.json";
+const LOGIN_TIMES: &str = "logins-done.times.json";
 
 /// Run the `config.logins` that haven't succeeded in this host's folder yet, with
 /// OpenCode's `auth login` under the host's private roots. The command loads only the
@@ -876,6 +894,7 @@ fn login(
     executable: &Path,
     state_dir: &Path,
     config: &HostConfig,
+    outcomes: &mut Vec<LoginOutcome>,
 ) -> Result<Vec<String>, HostError> {
     let done_file = state_dir.join(LOGINS_DONE);
     let mut done: Vec<(String, String)> = match fs::read(&done_file) {
@@ -884,6 +903,41 @@ fn login(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error.into()),
     };
+    let times_file = state_dir.join(LOGIN_TIMES);
+    let mut times: std::collections::BTreeMap<String, u64> = match fs::read(&times_file) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| HostError::Health(format!("{LOGIN_TIMES} is unreadable: {e}")))?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Default::default(),
+        Err(error) => return Err(error.into()),
+    };
+    // Old builds recorded no times. The successful record existed by its modification
+    // time, so reporting working since that time claims nothing earlier.
+    let legacy_time = fs::metadata(&done_file)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as u64);
+    for each in &config.logins {
+        if done
+            .iter()
+            .any(|(provider, method)| provider == &each.provider && method == &each.method)
+        {
+            if let Some(checked_at) = times
+                .get(&format!("{}/{}", each.provider, each.method))
+                .copied()
+                .or(legacy_time)
+            {
+                outcomes.push(LoginOutcome {
+                    provider: each.provider.clone(),
+                    method: each.method.clone(),
+                    signed_in: true,
+                    reason: None,
+                    checked_at,
+                    exit_status: None,
+                });
+            }
+        }
+    }
     let pending: Vec<&Login> = config
         .logins
         .iter()
@@ -959,6 +1013,22 @@ fn login(
         };
         let said = login_output(&output_file);
         let _ = fs::remove_file(&output_file);
+        let checked_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        outcomes.push(LoginOutcome {
+            provider: each.provider.clone(),
+            method: each.method.clone(),
+            signed_in: status.is_some_and(|status| status.success()),
+            reason: match status {
+                Some(status) if status.success() => None,
+                Some(_) => Some("login_exited"),
+                None => Some("login_timed_out"),
+            },
+            checked_at,
+            exit_status: status.and_then(|status| status.code()),
+        });
         match status {
             Some(status) if status.success() => {}
             Some(status) => {
@@ -984,6 +1054,14 @@ fn login(
         file.sync_all()?;
         drop(file);
         fs::rename(&staged, &done_file)?;
+        times.insert(format!("{}/{}", each.provider, each.method), checked_at);
+        let staged = state_dir.join(format!("{LOGIN_TIMES}.new"));
+        let _ = fs::remove_file(&staged);
+        let mut file = private_file(&staged)?;
+        serde_json::to_writer(&mut file, &times).map_err(|e| HostError::Health(e.to_string()))?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(staged, &times_file)?;
     }
     fs::remove_file(&login_config)?;
     Ok(failed)
@@ -1398,8 +1476,9 @@ fn prepare_spawn_mode(
         // Logins run before the host serves, under its own private roots and its plugins'
         // variables, so they land in the database it serves from: on a first start, and on
         // a resume for any login added since that hasn't run in this folder yet.
+        let mut login_outcomes = Vec::new();
         if !config.logins.is_empty() {
-            for failure in login(&executable, &state_dir, &config)? {
+            for failure in login(&executable, &state_dir, &config, &mut login_outcomes)? {
                 tracing::warn!(target: "opencode-host", %failure,
                     "a provider login failed; that provider is unusable until a later start's login succeeds");
             }
@@ -1461,6 +1540,7 @@ fn prepare_spawn_mode(
                 password,
             },
             version,
+            login_outcomes,
             process: Some(OwnedProcess {
                 child,
                 record,

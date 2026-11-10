@@ -85,6 +85,7 @@ pub struct Hosts {
     /// Unattended logins run before the server first starts, such as an auth plugin's
     /// vault method.
     #[serde(default)]
+    #[serde(deserialize_with = "crate::connectors::deserialize_logins")]
     pub logins: Vec<thalamus_harness_opencode::host::Login>,
     /// The providers whose auth plugin, as loaded here, reads a session's cache policy
     /// through the routing handle's `cache()` (llm-runner `cache_policy`). The module
@@ -885,6 +886,14 @@ fn start_failure(error: &launcher::HostError, executable: &std::path::Path) -> &
 }
 
 impl Opencode2Host {
+    /// Read only the current server's completed logins; never start a server for a read.
+    pub(crate) async fn runner_sign_ins(&self) -> Vec<crate::connectors::SignIn> {
+        let server = self.server.lock().await;
+        let Some(server) = server.as_ref() else {
+            return Vec::new();
+        };
+        crate::connectors::sign_ins(&self.config.hosts, server.handle.login_outcomes())
+    }
     /// The key this host's server is known by in content locators: its state folder,
     /// which stays the same across server and module restarts.
     fn server_key(&self) -> String {

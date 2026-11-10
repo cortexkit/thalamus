@@ -393,16 +393,48 @@ async fn real_opencode2_a_login_reaches_the_vault_through_the_accessor_plugin() 
                 report_path.to_string_lossy().into_owned(),
             )]
             .into(),
-            logins: vec![thalamus_harness_opencode::host::Login {
-                provider: "vault-probe".into(),
-                method: "vault-probe-vault".into(),
-            }],
+            logins: vec![
+                thalamus_harness_opencode::host::Login {
+                    provider: "vault-probe".into(),
+                    method: "vault-probe-vault".into(),
+                    plugin: Some("anthropic-auth".into()),
+                },
+                thalamus_harness_opencode::host::Login {
+                    provider: "vault-probe".into(),
+                    method: "missing-method".into(),
+                    plugin: Some("anthropic-auth".into()),
+                },
+            ],
             ..Default::default()
         },
     );
+    let host = Arc::new(host);
+    assert!(host.runner_sign_ins().await.is_empty());
     host.start_server()
         .await
         .unwrap_or_else(|error| panic!("the OpenCode 2 server did not start: {error}"));
+    let service = crate::connectors::Service {
+        host: Some(host.clone()),
+        vault: vault.clone(),
+    };
+    let peer = subc_protocol::peer::RouteBindPeer::default();
+    let reply = crate::connectors::serve(
+        Some(&service),
+        crate::connectors::Caller {
+            principal: Some(&subc_protocol::Principal::Direct),
+            scoped: false,
+            identity: None,
+            peer: &peer,
+        },
+        br#"{"method":"connectors.runner_sign_in"}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply[0]["account"], "oauth:anthropic");
+    assert_eq!(reply[0]["plugin"], "anthropic-auth");
+    assert_eq!(reply[0]["signedIn"], false);
+    assert_eq!(reply[0]["reason"], "login_exited");
+    assert!(reply[0]["checkedAt"].as_u64().unwrap() > 0);
     let done = std::fs::read(root.join("opencode2-server/logins-done.json"));
     let seen = std::fs::read(&report_path);
     host.shutdown().await;
