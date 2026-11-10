@@ -7190,3 +7190,120 @@ async fn real_pi_tag_read_answers_a_person_message() {
     assert_eq!(answer["entry"]["sender"], "occipital");
     assert_eq!(answer["part"], 0, "{answer}");
 }
+
+/// Payer records on real Pi (`crate::payer`), with a stand-in for the auth plugin's
+/// `billing` report loaded beside the extension (`tests/fixtures/payer-billing-pi.mjs`):
+/// the head is declared in the payer store before its first request, and the report of
+/// the turn's request comes out as a `main` row tied to the reply Pi stored by the
+/// provider's response id, its `step_ref` the reply's `pi_step_ref` key, whichever of the
+/// report and the stored reply reached the module first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_billing_report_matches_its_row_by_response_id() {
+    let f = fixture();
+    let payer_root = tempfile::tempdir().unwrap();
+    let payer = crate::payer::Payer::open(payer_root.path(), None).unwrap();
+    f.endpoint.runner.enable_payer(payer.clone()).unwrap();
+    let stand_in =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/payer-billing-pi.mjs");
+    let mut pi = start_real_pi_with(&f, &["--extension".into(), stand_in.into()]).await;
+    let session = pi.session.clone();
+    let runner = f.endpoint.runner.clone();
+    let core = head_binding(&session, "prefrontal-core");
+    let reference = core.session_ref().unwrap();
+    let plan = head_plan(false, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    core_turn(&runner, &core, &mut pi, "billing", "Say hello.").await;
+    type Stored = (
+        String,
+        Option<String>,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        i64,
+    );
+    let rows =
+        || -> Vec<Stored> {
+            payer
+                .store()
+                .with_read(|c| {
+                    c.prepare(
+                    "SELECT request_kind, step_ref, harness, session, auth_selection, account_ref,
+                            provider_response_id, recorded_at_ms FROM payer_record ORDER BY seq",
+                )?
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
+                        r.get(6)?, r.get(7)?))
+                })?
+                .collect()
+                })
+                .unwrap()
+        };
+    let work = pi.root.path().join("work");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while rows().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the payer row never came; reported {:?}",
+            std::fs::read_to_string(work.join("billing.jsonl")).unwrap_or_default()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let journal: Vec<Value> = std::fs::read_to_string(session_file(pi.root.path()))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let replies: Vec<&str> = journal
+        .iter()
+        .filter(|entry| entry["type"] == "message" && entry["message"]["role"] == "assistant")
+        .filter_map(|entry| entry["message"]["responseId"].as_str())
+        .collect();
+    assert_eq!(replies.len(), 1, "one reply: {journal:?}");
+    let record = runner.session(&reference).unwrap().unwrap();
+    let native = record.host.as_ref().unwrap().native_id.0.clone();
+    let rows = rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    assert_eq!(row.0, "main", "{row:?}");
+    assert_eq!(
+        row.1.as_deref(),
+        Some(format!("pi:response:{}", replies[0]).as_str()),
+        "the row names the stored reply by its pi_step_ref key: {row:?}"
+    );
+    assert_eq!((row.2.as_str(), row.3.as_str()), ("pi", native.as_str()));
+    assert_eq!(
+        (row.4.as_str(), row.5.as_deref()),
+        ("vault:stand-in", Some("acct-stand-in"))
+    );
+    assert_eq!(row.6.as_deref(), Some(replies[0]));
+    let declared: (Option<String>, i64) = payer
+        .store()
+        .with_read(|c| {
+            c.query_row(
+                "SELECT owner_principal, declared_at_ms FROM payer_session WHERE harness='pi' AND session=?1",
+                [&native],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        declared.0,
+        crate::payer::owner_principal(&serde_json::to_value(&record.owner).unwrap()),
+        "the adopter owns the head"
+    );
+    assert!(
+        declared.1 <= row.7,
+        "declared before its row: {declared:?} {row:?}"
+    );
+}
