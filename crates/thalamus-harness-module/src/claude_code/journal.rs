@@ -30,6 +30,7 @@
 //! entry's id is its content hash, with `.<n>` added for the n-th repeat of an identical
 //! earlier message in that request, so the id depends only on what the file says, never
 //! on when or how often it was read.
+pub mod held_continuation;
 pub mod host_parts;
 pub mod image_note;
 pub mod marker;
@@ -226,9 +227,11 @@ impl Response {
             cached_input_tokens: reading(counts[1]),
             cache_write_tokens: reading(counts[2]),
             output_tokens: reading(counts[3]),
-            reasoning_tokens: reading(
-                self.usage["output_tokens_details"]["thinking_tokens"].as_u64(),
-            ),
+            // Claude Code writes `output_tokens_details.thinking_tokens` beside every
+            // answer, 0 when the response reported none, so its member says nothing of
+            // what was reported; the host takes the count from the response the gateway
+            // saw (`claude_code::host`'s `step_facts`).
+            reasoning_tokens: None,
             ..self.facts.clone()
         }
     }
@@ -295,15 +298,19 @@ pub struct Journal {
     /// The rule taking Claude Code's image notes out of every message read, on a session
     /// whose host-text rules say so ([`image_note`]).
     image_notes: Option<image_note::Notes>,
+    /// Whether every message read has the continuations a run's output cap held taken out,
+    /// on a session whose host-text rules say so ([`held_continuation`]).
+    continuations_out: bool,
     /// The rule finding the session's image notes whether or not its reader takes them
     /// out, which [`Journal::host_blocks`] marks: `None` for a session file outside a
     /// private session folder, whose notes are never recognised.
     note_marks: Option<image_note::Notes>,
-    /// The interrupt rows Claude Code wrote ([`host_parts::interrupt_row`]), by the byte
+    /// The host-text rows Claude Code wrote ([`host_parts::host_row`]), by the byte
     /// offset of their line, with their host code.
-    interrupt_rows: HashMap<u64, &'static str>,
-    /// The user rows since the last answer row: the user messages Claude Code merges into
-    /// one when it sends them, whatever request lines it wrote between them.
+    host_rows: HashMap<u64, &'static str>,
+    /// The user rows since the last answer row that showed anything (an answer of
+    /// reasoning alone doesn't count): the user messages Claude Code merges into one when
+    /// it sends them, whatever request lines it wrote between them.
     user_stretch: Vec<Span>,
     /// Where [`Self::user_stretch`] is kept in [`Self::marker_stretches`], once one of its
     /// rows holds a marker's text.
@@ -404,6 +411,23 @@ fn as_blocks(content: &Value) -> Vec<Value> {
         Value::Null => Vec::new(),
         other => vec![other.clone()],
     }
+}
+
+/// Whether `message`, a conversation row's message, is an answer row of reasoning alone:
+/// an assistant row whose blocks are all thinking, as Claude Code writes an answer that
+/// showed nothing. Claude Code writes one row per block, so an answer with text or calls
+/// after its reasoning has a later row that isn't.
+fn reasoning_alone(message: &Value) -> bool {
+    message["role"] == "assistant"
+        && message["content"].as_array().is_some_and(|blocks| {
+            !blocks.is_empty()
+                && blocks.iter().all(|block| {
+                    matches!(
+                        block["type"].as_str(),
+                        Some("thinking" | "redacted_thinking")
+                    )
+                })
+        })
 }
 
 /// The hash the session's history names `message` by, a message of a request as Claude
@@ -672,8 +696,9 @@ impl Journal {
         });
         Self {
             image_notes,
+            continuations_out: held_continuation::applies(rules),
             note_marks,
-            interrupt_rows: HashMap::new(),
+            host_rows: HashMap::new(),
             user_stretch: Vec::new(),
             stretch_at: None,
             marker_stretches: Vec::new(),
@@ -1074,16 +1099,16 @@ impl Journal {
                 visible_blocks: 0,
             });
         }
-        // Interrupt rows, and the stretches of user rows holding a marker's text, are kept
+        // Host-text rows, and the stretches of user rows holding a marker's text, are kept
         // so a read can tell which of a message's blocks Claude Code wrote
         // ([`Journal::host_blocks`]).
         if role == "user" {
             self.user_stretch.push(span);
-            let interrupt = host_parts::interrupt_row(entry);
-            if let Some(code) = interrupt {
-                self.interrupt_rows.insert(span.offset, code);
+            let host = host_parts::host_row(entry);
+            if let Some(code) = host {
+                self.host_rows.insert(span.offset, code);
             }
-            if (interrupt.is_some() || host_parts::holds_marker(&message["content"]))
+            if (host.is_some() || host_parts::holds_marker(&message["content"]))
                 && self.stretch_at.is_none()
             {
                 self.stretch_at = Some(self.marker_stretches.len());
@@ -1092,7 +1117,9 @@ impl Journal {
             if let Some(at) = self.stretch_at {
                 self.marker_stretches[at].clone_from(&self.user_stretch);
             }
-        } else {
+        } else if !reasoning_alone(message) {
+            // Claude Code leaves an answer of reasoning alone out of every request, so the
+            // user rows on either side of it reach the model merged into one message.
             self.user_stretch.clear();
             self.stretch_at = None;
         }
@@ -2186,12 +2213,16 @@ impl Journal {
     /// content as a block list, and with a person's text as it was sent: the mark the host
     /// put in front of a prompt Claude Code would take for a command is taken off
     /// ([`super::stream::prompt_text::restore_message`]) once the message is known to be the
-    /// one Claude Code hashed. On a session that takes out Claude Code's image notes, they
-    /// are taken out then too ([`image_note`]), as the gateway takes them out of the model's
+    /// one Claude Code hashed. On a session that takes out the continuations a run's output
+    /// cap held ([`held_continuation`]) and Claude Code's image notes ([`image_note`]), they
+    /// are taken out then too, in that order, as the gateway takes them out of the model's
     /// requests.
     fn read_message(&self, file: &mut File, hash: &Hash) -> Result<Value, JournalError> {
         let (mut message, _) = self.read_raw(file, hash, false)?;
         super::stream::prompt_text::restore_message(&mut message);
+        if self.continuations_out {
+            held_continuation::strip_message(&mut message);
+        }
         if let Some(notes) = &self.image_notes {
             notes.strip_message(&mut message);
         }
@@ -2199,8 +2230,8 @@ impl Journal {
     }
 
     /// The message `hash` names as the file holds it, its content as a block list, before
-    /// any reader rule, checked against its hash. With `traced`, also the interrupt code of
-    /// the row each block came from ([`host_parts::interrupt_row`]): `None` for a block of
+    /// any reader rule, checked against its hash. With `traced`, also the host code of
+    /// the row each block came from ([`host_parts::host_row`]): `None` for a block of
     /// any other row, and for every block of a blob [`Self::blob_origins`] can't trace.
     fn read_raw(
         &self,
@@ -2230,7 +2261,7 @@ impl Journal {
                     let line = Self::read_line(file, *span)?;
                     let row = as_blocks(&line["message"]["content"]);
                     if traced {
-                        let code = self.interrupt_rows.get(&span.offset).copied();
+                        let code = self.host_rows.get(&span.offset).copied();
                         origins.extend(std::iter::repeat_n(code, row.len()));
                     }
                     blocks.extend(row);
@@ -2291,7 +2322,7 @@ impl Journal {
             for span in stretch {
                 let line = Self::read_line(file, *span)?;
                 rows.push((
-                    self.interrupt_rows.get(&span.offset).copied(),
+                    self.host_rows.get(&span.offset).copied(),
                     as_blocks(&line["message"]["content"]),
                 ));
             }
@@ -2331,8 +2362,25 @@ impl Journal {
         }
         // A message whose content another one shares can't be traced to its rows.
         let traced = !self.ambiguous.contains(&hash);
-        let (mut message, origins) = self.read_raw(&mut self.open()?, &hash, traced)?;
+        let (mut message, mut origins) = self.read_raw(&mut self.open()?, &hash, traced)?;
         super::stream::prompt_text::restore_message(&mut message);
+        // A held continuation and its marker are no part of the message as served.
+        if self.continuations_out {
+            let taken = {
+                let blocks = message["content"].as_array().map_or(&[][..], Vec::as_slice);
+                let kinds: Vec<_> = blocks.iter().map(image_note::block_of).collect();
+                held_continuation::plan(&kinds)
+            };
+            let traced_all = origins.len() == message["content"].as_array().map_or(0, Vec::len);
+            for &at in taken.iter().rev() {
+                if let Some(blocks) = message["content"].as_array_mut() {
+                    blocks.remove(at);
+                }
+                if traced_all {
+                    origins.remove(at);
+                }
+            }
+        }
         let blocks = message["content"].as_array().map_or(&[][..], Vec::as_slice);
         Ok(host_parts::host_blocks(
             blocks,

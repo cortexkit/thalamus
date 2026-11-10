@@ -533,6 +533,7 @@ async fn rig() -> Rig {
             session_ref: SESSION_REF.to_owned(),
             launch_secret: secret.clone(),
             image_notes: None,
+            continuations_out: false,
         },
     );
     sessions.answer([chosen("acct-1", ONE)]);
@@ -876,6 +877,7 @@ async fn a_request_without_its_sessions_launch_secret_is_refused() {
             session_ref: "ses_ref_2".to_owned(),
             launch_secret: other.clone(),
             image_notes: None,
+            continuations_out: false,
         },
     );
     let main = &main_requests()[0];
@@ -1105,6 +1107,7 @@ async fn a_routing_refusal_spends_no_account() {
                 session_ref: SESSION_REF.to_owned(),
                 launch_secret: secret.clone(),
                 image_notes: None,
+                continuations_out: false,
             },
             relay: crate::routing::Relay::new(router.clone()),
         }),

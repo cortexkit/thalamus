@@ -29,6 +29,11 @@ pub(crate) struct SendFacts {
     pub send_id: Option<String>,
     pub client_message_id: Option<String>,
     pub marks: cortexkit_role_llm_runner::message_marks::MessageMarks,
+    /// The text the send's delivery handed the host.
+    pub text: Option<String>,
+    /// How the send was delivered once it landed (`turn`, `step` or `unknown`), when it
+    /// has.
+    pub delivered_as: Option<String>,
 }
 
 #[cfg(test)]
@@ -124,7 +129,8 @@ pub(super) fn view_encoded(bytes: usize) {
 /// it reads every send of the session for each message.
 pub(crate) const MESSAGE_SEND_FACTS: &str = "SELECT COALESCE(json_extract(s.record,'$.sender'),json_extract(s.record,'$.ordered.sender')), \
      json_extract(s.record,'$.client_message_id'), json_extract(s.record,'$.marks'), \
-     json_extract(s.record,'$.send_id') \
+     json_extract(s.record,'$.send_id'), json_extract(d.receipt,'$.request.text'), \
+     json_extract(s.record,'$.delivered.as') \
      FROM harness_delivery d INDEXED BY harness_delivery_message \
      CROSS JOIN harness_runner_send s INDEXED BY harness_runner_send_delivery \
      WHERE json_extract(d.receipt,'$.host_metadata.message_id')=?2 \
@@ -840,14 +846,23 @@ impl Tx<'_> {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<String>,
+            Option<String>,
         );
         let found: Option<Row> = self
             .tx
             .query_row(MESSAGE_SEND_FACTS, params![self.session_ref, mid], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
             })
             .optional()?;
-        let Some((sender, client_message_id, marks, record_key)) = found else {
+        let Some((sender, client_message_id, marks, record_key, text, delivered_as)) = found else {
             return Ok(SendFacts::default());
         };
         Ok(SendFacts {
@@ -863,6 +878,8 @@ impl Tx<'_> {
                 .map(|marks| decode(&marks))
                 .transpose()?
                 .unwrap_or_default(),
+            text,
+            delivered_as,
         })
     }
     /// The deliveries that wrote any of `mids`, each with its send's sender, template,

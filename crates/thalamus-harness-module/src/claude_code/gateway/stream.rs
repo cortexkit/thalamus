@@ -45,6 +45,11 @@ pub struct Usage {
     pub output_tokens: Option<u64>,
     pub cache_creation_input_tokens: Option<u64>,
     pub cache_read_input_tokens: Option<u64>,
+    /// The output tokens the model spent thinking, when the response reported them
+    /// (`output_tokens_details.thinking_tokens`). Claude Code writes that member beside
+    /// every answer it stores, 0 when the response reported none, so only the response
+    /// itself tells a reported count from none.
+    pub reasoning_tokens: Option<u64>,
 }
 
 impl Usage {
@@ -64,6 +69,12 @@ impl Usage {
             if let Some(value) = count(key) {
                 *slot = Some(value);
             }
+        }
+        if let Some(thinking) = usage
+            .pointer("/output_tokens_details/thinking_tokens")
+            .and_then(Value::as_u64)
+        {
+            self.reasoning_tokens = Some(thinking);
         }
     }
 }
@@ -99,10 +110,10 @@ pub(super) type Finish = Box<dyn FnOnce(ResponseOutcome) + Send + Sync>;
 /// tool call the response makes, before any byte of that call reaches Claude Code.
 pub(super) type Calls = Box<dyn Fn(&str, &str) + Send + Sync>;
 
-/// Called with the response's provider message id and how many content blocks it holds
-/// once the whole response has come (a stream's `message_stop`, or a whole message),
-/// before Claude Code is given its end.
-pub(super) type Completed = Box<dyn Fn(&str, usize) + Send + Sync>;
+/// Called with the response's provider message id, how many content blocks it holds and
+/// the counts it reported, once the whole response has come (a stream's `message_stop`,
+/// or a whole message), before Claude Code is given its end.
+pub(super) type Completed = Box<dyn Fn(&str, usize, &Usage) + Send + Sync>;
 
 /// What a streamed response shows of itself while it passes, in the order it passes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -207,10 +218,10 @@ impl<B> Tee<B> {
     }
 
     /// Tell [`Completed`] that response `message` came whole, holding `blocks` content
-    /// blocks.
+    /// blocks, with the counts it reported.
     fn complete(&self, message: Option<&str>, blocks: usize) {
         if let (Some(completed), Some(message)) = (&self.completed, message) {
-            completed(message, blocks);
+            completed(message, blocks, &self.outcome.usage);
         }
     }
 
@@ -598,6 +609,7 @@ mod tests {
                     output_tokens: Some(50),
                     cache_creation_input_tokens: Some(7),
                     cache_read_input_tokens: Some(900),
+                    reasoning_tokens: None,
                 }
             );
         }
@@ -637,6 +649,13 @@ mod tests {
         );
         assert!(outcome.complete);
         assert_eq!(outcome.usage.output_tokens, Some(4));
+        assert_eq!(outcome.usage.reasoning_tokens, None, "none was reported");
+        let reported = body.replace(
+            r#""output_tokens":4}"#,
+            r#""output_tokens":4,"output_tokens_details":{"thinking_tokens":3}}"#,
+        );
+        let (_, outcome) = through(vec![reported.into_bytes()], 200, "application/json").await;
+        assert_eq!(outcome.usage.reasoning_tokens, Some(3));
     }
 
     #[tokio::test]

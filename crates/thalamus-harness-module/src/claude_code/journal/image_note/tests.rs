@@ -270,3 +270,41 @@ fn the_rule_follows_the_sessions_recorded_version() {
     assert!(Notes::for_session(&file, 2).is_some());
     assert_eq!(Notes::for_session(Path::new("/tmp/session.jsonl"), 1), None);
 }
+
+/// From host-text rules [`IN_TOOL_RESULTS_SINCE`] on, the notes Claude Code writes inside
+/// a tool's result, after its images, go the same way: whole, or keeping a shrunk image's
+/// size sentence. A session recorded with version 1 keeps them there, and a note-like text
+/// of the tool's own, not after an image, always stays.
+#[test]
+fn notes_in_a_tool_result_go_from_version_2_on() {
+    let file = Path::new(FOLDER)
+        .join("config/projects/-work-project/1da62e06-4e27-4c6c-a368-5ed251f114af.jsonl");
+    let message = json!({"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+            text("before-media"), image(), text(&plain(&saved(1))), text("after-media")]},
+        {"type": "tool_result", "tool_use_id": "toolu_2", "content": [
+            text(&plain(&saved(9))), image(), text(&shrunk(&saved(2)))]},
+    ]});
+    let mut kept = message.clone();
+    let older = Notes::for_session(&file, 1).unwrap();
+    assert!(!older.takes_tool_results());
+    assert!(!older.strip_message(&mut kept));
+    assert_eq!(kept, message);
+    let newer = Notes::for_session(&file, IN_TOOL_RESULTS_SINCE).unwrap();
+    assert!(newer.takes_tool_results());
+    let mut stripped = message.clone();
+    assert!(newer.strip_message(&mut stripped));
+    assert_eq!(
+        stripped,
+        json!({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                text("before-media"), image(), text("after-media")]},
+            {"type": "tool_result", "tool_use_id": "toolu_2", "content": [
+                text(&plain(&saved(9))), image(), text(KEPT)]},
+        ]})
+    );
+    assert!(
+        !notes().takes_tool_results(),
+        "a rule for user messages alone"
+    );
+}

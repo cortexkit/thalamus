@@ -72,9 +72,32 @@ const UNREADABLE: &str = "transcript_unreadable";
 /// The provider every model request of a Claude Code session goes to.
 const PROVIDER: &str = "anthropic";
 
-/// The accounting facts beside an answer, read from its final response row.
-fn step_facts(mid: &str, response: &super::journal::Response) -> crate::bridge::shim_v4::StepFacts {
-    response.step_facts(mid)
+/// How many of a session's newest responses keep the reasoning count the gateway saw them
+/// report ([`Session::reasoning`]): far more than a session's file can hold unread.
+const REASONING_KEPT: usize = 1024;
+
+/// The accounting facts beside an answer: the counts Claude Code recorded from its final
+/// response row, and the reasoning tokens the response itself reported, as the gateway saw
+/// it (`reasoning`, by provider message id). Claude Code writes
+/// `output_tokens_details.thinking_tokens` beside every answer, 0 when the response
+/// reported none, so its own member can't tell a reported count from none: an answer whose
+/// response the gateway didn't see whole, or that reported none, has no reasoning count.
+fn step_facts(
+    mid: &str,
+    response: &super::journal::Response,
+    reasoning: &Mutex<std::collections::VecDeque<(String, Option<u64>)>>,
+) -> crate::bridge::shim_v4::StepFacts {
+    let mut facts = response.step_facts(mid);
+    let reported = reasoning
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .rev()
+        .find(|(message, _)| message == mid)
+        .and_then(|(_, count)| *count);
+    let counted = facts.input_tokens.is_some() || facts.output_tokens.is_some();
+    facts.reasoning_tokens = reported.filter(|_| counted);
+    facts
 }
 
 /// The module's MCP server for the sessions' plan tools, and the tool lane their calls
@@ -385,6 +408,10 @@ struct Session {
     /// its tool ([`SessionKeys`]). Kept in memory only; the session file holds the same
     /// once Claude Code wrote the response.
     tool_uses: Mutex<HashMap<String, std::collections::BTreeSet<String>>>,
+    /// The reasoning tokens each of the newest main-thread responses reported, by provider
+    /// message id, as the gateway saw the response come whole: `None` for one that reported
+    /// none. The newest [`REASONING_KEPT`] are kept, in memory only.
+    reasoning: Mutex<std::collections::VecDeque<(String, Option<u64>)>>,
     /// Where the gateway's live frames of the session's responses go: the task passing
     /// them on to the runner ([`forward_live`]), started with the first frame.
     live: Mutex<Option<tokio::sync::mpsc::UnboundedSender<super::gateway::LiveFrame>>>,
@@ -404,6 +431,10 @@ struct Session {
     /// the session was recorded with host-text rules that say so. The session's journal
     /// takes them out of every message it reads by the same rule.
     image_notes: Option<super::journal::image_note::Notes>,
+    /// Whether the continuations a run's output cap held are taken out of the session's
+    /// model requests, as its recorded host-text rules say. The session's journal takes
+    /// them out of every message it reads by the same rule.
+    continuations_out: bool,
 }
 
 /// The model steps of a session's newest run, numbered as the gateway sees the run's
@@ -1991,7 +2022,9 @@ impl ClaudeCodeHost {
             let mut responses = Vec::new();
             for entry in fresh.iter().filter(|entry| entry.role == "assistant") {
                 match journal.response(&entry.mid) {
-                    Ok(Some(response)) => responses.push(step_facts(&entry.mid, &response)),
+                    Ok(Some(response)) => {
+                        responses.push(step_facts(&entry.mid, &response, &session.reasoning))
+                    }
                     Ok(None) => {}
                     Err(error) => return self.hold_up(&runner, session, &error.to_string()),
                 }
@@ -3070,6 +3103,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             session_ref: session.reference.clone(),
             launch_secret: secret,
             image_notes: session.image_notes.clone(),
+            continuations_out: session.continuations_out,
         })
     }
 
@@ -3178,6 +3212,15 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
                 ));
             }
         }
+        // An answer the output cap cut ends its run at the cap: Claude Code asking the
+        // model to go on with it never reaches the model, and its turn is stopped.
+        if let Some(cap) = limits.max_output_tokens {
+            if super::gateway::continues_cut_answer(request.sent) {
+                return RenderPlan::HeldAtOutputCap(format!(
+                    "it goes on with an answer the run's output cap of {cap} tokens cut"
+                ));
+            }
+        }
         // A request must go to the model, and at the effort, its run selected: the mod's
         // hook sets them, and falls back to Claude Code's own when it can't read them.
         let selection = session
@@ -3275,7 +3318,9 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
     /// drops the request. One held for its plan text or its run's selection ends its run
     /// with `reason`; one held for its tools ends its run as [`Self::installed_tools`]
     /// already recorded; one held at its run's step limit ends its run `max_steps`, as the
-    /// runner tells from the run's last step, which asked for calls.
+    /// runner tells from the run's last step, which asked for calls; one going on with an
+    /// answer the output cap cut ends its run `completed`, as the runner tells from that
+    /// answer's finish.
     async fn held(&self, session_ref: &str, reason: &str) {
         let Some(session) = self.by_reference(session_ref) else {
             return;
@@ -3283,6 +3328,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         if ![
             super::gateway::TOOLS_MISMATCH,
             super::gateway::MAX_STEPS_REACHED,
+            super::gateway::OUTPUT_LIMIT_REACHED,
         ]
         .contains(&reason)
         {
@@ -3374,6 +3420,19 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         // rows, while its calls run, so its calls' starts reach readers then.
         if calls {
             await_answer(&self.me, &session, message);
+        }
+    }
+
+    /// Kept until the session's file has the answer, whose step facts take the count.
+    fn response_usage(&self, session_ref: &str, message: &str, usage: &super::gateway::Usage) {
+        let Some(session) = self.by_reference(session_ref) else {
+            return;
+        };
+        let mut kept = session.reasoning.lock().unwrap_or_else(|p| p.into_inner());
+        kept.retain(|(seen, _)| seen != message);
+        kept.push_back((message.to_owned(), usage.reasoning_tokens));
+        while kept.len() > REASONING_KEPT {
+            kept.pop_front();
         }
     }
 
@@ -3757,9 +3816,11 @@ impl Host for ClaudeCodeHost {
 
     /// Version 1: the note Claude Code adds after a prompt's files, naming the copy of each
     /// image it saved in the session's private folder, is taken out of what the model and
-    /// readers see ([`super::journal::image_note`]).
+    /// readers see ([`super::journal::image_note`]). Version 2: so is Claude Code's
+    /// continuation of an answer a run's output cap cut, with the interrupt marker its held
+    /// request left, on the turns after ([`super::journal::held_continuation`]).
     fn host_text_rules(&self) -> Option<u32> {
-        Some(super::journal::image_note::SINCE)
+        Some(super::journal::held_continuation::SINCE)
     }
 
     /// The module's gateway renders each main-thread request of a session whose plan names
@@ -4080,12 +4141,14 @@ impl Host for ClaudeCodeHost {
             wake: tokio::sync::Notify::new(),
             closed: AtomicBool::new(false),
             tool_uses: Mutex::default(),
+            reasoning: Mutex::default(),
             live: Mutex::default(),
             launched: Mutex::default(),
             installing: Mutex::default(),
             selection: Mutex::default(),
             steps: Mutex::default(),
             image_notes: super::journal::image_note::Notes::for_session(&file, rules),
+            continuations_out: super::journal::held_continuation::applies(rules),
         });
         let replaced = self
             .sessions

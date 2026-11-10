@@ -196,6 +196,18 @@ impl CallKeys {
         self.served(index, mid, own, || imported)
     }
 
+    /// The served key of Claude Code call `id` in the answer whose provider message id is
+    /// `mid`: this module's own key, `<mid>/<id>`, or, for a call a moved session's previous
+    /// runner held, the key that runner gave it, with that runner as its carrier.
+    pub(crate) fn claude_code(
+        &self,
+        index: Index<'_>,
+        mid: &str,
+        id: &str,
+    ) -> rusqlite::Result<Keyed> {
+        self.derived(index, mid, format!("{mid}/{id}"))
+    }
+
     fn served(
         &self,
         index: Index<'_>,
@@ -319,18 +331,20 @@ pub(super) fn attribution_for_entry(
             .as_array()
             .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"))
     {
-        return Ok(message["content"]
+        return message["content"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|block| block["type"] == "tool_use")
             .filter_map(|block| block["id"].as_str())
             .map(|id| {
+                let keyed = keys.claude_code(&index_of(tx), mid, id)?;
                 let mut call = ToolCallAttribution::new(id);
-                call.call_key = Some(format!("{mid}/{id}"));
-                call
+                call.call_key = Some(keyed.key);
+                call.call_carrier = keyed.carrier;
+                Ok(call)
             })
-            .collect());
+            .collect();
     }
     attribution(tx, keys, message)
 }

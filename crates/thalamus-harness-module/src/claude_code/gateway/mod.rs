@@ -180,6 +180,11 @@ pub struct HostedSession {
     /// session-file reader takes them out
     /// of its history by the same rule ([`crate::claude_code::journal::image_note`]).
     pub image_notes: Option<crate::claude_code::journal::image_note::Notes>,
+    /// Whether each request the session sends has the continuations a run's output cap
+    /// held taken out, as its host-text rules say; the session-file reader takes them out
+    /// of its history by the same rule
+    /// ([`crate::claude_code::journal::held_continuation`]).
+    pub continuations_out: bool,
 }
 
 /// A main-thread request as the model will see it, for the session's render plan.
@@ -217,6 +222,11 @@ pub enum RenderPlan {
     /// held like one without its plan-text block, the module stops the turn, and the run
     /// ends `max_steps` ([`MAX_STEPS_REACHED`]).
     HeldAtStepLimit(String),
+    /// The request is Claude Code going on with an answer the run's output cap cut
+    /// ([`continues_cut_answer`]; `why` says so): it is held like one without its
+    /// plan-text block, the module stops the turn, and the run ends `completed` at the cap
+    /// ([`OUTPUT_LIMIT_REACHED`]).
+    HeldAtOutputCap(String),
 }
 
 /// The reason code a request held for its tools is reported with
@@ -234,6 +244,39 @@ pub const EFFORT_MISMATCH: &str = "effort_mismatch";
 /// The reason code a request is held with when its run already took the steps its step
 /// limit allows (`stop_when.max_steps`): the request would be one step too many.
 pub const MAX_STEPS_REACHED: &str = "max_steps_reached";
+
+/// The reason code a request is held with when it is Claude Code going on with an answer
+/// the run's output cap (`generation.max_output_tokens`) cut: the cap forbids the rest of
+/// that answer, so the run ends at the cap instead ([`OUTPUT_CAP_CONTINUATION`]).
+pub const OUTPUT_LIMIT_REACHED: &str = "output_limit_reached";
+
+/// The text Claude Code 2.1.318 sends, as the last text block of a user message of its
+/// own, to ask the model to go on after an answer stopped at `max_tokens`. Kept beside the
+/// rule that takes it out of the turns after a held one
+/// ([`crate::claude_code::journal::held_continuation`]).
+pub use crate::claude_code::journal::held_continuation::CONTINUATION as OUTPUT_CAP_CONTINUATION;
+
+/// Whether `sent`, a main-thread request as Claude Code wrote it, is Claude Code going on
+/// with an answer that stopped at `max_tokens`: its last message is a user message holding
+/// only [`OUTPUT_CAP_CONTINUATION`], exactly. A person's prompt of the same words is no
+/// such request: Claude Code sends its per-turn `role: system` message after a prompt.
+pub fn continues_cut_answer(sent: &Value) -> bool {
+    let Some(last) = sent["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+    else {
+        return false;
+    };
+    if last["role"] != "user" {
+        return false;
+    }
+    match &last["content"] {
+        Value::String(text) => text == OUTPUT_CAP_CONTINUATION,
+        Value::Array(blocks) => matches!(blocks.as_slice(),
+            [block] if block["type"] == "text" && block["text"] == OUTPUT_CAP_CONTINUATION),
+        _ => false,
+    }
+}
 
 /// The reason code a run ends with when the gateway refuses one of its compaction steps
 /// itself: a message the session's history doesn't hold, a marker it can't take out, or a
@@ -321,11 +364,11 @@ pub trait GatewaySessions: Send + Sync {
     }
 
     /// A main-thread request of the session was held, never forwarded, because it can't
-    /// be rendered from the session's plan or doesn't carry its run's model and effort;
-    /// `reason` is a code ([`PLAN_TEXT_MISSING`], [`TOOLS_MISMATCH`], [`MODEL_MISMATCH`],
-    /// [`EFFORT_MISMATCH`], [`MAX_STEPS_REACHED`]). The module stops the session's running
-    /// turn. The request is answered only after [`HELD_FOR`], once Claude Code has dropped
-    /// it.
+    /// be rendered from the session's plan, doesn't carry its run's model and effort, or
+    /// would take its run past one of its limits; `reason` is a code ([`PLAN_TEXT_MISSING`],
+    /// [`TOOLS_MISMATCH`], [`MODEL_MISMATCH`], [`EFFORT_MISMATCH`], [`MAX_STEPS_REACHED`],
+    /// [`OUTPUT_LIMIT_REACHED`]). The module stops the session's running turn. The request
+    /// is answered only after [`HELD_FOR`], once Claude Code has dropped it.
     async fn held(&self, _session_ref: &str, _reason: &str) {}
 
     /// The request left out the plan notes placed after these messages (by entry id):
@@ -351,6 +394,10 @@ pub trait GatewaySessions: Send + Sync {
     /// run. Told before Claude Code is given the response's end, so before it can send the
     /// request that follows.
     fn response_complete(&self, _session_ref: &str, _message: &str, _blocks: usize) {}
+
+    /// The counts main-thread response `message` of the session reported, once it came
+    /// whole: told just after [`Self::response_complete`].
+    fn response_usage(&self, _session_ref: &str, _message: &str, _usage: &Usage) {}
 
     /// What a main-thread response of the session shows while it streams, in order
     /// ([`LiveFrame`]): its start, the text and reasoning the model writes, and its end.
@@ -716,10 +763,22 @@ async fn serve(
                 .push((hosted.session_ref.clone(), request.body.clone()));
             return Err(hold(state, hosted, MAX_STEPS_REACHED, &why).await);
         }
+        RenderPlan::HeldAtOutputCap(why) => {
+            #[cfg(test)]
+            HELD.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((hosted.session_ref.clone(), request.body.clone()));
+            return Err(hold(state, hosted, OUTPUT_LIMIT_REACHED, &why).await);
+        }
     };
     // Taken out last, from the request as rendered: the rendering finds blocks by their
     // position in the request Claude Code sent. A request rendered from its compaction view
     // had them taken out before its view was applied.
+    let sent = if hosted.continuations_out && !notes_out {
+        request::strip_held_continuations(&sent).map_err(|error| Refusal::invalid(&error))?
+    } else {
+        sent
+    };
     let sent = match &hosted.image_notes {
         Some(notes) if !notes_out => {
             request::strip_image_notes(&sent, notes).map_err(|error| Refusal::invalid(&error))?
@@ -843,8 +902,9 @@ fn respond(
     .with_calls(Box::new(move |message, tool_use| {
         calls_to.tool_use(&calls_of, message, tool_use)
     }))
-    .with_completed(Box::new(move |message, blocks| {
-        steps_to.response_complete(&steps_of, message, blocks)
+    .with_completed(Box::new(move |message, blocks, usage| {
+        steps_to.response_complete(&steps_of, message, blocks);
+        steps_to.response_usage(&steps_of, message, usage);
     }))
     .with_live(Box::new(move |frame| live_to.live(&live_of, frame)));
     let mut answer = Response::new(UnsyncBoxBody::new(tee));

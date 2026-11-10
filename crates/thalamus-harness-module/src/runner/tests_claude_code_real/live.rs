@@ -444,6 +444,134 @@ async fn real_claude_code_a_senders_message_names_it_when_it_starts() {
     assert_eq!(entries(&raw)[0]["sender"], "occipital", "{raw}");
 }
 
+/// Kit case `message_senders_rows_name_their_sender`: a plan sender starts a run, then sends
+/// again into it while its model step is held, so Claude Code carries the second send into
+/// the running turn. Each of the two sends has a `message_started` whose display row, read
+/// by that `mid`, is a user row holding the send's words as one text part, naming the
+/// sender and the send's `client_message_id`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_each_senders_send_starts_a_row_naming_it() {
+    let rig = Rig::start("real-claude-code-live-two-sends").await;
+    let binding = rig.binding("cc-live-two-sends");
+    let mut session_plan = plan();
+    session_plan["senders"] = json!([{"module": "occipital", "idle_start": true}]);
+    let ready = rig
+        .turn(
+            &binding,
+            json!({"prompt": "owner words", "send_id": "two-0", "model": model(),
+                "plan": session_plan}),
+        )
+        .await;
+    assert_eq!(ready["state"], "completed", "{ready}");
+    let mut watch = Watch::live(&rig, &binding).await;
+    let phone = as_module(&binding, "occipital");
+    let start = "[[script:cc-steer]] phone starts";
+    let join = "phone joins the turn";
+    let run = rig
+        .start_run(
+            &phone,
+            json!({"prompt": start, "send_id": "two-1", "client_message_id": "client-start",
+                "delivery": ["steer", "idle_start"]}),
+        )
+        .await;
+    rig.wait_for_request("phone starts").await;
+    let joined = rig
+        .call(
+            &phone,
+            "session.send",
+            json!({"prompt": join, "send_id": "two-2", "client_message_id": "client-join",
+                "delivery": "steer"}),
+        )
+        .await;
+    // Claude Code takes a steer as a queued line; let it see the line before the held
+    // step answers.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    rig.release("release-steer");
+    watch.until_ended(&rig, &run).await;
+    let mut rows = Vec::new();
+    for event in watch.events() {
+        if event["type"] != "message_started" {
+            continue;
+        }
+        let page = rig
+            .call(
+                &binding,
+                "session.history",
+                json!({"from_mid": event["mid"], "limit": 1, "form": "display"}),
+            )
+            .await;
+        rows.push(entries(&page)[0].clone());
+    }
+    for (text, client) in [(start, "client-start"), (join, "client-join")] {
+        let row = rows
+            .iter()
+            .find(|entry| {
+                entry["row"]["parts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|part| part["type"] == "text" && part["text"] == text)
+            })
+            .unwrap_or_else(|| {
+                panic!("no started row holds {text:?} (joined: {joined}): {rows:#?}")
+            });
+        assert_eq!(row["row"]["role"], "user", "{row}");
+        assert_eq!(row["row"]["sender"], "occipital", "{row}");
+        assert_eq!(row["row"]["client_message_id"], client, "{row}");
+    }
+    // The steer joined the turn as Claude Code's own mid-turn message, which the model got
+    // and the history keeps as it is; apps read it as the phone's message, its row holding
+    // the words alone.
+    let steered = rows
+        .iter()
+        .find(|entry| entry["row"]["text"] == join)
+        .unwrap();
+    assert_eq!(
+        steered["row"]["parts"].as_array().unwrap().len(),
+        1,
+        "{steered}"
+    );
+    assert_eq!(steered["row"]["parts"][0]["part"], "0", "{steered}");
+    let mid = steered["mid"].clone();
+    for media in ["inline", "descriptors"] {
+        let read = rig
+            .call(
+                &binding,
+                "session.read",
+                json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true,
+                    "media": media}),
+            )
+            .await;
+        let entry = entries(&read)
+            .into_iter()
+            .find(|entry| entry["mid"] == mid)
+            .unwrap_or_else(|| panic!("no entry {mid}: {read}"));
+        assert_eq!(entry["role"], "user", "{entry}");
+        assert_eq!(entry["sender"], "occipital", "{entry}");
+        assert_eq!(entry["send_id"], "two-2", "{entry}");
+        assert_eq!(entry["client_message_id"], "client-join", "{entry}");
+        assert_eq!(
+            entry["message"]["role"], "system",
+            "stored as sent: {entry}"
+        );
+        let stored = entry["message"].to_string();
+        assert!(
+            stored.contains("The user sent a new message while you were working:"),
+            "{entry}"
+        );
+    }
+    let raw = rig
+        .call(
+            &binding,
+            "session.history",
+            json!({"from_mid": mid, "limit": 1}),
+        )
+        .await;
+    assert_eq!(entries(&raw)[0]["role"], "user", "{raw}");
+    assert_eq!(entries(&raw)[0]["sender"], "occipital", "{raw}");
+}
+
 /// A response cut mid-stream by an overload error, after some of its words streamed, is
 /// followed by another request, whose answer completes the turn. Whatever Claude Code
 /// keeps of the cut response, a subscriber is left holding exactly the messages stored

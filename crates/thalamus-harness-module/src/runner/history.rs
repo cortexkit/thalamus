@@ -479,10 +479,19 @@ impl Runner {
             projected.map_err(|_| Refusal::transient("host display projection unavailable"))?;
         #[cfg(test)]
         PROBE.with(|probe| probe.borrow_mut().rows += 1);
-        if role == "user" {
-            let facts = self
-                .store
-                .snapshot(reference, |tx| tx.message_send_facts(&entry.mid))?;
+        // Claude Code's mid-turn message for a steer reads as its sender's own message
+        // (`steer_rows`), its row holding the steer's words alone.
+        let steer = self.steer_row(reference, session, &row.role, &entry.mid, &entry.message)?;
+        if let Some(steer) = &steer {
+            super::steer_rows::project(&mut row, steer);
+        }
+        if role == "user" || steer.is_some() {
+            let facts = match steer {
+                Some(steer) => steer.facts,
+                None => self
+                    .store
+                    .snapshot(reference, |tx| tx.message_send_facts(&entry.mid))?,
+            };
             row.sender = facts.sender;
             row.client_message_id = facts.client_message_id;
             row.speaks_for = facts.marks.speaks_for;
@@ -544,9 +553,26 @@ impl Runner {
                 row.model = Some(facts.model);
             }
             for call in row.tool_calls_mut() {
-                let key = format!("{}/{}", entry.mid, call.tool_call_id);
-                call.schema_pin = self.claude_call_pin(reference, &key)?;
-                call.call_key = Some(key);
+                let own = format!("{}/{}", entry.mid, call.tool_call_id);
+                // A call a moved session imported is served under the key its previous
+                // runner gave it, naming that runner as its carrier, as on OpenCode 2 and Pi.
+                let keyed = if session.imported_calls.is_empty() {
+                    super::call_identity::Keyed::own(own.clone())
+                } else {
+                    self.store.snapshot(reference, |tx| {
+                        keys.claude_code(
+                            &super::call_identity::index_of(tx),
+                            &entry.mid,
+                            &call.tool_call_id,
+                        )
+                    })?
+                };
+                call.schema_pin = match self.claude_call_pin(reference, &keyed.key)? {
+                    None if keyed.key != own => self.claude_call_pin(reference, &own)?,
+                    pin => pin,
+                };
+                call.call_carrier = keyed.carrier;
+                call.call_key = Some(keyed.key);
                 if let Some(facts) = facts
                     .tool_calls
                     .iter()

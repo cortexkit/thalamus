@@ -373,9 +373,13 @@ async fn real_claude_code_takes_a_slash_send_as_plain_user_text() {
             "display: {text:?}: {shown:?}"
         );
     }
+    // The mark stays only in text the person sent starting with it: a steer that joined a
+    // turn reads as its sender's own words alone (`runner::steer_rows`).
     for shown in &shown {
         assert!(
-            !shown.starts_with(prompt_text::MARK) || shown == "\u{E000}/clear",
+            !shown.starts_with(prompt_text::MARK)
+                || PERSON_SENDS.contains(&shown.as_str())
+                || STEER_SENDS.contains(&shown.as_str()),
             "display serves the host's mark: {shown:?}"
         );
     }

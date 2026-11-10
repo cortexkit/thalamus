@@ -390,7 +390,8 @@ impl Runner {
     /// A Claude Code run's calls, rebuilt at each read from what Claude Code and the
     /// runner hold, never copied: every `tool_use` the run's stored replies hold, once
     /// each, in stored order (message order, then block order), keyed
-    /// `<message id>/<tool_use id>`, each with what became of it ([`anthropic_outcome`]).
+    /// `<message id>/<tool_use id>`, each with what became of it ([`anthropic_outcome`]),
+    /// or, while the run goes on, `indeterminate` until Claude Code has stored its result.
     /// While the run goes on, the calls already sent to their tools from the reply
     /// Claude Code is still writing follow, `indeterminate`, at the ordinal that reply
     /// will take: Claude Code's request journal stores a reply only once the next request
@@ -482,11 +483,19 @@ impl Runner {
                         .find(|facts| facts.call_id == call.id)
                 })
                 .and_then(|facts| facts.permission_decision.as_ref());
-            let (outcome, bytes) = anthropic_outcome(
-                record.as_ref(),
-                call.stored.as_ref().map(|(_, block)| block),
-                permission,
-            );
+            // While the run goes on, a call whose result Claude Code hasn't stored yet is
+            // open, whatever its record says: a finished call names the entry holding its
+            // result (`result_ordinal`), and its record ends as soon as its tool answers,
+            // before Claude Code's next request stores the result.
+            let (outcome, bytes) = if running && call.stored.is_none() {
+                (outcomes::INDETERMINATE, None)
+            } else {
+                anthropic_outcome(
+                    record.as_ref(),
+                    call.stored.as_ref().map(|(_, block)| block),
+                    permission,
+                )
+            };
             let mut listed = RunToolCall::new(
                 call.id.as_str(),
                 call.name.as_str(),

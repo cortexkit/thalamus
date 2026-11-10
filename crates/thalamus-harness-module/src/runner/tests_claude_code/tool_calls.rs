@@ -881,6 +881,180 @@ async fn a_call_still_out_is_listed_until_its_result_is_stored() {
     );
 }
 
+/// Kit case `call_identity_imported_call_carrier`: a call a moved session imported keeps
+/// the key its previous runner gave it, and names that runner as its `call_carrier`, on the
+/// display row, the display facts' tool times and the read's call attribution, as on
+/// OpenCode 2 and Pi. The session's own call, in the same reply, carries this module's key
+/// and no carrier.
+#[tokio::test]
+async fn an_imported_call_names_its_carrier_and_keeps_its_key() {
+    use crate::runner::call_identity::ImportedCalls;
+    let user = says("user", "imported calls");
+    let mut script = Script::default();
+    script
+        .prompt(&user)
+        .reply(
+            "msg_moved",
+            vec![
+                call("toolu_moved", json!({"id": "moved"})),
+                call("toolu_own", json!({"id": "own"})),
+            ],
+            vec![ok("toolu_moved", "moved"), ok("toolu_own", "own")],
+            "tool_use",
+            SPENT,
+        )
+        .reply(
+            "msg_moved_done",
+            vec![json!({"type":"text","text":"done"})],
+            vec![],
+            "end_turn",
+            SPENT,
+        );
+    let rig = Rig::new(&script.text()).await;
+    ended_turn(&rig, &user, "moved-run");
+    let reference = rig.reference();
+    let mut session = rig.runner.session(&reference).unwrap().unwrap();
+    session.imported_calls.push(ImportedCalls {
+        carrier: "source-runner".into(),
+        through: None,
+        keys: [("msg_moved/toolu_moved".to_owned(), "source-key".to_owned())].into(),
+    });
+    rig.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&session, crate::now().0))
+        .unwrap();
+    rig.catch_up().await;
+    let expected = vec![
+        (
+            json!("toolu_moved"),
+            json!("source-key"),
+            json!("source-runner"),
+        ),
+        (
+            json!("toolu_own"),
+            json!("msg_moved/toolu_own"),
+            Value::Null,
+        ),
+    ];
+    let (facts, display) = rig.display().await;
+    let mut times = Vec::new();
+    let mut attributed = Vec::new();
+    for entry in facts["messages"].as_array().unwrap() {
+        for time in entry["tool_times"].as_array().into_iter().flatten() {
+            times.push((
+                time["tool_call_id"].clone(),
+                time["call_key"].clone(),
+                time["call_carrier"].clone(),
+            ));
+        }
+        for call in entry["tool_calls"].as_array().into_iter().flatten() {
+            attributed.push((
+                call["tool_call_id"].clone(),
+                call["call_key"].clone(),
+                call["call_carrier"].clone(),
+            ));
+        }
+    }
+    let mut parts = Vec::new();
+    for entry in display["messages"].as_array().unwrap() {
+        for part in entry["row"]["parts"].as_array().into_iter().flatten() {
+            if part["type"] == "tool_call" {
+                parts.push((
+                    part["tool_call_id"].clone(),
+                    part["call_key"].clone(),
+                    part["call_carrier"].clone(),
+                ));
+            }
+        }
+    }
+    assert_eq!(parts, expected, "display rows: {display}");
+    assert_eq!(times, expected, "display facts: {facts}");
+    assert_eq!(attributed, expected, "read attribution: {facts}");
+}
+
+/// Kit case `run_tool_calls_result_ordinal_tracks_storage`, with the answer making the call
+/// stored while the call runs, as Claude Code's answers are: the call's record ends as
+/// soon as its tool answers, before Claude Code's next request stores its result. Until
+/// then the call reads `indeterminate`, with no result size and no result ordinal, at its
+/// answer's stored ordinal; once the result is stored it reads `succeeded`, naming the
+/// message holding the result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_whose_result_isnt_stored_yet_reads_open() {
+    use crate::claude_code::gateway::GatewaySessions;
+    let rig = super::live::played("cc-calls-unstored").await;
+    let reference = rig.reference();
+    let prompt = says("user", "store it early");
+    let uuid = rig.send("store it early", "early-1").await;
+    rig.took(&uuid, &prompt, "early-1");
+    let gateway = rig.host.as_ref() as &dyn GatewaySessions;
+    gateway.tool_use(&reference, "msg_early", "toolu_early");
+    gateway.response_complete(&reference, "msg_early", 1);
+    let key = "msg_early/toolu_early";
+    rig.dispatched(key, "pin-early");
+    rig.runner.plan_call_dispatched(&reference, key);
+    let early = call("toolu_early", json!({"marker": "EARLY"}));
+    let mut row: Value = serde_json::from_str(&facts_row(
+        "msg_early",
+        json!([early.clone()]),
+        1,
+        "tool_use",
+        10,
+        2,
+    ))
+    .unwrap();
+    row["requestRef"] = json!("early-1");
+    rig.append(&[row.to_string()]);
+    for _ in 0..200 {
+        rig.catch_up().await;
+        if rig.runner.holds_message(&reference, "msg_early").unwrap() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(rig.runner.holds_message(&reference, "msg_early").unwrap());
+    let run = rig
+        .call("session.send_status", json!({"send_id": "early-1"}))
+        .await["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The tool answered; Claude Code hasn't sent the request storing the result yet.
+    rig.settled(key, SUCCEEDED);
+    let during = rig.listed(&run, 10).await;
+    assert_eq!(during.len(), 1, "{during:?}");
+    let open = &during[0];
+    assert_eq!(open["outcome"], "indeterminate", "{open}");
+    assert!(open["result_bytes"].is_null(), "{open}");
+    assert!(open["result_ordinal"].is_null(), "{open}");
+    assert!(open["ordinal"].is_u64(), "{open}");
+    assert_eq!(open["call_key"], key, "{open}");
+    let answer = json!({"role": "assistant", "content": [early]});
+    let stored = json!({"role": "user", "content": [result("toolu_early", "EARLY_RESULT", false)]});
+    rig.append(&[
+        json!({"type": "user", "timestamp": "2026-01-01T00:00:03.000Z", "message": stored,
+            "permissionDecision": accepted()})
+        .to_string(),
+        request("early-2", Some("early-1"), 1, &[&answer, &stored]),
+    ]);
+    rig.catch_up().await;
+    let after = rig.listed(&run, 10).await;
+    let done = &after[0];
+    assert_eq!(done["outcome"], "succeeded", "{done}");
+    assert_eq!(done["ordinal"], open["ordinal"], "{done}");
+    let ordinal = done["result_ordinal"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("a finished call names no result ordinal: {done}"));
+    let read = rig
+        .call("session.read", json!({"from_ordinal": ordinal, "limit": 1}))
+        .await;
+    assert!(
+        read["messages"][0]["message"]
+            .to_string()
+            .contains("EARLY_RESULT"),
+        "{done}: {read}"
+    );
+}
+
 /// Kit case `run_tool_calls_positions_identify_siblings`: two calls of one reply, with
 /// thinking before the first and text between them, are told apart by their position
 /// among the reply's calls, at the reply's one ordinal.

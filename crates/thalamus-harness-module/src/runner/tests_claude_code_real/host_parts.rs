@@ -163,3 +163,72 @@ async fn real_claude_code_marks_the_interrupt_marker_only_with_the_switch_on() {
     let again = reads(&rig, &binding).await;
     assert_eq!((again.0, again.3), (off.0, off.3), "off again");
 }
+
+/// Kit case `run_result_completed_no_text_is_empty`, as far as Claude Code 2.1.318 allows
+/// it: an answer of reasoning alone. Claude Code leaves that answer out of its next request
+/// and asks the model again with words of its own
+/// ([`crate::claude_code::journal::host_parts::NO_VISIBLE_OUTPUT`]), merged into the
+/// prompt's message; the model's answer to them is the run's final message. Every read
+/// that carries host facts marks those words as host text, code `no_visible_output`, so
+/// they never read as the person's; the prompt's own text is not marked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_marks_its_ask_for_visible_output_as_host_text() {
+    use crate::claude_code::journal::host_parts::{NO_VISIBLE_OUTPUT, NO_VISIBLE_OUTPUT_CODE};
+    let rig = Rig::start("real-claude-code-visible-output").await;
+    let routed = rig.route_through_gateway().await;
+    routed.answer([
+        reasoned_reply("msg_reasoning_only", Some("only thinking"), None, None),
+        text_reply("Shown now."),
+        text_reply("Not asked for."),
+    ]);
+    let binding = rig.binding("cc-visible-output");
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "think, say nothing", "send_id": "cc-1", "model": model(),
+                "plan": plan()}),
+        )
+        .await;
+    let status = settle(&rig.runner, &binding, &run, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    // Claude Code asked again: the answer of reasoning alone is left out, and its words
+    // follow the prompt's text in the prompt's message.
+    let sent = received(&routed);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    let messages = sent[1]["messages"].as_array().unwrap();
+    assert!(
+        messages
+            .iter()
+            .all(|message| message["role"] != "assistant"),
+        "{messages:?}"
+    );
+    let texts: Vec<&str> = messages[0]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| block["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        texts,
+        ["think, say nothing\n", NO_VISIBLE_OUTPUT],
+        "{messages:?}"
+    );
+    let result = rig
+        .call(&binding, "run.result", json!({"run_id": run}))
+        .await;
+    assert_eq!(result["final_message"]["text"], "Shown now.", "{result}");
+    let on = reads(&rig, &binding).await;
+    let asked = entries(&on.0)
+        .into_iter()
+        .find(|entry| entry["message"].to_string().contains("think, say nothing"))
+        .unwrap_or_else(|| panic!("no prompt: {}", on.0));
+    let marked = vec![(
+        asked["mid"].as_str().unwrap().to_owned(),
+        "1".to_owned(),
+        Some(NO_VISIBLE_OUTPUT_CODE.to_owned()),
+    )];
+    assert_eq!(facts(&on.0, false), marked, "inline read");
+    assert_eq!(facts(&on.1, false), marked, "descriptors read");
+    assert_eq!(facts(&on.3, true), marked, "display rows");
+}
