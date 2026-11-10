@@ -151,7 +151,7 @@ pub(crate) enum End<'a> {
     Matched(&'a str),
     /// Its row is stored but couldn't be told apart: `main` with no `step_ref`.
     Unmatched,
-    /// Never matched to a row ([`super::matching`]'s leftover rule).
+    /// Never matched to a row: the leftover rule in this module's docs.
     Leftover,
 }
 

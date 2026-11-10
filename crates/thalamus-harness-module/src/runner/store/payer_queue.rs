@@ -379,7 +379,8 @@ impl Tx<'_> {
 
     /// As the session's lifetime is retired, before its tables are erased: its queued
     /// requests go out as leftovers, so retiring it loses none. A store older than these
-    /// tables (a restored copy the removals journal replays onto) has nothing queued.
+    /// tables (an older copy of the store, onto which `crate::removals` replays this
+    /// retirement) has nothing queued.
     pub(super) fn payer_retire(&self) -> rusqlite::Result<()> {
         let exists: bool = self.tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_runner_payer_report')",

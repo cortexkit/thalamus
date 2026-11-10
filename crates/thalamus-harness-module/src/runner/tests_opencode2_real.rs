@@ -12840,7 +12840,7 @@ export default {
 /// before its first request, and each stand-in `billing` report ([`PAYER_BILLING_STAND_IN`])
 /// for a `primary` request comes out as a `main` row whose `step_ref` is the id of the
 /// assistant message OpenCode stored for it, one per turn, in order. A report of any other
-/// kind is a row-less row with its own usage and no `step_ref`.
+/// kind is recorded with its own usage and no `step_ref`, since it has no transcript row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_billing_reports_match_their_stored_rows_in_the_payer_store() {
@@ -12954,7 +12954,10 @@ async fn real_opencode2_billing_reports_match_their_stored_rows_in_the_payer_sto
         if row.1 == "main" {
             assert_eq!(row.7, None, "a main row carries no usage: {row:?}");
         } else {
-            assert_eq!(row.2, None, "a row-less row names no row: {row:?}");
+            assert_eq!(
+                row.2, None,
+                "a request with no transcript row names none: {row:?}"
+            );
             assert_eq!(
                 row.7.as_deref(),
                 Some(r#"{"usage":{"input_tokens":11,"output_tokens":2}}"#),
