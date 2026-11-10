@@ -9,28 +9,60 @@ struct Rig {
     store: Store,
     payer: Arc<Payer>,
     clock: Arc<AtomicU64>,
+    /// The payer store's file and restore check, for a payer opened again over them.
+    payer_db: Arc<cortexkit_store::SqliteStore>,
+    high_water: Arc<thalamus_high_water::HighWater>,
 }
 
+/// Every host's sessions declared.
+const ALL: &[&str] = &["claude-code", "opencode", "pi"];
+
 fn rig() -> Rig {
+    rig_declaring(ALL)
+}
+
+/// A rig whose payer declares only the hosts `declare` names.
+fn rig_declaring(declare: &[&'static str]) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let (db, _ledger) = crate::tests::open(&dir.path().join("store.db"));
     let store = Store::open(db).unwrap();
     let (payer_db, high_water) =
         crate::payer::store::open(&crate::payer::store::path(dir.path())).unwrap();
     let clock = Arc::new(AtomicU64::new(1_000));
-    let now = clock.clone();
-    let payer = Arc::new(Payer::with(
-        payer_db,
-        high_water,
-        None,
-        Box::new(move || now.load(Ordering::SeqCst)),
-    ));
-    *store.payer.write().unwrap() = Some(payer.clone());
-    Rig {
+    let mut rig = Rig {
         _dir: dir,
         store,
-        payer,
+        payer: Arc::new(Payer::with(
+            payer_db.clone(),
+            high_water.clone(),
+            None,
+            Box::new(|| 0),
+            Default::default(),
+        )),
         clock,
+        payer_db,
+        high_water,
+    };
+    rig.start(declare);
+    rig
+}
+
+impl Rig {
+    /// Open the payer again declaring `declare`, as a start does: it takes over the store,
+    /// and every session already recorded is taken in, as `Runner::enable_payer` does.
+    fn start(&mut self, declare: &[&'static str]) {
+        let now = self.clock.clone();
+        self.payer = Arc::new(Payer::with(
+            self.payer_db.clone(),
+            self.high_water.clone(),
+            None,
+            Box::new(move || now.load(Ordering::SeqCst)),
+            declare.iter().copied().collect(),
+        ));
+        for (reference, record) in self.store.read("", |tx| tx.payer_records()).unwrap() {
+            self.payer.observe(&reference, &record);
+        }
+        *self.store.payer.write().unwrap() = Some(self.payer.clone());
     }
 }
 
@@ -443,4 +475,93 @@ fn a_claude_code_report_names_its_request_id() {
     assert_eq!(rows[0].session, "6f1c2a4e-0000-4000-8000-000000000001");
     assert_eq!(rows[0].charge_basis, None);
     assert_eq!(rows[1].usage_json.as_deref(), Some(r#"{"usage":{}}"#));
+}
+
+/// The rows the payer store holds: attempt, kind, step key, host and session.
+fn written(rig: &Rig) -> Vec<(String, String, Option<String>, String, String)> {
+    rig.payer
+        .store()
+        .with_read(|c| {
+            c.prepare(
+                "SELECT attempt_id, request_kind, step_ref, harness, session FROM payer_record ORDER BY seq",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .collect()
+        })
+        .unwrap()
+}
+
+/// A host the configuration doesn't declare (`payer.declare`) gets no `payer_session` row,
+/// so Astrocyte never holds its calls waiting for payer rows, but the reports that do come
+/// from it are matched and written as payer rows all the same.
+#[test]
+fn an_undeclared_host_writes_its_rows_but_no_declaration() {
+    let rig = rig_declaring(&["claude-code"]);
+    rig.session("oc", "opencode2", "ses_1");
+    rig.session("cc", "claude-code", "6f1c2a4e-0000-4000-8000-000000000001");
+    let hosts =
+        |rig: &Rig| -> Vec<String> { rig.declared().into_iter().map(|(h, _, _)| h).collect() };
+    assert_eq!(hosts(&rig), ["claude-code"], "only the declared host");
+    rig.report(
+        "oc",
+        primary("p1", 1, "completed", Some(json!({"input": 5, "output": 6}))),
+    );
+    rig.stored("oc", "msg_1", opencode2_row(5, 6));
+    let mut title = stand_in("t1", "title", "completed");
+    title["usage"] = json!({"input": 2});
+    rig.report("oc", title);
+    assert_eq!(rig.store.payer_drain(&rig.payer).unwrap(), 2);
+    assert_eq!(
+        written(&rig),
+        [
+            (
+                "p1".into(),
+                "main".into(),
+                Some("msg_1".into()),
+                "opencode".into(),
+                "ses_1".into()
+            ),
+            (
+                "t1".into(),
+                "title".into(),
+                None,
+                "opencode".into(),
+                "ses_1".into()
+            ),
+        ],
+        "its rows are written all the same"
+    );
+    assert_eq!(rig.outbox(), [], "the outbox is empty once written");
+    assert_eq!(hosts(&rig), ["claude-code"], "and still no declaration");
+}
+
+/// A host added to `payer.declare` has its live sessions declared at the start that adds
+/// it, by the same pass that declares existing sessions; a finished session is not
+/// declared, and a session recorded later is declared in the write that records it.
+#[test]
+fn adding_a_host_declares_its_live_sessions_at_the_start_that_adds_it() {
+    let mut rig = rig_declaring(&["claude-code"]);
+    rig.session("oc", "opencode2", "ses_1");
+    rig.store
+        .write("gone", |tx| {
+            let mut ended = record("opencode2", Some("ses_2"), "astrocyte-test");
+            ended["ended_reason"] = json!("deleted");
+            tx.put_session(&ended, 1)
+        })
+        .unwrap();
+    rig.session("pi", "pi", "pi-session-1");
+    assert_eq!(rig.declared(), []);
+    rig.start(&["claude-code", "opencode"]);
+    assert_eq!(
+        rig.declared(),
+        [(
+            "opencode".into(),
+            "ses_1".into(),
+            Some("astrocyte-test".into())
+        )],
+        "the live OpenCode 2 session is declared at start, the Pi head still isn't"
+    );
+    rig.session("later", "opencode2", "ses_3");
+    let sessions: Vec<String> = rig.declared().into_iter().map(|(_, s, _)| s).collect();
+    assert_eq!(sessions, ["ses_1", "ses_3"]);
 }

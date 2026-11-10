@@ -12862,7 +12862,8 @@ async fn real_opencode2_billing_reports_match_their_stored_rows_in_the_payer_sto
         ..Default::default()
     };
     let rig = Rig::start_hosting("real-opencode2-payer", None, hosts).await;
-    let payer = crate::payer::Payer::open(&rig.root, None).unwrap();
+    // As a configuration naming OpenCode in `payer.declare` does.
+    let payer = crate::payer::Payer::open_declaring(&rig.root, None, ["opencode"].into()).unwrap();
     rig.runner.enable_payer(payer.clone()).unwrap();
     let binding = rig.binding("ses_payer000001");
     let reference = binding.session_ref().unwrap();

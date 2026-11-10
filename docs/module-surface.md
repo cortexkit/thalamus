@@ -58,6 +58,21 @@ Any other field in the section is refused by name. The server runs with a privat
 configuration and temporary folder, with project configuration and external skills
 switched off and every built-in tool removed.
 
+The `payer` section configures the payer store Astrocyte reads who paid for each model
+request from ([data model](data-model.md#6-the-payer-store)). Its one field:
+
+| Field | Meaning |
+|---|---|
+| `declare` | The hosts whose sessions are declared in the payer store, by the step feed's names: `claude-code`, `opencode`, `pi`. Defaults to `["claude-code"]`. |
+
+A declared session makes Astrocyte hold each of its calls for up to ten minutes, waiting
+for its payer row, so a host belongs here only once its requests produce payer rows:
+Claude Code's gateway writes them itself, while OpenCode 2 and Pi need auth plugins that
+send `billing` reports. Rows that do arrive from an undeclared host are still written. A
+host added to the list has its live sessions declared at the next start, before their
+next request. Any other field, or a name that isn't one of the three, is refused by name;
+the module then serves without payer rows and logs why.
+
 ### 2.2 Data folder
 
 The store's folder, which the daemon's storage descriptor names; by default
@@ -75,6 +90,7 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `opencode2-server/`, `hosts/` | The shared server's private state and its process record. |
 | `opencode2-attach.json` | The running server's address and password, owner-only, so a person can attach a terminal to a session. |
 | `opencode-sessions/roots.json` | The sessions Astrocyte reads for billing. |
+| `payer/payer.db`, `payer/store.high-water` | The payer store Astrocyte reads who paid for each request from, and its restore detection; see [data model](data-model.md#6-the-payer-store). |
 | `moved-views/` | First views placed by `install-moved-view`. |
 | `pi-heads.json` | The Pi attach endpoint's discovery file (§3.1). |
 | `hosted-heads/<name>.json` | One owner-only record per listed Pi head. |

@@ -7202,7 +7202,9 @@ async fn real_pi_tag_read_answers_a_person_message() {
 async fn real_pi_head_billing_report_matches_its_row_by_response_id() {
     let f = fixture();
     let payer_root = tempfile::tempdir().unwrap();
-    let payer = crate::payer::Payer::open(payer_root.path(), None).unwrap();
+    // As a configuration naming Pi in `payer.declare` does.
+    let payer =
+        crate::payer::Payer::open_declaring(payer_root.path(), None, ["pi"].into()).unwrap();
     f.endpoint.runner.enable_payer(payer.clone()).unwrap();
     let stand_in =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/payer-billing-pi.mjs");

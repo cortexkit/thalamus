@@ -141,11 +141,15 @@ deletion rule are the contract's. The module is its only writer (`crate::payer`)
   own `store.high-water` beside it, and a start that finds an older copy restored
   writes a new incarnation and moves `payer_record`'s `seq` past every number handed
   out, so Astrocyte reads the copy again from its lowest `seq`.
-- **Sessions.** `payer_session` is written in the runner write that records a session
-  with its host session (created, adopted or relaunched), and at start for every
-  session already recorded, so it exists before the session's first request goes out.
+- **Sessions.** `payer_session` is written for the hosts the module configuration's
+  `payer.declare` names ([module surface](module-surface.md#21-configuration); Claude
+  Code alone by default): in the runner write that records a session with its host
+  session (created, adopted or relaunched), and at start for every session already
+  recorded, so it exists before the session's first request goes out, and a host added
+  to the setting has its live sessions declared at the start that adds it.
   `harness` is the step feed's host name (`claude-code`, `opencode`, `pi`), `session`
-  the host's own session id, `owner_principal` the attested owner.
+  the host's own session id, `owner_principal` the attested owner. Rows of a host the
+  setting leaves out are written all the same.
 - **Rows.** One `payer_record` per request that reached the provider. The Claude Code
   gateway reports each request it forwarded, with Anthropic's `request-id` as
   `step_ref`. OpenCode 2's and Pi's auth plugins send a `billing` report through the

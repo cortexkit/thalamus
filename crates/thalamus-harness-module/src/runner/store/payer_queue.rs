@@ -536,8 +536,8 @@ impl Runner {
     }
 
     /// One round of the payer writer: send out the requests past [`crate::payer::WAIT_MS`]
-    /// and those of finished sessions, then write the outbox to the payer store, deleting
-    /// what it wrote. Returns how many rows were written.
+    /// and those of finished sessions, then write the outbox to the payer store
+    /// ([`Store::payer_drain`]). Returns how many rows were written.
     pub(crate) fn payer_round(&self, payer: &Payer) -> Result<usize, Error> {
         let cutoff = payer.now().saturating_sub(crate::payer::WAIT_MS);
         for session_ref in self.store.read("", |tx| tx.payer_due(cutoff))? {
@@ -546,17 +546,23 @@ impl Runner {
                 tx.payer_flush(cutoff)
             })?;
         }
+        self.store.payer_drain(payer)
+    }
+}
+
+impl Store {
+    /// Write the outbox to the payer store in batches, oldest first, deleting each batch
+    /// once the payer store has it. Returns how many rows were new there.
+    pub(crate) fn payer_drain(&self, payer: &Payer) -> Result<usize, Error> {
         let mut written = 0;
         loop {
-            let batch = self
-                .store
-                .read("", |tx| tx.payer_outbox(crate::payer::BATCH))?;
+            let batch = self.read("", |tx| tx.payer_outbox(crate::payer::BATCH))?;
             let Some(&(through, _)) = batch.last() else {
                 break;
             };
             let rows: Vec<Row> = batch.iter().map(|(_, row)| row.clone()).collect();
             written += payer.insert(&rows)?;
-            self.store.write("", |tx| {
+            self.write("", |tx| {
                 tx.tx.execute(
                     "DELETE FROM harness_runner_payer_outbox WHERE seq<=?1",
                     [through],
