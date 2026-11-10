@@ -191,6 +191,8 @@ pub(in crate::runner) struct Rig {
     pub provider: Binding,
     /// The version of the newest view handed over.
     pub version: u64,
+    /// The view version that first introduces the summary in [`Self::hand_over`].
+    summary_since: u64,
     /// The host's clock for the next request rendered.
     pub at_ms: u64,
     /// Whether a step records the part numbers its request shows, as the runner does when
@@ -273,6 +275,7 @@ impl Rig {
             key,
             provider,
             version: 0,
+            summary_since: 1,
             at_ms: 10_000_000,
             records: true,
             mc,
@@ -283,6 +286,20 @@ impl Rig {
     /// The session's compaction state.
     pub fn compaction(&self) -> Arc<crate::runner::Compacting> {
         self.runner.compaction().unwrap()
+    }
+
+    /// Set up the session before handing over its window. The whole history can exceed
+    /// the model's usable window, so if the step asks the provider for a view, answer
+    /// with an edit-less view: without one the request is withheld. Clear the scripted
+    /// answer afterwards, so later steps measure only the window explicitly handed over.
+    pub async fn set_up(&mut self, system: &str, tools: &str) -> crate::neutral::session::StepPlan {
+        self.version += 1;
+        self.summary_since = self.version + 1;
+        let view = cortexkit_role_compaction::view::View::seal(self.version, Vec::new());
+        *self.mc.ride_view.lock().unwrap() = Some(serde_json::to_value(view).unwrap());
+        let plan = self.step(system, tools).await;
+        *self.mc.ride_view.lock().unwrap() = None;
+        plan
     }
 
     /// Hand over the provider's next view: a summary at the start and a cut that keeps
@@ -302,7 +319,7 @@ impl Rig {
             self.version,
             vec![
                 Edit::new(
-                    1,
+                    self.summary_since,
                     EditOp::Insert {
                         at: InsertAt::Start,
                         message: InsertedMessage::new("head", Role::User, vec!["summary".into()]),
@@ -592,6 +609,46 @@ impl Rig {
             .write(&self.key, |tx| tx.put_send(&format!("notice_{n}"), &send))
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn an_oversize_setup_ride_leaves_later_rides_unscripted() {
+    use cortexkit_compaction_view::render::PlanItem;
+
+    let shape = Shape::Opencode2;
+    let mut rows = shape.turns(0, 120, 8, 1_000);
+    rows.extend(shape.prompt(rows.len(), 10_000));
+    let expected: Vec<_> = rows
+        .iter()
+        .map(|row| row["id"].as_str().unwrap().to_owned())
+        .collect();
+    let mut rig = Rig::new(shape, rows).await;
+    rig.mc.unrecorded.store(false, Ordering::Relaxed);
+    let (system, tools) = surface();
+    let plan = rig.set_up(&system, &tools).await;
+    assert_eq!(plan.view_version, Some(1));
+    assert!(plan.estimate > LIMITS.0 - LIMITS.1);
+    let kept: Vec<_> = plan
+        .plan
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            PlanItem::Entry { mid, .. } => Some(mid.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kept, expected);
+    assert_eq!(plan.plan.items.len(), expected.len());
+    assert!(plan.plan.drop.is_empty());
+    let rides = rig.mc.calls_to("compaction.ride");
+    assert_eq!(rides.len(), 1, "{rides:?}");
+    assert_eq!(rides[0]["params"]["causes"], json!(["over_limit"]));
+    assert!(rig.mc.ride_view.lock().unwrap().is_none());
+
+    rig.hand_over(500).await;
+    let window = rig.step(&system, &tools).await;
+    assert_eq!(window.view_version, Some(2));
+    assert_eq!(rig.mc.calls_to("compaction.ride").len(), 1);
 }
 
 /// A host that renders compaction and lists the session's rows, oldest first, counting

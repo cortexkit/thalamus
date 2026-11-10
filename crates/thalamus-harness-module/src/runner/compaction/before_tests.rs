@@ -887,7 +887,7 @@ async fn long_session(shape: Shape, rows: usize, kept: usize) -> Rig {
     history.extend(shape.prompt(history.len(), 1_000 + history.len() as u64));
     let mut rig = Rig::new(shape, history).await;
     rig.index();
-    rig.step(&system, &tools).await;
+    rig.set_up(&system, &tools).await;
     rig.hand_over(kept).await;
     rig.step(&system, &tools).await;
     rig

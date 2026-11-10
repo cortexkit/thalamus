@@ -77,7 +77,7 @@ async fn a_steps_compaction_time_split_by_phase_on_a_500_message_window() {
         rows.extend(shape.prompt(rows.len(), 1_000 + rows.len() as u64));
         let mut rig = Rig::new(shape, rows).await;
         // Setup, then the view, then a step that applies it and starts the window.
-        rig.step(&system, &tools).await;
+        rig.set_up(&system, &tools).await;
         rig.hand_over(KEPT).await;
         rig.step(&system, &tools).await;
         let window_bytes: usize = {
