@@ -1840,9 +1840,12 @@ fn logins_run_under_the_hosts_private_roots_once_each_and_failures_are_retried()
         logins: vec![Login {
             provider: "anthropic".into(),
             method: "native-claude-vault".into(),
+            plugin: None,
         }],
     };
-    assert!(login(&executable, &state_dir, &config).unwrap().is_empty());
+    assert!(login(&executable, &state_dir, &config, &mut Vec::new())
+        .unwrap()
+        .is_empty());
     let seen_text = fs::read_to_string(&seen).unwrap();
     let lines: Vec<&str> = seen_text.lines().collect();
     assert_eq!(
@@ -1860,13 +1863,18 @@ fn logins_run_under_the_hosts_private_roots_once_each_and_failures_are_retried()
     assert!(!state_dir.join("login-opencode.json").exists());
     // A login that ran is recorded and not run again; one added later runs on its own.
     fs::remove_file(&seen).unwrap();
-    assert!(login(&executable, &state_dir, &config).unwrap().is_empty());
+    assert!(login(&executable, &state_dir, &config, &mut Vec::new())
+        .unwrap()
+        .is_empty());
     assert!(!seen.exists(), "a login that succeeded is not run again");
     config.logins.push(Login {
         provider: "openai".into(),
         method: "native-claude-vault".into(),
+        plugin: None,
     });
-    assert!(login(&executable, &state_dir, &config).unwrap().is_empty());
+    assert!(login(&executable, &state_dir, &config, &mut Vec::new())
+        .unwrap()
+        .is_empty());
     assert_eq!(
         fs::read_to_string(&seen).unwrap().lines().next().unwrap(),
         "auth login openai --method native-claude-vault --standalone",
@@ -1875,7 +1883,7 @@ fn logins_run_under_the_hosts_private_roots_once_each_and_failures_are_retried()
     config.logins.truncate(1);
     config.logins[0].method = "browser".into();
     for _ in 0..2 {
-        let failed = login(&executable, &state_dir, &config).unwrap();
+        let failed = login(&executable, &state_dir, &config, &mut Vec::new()).unwrap();
         assert_eq!(failed.len(), 1, "{failed:?}");
         assert!(
             failed[0].contains("login for anthropic with browser failed"),
@@ -1926,9 +1934,12 @@ fn a_login_loads_the_vault_accessor_before_the_auth_plugins() {
             logins: vec![Login {
                 provider: "google".into(),
                 method: "antigravity-vault".into(),
+                plugin: None,
             }],
         };
-        assert!(login(&executable, &state_dir, &config).unwrap().is_empty());
+        assert!(login(&executable, &state_dir, &config, &mut Vec::new())
+            .unwrap()
+            .is_empty());
         fs::read_to_string(&seen).unwrap()
     };
     assert_eq!(
@@ -2004,4 +2015,145 @@ async fn a_server_whose_vault_accessor_sits_in_the_bridge_folder_is_admitted() {
         serde_json::json!([uri(&accessor), uri(&bridge.plugin)])
     );
     host.shutdown().await.unwrap();
+}
+
+#[test]
+fn runner_sign_in_outcomes_keep_times_across_resume_without_caching_failures() {
+    let scratch = Scratch(crate::test_scratch_dir("login-outcomes"));
+    fs::create_dir_all(scratch.path()).unwrap();
+    let state_dir = scratch.path().join("launch");
+    for name in ["home", "config", "data", "state", "cache", "tmp"] {
+        fs::create_dir_all(state_dir.join(name)).unwrap();
+    }
+    let executable = scratch.path().join("opencode");
+    fs::write(
+        &executable,
+        "#!/bin/sh\n[ \"$3\" != bad ] || { echo 'private login material'; exit 7; }\n",
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = HostConfig {
+        executable: executable.clone(),
+        state_dir: state_dir.clone(),
+        inventory_dir: scratch.path().join("inventory"),
+        plugins: vec![],
+        vault_accessor: None,
+        env: Default::default(),
+        auth: Default::default(),
+        logins: ["a", "b", "bad"]
+            .into_iter()
+            .map(|provider| Login {
+                provider: provider.into(),
+                method: "vault".into(),
+                plugin: None,
+            })
+            .collect(),
+    };
+    let mut outcomes = Vec::new();
+    let failures = login(&executable, &state_dir, &config, &mut outcomes).unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(outcomes.len(), 3);
+    assert!(outcomes[0].signed_in);
+    assert!(outcomes[1].signed_in);
+    assert!(!outcomes[2].signed_in);
+    assert_eq!(outcomes[2].reason, Some("login_exited"));
+    assert_eq!(outcomes[2].exit_status, Some(7));
+    assert!(outcomes.iter().all(|outcome| outcome.checked_at > 0));
+    let times: serde_json::Value =
+        serde_json::from_slice(&fs::read(state_dir.join(LOGIN_TIMES)).unwrap()).unwrap();
+    assert_eq!(times["a/vault"], outcomes[0].checked_at);
+    assert!(times.get("bad/vault").is_none());
+    let first = outcomes[0].checked_at;
+    let mut resumed = Vec::new();
+    assert_eq!(
+        login(&executable, &state_dir, &config, &mut resumed)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(resumed.len(), 3);
+    assert_eq!(resumed[0].checked_at, first);
+    assert!(!resumed[2].signed_in);
+    fs::remove_file(state_dir.join(LOGIN_TIMES)).unwrap();
+    let legacy_time = fs::metadata(state_dir.join(LOGINS_DONE))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let mut legacy = Vec::new();
+    login(&executable, &state_dir, &config, &mut legacy).unwrap();
+    assert_eq!(legacy[0].checked_at, legacy_time);
+    assert_eq!(legacy[1].checked_at, legacy_time);
+    let done: serde_json::Value =
+        serde_json::from_slice(&fs::read(state_dir.join(LOGINS_DONE)).unwrap()).unwrap();
+    assert_eq!(done, serde_json::json!([["a", "vault"], ["b", "vault"]]));
+}
+
+#[test]
+fn runner_sign_in_sidecar_failures_do_not_block_the_login_pass() {
+    let scratch = Scratch(crate::test_scratch_dir("login-times-failures"));
+    fs::create_dir_all(scratch.path()).unwrap();
+    let executable = scratch.path().join("opencode");
+    fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    for scenario in ["corrupt", "unreadable", "staging"] {
+        let state_dir = scratch.path().join(scenario);
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(state_dir.join(LOGINS_DONE), br#"[["cached","vault"]]"#).unwrap();
+        let legacy_time = fs::metadata(state_dir.join(LOGINS_DONE))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        match scenario {
+            "corrupt" => fs::write(state_dir.join(LOGIN_TIMES), b"not json").unwrap(),
+            "unreadable" => fs::create_dir(state_dir.join(LOGIN_TIMES)).unwrap(),
+            // Directories force read/rename or staging-create failures without relying
+            // on the test process running with particular file permissions.
+            "staging" => fs::create_dir(state_dir.join(format!("{LOGIN_TIMES}.new"))).unwrap(),
+            _ => unreachable!(),
+        }
+        let config = HostConfig {
+            executable: executable.clone(),
+            state_dir: state_dir.clone(),
+            inventory_dir: scratch.path().join("inventory"),
+            plugins: vec![],
+            vault_accessor: None,
+            env: Default::default(),
+            auth: Default::default(),
+            logins: ["cached", "pending"]
+                .into_iter()
+                .map(|provider| Login {
+                    provider: provider.into(),
+                    method: "vault".into(),
+                    plugin: None,
+                })
+                .collect(),
+        };
+        let mut outcomes = Vec::new();
+        let failed =
+            login(&executable, &state_dir, &config, &mut outcomes).unwrap_or_else(|error| {
+                panic!("display-only {scenario} sidecar blocked the login pass: {error}")
+            });
+        assert!(failed.is_empty(), "{scenario}: {failed:?}");
+        assert_eq!(outcomes.len(), 2, "{scenario}");
+        assert_eq!(outcomes[0].checked_at, legacy_time, "{scenario}");
+        assert!(
+            outcomes
+                .iter()
+                .all(|outcome| outcome.signed_in && outcome.checked_at > 0),
+            "{scenario}"
+        );
+        let done: serde_json::Value =
+            serde_json::from_slice(&fs::read(state_dir.join(LOGINS_DONE)).unwrap()).unwrap();
+        assert_eq!(
+            done,
+            serde_json::json!([["cached", "vault"], ["pending", "vault"]]),
+            "{scenario}"
+        );
+    }
 }

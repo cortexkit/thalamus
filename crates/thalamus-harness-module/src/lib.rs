@@ -78,3 +78,4 @@ pub(crate) mod step_cost;
 #[cfg(test)]
 mod tests;
 pub use thalamus_harness::process_identity;
+pub(crate) mod connectors;
