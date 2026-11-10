@@ -53,6 +53,96 @@ async function probeVault(report) {
 }
 "#;
 
+/// What a stand-in auth plugin does to use the vault across module restarts, as
+/// JavaScript. It waits for the accessor, takes anthropic-auth's client once and keeps it
+/// for its whole life, and opens an `auth.watch_scoped` and a `usage.watch` watch on it.
+/// Then it reads its credential each time the test asks, by making a file `${ask}.<n>`
+/// (n counting from 0). After each event it writes everything it saw to `report`: its
+/// pid, each read's record version or error code, each watch notice's `seq`, and how each
+/// watch's `closed` settled, if it did (`null` while the watch is open). A file that
+/// defines it imports `existsSync` and `writeFileSync` from `node:fs`.
+pub(crate) const ACROSS_RESTARTS: &str = r#"
+async function vaultAcrossRestarts(report, ask) {
+  const accessor = Symbol.for("cortexkit.vault");
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const seen = { pid: process.pid, reads: [], notices: [], scoped: null, usage: null };
+  const write = () => writeFileSync(report, JSON.stringify(seen));
+  const deadline = Date.now() + 60000;
+  while (typeof globalThis[accessor] !== "function") {
+    if (Date.now() > deadline) {
+      seen.failed = "the host installed no vault accessor";
+      write();
+      return;
+    }
+    await sleep(100);
+  }
+  const client = globalThis[accessor]("anthropic-auth");
+  const settled = (field) => [
+    (outcome) => { seen[field] = outcome?.kind ?? "resolved"; write(); },
+    (error) => { seen[field] = String(error?.code ?? error); write(); },
+  ];
+  client.watchScoped((notice) => { seen.notices.push(notice.seq); write(); }).closed.then(...settled("scoped"));
+  client.insula.watchUsage(() => {}).closed.then(...settled("usage"));
+  write();
+  for (let n = 0; ; n++) {
+    while (!existsSync(`${ask}.${n}`)) await sleep(100);
+    try {
+      seen.reads.push((await client.getScoped({ credentialId: "oauth:anthropic" })).recordVersion);
+    } catch (error) {
+      seen.reads.push(String(error?.code ?? error));
+    }
+    write();
+  }
+}
+"#;
+
+/// Asks the [`ACROSS_RESTARTS`] probe asking at `ask` for its read number `n`.
+pub(crate) fn ask_read(ask: &Path, n: usize) {
+    std::fs::write(format!("{}.{n}", ask.display()), b"").unwrap();
+}
+
+/// The [`ACROSS_RESTARTS`] probe's report at `path` once `done` holds for it, waiting up
+/// to `seconds`; `what` names what is waited for.
+pub(crate) async fn reported(
+    path: &Path,
+    seconds: u64,
+    what: &str,
+    done: impl Fn(&Value) -> bool,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+    loop {
+        let seen = std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        if let Some(seen) = &seen {
+            assert!(seen.get("failed").is_none(), "{seen}");
+            if done(seen) {
+                return seen.clone();
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}; the probe saw {seen:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Waits up to `seconds` until `vault` has one open watch of each service: the
+/// [`ACROSS_RESTARTS`] probe's two, open on the relay that serves now.
+pub(crate) async fn watches_open(vault: &StandIn, seconds: u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+    while vault.open_watches(Service::Claustrum) != 1 || vault.open_watches(Service::Insula) != 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the probe's watches aren't open on the relay: {} auth, {} usage",
+            vault.open_watches(Service::Claustrum),
+            vault.open_watches(Service::Insula)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// Wait up to `seconds` for the probe's report at `path`.
 pub(crate) async fn report(path: &Path, seconds: u64) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
