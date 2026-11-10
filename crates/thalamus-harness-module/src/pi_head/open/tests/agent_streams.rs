@@ -37,24 +37,31 @@ fn sent_with(port: u16, text: &str) -> String {
         .unwrap_or_else(|| panic!("no request held {text:?}"))
 }
 
-/// A real Pi 1.5.0 head streamed while it runs four turns, one with a shell call and one
-/// with an edit. With Pi stopped, its session file is what the stream rebuilds, byte for
-/// byte, and a copy of the module's store is kept as it stands there. Pi resumes the file
-/// and takes a fifth turn. Then the disk is lost: the module starts again on the store's
-/// copy, the file is deleted and rebuilt from the stream, byte for byte the file before the
-/// fifth turn, and the rebuilt session's request for the same fifth send is byte for byte
-/// the one sent before the loss.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs a real Pi install (PI_BIN) and python3"]
-async fn real_pi_session_file_is_rebuilt_exactly_from_its_stream() {
-    let f = fixture();
+/// A real Pi 1.5.0 head adopted by core and streamed while it runs four turns, one with a
+/// shell call and one with an edit, then stopped, with the stream stopped after it. Pi's
+/// session file then holds the whole session, and the stream all of it, byte for byte.
+struct FourTurns {
+    /// The stopped head; it owns the directory holding the session file.
+    pi: RealPi,
+    core: crate::runner::Binding,
+    reference: String,
+    listed: Arc<Listed>,
+    streaming: Streaming,
+    /// Pi's session file, and the folder Pi works in.
+    file: std::path::PathBuf,
+    cwd: std::path::PathBuf,
+    /// The session file as the stream ends.
+    original: Vec<u8>,
+}
+
+async fn four_streamed_turns(f: &Fixture) -> FourTurns {
     for (tool, text) in [("bash", "PROBE_TOOL"), ("edit", "EDITED notes.txt")] {
         f.provider.tool_replies.lock().unwrap().insert(
             ("aft".into(), tool.into()),
             json!({"content": [{"type": "text", "text": text}]}),
         );
     }
-    let mut pi = start_real_pi(&f).await;
+    let mut pi = start_real_pi(f).await;
     let session = pi.session.clone();
     let runner = f.endpoint.runner.clone();
     let core = head_binding(&session, "prefrontal-core");
@@ -102,6 +109,41 @@ async fn real_pi_session_file_is_rebuilt_exactly_from_its_stream() {
     let original = std::fs::read(&file).unwrap();
     assert_eq!(streaming.replay(&reference).file, original);
     streaming.stop();
+    FourTurns {
+        pi,
+        core,
+        reference,
+        listed,
+        streaming,
+        file,
+        cwd,
+        original,
+    }
+}
+
+/// A real Pi 1.5.0 head streamed while it runs four turns, one with a shell call and one
+/// with an edit. With Pi stopped, its session file is what the stream rebuilds, byte for
+/// byte, and a copy of the module's store is kept as it stands there. Pi resumes the file
+/// and takes a fifth turn. Then the disk is lost: the module starts again on the store's
+/// copy, the file is deleted and rebuilt from the stream, byte for byte the file before the
+/// fifth turn, and the rebuilt session's request for the same fifth send is byte for byte
+/// the one sent before the loss.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_session_file_is_rebuilt_exactly_from_its_stream() {
+    let f = fixture();
+    let FourTurns {
+        pi,
+        core,
+        reference,
+        listed,
+        streaming,
+        file,
+        cwd,
+        original,
+    } = four_streamed_turns(&f).await;
+    let session = pi.session.clone();
+    let runner = f.endpoint.runner.clone();
     // The module's store as it stands where the stream ends: a lost disk brings back a
     // copy of the whole store, and this one matches the stream's end.
     let saved = tempfile::tempdir().unwrap();
@@ -138,6 +180,115 @@ async fn real_pi_session_file_is_rebuilt_exactly_from_its_stream() {
     let runner = restored.endpoint.runner.clone();
     core_turn(&runner, &core, &mut rebuilt, "t5", "Fifth turn.").await;
     assert_eq!(sent_with(rebuilt.port, "Fifth turn."), sent_before);
+    drop(rebuilt);
+    drop(pi);
+}
+
+/// The shape a restore can leave: the module's store a turn ahead of Pi's session file. A
+/// real Pi 1.5.0 head is streamed through four turns and stopped; Pi resumes its file and
+/// takes a fifth turn, which the store keeps. The file is then deleted and rebuilt from the
+/// stream, byte for byte the file before the fifth turn, while the module keeps its store.
+/// Pi resumes the rebuilt file and is given the fifth prompt again. The extension no longer
+/// finds the entry the runner acknowledged, so it resyncs the runner with the file's path.
+/// The runner takes that as an undo of the turn the file doesn't hold: it moves to a line
+/// holding the file's entries, raising the history version once, and the fifth turn's
+/// request is byte for byte the one Pi's file gave before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_resyncs_a_store_a_turn_ahead_of_its_rebuilt_session_file() {
+    let f = fixture();
+    let FourTurns {
+        pi,
+        core,
+        reference,
+        listed: _,
+        streaming,
+        file,
+        cwd,
+        original,
+    } = four_streamed_turns(&f).await;
+    let session = pi.session.clone();
+    let runner = f.endpoint.runner.clone();
+    let resume = || vec!["--session".into(), file.clone().into_os_string()];
+    let mut resumed = start_real_pi_in(&f, &resume(), Some(&cwd)).await;
+    assert_eq!(resumed.session, session, "Pi resumed another session");
+    core_turn(&runner, &core, &mut resumed, "t5", "Fifth turn.").await;
+    let sent_before = sent_with(resumed.port, "Fifth turn.");
+    let _ = resumed.child.kill().await;
+
+    // The file is lost and rebuilt from its stream; the module keeps running on its store,
+    // which still holds the fifth turn.
+    std::fs::remove_file(&file).unwrap();
+    streaming.restore(&reference, None).await;
+    assert!(
+        std::fs::read(&file).unwrap() == original,
+        "the rebuilt file differs from the one the stream ended on"
+    );
+    let version = |runner: &crate::runner::Runner| {
+        runner.session(&reference).unwrap().unwrap().history_version
+    };
+    let ahead = version(&runner);
+    let mut rebuilt = start_real_pi_in(&f, &resume(), Some(&cwd)).await;
+    assert_eq!(rebuilt.session, session, "Pi resumed another session");
+    core_turn(&runner, &core, &mut rebuilt, "t5-again", "Fifth turn.").await;
+    assert_eq!(sent_with(rebuilt.port, "Fifth turn."), sent_before);
+    assert_eq!(
+        version(&runner),
+        ahead + 1,
+        "the resync raised the history version once"
+    );
+
+    // The runner's history is the file's path: the four turns and the fifth taken again,
+    // without the fifth turn the store held before. The turn's reply reaches the runner in
+    // a batch after Pi settles, and the turn's run ends once it is stored.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = call_as(
+            &runner,
+            &core,
+            "send.status",
+            json!({"send_id": "t5-again"}),
+        )
+        .await
+        .unwrap_or_else(|refusal| panic!("send.status refused: {refusal:?}"));
+        if let Some(run) = status["run_id"].as_str() {
+            let run = call_as(&runner, &core, "run.status", json!({"run_id": run}))
+                .await
+                .unwrap_or_else(|refusal| panic!("run.status refused: {refusal:?}"));
+            if run["state"] != "active" && run["state"] != "pending" {
+                assert_eq!(run["state"], "completed", "{run}");
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the fifth turn's run never ended: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let journal: Vec<String> = std::fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| {
+            matches!(
+                row["type"].as_str(),
+                Some("message" | "custom_message" | "branch_summary")
+            )
+        })
+        .map(|row| row["id"].as_str().unwrap().to_owned())
+        .collect();
+    let history = call_as(&runner, &core, "session.history", json!({"limit": 200}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.history refused: {refusal:?}"));
+    assert!(history["older"].is_null(), "{history}");
+    let served: Vec<String> = history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["mid"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(served, journal);
     drop(rebuilt);
     drop(pi);
 }

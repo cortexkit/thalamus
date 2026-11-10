@@ -140,7 +140,9 @@ impl Tx<'_> {
             self.window_len(&session.lineage)? as usize
         };
         if start > snapshot.history.len() {
-            return Err(rusqlite::Error::InvalidQuery);
+            return Err(refusal(EntryError::Invalid(
+                "the history to store is shorter than the line it extends",
+            )));
         }
         let run_bits: BTreeMap<_, _> = runs
             .iter()
@@ -160,20 +162,27 @@ impl Tx<'_> {
                 ))
             })?;
             let decoded = if codec.ids_from_index() {
-                let mid = snapshot
-                    .mids
-                    .get(position)
-                    .ok_or(rusqlite::Error::InvalidQuery)?;
+                let mid = snapshot.mids.get(position).ok_or_else(|| {
+                    refusal(EntryError::IdUnreadable {
+                        position,
+                        reason: "its body names no id, and the history gives none for it",
+                    })
+                })?;
                 super::entry_codec::decode_with_id(codec, &value, mid)
             } else {
                 codec.decode(&value)
             };
-            let mid = decoded.mid.ok_or(rusqlite::Error::InvalidQuery)?;
+            let mid = decoded.mid.ok_or_else(|| {
+                refusal(EntryError::IdUnreadable {
+                    position,
+                    reason: "the host's entry codec reads no id from it",
+                })
+            })?;
             let run_id = attribution.get(position).and_then(Option::as_deref);
             let prior = prior_entries.get(mid).copied();
             let catalog = self.entry_catalog(&session.lineage)?;
             let assigned = self.message_assignment(mid)?;
-            if assigned.is_none() && self.unfinished_native_before(&value)? {
+            if assigned.is_none() && self.unfinished_native_before(&decoded)? {
                 return Err(rusqlite::Error::InvalidParameterName(
                     "unfinished_native_prefix".into(),
                 ));
@@ -315,14 +324,22 @@ impl Tx<'_> {
             delivered_as,
             tag_rendered,
         } = new;
-        let mid = decoded.mid.ok_or(rusqlite::Error::InvalidQuery)?;
+        let mid = decoded.mid.ok_or_else(|| {
+            refusal(EntryError::Invalid(
+                "the host's entry codec read no id from the entry",
+            ))
+        })?;
         self.append_decoded_entries(
             &session.lineage,
             &[EntryInput {
                 mid,
                 raw,
                 written_at,
-                role: decoded.role.ok_or(rusqlite::Error::InvalidQuery)?,
+                role: decoded.role.ok_or_else(|| {
+                    refusal(EntryError::Invalid(
+                        "the host's entry codec read no role from the entry",
+                    ))
+                })?,
                 parent_mid: decoded.parent_mid,
                 origin: decoded.origin,
                 host_semantic_digest: &decoded.semantic_digest,
@@ -335,11 +352,11 @@ impl Tx<'_> {
             &[decoded],
             SourceCheckpoint::default(),
         )?;
-        for part in decoded
-            .native_parts
-            .as_ref()
-            .ok_or(rusqlite::Error::InvalidQuery)?
-        {
+        for part in decoded.native_parts.as_ref().ok_or_else(|| {
+            refusal(EntryError::Invalid(
+                "the host's entry codec read no parts from the entry",
+            ))
+        })? {
             if part.id.is_empty() {
                 continue;
             }

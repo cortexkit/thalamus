@@ -32,6 +32,18 @@ pub(crate) enum EntryError {
     },
     /// The harness's store couldn't be read.
     ContentUnreadable(String),
+    /// The entry codec read no id from the row at `position` (counted from 0) of the
+    /// rows being stored, for the reason given.
+    IdUnreadable {
+        position: usize,
+        reason: &'static str,
+    },
+    /// The row at `position` of a history written whole, message `mid`, has no number
+    /// in the session's message index after it was stored.
+    Unnumbered {
+        position: usize,
+        mid: String,
+    },
 }
 impl std::fmt::Display for EntryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -47,11 +59,20 @@ impl std::fmt::Display for EntryError {
             Self::ContentMissing { mid } => write!(f, "content_missing: the harness no longer holds message {mid}"),
             Self::ServedBytesChanged { mid } => write!(f, "served_bytes_changed: message {mid} changed in the harness's store"),
             Self::ContentUnreadable(error) => write!(f, "content_unreadable: {error}"),
+            Self::IdUnreadable { position, reason } => {
+                write!(f, "entry_id_unreadable: row {position}: {reason}")
+            }
+            Self::Unnumbered { position, mid } => write!(
+                f,
+                "entry_unnumbered: row {position}, message {mid}, has no number after it was stored"
+            ),
         }
     }
 }
 impl std::error::Error for EntryError {}
-fn refusal(error: EntryError) -> rusqlite::Error {
+/// `error` as the error a store transaction returns, so its text is the one the store's
+/// failure reports and a caller can still read it back by type.
+pub(crate) fn refusal(error: EntryError) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(Box::new(error))
 }
 
