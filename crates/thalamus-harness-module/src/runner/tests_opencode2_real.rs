@@ -75,8 +75,9 @@ fn stand_in_model(repo: &std::path::Path) -> (Kill, u16) {
 struct Pushes(std::sync::Mutex<Vec<(String, String, tokio::sync::mpsc::Sender<Value>)>>);
 
 impl Pushes {
-    /// Push `frame` on the newest route `module` opened for bound session `session`, as
-    /// a tool provider pushes a frame on its own.
+    /// Push `frame` on the newest route `module` opened for bound session `session` whose
+    /// pushes someone still takes, as a tool provider pushes a frame on its own. A route
+    /// opened for one command request (`user_commands`) takes no pushes.
     async fn push(&self, module: &str, session: &str, frame: Value) {
         let route = self
             .0
@@ -84,10 +85,19 @@ impl Pushes {
             .unwrap()
             .iter()
             .rev()
-            .find(|(m, s, _)| m == module && s == session)
+            .find(|(m, s, route)| m == module && s == session && !route.is_closed())
             .map(|(_, _, route)| route.clone())
             .unwrap_or_else(|| panic!("{module} opened no route for {session}"));
         route.send(frame).await.unwrap();
+    }
+
+    /// How many routes `module` opened for bound session `session` still take pushes.
+    fn listening(&self, module: &str, session: &str) -> usize {
+        let routes = self.0.lock().unwrap();
+        routes
+            .iter()
+            .filter(|(m, s, route)| m == module && s == session && !route.is_closed())
+            .count()
     }
 }
 
@@ -112,6 +122,11 @@ impl crate::native_tools::Provider for Pushing {
         &self,
         capability: &str,
     ) -> Result<Vec<String>, crate::native_tools::Outcome> {
+        // AFT's manifest declares that it pushes session notices on a session's tool
+        // route, so the module keeps each live session's route to it open.
+        if capability == "session-notices/v1" {
+            return Ok(vec!["aft".into()]);
+        }
         self.inner.modules_providing(capability).await
     }
     async fn execution_modes(
@@ -3903,6 +3918,73 @@ async fn wait_until(what: &str, done: impl Fn() -> bool) {
         assert!(std::time::Instant::now() < deadline, "{what}");
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
+}
+
+/// When the module restarts, an idle session's route to AFT opens again with no tool
+/// call, so a background command's completion AFT pushes after the restart still reaches
+/// the session: it starts a run whose model request carries AFT's notice. Before the
+/// module kept these routes open, none opened until the session's next tool call, and an
+/// idle session never heard of the completion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_completion_after_a_restart_wakes_an_idle_session() {
+    let mut rig = Rig::start("real-opencode2-notice-restart").await;
+    let bound = "ses_noticerestart1";
+    let binding = rig.binding(bound);
+    let reference = binding.session_ref().unwrap();
+    let mut named = plan(&["aft", "prefrontal-core"]);
+    named["senders"] = json!([{"module": "aft", "idle_start": true}]);
+    let started = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "Say hello.", "send_id": "first", "model": model(), "plan": named}),
+        )
+        .await;
+    let run_id = started["run_id"].clone();
+    assert!(!run_id.is_null(), "{started}");
+    let status = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(
+        rig.pushes.listening("aft", bound),
+        0,
+        "a turn with no tool call opened a route to aft that takes pushes"
+    );
+
+    rig.restart().await;
+    wait_until(
+        "the restarted module never opened the idle session's route to aft",
+        || rig.pushes.listening("aft", bound) == 1,
+    )
+    .await;
+    let output = "RESTART_OUTPUT";
+    rig.pushes
+        .push(
+            "aft",
+            bound,
+            json!({"type": "bash_completed", "task_id": "bgb-restart", "session_id": bound,
+                "status": "completed", "exit_code": 0, "command": "make",
+                "output_preview": output, "output_truncated": false,
+                "tokens_skipped": false, "live_descendants": null}),
+        )
+        .await;
+    let aft_sends = || -> usize {
+        let sends: Vec<Value> = rig.runner.store.read(&reference, |tx| tx.sends()).unwrap();
+        sends.iter().filter(|send| send["sender"] == "aft").count()
+    };
+    wait_until("the runner never took the completion", || aft_sends() == 1).await;
+    let notice = serde_json::to_string(&format!(
+        "<system-reminder>\n[BACKGROUND BASH COMPLETED]\n- task bgb-restart (exit 0)\n    {output}\n</system-reminder>"
+    ))
+    .unwrap();
+    let notice = notice.trim_matches('"');
+    wait_until("no model request carried the completion's notice", || {
+        rig.captures()
+            .iter()
+            .any(|request| request["body"]["messages"].to_string().contains(notice))
+    })
+    .await;
+    rig.running.shutdown().await;
 }
 
 /// A real OpenCode 2.2.3 turn of two model steps (a `bash` call, then the answer)

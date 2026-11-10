@@ -86,6 +86,8 @@ mod tests_dispatch_size;
 #[cfg(test)]
 mod tests_fill_reading;
 #[cfg(test)]
+mod tests_head_tools;
+#[cfg(test)]
 mod tests_message_marks;
 #[cfg(test)]
 mod tests_notices;
