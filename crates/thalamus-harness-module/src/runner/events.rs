@@ -2060,7 +2060,7 @@ impl Runner {
             && super::run_params::of_session(&session.frozen)
                 .max_output_tokens
                 .is_some();
-        let (replies, entries, read, completed_steps, starts, latest_users, cut_runs) =
+        let (replies, entries, read, completed_steps, starts, latest_users, cut_runs, open_calls) =
             self.store.snapshot(session_ref, |tx| {
                 let mut replies = Vec::new();
                 let mut entries = Vec::new();
@@ -2102,6 +2102,10 @@ impl Runner {
                     }
                 }
                 let read = tx.body_read(&mut entries)?;
+                // The Claude Code calls each run started whose results aren't stored yet:
+                // a run whose last allowed step made one ends at its step limit only once
+                // that call's result is stored, or its turn is over (below).
+                let open_calls = super::subscribe::open_anthropic_calls(tx)?;
                 Ok((
                     replies,
                     entries,
@@ -2110,6 +2114,7 @@ impl Runner {
                     starts,
                     latest_users,
                     cut_runs,
+                    open_calls,
                 ))
             })?;
         let mut rows = Vec::new();
@@ -2395,10 +2400,29 @@ impl Runner {
                     // The run's last allowed step asked for more: it ends here, before
                     // OpenCode sends another request, with that step's calls (blocked
                     // before execution) sealed in this same commit.
-                    Some((
-                        cortexkit_role_llm_runner::run::states::MAX_STEPS.to_owned(),
-                        None,
-                    ))
+                    //
+                    // Claude Code's answer is stored as soon as it is written, and the
+                    // result of each call it made (which the module's gate refused unrun)
+                    // comes in a later row, so a pass of the session file can come between
+                    // the two. While such a result isn't stored and the host's turn isn't
+                    // over, the run's end waits: the stored result finishes the call, as
+                    // any call's result does, ahead of the end. Once the host reports the
+                    // turn over, which it does only after reading the session file once
+                    // more, or once the run has idled too long, the run ends anyway, and a
+                    // call still waiting finishes with it, as the gate recorded refusing it
+                    // (`subscribe::finish_calls_cut_at_step_limit`).
+                    let waiting = open_calls
+                        .get(&run.run_id)
+                        .is_some_and(|calls| !calls.is_empty());
+                    if waiting && !host_endings.contains_key(&run.run_id) && idle_stall_ms.is_none()
+                    {
+                        None
+                    } else {
+                        Some((
+                            cortexkit_role_llm_runner::run::states::MAX_STEPS.to_owned(),
+                            None,
+                        ))
+                    }
                 } else if cut_runs.contains(&run.run_id) {
                     Some(("completed".to_owned(), None))
                 } else {
@@ -2715,6 +2739,23 @@ impl Runner {
             || !events.is_empty()
             || store::session_parts::row_bytes(&session)
                 != store::session_parts::row_bytes(&*original);
+        // The runs ending at their step limit with a Claude Code call still waiting for its
+        // result, and what the host's gate recorded when it refused those calls.
+        let cut_at_limit: Vec<&str> = runs
+            .iter()
+            .filter(|run| {
+                changed_runs.contains(&run.run_id)
+                    && run.state == cortexkit_role_llm_runner::run::states::MAX_STEPS
+                    && open_calls.contains_key(&run.run_id)
+            })
+            .map(|run| run.run_id.as_str())
+            .collect();
+        let refusals = if cut_at_limit.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            self.host_for(&session)?
+                .step_limit_refusals(&session.key, &host.id)
+        };
         if changed {
             self.store.write(session_ref, |tx| {
                 if let Some(stored) = tx.session::<SessionRecord>()? {
@@ -2729,6 +2770,10 @@ impl Runner {
                 }
                 for run in runs.iter().filter(|r| changed_runs.contains(&r.run_id)) {
                     tx.put_run_state(&run.run_id, run)?;
+                }
+                // Each call such a run leaves waiting finishes ahead of the run's end.
+                for run in &cut_at_limit {
+                    super::subscribe::finish_calls_cut_at_step_limit(tx, run, &refusals)?;
                 }
                 for event in events {
                     tx.event(event);

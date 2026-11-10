@@ -88,6 +88,15 @@ pub struct RunLimitSupport {
     pub max_steps: bool,
 }
 
+/// What a host's own gate recorded when it refused a call of a run's last allowed step
+/// unrun (`stop_when.max_steps`): when it refused it, in Unix milliseconds, and the
+/// result content it answered the call with, which the model reads as the call's error.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StepLimitRefusal {
+    pub at_ms: u64,
+    pub content: Value,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostState {
     Idle,
@@ -272,6 +281,18 @@ pub trait Host: Send + Sync {
         _latest_user: Option<&str>,
     ) -> Option<TurnEnding> {
         None
+    }
+    /// The calls of the session's newest run that this host's own gate refused unrun
+    /// because the run's last allowed step made them (`stop_when.max_steps`), by call key,
+    /// as the gate recorded each refusal. A host whose stored messages hold a refused
+    /// call's result whenever its run ends at the limit records none. Kept in memory, it
+    /// must not block: the runner asks while it decides how the run ends.
+    fn step_limit_refusals(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+    ) -> std::collections::HashMap<String, StepLimitRefusal> {
+        std::collections::HashMap::new()
     }
     /// Bring the runner up to date with what the host stored for the session since its
     /// last look, before an operation reads or writes it: new messages, and messages a

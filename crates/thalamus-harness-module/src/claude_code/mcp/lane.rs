@@ -65,6 +65,9 @@ pub trait CallKeys: Send + Sync {
     }
     /// The call `key` names, which has no record yet, is about to run.
     fn dispatched(&self, _key: &str) {}
+    /// The gate refused the call `key` names unrun, answering it `content`, because the
+    /// run's last allowed step made it (`stop_when.max_steps`).
+    fn refused_at_step_limit(&self, _key: &str, _content: &Value) {}
 }
 
 /// The module's tool lane for the Claude Code sessions one server serves.
@@ -284,6 +287,10 @@ impl PlanTools for SessionLane {
                 .map_err(|_| "shim_unavailable")?;
             if let (Some(max), Some(step)) = (limits.max_steps, self.keys.step_of(&key)) {
                 if step >= max {
+                    let refusal = super::reply::refusal(
+                        crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT,
+                    );
+                    self.keys.refused_at_step_limit(&key, &refusal["content"]);
                     return Err(crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT);
                 }
             }

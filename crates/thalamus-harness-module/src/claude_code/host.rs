@@ -460,6 +460,10 @@ struct RunSteps {
     /// The step each of the run's responses that made a tool call is, by provider message
     /// id: numbered when its first call was seen, before any call of it can reach the gate.
     numbered: HashMap<String, u64>,
+    /// The calls of the run that the gate refused unrun because the run's last allowed step
+    /// made them, by call key, as it refused each: what finishes such a call when the run
+    /// ends with its result never stored ([`Host::step_limit_refusals`]).
+    refused: HashMap<String, crate::runner::host::StepLimitRefusal>,
     /// Whether the log already says the session's output cap lowered a thinking budget of
     /// this run's requests: it says so once per run.
     budget_lowered_logged: bool,
@@ -2842,6 +2846,19 @@ impl ClaudeCodeHost {
         )
     }
 
+    /// The call keys a launch of the process of the session the runner names `session_ref`
+    /// hands its tool lane ([`SessionKeys`]), for tests.
+    #[cfg(test)]
+    pub(crate) fn call_keys(&self, session_ref: &str) -> Arc<dyn super::mcp::CallKeys> {
+        let session = self
+            .by_reference(session_ref)
+            .expect("the session is hosted");
+        Arc::new(SessionKeys {
+            session: Arc::downgrade(&session),
+            host: self.me.clone(),
+        })
+    }
+
     /// What the session the runner names `session_ref` makes of its run's first model
     /// request, Claude Code having sent `sent`, while the host puts a plan change's tools
     /// on the session's process ([`Self::installed_tools`]).
@@ -3643,6 +3660,23 @@ impl super::mcp::CallKeys for SessionKeys {
         };
         await_answer(&self.host, &session, message);
     }
+
+    /// Kept with the run's steps, with the time the gate refused it.
+    fn refused_at_step_limit(&self, key: &str, content: &Value) {
+        let (Some(session), Some(host)) = (self.session.upgrade(), self.host.upgrade()) else {
+            return;
+        };
+        let refusal = crate::runner::host::StepLimitRefusal {
+            at_ms: host.now_ms(),
+            content: content.clone(),
+        };
+        session
+            .steps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .refused
+            .insert(key.to_owned(), refusal);
+    }
 }
 
 #[async_trait]
@@ -3812,6 +3846,25 @@ impl Host for ClaudeCodeHost {
     /// comes from Claude Code's own `result` line.
     fn reports_turn_endings(&self) -> bool {
         true
+    }
+
+    /// What the gate recorded refusing each call of the session's newest run at its step
+    /// limit, kept with the run's steps ([`RunSteps::refused`]).
+    fn step_limit_refusals(
+        &self,
+        key: &str,
+        session: &SessionId,
+    ) -> HashMap<String, crate::runner::host::StepLimitRefusal> {
+        self.matching(key, session)
+            .map(|found| {
+                found
+                    .steps
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .refused
+                    .clone()
+            })
+            .unwrap_or_default()
     }
 
     /// Version 1: the note Claude Code adds after a prompt's files, naming the copy of each

@@ -4,7 +4,7 @@
 //! the run `max_steps`, a text answer within the limit ends it `completed`, and a send
 //! joining a running run can't name another routing decision, service tier or account
 //! route.
-use super::live::played;
+use super::live::{at, follow, played};
 use super::*;
 use crate::claude_code::gateway::{
     GatewaySessions, MainRequest, RenderPlan, MAX_STEPS_REACHED, OUTPUT_CAP_CONTINUATION,
@@ -118,6 +118,191 @@ async fn a_request_past_the_runs_step_limit_is_held_and_its_run_ends_max_steps()
         !held_at_limit(&rig, &[&prompt, &answer, &result, &next]).await,
         "the next run's first request was held"
     );
+}
+
+/// Start a run of a session whose step limit is one, have the gateway see its only allowed
+/// response make call `toolu_<name>` and come whole, and have Claude Code write that
+/// answer (`msg_<name>`) and nothing more: the module takes the answer in, and so starts
+/// its call, before Claude Code writes the row holding the gate's refusal of the call.
+/// Return the rig, a subscription from the session's start, the run, and the call.
+async fn answered_alone(name: &str) -> (Rig, Subscription, Value, Value) {
+    let rig = played(&format!("cc-limits-{name}")).await;
+    let reference = rig.reference();
+    rig.runner.freeze_run_limits(&reference, None, Some(1));
+    let subscription = rig
+        .runner
+        .subscribe(&rig.binding, &json!({"from": "start"}))
+        .await
+        .unwrap();
+    let prompt = says("user", "one step please");
+    let run = started(&rig, &prompt, "one step please", &format!("{name}-1")).await;
+    let (mid, tool_use) = (format!("msg_{name}"), format!("toolu_{name}"));
+    let gateway = rig.host.as_ref() as &dyn GatewaySessions;
+    gateway.tool_use(&reference, &mid, &tool_use);
+    gateway.response_complete(&reference, &mid, 1);
+    let call = json!({"type": "tool_use", "id": tool_use, "name": "mcp__thalamus__echo",
+        "input": {"text": "hi"}});
+    let mut row: Value =
+        serde_json::from_str(&facts_row(&mid, json!([call]), 1, "tool_use", 10, 2)).unwrap();
+    row["requestRef"] = json!(format!("{name}-1"));
+    rig.append(&[row.to_string()]);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !rig.runner.holds_message(&reference, &mid).unwrap() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{mid} wasn't taken in"
+        );
+        rig.catch_up().await;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    (rig, subscription, run, call)
+}
+
+/// Whether `run` stays active over several passes of the session's file and observations
+/// of the session.
+async fn stays_active(rig: &Rig, run: &Value) -> bool {
+    let reference = rig.reference();
+    for _ in 0..10 {
+        rig.catch_up().await;
+        rig.runner.observe(&reference).await;
+        if rig.call("run.status", json!({"run_id": run})).await["state"] != "active" {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    true
+}
+
+/// The live events of call `tool_use` and of `run`'s end, as `seen` holds them: the call
+/// started once and finished once, `denied`, under its key, after its start and before the
+/// run's end, which is `max_steps` and last. Return the call's finish.
+fn finished_before_the_end(seen: &[Value], mid: &str, tool_use: &str) -> Value {
+    let of_call = |kind: &str| {
+        seen.iter()
+            .filter(|event| event["type"] == kind && event["tool_call_id"] == tool_use)
+            .count()
+    };
+    assert_eq!(of_call("tool_started"), 1, "{seen:#?}");
+    assert_eq!(of_call("tool_finished"), 1, "{seen:#?}");
+    let started = at(seen, "tool_started", Some(mid), Some(tool_use));
+    let finished = at(seen, "tool_finished", Some(mid), Some(tool_use));
+    assert_eq!(seen[finished]["outcome"], "denied", "{}", seen[finished]);
+    assert_eq!(
+        seen[finished]["call_key"],
+        format!("{mid}/{tool_use}"),
+        "{}",
+        seen[finished]
+    );
+    let ended = at(seen, "run_finished", None, None);
+    assert_eq!(seen[ended]["reason"], "max_steps", "{}", seen[ended]);
+    assert!(started < finished && finished < ended, "{seen:#?}");
+    let last = seen
+        .iter()
+        .rposition(|event| event["type"].is_string() && event["type"] != "display_reset")
+        .unwrap();
+    assert_eq!(last, ended, "an event followed the run's end: {seen:#?}");
+    seen[finished].clone()
+}
+
+/// A pass of the session file can take in the answer of a run's last allowed step before
+/// Claude Code writes the row holding the gate's refusal of the call the answer made. The
+/// run's end at its step limit waits for that row: once it is stored, the call finishes
+/// `denied` from it, with its time and the size of the refusal the model read, and then
+/// the run ends `max_steps`, last. The call starts once and finishes once, and reads
+/// `not_executed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_at_its_step_limit_ends_after_its_refused_calls_row_comes() {
+    use crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT;
+    let (rig, mut subscription, run, call) = answered_alone("late").await;
+    let reference = rig.reference();
+    // The session is observed while the refusal's row isn't written yet.
+    let waited = stays_active(&rig, &run).await;
+
+    // Claude Code writes the refusal's row and asks again: the request is held, and the
+    // turn stopped.
+    let answer = json!({"role": "assistant", "content": [call]});
+    let content = json!([{"type": "text", "text": NOT_EXECUTED_AT_STEP_LIMIT}]);
+    let result = json!({"role": "user", "content": [{"type": "tool_result",
+        "tool_use_id": "toolu_late", "is_error": true, "content": content}]});
+    rig.append(&[
+        json!({"type": "user", "timestamp": "2026-01-01T00:00:02.000Z", "message": result})
+            .to_string(),
+        request("late-2", Some("late-1"), 1, &[&answer, &result]),
+    ]);
+    let status = until_not(&rig, &run, "active").await;
+    assert_eq!(status["state"], "max_steps", "{status}");
+    let gateway = rig.host.as_ref() as &dyn GatewaySessions;
+    gateway.held(&reference, MAX_STEPS_REACHED).await;
+    rig.stdout(stopped());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    rig.catch_up().await;
+    let mut seen = Vec::new();
+    follow(&rig, &mut subscription, &mut seen).await;
+
+    let finished = finished_before_the_end(&seen, "msg_late", "toolu_late");
+    assert_eq!(
+        finished["output_bytes"],
+        serde_json::to_vec(&content).unwrap().len(),
+        "{finished}"
+    );
+    assert_eq!(finished["finished_at"], 1_767_225_602_000u64, "{finished}");
+    assert!(waited, "the run ended before its refused call's row came");
+    let page = rig.call("run.tool_calls", json!({"run_id": run})).await;
+    assert_eq!(page["calls"][0]["outcome"], "not_executed", "{page}");
+}
+
+/// A run at its step limit whose refused call's row never comes ends once Claude Code's
+/// turn is over, the session file read once more: the call finishes `denied` with it,
+/// ahead of its end, at the time the gate refused it and with the size of the refusal the
+/// gate answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_at_its_step_limit_ends_with_its_turn_when_its_refused_calls_row_never_comes() {
+    use crate::claude_code::mcp::CallKey;
+    let (rig, mut subscription, run, _) = answered_alone("never").await;
+    let reference = rig.reference();
+    // The gate refuses the call, which the run's last allowed step made.
+    let refused_at = 1_767_225_605_000;
+    rig.host.set_clock(Some(refused_at));
+    let lane = crate::claude_code::mcp::ModuleLane::new(rig.runner.clone(), rig._f.ledger.clone())
+        .session(
+            &reference,
+            "claude-session",
+            rig.host.clone(),
+            "plan",
+            rig.host.call_keys(&reference),
+        );
+    let refused: Result<CallKey, _> = lane.key("toolu_never").await;
+    assert_eq!(
+        refused.err(),
+        Some(crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT)
+    );
+    rig.host.set_clock(None);
+    assert!(
+        stays_active(&rig, &run).await,
+        "the run ended before its turn was over"
+    );
+
+    // The request after the step is held and the turn stopped, and Claude Code never
+    // writes the refusal's row.
+    let gateway = rig.host.as_ref() as &dyn GatewaySessions;
+    gateway.held(&reference, MAX_STEPS_REACHED).await;
+    rig.stdout(stopped());
+    let status = until_not(&rig, &run, "active").await;
+    assert_eq!(status["state"], "max_steps", "{status}");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    rig.catch_up().await;
+    let mut seen = Vec::new();
+    follow(&rig, &mut subscription, &mut seen).await;
+
+    let finished = finished_before_the_end(&seen, "msg_never", "toolu_never");
+    let answered = json!([{"type": "text",
+        "text": crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT}]);
+    assert_eq!(
+        finished["output_bytes"],
+        serde_json::to_vec(&answered).unwrap().len(),
+        "{finished}"
+    );
+    assert_eq!(finished["finished_at"], refused_at, "{finished}");
 }
 
 /// Whether the gateway holds a main-thread request sending `messages` at the run's output

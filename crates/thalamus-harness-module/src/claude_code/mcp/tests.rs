@@ -78,11 +78,13 @@ fn echo_tool() -> Value {
 /// Call keys as a test sets them: a `tool_use` id is keyed under the response `msg_test`
 /// unless the test gave it another key, or none; `stored` holds the keys whose results
 /// Claude Code stored, and `steps` the model step of the run each response is, by its id.
+/// `refused` takes each call the gate refused at the run's step limit, with its answer.
 #[derive(Default)]
 pub(super) struct Keys {
     pub(super) set: Mutex<HashMap<String, Result<String, Unkeyed>>>,
     pub(super) stored: Mutex<std::collections::BTreeSet<String>>,
     pub(super) steps: Mutex<HashMap<String, u64>>,
+    pub(super) refused: Mutex<Vec<(String, Value)>>,
 }
 
 #[async_trait::async_trait]
@@ -103,6 +105,13 @@ impl CallKeys for Keys {
     fn step_of(&self, key: &str) -> Option<u64> {
         let (message, _) = key.split_once('/')?;
         self.steps.lock().unwrap().get(message).copied()
+    }
+
+    fn refused_at_step_limit(&self, key: &str, content: &Value) {
+        self.refused
+            .lock()
+            .unwrap()
+            .push((key.to_owned(), content.clone()));
     }
 }
 

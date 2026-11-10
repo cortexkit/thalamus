@@ -66,7 +66,7 @@ impl Rig {
 }
 
 /// The typed event of each frame a subscription has sent so far, after `seen`.
-async fn follow(rig: &Rig, subscription: &mut Subscription, seen: &mut Vec<Value>) {
+pub(super) async fn follow(rig: &Rig, subscription: &mut Subscription, seen: &mut Vec<Value>) {
     for frame in rig.runner.poll_later(subscription).await.unwrap() {
         seen.push(frame["event"].clone());
     }
@@ -100,7 +100,7 @@ fn has(kind: &'static str, mid: &'static str) -> impl Fn(&[Value]) -> bool {
 
 /// Where the first event of `kind` for message `mid` (any message for `None`) is, by
 /// `tool_call_id` too when given.
-fn at(seen: &[Value], kind: &str, mid: Option<&str>, call: Option<&str>) -> usize {
+pub(super) fn at(seen: &[Value], kind: &str, mid: Option<&str>, call: Option<&str>) -> usize {
     seen.iter()
         .position(|event| {
             event["type"] == kind
