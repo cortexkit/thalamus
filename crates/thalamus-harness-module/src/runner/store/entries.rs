@@ -950,6 +950,7 @@ impl Tx<'_> {
 
     /// Allocate only from the catalog in the caller's session-serialized transaction.
     /// Duplicate MIDs refuse; retries must verify existing content before appending.
+    /// The messages are OpenCode 2 rows.
     #[cfg(test)]
     pub(crate) fn append_entries(
         &self,
@@ -958,7 +959,7 @@ impl Tx<'_> {
         source: SourceCheckpoint<'_>,
     ) -> rusqlite::Result<u64> {
         self.append_entries_as(
-            crate::compaction::SERIALIZER_PROFILE,
+            crate::compaction::OPENCODE2_SERIALIZER_PROFILE,
             lineage,
             inputs,
             source,
@@ -1159,9 +1160,7 @@ impl Tx<'_> {
     /// computed is logged and left out rather than refusing the entry: a descriptors
     /// read computes a missing record from the stored body once, the same way.
     /// `tag_rendered` is the entry's producing-run bit, which decides cleaning. The
-    /// message is described by its session's own codec, as intake describes it; a
-    /// session with no record is described as OpenCode 1, the only harness whose
-    /// entries were stored before records existed.
+    /// message is described by its session's own codec, as intake describes it.
     pub(crate) fn describe_entry(
         &self,
         lineage: &str,
@@ -1176,7 +1175,7 @@ impl Tx<'_> {
                 Ok(Some(harness)) => super::entry_codec::for_harness(&harness)
                     .map_err(|e| e.to_string())?
                     .describe(&message, tag_rendered),
-                Ok(None) => crate::runner::media::describe(&message, tag_rendered),
+                Ok(None) => Err("the session has no record to name its host".to_owned()),
                 Err(error) => Err(error.to_string()),
             });
         self.store_entry_description(lineage, ordinal, mid, described);

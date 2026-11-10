@@ -213,15 +213,6 @@ impl Tx<'_> {
         .transpose()
     }
 
-    pub(crate) fn cut_at_marker(&self, mid: &str) -> rusqlite::Result<Option<WindowCut>> {
-        let raw: Option<String> = self.tx.query_row("SELECT cut FROM harness_runner_window WHERE session_ref=?1 AND json_extract(cut,'$.mid')=?2 LIMIT 1", params![self.session_ref,mid], |row| row.get(0)).optional()?;
-        raw.map(|raw| {
-            serde_json::from_str(&raw)
-                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
-        })
-        .transpose()
-    }
-
     pub(crate) fn set_window_cut(
         &self,
         lineage: &str,
@@ -243,6 +234,7 @@ impl Tx<'_> {
     /// Ingest a batch in the caller's session transaction. Assignment acknowledgements
     /// include retries, even when a cut already discarded their content. No entry body
     /// is reread to recognize an id; the index remains authoritative after a cut.
+    #[cfg(test)]
     pub(crate) fn ingest_window(
         &self,
         session: &SessionRecord,

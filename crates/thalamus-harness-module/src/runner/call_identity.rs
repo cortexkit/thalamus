@@ -29,7 +29,7 @@ fn opencode2_tools(message: &Value) -> impl Iterator<Item = &Value> {
 /// Whether `message` is a Pi journal entry: an id and type at the top level, and the
 /// RFC 3339 `timestamp` Pi writes on every entry (an OpenCode 2 row has `time` instead).
 pub(crate) fn is_pi_entry(message: &Value) -> bool {
-    message.get("info").is_none() && message["type"].is_string() && message["timestamp"].is_string()
+    message["type"].is_string() && message["timestamp"].is_string()
 }
 
 /// A Pi assistant entry's tool calls (its `toolCall` content blocks), in the order the
@@ -274,14 +274,8 @@ impl CallKeys {
                 })
                 .collect();
         }
-        Ok(message["parts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|part| part["type"] == "tool")
-            .filter_map(|part| part["callID"].as_str().map(|id| (part, id)))
-            .map(|(part, id)| (id.to_owned(), key(part).map(|key| Keyed::own(key.into()))))
-            .collect())
+        // No other host's message keeps its calls in a form read here.
+        Ok(Vec::new())
     }
 }
 
@@ -306,17 +300,6 @@ pub(crate) fn dispatch_of(
         return tx.call_dispatch(call);
     }
     Ok(None)
-}
-
-/// Pending arguments are not prepared yet. Once OpenCode hands the durable part
-/// to execution, its id names that call independently of a reused model callID.
-pub(super) fn key(part: &Value) -> Option<&str> {
-    matches!(
-        part["state"]["status"].as_str(),
-        Some("running" | "completed" | "error")
-    )
-    .then(|| part["id"].as_str().filter(|key| !key.is_empty()))
-    .flatten()
 }
 
 pub(super) fn attribution_for_entry(
@@ -395,24 +378,8 @@ pub(super) fn attribution(
             })
             .collect();
     }
-    message["parts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|part| part["type"] == "tool")
-        .filter_map(|part| part["callID"].as_str().map(|id| (part, id)))
-        .map(|(part, id)| {
-            let mut call = ToolCallAttribution::new(id);
-            if let Some(key) = key(part) {
-                call.call_key = Some(key.into());
-                if let Some((module, _)) = tx.call_dispatch(key)? {
-                    call.dispatched_to = Some(module);
-                    call.indeterminate = part["state"]["status"] == "running";
-                }
-            }
-            Ok(call)
-        })
-        .collect()
+    // No other host's message keeps its calls in a form read here.
+    Ok(Vec::new())
 }
 
 pub(super) fn display(
@@ -459,24 +426,6 @@ pub(super) fn display(
         }
         return Ok(());
     }
-    let parts = message["parts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|part| part["type"] == "tool");
-    let shown = row.parts.iter_mut().filter_map(|part| match part {
-        cortexkit_role_llm_runner::display::DisplayPart::ToolCall(call) => Some(call),
-        _ => None,
-    });
-    for (part, call) in parts.zip(shown) {
-        call.call_key = key(part).map(str::to_owned);
-        call.schema_pin = call
-            .call_key
-            .as_deref()
-            .map(|key| tx.call_dispatch(key))
-            .transpose()?
-            .flatten()
-            .map(|(_, pin)| pin);
-    }
+    // No other host's message keeps its calls in a form read here.
     Ok(())
 }

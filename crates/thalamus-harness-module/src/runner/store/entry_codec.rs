@@ -1,7 +1,6 @@
 //! Harness-specific extraction at the ingest boundary. Stored rows, not codecs, serve
 //! ordinary reads; the decoded facts travel with each new entry through its writers.
 mod anthropic;
-mod opencode;
 pub(crate) mod opencode2;
 pub(crate) mod pi;
 
@@ -133,7 +132,6 @@ pub(crate) struct DecodedEntry<'a> {
 
 pub(crate) fn for_profile(profile: &str) -> rusqlite::Result<&'static dyn EntryCodec> {
     match profile {
-        crate::compaction::SERIALIZER_PROFILE => Ok(&opencode::OpenCode),
         crate::compaction::PI_SERIALIZER_PROFILE => Ok(&pi::Pi),
         crate::compaction::OPENCODE2_SERIALIZER_PROFILE => Ok(&opencode2::OpenCode2),
         crate::compaction::ANTHROPIC_SERIALIZER_PROFILE => Ok(&anthropic::Anthropic),

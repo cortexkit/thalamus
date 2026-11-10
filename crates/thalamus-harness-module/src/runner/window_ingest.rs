@@ -113,68 +113,16 @@ impl Runner {
                 .await?;
             return Ok(ack);
         }
-        // Live payloads use the same bounded chunk transport, but never acquire
-        // a transcript ordinal. Only a later finished message can enter history.
-        let (live, finished): (Vec<_>, Vec<_>) = std::mem::take(&mut batch.messages)
-            .into_iter()
-            .partition(|message| message.live);
-        batch.messages = finished;
-        for message in live {
-            if self
-                .store
-                .snapshot(session_ref, |tx| tx.source_retired(&message.mid))
-                .map_err(unreadable!())?
-            {
-                continue;
-            }
-            if message.message["info"]["id"] != message.mid
-                || message.message["info"]["role"] != "assistant"
-            {
-                return Err("invalid_message");
-            }
-            batch.steps.push(crate::bridge::shim_v4::Step {
-                live: Some(message.message),
-                ..Default::default()
-            });
-        }
-        for message in &mut batch.messages {
-            if !message.point_read
-                || self
-                    .store
-                    .snapshot(session_ref, |tx| tx.message_assignment(&message.mid))
-                    .map_err(unreadable!())?
-                    .is_some()
-            {
-                continue;
-            }
-            let host = session.host.as_ref().ok_or("host_missing")?;
-            let raw = self
-                .session_io(
-                    session_ref,
-                    guard,
-                    self.host_for(&session)
-                        .map_err(|_| "host_missing")?
-                        .message(&session.key, &host.id, &message.mid),
-                )
-                .await
-                .map_err(|_| "reopen")?
-                .map_err(|_| "final_message_unavailable")?
-                .ok_or("final_message_missing")?;
-            let value: Value = serde_json::from_str(raw.get()).map_err(|_| "invalid_message")?;
-            if (!value["info"]["time"]["completed"].is_number()
-                && !value["info"]["error"].is_object())
-                || value["parts"].as_array().into_iter().flatten().any(|part| {
-                    part["type"] == "tool"
-                        && !matches!(
-                            part["state"]["status"].as_str(),
-                            Some("completed" | "error")
-                        )
-                })
-            {
-                return Err("final_message_unfinished");
-            }
-            message.digest = store::transcript::digest(&value);
-            message.message = value;
+        // A message the host is still writing (`live`), or one the module would have to
+        // read back from the host itself (`point_read`), was only ever sent by OpenCode 1's
+        // plugin. No host sends either now: Pi's extension never sets them, and the
+        // OpenCode 2 driver and the Claude Code host build their batches without them.
+        if batch
+            .messages
+            .iter()
+            .any(|message| message.live || message.point_read)
+        {
+            return Err("invalid_message");
         }
         // A restart can replay a persisted landing before the queued carrier batch
         // reached the module. Recover that one named message, never the host list.
@@ -553,7 +501,7 @@ impl Runner {
         // with the live text the session's replies streamed, so a reader sees a reply's
         // words before the message finishes (`subscribe::record_stored_opencode2`). So do
         // Claude Code's, whose answers stream through the module's gateway
-        // (`subscribe::record_message`).
+        // (`subscribe::record_anthropic`).
         let claude_code = session.harness == crate::claude_code::HARNESS;
         let stored_order =
             (session.harness == crate::opencode2::HARNESS || claude_code).then(|| {
@@ -619,13 +567,6 @@ impl Runner {
                                 deliveries.get(&message.mid).map(String::as_str),
                             )?;
                         }
-                    }
-                }
-                // A live predecessor is a fence even when the same batch also
-                // carries a later finished user message.
-                for live in batch.steps.iter().filter_map(|step| step.live.as_ref()) {
-                    if let Some(mid) = live["info"]["id"].as_str() {
-                        tx.note_pending_native(mid, live)?;
                     }
                 }
                 for message in &batch.messages {
@@ -760,31 +701,6 @@ impl Runner {
                 for ((message, fresh), owner) in batch.messages.iter().zip(&fresh).zip(&owners) {
                     if *fresh {
                         super::call_records::results_stored(tx, codec, &message.message, now)?;
-                        if message.message["info"]["role"] == "assistant"
-                            && tx.output_ref_request(&message.mid)?.is_none()
-                        {
-                            let ordinal = tx.message_assignment(&message.mid)?.map(|a| a.ordinal);
-                            let mut preceding = None;
-                            for step in &batch.steps {
-                                if let Some(through) = step.included_through_mid.as_deref() {
-                                    if let Some(at) = tx
-                                        .message_assignment(through)?
-                                        .map(|a| a.ordinal)
-                                        .filter(|at| Some(*at) < ordinal)
-                                    {
-                                        if preceding
-                                            .as_ref()
-                                            .is_none_or(|(previous, _)| at > *previous)
-                                        {
-                                            preceding = Some((at, through));
-                                        }
-                                    }
-                                }
-                            }
-                            if preceding.is_some() {
-                                tx.capture_output_ref_request(&session)?;
-                            }
-                        }
                         super::output_refs::record(tx, &session, &message.message)?;
                         if session.harness == crate::opencode2::HARNESS {
                             super::subscribe::record_stored_opencode2(
@@ -793,10 +709,11 @@ impl Runner {
                                 owner.as_deref(),
                                 stored_order,
                             )?;
-                        } else {
+                        } else if claude_code {
                             // A Claude Code body names no id: its lifecycle is recorded
                             // under the id it is stored as, with the facts its rows gave.
-                            let entry = claude_code.then(|| super::subscribe::AnthropicEntry {
+                            // Pi's extension reports its own lifecycle as canonical frames.
+                            let entry = super::subscribe::AnthropicEntry {
                                 mid: &message.mid,
                                 owner: owner.as_deref(),
                                 order: stored_order,
@@ -805,13 +722,8 @@ impl Runner {
                                     .iter()
                                     .flat_map(|step| &step.step_facts)
                                     .find(|facts| facts.mid == message.mid),
-                            });
-                            super::subscribe::record_message(
-                                tx,
-                                &message.message,
-                                true,
-                                entry.as_ref(),
-                            )?;
+                            };
+                            super::subscribe::record_anthropic(tx, &message.message, &entry)?;
                         }
                     }
                 }
@@ -823,40 +735,6 @@ impl Runner {
                     .any(|step| step.included_through_mid.is_some())
                 {
                     tx.capture_output_ref_request(&session)?;
-                }
-                for live in batch.steps.iter().filter_map(|step| step.live.as_ref()) {
-                    let Some(mid) = live["info"]["id"].as_str() else {
-                        continue;
-                    };
-                    super::output_refs::record(tx, &session, live)?;
-                    tx.note_pending_native(mid, live)?;
-                    if tx.message_assignment(mid)?.is_some() {
-                        continue;
-                    }
-                    super::subscribe::record_message(tx, live, false, None)?;
-                    let owner = match live["info"]["parentID"].as_str() {
-                        Some(parent) => messages
-                            .get(parent)
-                            .cloned()
-                            .or(tx.mid_owner(parent)?.map(|(owner, _)| owner)),
-                        None => current.clone(),
-                    };
-                    let Some(owner) = owner else { continue };
-                    let Some(run) = tx.run_state::<super::RunRecord>(&owner)? else {
-                        continue;
-                    };
-                    if run.terminal() || run.calls_lineage_changed {
-                        continue;
-                    }
-                    for call in super::tool_calls::unfinished_calls(
-                        codec,
-                        live,
-                        tx.entry_catalog(&session.lineage)?.end,
-                        &session.registrations,
-                    ) {
-                        tx.put_live_call(&owner, mid, &call)?;
-                        closed_result |= tx.upsert_call(&owner, mid, &call)?;
-                    }
                 }
                 // A finished reply stored now is the session's newest: from here on its
                 // stored history says whether a tool result is still to be sent. Not so
@@ -989,15 +867,6 @@ impl Runner {
             })?;
         for message in &batch.messages {
             self.finish_display(session_ref, &message.mid, &message.message);
-        }
-        for live in batch.steps.iter().filter_map(|step| step.live.as_ref()) {
-            if !batch
-                .messages
-                .iter()
-                .any(|message| message.mid == live["info"]["id"])
-            {
-                self.restore_live_display(session_ref, live);
-            }
         }
         // The calls handed out before the rows were read belong to the steps the stored
         // reply ended. One handed out since belongs to a step the rows don't show yet,

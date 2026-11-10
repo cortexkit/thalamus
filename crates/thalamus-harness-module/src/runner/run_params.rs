@@ -16,13 +16,6 @@
 use super::read::Row;
 use super::*;
 
-/// The error text OpenCode 1's plugin put on a tool call it blocked before execution
-/// because the run reached its step limit. The runner contract requires such a call to
-/// be recorded as never executed, so a stored call carrying it is still read that way.
-/// OpenCode 2's plugin marks such a call with
-/// `opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT` instead.
-pub(super) const NOT_EXECUTED: &str = "THALAMUS_TOOL_NOT_EXECUTED";
-
 /// The run limits a single send asks for: an output-token cap and a maximum number of
 /// model steps. Absent fields mean the send asks for no such limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -426,8 +426,7 @@ impl Runner {
                 return Ok(None);
             };
             if !current.parked || current.ended_reason.is_some() {
-                self.finish_parked_recovery(reference, &mut current, guard)
-                    .await?;
+                self.finish_parked_recovery(reference, &mut current)?;
                 return Ok(Some(current));
             }
             if current.lineage_no != previous.lineage_no
@@ -455,8 +454,7 @@ impl Runner {
                 .ok_or_else(|| Refusal::transient("session vanished while its host resumed"))?
                 .0;
         }
-        self.finish_parked_recovery(reference, &mut session, guard)
-            .await?;
+        self.finish_parked_recovery(reference, &mut session)?;
         self.host_activity(reference);
         Ok(Some(session))
     }
@@ -499,8 +497,7 @@ impl Runner {
                 .ok_or_else(|| Refusal::transient("session vanished while its host resumed"))?
                 .0;
         }
-        self.finish_parked_recovery(reference, &mut session, guard)
-            .await?;
+        self.finish_parked_recovery(reference, &mut session)?;
         self.host_activity(reference);
         Ok(Some(session))
     }
@@ -562,14 +559,12 @@ impl Runner {
         Ok(())
     }
 
-    pub(super) async fn finish_parked_recovery(
+    pub(super) fn finish_parked_recovery(
         &self,
         reference: &str,
         session: &mut SessionRecord,
-        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<(), Error> {
         if session.parked_recovery && !session.parked && session.ended_reason.is_none() {
-            self.seal_cut(reference, session, guard).await?;
             *session = self
                 .store
                 .write(reference, |tx| tx.clear_parked_recovery())?

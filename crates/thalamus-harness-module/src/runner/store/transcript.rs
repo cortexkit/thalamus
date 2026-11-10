@@ -56,24 +56,6 @@ impl Tx<'_> {
         self.tx.query_row("SELECT native_position FROM harness_runner_entry_part WHERE session_ref=?1 AND lineage=?2 AND mid=?3 AND native_id=?4",params![self.session_ref,lineage,mid,id],|row|row.get(0)).optional()
     }
 
-    pub(crate) fn refresh_crash_positions(
-        &self,
-        rows: &[Box<serde_json::value::RawValue>],
-    ) -> rusqlite::Result<()> {
-        for raw in rows {
-            let value: Value = serde_json::from_str(raw.get())
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-            let Some(mid) = value["info"]["id"].as_str() else {
-                continue;
-            };
-            for (at, part) in value["parts"].as_array().into_iter().flatten().enumerate() {
-                if let Some(id) = part["id"].as_str() {
-                    self.tx.execute("UPDATE harness_runner_crash_edit SET native_position=CASE WHEN content_digest IS NULL OR content_digest=?5 THEN ?4 ELSE NULL END WHERE session_ref=?1 AND native_mid=?2 AND part_key=?3", params![self.session_ref,mid,id,at,digest(part)])?;
-                }
-            }
-        }
-        Ok(())
-    }
     pub(crate) fn last_run_ordinal(
         &self,
         lineage: &str,
@@ -172,7 +154,7 @@ impl Tx<'_> {
             } else {
                 codec.decode(&value)
             };
-            let mid = decoded.mid.ok_or_else(|| {
+            let mid = decoded.mid.filter(|mid| !mid.is_empty()).ok_or_else(|| {
                 refusal(EntryError::IdUnreadable {
                     position,
                     reason: "the host's entry codec reads no id from it",
@@ -290,8 +272,9 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// Append entries the runner itself writes after the lineage's existing entries,
-    /// without loading those entries. Returns the first new entry's ordinal.
+    /// Append entries after the lineage's existing entries, without loading those
+    /// entries. Returns the first new entry's ordinal.
+    #[cfg(test)]
     pub(crate) fn append_transcript(
         &self,
         session: &SessionRecord,
@@ -402,10 +385,9 @@ impl Tx<'_> {
     }
 }
 
-/// A stored host message as JSON, with the members every reader relies on: a Pi
-/// journal row's top-level id, or an OpenCode message's id, role and parts. A body that
-/// names no id of its own (`ids_from_index`: a Messages API message, whose id is the
-/// index's) needs only its role and content.
+/// A stored host message as JSON. A body that names no id of its own (`ids_from_index`: a
+/// Messages API message, whose id is the index's) needs its role and content; any other
+/// body's id is read by its session's entry codec, which refuses a body it finds none in.
 pub(crate) fn stored_entry(text: &str, ids_from_index: bool) -> Result<Value, &'static str> {
     let message: Value = serde_json::from_str(text).map_err(|_| "not_json")?;
     if ids_from_index {
@@ -415,22 +397,6 @@ pub(crate) fn stored_entry(text: &str, ids_from_index: bool) -> Result<Value, &'
         if !(message["content"].is_string() || message["content"].is_array()) {
             return Err("content_missing");
         }
-        return Ok(message);
-    }
-    if crate::compaction::pi::is_row(&message) {
-        if message["id"].as_str().is_none_or(str::is_empty) {
-            return Err("message_id_missing");
-        }
-        return Ok(message);
-    }
-    if message["info"]["id"].as_str().is_none_or(str::is_empty) {
-        return Err("message_id_missing");
-    }
-    if !message["info"]["role"].is_string() {
-        return Err("role_missing");
-    }
-    if !message["parts"].is_array() {
-        return Err("parts_missing");
     }
     Ok(message)
 }

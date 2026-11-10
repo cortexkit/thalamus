@@ -6,12 +6,12 @@
 //! run starts, run ends and new messages, each with its stream event in the same
 //! transaction. It runs after every mutating op, before every read, and from the
 //! watcher whenever a receipt changes or a second passes with work outstanding.
-use super::read::{outcome, parse_rows, Row};
+use super::read::outcome;
 use super::send::delivered_for;
 use super::*;
 use thalamus_harness::{
-    contract::{DeliveryId, DeliveryOrigin, LandedVia},
-    ledger::{LandedEvidence, NotSentReason, Receipt, ReceiptState, Timestamp},
+    contract::DeliveryId,
+    ledger::{NotSentReason, Receipt, ReceiptState, Timestamp},
 };
 
 const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
@@ -119,68 +119,6 @@ impl Drop for RecoveryPass<'_> {
     }
 }
 
-/// Whether `stored`, a file part of a user row in the host's history, is the file the
-/// runner sent as `sent` in that message. A host may re-encode an image before it stores
-/// the message (other bytes, perhaps another image type), so a sent image matches any
-/// image data URL in its place; every other file must be stored exactly as sent.
-fn file_part_matches(stored: &Value, sent: &Value, message_id: &str, native_id: &str) -> bool {
-    let ours = stored["type"] == "file"
-        && stored["messageID"] == message_id
-        && stored["sessionID"] == native_id;
-    let image = |value: &Value| {
-        value
-            .as_str()
-            .is_some_and(|mime| mime.starts_with("image/"))
-    };
-    if image(&sent["mime"]) && image(&stored["mime"]) {
-        return ours
-            && stored["url"]
-                .as_str()
-                .is_some_and(|url| url.starts_with("data:image/"));
-    }
-    ours && stored["mime"] == sent["mime"] && stored["url"] == sent["url"]
-}
-
-fn history_confirms(receipt: &Receipt, native_id: &str, rows: &[Row], files: &[Value]) -> bool {
-    let Some(ids) = &receipt.host_metadata else {
-        return false;
-    };
-    rows.iter().any(|row| {
-        if row.id != ids.message_id.0 || row.role != "user" {
-            return false;
-        }
-        let value: Value = serde_json::from_str(row.raw.get()).unwrap_or(Value::Null);
-        let Some(parts) = value["parts"]
-            .as_array()
-            .filter(|p| p.len() == 1 + files.len())
-        else {
-            return false;
-        };
-        if !parts
-            .iter()
-            .skip(1)
-            .zip(files)
-            .all(|(stored, file)| file_part_matches(stored, file, &ids.message_id.0, native_id))
-        {
-            return false;
-        }
-        let part = &parts[0];
-        value["info"]["sessionID"] == native_id
-            && part["id"] == ids.part_id
-            && part["messageID"] == ids.message_id.0
-            && part["sessionID"] == native_id
-            && part["type"] == "text"
-            && part["text"].as_str().map(str::as_bytes) == Some(receipt.request.text.as_bytes())
-            && part
-                .get("synthetic")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                == (receipt.request.origin == DeliveryOrigin::SystemNotice)
-            && (part.get("synthetic").is_none() || part["synthetic"].is_boolean())
-            && (part.get("ignored").is_none() || part["ignored"] == false)
-    })
-}
-
 impl Runner {
     /// Whether the module may read this session's messages from the host on its own.
     /// Ordinals follow OpenCode's order, but a point read names one message without the
@@ -223,10 +161,16 @@ impl Runner {
         Ok(())
     }
 
-    /// A send can beat the plugin's final-message batch after OpenCode goes idle.
-    /// Resolve only that bounded tail before classifying a new legacy steer; the
-    /// model hook and ordinary batch observations never perform this fallback.
-    pub(super) async fn refresh_ended_turn(
+    /// What a legacy steer is refused with while the run it would join is ending.
+    pub(super) const RUN_ENDING: &'static str =
+        "the run is ending: its host finished the turn and the run's end isn't recorded yet; retry";
+
+    /// Refuse a legacy steer, as transient, while the host has finished its turn (it
+    /// reports Idle) but the runner still holds the session's run active because the
+    /// run's end isn't recorded yet. A steer let through there would be handed in as
+    /// joining a turn that no longer exists. Retried a moment later, once the run's end
+    /// is recorded, the steer starts the next turn instead.
+    pub(super) async fn refuse_steer_while_run_ends(
         &self,
         session_ref: &str,
         guard: &mut Option<super::session_lock::SessionGuard>,
@@ -249,10 +193,7 @@ impl Runner {
         let Some(host) = &session.host else {
             return Ok(());
         };
-        // Noted before the host is read, with the session's lock released: a reply stored
-        // from what the reads find drops only the calls handed out before them.
-        let read_at = self.dispatch_mark();
-        if !matches!(
+        if matches!(
             self.session_io(
                 session_ref,
                 guard,
@@ -261,64 +202,7 @@ impl Runner {
             .await?,
             Ok((host::HostState::Idle, _))
         ) {
-            return Ok(());
-        }
-        let rows = self
-            .session_io(
-                session_ref,
-                guard,
-                self.host_for(&session)?.newest(&session.key, &host.id),
-            )
-            .await?
-            .map_err(|_| Refusal::transient("host final message unavailable"))?;
-        let mut messages = Vec::new();
-        for raw in rows {
-            let message: Value = serde_json::from_str(raw.get())
-                .map_err(|_| Refusal::transient("host final message unreadable"))?;
-            let Some(mid) = message["info"]["id"].as_str() else {
-                continue;
-            };
-            if message["info"]["role"] != "assistant"
-                || (!message["info"]["time"]["completed"].is_number()
-                    && !message["info"]["error"].is_object())
-            {
-                continue;
-            }
-            if self
-                .store
-                .snapshot(session_ref, |tx| tx.message_assignment(mid))?
-                .is_some()
-            {
-                continue;
-            }
-            messages.push(crate::bridge::shim_v4::Message {
-                mid: mid.into(),
-                digest: store::transcript::digest(&message),
-                edit: None,
-                message,
-                live: false,
-                point_read: false,
-                tags: vec![],
-                tag_rendered: None,
-            });
-        }
-        if !messages.is_empty() {
-            self.batch_locked(
-                session_ref,
-                crate::bridge::shim_v4::Batch {
-                    lineage: session.lineage,
-                    base: None,
-                    messages,
-                    steps: vec![],
-                    refusal: None,
-                    resync: None,
-                },
-                false,
-                guard,
-                read_at,
-            )
-            .await
-            .map_err(|_| Refusal::transient("host final message pending"))?;
+            return Err(Refusal::transient(Self::RUN_ENDING));
         }
         Ok(())
     }
@@ -414,151 +298,12 @@ impl Runner {
         self.observe(session_ref).await;
     }
 
-    /// Read only the named pending window, never a host history list. Native
-    /// creation times order these rows; the next model array remains untouched.
-    async fn drain_native_prefix(
-        &self,
-        session_ref: &str,
-        guard: &mut Option<super::session_lock::SessionGuard>,
-    ) -> Result<(), Error> {
-        use crate::bridge::shim_v4::{Batch, Message, Step};
-        let Some(session) = self
-            .store
-            .read(session_ref, |tx| tx.session::<SessionRecord>())?
-        else {
-            return Ok(());
-        };
-        let Some(host) = &session.host else {
-            return Ok(());
-        };
-        if !self.host_captured(session_ref, &session) {
-            return Ok(());
-        }
-        let (pending, has_input) = self.store.snapshot(session_ref, |tx| {
-            let mut pending = Vec::new();
-            for mid in tx.pending_call_mids()? {
-                if !tx.source_retired(&mid)? && tx.message_assignment(&mid)?.is_none() {
-                    pending.push(mid);
-                }
-            }
-            let state = tx.transport()?.1;
-            let has_input = pending
-                .iter()
-                .any(|mid| state["native_pending"][mid]["role"] == "user");
-            Ok((pending, has_input))
-        })?;
-        if pending.is_empty() {
-            return Ok(());
-        }
-        // Noted before the host is read, with the session's lock released: a reply stored
-        // from what the reads find drops only the calls handed out before them.
-        let read_at = self.dispatch_mark();
-        let host_state = self
-            .session_io(
-                session_ref,
-                guard,
-                self.host_for(&session)?.state(&session.key, &host.id),
-            )
-            .await?
-            .map(|(state, _)| state)
-            .unwrap_or(host::HostState::Unknown);
-        if !has_input && matches!(host_state, host::HostState::Busy | host::HostState::Unknown) {
-            return Ok(());
-        }
-        let mut finished = Vec::new();
-        let mut live = Vec::new();
-        for mid in pending {
-            let raw = self
-                .session_io(
-                    session_ref,
-                    guard,
-                    self.host_for(&session)?
-                        .message(&session.key, &host.id, &mid),
-                )
-                .await?
-                .map_err(|_| crate::Error::from("pending_native_read_unavailable"))?;
-            let Some(raw) = raw else {
-                // A live event may arrive before the host exposes the message.
-                // Keep the pending source while the host is busy or its state is
-                // unknown; absence proves removal only in a known non-busy state.
-                if matches!(host_state, host::HostState::Busy | host::HostState::Unknown) {
-                    continue;
-                }
-                self.store.write(session_ref, |tx| {
-                    tx.retire_sources(std::slice::from_ref(&mid))
-                })?;
-                self.finish_display(session_ref, &mid, &Value::Null);
-                continue;
-            };
-            let message: Value = serde_json::from_str(raw.get())?;
-            let settled = message["info"]["role"] != "assistant"
-                || message["info"]["time"]["completed"].is_number()
-                || message["info"]["error"].is_object();
-            self.store.write(session_ref, |tx| {
-                tx.defer_native_input(&mid, &message, settled)
-            })?;
-            if settled {
-                finished.push(Message {
-                    mid,
-                    digest: store::transcript::digest(&message),
-                    edit: None,
-                    message,
-                    tags: vec![],
-                    tag_rendered: None,
-                    live: false,
-                    point_read: false,
-                });
-            } else {
-                live.push(Step {
-                    live: Some(message),
-                    ..Default::default()
-                });
-            }
-        }
-        if finished.is_empty() {
-            return Ok(());
-        }
-        finished.sort_by(|a, b| {
-            (
-                a.message["info"]["time"]["created"].as_u64().unwrap_or(0),
-                &a.mid,
-            )
-                .cmp(&(
-                    b.message["info"]["time"]["created"].as_u64().unwrap_or(0),
-                    &b.mid,
-                ))
-        });
-        Box::pin(self.batch_locked(
-            session_ref,
-            Batch {
-                lineage: session.lineage,
-                base: None,
-                messages: finished,
-                steps: live,
-                refusal: None,
-                resync: None,
-            },
-            false,
-            guard,
-            read_at,
-        ))
-        .await
-        .map_err(crate::Error::from)?;
-        Ok(())
-    }
-
     /// Bring `session_ref`'s records up to date. Callers hold its lock.
     pub(super) async fn observe_locked(
         &self,
         session_ref: &str,
         guard: &mut Option<super::session_lock::SessionGuard>,
     ) {
-        if let Err(error) = self.drain_native_prefix(session_ref, guard).await {
-            if super::io_phase::stale(&error) {
-                return;
-            }
-            tracing::warn!(target:"runner", error=%error, "pending native prefix could not be drained");
-        }
         match self.observe_inner(session_ref, false, guard).await {
             Ok(_) => {
                 if let Ok(Some(error)) = self.store.read(session_ref, |tx| {
@@ -576,12 +321,6 @@ impl Runner {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .remove(session_ref);
-                if let Err(error) = self.drain_native_prefix(session_ref, guard).await {
-                    if super::io_phase::stale(&error) {
-                        return;
-                    }
-                    tracing::warn!(target:"runner", error=%error, "new native receipt could not be drained");
-                }
             }
             Err(error) => {
                 if super::io_phase::stale(&error) {
@@ -965,8 +704,6 @@ impl Runner {
         }
         self.store
             .write(session_ref, |tx| tx.put_session(&session, self.now()))?;
-        self.seal_cut(session_ref, &mut session, &mut _guard)
-            .await?;
         if session.parked_recovery {
             self.store
                 .write(session_ref, |tx| tx.clear_parked_recovery())?
@@ -1740,25 +1477,17 @@ impl Runner {
                         deadline
                     }
                 };
-                let mut evidence = None;
+                // A handed message the host never stored, once the host has ended, is a
+                // send that didn't happen. Whether the host stored it is asked only when
+                // the runner hasn't stored it, at most once per pass. No row the host
+                // stores is taken as proof that the send landed: only OpenCode 1's rows
+                // carried the ids that proof needed.
                 let mut absent = false;
                 if let Some(ids) = &receipt.host_metadata {
-                    // The stored copy, if the runner took the message in; its body is read
-                    // from the harness with no store connection held. A copy the harness
-                    // can't serve right now leaves the handoff unresolved for this pass:
-                    // the message was stored, so the host isn't asked whether it exists.
-                    let stored = self
-                        .store
-                        .entry_later(session_ref, false, |tx| {
-                            tx.entry_index_by_mid(&session.lineage, &ids.message_id.0)
-                        })
-                        .await
-                        .inspect_err(|error| tracing::warn!(target: "runner", session = %session_ref, mid = %ids.message_id.0, %error, "a handed message's stored copy can't be read from the harness; its handoff stays unresolved"));
-                    let unreadable = stored.is_err();
-                    evidence = stored.ok().flatten().map(|entry| {
-                        serde_json::value::RawValue::from_string(entry.raw).expect("stored JSON")
-                    });
-                    if evidence.is_none() && !point_read && !unreadable {
+                    let stored = self.store.snapshot(session_ref, |tx| {
+                        tx.entry_ordinal(&session.lineage, &ids.message_id.0)
+                    })?;
+                    if stored.is_none() && !point_read {
                         point_read = true;
                         if let Ok(row) = self
                             .session_io(
@@ -1773,36 +1502,10 @@ impl Runner {
                             .await?
                         {
                             absent = row.is_none();
-                            evidence = row;
                         }
                     }
                 }
-                let landed = evidence.is_some_and(|row| {
-                    self.store
-                        .delivery_files(&receipt.request.delivery_id.0)
-                        .ok()
-                        .is_some_and(|files| {
-                            history_confirms(
-                                &receipt,
-                                &host.native_id.0,
-                                &parse_rows(vec![row]),
-                                &files,
-                            )
-                        })
-                });
-                let resolved = if landed {
-                    Some(ReceiptState::Landed {
-                        via: LandedVia::Native,
-                        evidence: LandedEvidence::HostHistory {
-                            message_id: receipt
-                                .host_metadata
-                                .as_ref()
-                                .expect("confirmed metadata")
-                                .message_id
-                                .clone(),
-                        },
-                    })
-                } else if (state == host::HostState::Ended || recovering)
+                let resolved = if (state == host::HostState::Ended || recovering)
                     && absent
                     // A host that still holds the prompt to run later (OpenCode 2's inbox)
                     // withdraws it first, so a send recorded as not sent never runs after
@@ -1888,61 +1591,7 @@ impl Runner {
                 );
                 continue;
             }
-            // A handoff names its input, but a half-written row is not landing
-            // evidence. Recover at most one missing input by exact id per pass.
             let ordered_steer = send.ordered.is_some() && send.delivery == "steer";
-            if matches!(receipt.state, ReceiptState::Landed { .. }) && !point_read && !ordered_steer
-            {
-                if let Some(ids) = &receipt.host_metadata {
-                    if self
-                        .store
-                        .snapshot(session_ref, |tx| tx.message_assignment(&ids.message_id.0))?
-                        .is_none()
-                    {
-                        point_read = true;
-                        if let Ok(Some(raw)) = self
-                            .session_io(
-                                session_ref,
-                                guard,
-                                self.host_for(&session)?.message(
-                                    &session.key,
-                                    &host.id,
-                                    &ids.message_id.0,
-                                ),
-                            )
-                            .await?
-                        {
-                            if history_confirms(
-                                &receipt,
-                                &host.native_id.0,
-                                &parse_rows(vec![raw.clone()]),
-                                &self.store.delivery_files(&receipt.request.delivery_id.0)?,
-                            ) {
-                                let value: Value = serde_json::from_str(raw.get())?;
-                                let delivery=send.ordered.as_ref().and_then(|order| order.landed_as).map(|mode| serde_json::to_string(&cortexkit_role_llm_runner::delivery_order::EntryDelivery::new(mode)).expect("delivery JSON"));
-                                self.store.write(session_ref, |tx| {
-                                    // Native delivery proves a write, not that every
-                                    // earlier assistant in the model array is finished.
-                                    tx.defer_native_input(&ids.message_id.0, &value, true)?;
-                                    tx.bind_mid_owner(
-                                        &ids.message_id.0,
-                                        &send.run_id,
-                                        delivery.as_deref(),
-                                    )?;
-                                    let (_, mut state) = tx.transport()?;
-                                    state["lineage"] = json!(session.lineage);
-                                    state["last_user_mid"] = json!(ids.message_id.0);
-                                    state["last_user_run"] = json!(send.run_id);
-                                    state["last_native_user_mid"] = json!(ids.message_id.0);
-                                    state["native_unlimited"] = json!(false);
-                                    tx.put_transport(&state)?;
-                                    Ok(())
-                                })?;
-                            }
-                        }
-                    }
-                }
-            }
             if matches!(receipt.state, ReceiptState::Landed { .. }) && !ordered_steer {
                 let assigned = match &receipt.host_metadata {
                     Some(ids) => self.store.snapshot(session_ref, |tx| {
@@ -2043,12 +1692,6 @@ impl Runner {
         }
         // Run summaries are folded as batches append. Observation reads only each
         // open run's newest assistant and native user identity, not earlier bodies.
-        // A `submit_tool` session ends a run by the step that calls `submit_result`, which
-        // only the run's newest assistant body shows.
-        let submit_tool = super::structured::of_session(&session.frozen).filter(|request| {
-            request.mode == cortexkit_role_llm_runner::structured_output::Mode::SubmitTool
-        });
-        let mut submitted_bodies: BTreeMap<String, Value> = BTreeMap::new();
         // Each active run's newest reply is picked from the index here, and its body read
         // from the harness below, once the store's connection is released. Each body is
         // checked against the digest its index row took at intake, so it is the reply
@@ -2137,11 +1780,6 @@ impl Runner {
                     continue;
                 }
             };
-            if submit_tool.is_some() {
-                if let Ok(body) = serde_json::from_str::<Value>(&entry.raw) {
-                    submitted_bodies.insert(run_id.clone(), body);
-                }
-            }
             let mid = entry.mid;
             let mut parsed = super::read::parse_indexed(vec![(
                 mid.clone(),
@@ -2348,25 +1986,10 @@ impl Runner {
             .iter_mut()
             .filter(|r| r.lineage == session.lineage && r.state == "active")
         {
-            // The step that called `submit_result` has finished: the run completes here,
-            // before its next model step (which the plugin refuses), whatever else the
-            // run's limits say (llm-runner section 9.4).
-            let submitted = submit_tool.as_ref().and_then(|request| {
-                let body = submitted_bodies.get(&run.run_id)?;
-                body["info"]["time"]["completed"].as_u64()?;
-                let (value, skipped) = super::structured::submission(body)?;
-                Some(super::structured::result(
-                    request,
-                    super::structured::Produced::Submitted(&value),
-                    skipped,
-                ))
-            });
+            // No host offers `submit_result` (only OpenCode 1's plugin did, from the
+            // launch's `submit` definition), so no run ends by a counted submission here.
             let ended = if ceiling.is_some() {
                 Some(("context_ceiling".to_owned(), None))
-            } else if let Some(result) = submitted {
-                run.structured_output =
-                    Some(serde_json::to_value(result).expect("structured output is JSON"));
-                Some(("completed".to_owned(), None))
             } else if state == host::HostState::Ended {
                 Some((
                     if run.cancel_requested {

@@ -1697,6 +1697,32 @@ async fn real_pi_stop_all_ends_the_turn_and_stops_every_provider() {
 /// (llm-runner §9.7: a string `delivery` stands for its list,
 /// `delivery_order::legacy_equivalent`). Without it, a reader can't tell that the owner's
 /// urgent message (`yield: true`, sent as the string `steer`) was delivered as a steer.
+/// A legacy `steer` (no delivery order) that arrives after the host finished its turn but
+/// before the runner recorded the run's end would be handed in as joining a turn that no
+/// longer exists: it is refused as transient, naming the ending run, so the sender
+/// retries once the end is recorded. While the host's turn still runs, it joins it.
+#[tokio::test]
+async fn a_legacy_steer_waits_while_the_run_it_would_join_is_ending() {
+    let f = fixture();
+    started(&f).await;
+    let owner = owner();
+    let steer = |send_id: &str| {
+        f.call(
+            &owner,
+            "session.send",
+            json!({"prompt": "also this", "send_id": send_id, "delivery": "steer"}),
+        )
+    };
+    steer("while-running")
+        .await
+        .expect("a steer joins the turn the host is running");
+    // The host's turn ends; the runner hasn't observed it yet, so its run is active.
+    f.host.stop_turn(&f.host.only());
+    let refused = steer("while-ending").await.unwrap_err();
+    assert_eq!(refused.message, super::Runner::RUN_ENDING, "{refused:?}");
+    assert_eq!(refused, Refusal::transient(super::Runner::RUN_ENDING));
+}
+
 /// The first prompt, queued, starts its run: `idle_start`. A `steer` that joins the
 /// running turn: `steer`. A `steer` that finds the session idle starts a run:
 /// `idle_start`. An interrupt keeps its own name: `interrupt`.

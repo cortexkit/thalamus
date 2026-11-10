@@ -323,7 +323,8 @@ impl Tx<'_> {
             .iter()
             .map(|input| parse(input.raw))
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let codec = super::entry_codec::for_profile(crate::compaction::SERIALIZER_PROFILE)?;
+        let codec =
+            super::entry_codec::for_profile(crate::compaction::OPENCODE2_SERIALIZER_PROFILE)?;
         let decoded: Vec<_> = values.iter().map(|value| codec.decode(value)).collect();
         self.project_decoded_appended(lineage, start, inputs, &decoded.iter().collect::<Vec<_>>())
     }

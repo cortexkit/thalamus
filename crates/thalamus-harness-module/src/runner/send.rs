@@ -1869,8 +1869,9 @@ impl Runner {
                 tx.activate_setup_lifetime(&session.lineage)
             })?;
         }
-        // The host can finish between owner requests. Refresh its receipts and terminal
-        // rows before a legacy steer chooses whether to join or start another run.
+        // The host can finish between owner requests: a legacy steer is refused while the
+        // run it would join is ending (`refuse_steer_while_run_ends`), then the session is
+        // observed so the steer chooses between joining and starting a run on fresh state.
         // `base` is then the record as stored, which this send's own changes are written
         // onto: anything another operation committed while the send waited on the host
         // (a plan change's model selection, say) stays.
@@ -1883,7 +1884,7 @@ impl Runner {
                 // the send's retention.
                 let changes = RecordPatch::between(&read, &session);
                 if delivery == "steer" && ordered.is_none() {
-                    Box::pin(self.refresh_ended_turn(session_ref, guard)).await?;
+                    Box::pin(self.refuse_steer_while_run_ends(session_ref, guard)).await?;
                 }
                 self.observe_locked(session_ref, guard).await;
                 let base = Box::new(

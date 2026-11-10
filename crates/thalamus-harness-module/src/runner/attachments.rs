@@ -424,21 +424,9 @@ pub(super) fn has_media_refs(message: &Value) -> bool {
     fn items(value: &Value) -> &[Value] {
         value.as_array().map_or(&[], Vec::as_slice)
     }
-    message["parts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|part| {
-            (part["type"] == "file" && part["url"]["type"] == "media_ref")
-                || (part["type"] == "tool"
-                    && part["state"]["attachments"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|file| file["url"]["type"] == "media_ref"))
-        })
-        // An OpenCode 2 row keeps media in a user row's files and in tool result blocks.
-        || items(&message["files"]).iter().any(opencode2_ref)
+    // An OpenCode 2 row keeps media in a user row's files and in tool result blocks; it is
+    // the only host whose sessions declare `media_refs`.
+    items(&message["files"]).iter().any(opencode2_ref)
         || items(&message["content"]).iter().any(|item| {
             item["type"] == "tool" && items(&item["state"]["content"]).iter().any(opencode2_ref)
         })

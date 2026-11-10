@@ -331,16 +331,9 @@ impl Runner {
                 // An idle tool-result offer would defer fallback until the next
                 // owner's model step, racing that step's final response.
                 if has_active_run && !order.tool_result_passed && order.modes.first() == Some(&cortexkit_role_llm_runner::delivery_order::Mode::ToolResult) {
-                    let files = tx.delivery_files(&send.delivery_id)?;
-                    let file_message = if files.is_empty() { Value::Null } else {
-                        let native = session.host.as_ref().map_or("", |host| host.native_id.0.as_str());
-                        let raw = super::tool_result::entry(&send.send_id, native, &super::tool_result::entry_mid(&send.send_id), "", "", send.accepted_at, files);
-                        let mut message: Value = serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
-                        message["parts"].as_array_mut().ok_or(rusqlite::Error::InvalidQuery)?.retain(|part| part["type"] == "file");
-                        message
-                    };
-                    pending.insert(slot.clone(), json!({"id":order.proof_id,"slot":slot,"text":send.prompt,"fallback":order.modes.len()>1,
-                        "file_message":file_message}));
+                    // OpenCode 1's plugin also took the send's files as a message in its own
+                    // shape (`file_message`); no host reads that now.
+                    pending.insert(slot.clone(), json!({"id":order.proof_id,"slot":slot,"text":send.prompt,"fallback":order.modes.len()>1}));
                 }
             }
             let swap_masks: Vec<_> = steers.iter().filter(|steer| latest.get(steer["slot"].as_str().unwrap()).is_some_and(|id| steer["id"] != *id)).filter_map(|steer| steer["mid"].as_str().map(str::to_owned)).collect();
