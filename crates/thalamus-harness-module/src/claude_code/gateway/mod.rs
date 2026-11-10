@@ -36,6 +36,7 @@ mod forward;
 mod outbound;
 #[cfg(feature = "test-support")]
 mod pass_through;
+mod payer;
 mod render;
 mod request;
 mod scan;
@@ -803,7 +804,7 @@ async fn serve(
     #[cfg(feature = "test-support")]
     if state.pass_through {
         let response = pass_through::send(state, hosted, parts, path, outbound).await?;
-        return respond(state, hosted, response, request.offered);
+        return respond(state, hosted, response, request.offered, None);
     }
     let mut chosen =
         credential::choose(&*state.sessions, &state.vault, &hosted.session_ref, model).await?;
@@ -821,6 +822,15 @@ async fn serve(
             renewed = true;
             if let Ok(fresh) = state.vault.lease(&chosen.lease.account, true).await {
                 if fresh.record_version > chosen.lease.record_version {
+                    payer::answered(
+                        &state.sessions,
+                        hosted,
+                        &chosen,
+                        model,
+                        status,
+                        response.headers(),
+                    )
+                    .refused();
                     chosen.lease = fresh;
                     continue;
                 }
@@ -830,6 +840,14 @@ async fn serve(
     };
 
     let status = response.status();
+    let attempt = payer::answered(
+        &state.sessions,
+        hosted,
+        &chosen,
+        model,
+        status.as_u16(),
+        response.headers(),
+    );
     let now = std::time::SystemTime::now();
     let retry_after_secs = credential::retry_wait_secs(status.as_u16(), response.headers(), now);
     log_answer(hosted, &chosen, status, response.headers());
@@ -858,7 +876,7 @@ async fn serve(
             });
         }
     }
-    respond(state, hosted, response, request.offered)
+    respond(state, hosted, response, request.offered, Some(attempt))
 }
 
 /// The provider's `response` as Claude Code gets it: streamed through with the tool calls
@@ -869,6 +887,7 @@ fn respond(
     hosted: &HostedSession,
     response: Response<Incoming>,
     offered: std::collections::BTreeSet<String>,
+    attempt: Option<Arc<payer::Attempt>>,
 ) -> Result<Response<GatewayBody>, Refusal> {
     let status = response.status();
     let encoded = response
@@ -897,16 +916,25 @@ fn respond(
         status.as_u16(),
         &content_type,
         Arc::new(offered),
-        Box::new(move |outcome| sessions.response_finished(&session_ref, &outcome)),
+        payer::on_finish(
+            attempt.clone(),
+            Box::new(move |outcome| sessions.response_finished(&session_ref, &outcome)),
+        ),
     )
     .with_calls(Box::new(move |message, tool_use| {
         calls_to.tool_use(&calls_of, message, tool_use)
     }))
-    .with_completed(Box::new(move |message, blocks, usage| {
-        steps_to.response_complete(&steps_of, message, blocks);
-        steps_to.response_usage(&steps_of, message, usage);
-    }))
-    .with_live(Box::new(move |frame| live_to.live(&live_of, frame)));
+    .with_completed(payer::on_completed(
+        attempt.clone(),
+        Box::new(move |message, blocks, usage| {
+            steps_to.response_complete(&steps_of, message, blocks);
+            steps_to.response_usage(&steps_of, message, usage);
+        }),
+    ))
+    .with_live(payer::on_live(
+        attempt,
+        Box::new(move |frame| live_to.live(&live_of, frame)),
+    ));
     let mut answer = Response::new(UnsyncBoxBody::new(tee));
     *answer.status_mut() = status;
     *answer.headers_mut() = headers;

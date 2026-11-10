@@ -155,7 +155,11 @@ pub(super) fn notice(
 /// derivation the recorder shares, over the entry exactly as Pi stored it. `Err` names the
 /// stored member the derivation needed and the entry lacks; such a step gets no hint
 /// rather than one keyed some other way, which would never join its recorded row.
-fn harness_step_ref(harness: &str, row: &Value, mid: &str) -> Result<String, &'static str> {
+pub(super) fn harness_step_ref(
+    harness: &str,
+    row: &Value,
+    mid: &str,
+) -> Result<String, &'static str> {
     if harness != crate::pi_head::HARNESS {
         return Ok(mid.to_owned());
     }

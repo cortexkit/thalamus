@@ -72,6 +72,12 @@ impl Tx<'_> {
         if self.tx.changes() == 0 {
             return Ok(());
         }
+        // The step's payer row, matched once, the first time the step is stored. A payer
+        // fault never costs the step its record.
+        if let Err(error) = self.payer_on_step(step.mid, step.row) {
+            tracing::warn!(target: "payer", session = %self.session_ref, %error,
+                "a stored step could not be matched to its payer row");
+        }
         let mut usage = self
             .session_usage()?
             .unwrap_or_else(|| SessionUsage::new(step.run_id));

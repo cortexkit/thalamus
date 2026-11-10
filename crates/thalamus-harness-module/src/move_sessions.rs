@@ -220,6 +220,8 @@ pub(crate) const TABLES: &[(&str, Treatment)] = {
         ("harness_runner_tool_call", SessionRef),
         ("harness_runner_yielded_call", SessionRef),
         ("harness_runner_stop_all", SessionRef),
+        ("harness_runner_payer_report", SessionRef),
+        ("harness_runner_payer_awaiting", SessionRef),
         ("harness_runner_output_ref_set", SessionRef),
         ("harness_runner_output_ref_content", SessionRef),
         ("harness_runner_output_ref_request", SessionRef),
@@ -286,6 +288,10 @@ pub(crate) const TABLES: &[(&str, Treatment)] = {
             NotMoved("the old runner's own place in each provider's late-result feed"),
         ),
         ("harness_agent_swap", NotMoved("the agent-data move switch")),
+        (
+            "harness_runner_payer_outbox",
+            NotMoved("payer rows already decided, written to the payer store by attempt"),
+        ),
         ("harness_agent_move", NotMoved("agent-data moves, by cut")),
         ("harness_agent_reply", NotMoved("agent-data moves, by cut")),
         (

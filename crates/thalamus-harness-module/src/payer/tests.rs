@@ -1,0 +1,573 @@
+//! The payer store's own rules: the report's reading, the `usage_json` shape (pinned to
+//! astrocyte's `docs/thalamus-payer-records-contract.md` at
+//! 299eda7ed03b125e02cc6794bb8c89a6eb84fada), the matching decisions, the incarnation a
+//! restore rewrites, and deletion against Astrocyte's watermark.
+use super::matching::{self, Decision, End, Queued, RowCounts};
+use super::report::{self, kinds, Read, Report, Row};
+use super::*;
+use serde_json::json;
+
+fn read(value: Value) -> Report {
+    match Report::read(&value) {
+        Read::Billing(report) => *report,
+        other => panic!("not a billing report: {other:?}"),
+    }
+}
+
+fn with_usage(id: &str, usage: Value) -> Report {
+    let mut value = report::stand_in(id, "primary", "completed");
+    value["usage"] = usage;
+    read(value)
+}
+
+fn usage_of(report: &Report) -> Value {
+    serde_json::from_str(&report::usage_json(report)).unwrap()
+}
+
+#[test]
+fn a_billing_report_is_read_and_its_cache_facts_are_ignored() {
+    let mut value = report::stand_in("a1", "primary", "completed");
+    // Cache facts a later piece reads; this one accepts and ignores them.
+    value["cache_ttl_ms"] = json!(300_000);
+    value["warming"] = json!({"on": true});
+    value["cache_implicit"] = json!(false);
+    let report = read(value);
+    assert_eq!(report.attempt_id, "a1");
+    assert_eq!(report.credential_id, "cred-1");
+    assert_eq!(report.account_id.as_deref(), Some("acct-1"));
+    assert_eq!(report.attempt, 1);
+    assert_eq!(
+        report.charge_basis.as_deref(),
+        Some("subscription_included")
+    );
+    let row = Row::main(&report, "opencode", "ses_1", Some("msg_1".into()));
+    assert_eq!(row.auth_selection, "cred-1");
+    assert_eq!(row.account_ref.as_deref(), Some("acct-1"));
+    assert_eq!(row.request_kind, kinds::MAIN);
+    assert_eq!(
+        row.usage_json, None,
+        "a main row's usage is the transcript's"
+    );
+}
+
+#[test]
+fn other_reports_the_early_part_and_malformed_ones_are_told_apart() {
+    assert_eq!(
+        Report::read(&json!({"kind": "cache_touch"})),
+        Read::NotBilling
+    );
+    assert_eq!(
+        Report::read(&json!({"outcome": "served"})),
+        Read::NotBilling
+    );
+    let mut early = report::stand_in("a1", "primary", "completed");
+    early.as_object_mut().unwrap().remove("outcome");
+    early["cache_ttl_ms"] = json!(300_000);
+    assert_eq!(Report::read(&early), Read::Early);
+    let mut nameless = report::stand_in("a1", "primary", "completed");
+    nameless.as_object_mut().unwrap().remove("credential_id");
+    assert_eq!(Report::read(&nameless), Read::Malformed("credential_id"));
+    let mut basis = report::stand_in("a1", "primary", "completed");
+    basis["charge_basis"] = json!("free");
+    assert_eq!(
+        read(basis).charge_basis,
+        None,
+        "an unknown basis is unknown"
+    );
+}
+
+#[test]
+fn usage_maps_onto_the_bill_attempts_counts() {
+    let report = with_usage(
+        "a1",
+        json!({"input": 10, "output": 20, "cache_read": 30, "cache_write": 40}),
+    );
+    assert_eq!(
+        usage_of(&report),
+        json!({"usage": {"input_tokens": 10, "output_tokens": 20,
+            "cached_input_tokens": 30, "cache_write_tokens": 40}})
+    );
+    // A count the provider didn't report stays out; it never becomes 0.
+    let sparse = with_usage("a2", json!({"output": 5}));
+    assert_eq!(usage_of(&sparse), json!({"usage": {"output_tokens": 5}}));
+}
+
+#[test]
+fn the_cache_write_split_sums_to_its_total_or_is_left_out() {
+    let split = with_usage(
+        "a1",
+        json!({"input": 1, "cache_write_5m": 3, "cache_write_1h": 4}),
+    );
+    assert_eq!(
+        usage_of(&split),
+        json!({"usage": {"input_tokens": 1, "cache_write_tokens": 7},
+            "cache_write_5m_tokens": 3, "cache_write_1h_tokens": 4}),
+        "splits alone give the total"
+    );
+    let both = with_usage(
+        "a2",
+        json!({"cache_write": 7, "cache_write_5m": 3, "cache_write_1h": 4}),
+    );
+    assert_eq!(
+        usage_of(&both),
+        json!({"usage": {"cache_write_tokens": 7},
+            "cache_write_5m_tokens": 3, "cache_write_1h_tokens": 4})
+    );
+    let wrong = with_usage(
+        "a3",
+        json!({"cache_write": 9, "cache_write_5m": 3, "cache_write_1h": 4}),
+    );
+    assert_eq!(
+        usage_of(&wrong),
+        json!({"usage": {"cache_write_tokens": 9}}),
+        "a split that doesn't add up is left out, the total kept"
+    );
+}
+
+#[test]
+fn reasoning_goes_out_only_with_the_flag_the_report_states() {
+    let flagged = with_usage(
+        "a1",
+        json!({"output": 20, "reasoning": 0, "reasoning_included_in_output": true}),
+    );
+    assert_eq!(
+        usage_of(&flagged),
+        json!({"usage": {"output_tokens": 20, "reasoning_tokens": 0},
+            "reasoning_included_in_output": true}),
+        "a reported 0 still carries the flag"
+    );
+    let unflagged = with_usage("a2", json!({"output": 20, "reasoning": 6}));
+    assert_eq!(
+        usage_of(&unflagged),
+        json!({"usage": {"output_tokens": 20}}),
+        "reasoning without the flag is left out, never guessed"
+    );
+    let flag_alone = with_usage(
+        "a3",
+        json!({"output": 20, "reasoning_included_in_output": false}),
+    );
+    assert_eq!(
+        usage_of(&flag_alone),
+        json!({"usage": {"output_tokens": 20}}),
+        "the flag goes only beside reasoning"
+    );
+}
+
+#[test]
+fn a_fallback_lists_each_model_in_the_providers_order() {
+    let mut value = report::stand_in("a1", "generate", "completed");
+    value["usage_by_model"] = json!([
+        {"model_used": "gpt-5.5", "usage": {"input": 5, "output": 0, "reasoning": 2,
+            "reasoning_included_in_output": true}},
+        {"model_used": "gpt-5.4", "usage": {"input": 5, "output": 9,
+            "cache_write_5m": 1, "cache_write_1h": 2}},
+    ]);
+    let report = read(value);
+    assert_eq!(
+        usage_of(&report),
+        json!({"usage_by_model": [
+            {"model_used": "gpt-5.5", "usage": {"input_tokens": 5, "output_tokens": 0,
+                "reasoning_tokens": 2}},
+            {"model_used": "gpt-5.4", "usage": {"input_tokens": 5, "output_tokens": 9,
+                "cache_write_tokens": 3}, "cache_write_5m_tokens": 1, "cache_write_1h_tokens": 2},
+        ], "reasoning_included_in_output": true})
+    );
+    // Matched against a row, a fallback counts as the sum of its models.
+    let total = report.total().unwrap();
+    assert_eq!(
+        (total.input, total.output, total.cache_write),
+        (Some(10), Some(9), Some(3))
+    );
+}
+
+#[test]
+fn a_row_less_request_without_counts_is_a_failed_call_of_unknown_usage() {
+    let mut value = report::stand_in("a1", "keep_warm", "failed");
+    value["status"] = json!(429);
+    let report = read(value);
+    let row = Row::row_less(&report, "opencode", "ses_1", kinds::KEEP_WARM);
+    assert_eq!(row.request_kind, kinds::FAILED_BEFORE_ROW);
+    assert_eq!(row.usage_json.as_deref(), Some(r#"{"usage":{}}"#));
+    assert_eq!(row.step_ref, None);
+    let counted = with_usage("a2", json!({"input": 3}));
+    let row = Row::row_less(&counted, "opencode", "ses_1", kinds::TITLE);
+    assert_eq!(row.request_kind, kinds::TITLE);
+    assert_eq!(
+        row.usage_json.as_deref(),
+        Some(r#"{"usage":{"input_tokens":3}}"#)
+    );
+}
+
+#[test]
+fn each_plugin_kind_has_its_row_kind() {
+    let kind = |name: &str| read(report::stand_in("a", name, "completed")).class();
+    assert_eq!(kind("primary"), Some(report::Class::Primary));
+    assert_eq!(kind("title"), Some(report::Class::RowLess(kinds::TITLE)));
+    assert_eq!(
+        kind("compaction"),
+        Some(report::Class::RowLess(kinds::COMPACTION_HOOK))
+    );
+    assert_eq!(
+        kind("generate"),
+        Some(report::Class::RowLess(kinds::GENERATE))
+    );
+    assert_eq!(
+        kind("keep_warm"),
+        Some(report::Class::RowLess(kinds::KEEP_WARM))
+    );
+    assert_eq!(kind("prime"), Some(report::Class::RowLess(kinds::PRIME)));
+    assert_eq!(kind("summary"), None);
+}
+
+fn queued(group: i64, arrival: i64, report: Report) -> Queued {
+    Queued {
+        arrival,
+        group,
+        received_at_ms: 0,
+        harness: "opencode".into(),
+        session: "ses_1".into(),
+        report,
+    }
+}
+
+fn counts(input: u64, output: u64) -> RowCounts {
+    RowCounts {
+        input,
+        output,
+        ..RowCounts::default()
+    }
+}
+
+#[test]
+fn a_row_takes_the_oldest_group_that_agrees_on_every_count_it_gives() {
+    let groups = matching::groups(vec![
+        queued(2, 2, with_usage("b", json!({"input": 7, "output": 8}))),
+        queued(1, 1, with_usage("a", json!({"input": 5, "output": 6}))),
+    ]);
+    assert_eq!(groups[0][0].report.attempt_id, "a", "oldest group first");
+    assert_eq!(
+        matching::on_row(&groups, &counts(5, 6)),
+        Decision::Matched {
+            group: 1,
+            leftovers: vec![]
+        }
+    );
+    assert_eq!(
+        matching::on_row(&groups, &counts(7, 8)),
+        Decision::Matched {
+            group: 2,
+            leftovers: vec![1]
+        },
+        "a group older than the row's is a leftover"
+    );
+    assert_eq!(
+        matching::on_row(&groups, &counts(5, 9)),
+        Decision::Mismatch { group: 1 },
+        "no agreeing group: the oldest goes out unmatched"
+    );
+}
+
+#[test]
+fn a_zero_count_row_matches_only_a_lone_group() {
+    let one = matching::groups(vec![queued(1, 1, with_usage("a", json!({"input": 5})))]);
+    assert_eq!(
+        matching::on_row(&one, &RowCounts::default()),
+        Decision::Matched {
+            group: 1,
+            leftovers: vec![]
+        }
+    );
+    let two = matching::groups(vec![
+        queued(1, 1, with_usage("a", json!({"input": 5}))),
+        queued(2, 2, with_usage("b", json!({"input": 6}))),
+    ]);
+    assert_eq!(
+        matching::on_row(&two, &RowCounts::default()),
+        Decision::Nothing
+    );
+    assert_eq!(matching::on_row(&[], &counts(1, 1)), Decision::Nothing);
+}
+
+#[test]
+fn an_unmatched_final_carries_no_usage_and_earlier_attempts_are_resends() {
+    let group = vec![
+        queued(1, 1, with_usage("first", json!({"input": 5, "output": 1}))),
+        queued(1, 2, with_usage("second", json!({"input": 5, "output": 6}))),
+    ];
+    let rows = matching::group_rows(&group, 1, End::Unmatched);
+    assert_eq!(rows[0].request_kind, kinds::RESEND_FIRST_ATTEMPT);
+    assert!(rows[0].usage_json.is_some());
+    assert_eq!(rows[1].request_kind, kinds::MAIN);
+    assert_eq!(
+        (rows[1].step_ref.as_deref(), rows[1].usage_json.as_deref()),
+        (None, None)
+    );
+    let matched = matching::group_rows(&group, 1, End::Matched("msg_9"));
+    assert_eq!(matched[1].step_ref.as_deref(), Some("msg_9"));
+}
+
+#[test]
+fn a_leftover_is_main_only_when_it_completed() {
+    let completed = vec![queued(1, 1, with_usage("a", json!({"input": 5})))];
+    let rows = matching::group_rows(&completed, 0, End::Leftover);
+    assert_eq!(
+        (rows[0].request_kind.as_str(), rows[0].step_ref.as_deref()),
+        (kinds::MAIN, None)
+    );
+    let mut aborted = report::stand_in("b", "primary", "aborted");
+    aborted["usage"] = json!({"input": 5});
+    let rows = matching::group_rows(&[queued(1, 1, read(aborted))], 0, End::Leftover);
+    assert_eq!(rows[0].request_kind, kinds::FAILED_BEFORE_ROW);
+    assert_eq!(
+        rows[0].usage_json.as_deref(),
+        Some(r#"{"usage":{"input_tokens":5}}"#)
+    );
+}
+
+fn payer_in(dir: &std::path::Path) -> (Arc<SqliteStore>, Arc<HighWater>) {
+    store::open(&store::path(dir)).unwrap()
+}
+
+fn row(id: &str, session: &str) -> Row {
+    Row::main(
+        &read(report::stand_in(id, "primary", "completed")),
+        "opencode",
+        session,
+        Some(format!("msg_{id}")),
+    )
+}
+
+/// The contract's tables exist exactly as it states them, and the store is created with
+/// its schema version and an incarnation.
+#[test]
+fn the_store_is_created_with_the_contracts_tables_and_an_incarnation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, high_water) = payer_in(dir.path());
+    let incarnation = store::incarnation(&db).unwrap();
+    assert_eq!(incarnation.len(), 32);
+    let version: String = db
+        .with_read(|c| {
+            c.query_row(
+                "SELECT value FROM payer_meta WHERE key='schema_version'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(version, "1");
+    assert_eq!(
+        store::insert(&db, &high_water, &[row("a", "ses_1"), row("a", "ses_1")], 7).unwrap(),
+        1,
+        "a row is never written twice"
+    );
+    let stored: (i64, String, Option<String>, i64) = db
+        .with_read(|c| {
+            c.query_row(
+                "SELECT seq, request_kind, step_ref, recorded_at_ms FROM payer_record",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(stored, (1, "main".into(), Some("msg_a".into()), 7));
+    high_water.close().unwrap();
+    drop((db, high_water));
+    let (db, _high_water) = payer_in(dir.path());
+    assert_eq!(
+        store::incarnation(&db).unwrap(),
+        incarnation,
+        "a clean reopen keeps the incarnation"
+    );
+}
+
+/// A restore of an older copy of the payer store gives it a new incarnation, so
+/// Astrocyte reads it again from the lowest `seq`, and numbers past the rows the copy
+/// lost.
+#[test]
+fn a_restored_older_copy_gets_a_new_incarnation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store::path(dir.path());
+    let copy = dir.path().join("copy.db");
+    let first = {
+        let (db, high_water) = payer_in(dir.path());
+        store::insert(&db, &high_water, &[row("a", "ses_1")], 1).unwrap();
+        high_water.close().unwrap();
+        let source = rusqlite::Connection::open(&path).unwrap();
+        let mut target = rusqlite::Connection::open(&copy).unwrap();
+        rusqlite::backup::Backup::new(&source, &mut target)
+            .unwrap()
+            .run_to_completion(i32::MAX, std::time::Duration::ZERO, None)
+            .unwrap();
+        store::incarnation(&db).unwrap()
+    };
+    {
+        let (db, high_water) = payer_in(dir.path());
+        let rows: Vec<Row> = (0..5).map(|n| row(&format!("b{n}"), "ses_1")).collect();
+        store::insert(&db, &high_water, &rows, 2).unwrap();
+        high_water.close().unwrap();
+    }
+    // Put the older copy back in place, as a restore does.
+    for leftover in ["payer.db-wal", "payer.db-shm"] {
+        let _ = std::fs::remove_file(path.with_file_name(leftover));
+    }
+    std::fs::write(&path, std::fs::read(&copy).unwrap()).unwrap();
+    let (db, high_water) = payer_in(dir.path());
+    assert!(high_water.report().scrubbed, "{:?}", high_water.report());
+    let restored = store::incarnation(&db).unwrap();
+    assert_ne!(restored, first, "the restored copy has a new incarnation");
+    store::insert(&db, &high_water, &[row("c", "ses_1")], 3).unwrap();
+    let seq: i64 = db
+        .with_read(|c| {
+            c.query_row(
+                "SELECT seq FROM payer_record WHERE attempt_id='c'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    assert!(
+        seq > 6,
+        "the next row's number is past every number handed out: {seq}"
+    );
+}
+
+fn count(db: &SqliteStore, table: &str) -> i64 {
+    db.with_read(|c| c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)))
+        .unwrap()
+}
+
+/// A finished session's rows go once Astrocyte's watermark is at least their write time
+/// plus the grace period, and its declaration with its last row; a live session's rows
+/// stay whatever the watermark.
+#[test]
+fn rows_of_done_sessions_go_only_once_the_watermark_passes_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, high_water) = payer_in(dir.path());
+    store::declare(&db, "opencode", "ses_done", Some("astrocyte-test"), 500).unwrap();
+    store::declare(&db, "opencode", "ses_live", None, 500).unwrap();
+    store::insert(&db, &high_water, &[row("a", "ses_done")], 1_000).unwrap();
+    store::insert(&db, &high_water, &[row("b", "ses_done")], 2_000).unwrap();
+    store::insert(&db, &high_water, &[row("c", "ses_live")], 1_000).unwrap();
+    let done = vec![("opencode".to_owned(), "ses_done".to_owned())];
+    assert_eq!(store::delete_read(&db, &done, 1_000 + 59_999).unwrap(), 0);
+    assert_eq!(count(&db, "payer_record"), 3);
+    assert_eq!(store::delete_read(&db, &done, 1_000 + 60_000).unwrap(), 1);
+    assert_eq!(count(&db, "payer_record"), 2);
+    assert_eq!(
+        count(&db, "payer_session"),
+        2,
+        "the declaration stays while a row does"
+    );
+    assert_eq!(store::delete_read(&db, &done, u64::MAX / 2).unwrap(), 1);
+    assert_eq!(
+        count(&db, "payer_record"),
+        1,
+        "the live session's row stays"
+    );
+    assert_eq!(
+        count(&db, "payer_session"),
+        1,
+        "the finished session's declaration goes with its last row"
+    );
+}
+
+/// Astrocyte answering `watermark.get` with whatever `answer` holds.
+struct Astrocyte {
+    answer: std::sync::Mutex<Value>,
+}
+
+#[async_trait::async_trait]
+impl crate::compaction::client::Transport for Astrocyte {
+    async fn request(
+        &self,
+        _body: Vec<u8>,
+        _budget: Duration,
+    ) -> Result<Vec<u8>, crate::compaction::client::Error> {
+        Ok(serde_json::to_vec(&json!({"result": *self.answer.lock().unwrap()})).unwrap())
+    }
+}
+
+/// The sweep deletes only sessions the runner says are done (or no longer records), and
+/// only past the watermark Astrocyte answers.
+#[tokio::test]
+async fn the_sweep_asks_astrocyte_and_keeps_live_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, high_water) = payer_in(dir.path());
+    let astrocyte = Arc::new(Astrocyte {
+        answer: std::sync::Mutex::new(json!({"watermark_ms": null})),
+    });
+    let payer = Payer::with(
+        db.clone(),
+        high_water,
+        Some(astrocyte.clone()),
+        Box::new(|| 0),
+        Settings::default().declare,
+    );
+    let live = json!({"harness": "opencode2", "host": {"native_id": "ses_live"},
+        "owner": {"principal": "direct"}});
+    let mut ended = json!({"harness": "opencode2", "host": {"native_id": "ses_done"},
+        "owner": {"principal": "direct"}});
+    payer.observe("live", &live);
+    payer.observe("done", &ended);
+    ended["ended_reason"] = json!("deleted");
+    payer.observe("done", &ended);
+    payer
+        .insert(&[
+            row("a", "ses_live"),
+            row("b", "ses_done"),
+            row("c", "ses_gone"),
+        ])
+        .unwrap();
+    assert_eq!(
+        payer.sweep().await.unwrap(),
+        0,
+        "no watermark, nothing goes"
+    );
+    *astrocyte.answer.lock().unwrap() = json!({"watermark_ms": 60_000});
+    payer.forget_watermark().await;
+    assert_eq!(payer.sweep().await.unwrap(), 2);
+    let left: Vec<String> = db
+        .with_read(|c| {
+            c.prepare("SELECT session FROM payer_record")?
+                .query_map([], |r| r.get(0))?
+                .collect()
+        })
+        .unwrap();
+    assert_eq!(left, ["ses_live"]);
+}
+
+/// `payer.declare` in the module's configuration: Claude Code alone by default (a missing
+/// file, section or member), exactly the feed names listed otherwise, and a name that
+/// isn't a feed name or a field this build doesn't know refused by name.
+#[test]
+fn the_declared_hosts_come_from_the_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let read = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        Settings::read_file(&path).map(|settings| settings.declare.into_iter().collect::<Vec<_>>())
+    };
+    assert_eq!(
+        Settings::read_file(&dir.path().join("missing.json"))
+            .unwrap()
+            .declare
+            .into_iter()
+            .collect::<Vec<_>>(),
+        ["claude-code"]
+    );
+    assert_eq!(read(r#"{"pi": {}}"#).unwrap(), ["claude-code"]);
+    assert_eq!(read(r#"{"payer": {}}"#).unwrap(), ["claude-code"]);
+    assert_eq!(
+        read(r#"{"payer": {"declare": ["claude-code", "opencode", "pi"]}}"#).unwrap(),
+        ["claude-code", "opencode", "pi"]
+    );
+    assert_eq!(
+        read(r#"{"payer": {"declare": []}}"#).unwrap(),
+        Vec::<&str>::new(),
+        "an empty list declares nothing"
+    );
+    let wrong = read(r#"{"payer": {"declare": ["opencode2"]}}"#).unwrap_err();
+    assert!(wrong.to_string().contains("\"opencode2\""), "{wrong}");
+    let unknown = read(r#"{"payer": {"declared": ["pi"]}}"#).unwrap_err();
+    assert!(unknown.to_string().contains("declared"), "{unknown}");
+}

@@ -37,6 +37,8 @@ pub(crate) mod media;
 pub(crate) mod media_backfill;
 pub(crate) mod model_digest;
 pub(crate) mod output_refs;
+// Payer records waiting for their row or for the payer store (`crate::payer`).
+pub(crate) mod payer_queue;
 pub(crate) mod projections;
 pub(crate) mod records;
 
@@ -262,6 +264,8 @@ const LINE_CHANGED_FROM: &str = "SELECT MIN(ordinal) FROM (
 pub(crate) struct Store {
     db: Arc<SqliteStore>,
     pub(crate) routing: Arc<std::sync::RwLock<Option<Arc<crate::routing::Relay>>>>,
+    /// The payer store, once the module opened it (`Runner::enable_payer`).
+    pub(crate) payer: Arc<std::sync::RwLock<Option<Arc<crate::payer::Payer>>>>,
     pub(super) step_publisher:
         Arc<std::sync::RwLock<Option<Arc<crate::session_events::Publisher>>>>,
     high_water: Option<Arc<thalamus_high_water::HighWater>>,
@@ -299,6 +303,9 @@ pub(crate) struct Tx<'a> {
     /// signals the session's watchers after the commit even when no event was appended,
     /// so a waiting window watch can publish the tool gate's denial without delay.
     lifetime_changed: std::cell::Cell<bool>,
+    /// The payer store, on a write the store opened while it is open: a session record
+    /// written declares its session there, and a stored step is matched to its payer row.
+    payer: Option<&'a crate::payer::Payer>,
 }
 
 pub(crate) struct Admission {
@@ -344,6 +351,7 @@ impl<'a> Tx<'a> {
             lifetime_changed: Default::default(),
             content: None,
             fresh: Default::default(),
+            payer: None,
         }
     }
 }
@@ -527,6 +535,11 @@ impl Tx<'_> {
              ON CONFLICT(session_ref) DO UPDATE SET record=excluded.record, updated_at=excluded.updated_at",
             params![self.session_ref, encode(&next)?, now as i64],
         )?;
+        // The payer store learns of the session in the write that records it with its host
+        // session, so its declaration is written before any request of it goes out.
+        if let Some(payer) = self.payer {
+            payer.observe(self.session_ref, &next);
+        }
         Ok(())
     }
     /// The lowest ordinal whose entry differs between the session's line `old` and line
@@ -974,6 +987,7 @@ impl Store {
                     lifetime_changed: Default::default(),
                     content: Some(&content),
                     fresh: Default::default(),
+                    payer: None,
                 }
                 .rebuild_projections(&lineage, count)
             })?;
@@ -1007,12 +1021,14 @@ impl Store {
         handed_back_calls::enable(&store)?;
         stop_all_replies::enable(&store)?;
         forks::enable(&store)?;
+        payer_queue::enable(&store)?;
         let opened = Self {
             db: store,
             content,
             high_water: None,
             signals: Arc::default(),
             routing: Arc::default(),
+            payer: Arc::default(),
             step_publisher: Arc::default(),
             event_reads: Arc::default(),
             #[cfg(test)]
@@ -1105,6 +1121,7 @@ impl Store {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
+        let payer = self.payer.read().unwrap_or_else(|p| p.into_inner()).clone();
         let changed = std::cell::RefCell::new(None);
         let (value, appended, finished, hints, turns) = self
             .db
@@ -1121,6 +1138,7 @@ impl Store {
                     lifetime_changed: Default::default(),
                     content: Some(&self.content),
                     fresh: Default::default(),
+                    payer: payer.as_deref(),
                 };
                 let value = served_change(&changed, f(&mut handle))?;
                 let lifetime = handle.lifetime_changed.get();
@@ -1139,6 +1157,9 @@ impl Store {
             super::event_publish::queue(&publisher, turns, hints);
         }
         self.finish_routing(session_ref, finished);
+        if let Some(payer) = &payer {
+            payer.committed();
+        }
         // `with_conn_fenced` has committed by the time it returns, so a woken subscriber
         // reads the events this write appended (or the lifetime it ended).
         if appended {
@@ -1171,6 +1192,7 @@ impl Store {
         // No fence check is added here, which is why the workspace requires 0.4.1: in
         // 0.4.0 `remove` appended first and did not fence the erase.
         let mut out = None;
+        let payer = self.payer.read().unwrap_or_else(|p| p.into_inner()).clone();
         self.db
             .remove(kind, ids, |tx, _| {
                 #[cfg(test)]
@@ -1185,6 +1207,7 @@ impl Store {
                     lifetime_changed: Default::default(),
                     content: Some(&self.content),
                     fresh: Default::default(),
+                    payer: payer.as_deref(),
                 };
                 let value = f(&mut handle)?;
                 let lifetime = handle.lifetime_changed.get();
@@ -1195,6 +1218,9 @@ impl Store {
             .map_err(|error| crate::removals::describe(&error))?;
         let (value, appended, finished) = out.expect("a removal that committed ran its erase");
         self.finish_routing(session_ref, finished);
+        if let Some(payer) = &payer {
+            payer.committed();
+        }
         if appended {
             self.sender(session_ref)
                 .send_modify(|n| *n = n.wrapping_add(1));
@@ -1364,6 +1390,7 @@ impl Store {
             lifetime_changed: Default::default(),
             content: Some(&self.content),
             fresh: Default::default(),
+            payer: None,
         }
     }
     fn finish_routing(

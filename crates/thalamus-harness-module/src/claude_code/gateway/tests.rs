@@ -122,6 +122,26 @@ impl Sessions {
             .collect()
     }
 
+    /// The reports routing hears. The gateway's billing reports travel the same accessor,
+    /// but the runner takes each one before routing could see it
+    /// (`Runner::take_billing_report`), so they are left out.
+    fn routing_reports(&self) -> Vec<Value> {
+        self.calls("report")
+            .into_iter()
+            .filter(|call| call["report"]["kind"] != "billing")
+            .collect()
+    }
+
+    /// The billing report of each request the gateway forwarded to the provider, in the
+    /// order the reports came.
+    fn billing_reports(&self) -> Vec<Value> {
+        self.calls("report")
+            .into_iter()
+            .filter(|call| call["report"]["kind"] == "billing")
+            .map(|call| call["report"].clone())
+            .collect()
+    }
+
     fn answer(&self, admissions: impl IntoIterator<Item = Admission>) {
         *self.admissions.lock().unwrap() = admissions.into_iter().collect();
     }
@@ -714,7 +734,7 @@ async fn captured_requests_reach_the_provider_renamed_and_otherwise_unchanged() 
                "hold_wait_max_s": credential::HOLD_WAIT_MAX.as_secs()})
     );
     let reports = eventually(|| {
-        let reports = rig.sessions.calls("report");
+        let reports = rig.sessions.routing_reports();
         (reports.len() == requests.len()).then_some(reports)
     })
     .await;
@@ -731,6 +751,37 @@ async fn captured_requests_reach_the_provider_renamed_and_otherwise_unchanged() 
     sequences.sort_unstable();
     sequences.dedup();
     assert_eq!(sequences.len(), requests.len());
+
+    // Each forwarded request has its billing report, for its payer row: the login the
+    // gateway sent on, and the provider's request id, which names the reply's entry.
+    let billed = eventually(|| {
+        let billed = rig.sessions.billing_reports();
+        (billed.len() == requests.len()).then_some(billed)
+    })
+    .await;
+    for report in &billed {
+        assert_eq!(report["request_kind"], "primary", "{report}");
+        assert_eq!(report["outcome"], "completed", "{report}");
+        assert_eq!(report["status"], 200, "{report}");
+        assert_eq!(
+            (&report["credential_id"], &report["account_id"]),
+            (&json!(ONE), &json!("acct-1")),
+            "{report}"
+        );
+        assert_eq!(report["provider_request_id"], "req_standin_1", "{report}");
+        assert!(report.get("charge_basis").is_none(), "{report}");
+    }
+    let mut attempts: Vec<&str> = billed
+        .iter()
+        .map(|report| report["attempt_id"].as_str().unwrap())
+        .collect();
+    attempts.sort_unstable();
+    attempts.dedup();
+    assert_eq!(
+        attempts.len(),
+        requests.len(),
+        "each request is its own attempt"
+    );
 
     let outcomes = rig.sessions.outcomes.lock().unwrap();
     assert_eq!(outcomes.len(), requests.len());
@@ -965,14 +1016,27 @@ async fn without_a_router_or_a_run_the_session_keeps_one_subscription_and_never_
     for got in rig.provider.received.lock().unwrap().iter() {
         assert_eq!(got.headers["authorization"], "Bearer token-one");
     }
-    // An account routing didn't choose is not reported to routing.
+    // An account routing didn't choose is not reported to routing; each request sent on
+    // it still has its billing report, naming the login it went out on.
+    let billed = eventually(|| {
+        let billed = rig.sessions.billing_reports();
+        (billed.len() == 2).then_some(billed)
+    })
+    .await;
+    for report in &billed {
+        assert_eq!(report["credential_id"], ONE, "{report}");
+        assert_eq!(report["outcome"], "completed", "{report}");
+    }
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(rig.sessions.calls("report").is_empty());
+    assert!(rig.sessions.routing_reports().is_empty());
 
     rig.sessions.answer([chosen("acct-paid", API_KEY)]);
     let refused = rig.send_captured(main, |_| {}).await;
     assert_eq!(refused.status, StatusCode::BAD_REQUEST);
     assert_eq!(rig.received(), 2);
+    // A request refused before it was sent reached no provider, so it has no report.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(rig.sessions.billing_reports().len(), 2);
     assert!(!rig
         .vault
         .reads
@@ -1208,9 +1272,21 @@ async fn a_spent_subscription_window_is_reported_to_routing() {
             .collect(),
         }
     );
-    assert!(rig.sessions.calls("report").is_empty());
+    assert!(rig.sessions.routing_reports().is_empty());
     let outcome = eventually(|| rig.sessions.outcomes.lock().unwrap().pop()).await;
     assert_eq!((outcome.1.status, outcome.1.complete), (429, false));
+    // The refused request reached the provider, so it has its billing report, as a
+    // request that failed.
+    let billed = eventually(|| rig.sessions.billing_reports().pop()).await;
+    assert_eq!(
+        (
+            &billed["status"],
+            &billed["outcome"],
+            &billed["credential_id"]
+        ),
+        (&json!(429), &json!("failed"), &json!(ONE)),
+        "{billed}"
+    );
 }
 
 /// A 429 that names no spent window (a plain rate limit) is
@@ -1280,7 +1356,25 @@ async fn an_account_the_gateway_chose_itself_is_never_reported() {
             eventually(|| (rig.sessions.outcomes.lock().unwrap().len() == 2).then_some(())).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(rig.sessions.limits.lock().unwrap().is_empty());
-        assert!(rig.sessions.calls("report").is_empty());
+        assert!(rig.sessions.routing_reports().is_empty());
+        // Both requests reached the provider, so each has its billing report: the refused
+        // one as failed, the served one as completed.
+        let billed = eventually(|| {
+            let billed = rig.sessions.billing_reports();
+            (billed.len() == 2).then_some(billed)
+        })
+        .await;
+        let mut ended: Vec<(u64, &str)> = billed
+            .iter()
+            .map(|report| {
+                (
+                    report["status"].as_u64().unwrap(),
+                    report["outcome"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        ended.sort_unstable();
+        assert_eq!(ended, [(200, "completed"), (429, "failed")], "{billed:?}");
     }
 }
 

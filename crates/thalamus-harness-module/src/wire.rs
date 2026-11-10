@@ -410,6 +410,19 @@ pub(crate) fn open_runner(
         // Astrocyte serves `watermark.get` on its management surface.
         Some(routes.management_transport("astrocyte")),
     )?;
+    // The payer store Astrocyte reads who paid for each request from. One that can't open
+    // costs only the payer rows: every session is served as before, and its calls are
+    // recorded without their payer.
+    match crate::payer::Payer::open(root, Some(routes.management_transport("astrocyte"))) {
+        Ok(payer) => {
+            if let Err(error) = runner.enable_payer(payer) {
+                tracing::error!(target: "payer", %error, "the payer store didn't start; requests go without payer rows");
+            }
+        }
+        Err(error) => {
+            tracing::error!(target: "payer", %error, "the payer store didn't open; requests go without payer rows");
+        }
+    }
     open_compaction(
         &runner,
         store,
@@ -699,6 +712,11 @@ async fn run_inner(
             Ok(())
         })
         .await??;
+    }
+    if let Some(payer) = runner.as_ref().and_then(|runner| runner.payer()) {
+        if let Err(error) = tokio::task::spawn_blocking(move || payer.close()).await? {
+            tracing::warn!(target: "payer", %error, "the payer store's clean stop wasn't recorded");
+        }
     }
     result
 }

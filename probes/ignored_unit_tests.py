@@ -107,6 +107,7 @@ LOCAL_HOST_BINARY = {
     # listing turn_system first rides its tool result while the model takes no turn notes,
     # then lands as a note listed with the same anchor and text on every later request.
     "thalamus-harness-module pi_head::open::tests::real_pi_head_turn_notes_reach_the_auth_plugin_on_every_later_request",
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_billing_report_matches_its_row_by_response_id",
     # The same Pi: a plan tool call Pi would run on a coerced copy of its arguments (a
     # null for a required string) never reaches the provider and the model reads why; a
     # valid call reaches it exactly as the model wrote it.
@@ -279,6 +280,7 @@ LOCAL_HOST_BINARY = {
     # of its run, tool_wait() names a held plan tool call, and the plugin's touches move the
     # module's cache clock, a warm one counting as no step or spend.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_cache_policy_reaches_the_auth_plugin_and_its_touches_move_the_clock",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_billing_reports_match_their_stored_rows_in_the_payer_store",
     # The same server started with the module's vault relay switched on and a stand-in vault
     # behind it: a stand-in auth plugin reads its share through the accessor the bridge
     # plugin installs, gets the vault's receipt field for field and not_found outside it.
@@ -421,6 +423,7 @@ LOCAL_HOST_BINARY = {
     # never as one of Claude Code's own commands: the host marks it, the gateway and the
     # session-file reader take the mark off.
     "thalamus-harness-module runner::tests_claude_code_real::groups::real_claude_code_takes_a_slash_send_as_plain_user_text",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_gateway_writes_a_payer_row_per_forwarded_request",
     # The send-side groups a Claude Code session serves from the shared runner, each
     # against the conformance kit's cases: marks and client message ids, wake directives,
     # the rich UI stamp, user commands, sender succession, a granted interrupt, the

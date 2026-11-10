@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 /// The module's configuration file: the file `THALAMUS_HARNESS_CONFIG` names, or
 /// `config.json` in the data folder `root`. Each section is read where it is used.
-fn config_path(root: &Path) -> PathBuf {
+pub(crate) fn config_path(root: &Path) -> PathBuf {
     std::env::var_os("THALAMUS_HARNESS_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("config.json"))

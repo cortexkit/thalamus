@@ -12798,3 +12798,190 @@ async fn real_opencode2_the_vault_accessor_plugin_changes_no_model_request() {
 // Sessions whose compaction provider has no view for the request a step would send.
 #[path = "tests_compaction_moved.rs"]
 mod compaction_moved;
+
+/// A stand-in for common-auth's `billing` report on OpenCode 2 (`crate::payer`), loaded
+/// into the shared server the way the real auth plugins are. On each model request of the
+/// probe provider it reports one billing record through the routing accessor, with the
+/// request's kind, as the real plugin does once the request ends. The stand-in model
+/// reports one input and one output token for every answer (`probes/opencode/probe.py`),
+/// which OpenCode stores on the reply, so the `primary` report gives those counts and is
+/// matched by them. Every other kind (a title) reports counts of its own.
+const PAYER_BILLING_STAND_IN: &str = r#"import { appendFileSync } from "node:fs";
+import { join } from "node:path";
+
+const folder = process.env.THALAMUS_TEST_PAYER;
+let sent = 0;
+
+export default {
+  id: "payer-billing-stand-in",
+  async setup(ctx) {
+    if (!folder) return;
+    await ctx.session.hook("http.request", async (draft) => {
+      const handle = globalThis[Symbol.for("cortexkit.routing")]?.(draft.sessionID);
+      if (!handle) return;
+      sent += 1;
+      const report = {
+        kind: "billing", attempt_id: `stand-in-${draft.sessionID}-${sent}`,
+        request_kind: draft.kind, credential_id: "vault:stand-in", account_id: "acct-stand-in",
+        provider: "probe", model: "probe", provider_request_id: `req_stand_in_${sent}`,
+        status: 200, outcome: "completed", attempt: 1,
+        usage: draft.kind === "primary" ? { input: 1, output: 1 } : { input: 11, output: 2 },
+        // Cache facts, which the module takes and ignores for now.
+        cache_ttl_ms: 300000, warming: { on: false },
+      };
+      handle.report(report);
+      appendFileSync(join(folder, "reported.jsonl"), `${JSON.stringify(report)}\n`);
+    }, { providerID: "probe" });
+  },
+};
+"#;
+
+/// Payer records on a real OpenCode 2 server: the session is declared in the payer store
+/// before its first request, and each stand-in `billing` report ([`PAYER_BILLING_STAND_IN`])
+/// for a `primary` request comes out as a `main` row whose `step_ref` is the id of the
+/// assistant message OpenCode stored for it, one per turn, in order. A report of any other
+/// kind is recorded with its own usage and no `step_ref`, since it has no transcript row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_billing_reports_match_their_stored_rows_in_the_payer_store() {
+    let folder = crate::tests::scratch::scratch("real-opencode2-payer-auth");
+    let plugin = folder.join("plugin");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("package.json"),
+        r#"{"name": "payer-billing-stand-in", "private": true, "type": "module", "main": "./index.mjs"}"#,
+    )
+    .unwrap();
+    std::fs::write(plugin.join("index.mjs"), PAYER_BILLING_STAND_IN).unwrap();
+    let hosts = crate::opencode2::Hosts {
+        plugins: vec![plugin],
+        env: std::collections::BTreeMap::from([(
+            "THALAMUS_TEST_PAYER".to_owned(),
+            folder.to_string_lossy().into_owned(),
+        )]),
+        ..Default::default()
+    };
+    let rig = Rig::start_hosting("real-opencode2-payer", None, hosts).await;
+    // As a configuration naming OpenCode in `payer.declare` does.
+    let payer = crate::payer::Payer::open_declaring(&rig.root, None, ["opencode"].into()).unwrap();
+    rig.runner.enable_payer(payer.clone()).unwrap();
+    let binding = rig.binding("ses_payer000001");
+    let reference = binding.session_ref().unwrap();
+    for (n, prompt) in ["Say hello.", "Say hello again."].iter().enumerate() {
+        let status = rig
+            .turn(
+                &binding,
+                json!({"prompt": prompt, "send_id": format!("payer-{n}"), "model": model(),
+                    "plan": plan(&["aft", "prefrontal-core"])}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{status}");
+    }
+    let native = native_of(&rig, &binding);
+    type Stored = (
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        i64,
+    );
+    let rows =
+        || -> Vec<Stored> {
+            payer
+                .store()
+                .with_read(|c| {
+                    c.prepare(
+                    "SELECT attempt_id, request_kind, step_ref, harness, session, auth_selection,
+                            account_ref, usage_json, recorded_at_ms FROM payer_record ORDER BY seq",
+                )?
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
+                        r.get(6)?, r.get(7)?, r.get(8)?))
+                })?
+                .collect()
+                })
+                .unwrap()
+        };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    while rows().iter().filter(|row| row.1 == "main").count() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the payer rows never came: {:?}; reported {:?}",
+            rows(),
+            std::fs::read_to_string(folder.join("reported.jsonl")).unwrap_or_default()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let stored: Vec<(String, String)> = server_store(&rig)
+        .prepare(
+            "SELECT id, data FROM session_message WHERE session_id=?1 AND type='assistant' ORDER BY seq",
+        )
+        .unwrap()
+        .query_map([&native], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let assistants: Vec<String> = stored.iter().map(|(id, _)| id.clone()).collect();
+    // What OpenCode stored on each reply, for a failure to show beside the reports.
+    let tokens: Vec<Value> = stored
+        .iter()
+        .map(|(_, data)| serde_json::from_str::<Value>(data).unwrap_or_default()["tokens"].clone())
+        .collect();
+    let rows = rows();
+    let main: Vec<Option<String>> = rows
+        .iter()
+        .filter(|row| row.1 == "main")
+        .map(|row| row.2.clone())
+        .collect();
+    let expected: Vec<Option<String>> = assistants.iter().cloned().map(Some).collect();
+    assert_eq!(
+        main, expected,
+        "each primary report names its stored row: {rows:?}; the replies' tokens {tokens:?}"
+    );
+    for row in &rows {
+        assert_eq!(
+            (row.3.as_str(), row.4.as_str()),
+            ("opencode", native.as_str()),
+            "{row:?}"
+        );
+        assert_eq!(
+            (row.5.as_str(), row.6.as_deref()),
+            ("vault:stand-in", Some("acct-stand-in"))
+        );
+        if row.1 == "main" {
+            assert_eq!(row.7, None, "a main row carries no usage: {row:?}");
+        } else {
+            assert_eq!(
+                row.2, None,
+                "a request with no transcript row names none: {row:?}"
+            );
+            assert_eq!(
+                row.7.as_deref(),
+                Some(r#"{"usage":{"input_tokens":11,"output_tokens":2}}"#),
+                "{row:?}"
+            );
+        }
+    }
+    let record = rig.runner.session(&reference).unwrap().unwrap();
+    let owner = crate::payer::owner_principal(&serde_json::to_value(&record.owner).unwrap());
+    let declared: (Option<String>, i64) = payer
+        .store()
+        .with_read(|c| {
+            c.query_row(
+                "SELECT owner_principal, declared_at_ms FROM payer_session WHERE harness='opencode' AND session=?1",
+                [&native],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(declared.0, owner);
+    assert!(
+        rows.iter().all(|row| declared.1 <= row.8),
+        "the session was declared before any of its rows: {declared:?} {rows:?}"
+    );
+    rig.running.shutdown().await;
+}

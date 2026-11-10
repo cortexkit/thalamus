@@ -3084,3 +3084,129 @@ async fn real_claude_code_start_refused_after_launch_leaves_no_session() {
         Some(reference.as_str())
     );
 }
+
+/// Payer records through the module's gateway (`crate::payer`): the session is declared in
+/// the payer store before its first request, and each request the gateway forwards to the
+/// stand-in model gets one `main` row naming the login the gateway chose (the stand-in
+/// vault's first subscription) and Anthropic's `request-id` as `step_ref`, which is
+/// exactly the `requestId` Claude Code stores on that reply's entry. A turn with a plan
+/// tool call sends two requests, so two rows, one per stored reply, in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_gateway_writes_a_payer_row_per_forwarded_request() {
+    let rig = Rig::start("real-claude-code-payer").await;
+    let payer = crate::payer::Payer::open(&rig.root, None).unwrap();
+    rig.runner.enable_payer(payer.clone()).unwrap();
+    let _gateway = rig.through_gateway().await;
+    let binding = rig.binding("cc-payer");
+    let reference = binding.session_ref().unwrap();
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] call echo please", "send_id": "cc-payer-1",
+                "model": model(), "plan": plan()}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let record = rig.runner.session(&reference).unwrap().unwrap();
+    let native = record.host.as_ref().unwrap().native_id.0.clone();
+    type Stored = (
+        String,
+        Option<String>,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        i64,
+    );
+    let rows = || -> Vec<Stored> {
+        payer
+            .store()
+            .with_read(|c| {
+                c.prepare(
+                    "SELECT request_kind, step_ref, harness, session, auth_selection, account_ref,
+                            charge_basis, usage_json, recorded_at_ms FROM payer_record ORDER BY seq",
+                )?
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
+                        r.get(6)?, r.get(7)?, r.get(8)?))
+                })?
+                .collect()
+            })
+            .unwrap()
+    };
+    // The reply entries Claude Code stored, by the `requestId` it gave each.
+    let file = media::session_file(&rig, &reference);
+    let stored: Vec<String> = {
+        let mut ids: Vec<String> = Vec::new();
+        for line in std::fs::read_to_string(&file).unwrap().lines() {
+            let Ok(entry) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if entry["type"] != "assistant" {
+                continue;
+            }
+            if let Some(id) = entry["requestId"].as_str() {
+                if !ids.iter().any(|known| known == id) {
+                    ids.push(id.to_owned());
+                }
+            }
+        }
+        ids
+    };
+    assert_eq!(
+        stored.len(),
+        2,
+        "two replies, each under its request id: {stored:?}"
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    while rows().len() < stored.len() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the payer rows never came: {:?}",
+            rows()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let rows = rows();
+    let named: Vec<Option<String>> = rows.iter().map(|row| row.1.clone()).collect();
+    let expected: Vec<Option<String>> = stored.iter().cloned().map(Some).collect();
+    assert_eq!(
+        named, expected,
+        "one row per forwarded request, under its request id"
+    );
+    for row in &rows {
+        assert_eq!(row.0, "main", "{row:?}");
+        assert_eq!(
+            (row.2.as_str(), row.3.as_str()),
+            ("claude-code", native.as_str())
+        );
+        assert_eq!(
+            (row.4.as_str(), row.5.as_deref()),
+            (crate::claude_code::gateway::tests::ONE, Some("acct-1")),
+            "the login the gateway chose"
+        );
+        assert_eq!(row.6, None, "the vault states no charge basis");
+        assert_eq!(row.7, None, "a main row's usage is the transcript's");
+    }
+    let declared: (Option<String>, i64) = payer
+        .store()
+        .with_read(|c| {
+            c.query_row(
+                "SELECT owner_principal, declared_at_ms FROM payer_session WHERE harness='claude-code' AND session=?1",
+                [&native],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        declared.0,
+        crate::payer::owner_principal(&serde_json::to_value(&record.owner).unwrap())
+    );
+    assert!(
+        rows.iter().all(|row| declared.1 <= row.8),
+        "the session was declared before any of its rows: {declared:?} {rows:?}"
+    );
+}

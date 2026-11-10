@@ -1,0 +1,567 @@
+//! The payer queue in the runner store: sessions declared in the write that records them,
+//! OpenCode 2 and Pi reports matched to their stored rows, and leftovers going out.
+use super::*;
+use crate::payer::report::stand_in;
+use std::sync::atomic::AtomicU64;
+
+struct Rig {
+    _dir: tempfile::TempDir,
+    store: Store,
+    payer: Arc<Payer>,
+    clock: Arc<AtomicU64>,
+    /// The payer store's file and restore check, for a payer opened again over them.
+    payer_db: Arc<cortexkit_store::SqliteStore>,
+    high_water: Arc<thalamus_high_water::HighWater>,
+}
+
+/// Every host's sessions declared.
+const ALL: &[&str] = &["claude-code", "opencode", "pi"];
+
+fn rig() -> Rig {
+    rig_declaring(ALL)
+}
+
+/// A rig whose payer declares only the hosts `declare` names.
+fn rig_declaring(declare: &[&'static str]) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let store = Store::open(db).unwrap();
+    let (payer_db, high_water) =
+        crate::payer::store::open(&crate::payer::store::path(dir.path())).unwrap();
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let mut rig = Rig {
+        _dir: dir,
+        store,
+        payer: Arc::new(Payer::with(
+            payer_db.clone(),
+            high_water.clone(),
+            None,
+            Box::new(|| 0),
+            Default::default(),
+        )),
+        clock,
+        payer_db,
+        high_water,
+    };
+    rig.start(declare);
+    rig
+}
+
+impl Rig {
+    /// Open the payer again declaring `declare`, as a start does: it takes over the store,
+    /// and every session already recorded is taken in, as `Runner::enable_payer` does.
+    fn start(&mut self, declare: &[&'static str]) {
+        let now = self.clock.clone();
+        self.payer = Arc::new(Payer::with(
+            self.payer_db.clone(),
+            self.high_water.clone(),
+            None,
+            Box::new(move || now.load(Ordering::SeqCst)),
+            declare.iter().copied().collect(),
+        ));
+        for (reference, record) in self.store.read("", |tx| tx.payer_records()).unwrap() {
+            self.payer.observe(&reference, &record);
+        }
+        *self.store.payer.write().unwrap() = Some(self.payer.clone());
+    }
+}
+
+fn record(harness: &str, native: Option<&str>, owner: &str) -> Value {
+    json!({
+        "harness": harness,
+        "session": "s",
+        "host": native.map(|id| json!({"native_id": id})),
+        "owner": {"principal": {"kind": "reserved", "module_id": owner}},
+    })
+}
+
+impl Rig {
+    fn session(&self, reference: &str, harness: &str, native: &str) {
+        self.store
+            .write(reference, |tx| {
+                tx.put_session(&record(harness, Some(native), "astrocyte-test"), 1)
+            })
+            .unwrap();
+    }
+
+    fn report(&self, reference: &str, report: Value) {
+        let report = match Report::read(&report) {
+            Read::Billing(report) => report,
+            other => panic!("{other:?}"),
+        };
+        let now = self.clock.load(Ordering::SeqCst);
+        self.store
+            .write(reference, |tx| tx.take_billing(&report, now))
+            .unwrap();
+    }
+
+    fn stored(&self, reference: &str, mid: &str, row: Value) {
+        self.store
+            .write(reference, |tx| tx.payer_on_step(mid, &row))
+            .unwrap();
+    }
+
+    /// The rows decided so far, in the order they were decided.
+    fn outbox(&self) -> Vec<Row> {
+        self.store
+            .read("", |tx| tx.payer_outbox(1_000))
+            .unwrap()
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect()
+    }
+
+    fn queued(&self, reference: &str) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .store
+            .read(reference, |tx| tx.payer_queued())
+            .unwrap()
+            .into_iter()
+            .map(|item| item.report.attempt_id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    fn declared(&self) -> Vec<(String, String, Option<String>)> {
+        self.payer
+            .store()
+            .with_read(|c| {
+                c.prepare(
+                    "SELECT harness, session, owner_principal FROM payer_session ORDER BY session",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect()
+            })
+            .unwrap()
+    }
+}
+
+/// A `primary` report carrying `usage`, its attempt `attempt`, ended `outcome`.
+fn primary(id: &str, attempt: u64, outcome: &str, usage: Option<Value>) -> Value {
+    let mut report = stand_in(id, "primary", outcome);
+    report["attempt"] = json!(attempt);
+    if let Some(usage) = usage {
+        report["usage"] = usage;
+    }
+    report
+}
+
+/// A stored OpenCode 2 assistant row with these counts.
+fn opencode2_row(input: u64, output: u64) -> Value {
+    json!({"role": "assistant", "tokens": {"input": input, "output": output, "reasoning": 0,
+        "cache": {"read": 0, "write": 0}}})
+}
+
+fn kinds_of(rows: &[Row]) -> Vec<(String, String, Option<String>)> {
+    rows.iter()
+        .map(|row| {
+            (
+                row.attempt_id.clone(),
+                row.request_kind.clone(),
+                row.step_ref.clone(),
+            )
+        })
+        .collect()
+}
+
+fn owned(rows: &[(&str, &str, Option<&str>)]) -> Vec<(String, String, Option<String>)> {
+    rows.iter()
+        .map(|(a, k, s)| (a.to_string(), k.to_string(), s.map(str::to_owned)))
+        .collect()
+}
+
+/// The declaration is written in the write that records the session with its host
+/// session, so it exists before the session's first request can go out; a record with
+/// no host session yet declares nothing, and an adoption moves the owner.
+#[test]
+fn a_session_is_declared_in_the_write_that_records_it() {
+    let rig = rig();
+    rig.store
+        .write("oc", |tx| {
+            tx.put_session(&record("opencode2", None, "astrocyte-test"), 1)
+        })
+        .unwrap();
+    assert_eq!(rig.declared(), [], "no host session yet, nothing to name");
+    rig.session("oc", "opencode2", "ses_1");
+    assert_eq!(
+        rig.declared(),
+        [(
+            "opencode".into(),
+            "ses_1".into(),
+            Some("astrocyte-test".into())
+        )],
+        "declared, under the feed's host name, before any request of it"
+    );
+    rig.store
+        .write("oc", |tx| {
+            tx.put_session(&record("opencode2", Some("ses_1"), "adopter"), 2)
+        })
+        .unwrap();
+    assert_eq!(
+        rig.declared(),
+        [("opencode".into(), "ses_1".into(), Some("adopter".into()))]
+    );
+    // A Claude Code session and a Pi head are declared the same way.
+    rig.session("cc", "claude-code", "6f1c2a4e-0000-4000-8000-000000000001");
+    rig.session("pi", "pi", "pi-session-1");
+    let mut hosts: Vec<String> = rig.declared().into_iter().map(|(h, _, _)| h).collect();
+    hosts.sort();
+    assert_eq!(hosts, ["claude-code", "opencode", "pi"]);
+}
+
+/// Sessions the runner recorded before the payer store opened are declared at start.
+#[test]
+fn sessions_recorded_before_the_store_opened_are_declared_at_start() {
+    let rig = rig();
+    *rig.store.payer.write().unwrap() = None;
+    rig.session("oc", "opencode2", "ses_1");
+    rig.store
+        .write("gone", |tx| {
+            let mut ended = record("opencode2", Some("ses_2"), "astrocyte-test");
+            ended["ended_reason"] = json!("deleted");
+            tx.put_session(&ended, 1)
+        })
+        .unwrap();
+    assert_eq!(rig.declared(), []);
+    for (reference, record) in rig.store.read("", |tx| tx.payer_records()).unwrap() {
+        rig.payer.observe(&reference, &record);
+    }
+    assert_eq!(
+        rig.declared(),
+        [(
+            "opencode".into(),
+            "ses_1".into(),
+            Some("astrocyte-test".into())
+        )],
+        "a finished session is not declared again"
+    );
+    assert!(rig.payer.known("gone").unwrap().done);
+}
+
+/// A stored row takes the queued report whose usage agrees, and its `step_ref` is the
+/// row's message id; a row-less kind goes out at once and never enters the queue.
+#[test]
+fn an_opencode2_row_takes_the_report_whose_usage_agrees() {
+    let rig = rig();
+    rig.session("oc", "opencode2", "ses_1");
+    rig.report(
+        "oc",
+        primary("p1", 1, "completed", Some(json!({"input": 5, "output": 6}))),
+    );
+    let mut title = stand_in("t1", "title", "completed");
+    title["usage"] = json!({"input": 2, "output": 3});
+    rig.report("oc", title);
+    assert_eq!(rig.queued("oc"), ["p1"], "a title report is never queued");
+    rig.stored("oc", "msg_1", opencode2_row(5, 6));
+    assert_eq!(rig.queued("oc"), Vec::<String>::new());
+    let rows = rig.outbox();
+    assert_eq!(
+        kinds_of(&rows),
+        owned(&[("t1", "title", None), ("p1", "main", Some("msg_1"))])
+    );
+    assert_eq!(rows[1].harness, "opencode");
+    assert_eq!(rows[1].session, "ses_1");
+    assert_eq!(rows[1].usage_json, None);
+    assert_eq!(
+        rows[0].usage_json.as_deref(),
+        Some(r#"{"usage":{"input_tokens":2,"output_tokens":3}}"#)
+    );
+}
+
+/// A row no queued report agrees with sends the oldest report out unmatched, with
+/// neither `step_ref` nor usage, and the mismatch is counted.
+#[test]
+fn a_mismatched_row_sends_the_oldest_report_out_unmatched() {
+    let rig = rig();
+    rig.session("oc", "opencode2", "ses_1");
+    rig.report(
+        "oc",
+        primary("p1", 1, "completed", Some(json!({"input": 5, "output": 6}))),
+    );
+    rig.report(
+        "oc",
+        primary("p2", 1, "completed", Some(json!({"input": 7, "output": 8}))),
+    );
+    rig.stored("oc", "msg_1", opencode2_row(5, 99));
+    assert_eq!(kinds_of(&rig.outbox()), owned(&[("p1", "main", None)]));
+    assert_eq!(rig.outbox()[0].usage_json, None);
+    assert_eq!(rig.queued("oc"), ["p2"]);
+    assert_eq!(rig.payer.mismatches(), 1);
+}
+
+/// The leftover rule. An aborted request that never got a row sits ahead of two requests
+/// that did: each real row must still take its own report, and the aborted one goes out
+/// as a failed request. Without leftovers going out, the aborted report would be matched
+/// to the first row and every later match shifted by one.
+#[test]
+fn an_aborted_request_ahead_of_two_real_rows_leaves_both_matched() {
+    let rig = rig();
+    rig.session("oc", "opencode2", "ses_1");
+    rig.report("oc", primary("aborted", 1, "aborted", None));
+    rig.report(
+        "oc",
+        primary("p1", 1, "completed", Some(json!({"input": 5, "output": 6}))),
+    );
+    rig.report(
+        "oc",
+        primary("p2", 1, "completed", Some(json!({"input": 7, "output": 8}))),
+    );
+    rig.stored("oc", "msg_1", opencode2_row(5, 6));
+    rig.stored("oc", "msg_2", opencode2_row(7, 8));
+    assert_eq!(
+        kinds_of(&rig.outbox()),
+        owned(&[
+            ("aborted", "failed_before_row", None),
+            ("p1", "main", Some("msg_1")),
+            ("p2", "main", Some("msg_2")),
+        ])
+    );
+    assert_eq!(
+        rig.outbox()[0].usage_json.as_deref(),
+        Some(r#"{"usage":{}}"#)
+    );
+    assert_eq!(rig.payer.mismatches(), 0);
+}
+
+/// A row with no counts (a failed or stopped step) matches only when one request is
+/// queued.
+#[test]
+fn a_zero_count_row_matches_only_a_lone_report() {
+    let rig = rig();
+    rig.session("oc", "opencode2", "ses_1");
+    rig.report("oc", primary("p1", 1, "failed", None));
+    rig.report("oc", primary("p2", 1, "failed", None));
+    rig.stored("oc", "msg_1", opencode2_row(0, 0));
+    assert_eq!(rig.outbox(), []);
+    assert_eq!(rig.queued("oc"), ["p1", "p2"]);
+    let lone = self::rig();
+    lone.session("oc", "opencode2", "ses_1");
+    lone.report("oc", primary("p1", 1, "failed", None));
+    lone.stored("oc", "msg_1", opencode2_row(0, 0));
+    assert_eq!(
+        kinds_of(&lone.outbox()),
+        owned(&[("p1", "main", Some("msg_1"))])
+    );
+}
+
+/// A retried request is one group: its last attempt is the row's, the earlier one a
+/// resend with its own usage.
+#[test]
+fn a_retried_request_is_one_group_its_first_attempt_a_resend() {
+    let rig = rig();
+    rig.session("oc", "opencode2", "ses_1");
+    rig.report(
+        "oc",
+        primary("first", 1, "failed", Some(json!({"input": 5}))),
+    );
+    rig.report(
+        "oc",
+        primary(
+            "second",
+            2,
+            "completed",
+            Some(json!({"input": 5, "output": 6})),
+        ),
+    );
+    rig.stored("oc", "msg_1", opencode2_row(5, 6));
+    let rows = rig.outbox();
+    assert_eq!(
+        kinds_of(&rows),
+        owned(&[
+            ("first", "resend_first_attempt", None),
+            ("second", "main", Some("msg_1")),
+        ])
+    );
+    assert_eq!(
+        rows[0].usage_json.as_deref(),
+        Some(r#"{"usage":{"input_tokens":5}}"#)
+    );
+}
+
+/// A Pi entry as Pi stores an assistant reply, with the provider's response id.
+fn pi_row(response: &str) -> Value {
+    json!({"type": "message", "id": "e1", "timestamp": "2026-11-10T00:00:00.000Z",
+        "message": {"role": "assistant", "provider": "anthropic", "model": "claude-opus-5-5",
+            "responseId": response, "usage": {"input": 5, "output": 6}}})
+}
+
+fn pi_step_ref(row: &Value) -> String {
+    crate::runner::step_events::harness_step_ref(crate::pi_head::HARNESS, row, "e1").unwrap()
+}
+
+/// On Pi the report and its row are tied by the provider's response id, whichever comes
+/// first. A report that comes after its row still gets the row's key.
+#[test]
+fn a_pi_report_matches_its_row_in_either_order() {
+    let rig = rig();
+    rig.session("pi", "pi", "pi-session-1");
+    // The row first: it waits for its report.
+    let late = pi_row("msg_late");
+    rig.stored("pi", "e1", late.clone());
+    assert_eq!(rig.outbox(), []);
+    let mut report = primary("late", 1, "completed", None);
+    report["provider_response_id"] = json!("msg_late");
+    rig.report("pi", report);
+    let key = pi_step_ref(&late);
+    assert_eq!(
+        kinds_of(&rig.outbox()),
+        owned(&[("late", "main", Some(key.as_str()))])
+    );
+    // The report first: the row takes it when it is stored, never by order.
+    let mut early = primary("early", 1, "completed", None);
+    early["provider_response_id"] = json!("msg_early");
+    rig.report("pi", early);
+    let mut other = primary("other", 1, "completed", None);
+    other["provider_response_id"] = json!("msg_other");
+    rig.report("pi", other);
+    let row = pi_row("msg_early");
+    rig.stored("pi", "e1", row.clone());
+    let rows = rig.outbox();
+    assert_eq!(rows[1].attempt_id, "early");
+    assert_eq!(rows[1].step_ref, Some(pi_step_ref(&row)));
+    assert_eq!(rig.queued("pi"), ["other"]);
+}
+
+/// Reports still waiting after the readers' quiet window, and every report of a session
+/// whose lifetime is retired, go out as leftovers.
+#[test]
+fn overdue_and_retired_reports_go_out_as_leftovers() {
+    let rig = rig();
+    rig.session("oc", "opencode2", "ses_1");
+    rig.report(
+        "oc",
+        primary("old", 1, "completed", Some(json!({"input": 1}))),
+    );
+    rig.clock.store(5_000, Ordering::SeqCst);
+    rig.report("oc", primary("new", 1, "cut", Some(json!({"input": 2}))));
+    rig.store
+        .write("oc", |tx| tx.payer_flush(Some(1_000)))
+        .unwrap();
+    assert_eq!(kinds_of(&rig.outbox()), owned(&[("old", "main", None)]));
+    assert_eq!(rig.queued("oc"), ["new"]);
+    rig.store
+        .write("oc", |tx| tx.erase_session_tables())
+        .unwrap();
+    assert_eq!(
+        kinds_of(&rig.outbox()),
+        owned(&[("old", "main", None), ("new", "failed_before_row", None)])
+    );
+    assert_eq!(rig.queued("oc"), Vec::<String>::new());
+}
+
+/// The gateway's report names the transcript entry by its `request-id`; a request the
+/// provider refused is a failed call with no counts.
+#[test]
+fn a_claude_code_report_names_its_request_id() {
+    let rig = rig();
+    rig.session("cc", "claude-code", "6f1c2a4e-0000-4000-8000-000000000001");
+    let mut answered = primary("ok", 1, "completed", None);
+    answered["provider_request_id"] = json!("req_011");
+    answered.as_object_mut().unwrap().remove("charge_basis");
+    rig.report("cc", answered);
+    let mut refused = primary("refused", 1, "failed", None);
+    refused["status"] = json!(429);
+    rig.report("cc", refused);
+    let rows = rig.outbox();
+    assert_eq!(
+        kinds_of(&rows),
+        owned(&[
+            ("ok", "main", Some("req_011")),
+            ("refused", "failed_before_row", None),
+        ])
+    );
+    assert_eq!(rows[0].harness, "claude-code");
+    assert_eq!(rows[0].session, "6f1c2a4e-0000-4000-8000-000000000001");
+    assert_eq!(rows[0].charge_basis, None);
+    assert_eq!(rows[1].usage_json.as_deref(), Some(r#"{"usage":{}}"#));
+}
+
+/// The rows the payer store holds: attempt, kind, step key, host and session.
+fn written(rig: &Rig) -> Vec<(String, String, Option<String>, String, String)> {
+    rig.payer
+        .store()
+        .with_read(|c| {
+            c.prepare(
+                "SELECT attempt_id, request_kind, step_ref, harness, session FROM payer_record ORDER BY seq",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .collect()
+        })
+        .unwrap()
+}
+
+/// A host the configuration doesn't declare (`payer.declare`) gets no `payer_session` row,
+/// so Astrocyte never holds its calls waiting for payer rows, but the reports that do come
+/// from it are matched and written as payer rows all the same.
+#[test]
+fn an_undeclared_host_writes_its_rows_but_no_declaration() {
+    let rig = rig_declaring(&["claude-code"]);
+    rig.session("oc", "opencode2", "ses_1");
+    rig.session("cc", "claude-code", "6f1c2a4e-0000-4000-8000-000000000001");
+    let hosts =
+        |rig: &Rig| -> Vec<String> { rig.declared().into_iter().map(|(h, _, _)| h).collect() };
+    assert_eq!(hosts(&rig), ["claude-code"], "only the declared host");
+    rig.report(
+        "oc",
+        primary("p1", 1, "completed", Some(json!({"input": 5, "output": 6}))),
+    );
+    rig.stored("oc", "msg_1", opencode2_row(5, 6));
+    let mut title = stand_in("t1", "title", "completed");
+    title["usage"] = json!({"input": 2});
+    rig.report("oc", title);
+    assert_eq!(rig.store.payer_drain(&rig.payer).unwrap(), 2);
+    assert_eq!(
+        written(&rig),
+        [
+            (
+                "p1".into(),
+                "main".into(),
+                Some("msg_1".into()),
+                "opencode".into(),
+                "ses_1".into()
+            ),
+            (
+                "t1".into(),
+                "title".into(),
+                None,
+                "opencode".into(),
+                "ses_1".into()
+            ),
+        ],
+        "its rows are written all the same"
+    );
+    assert_eq!(rig.outbox(), [], "the outbox is empty once written");
+    assert_eq!(hosts(&rig), ["claude-code"], "and still no declaration");
+}
+
+/// A host added to `payer.declare` has its live sessions declared at the start that adds
+/// it, by the same pass that declares existing sessions; a finished session is not
+/// declared, and a session recorded later is declared in the write that records it.
+#[test]
+fn adding_a_host_declares_its_live_sessions_at_the_start_that_adds_it() {
+    let mut rig = rig_declaring(&["claude-code"]);
+    rig.session("oc", "opencode2", "ses_1");
+    rig.store
+        .write("gone", |tx| {
+            let mut ended = record("opencode2", Some("ses_2"), "astrocyte-test");
+            ended["ended_reason"] = json!("deleted");
+            tx.put_session(&ended, 1)
+        })
+        .unwrap();
+    rig.session("pi", "pi", "pi-session-1");
+    assert_eq!(rig.declared(), []);
+    rig.start(&["claude-code", "opencode"]);
+    assert_eq!(
+        rig.declared(),
+        [(
+            "opencode".into(),
+            "ses_1".into(),
+            Some("astrocyte-test".into())
+        )],
+        "the live OpenCode 2 session is declared at start, the Pi head still isn't"
+    );
+    rig.session("later", "opencode2", "ses_3");
+    let sessions: Vec<String> = rig.declared().into_iter().map(|(_, s, _)| s).collect();
+    assert_eq!(sessions, ["ses_1", "ses_3"]);
+}
