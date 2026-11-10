@@ -167,12 +167,14 @@ mod tests {
         let account = super::super::credential::Account {
             credential_id: CREDENTIAL_ID.to_owned(),
             account_id: ACCOUNT_ID.to_owned(),
+            plan_tier: None,
         };
         let lease = vault.lease(&account, true).await.unwrap();
         assert_eq!(lease.token.bytes(), TOKEN.as_bytes());
         let other = super::super::credential::Account {
             credential_id: "oauth:anthropic:real".to_owned(),
             account_id: ACCOUNT_ID.to_owned(),
+            plan_tier: None,
         };
         assert!(vault.lease(&other, true).await.is_err());
     }

@@ -64,8 +64,11 @@ pub(super) fn answered(
     if let Some(request_id) = request_id {
         report[names::PROVIDER_REQUEST_ID] = request_id.into();
     }
-    // No charge basis: the vault row doesn't state one, and the contract forbids inferring
-    // it from the login's kind (an Anthropic OAuth login can be a metered Console account).
+    // A plan on the chosen vault record states a subscription basis. OAuth or the
+    // credential's category alone cannot: an OAuth login may be a metered Console one.
+    if chosen.lease.account.plan_tier.is_some() {
+        report[names::CHARGE_BASIS] = "subscription_included".into();
+    }
     Arc::new(Attempt {
         sessions: sessions.clone(),
         session_ref: hosted.session_ref.clone(),

@@ -544,6 +544,10 @@ struct Rig {
 }
 
 async fn rig() -> Rig {
+    rig_with_vault(FakeVault::new()).await
+}
+
+async fn rig_with_vault(vault: FakeVault) -> Rig {
     let provider = provider().await;
     let sessions = Arc::new(Sessions::default());
     let secret = LaunchSecret::generate();
@@ -557,7 +561,7 @@ async fn rig() -> Rig {
         },
     );
     sessions.answer([chosen("acct-1", ONE)]);
-    let vault = Arc::new(FakeVault::new());
+    let vault = Arc::new(vault);
     let gateway = Gateway::start(GatewayConfig {
         upstream: Upstream::plain_http(&provider.authority).unwrap(),
         sessions: sessions.clone(),
@@ -2001,4 +2005,58 @@ pub(crate) async fn compaction_step_body(
         .await
         .map(|compacted| compacted.map(|compacted| compacted.body))
         .map_err(|refused| format!("{}: {}", refused.code, refused.why))
+}
+
+async fn stored_charge_basis(plan_tier: Option<&str>) -> Option<String> {
+    let mut vault = FakeVault::new();
+    for row in &mut vault.rows {
+        // Another subscription's plan must never price the selected credential.
+        row.plan_tier = if row.id == ONE {
+            plan_tier.map(str::to_owned)
+        } else {
+            Some("max_5x".into())
+        };
+    }
+    let rig = rig_with_vault(vault).await;
+    assert_eq!(
+        rig.send_captured(&main_requests()[0], |_| {}).await.status,
+        StatusCode::OK
+    );
+    let reports = eventually(|| {
+        let reports = rig.sessions.billing_reports();
+        (reports.len() == 1).then_some(reports)
+    })
+    .await;
+    assert_eq!(reports[0]["credential_id"], ONE);
+    let report = match crate::payer::report::Report::read(&reports[0]) {
+        crate::payer::report::Read::Billing(report) => report,
+        other => panic!("{other:?}"),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let payer = crate::payer::Payer::open(dir.path(), None).unwrap();
+    let row = crate::payer::report::Row::main(
+        &report,
+        "claude-code",
+        SESSION,
+        Some("req_standin_1".into()),
+    );
+    assert_eq!(payer.insert(&[row]).unwrap(), 1);
+    payer
+        .store()
+        .with_read(|c| c.query_row("SELECT charge_basis FROM payer_record", [], |r| r.get(0)))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_chosen_vault_plan_tier_writes_subscription_included() {
+    assert_eq!(
+        stored_charge_basis(Some("max_20x")).await.as_deref(),
+        Some("subscription_included")
+    );
+}
+
+#[tokio::test]
+async fn a_chosen_vault_record_without_a_plan_tier_writes_null_basis() {
+    assert_eq!(stored_charge_basis(None).await, None);
+    assert_eq!(stored_charge_basis(Some(" ")).await, None);
 }

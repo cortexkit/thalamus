@@ -8,7 +8,7 @@
 //! reply OpenCode stored; the earlier ones are `resend_first_attempt` rows.
 //!
 //! - **OpenCode 2** stores no provider id on its rows, so a stored assistant row takes the
-//!   oldest group whose final report agrees with it on every count the report gives. Older
+//!   oldest group whose final report agrees with its normalized counts. Older
 //!   groups are leftovers: requests that never got a row (an abort, a cut stream), or a
 //!   report that came after its row. Without leftovers going out, one of them would shift
 //!   every later match in the session by one. When no group agrees, the oldest group's
@@ -16,6 +16,13 @@
 //!   records from the transcript, is never counted twice. A row with no counts (a failed
 //!   or stopped step) can't be checked, so it takes the queue's only group, and nothing
 //!   when there are more.
+//!   OpenCode 2.2.3 (`core/src/session/usage.ts`) stores non-cached input and separates
+//!   output from reasoning, clamping output at zero. Compare total input including
+//!   cache reads and writes; check reported cache counts and reasoning individually.
+//!   Output is checked only when the report states whether it includes reasoning:
+//!   included output is the row's output plus reasoning, or at most its reasoning when
+//!   the row's output was clamped. Excluded output compares directly. Anthropic's
+//!   iteration counts are already summed in the reported usage and the stored row.
 //! - **Pi** stores the provider's `responseId`, so a report matches the row with the same
 //!   `provider_response_id`, in whichever order the two arrive.
 //! - **Leftovers** (and groups still waiting after [`super::WAIT_MS`] or when the session
@@ -71,8 +78,8 @@ impl RowCounts {
     }
 }
 
-/// Whether `report` agrees with a row holding `row`: it gives at least one count, and
-/// every count it gives is the row's. A report giving none can't vouch for any row, so a
+/// Whether `report` agrees with `row` in OpenCode's stored-count convention. A report
+/// giving no counts can't vouch for any row, so a
 /// cut request that reported nothing never takes the row of the request continuing it.
 /// On a fallback the row holds the sum of the models' counts, and so does the report's
 /// total.
@@ -81,8 +88,23 @@ pub(crate) fn agrees(report: &Report, row: &RowCounts) -> bool {
         return false;
     };
     let same = |given: Option<u64>, stored: u64| given.is_none_or(|given| given == stored);
-    same(total.input, row.input)
-        && same(total.output, row.output)
+    let input = u128::from(total.input.unwrap_or(0))
+        + u128::from(total.cache_read.unwrap_or(0))
+        + u128::from(total.cache_write_total().unwrap_or(0));
+    let stored_input =
+        u128::from(row.input) + u128::from(row.cache_read) + u128::from(row.cache_write);
+    let output_agrees = match (total.output, total.reasoning_included_in_output) {
+        (Some(output), Some(true)) if row.output == 0 && row.reasoning > 0 => {
+            output <= row.reasoning
+        }
+        (Some(output), Some(true)) => {
+            u128::from(output) == u128::from(row.output) + u128::from(row.reasoning)
+        }
+        (Some(output), Some(false)) => output == row.output,
+        _ => true,
+    };
+    input == stored_input
+        && output_agrees
         && same(total.cache_read, row.cache_read)
         && same(total.cache_write_total(), row.cache_write)
         && same(total.reasoning, row.reasoning)

@@ -334,6 +334,16 @@ impl Report {
             total.cache_write = add(total.cache_write, entry.usage.cache_write_total());
             total.reasoning = add(total.reasoning, entry.usage.reasoning);
         }
+        // A summed output has a known convention only if every contributing model
+        // explicitly states the same one; a missing or mixed flag cannot be guessed.
+        total.reasoning_included_in_output = entries
+            .first()
+            .and_then(|entry| entry.usage.reasoning_included_in_output)
+            .filter(|flag| {
+                entries
+                    .iter()
+                    .all(|entry| entry.usage.reasoning_included_in_output == Some(*flag))
+            });
         Some(total)
     }
 }

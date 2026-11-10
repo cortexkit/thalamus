@@ -12226,6 +12226,92 @@ async fn real_opencode2_fork_children_are_billed_before_they_go() {
     rig.running.shutdown().await;
 }
 
+/// A fork's billing reports join the assistant messages in the child's shared-server
+/// transcript, using the fork parent's owner but never the parent's session or message ids.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_fork_payer_rows_join_the_childs_stored_answers() {
+    let folder = crate::tests::scratch::scratch("real-opencode2-fork-payer-auth");
+    let plugin = folder.join("plugin");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("package.json"),
+        r#"{"name":"payer-billing-stand-in","private":true,"type":"module","main":"./index.mjs"}"#,
+    )
+    .unwrap();
+    std::fs::write(plugin.join("index.mjs"), PAYER_BILLING_STAND_IN).unwrap();
+    let hosts = crate::opencode2::Hosts {
+        plugins: vec![plugin],
+        env: std::collections::BTreeMap::from([(
+            "THALAMUS_TEST_PAYER".to_owned(),
+            folder.to_string_lossy().into_owned(),
+        )]),
+        ..Default::default()
+    };
+    let rig = Rig::start_hosting("real-opencode2-fork-payer", None, hosts).await;
+    let payer = crate::payer::Payer::open_declaring(&rig.root, None, ["opencode"].into()).unwrap();
+    rig.runner.enable_payer(payer.clone()).unwrap();
+    let binding = rig.binding("ses_fork_payer");
+    let mut head_plan = plan(&["aft", "prefrontal-core"]);
+    head_plan["fork_callers"] = json!(["reserved:prefrontal-core"]);
+    let status = rig.turn(&binding, json!({"prompt": "Head turn.", "send_id": "head-1", "model": model(), "plan": head_plan})).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let fork = rig.call(&binding, "session.fork_prepare", json!({})).await["fork_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let child = format!("ses_fork{}", fork.trim_start_matches("fork_"));
+    let declared: (Option<String>, i64) = payer.store().with_read(|c| c.query_row(
+        "SELECT owner_principal, declared_at_ms FROM payer_session WHERE harness='opencode' AND session=?1",
+        [&child], |r| Ok((r.get(0)?, r.get(1)?)))).unwrap();
+    assert_eq!(declared.0.as_deref(), Some("prefrontal-core"));
+    for (id, question) in [
+        ("first", "First billed question."),
+        ("second", "Second billed question."),
+    ] {
+        let answer = fork_ask(&rig, &binding, &fork, id, question).await.unwrap();
+        assert_eq!(answer["finish"], "end_turn", "{answer}");
+    }
+    let rows = || -> Vec<(Option<String>, String, i64)> {
+        payer.store().with_read(|c| c.prepare(
+            "SELECT step_ref, auth_selection, recorded_at_ms FROM payer_record WHERE harness='opencode' AND session=?1 AND request_kind='main' ORDER BY seq"
+        )?.query_map([&child], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect()).unwrap()
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    while rows().len() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "fork payer rows never came: {:?}; reported {:?}",
+            rows(),
+            std::fs::read_to_string(folder.join("reported.jsonl")).unwrap_or_default()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let stored: Vec<String> = server_store(&rig)
+        .prepare(
+            "SELECT id FROM session_message WHERE session_id=?1 AND type='assistant' ORDER BY seq",
+        )
+        .unwrap()
+        .query_map([&child], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(stored.len(), 2, "the child has two actual stored answers");
+    let rows = rows();
+    assert_eq!(
+        rows.iter().map(|row| row.0.clone()).collect::<Vec<_>>(),
+        stored.into_iter().map(Some).collect::<Vec<_>>()
+    );
+    for row in rows {
+        assert_eq!(row.1, "vault:stand-in");
+        assert!(
+            declared.1 <= row.2,
+            "child declared before its requests: {declared:?} {row:?}"
+        );
+    }
+    rig.running.shutdown().await;
+}
+
 /// A finished fork's child that someone deleted behind the runner's back is gone, which
 /// is all deleting it was for: its item leaves the billing roots file and the fork's
 /// records go, with no attempt repeated. A child whose delete keeps failing is tried

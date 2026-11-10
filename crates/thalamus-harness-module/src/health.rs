@@ -313,6 +313,9 @@ impl Health {
             .upgrade()
         {
             metrics["recovery"] = runner.recovery_status();
+            if let Some(payer) = runner.payer() {
+                metrics["payer"] = payer.health_detail();
+            }
             if let Some(relay) = runner.routing_relay_snapshot() {
                 metrics["routing_relay"] = relay;
             }
