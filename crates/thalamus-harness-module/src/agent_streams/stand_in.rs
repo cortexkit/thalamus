@@ -1,0 +1,322 @@
+//! A stand-in for Engram's `session-door`, for tests, faithful to its contract
+//! (`SESSION_WRITER_CONTRACT.md`, "Participant door"): one stream per container, admitted
+//! only at its durable end and at most 1 MiB a call; offsets, digests from the record
+//! index, flat reads, checkpoints over record boundaries and trims to a declared,
+//! cloud-covered checkpoint start, each refusing with the code and detail Engram sends.
+//! Tests move its cloud copy along, make it lose what it hadn't uploaded, inject a refusal
+//! or stall a method.
+use super::door::{hex, unhex, DoorError, Transport, PAYLOAD_CAP};
+use super::hash::{self, State};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Mutex;
+
+#[derive(Default)]
+struct Container {
+    /// The stream's bytes from `floor` to its durable end.
+    bytes: Vec<u8>,
+    floor: u64,
+    floor_state: State,
+    /// Each admitted record's `[start, end)` and the hash state at its end: the record
+    /// index `session.digest` and checkpoints answer from.
+    records: Vec<(u64, u64, State)>,
+    cloud: u64,
+    /// Declared checkpoints, start to end.
+    checkpoints: BTreeMap<u64, u64>,
+}
+
+impl Container {
+    fn end(&self) -> u64 {
+        self.floor + self.bytes.len() as u64
+    }
+
+    fn state_at(&self, end: u64) -> Option<State> {
+        if end == self.floor {
+            return Some(self.floor_state.clone());
+        }
+        self.records
+            .iter()
+            .find(|(_, at, _)| *at == end)
+            .map(|(_, _, state)| state.clone())
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    containers: HashMap<String, Container>,
+    /// Refusals to answer, in order, for the next calls of their method.
+    refusals: VecDeque<(String, String, Value)>,
+    stalled: HashSet<String>,
+    /// Calls waiting on a stalled method now.
+    held: usize,
+    /// Every call, by method.
+    calls: Vec<String>,
+    /// Upload every admit to the cloud at once.
+    instant_cloud: bool,
+}
+
+#[derive(Default)]
+pub struct StandInDoor {
+    inner: Mutex<Inner>,
+}
+
+impl StandInDoor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A door whose cloud copy keeps up with every admit.
+    pub fn uploading() -> Self {
+        let door = Self::default();
+        door.lock().instant_cloud = true;
+        door
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The stream's bytes from its floor, and the floor.
+    pub fn stream(&self, container: &str) -> (u64, Vec<u8>) {
+        let inner = self.lock();
+        inner
+            .containers
+            .get(container)
+            .map_or((0, Vec::new()), |c| (c.floor, c.bytes.clone()))
+    }
+
+    /// Each admit's `[start, end)`.
+    pub fn records(&self, container: &str) -> Vec<(u64, u64)> {
+        let inner = self.lock();
+        inner.containers.get(container).map_or(Vec::new(), |c| {
+            c.records
+                .iter()
+                .map(|(start, end, _)| (*start, *end))
+                .collect()
+        })
+    }
+
+    pub fn checkpoints(&self, container: &str) -> BTreeMap<u64, u64> {
+        let inner = self.lock();
+        inner
+            .containers
+            .get(container)
+            .map_or(BTreeMap::new(), |c| c.checkpoints.clone())
+    }
+
+    /// Upload the stream to the cloud through `to` (a record end), or all of it.
+    pub fn upload(&self, container: &str, to: Option<u64>) {
+        let mut inner = self.lock();
+        if let Some(c) = inner.containers.get_mut(container) {
+            let end = c.end();
+            c.cloud = to.unwrap_or(end).min(end).max(c.cloud);
+        }
+    }
+
+    /// Lose every byte the cloud doesn't hold, as Engram does when its own store is lost.
+    pub fn lose_unconfirmed(&self, container: &str) {
+        let mut inner = self.lock();
+        if let Some(c) = inner.containers.get_mut(container) {
+            let keep = (c.cloud - c.floor) as usize;
+            c.bytes.truncate(keep);
+            let cloud = c.cloud;
+            c.records.retain(|(_, end, _)| *end <= cloud);
+            c.checkpoints.retain(|_, end| *end <= cloud);
+        }
+    }
+
+    /// Answer the next call of `method` with this refusal.
+    pub fn refuse_next(&self, method: &str, code: &str, detail: Value) {
+        self.lock()
+            .refusals
+            .push_back((method.into(), code.into(), detail));
+    }
+
+    /// Never answer `method` until [`Self::release`].
+    pub fn stall(&self, method: &str) {
+        self.lock().stalled.insert(method.into());
+    }
+
+    pub fn release(&self, method: &str) {
+        self.lock().stalled.remove(method);
+    }
+
+    /// How many calls are waiting on a stalled method now.
+    pub fn held(&self) -> usize {
+        self.lock().held
+    }
+
+    /// How many times `method` was called.
+    pub fn calls(&self, method: &str) -> usize {
+        self.lock().calls.iter().filter(|m| *m == method).count()
+    }
+
+    fn execute(&self, method: &str, params: &Value) -> Result<Value, DoorError> {
+        let mut inner = self.lock();
+        inner.calls.push(method.into());
+        if let Some(at) = inner.refusals.iter().position(|(m, _, _)| m == method) {
+            let (_, code, detail) = inner.refusals.remove(at).expect("found above");
+            return Err(refusal(&code, detail));
+        }
+        let container = params["sessionRef"]
+            .as_str()
+            .filter(|reference| reference.len() == 32 && unhex(reference).is_some())
+            .ok_or_else(|| refusal("invalid_request", json!({"field": "sessionRef"})))?
+            .to_owned();
+        let instant_cloud = inner.instant_cloud;
+        let c = inner.containers.entry(container).or_default();
+        let number = |field: &str| {
+            params[field]
+                .as_u64()
+                .ok_or_else(|| refusal("invalid_request", json!({ "field": field })))
+        };
+        match method {
+            "session.admit" => {
+                let encoded = params["bytes"]
+                    .as_str()
+                    .ok_or_else(|| refusal("invalid_request", json!({"field": "bytes"})))?;
+                if encoded.len() > PAYLOAD_CAP * 2 {
+                    return Err(refusal("record_too_large", json!({"cap": PAYLOAD_CAP})));
+                }
+                let bytes = unhex(encoded)
+                    .ok_or_else(|| refusal("invalid_request", json!({"field": "bytes"})))?;
+                let from = number("fromOffset")?;
+                if from != c.end() {
+                    return Err(refusal(
+                        "offset_mismatch",
+                        json!({"expectedOffset": c.end()}),
+                    ));
+                }
+                let mut state = c.state_at(from).unwrap_or_else(|| {
+                    let mut state = c.floor_state.clone();
+                    state.update(&c.bytes);
+                    state
+                });
+                state.update(&bytes);
+                c.bytes.extend_from_slice(&bytes);
+                let end = c.end();
+                c.records.push((from, end, state));
+                if instant_cloud {
+                    c.cloud = end;
+                }
+                Ok(json!({"durableOffset": end, "cloudOffset": c.cloud}))
+            }
+            "session.offsets" => Ok(json!({"durableOffset": c.end(), "cloudOffset": c.cloud})),
+            "session.cover" => {
+                c.cloud = c.end();
+                Ok(json!({"durableOffset": c.end(), "cloudOffset": c.cloud}))
+            }
+            "session.digest" => {
+                let end = match params.get("end") {
+                    Some(_) => number("end")?,
+                    None => c.end(),
+                };
+                if end > c.end() {
+                    return Err(refusal(
+                        "offset_out_of_range",
+                        json!({"streamEnd": c.end()}),
+                    ));
+                }
+                if end < c.floor {
+                    return Err(refusal("below_floor", json!({"floor": c.floor})));
+                }
+                let state = if end == 0 {
+                    State::default()
+                } else {
+                    c.state_at(end)
+                        .ok_or_else(|| refusal("digest_unindexed", Value::Null))?
+                };
+                let midstate = hash::midstate(&c.floor_state);
+                Ok(json!({"end": end, "digest": state.hex(), "floor": c.floor,
+                    "midstate": {"chaining": midstate.chaining, "tail": midstate.tail}}))
+            }
+            "session.read" => {
+                let from = number("fromOffset")?;
+                let limit = number("limit")?;
+                if limit as usize > PAYLOAD_CAP {
+                    return Err(refusal("record_too_large", json!({"cap": PAYLOAD_CAP})));
+                }
+                if from > c.end() {
+                    return Err(refusal(
+                        "offset_out_of_range",
+                        json!({"streamEnd": c.end()}),
+                    ));
+                }
+                if from < c.floor {
+                    return Err(refusal("below_floor", json!({"floor": c.floor})));
+                }
+                let to = (from + limit).min(c.end());
+                let page = &c.bytes[(from - c.floor) as usize..(to - c.floor) as usize];
+                Ok(
+                    json!({"bytes": hex(page), "fromOffset": from, "endOffset": to,
+                    "streamEnd": c.end()}),
+                )
+            }
+            "session.checkpoint" => {
+                let start = number("start")?;
+                let end = number("end")?;
+                let is_start = start == c.floor || c.records.iter().any(|(at, _, _)| *at == start);
+                let is_end = c.records.iter().any(|(_, at, _)| *at == end);
+                if start >= end || end > c.end() || start < c.floor || !is_start || !is_end {
+                    return Err(refusal("checkpoint_invalid_offsets", Value::Null));
+                }
+                if start != 0 && c.state_at(start).is_none() {
+                    return Err(refusal("checkpoint_unindexed", Value::Null));
+                }
+                let kept = c.checkpoints.entry(start).or_insert(end);
+                *kept = (*kept).max(end);
+                Ok(json!({"start": start, "end": *kept}))
+            }
+            "session.trim" => {
+                let floor = number("floor")?;
+                let Some(&end) = c.checkpoints.get(&floor) else {
+                    return Err(refusal("trim_checkpoint_unknown", Value::Null));
+                };
+                if end > c.cloud {
+                    return Err(refusal("trim_checkpoint_uncovered", Value::Null));
+                }
+                if floor > c.floor {
+                    let state = c.state_at(floor).expect("a checkpoint start is indexed");
+                    c.bytes.drain(..(floor - c.floor) as usize);
+                    c.floor = floor;
+                    c.floor_state = state;
+                    c.records.retain(|(_, at, _)| *at > floor);
+                }
+                Ok(json!({"requestedFloor": floor, "committedFloor": c.floor}))
+            }
+            other => Err(refusal(
+                "invalid_request",
+                json!({"method": other, "service": "session-door"}),
+            )),
+        }
+    }
+}
+
+fn refusal(code: &str, detail: Value) -> DoorError {
+    DoorError {
+        code: code.into(),
+        detail: (!detail.is_null()).then_some(detail),
+        message: format!("stand-in session door refused: {code}"),
+    }
+}
+
+#[async_trait::async_trait]
+impl Transport for StandInDoor {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, DoorError> {
+        if self.lock().stalled.contains(method) {
+            /// Counts the call as held until it goes on or its caller drops it.
+            struct Holding<'a>(&'a StandInDoor);
+            impl Drop for Holding<'_> {
+                fn drop(&mut self) {
+                    self.0.lock().held -= 1;
+                }
+            }
+            self.lock().held += 1;
+            let _holding = Holding(self);
+            while self.lock().stalled.contains(method) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+        self.execute(method, &params)
+    }
+}

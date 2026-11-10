@@ -54,11 +54,20 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
             must_never_reach: vec![],
         }))
         .provides(vec![ProviderRole::ManagementSurface {
-            operations: vec![ManagementOperation {
-                name: "events_get".into(),
-                kind: ManagementOperationKind::Query,
-                description: None,
-            }],
+            operations: vec![
+                ManagementOperation {
+                    name: "events_get".into(),
+                    kind: ManagementOperationKind::Query,
+                    description: None,
+                },
+                // The operator rebuilds harness data missing from disk from the agent
+                // streams in Engram (`crate::agent_streams`).
+                ManagementOperation {
+                    name: crate::agent_streams::RESTORE_OPERATION.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: None,
+                },
+            ],
             config_schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
             observability: vec![],
             identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
@@ -423,6 +432,9 @@ pub(crate) fn open_runner(
             tracing::error!(target: "payer", %error, "the payer store didn't open; requests go without payer rows");
         }
     }
+    // The agent streams' cursor chain is applied at every start, streams on or off, so a
+    // start's chains don't depend on the configuration.
+    crate::agent_streams::migrate(store)?;
     open_compaction(
         &runner,
         store,
@@ -530,6 +542,7 @@ async fn run_inner(
     let health = Arc::new(Health::default());
     health.connected(true);
     let boot = tokio::task::spawn_blocking(move || open_ledger(&ack)).await?;
+    let mut agent_streams = None;
     let (ledger, runner, events, opencode2, claude_code, pi, _vault_relay, routing) = match boot {
         Ok((store, ledger, root)) => {
             let high_water = ledger
@@ -538,6 +551,7 @@ async fn run_inner(
                 .high_water()
                 .ok_or("high-water check missing")?;
             health.high_water(high_water.report().metrics());
+            let restored = crate::agent_streams::restore_reported(high_water.report());
             crate::high_water::start_top_up(&high_water);
             health.storage(None);
             health.watch_lease(&store);
@@ -578,6 +592,26 @@ async fn run_inner(
                 nonce.as_ref(),
             )?;
             observe(events.clone());
+            // Agent streams, when the configuration turns them on. A failure to start them
+            // is logged and leaves every session served.
+            let door = Arc::new(crate::agent_streams::live::SubcDoor::new(
+                connection_file_path.clone(),
+                nonce.as_ref(),
+            ));
+            agent_streams = crate::agent_streams::open(
+                &root,
+                &store,
+                door,
+                &runner,
+                opencode2.clone(),
+                &health,
+                restored,
+            )
+            .inspect_err(|error| {
+                tracing::error!(target: "agent_streams", %error, "agent streams didn't start");
+            })
+            .ok()
+            .flatten();
             // The vault relay, when the configuration turns it on: the hosts' auth plugins
             // then reach the vault only through it. It lives until this start ends. One
             // that can't start is logged and leaves the hosts the hosted marker alone, so
@@ -665,13 +699,21 @@ async fn run_inner(
         Ok::<_, Error>(())
     });
     let result = tokio::select! {
-        result = serve_with_runner(&mut reader, &tx, health.clone(), events, runner.clone()) => result,
+        result = serve_with_services(
+            &mut reader,
+            &tx,
+            health.clone(),
+            events,
+            runner.clone(),
+            agent_streams.as_ref().map(|started| started.restorer.clone()),
+        ) => result,
         result = &mut writer_task => match result { Ok(Ok(())) => Ok(()), Ok(Err(e)) => Err(e), Err(e) => Err(e.into()) },
     };
     let stop_deadline = tokio::time::Instant::now() + Duration::from_secs(25);
     if let Some(watcher) = watcher {
         watcher.abort();
     }
+    drop(agent_streams);
     let stop_opencode2 = async {
         if let Some(opencode2) = &opencode2 {
             opencode2.shutdown().await;
@@ -853,6 +895,19 @@ pub async fn serve_with_runner<R: AsyncRead + Unpin>(
     events: Option<Arc<crate::session_events::Publisher>>,
     runner: Option<Arc<crate::runner::Runner>>,
 ) -> Result<(), Error> {
+    serve_with_services(reader, tx, health, events, runner, None).await
+}
+
+/// [`serve_with_runner`], also serving `agent_streams.restore` with `restorer` when agent
+/// streams are on.
+pub async fn serve_with_services<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    tx: &mpsc::Sender<Frame>,
+    health: Arc<Health>,
+    events: Option<Arc<crate::session_events::Publisher>>,
+    runner: Option<Arc<crate::runner::Runner>>,
+    restorer: Option<Arc<crate::agent_streams::Restorer>>,
+) -> Result<(), Error> {
     let mut recovery_jobs = tokio::task::JoinSet::<()>::new();
     if let Some(runner) = &runner {
         health.runner(runner);
@@ -1006,6 +1061,39 @@ pub async fn serve_with_runner<R: AsyncRead + Unpin>(
                             })
                             .await;
                             if let Ok(Ok(response)) = response {
+                                let _ = send(&egress, response).await;
+                            }
+                        });
+                        continue;
+                    }
+                    // The operator's restore from agent streams, a management request.
+                    if frame.body.len() <= MAX_REQUEST_BYTES
+                        && crate::agent_streams::is_restore(&frame.body)
+                    {
+                        let principal = binding
+                            .as_ref()
+                            .and_then(|(principal, ..)| principal.clone());
+                        let scoped = binding
+                            .as_ref()
+                            .is_some_and(|(_, _, stamp, _)| stamp.is_some());
+                        let (restorer, egress) = (restorer.clone(), tx.clone());
+                        event_jobs.spawn(async move {
+                            let answer = crate::agent_streams::serve_restore(
+                                restorer.as_deref(),
+                                principal.as_ref(),
+                                scoped,
+                                &frame.body,
+                            )
+                            .await;
+                            let response = match answer {
+                                Ok(result) => reply(
+                                    &frame,
+                                    FrameType::Response,
+                                    serde_json::json!({"result": result}),
+                                ),
+                                Err((code, message)) => error(&frame, code, &message),
+                            };
+                            if let Ok(response) = response {
                                 let _ = send(&egress, response).await;
                             }
                         });

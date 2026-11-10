@@ -25,6 +25,7 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness pi-head remove --data <module data folder> --name <head>` | Unlist a head; a running module stops it. |
 | `ck-thalamus-harness pi-head list --data <module data folder>` | Print each listed head as one JSON line. |
 | `ck-thalamus-harness move-sessions --from <store> --to <store> --runner-from <module> --session <id>... [--harness <name>] [--dry-run]` | Copy sessions another runner hosted into this module's store, with both modules stopped (§3.3). |
+| `ck-thalamus-harness restore-agents --connection <connection-file> [--session <session-ref>]... [--dry-run]` | Have the running module rebuild streamed agent sessions whose harness data is missing, from their Engram streams (§4). It prints what the module would rebuild before anything runs. |
 
 Exactly one command is accepted. The whole argument list is parsed first, so an
 unknown argument is refused before the launch nonce, the connection file or the daemon
@@ -72,6 +73,11 @@ send `billing` reports. Rows that do arrive from an undeclared host are still wr
 host added to the list has its live sessions declared at the next start, before their
 next request. Any other field, or a name that isn't one of the three, is refused by name;
 the module then serves without payer rows and logs why.
+
+The `agent_streams` section, `{"enabled": true}`, turns on per-agent chat history
+streams to Engram's `session-door`: each agent head's harness history is streamed into a
+container of its own, so `restore-agents` can rebuild it. It is off when the file or the
+section is missing, and any other field is refused by name.
 
 ### 2.2 Data folder
 
@@ -213,8 +219,14 @@ a session is one it doesn't know how to move. It prints a JSON report: per sessi
 old and new reference, the boundary entry and the rows copied from each table.
 ## 4. Management operations
 
-The module declares one management operation, `events_get` (query), described in
-[session events](harness-session-events.md#events_get). The `llm-runner/v1` ops are
+The module declares two management operations: `events_get` (query), described in
+[session events](harness-session-events.md#events_get), and `agent_streams.restore`
+(mutate), which `restore-agents` calls. `agent_streams.restore` answers only an unscoped
+direct caller, the operator, as `ck` reaches the module; every module is refused
+`caller_forbidden`, and while agent streams are off it is refused `unavailable`. Its
+params are `{dry_run?, sessions?}`; it answers each streamed session with `action`
+(`present`, `rebuild` on a dry run, `rebuilt`) or `refused {code, message}`. The
+`llm-runner/v1` ops are
 served on session-bound routes beside it (see
 [the llm-runner surface](harness-llm-runner.md)), and the `compaction-runner/v1` ops on
 the routes a session's compaction provider opens. Any other method is refused as
@@ -225,10 +237,14 @@ the routes a session's compaction provider opens. Any other method is refused as
 `health.check` answers `Ok` or `Degraded`, never `Failing`, while the process can
 answer. The detail is the first component that is not ready, in this order: `store`,
 `lease`, `migration`, `control`, `host_readiness`, `bridge_handshake`,
-`observation_quality`, `opencode_billing`. The metrics report each as
+`observation_quality`, `opencode_billing`, `routing_outbox`, `agent_streams`. The
+metrics report each as
 `{ready, reason}`, together with `engram_catalog`, `scan_cache`, `high_water`,
 `session_events`, `native_tools` when configured, the sessions, recovery and the
 routing relay. Proven by `health::tests::health_separates_components_and_never_fails`.
+A stopped agent stream degrades the module with the detail `agent stream stopped:
+<session_ref>: <code>`, proven by
+`health::tests::a_stopped_agent_stream_degrades_naming_its_session_and_code`.
 
 `lease` is brought up to date as each report is built, with no timer: it reads the
 store's writer fence, bounded to one second, and reports the lease lost once a newer

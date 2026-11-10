@@ -51,6 +51,8 @@ const CONTENT_TABLES: &[&str] = &[
     // (`Tx::payer_retire`), so erasing them loses no payer row.
     "harness_runner_payer_report",
     "harness_runner_payer_awaiting",
+    "harness_runner_agent_stream",
+    "harness_runner_agent_stream_id",
 ];
 
 pub(super) fn enable(db: &SqliteStore) -> Result<(), Error> {

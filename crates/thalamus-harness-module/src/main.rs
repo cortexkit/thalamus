@@ -25,7 +25,8 @@ fn main() -> Result<(), Error> {
              ck-thalamus-harness pi-head add --data <module data folder> --name <head> --session-file <file>\n\
              ck-thalamus-harness pi-head remove --data <module data folder> --name <head>\n\
              ck-thalamus-harness pi-head list --data <module data folder>\n\
-             ck-thalamus-harness move-sessions --from <store> --to <store> --runner-from <module> --session <id>... [--dry-run]"
+             ck-thalamus-harness move-sessions --from <store> --to <store> --runner-from <module> --session <id>... [--dry-run]\n\
+             ck-thalamus-harness restore-agents --connection <connection-file> [--session <session-ref>]... [--dry-run]"
         ),
         Command::RestoreInstall(args) => {
             std::process::exit(thalamus_harness_module::restore_install::run(args))
@@ -40,6 +41,9 @@ fn main() -> Result<(), Error> {
         Command::MoveSessions(args) => {
             std::process::exit(thalamus_harness_module::move_sessions::run(args))
         }
+        Command::RestoreAgents(args) => std::process::exit(
+            thalamus_harness_module::agent_streams::command::run(args),
+        ),
         Command::Run(path) => {
             // Keep the writer alive until the frame loop and all shutdown work finish.
             let _log = thalamus_harness_module::logging::install();

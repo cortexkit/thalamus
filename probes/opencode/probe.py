@@ -142,6 +142,13 @@ class Mock(BaseHTTPRequestHandler):
                 "tool_calls": [{"id": "call_each", "type": "function", "function": {
                     "name": "bash", "arguments": '{"command":"printf EACH_TOOL","description":"Print a probe marker"}'}}]}
             answer["choices"][0]["finish_reason"] = "tool_calls"
+        elif "EDIT_TURN" in asked:
+            # One call to the `edit` tool in the turn that asks for it: a session's
+            # history then holds an edit as well as a shell call.
+            answer["choices"][0]["message"] = {"role": "assistant", "content": None,
+                "tool_calls": [{"id": "call_edit", "type": "function", "function": {
+                    "name": "edit", "arguments": '{"filePath":"notes.txt","oldString":"draft","newString":"final"}'}}]}
+            answer["choices"][0]["finish_reason"] = "tool_calls"
         elif last.get("role") == "user" and "ABSENT_TOOL_PROBE" in json.dumps(last.get("content")):
             # A call to a tool the session does not offer; OpenCode must answer it with an
             # error result instead of failing the run.

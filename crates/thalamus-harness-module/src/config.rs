@@ -156,9 +156,65 @@ impl VaultRelayConfig {
     }
 }
 
+/// Section `name` of the module's configuration file in `root` (the file
+/// `THALAMUS_HARNESS_CONFIG` names, or `config.json` there), or its default when the file
+/// or the section is missing. A field the section's type doesn't know is refused by name.
+pub(crate) fn section<T: serde::de::DeserializeOwned + Default>(
+    root: &Path,
+    name: &str,
+) -> Result<T, crate::Error> {
+    section_in(&config_path(root), name)
+}
+
+fn section_in<T: serde::de::DeserializeOwned + Default>(
+    path: &Path,
+    name: &str,
+) -> Result<T, crate::Error> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(error) => return Err(format!("module config {}: {error}", path.display()).into()),
+    };
+    let file: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("module config {}: {error}", path.display()))?;
+    match file.get(name) {
+        None | Some(serde_json::Value::Null) => Ok(T::default()),
+        Some(section) => Ok(serde_json::from_value(section.clone())
+            .map_err(|error| format!("module config {}: {name}: {error}", path.display()))?),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Agent streams stay off unless the configuration turns them on, and a field the
+    /// section doesn't know is refused by name.
+    #[test]
+    fn agent_streams_are_off_unless_the_configuration_turns_them_on() {
+        use crate::agent_streams::Config;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let read = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            section_in::<Config>(&path, "agent_streams").map_err(|error| error.to_string())
+        };
+        assert_eq!(
+            section_in::<Config>(&dir.path().join("absent.json"), "agent_streams").unwrap(),
+            Config { enabled: false }
+        );
+        assert_eq!(read("{}").unwrap(), Config { enabled: false });
+        assert_eq!(
+            read(r#"{"agent_streams": {}}"#).unwrap(),
+            Config { enabled: false }
+        );
+        assert_eq!(
+            read(r#"{"agent_streams": {"enabled": true}}"#).unwrap(),
+            Config { enabled: true }
+        );
+        let refused = read(r#"{"agent_streams": {"enabled": true, "window": 1}}"#).unwrap_err();
+        assert!(refused.contains("window"), "{refused}");
+    }
 
     #[test]
     fn the_vault_relay_is_off_unless_the_configuration_turns_it_on() {
