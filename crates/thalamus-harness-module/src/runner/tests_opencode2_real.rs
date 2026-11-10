@@ -12803,8 +12803,9 @@ mod compaction_moved;
 /// into the shared server the way the real auth plugins are. On each model request of the
 /// probe provider it reports one billing record through the routing accessor, with the
 /// request's kind, as the real plugin does once the request ends. The stand-in model
-/// reports no usage, so OpenCode stores each reply with zero counts, and the `primary`
-/// report gives zero counts too. Every other kind (a title) reports counts of its own.
+/// reports one input and one output token for every answer (`probes/opencode/probe.py`),
+/// which OpenCode stores on the reply, so the `primary` report gives those counts and is
+/// matched by them. Every other kind (a title) reports counts of its own.
 const PAYER_BILLING_STAND_IN: &str = r#"import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -12824,7 +12825,7 @@ export default {
         request_kind: draft.kind, credential_id: "vault:stand-in", account_id: "acct-stand-in",
         provider: "probe", model: "probe", provider_request_id: `req_stand_in_${sent}`,
         status: 200, outcome: "completed", attempt: 1,
-        usage: draft.kind === "primary" ? { input: 0, output: 0 } : { input: 11, output: 2 },
+        usage: draft.kind === "primary" ? { input: 1, output: 1 } : { input: 11, output: 2 },
         // Cache facts, which the module takes and ignores for now.
         cache_ttl_ms: 300000, warming: { on: false },
       };
@@ -12914,15 +12915,21 @@ async fn real_opencode2_billing_reports_match_their_stored_rows_in_the_payer_sto
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    let assistants: Vec<String> = server_store(&rig)
+    let stored: Vec<(String, String)> = server_store(&rig)
         .prepare(
-            "SELECT id FROM session_message WHERE session_id=?1 AND type='assistant' ORDER BY seq",
+            "SELECT id, data FROM session_message WHERE session_id=?1 AND type='assistant' ORDER BY seq",
         )
         .unwrap()
-        .query_map([&native], |r| r.get(0))
+        .query_map([&native], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
+    let assistants: Vec<String> = stored.iter().map(|(id, _)| id.clone()).collect();
+    // What OpenCode stored on each reply, for a failure to show beside the reports.
+    let tokens: Vec<Value> = stored
+        .iter()
+        .map(|(_, data)| serde_json::from_str::<Value>(data).unwrap_or_default()["tokens"].clone())
+        .collect();
     let rows = rows();
     let main: Vec<Option<String>> = rows
         .iter()
@@ -12932,7 +12939,7 @@ async fn real_opencode2_billing_reports_match_their_stored_rows_in_the_payer_sto
     let expected: Vec<Option<String>> = assistants.iter().cloned().map(Some).collect();
     assert_eq!(
         main, expected,
-        "each primary report names its stored row: {rows:?}"
+        "each primary report names its stored row: {rows:?}; the replies' tokens {tokens:?}"
     );
     for row in &rows {
         assert_eq!(
