@@ -94,6 +94,14 @@ function reportedModel(model: PiModel | undefined): ReportedModel | null {
 // Takes the launch token once, at extension load, and removes it from the process
 // environment, so the tools Pi runs don't inherit it. Answers undefined when there is
 // none, or it isn't a token the module makes (64 lowercase hex characters).
+// Where a hosted head keeps its sessions' report queues (head/outbox.ts): beside Pi's
+// agent folder in the head's own folder of the module's data, `<data>/pi-heads/<head>/`,
+// which outlives Pi. Without an agent folder the module named, the extension keeps none.
+export function outboxDir(env: NodeJS.ProcessEnv) {
+  const agent = env.PI_CODING_AGENT_DIR;
+  return typeof agent === "string" && agent.startsWith("/") ? join(dirname(agent), "outbox") : undefined;
+}
+
 export function takeLaunchToken(env: NodeJS.ProcessEnv = process.env) {
   const token = env[LAUNCH_ENV];
   delete env[LAUNCH_ENV];
@@ -177,7 +185,8 @@ export function registerHead(pi: ExtensionAPI, { readVersion = readPiVersion, co
           warn(ctx, "A persisted Pi session and project directory are required.");
           return;
         }
-        connection = connect(holder?.link ? { link: holder.link } : {});
+        const queues = outboxDir(env);
+        connection = connect(holder?.link ? { link: holder.link, ...(queues ? { outboxDir: queues } : {}) } : {});
         const initial = await connection.open({
           session_id: id, session_file: file, cwd: ctx.cwd, pi_version: version,
           model: reportedModel(ctx.model), launch,

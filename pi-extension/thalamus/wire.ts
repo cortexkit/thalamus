@@ -100,6 +100,8 @@ export type OpenBody = {
   pi_version: string;
   model: ReportedModel | null;
   launch: string;
+  // Set when the extension keeps a report queue for the session (head/outbox.ts).
+  outbox?: 1;
 };
 
 // One delivery the module offers Pi in a window state (`pushes`): a send to deliver as a
@@ -140,6 +142,8 @@ export type OpenState = WindowState & {
   surface_generation?: number;
   tools?: PlanTool[];
   system_text?: string | null;
+  // The store the module answers from, which each queued report is kept with.
+  store_epoch?: string;
 };
 export type OpenAnswer = OpenState & { session_token: string };
 
@@ -158,6 +162,10 @@ export type StepAnswer = {
   plan?: HostPlan;
   ride_plan?: RidePlan;
   turn_notes?: TurnNote[];
+  // The store the module answers from, and the run the request belongs to: what a report
+  // about the request is keyed with if it has to be queued.
+  store_epoch?: string;
+  report?: { run_id?: string };
 };
 // POST /pi/step/refused: a model request the extension refused, and why.
 export type StepRefusedBody = { reason: string; detail?: string };

@@ -9,6 +9,9 @@
 // answers only for sessions it hosts.
 import { randomUUID } from "node:crypto";
 import { closeSync, readSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
+import { fileQueue } from "./outbox.ts";
+import type { QueuedReport, ReportKey, ReportQueue } from "./outbox.ts";
 import type {
   Context,
   HostContext,
@@ -63,7 +66,21 @@ export const OUTAGE_MS = 5 * 60_000;
 const RETRY_MS = 100;
 const RETRY_MAX_MS = 2_000;
 // What a test passes in place of the outage's bound, its pauses and its clock.
-export type Waiting = { outageMs?: number; retryMs?: number; now?: () => number; sleep?: (ms: number) => Promise<unknown> };
+export type Waiting = {
+  outageMs?: number; retryMs?: number; now?: () => number; sleep?: (ms: number) => Promise<unknown>;
+  // Where the plugin keeps each session's report queue (outbox.ts). Given, every request
+  // tells the module the plugin keeps one, and step refusals and render reports go through
+  // the queue; without it they are sent as before.
+  outboxDir?: string;
+};
+
+// Where the plugin keeps its sessions' report queues: in the server's own state folder,
+// which the module gives each server it starts and which outlives the server. A server
+// without one keeps none.
+export function outboxDirOf(env: NodeJS.ProcessEnv) {
+  const state = env.XDG_STATE_HOME;
+  return typeof state === "string" && isAbsolute(state) ? join(state, "thalamus-outbox") : undefined;
+}
 // One tool request's wait. The module answers each `execute` or `wait` within its own
 // slice (under a minute), `pending` while the call still runs, so no request outlives
 // the runtime's own fetch limit (Bun gives up after 360 s) however long a call is held.
@@ -182,7 +199,7 @@ export function linkFromEnv(env: NodeJS.ProcessEnv): Link {
 
 export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
   outageMs = OUTAGE_MS, retryMs = RETRY_MS, now = () => performance.now(),
-  sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms)),
+  sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms)), outboxDir,
 }: Waiting = {}): ModuleCall {
   // The outage in progress: when its first failure was seen. One for the link, whatever
   // route met it.
@@ -226,8 +243,12 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
     }
   }
   // `text` is sent as it is on every attempt: a request sent again is the same bytes.
-  async function send(path: Route, text: string, ms: number, retry: Retry): Promise<any> {
+  async function send(path: Route, text: string, ms: number, retry: Retry, session?: string): Promise<any> {
     for (let pause = retryMs; ; pause = Math.min(pause * 2, RETRY_MAX_MS)) {
+      // A session's report queue reaches the module before any other request of that
+      // session after the plugin loads and after each outage, a request sent again
+      // included.
+      if (session !== undefined && !drained.has(session)) await drain(session).catch(() => {});
       const left = outage ? deadline() - now() : Infinity;
       try {
         // During an outage an attempt waits at most what is left of it; past its deadline
@@ -235,7 +256,12 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
         return await attempt(path, text, left > 0 ? Math.min(ms, left) : ms);
       } catch (error) {
         if (!isOutage(error)) throw error;
-        outage ??= { since: now() };
+        if (!outage) {
+          outage = { since: now() };
+          // The module may be another instance once it answers again: each session's
+          // queue goes to it first.
+          drained.clear();
+        }
         if (retry === "queue") {
           cancels.push({ path, text });
           return { accepted: true, queued: true };
@@ -250,8 +276,96 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
   // that same id: a route with effects answers a repeat of an id with the answer it gave
   // (the module's `answer_once`) rather than acting twice. A body that already names one
   // keeps it.
-  const call = (async (path: Route, body: unknown, ms = ROUTE_MS) =>
-    send(path, JSON.stringify(withRequestId(body)), ms, retryOf(path, body))) as ModuleCall;
+  // Each session's report queue, the sessions whose queue reached the module since the
+  // last outage, and what the module's step answers last named for each session: the store
+  // they came from, the run of the last step with how many of its steps were answered,
+  // whether the step asked last was answered, and the renders reported since.
+  const queues = new Map<string, ReportQueue>();
+  const drained = new Set<string>();
+  const draining = new Map<string, Promise<void>>();
+  // Sessions whose report was kept while their queue was being sent: it goes with another
+  // send right after.
+  const drainAgain = new Set<string>();
+  const named = new Map<string, { epoch?: string; run: string; steps: number; answered: boolean; renders: number }>();
+  const queueOf = (session: string) => {
+    let queue = queues.get(session);
+    if (!queue) queues.set(session, queue = fileQueue(join(outboxDir!, `${encodeURIComponent(session)}.jsonl`)));
+    return queue;
+  };
+  const namedOf = (session: string) => {
+    let seen = named.get(session);
+    if (!seen) named.set(session, seen = { run: "", steps: 0, answered: false, renders: 0 });
+    return seen;
+  };
+  // Sends the session's whole queue and drops what the module acknowledged. One at a time
+  // per session; a report kept meanwhile goes with the next. A module that no longer knows
+  // the session can never apply its reports, so they are dropped.
+  function drain(session: string): Promise<void> {
+    let running = draining.get(session);
+    if (running) {
+      drainAgain.add(session);
+      return running;
+    }
+    running = (async () => {
+      try {
+        const queue = queueOf(session);
+        const entries = queue.entries();
+        const reply = await send("/oc2/outbox", JSON.stringify({ session_id: session, request_id: randomUUID(), outbox: 1, entries }),
+          ROUTE_MS, "wait");
+        queue.settle(entries, reply?.managed === false ? entries.map(() => ({ refused: "not_hosted" })) : reply?.acks);
+        drained.add(session);
+      } finally {
+        draining.delete(session);
+        if (drainAgain.delete(session)) void drain(session).catch(() => {});
+      }
+    })();
+    draining.set(session, running);
+    return running;
+  }
+  // Keeps a report in the session's queue, keyed by the run and step it is about, and sends
+  // the queue. A refusal of a step the module answered names that step; one of a step it
+  // never answered names no run, and the module takes it as the run in progress when it
+  // was made. Nothing waits for the module.
+  function report(session: string, kind: QueuedReport["kind"], body: Record<string, unknown>) {
+    const seen = namedOf(session);
+    const queue = queueOf(session);
+    const made = Date.now();
+    let key: ReportKey;
+    if (kind === "rendered") key = { run_id: seen.run, step: seen.steps, attempt: seen.renders++ };
+    else if (seen.answered) key = { run_id: seen.run, step: seen.steps, attempt: 0 };
+    else key = { run_id: "", step: made, attempt: 0 };
+    if (kind === "refused") {
+      key.attempt = queue.entries().filter((entry) => entry.kind === kind
+        && entry.key?.run_id === key.run_id && entry.key?.step === key.step).length;
+    }
+    const { session_id: _session, ...fields } = body;
+    queue.add({ ...fields, kind, key, store_epoch: seen.epoch, made_at_ms: made });
+    void drain(session).catch(() => {});
+    return { accepted: true, queued: true };
+  }
+  const call = (async (path: Route, body: unknown, ms = ROUTE_MS) => {
+    const fields = body !== null && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : undefined;
+    const session = outboxDir !== undefined && typeof fields?.session_id === "string" ? fields.session_id : undefined;
+    if (session === undefined) return send(path, JSON.stringify(withRequestId(body)), ms, retryOf(path, body));
+    if (path === "/oc2/step/refused") return report(session, "refused", fields!);
+    if (path === "/oc2/step/rendered") return report(session, "rendered", fields!);
+    const step = path === "/oc2/surface" && fields!.step === true;
+    if (step) namedOf(session).answered = false;
+    // Every request says the plugin keeps a report queue.
+    const answer = await send(path, JSON.stringify({ ...withRequestId(body) as object, outbox: 1 }), ms, retryOf(path, body), session);
+    if (step) {
+      const seen = namedOf(session);
+      if (typeof answer?.store_epoch === "string") seen.epoch = answer.store_epoch;
+      const run = answer?.report?.run_id;
+      if (typeof run === "string") {
+        if (run !== seen.run) Object.assign(seen, { run, steps: 0 });
+        seen.steps += 1;
+        seen.renders = 0;
+        seen.answered = true;
+      }
+    }
+    return answer;
+  }) as ModuleCall;
   call.outageMs = () => pastOutages + (outage ? now() - outage.since : 0);
   return call;
 }
@@ -869,6 +983,6 @@ export default {
     // The vault accessor plugin, listed before them, has installed the accessor already;
     // that one is kept.
     installVaultOnce(process.env);
-    await Promise.all(setupWith(ctx, () => createClient(linkFromEnv(process.env))));
+    await Promise.all(setupWith(ctx, () => createClient(linkFromEnv(process.env), fetch, { outboxDir: outboxDirOf(process.env) })));
   },
 } satisfies PluginDefinition;

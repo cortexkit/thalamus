@@ -9,6 +9,8 @@ import { readTokenFd } from "../launch.ts";
 import { encode, failure, MAX_BYTES, within } from "../transport.ts";
 import type { CodedError } from "../transport.ts";
 import type { QueueReply } from "../shim/queue.ts";
+import { fileQueue } from "./outbox.ts";
+import type { QueuedReport, ReportKey, ReportQueue } from "./outbox.ts";
 import type {
   ClaimAnswer, ConfirmAnswer, ConfirmBody, DivergedBody, EventsBody, LandedBody, MarkerAnswer, OpenAnswer, OpenBody,
   OpenState, PreUserAnswer, PreUserBody, RoutingAnswer, RoutingBody, StepAnswer, StepBody, StepRefusedBody,
@@ -257,6 +259,10 @@ export type ConnectorOptions = {
   retryMs?: number;
   now?: () => number;
   sleep?: (ms: number) => Promise<unknown>;
+  // Where a Pi under a holder keeps each session's report queue (head/outbox.ts). Given,
+  // the open tells the module the extension keeps one, and its step refusals and render
+  // reports go through the queue; without it they are sent as before.
+  outboxDir?: string;
 };
 
 // One session's connection to the module, as the connector answers it.
@@ -308,7 +314,7 @@ type Retry = "wait" | "once" | "queue";
 export function createHeadConnector({
   path = discoveryPath(), discover = readDiscovery, link, fetchImpl = fetch, deadlineMs = OPEN_DEADLINE_MS,
   outageMs = OUTAGE_MS, retryMs = RETRY_MS, now = () => performance.now(),
-  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), outboxDir,
 }: ConnectorOptions = {}): HeadConnection {
   let session: string | undefined;
   let opening: Promise<OpenState> | undefined;
@@ -327,6 +333,21 @@ export function createHeadConnector({
   // Cancels sent during an outage, to send once the module answers again.
   const cancels: { path: string; request: Prepared }[] = [];
   const outageDeadline = () => outage!.since + outageMs;
+  // The session's report queue, once it is open, for a Pi under a holder given a place
+  // for it. Its whole content is sent (`drain`) before any other request after each
+  // attach and after each outage, and again after each report is kept.
+  let queue: ReportQueue | undefined;
+  let needsDrain = true;
+  let draining: Promise<void> | undefined;
+  // A report kept while the queue was being sent: it goes with another send right after.
+  let drainAgain = false;
+  // What the module's last answers named: the store they came from, and the run of the
+  // last step with how many of its steps were answered. A report is keyed by these.
+  let storeEpoch: string | undefined;
+  let run = { id: "", steps: 0 };
+  // Whether the step asked last was answered, and the renders reported since.
+  let stepAnswered = false;
+  let renders = 0;
   function answered() {
     if (!outage) return;
     pastOutages += now() - outage.since;
@@ -337,7 +358,12 @@ export function createHeadConnector({
     }
   }
   function failed() {
-    if (!outage) outage = { since: now() };
+    if (!outage) {
+      outage = { since: now() };
+      // The module may be another instance once it answers again: it hears the queue
+      // before anything else.
+      needsDrain = true;
+    }
   }
   // One request, attempted as `retry` says on an outage. During an outage an attempt
   // waits at most what is left of it; past its deadline every request still makes one
@@ -345,6 +371,9 @@ export function createHeadConnector({
   async function send(path: string, request: Prepared, deadline: number, retry: Retry = "wait"): Promise<any> {
     for (let pause = retryMs; ; pause = Math.min(pause * 2, RETRY_MAX_MS)) {
       if (closed) throw failure("closed");
+      // After an attach or an outage, the session's report queue reaches the module
+      // before any other request, a request sent again included.
+      if (queue && needsDrain && path !== "/pi/outbox" && path !== "/pi/open") await drain().catch(() => {});
       const left = outage ? outageDeadline() - now() : Infinity;
       try {
         return await post(credentials!, request, { fetchImpl, deadlineMs: left > 0 ? Math.min(deadline, left) : deadline, answered }, path);
@@ -368,13 +397,15 @@ export function createHeadConnector({
     credentials = discovered;
     let reply: OpenAnswer;
     try {
-      reply = await send("/pi/open", prepare(metadata!), deadlineMs);
+      reply = await send("/pi/open", prepare(queue ? { ...metadata!, outbox: 1 } : metadata!), deadlineMs);
     } catch (error) {
       credentials = previous;
       throw error;
     }
     if (closed) throw failure("closed");
     const { session_token, ...state } = reply;
+    if (typeof state.store_epoch === "string") storeEpoch = state.store_epoch;
+    needsDrain = true;
     // Through a holder every request carries the holder's token, which the holder checks
     // and the module never sees; the session's own token is for a direct connection.
     credentials = link ?? { origin: discovered.origin, token: session_token };
@@ -412,6 +443,57 @@ export function createHeadConnector({
       return send(path, request, deadline, retry);
     }
   }
+  // Sends the session's whole report queue and drops what the module acknowledged. One
+  // at a time; a report kept meanwhile goes with another send right after.
+  function drain(): Promise<void> {
+    if (!queue || closed) return Promise.resolve();
+    if (draining) {
+      drainAgain = true;
+      return draining;
+    }
+    draining = (async () => {
+      try {
+        const entries = queue!.entries();
+        const reply = await send("/pi/outbox", prepare({ session_id: session, entries }), deadlineMs);
+        queue!.settle(entries, reply?.acks);
+        needsDrain = false;
+      } finally {
+        draining = undefined;
+        if (drainAgain) {
+          drainAgain = false;
+          void drain().catch(() => {});
+        }
+      }
+    })();
+    return draining;
+  }
+  // Keeps a report in the queue, keyed by the run and step it is about, and sends the
+  // queue. A refusal of a step the module answered names that step; one of a step it
+  // never answered names no run, and the module takes it as the run in progress when it
+  // was made. Nothing waits for the module.
+  function report(kind: QueuedReport["kind"], payload: object) {
+    const made = Date.now();
+    let key: ReportKey;
+    if (kind === "rendered") key = { run_id: run.id, step: run.steps, attempt: renders++ };
+    else if (stepAnswered) key = { run_id: run.id, step: run.steps, attempt: 0 };
+    else key = { run_id: "", step: made, attempt: 0 };
+    if (kind === "refused") {
+      key.attempt = queue!.entries().filter((entry) => entry.kind === kind
+        && entry.key?.run_id === key.run_id && entry.key?.step === key.step).length;
+    }
+    queue!.add({ ...JSON.parse(encode(payload)), kind, key, store_epoch: storeEpoch, made_at_ms: made });
+    void drain().catch(() => {});
+    return Promise.resolve({ accepted: true, queued: true });
+  }
+  function noteStep(answer: StepAnswer) {
+    if (typeof answer?.store_epoch === "string") storeEpoch = answer.store_epoch;
+    const id = answer?.report?.run_id;
+    if (typeof id !== "string") return;
+    if (id !== run.id) run = { id, steps: 0 };
+    run.steps += 1;
+    renders = 0;
+    stepAnswered = true;
+  }
   return {
     open(payload) {
       if (closed) return Promise.reject(failure("closed"));
@@ -421,6 +503,7 @@ export function createHeadConnector({
           || (session !== undefined && session !== snapshot.session_id)) return Promise.reject(failure("head_session_mismatch"));
       session = snapshot.session_id as string;
       metadata ??= snapshot;
+      if (waits && outboxDir && !queue) queue = fileQueue(join(outboxDir, `${encodeURIComponent(session)}.jsonl`));
       opening ??= attach();
       return opening;
     },
@@ -458,11 +541,17 @@ export function createHeadConnector({
     // Before a model request: the session's compaction runs and the module answers the
     // request's render plan, or a refusal, or nothing for a session that doesn't compact.
     // The module may wait on its provider first, so the caller passes the deadline.
-    step: (payload, deadline) => routePath("/pi/step", payload, deadline),
+    step(payload, deadline) {
+      stepAnswered = false;
+      return routePath("/pi/step", payload, deadline).then((answer: StepAnswer) => {
+        noteStep(answer);
+        return answer;
+      });
+    },
     // A model request the extension refused; the run ends with the reason.
-    stepRefused: (payload) => routePath("/pi/step/refused", payload),
+    stepRefused: (payload) => queue ? report("refused", payload) : routePath("/pi/step/refused", payload),
     // How long a model request's render took, for the module's log.
-    stepRendered: (payload) => routePath("/pi/step/rendered", payload),
+    stepRendered: (payload) => queue ? report("rendered", payload) : routePath("/pi/step/rendered", payload),
     // The text, checkpoint and cut of the compaction marker the module asked Pi to write.
     marker: (payload) => routePath("/pi/marker", payload),
     // A fresh open of the same session. The module keeps the session credential,

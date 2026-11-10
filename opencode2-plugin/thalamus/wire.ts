@@ -125,6 +125,10 @@ export type Surface = {
   // The cache policy the request's run renders under, `null` for a provider whose auth
   // plugin the module doesn't hand one to.
   cache?: CachePolicy | null;
+  // The store the module answers from, and the run the request belongs to: what a report
+  // about the request is keyed with if it has to be queued.
+  store_epoch?: string;
+  report?: { run_id?: string };
 };
 
 // What a fork's model request is built from: the head's last served request, named by
@@ -188,6 +192,10 @@ export type RowsAnswer = { row_texts?: string[] };
 
 // POST /oc2/step/refused: a model request the plugin refused, and why. Answers `{}`.
 export type StepRefusedBody = { session_id: string; reason: string; detail?: string };
+// POST /oc2/outbox (`runner::outbox`): a session's report queue, sent before anything else
+// after the plugin loads and after each outage. Answers one acknowledgement per entry.
+export type OutboxBody = { session_id: string; entries: unknown[] };
+export type OutboxAnswer = { acks?: { acked?: true; discarded?: true; refused?: string }[]; managed?: false };
 // POST /oc2/step/rendered (logging::step_render): how a model request's render went.
 export type StepRenderedBody = {
   session_id: string;
@@ -234,6 +242,7 @@ export type Routes = {
   "/oc2/rows": { body: RowsBody; answer: RowsAnswer };
   "/oc2/step/refused": { body: StepRefusedBody; answer: unknown };
   "/oc2/step/rendered": { body: StepRenderedBody; answer: unknown };
+  "/oc2/outbox": { body: OutboxBody; answer: OutboxAnswer };
   "/oc2/routing": { body: RoutingBody; answer: RoutingAnswer };
 };
 export type Route = keyof Routes;
