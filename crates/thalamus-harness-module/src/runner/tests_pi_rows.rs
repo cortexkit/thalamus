@@ -1,7 +1,9 @@
 //! A Pi head on the module. Pi journal rows read through Pi's entry codec when its
 //! batches and resyncs are stored: when each row was written, whether a reply is
-//! finished, and when a reply ended the model's loop. And a send that waits for a tool
-//! result, taken back or replaced while it waits and once it has ridden one.
+//! finished, and when a reply ended the model's loop. A send that waits for a tool
+//! result, taken back or replaced while it waits and once a model request carried it
+//! with that result. And an observation pass reading replies back from the harness with
+//! the session's lock released.
 use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
 use crate::runner::*;
 
@@ -338,4 +340,173 @@ async fn a_send_that_rode_a_tool_result_stays_delivered() {
     assert_eq!(after.state, SendState::Accepted);
     assert_eq!(after.delivered, Some(delivered));
     assert_eq!(retract(&rig, &rode).await, json!("already_started"));
+}
+
+/// A stand-in for a Pi head's journal, serving the rows it holds by id. Once [`Self::block`]
+/// is called, each read that awaits it waits until [`Self::release`], as a harness store
+/// that is slow to answer, or an OpenCode 2 server that doesn't answer, would make it wait.
+struct SlowJournal {
+    rows: std::sync::Mutex<std::collections::HashMap<String, Value>>,
+    blocking: std::sync::atomic::AtomicBool,
+    /// Signalled when a read starts waiting.
+    entered: Arc<tokio::sync::Notify>,
+    /// Closed once the waiting reads may answer.
+    released: Arc<tokio::sync::Semaphore>,
+}
+
+impl SlowJournal {
+    fn new() -> Self {
+        Self {
+            rows: Default::default(),
+            blocking: Default::default(),
+            entered: Default::default(),
+            released: Arc::new(tokio::sync::Semaphore::new(0)),
+        }
+    }
+
+    fn block(&self) {
+        self.blocking
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn release(&self) {
+        self.released.close();
+    }
+
+    fn served(&self, mids: &[&str]) -> std::collections::HashMap<String, Value> {
+        let rows = self.rows.lock().unwrap();
+        mids.iter()
+            .filter_map(|mid| Some(((*mid).to_owned(), rows.get(*mid)?.clone())))
+            .collect()
+    }
+}
+
+impl store::harness_content::HarnessContent for SlowJournal {
+    fn messages(&self, mids: &[&str]) -> Result<std::collections::HashMap<String, Value>, String> {
+        Ok(self.served(mids))
+    }
+
+    fn messages_later(
+        &self,
+        mids: Vec<String>,
+    ) -> futures_util::future::BoxFuture<
+        'static,
+        Result<std::collections::HashMap<String, Value>, String>,
+    > {
+        let served = self.served(&mids.iter().map(String::as_str).collect::<Vec<_>>());
+        let wait = self
+            .blocking
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .then(|| (self.entered.clone(), self.released.clone()));
+        Box::pin(async move {
+            if let Some((entered, released)) = wait {
+                entered.notify_one();
+                // Answers once the semaphore is closed.
+                let _ = released.acquire().await;
+            }
+            Ok(served)
+        })
+    }
+
+    fn profile(&self) -> &'static str {
+        crate::compaction::PI_SERIALIZER_PROFILE
+    }
+}
+
+/// [`running_with_a_result`] on a head whose messages are read back from the returned
+/// journal, which answers at once until [`slow_down`]: the runner keeps only an index row
+/// for each message, as for any host whose store it knows.
+async fn running_on_a_journal(rig: &Rig) -> Arc<SlowJournal> {
+    let journal = Arc::new(SlowJournal::new());
+    rig.runner
+        .store
+        .write(&rig.reference, |tx| {
+            tx.put_content_locator(&store::harness_content::ContentLocator::Pi {
+                file: "pi-rows.jsonl".into(),
+                session: "pi-rows".into(),
+            })
+        })
+        .unwrap();
+    rig.runner
+        .store
+        .install_test_reader(&rig.reference, journal.clone());
+    let mut asked = row("a1", "assistant", 2, Some("toolUse"));
+    asked["message"]["content"] = json!([{"type": "toolCall", "id": "call_1", "name": "read",
+        "arguments": {}}]);
+    let result = json!({"type": "message", "id": "r1", "parentId": "a1",
+        "timestamp": "2026-10-31T10:00:03.000Z",
+        "message": {"role": "toolResult", "toolCallId": "call_1", "toolName": "read",
+            "content": [{"type": "text", "text": "read"}], "isError": false}});
+    let rows = [row("u1", "user", 1, None), asked, result];
+    journal.rows.lock().unwrap().extend(
+        rows.iter()
+            .map(|row| (row["id"].as_str().unwrap().to_owned(), row.clone())),
+    );
+    rig.send(&rows, false).await;
+    assert!(
+        rig.entry("a1").raw.is_empty(),
+        "the runner kept the reply's body, so no read of it reaches the journal"
+    );
+    journal
+}
+
+/// Forget the bodies read so far, so the next read of a reply goes to `journal`, and make
+/// `journal` hold each read until it is released.
+fn slow_down(rig: &Rig, journal: &Arc<SlowJournal>) {
+    rig.runner.forget_cached_bodies(&rig.reference);
+    rig.runner
+        .store
+        .install_test_reader(&rig.reference, journal.clone());
+    journal.block();
+}
+
+/// Observe the session in the background while `journal` holds the first harness read
+/// the pass makes, and say whether the session's lock could be taken while it waited.
+async fn lock_free_while_the_harness_reads(rig: &Rig, journal: &SlowJournal) -> bool {
+    let observing = tokio::spawn({
+        let runner = rig.runner.clone();
+        let reference = rig.reference.clone();
+        async move { runner.observe(&reference).await }
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        journal.entered.notified(),
+    )
+    .await
+    .expect("the pass never read a reply from the harness");
+    let free = rig.runner.try_lock(&rig.reference).is_some();
+    journal.release();
+    tokio::time::timeout(std::time::Duration::from_secs(10), observing)
+        .await
+        .expect("the pass didn't finish once the harness answered")
+        .unwrap();
+    free
+}
+
+/// An observation pass reads the active run's newest reply back from the harness with the
+/// session's lock released: a harness that is slow to answer, such as the OpenCode 2
+/// server every session shares, doesn't hold up every request that needs the lock.
+#[tokio::test]
+async fn a_pass_reads_the_runs_reply_from_the_harness_without_the_sessions_lock() {
+    let rig = Rig::new().await;
+    let journal = running_on_a_journal(&rig).await;
+    slow_down(&rig, &journal);
+    assert!(
+        lock_free_while_the_harness_reads(&rig, &journal).await,
+        "the session's lock was held while the harness was read"
+    );
+}
+
+/// The same for the read of the newest reply that decides whether a send waiting for a
+/// tool result is due, which the pass makes before it reads the run's reply.
+#[tokio::test]
+async fn a_pass_reads_whether_a_tool_result_is_due_without_the_sessions_lock() {
+    let rig = Rig::new().await;
+    let journal = running_on_a_journal(&rig).await;
+    waiting_for_a_result(&rig, "later").await;
+    slow_down(&rig, &journal);
+    assert!(
+        lock_free_while_the_harness_reads(&rig, &journal).await,
+        "the session's lock was held while the harness was read"
+    );
 }

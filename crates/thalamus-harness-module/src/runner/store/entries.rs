@@ -403,6 +403,13 @@ pub(crate) fn fill_bodies(
     Ok(entries)
 }
 
+/// Fill in each body of `entries` the runner doesn't hold from the bodies read lately,
+/// when `read` keeps them ([`BodyRead::cached`]), and say whether any must still come
+/// from the harness. A caller holding a session's lock releases it only for that read.
+pub(crate) fn needs_harness(entries: &mut [Entry], read: Option<&BodyRead>) -> bool {
+    read.is_some_and(|read| !read.wanted(entries).is_empty())
+}
+
 /// [`fill_bodies`], awaiting the harness instead of blocking the calling thread on it.
 pub(crate) async fn fill_bodies_later(
     mut entries: Vec<Entry>,
