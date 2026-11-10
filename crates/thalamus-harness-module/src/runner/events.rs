@@ -724,15 +724,35 @@ impl Runner {
     /// Reconcile outstanding receipts and open runs from indexed window witnesses.
     /// Whether the lineage's newest reply asked for tool results the host hasn't sent yet
     /// ([`super::tool_result::due`]). The reply is read from the harness with no store
-    /// connection held, and kept for the next read of it. `None` when the harness can't
-    /// serve it right now: unreachable, or holding a changed copy.
-    async fn newest_reply_due(&self, session_ref: &str, lineage: &str) -> Option<bool> {
-        let newest = self
-            .store
-            .entry_later(session_ref, true, |tx| tx.newest_assistant_index(lineage))
-            .await;
+    /// connection held, and kept for the next read of it. `Ok(None)` when the harness
+    /// can't serve it right now: unreachable, or holding a copy that no longer matches the
+    /// digest the runner stored it under. The caller holds the session's lock, which a
+    /// read the harness must answer releases ([`Runner::fill_bodies_unlocked`]); the error
+    /// is that read finding the session changed meanwhile.
+    async fn newest_reply_due(
+        &self,
+        session_ref: &str,
+        lineage: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<Option<bool>, Error> {
+        let newest = match self.store.snapshot(session_ref, |tx| {
+            let mut newest: Vec<_> = tx.newest_assistant_index(lineage)?.into_iter().collect();
+            let read = tx.body_read(&mut newest)?;
+            Ok((newest, read))
+        }) {
+            Ok((newest, read)) => self
+                .fill_bodies_unlocked(
+                    session_ref,
+                    guard,
+                    newest,
+                    read.map(store::entries::BodyRead::cached),
+                )
+                .await?
+                .map_err(|error| Box::new(error) as Error),
+            Err(error) => Err(error),
+        };
         match newest {
-            Ok(newest) => Some(super::tool_result::due(&super::read::parse_indexed(
+            Ok(newest) => Ok(Some(super::tool_result::due(&super::read::parse_indexed(
                 newest
                     .into_iter()
                     .map(|entry| {
@@ -741,12 +761,36 @@ impl Runner {
                         (entry.mid, raw)
                     })
                     .collect(),
-            ))),
+            )))),
             Err(error) => {
                 tracing::warn!(target: "runner", session = %session_ref, %error, "the newest reply can't be read from the harness; a send whose delivery depends on it waits");
-                None
+                Ok(None)
             }
         }
+    }
+
+    /// [`store::entries::fill_bodies_later`] for a caller holding `session_ref`'s lock.
+    /// Bodies the runner holds, or read lately, are filled in at once. Any the harness
+    /// must serve are read with the lock released ([`Runner::session_io`]): that read can
+    /// be an HTTP request to a server every session shares, and nothing waits on a host
+    /// while holding a session's lock. The outer error is the session changing while the
+    /// lock was released, which makes the caller's pass stale; the inner one is the read's.
+    async fn fill_bodies_unlocked(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        mut entries: Vec<store::entries::Entry>,
+        read: Option<store::entries::BodyRead>,
+    ) -> Result<rusqlite::Result<Vec<store::entries::Entry>>, Error> {
+        if !store::entries::needs_harness(&mut entries, read.as_ref()) {
+            return Ok(Ok(entries));
+        }
+        self.session_io(
+            session_ref,
+            guard,
+            store::entries::fill_bodies_later(entries, read),
+        )
+        .await
     }
 
     /// Answers the host state the observation found, or `Unknown` when it has no usable
@@ -1021,8 +1065,10 @@ impl Runner {
                     true
                 } else {
                     if newest_reply_due.is_none() {
-                        newest_reply_due =
-                            Some(self.newest_reply_due(session_ref, &session.lineage).await);
+                        newest_reply_due = Some(
+                            self.newest_reply_due(session_ref, &session.lineage, guard)
+                                .await?,
+                        );
                     }
                     match newest_reply_due.flatten() {
                         Some(due) => due,
@@ -1691,9 +1737,14 @@ impl Runner {
         let mut unreadable_runs = BTreeSet::new();
         for ((run_id, asked), entry) in replies.into_iter().zip(entries) {
             let ordinal = entry.ordinal;
-            let filled =
-                store::entries::fill_bodies_later(vec![entry], read.clone().map(|r| r.cached()))
-                    .await;
+            let filled = self
+                .fill_bodies_unlocked(
+                    session_ref,
+                    guard,
+                    vec![entry],
+                    read.clone().map(|r| r.cached()),
+                )
+                .await?;
             let entry = match filled.map(|mut filled| filled.pop()) {
                 Ok(Some(entry)) => entry,
                 Ok(None) => continue,

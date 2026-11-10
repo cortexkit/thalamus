@@ -5488,6 +5488,25 @@ async fn real_opencode2_replay_reads_tool_calls_by_page() {
         .subscribe(&binding, &json!({"from": "start"}))
         .await
         .unwrap_or_else(|refusal| panic!("session.subscribe refused: {refusal:?}"));
+    // The counters are every reader's, not the replay's: the watcher's sweep decodes each
+    // session's whole record every second, and a turn that just ended can still have
+    // reads going in the background. With the watcher stopped, wait until neither
+    // counter has moved for a second, so the counts below are the replay's own.
+    rig._watcher.abort();
+    let mut settled = counts();
+    let settled_by = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let now = counts();
+        if now == settled {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < settled_by,
+            "the session's background reads never stopped"
+        );
+        settled = now;
+    }
     let before = counts();
     let mut started = Vec::new();
     let mut kinds = Vec::new();
