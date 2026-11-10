@@ -93,6 +93,7 @@ pub struct Hosts {
     /// Unattended logins run before the server first starts, such as an auth plugin's
     /// vault method.
     #[serde(default)]
+    #[serde(deserialize_with = "crate::connectors::deserialize_logins")]
     pub logins: Vec<thalamus_harness_opencode::host::Login>,
     /// The providers whose auth plugin, as loaded here, reads a session's cache policy
     /// through the routing handle's `cache()` (llm-runner `cache_policy`). The module
@@ -340,6 +341,7 @@ pub async fn start(
 
 struct Server {
     held: held::Held,
+    login_outcomes: Vec<launcher::LoginOutcome>,
 }
 
 /// What reaching the server found ([`Opencode2Host::client`]).
@@ -1033,6 +1035,14 @@ fn start_failure(error: &launcher::HostError, executable: &std::path::Path) -> &
 }
 
 impl Opencode2Host {
+    /// Read only the current server's completed logins; never start a server for a read.
+    pub(crate) async fn runner_sign_ins(&self) -> Vec<crate::connectors::SignIn> {
+        let server = self.server.lock().await;
+        let Some(server) = server.as_ref() else {
+            return Vec::new();
+        };
+        crate::connectors::sign_ins(&self.config.hosts, &server.login_outcomes)
+    }
     /// The key this host's server is known by in content locators: its state folder,
     /// which stays the same across server and module restarts.
     fn server_key(&self) -> String {
@@ -1896,7 +1906,10 @@ impl Opencode2Host {
     fn attached(&self, server: &mut Option<Server>, held: held::Held) -> Arc<Client> {
         let client = held.client.clone();
         publish_endpoint(&self.server_key(), Some(Reach::Held(held.endpoint.clone())));
-        *server = Some(Server { held });
+        *server = Some(Server {
+            held,
+            login_outcomes: launcher::recorded_login_outcomes(&self.state_dir),
+        });
         if let Some(runner) = self.runner.get().and_then(std::sync::Weak::upgrade) {
             runner.host_ready();
         }
@@ -2064,7 +2077,11 @@ impl Opencode2Host {
             let _ = attached.stop("readiness_failed").await;
             return Err(failed(error));
         }
-        Ok(self.attached(server, attached))
+        let client = self.attached(server, attached);
+        if let Some(server) = server.as_mut() {
+            server.login_outcomes = prepared.login_outcomes;
+        }
+        Ok(client)
     }
 
     /// Record that the server stored delivery `id` as message `message`: its receipt

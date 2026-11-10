@@ -593,9 +593,9 @@ async fn runner_requests_are_routed_by_method_up_to_the_contract_frame_limit() {
 /// The routing slot parses under `cortexkit-role-routing`'s own declaration parser,
 /// declares the wire-API and login-method pairs the shared OpenCode 2 server and Pi heads
 /// can drive, using values from that crate's `spellings` tables (the names every routing
-/// participant must use), and is published in the manifest. One runner entry lists both
-/// harnesses that relay account choices, OpenCode 2 first as the default; Claude Code,
-/// whose sessions take accounts through the module's own gateway, is not listed.
+/// participant must use), and is published in the manifest. One runner entry lists the
+/// three harnesses that follow routing's account choice, OpenCode 2 first as the default,
+/// and narrows Pi and Claude Code to the one pair and provider they can drive.
 #[test]
 fn manifest_declares_this_runner_to_routing() {
     let manifest = serde_json::to_value(crate::wire::manifest(None)).unwrap();
@@ -606,8 +606,34 @@ fn manifest_declares_this_runner_to_routing() {
     assert!(runner.starts_sessions);
     assert_eq!(
         runner.harnesses.as_deref(),
-        Some(&[crate::opencode2::HARNESS.to_owned(), "pi".to_owned()][..])
+        Some(
+            &[
+                "opencode2".to_owned(),
+                "pi".to_owned(),
+                "claude-code".to_owned()
+            ][..]
+        )
     );
+    // Routing's own accessor validates the per-harness limits against the runner-wide
+    // pairs and providers; a malformed map would only be logged there, so check it here.
+    let limits = runner
+        .typed_harness_limits()
+        .expect("harness limits declared")
+        .expect("harness limits within the runner-wide values");
+    assert_eq!(
+        limits.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["claude-code", "pi"]
+    );
+    for harness in ["claude-code", "pi"] {
+        assert_eq!(
+            serde_json::to_value(&limits[harness]).unwrap(),
+            serde_json::json!({
+                "pairs": [{"wire_api": "anthropic.messages", "auth_method": "oauth"}],
+                "explicit_providers": ["anthropic"],
+            }),
+            "{harness}"
+        );
+    }
     assert_eq!(
         runner.default_harness.as_deref(),
         Some(crate::opencode2::HARNESS)
@@ -672,7 +698,7 @@ fn the_manifest_covers_pi_heads_routing() {
         );
     }
     let declarations =
-        crate::wire::routing_declarations(&["pi"], &[("anthropic.messages", "oauth")], None);
+        crate::wire::routing_declarations(&["pi"], &[("anthropic.messages", "oauth")], None, &[]);
     let slot = serde_json::Value::Object(
         declarations[cortexkit_role_routing::ROLE_DECLARATIONS_KEY].clone(),
     );

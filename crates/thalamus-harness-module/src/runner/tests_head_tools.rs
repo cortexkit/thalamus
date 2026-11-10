@@ -547,15 +547,21 @@ struct AckRoute {
     reference: String,
     calls: Mutex<Vec<Value>>,
     unsupported: bool,
+    /// The catalog preset the lane calls under, which each acknowledgement must name.
+    preset: Option<String>,
 }
 
 #[async_trait::async_trait]
 impl Route for AckRoute {
     async fn request(&self, body: Value, _: Duration) -> Result<Value, Outcome> {
         assert_eq!(body["name"], "bash_ack_completions");
+        match &self.preset {
+            Some(preset) => assert_eq!(body["preset"], json!(preset), "{body}"),
+            None => assert!(body.get("preset").is_none(), "{body}"),
+        }
         assert_eq!(
             body.as_object().unwrap().len(),
-            2,
+            2 + usize::from(self.preset.is_some()),
             "session must come from the route bind"
         );
         assert_eq!(body["arguments"].as_object().unwrap().len(), 1);
@@ -593,6 +599,7 @@ fn ack_route(f: &Fixture, reference: &str, unsupported: bool) -> Arc<AckRoute> {
         reference: reference.into(),
         calls: Mutex::default(),
         unsupported,
+        preset: None,
     })
 }
 
@@ -603,10 +610,35 @@ async fn intake(tools: &HeadTools, route: &AckRoute, bound: &str, batch: &[Value
         route,
         bound,
         "aft",
+        route.preset.as_deref(),
         batch,
         &Mutex::default(),
     )
     .await;
+}
+
+/// A lane bound under a scope calls its tools under a catalog preset, and the provider
+/// refuses a call on that route that names none (`invalid_request`). The acknowledgement
+/// is such a call, so it names the lane's preset.
+#[tokio::test]
+async fn a_completion_acknowledgement_names_the_lanes_catalog_preset() {
+    let (f, _) = notifying_fixture();
+    let (reference, bound) = idle_session(&f).await;
+    let tools = module_tools(&f);
+    let route = Arc::new(AckRoute {
+        preset: Some("runner_head".into()),
+        ..Arc::into_inner(ack_route(&f, &reference, false)).unwrap()
+    });
+    intake(
+        &tools,
+        &route,
+        &bound,
+        &[completion(&bound, "bgb-preset", "PRESET_ONLY")],
+    )
+    .await;
+    let calls = route.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["preset"], "runner_head", "{}", calls[0]);
 }
 
 async fn finish_notice_turn(f: &Fixture, reference: &str) {

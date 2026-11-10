@@ -51,6 +51,21 @@ pub struct Outbox {
     /// The events of the notice in flight, kept until it is answered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sending: Vec<Event>,
+    /// Conditions and applied view the provider last received. Old stored outboxes
+    /// have no snapshot, so their next notice is sent conservatively.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sent_context: Option<NoticeContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sending_context: Option<NoticeContext>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct NoticeContext {
+    conditions: Conditions,
+    applied_view: Option<AppliedView>,
+    /// The count family matters here only for condition counts. Entry counts alone
+    /// do not trigger notices, and a caught-up notice carries no entries.
+    condition_family: Option<(String, bool)>,
 }
 
 /// What the runner does after an answer.
@@ -65,6 +80,16 @@ pub enum After {
 }
 
 impl Outbox {
+    /// A successful Setup makes the next notice tell the provider everything again.
+    pub(super) fn set_up(&mut self) {
+        self.sent_newest = None;
+        self.sent_context = None;
+        // An older in-flight notice cannot acknowledge the newly set-up state.
+        self.sending_newest = None;
+        self.sending_context = None;
+        self.wrote();
+    }
+
     /// Entries were written or the newest one changed.
     pub fn wrote(&mut self) {
         self.dirty = true;
@@ -100,6 +125,20 @@ impl Outbox {
         if self.in_flight || !self.dirty {
             return None;
         }
+        let newest = entries
+            .last()
+            .map(|entry| Cursor::new(entry.ordinal, entry.mid.clone(), entry.digest.clone()));
+        let condition_counts = conditions.system_tokens.is_some()
+            || conditions.tools_tokens.is_some()
+            || conditions.notes_tokens.is_some();
+        let context = NoticeContext {
+            conditions: conditions.clone(),
+            applied_view: applied_view.clone(),
+            condition_family: counting.filter(|_| condition_counts).map(|counting| {
+                let family = counting.family();
+                (family.label.clone(), family.exact)
+            }),
+        };
         // Entries after the newest one the provider saw, that one again if it changed
         // since (a tool got its result), and everything a revert or edit changed.
         let sent = self.sent_newest.as_ref();
@@ -117,6 +156,18 @@ impl Outbox {
             }
             (None, None) => 0,
         };
+        // A write signal can race a notice or repeat a host batch. Once the provider
+        // received this state, another signal alone is not a transcript change.
+        // Explicit edits and events still go out, even if the newest cursor is stable.
+        if self.changed_from.is_none()
+            && self.events.is_empty()
+            && newest == self.sent_newest
+            && self.sent_context.as_ref() == Some(&context)
+            && !entries.iter().any(|entry| entry.ordinal >= resend_from)
+        {
+            self.dirty = false;
+            return None;
+        }
         let mut carried: Vec<Entry> = entries
             .iter()
             .filter(|entry| entry.ordinal >= resend_from)
@@ -137,10 +188,7 @@ impl Outbox {
         if over_budget(&carried) {
             carried.clear();
         }
-        let counted = carried.iter().any(carries_counts)
-            || conditions.system_tokens.is_some()
-            || conditions.tools_tokens.is_some()
-            || conditions.notes_tokens.is_some();
+        let counted = carried.iter().any(carries_counts) || condition_counts;
         let mut events = Vec::new();
         self.sending_changed_from = self.changed_from.take();
         if let Some(from) = self.sending_changed_from {
@@ -153,10 +201,8 @@ impl Outbox {
         self.seq += 1;
         self.in_flight = true;
         self.dirty = false;
-        let newest = entries
-            .last()
-            .map(|entry| Cursor::new(entry.ordinal, entry.mid.clone(), entry.digest.clone()));
         self.sending_newest = newest.clone();
+        self.sending_context = Some(context);
         let mut notice = NoticeRequest::new(self.seq, conditions)
             .with_events(events)
             .with_entries(carried);
@@ -181,8 +227,12 @@ impl Outbox {
         let sending = std::mem::take(&mut self.sending);
         let sending_newest = self.sending_newest.take();
         let sending_changed_from = self.sending_changed_from.take();
+        let sending_context = self.sending_context.take();
         match answer {
-            Some(NoticeAnswer::Received) => self.sent_newest = sending_newest,
+            Some(NoticeAnswer::Received) => {
+                self.sent_newest = sending_newest;
+                self.sent_context = sending_context;
+            }
             // A provider that lost the session, a call that failed, or an answer this
             // runner doesn't know: the provider may not have seen this notice, so its
             // events, its entries and its reported change all go with the next one.

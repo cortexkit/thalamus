@@ -16,16 +16,17 @@ fn the_manifest_is_the_union_of_every_hosted_harness() {
             subc_protocol::scope::FLOW_SCOPES_CAPABILITY,
             subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY,
             subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY,
+            subc_protocol::peer::OPERATOR_APP_CAPABILITY,
             cortexkit_role_compaction::COMPACTION_RUNNER_PROVIDES
         ])
     );
     assert_eq!(manifest["provides"].as_array().unwrap().len(), 1);
-    // One routing runner entry lists every harness that relays account choices.
+    // One routing runner entry lists every harness that follows routing's account choice.
     let declarations = manifest["role_declarations"].as_object().unwrap();
     assert_eq!(declarations.keys().collect::<Vec<_>>(), ["routing/v1"]);
     assert_eq!(
         declarations["routing/v1"]["runner"]["harnesses"],
-        serde_json::json!(["opencode2", "pi"])
+        serde_json::json!(["opencode2", "pi", "claude-code"])
     );
     assert_eq!(
         declarations["routing/v1"]["runner"]["default_harness"],

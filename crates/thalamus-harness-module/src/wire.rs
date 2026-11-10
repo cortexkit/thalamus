@@ -48,6 +48,7 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
                 subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into(),
                 subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into(),
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into(),
+                subc_protocol::peer::OPERATOR_APP_CAPABILITY.into(),
                 cortexkit_role_compaction::COMPACTION_RUNNER_PROVIDES.into(),
             ],
             requires: vec![],
@@ -55,6 +56,11 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
         }))
         .provides(vec![ProviderRole::ManagementSurface {
             operations: vec![
+                ManagementOperation {
+                    name: crate::connectors::OPERATION.into(),
+                    kind: ManagementOperationKind::Query,
+                    description: None,
+                },
                 ManagementOperation {
                     name: "events_get".into(),
                     kind: ManagementOperationKind::Query,
@@ -89,6 +95,7 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
             ROUTED_HARNESSES,
             OPENCODE2_PAIRS,
             Some(OPENCODE2_PROVIDERS),
+            HARNESS_LIMITS,
         ))
         .events(Some(
             crate::session_events::EVENT_NAMES
@@ -140,18 +147,43 @@ const OPENCODE2_PROVIDERS: &[&str] = &[
     "ollama-cloud",
 ];
 
-/// The pairs Pi heads can drive: the Pi extension relays account choices for
-/// anthropic-auth, the auth plugin Pi heads load. OpenCode 2's pairs include it, so the
-/// one runner entry this module declares covers both.
+/// The pair Pi heads and Claude Code sessions can drive, and its provider. A Pi head
+/// loads only anthropic-auth, which relays its account choices through the Pi extension;
+/// the Claude Code gateway asks routing for a Claude subscription itself.
+const ANTHROPIC_ONLY: HarnessLimit = HarnessLimit {
+    pairs: &[("anthropic.messages", "oauth")],
+    providers: &["anthropic"],
+};
+
+/// What one harness can drive, a subset of the runner-wide pairs and providers.
+pub(crate) struct HarnessLimit {
+    pub pairs: &'static [(&'static str, &'static str)],
+    pub providers: &'static [&'static str],
+}
+
+/// Per-harness narrowing of the runner-wide pairs and providers (`harness_limits`), for
+/// the harnesses that can drive less than the shared OpenCode 2 server. Without it,
+/// routing could offer a Pi head or a Claude Code session an OpenAI or Google model
+/// that only the OpenCode 2 server's plugins can drive. OpenCode 2 is not listed, so it
+/// keeps the runner-wide values.
+const HARNESS_LIMITS: &[(&str, HarnessLimit)] = &[
+    (crate::pi_head::HARNESS, ANTHROPIC_ONLY),
+    (crate::claude_code::HARNESS, ANTHROPIC_ONLY),
+];
+
 #[cfg(test)]
-pub(crate) const PI_PAIRS_FOR_TESTS: &[(&str, &str)] = &[("anthropic.messages", "oauth")];
+pub(crate) const PI_PAIRS_FOR_TESTS: &[(&str, &str)] = ANTHROPIC_ONLY.pairs;
 #[cfg(test)]
 pub(crate) const OPENCODE2_PAIRS_FOR_TESTS: &[(&str, &str)] = OPENCODE2_PAIRS;
 
-/// The harnesses routing may select this runner for: OpenCode 2, the default, and Pi
-/// heads, whose relay lives in the Pi extension. Claude Code is not listed: its sessions
-/// take their accounts through the module's own gateway, not a routing account choice.
-const ROUTED_HARNESSES: &[&str] = &[crate::opencode2::HARNESS, "pi"];
+/// The harnesses routing may select this runner for: OpenCode 2, the default; Pi heads,
+/// whose relay lives in the Pi extension; and Claude Code, whose gateway asks routing for
+/// each request's account.
+const ROUTED_HARNESSES: &[&str] = &[
+    crate::opencode2::HARNESS,
+    crate::pi_head::HARNESS,
+    crate::claude_code::HARNESS,
+];
 
 /// This runner's entry in the manifest's `role_declarations["routing/v1"]` slot, which
 /// the routing provider reads from the daemon catalog. Its shape and spellings come from
@@ -166,16 +198,33 @@ const ROUTED_HARNESSES: &[&str] = &[crate::opencode2::HARNESS, "pi"];
 /// sessions when routing asks; a Pi head is the person's own Pi process, which routing
 /// can't start, so a runner listing only `pi` says it starts none. `providers`, when
 /// given, limits the runner to credentials of those providers
-/// (`standing_limits.explicit_providers`).
+/// (`standing_limits.explicit_providers`). `limits` narrows both for single harnesses
+/// (`harness_limits`, routing 0.7.11 and later); each must stay within the runner-wide
+/// values, which routing checks.
 pub(crate) fn routing_declarations(
     harnesses: &[&str],
     pairs: &[(&str, &str)],
     providers: Option<&[&str]>,
+    limits: &[(&str, HarnessLimit)],
 ) -> std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>> {
-    let pairs: Vec<serde_json::Value> = pairs
+    let pair_values = |pairs: &[(&str, &str)]| -> Vec<serde_json::Value> {
+        pairs
+            .iter()
+            .map(|(wire_api, auth_method)| serde_json::json!({"wire_api": wire_api, "auth_method": auth_method}))
+            .collect()
+    };
+    let harness_limits: serde_json::Map<String, serde_json::Value> = limits
         .iter()
-        .map(|(wire_api, auth_method)| serde_json::json!({"wire_api": wire_api, "auth_method": auth_method}))
+        .filter(|(harness, _)| harnesses.contains(harness))
+        .map(|(harness, limit)| {
+            let entry = serde_json::json!({
+                "pairs": pair_values(limit.pairs),
+                "explicit_providers": limit.providers,
+            });
+            ((*harness).to_owned(), entry)
+        })
         .collect();
+    let pairs = pair_values(pairs);
     let slot = serde_json::json!({"runner": {
         "pairs": pairs,
         "follows_account_choice": true,
@@ -188,6 +237,9 @@ pub(crate) fn routing_declarations(
     };
     if let Some(providers) = providers {
         slot["runner"]["standing_limits"] = serde_json::json!({"explicit_providers": providers});
+    }
+    if !harness_limits.is_empty() {
+        slot["runner"]["harness_limits"] = serde_json::Value::Object(harness_limits);
     }
     std::collections::BTreeMap::from([("routing/v1".to_owned(), slot)])
 }
@@ -873,6 +925,13 @@ async fn run_inner(
                     (None, None, None, None, None, None, None, None)
                 }
             };
+        let connectors = Arc::new(crate::connectors::Service {
+            host: opencode2.clone(),
+            vault: Arc::new(crate::vault_relay::Live::new(
+                connection_file_path.clone(),
+                nonce.as_ref(),
+            )),
+        });
         let opencode2 = match (&runner, opencode2) {
             (Some(runner), Some(host)) => Some(crate::opencode2::start(runner, host).await?),
             _ => None,
@@ -921,6 +980,7 @@ async fn run_inner(
             watcher,
             agent_streams,
             routing,
+            connectors,
         ))
     };
     tokio::pin!(started);
@@ -942,6 +1002,7 @@ async fn run_inner(
         watcher,
         agent_streams,
         routing,
+        connectors,
     ) = started?;
     let mut recovery_jobs = tokio::task::JoinSet::<()>::new();
     match &runner {
@@ -950,6 +1011,7 @@ async fn run_inner(
             recovery_jobs.spawn(runner.background_recovery());
             serving.send_replace(Serving::Ready {
                 runner: runner.clone(),
+                connectors: Some(connectors),
                 events,
                 restorer: agent_streams
                     .as_ref()
@@ -1318,6 +1380,7 @@ async fn serve_with_services_and_drain<R: AsyncRead + Unpin>(
     let serving = match runner {
         Some(runner) => Serving::Ready {
             runner,
+            connectors: None,
             events,
             restorer,
         },
@@ -1341,6 +1404,7 @@ pub(crate) enum Serving {
     Refused(String),
     Ready {
         runner: Arc<crate::runner::Runner>,
+        connectors: Option<Arc<crate::connectors::Service>>,
         events: Option<Arc<crate::session_events::Publisher>>,
         restorer: Option<Arc<crate::agent_streams::Restorer>>,
     },
@@ -1365,6 +1429,7 @@ fn served(serving: &Serving) -> Option<Result<Served, String>> {
             runner,
             events,
             restorer,
+            ..
         } => Some(Ok((runner.clone(), events.clone(), restorer.clone()))),
         Serving::Unavailable => Some(Err("the llm-runner surface is not available".into())),
     }
@@ -1396,6 +1461,7 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
         std::collections::HashMap::<(u16, u32, u64), tokio::task::AbortHandle>::new();
     let mut runner_jobs = tokio::task::JoinSet::new();
     let mut routes = std::collections::BTreeMap::<(u16, u32), RouteBinding>::new();
+    let mut peers = std::collections::BTreeMap::new();
     // The role versions each route's consumer declared at route.bind, kept beside
     // `routes` under the same key.
     let mut role_versions =
@@ -1414,6 +1480,7 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                     let key = (frame.header.channel, frame.header.epoch);
                     routes.remove(&key);
                     role_versions.remove(&key);
+                    peers.remove(&key);
                     closing.remove(&key);
                     end_subscriptions(&mut subscriptions, key);
                 }
@@ -1443,6 +1510,7 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                                 } else {
                                     routes.remove(&key);
                                     role_versions.remove(&key);
+                                    peers.remove(&key);
                                     closing.remove(&key);
                                     end_subscriptions(&mut subscriptions, key);
                                 }
@@ -1485,6 +1553,12 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                                             routes.retain(|(bound_channel, _), _| {
                                                 *bound_channel != channel
                                             });
+                                            peers.retain(|(bound_channel, _), _| {
+                                                *bound_channel != channel
+                                            });
+                                            if let Ok((_, peer)) = &response {
+                                                peers.insert((channel, epoch), peer.clone());
+                                            }
                                             role_versions.retain(|(bound_channel, _), _| {
                                                 *bound_channel != channel
                                             });
@@ -1521,6 +1595,56 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                     let binding = routes
                         .get(&(frame.header.channel, frame.header.epoch))
                         .cloned();
+                    if crate::connectors::is_request(&frame.body) {
+                        while event_jobs.try_join_next().is_some() {}
+                        if event_jobs.len() >= QUEUE_CAPACITY {
+                            send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
+                            continue;
+                        }
+                        let peer = peers
+                            .get(&(frame.header.channel, frame.header.epoch))
+                            .cloned()
+                            .unwrap_or_default();
+                        let mut services = serving.clone();
+                        let egress = tx.clone();
+                        event_jobs.spawn(async move {
+                            let service = services
+                                .wait_for(|state| !matches!(state, Serving::Starting))
+                                .await
+                                .ok()
+                                .and_then(|state| match &*state {
+                                    Serving::Ready { connectors, .. } => connectors.clone(),
+                                    _ => None,
+                                });
+                            let caller = crate::connectors::Caller {
+                                principal: binding
+                                    .as_ref()
+                                    .and_then(|(principal, ..)| principal.as_ref()),
+                                scoped: binding
+                                    .as_ref()
+                                    .is_some_and(|(_, _, stamp, _)| stamp.is_some()),
+                                identity: binding
+                                    .as_ref()
+                                    .and_then(|(_, _, _, identity)| identity.as_ref()),
+                                peer: &peer,
+                            };
+                            let result =
+                                crate::connectors::serve(service.as_deref(), caller, &frame.body)
+                                    .await;
+                            let response = match result {
+                                Ok(result) => reply(
+                                    &frame,
+                                    FrameType::Response,
+                                    serde_json::json!({"result": result}),
+                                ),
+                                Err(code) => error(&frame, code, code),
+                            };
+                            if let Ok(response) = response {
+                                let _ = send(&egress, response).await;
+                            }
+                        });
+                        continue;
+                    }
                     if event_operation(&frame).is_some() {
                         while event_jobs.try_join_next().is_some() {}
                         if event_jobs.len() >= QUEUE_CAPACITY {
@@ -2048,6 +2172,63 @@ async fn control(
 mod runner_wire_tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn runner_sign_in_wire_retains_operator_stamp_and_declares_query() {
+        let manifest = serde_json::to_value(manifest(None)).unwrap();
+        assert!(manifest["capabilities"]["provides"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(subc_protocol::peer::OPERATOR_APP_CAPABILITY)));
+        assert!(manifest["provides"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|role| role["operations"].as_array().is_some_and(|ops| ops
+                .iter()
+                .any(|op| op["name"] == crate::connectors::OPERATION && op["kind"] == "query"))));
+        let (mut client, mut server) = tokio::io::duplex(8192);
+        let (tx, mut rx) = mpsc::channel(8);
+        let task = tokio::spawn(async move {
+            serve_with_runner(&mut server, &tx, Arc::new(Health::default()), None, None).await
+        });
+        let bind = json!({"op":"route.bind","route_channel":7,"epoch":1,
+            "principal":{"kind":"unverified"},"identity":{"harness":"desktop","session":""},
+            "operator_app":{"app":"alfonso-desktop","pid":42},
+            "target":{"kind":"management_surface","module_id":crate::MODULE_ID}});
+        let frame = Frame::build(
+            FrameType::Request,
+            flags(),
+            0,
+            0,
+            1,
+            serde_json::to_vec(&bind).unwrap(),
+        )
+        .unwrap();
+        write_frame(&mut client, &frame).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
+        let frame = Frame::build(
+            FrameType::Request,
+            flags(),
+            7,
+            1,
+            2,
+            br#"{"method":"connectors.runner_sign_in"}"#.to_vec(),
+        )
+        .unwrap();
+        write_frame(&mut client, &frame).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.header.ty, FrameType::Response);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&reply.body).unwrap(),
+            json!({"result":[]})
+        );
+        drop(client);
+        task.await.unwrap().unwrap();
+    }
 
     /// The member names of a RESPONSE body, which must be a JSON object.
     fn keys(frame: &Frame) -> Vec<String> {

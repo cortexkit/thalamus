@@ -395,8 +395,15 @@ pub trait NoticeSender: Send + Sync {
 /// that never names the provider can't grow memory without limit.
 const QUEUED_PUSHES: usize = 256;
 
-/// Turn the pushes a route to `module_id` hands over for session `bound` into notices sent
-/// through `runner`, one at a time and in the order they came. One task only takes each
+/// The provider a route's pushes come from, and the catalog preset that route calls its
+/// tools under (which the provider's completion acknowledgement names too).
+struct NoticeSource {
+    module_id: String,
+    preset: Option<String>,
+}
+
+/// Turn the pushes a route to `source`'s provider hands over for session `bound` into
+/// notices sent through `runner`, one at a time and in the order they came. One task only takes each
 /// push off the route as it arrives: the route's own push queue is small, and a route
 /// whose queue is full stops serving its tool calls until there is room, so the route
 /// must never wait on a notice being sent. A second task sends the notices. Both end once
@@ -407,11 +414,12 @@ fn forward_notices(
     mut pushes: mpsc::Receiver<Value>,
     runner: NoticeTarget,
     bound: String,
-    module_id: String,
+    source: NoticeSource,
     route: std::sync::Weak<dyn Route>,
     notified: Arc<std::sync::Mutex<HashSet<String>>>,
     ended: watch::Sender<bool>,
 ) {
+    let NoticeSource { module_id, preset } = source;
     let (queue, mut queued) = mpsc::channel(QUEUED_PUSHES);
     let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let overflow = dropped.clone();
@@ -455,6 +463,7 @@ fn forward_notices(
                 route.as_ref(),
                 &bound,
                 &module_id,
+                preset.as_deref(),
                 &batch,
                 &notified,
             )
@@ -464,11 +473,15 @@ fn forward_notices(
     });
 }
 
+/// `preset` is the catalog preset the lane's route calls its tools under, which the
+/// acknowledgement names too: a provider refuses a call on a scope-bound route that
+/// names none.
 pub(crate) async fn send_notice_batch(
     runner: &NoticeTarget,
     route: &dyn Route,
     bound: &str,
     module_id: &str,
+    preset: Option<&str>,
     batch: &[Value],
     notified: &std::sync::Mutex<HashSet<String>>,
 ) {
@@ -485,7 +498,7 @@ pub(crate) async fn send_notice_batch(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .extend(notice.keys.iter().cloned());
-            ack_completions(route, bound, module_id, &notice).await;
+            ack_completions(route, bound, module_id, preset, &notice).await;
         }
     }
 }
@@ -494,14 +507,19 @@ const ACK_COMPLETIONS: &str = "bash_ack_completions";
 static ACK_UNSUPPORTED_LOGGED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-fn completion_ack(task_ids: &[&str]) -> Value {
-    json!({"name": ACK_COMPLETIONS, "arguments": {"task_ids": task_ids}})
+fn completion_ack(task_ids: &[&str], preset: Option<&str>) -> Value {
+    let mut body = json!({"name": ACK_COMPLETIONS, "arguments": {"task_ids": task_ids}});
+    if let Some(preset) = preset {
+        body["preset"] = json!(preset);
+    }
+    body
 }
 
 async fn ack_completions(
     route: &dyn Route,
     session: &str,
     module_id: &str,
+    preset: Option<&str>,
     notice: &ProviderNotice,
 ) {
     let task_ids = notice.completion_ids();
@@ -511,7 +529,7 @@ async fn ack_completions(
     // The runner has returned from its committed send, releasing the session lock.
     // Include durable duplicates: a previous ack may have failed after intake.
     match route
-        .request(completion_ack(&task_ids), Duration::from_secs(10))
+        .request(completion_ack(&task_ids, preset), Duration::from_secs(10))
         .await
     {
         Ok(_) => {}
@@ -1855,7 +1873,10 @@ impl OwnerLane {
             opened.pushes,
             runner,
             bound,
-            self.module_id.clone(),
+            NoticeSource {
+                module_id: self.module_id.clone(),
+                preset: self.preset.clone(),
+            },
             Arc::downgrade(&route),
             self.notified.clone(),
             ended,

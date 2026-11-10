@@ -504,11 +504,27 @@ impl Endpoint {
                 // the runner attributes its entry to the delivery's run at once.
                 let fresh = self.fresh_user_entries(reference, &value);
                 let landed = self.land(reference, session, &fresh)?;
+                // Step confirmations can change what a notice reports without storing
+                // an entry; resyncs and refusals can do the same.
+                let reports_state = value["steps"]
+                    .as_array()
+                    .is_some_and(|steps| !steps.is_empty())
+                    || ["resync", "refusal"]
+                        .iter()
+                        .any(|key| value.get(key).is_some_and(|value| !value.is_null()));
                 let stored = self.transport.request(reference, path, value).await?;
                 self.stored_by_pi(reference, landed).await;
-                // The session's compaction provider hears of the stored entries, and a
-                // marker due at its view's cut is asked for.
-                self.runner.compaction_wrote(reference);
+                // The provider hears of stored entries; the runner also checks whether
+                // Pi must write a marker for history omitted by the applied view. Empty
+                // bookkeeping batches carry neither entries nor new conditions and owe
+                // no notice.
+                if reports_state
+                    || stored["assigned"]
+                        .as_array()
+                        .is_some_and(|assigned| !assigned.is_empty())
+                {
+                    self.runner.compaction_wrote(reference);
+                }
                 return Ok(stored);
             }
             _ => return self.transport.request(reference, path, value).await,

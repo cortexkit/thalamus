@@ -3331,7 +3331,8 @@ pub(crate) async fn run_end(
 
 /// Ordered delivery on a Pi head (runner contract `delivery_order`), from a sender the
 /// plan names. A list Pi can't take is refused at once; a template send that may start
-/// a run starts one and is stored as Pi's extension message named by the template; a
+/// a run starts one, and Pi stores its rendered text as a user message, as it does every
+/// message it takes over RPC (Pi's RPC has no way to store an extension message); a
 /// steer list waits while Pi is idle and starts nothing; a later send with the same
 /// dedupe key replaces it; an expired send never goes out; core's next turn takes the
 /// waiting steer.
@@ -3391,10 +3392,20 @@ async fn a_plan_named_sender_delivers_ordered_and_template_sends() {
     let stored = journal
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|entry| entry["type"] == "custom_message")
-        .unwrap_or_else(|| panic!("no extension message in Pi's journal: {journal}"));
-    assert_eq!(stored["customType"], "cortexkit:note", "{stored}");
-    assert_eq!(stored["content"], "NOTE 3", "{stored}");
+        .find(|entry| {
+            entry["type"] == "message"
+                && entry["message"]["role"] == "user"
+                && entry["message"]["content"].to_string().contains("NOTE 3")
+        })
+        .unwrap_or_else(|| {
+            panic!("the template's text isn't a user message in Pi's journal: {journal}")
+        });
+    assert!(
+        !stored["message"]["content"]
+            .to_string()
+            .contains('\u{e000}'),
+        "text not starting with a slash is sent as written: {stored}"
+    );
     let again = send(note).await.unwrap();
     eprintln!("pi delivery test: template send after delivery {again}");
     assert_ne!(again["state"], "pending", "{again}");
@@ -7159,6 +7170,81 @@ async fn history_a_head_arrives_with_starts_no_run() {
         typed_runs[0].1, 4,
         "the typed turn's entries, and only those: {typed_runs:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_pi_batches_do_not_read_the_transcript_or_owe_compaction_notices() {
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+    let f = fixture();
+    f.source.compaction.store(true, Ordering::SeqCst);
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(&f.endpoint.runner, &f.store, &mc);
+    let session = "empty-notice-batches";
+    let reference = reference(session);
+    let file = f._dir.path().join(format!("{session}.jsonl"));
+    let mut lines = vec![json!({"type": "session", "version": 3, "id": session,
+        "timestamp": "2026-11-04T10:00:00.000Z", "cwd": "/project"})
+    .to_string()];
+    let parent = pi_turns(&mut lines, None, 0, 4);
+    std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+    let mut open_payload = payload(session);
+    open_payload["session_file"] = json!(file);
+    open_payload["launch"] = json!(launch_for_file(&f, &file));
+    let (_, opened) = f
+        .endpoint
+        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, open_payload)
+        .await;
+    assert_ne!(opened["accepted"], false, "{opened}");
+    let token = opened["session_token"].as_str().unwrap();
+    let runner = &f.endpoint.runner;
+    let lineage = runner.session(&reference).unwrap().unwrap().lineage;
+    let history: Vec<Value> = lines[1..]
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    hand_over_entries(&f.endpoint, token, session, &lineage, &history).await;
+    wait_for_notices(runner, &reference).await;
+    let (_, step) = f
+        .endpoint
+        .exchange(
+            token,
+            shim_v4::PI_STEP,
+            json!({"protocol_version": 4, "request_id": uuid::Uuid::new_v4(),
+                "session_id": session, "at_ms": 1}),
+        )
+        .await;
+    assert!(step.get("refused").is_none(), "{step}");
+    runner.compaction_notify(&reference).await.unwrap();
+    assert_eq!(mc.calls_to("compaction.notice").len(), 1);
+    let before = runner.transcript_reads.load(Ordering::Relaxed);
+    for _ in 0..80 {
+        let (_, reply) = f
+            .endpoint
+            .exchange(
+                token,
+                shim_v4::BATCH,
+                json!({"protocol_version": 4, "request_id": uuid::Uuid::new_v4(),
+                    "session_id": session, "lineage": lineage,
+                    "base": null, "steps": [], "messages": []}),
+            )
+            .await;
+        assert_eq!(reply["accepted"], true, "{reply}");
+        assert_eq!(reply["assigned"], json!([]));
+        wait_for_notices(runner, &reference).await;
+    }
+    assert_eq!(
+        runner.transcript_reads.load(Ordering::Relaxed) - before,
+        0,
+        "empty batches must not trigger a compaction transcript read"
+    );
+    assert_eq!(mc.calls_to("compaction.notice").len(), 1);
+
+    pi_turns(&mut lines, parent, 4, 1);
+    std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+    let newest = serde_json::from_str(lines.last().unwrap()).unwrap();
+    hand_over_entries(&f.endpoint, token, session, &lineage, &[newest]).await;
+    wait_for_notices(runner, &reference).await;
+    assert_eq!(mc.calls_to("compaction.notice").len(), 2);
 }
 
 /// A provider that doesn't manage a session yet gets no notice, so the batches a Pi head

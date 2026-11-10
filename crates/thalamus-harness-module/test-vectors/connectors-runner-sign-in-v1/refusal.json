@@ -1,0 +1,8 @@
+{
+  "operation": "connectors.runner_sign_in",
+  "reply": {
+    "code": "caller_forbidden",
+    "message": "caller_forbidden"
+  },
+  "tag": "refusal"
+}
