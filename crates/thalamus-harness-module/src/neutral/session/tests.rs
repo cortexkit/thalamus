@@ -975,6 +975,45 @@ async fn notices_split_persistent_note_counts_only_for_declaring_providers() {
     }
 }
 
+/// A session set up while its provider didn't declare separate note counts gets them from
+/// the provider's next notice once it does (a new build of it), with no new Setup: the
+/// declaration is read from the catalog when notices go out, not only at Setup.
+#[tokio::test]
+async fn a_provider_that_starts_declaring_note_counts_gets_them_without_a_new_setup() {
+    let (_dir, compaction) = compaction();
+    let before = Provider::default()
+        .answer("compaction.setup", vec![json!({"answer": "ready"})])
+        .answer("compaction.ride", vec![json!({"answer": "nothing"})]);
+    let mut facts = facts();
+    facts.surface = Some(super::SurfaceCounts {
+        system: 100,
+        tools: 20,
+    });
+    facts.notes_tokens = Some(25);
+    let model = opus();
+    let mut step = warm(&model);
+    step.previous_surface = Some("older");
+    compaction
+        .before_step("s1", &facts, &before, &step, &entries(), None)
+        .await
+        .unwrap();
+    assert!(!compaction.load("s1").unwrap().setup.notes_tokens);
+    let mut after =
+        Provider::default().answer("compaction.notice", vec![json!({"answer": "received"})]);
+    after.notes_tokens = true;
+    compaction
+        .wrote("s1", &facts, &after, &entries(), None, 600_100)
+        .await
+        .unwrap();
+    assert!(after.calls("compaction.setup").is_empty(), "no new Setup");
+    let notice = &after.calls("compaction.notice")[0]["conditions"];
+    assert_eq!(notice["notes_tokens"], json!({"count": 25, "exact": false}));
+    assert_eq!(
+        notice["system_tokens"],
+        json!({"count": 100, "exact": false})
+    );
+}
+
 /// A moved session's replies from before the move measured requests another host sent,
 /// over history the provider's first view has cut: its conditions carry no prompt size
 /// until a reply after the move reports one.
