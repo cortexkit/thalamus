@@ -432,6 +432,40 @@ async fn setup_comes_before_the_first_step_and_a_write_then_sends_its_notice() {
 }
 
 #[tokio::test]
+async fn redundant_writes_settle_the_owed_notice_but_conditions_only_changes_send() {
+    let (_dir, compaction) = compaction();
+    let provider = Provider {
+        notes_tokens: true,
+        ..Provider::default()
+    }
+    .answer("compaction.setup", vec![json!({"answer": "ready"})])
+    .answer("compaction.notice", vec![json!({"answer": "received"})]);
+    compaction
+        .before_step("s1", &facts(), &provider, &warm(&opus()), &entries(), None)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        assert!(compaction.owe_notice("s1").await.unwrap());
+        compaction
+            .wrote("s1", &facts(), &provider, &entries(), None, 600_100)
+            .await
+            .unwrap();
+        assert!(!compaction.load("s1").unwrap().outbox.dirty);
+    }
+    assert_eq!(provider.calls("compaction.notice").len(), 1);
+    let mut changed = facts();
+    changed.notes_tokens = Some(42);
+    compaction
+        .wrote("s1", &changed, &provider, &entries(), None, 600_200)
+        .await
+        .unwrap();
+    let notices = provider.calls("compaction.notice");
+    assert_eq!(notices.len(), 2);
+    assert!(notices[1]["entries"].as_array().is_none_or(Vec::is_empty));
+    assert_eq!(notices[1]["conditions"]["notes_tokens"]["count"], 42);
+}
+
+#[tokio::test]
 async fn a_view_a_ride_brings_back_applies_to_the_same_step() {
     let (_dir, compaction) = compaction();
     let provider = Provider::default()
@@ -507,8 +541,12 @@ async fn a_provider_that_lost_the_session_gets_setup_again_and_the_whole_transcr
         .wrote("s1", &facts(), &provider, &entries(), None, 600_100)
         .await
         .unwrap();
+    // A real conditions change elicits the notice that discovers the provider lost
+    // the session; repeating an unchanged write no longer sends a notice.
+    let mut changed = facts();
+    changed.context_window += 1;
     compaction
-        .wrote("s1", &facts(), &provider, &entries(), None, 600_200)
+        .wrote("s1", &changed, &provider, &entries(), None, 600_200)
         .await
         .unwrap();
     assert_eq!(

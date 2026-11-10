@@ -43,6 +43,96 @@ fn ordinals(notice: &cortexkit_role_compaction::notice::NoticeRequest) -> Vec<u6
 }
 
 #[test]
+fn redundant_writes_after_receipt_do_not_send_another_notice() {
+    let entries = entries(2, "x");
+    let mut outbox = Outbox::default();
+    outbox.wrote();
+    outbox
+        .next(&entries, None, conditions(), None, false)
+        .unwrap();
+    // A batch may finish while the provider is answering the previous notice.
+    outbox.wrote();
+    assert_eq!(
+        outbox.answered(Some(NoticeAnswer::Received)),
+        After::SendNext
+    );
+    // Session notice state is loaded again for each attempt.
+    let mut outbox: Outbox = serde_json::from_value(serde_json::to_value(outbox).unwrap()).unwrap();
+    for _ in 0..80 {
+        outbox.wrote();
+        assert!(
+            outbox
+                .next(&entries, None, conditions(), None, false)
+                .is_none(),
+            "a write signal with no changed content must not send another notice"
+        );
+        assert!(!outbox.dirty);
+    }
+    assert_eq!(outbox.seq, 1);
+}
+
+#[test]
+fn conditions_only_changes_send_until_received() {
+    let entries = entries(2, "x");
+    let mut outbox = Outbox::default();
+    outbox.wrote();
+    outbox
+        .next(&entries, None, conditions(), None, false)
+        .unwrap();
+    outbox.answered(Some(NoticeAnswer::Received));
+    for conditions in [
+        conditions().with_last_prompt_tokens(1234),
+        conditions()
+            .with_last_prompt_tokens(1234)
+            .with_last_prompt_view(0),
+        conditions()
+            .with_last_prompt_tokens(1234)
+            .with_last_prompt_view(0)
+            .with_notes_tokens(SurfaceTokens::new(42, false), true),
+    ] {
+        for answer in [None, Some(NoticeAnswer::Received)] {
+            outbox.wrote();
+            let notice = outbox
+                .next(&entries, None, conditions.clone(), None, false)
+                .expect("changed conditions must reach the provider without new entries");
+            assert!(notice.entries.is_empty());
+            assert!(notice.events.is_empty());
+            assert_eq!(notice.conditions, conditions);
+            outbox.answered(answer);
+        }
+        outbox.wrote();
+        assert!(outbox
+            .next(&entries, None, conditions, None, false)
+            .is_none());
+    }
+}
+
+#[test]
+fn a_repeated_event_is_not_a_redundant_write() {
+    let entries = entries(1, "x");
+    let mut outbox = Outbox::default();
+    for seq in 1..=2 {
+        outbox.event(Event::MarkerWritten { version: 1 });
+        let notice = outbox
+            .next(&entries, None, conditions(), None, false)
+            .unwrap();
+        assert_eq!(notice.seq, seq);
+        assert_eq!(notice.events, [Event::MarkerWritten { version: 1 }]);
+        outbox.answered(Some(NoticeAnswer::Received));
+    }
+}
+
+#[test]
+fn setup_resends_even_an_empty_transcript_with_unchanged_conditions() {
+    let mut outbox = Outbox::default();
+    for _ in 0..2 {
+        outbox.set_up();
+        outbox.next(&[], None, conditions(), None, false).unwrap();
+        outbox.answered(Some(NoticeAnswer::Received));
+    }
+}
+
+#[test]
 fn changes_while_a_notice_is_unanswered_go_into_the_next_one() {
     let mut outbox = Outbox::default();
     outbox.wrote();
