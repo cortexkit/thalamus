@@ -37,6 +37,13 @@ use cortexkit_role_llm_runner::{
 /// codec reads it back as the entry's `runner` origin.
 pub(crate) const RUNNER_ENTRY_KEY: &str = "cortexkit_runner_entry";
 
+/// How many passes a request's landing makes while the session changes each time the
+/// lock is released for the harness to serve the carrying reply. A pass after the first
+/// finds that reply kept, so it releases the lock again only if a newer reply was stored
+/// meanwhile, which a host waiting on this very request doesn't do. Past this many, the
+/// landing fails as one that can't be recorded does, and the host refuses the request.
+const RIDE_PASSES: usize = 3;
+
 /// The tool call a request's fresh tool results can carry a send on: in `message`, a
 /// stored assistant row that asked for tool results, its last tool call that has its
 /// result. Its message id, its position in the row's content and its call key: on
@@ -276,9 +283,24 @@ impl Runner {
         carried: Carried<'_>,
     ) -> Result<(), Error> {
         let landed = {
-            let _guard = self.lock(session_ref).await;
-            self.land_request_tool_results(session_ref, model, carried)
-                .await?
+            let mut guard = Some(self.lock(session_ref).await);
+            let mut passes = 1;
+            loop {
+                match self
+                    .land_request_tool_results(session_ref, model, carried, &mut guard)
+                    .await
+                {
+                    // The session changed while its lock was released for the harness to
+                    // serve the carrying reply. Nothing is written before that read, so
+                    // the pass landed nothing: it runs again from the start, under the
+                    // lock. The reply it read is kept, so the next pass asks the harness
+                    // again only if a newer reply was stored meanwhile.
+                    Err(error) if super::io_phase::stale(&error) && passes < RIDE_PASSES => {
+                        passes += 1;
+                    }
+                    landed => break landed?,
+                }
+            }
         };
         if landed {
             self.compaction_wrote(session_ref);
@@ -347,7 +369,10 @@ impl Runner {
     }
 
     /// Lands the waiting `tool_result` and turn-note sends the request's fresh tool
-    /// results can carry, and says whether any landed. Callers hold the session's lock.
+    /// results can carry, and says whether any landed. Callers hold the session's lock in
+    /// `guard`, which a read of the carrying reply from the harness releases
+    /// ([`Runner::fill_bodies_unlocked`]); the error then names a session that changed
+    /// meanwhile ([`super::io_phase::stale`]), and nothing was written.
     ///
     /// The session keeps the model of its newest request (`turn_notes::Support::current`),
     /// written only when it changes: a queued send that could go out as a turn note is
@@ -357,6 +382,7 @@ impl Runner {
         session_ref: &str,
         model: Option<&str>,
         carried: Carried<'_>,
+        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<bool, Error> {
         let Some(mut session) = self.session(session_ref).map_err(|r| r.message)? else {
             return Ok(false);
@@ -370,7 +396,7 @@ impl Runner {
             session.turn_notes.current = model.map(str::to_owned);
         }
         let landed = self
-            .land_waiting_sends(session_ref, &mut session, model, carried)
+            .land_waiting_sends(session_ref, &mut session, model, carried, guard)
             .await?;
         // A landing wrote the session record, the new model with it.
         if model_changed && !landed {
@@ -393,6 +419,7 @@ impl Runner {
         session: &mut SessionRecord,
         model: Option<&str>,
         carried: Carried<'_>,
+        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<bool, Error> {
         let now = self.now();
         // A model request is going out, so a run is in progress: a list naming `steer`
@@ -451,13 +478,25 @@ impl Runner {
             }
             Carried::Stored => {
                 // The reply whose results this request carries, read from the harness
-                // with no store connection held, and kept for the next read of it.
+                // with no store connection held, and with the session's lock released
+                // while the harness answers. It is kept for the next read of it.
+                let (newest, read) = self.store.snapshot(session_ref, |tx| {
+                    let mut newest: Vec<_> = tx
+                        .newest_assistant_index(&session.lineage)?
+                        .into_iter()
+                        .collect();
+                    let read = tx.body_read(&mut newest)?;
+                    Ok((newest, read))
+                })?;
                 let newest = self
-                    .store
-                    .entry_later(session_ref, true, |tx| {
-                        tx.newest_assistant_index(&session.lineage)
-                    })
-                    .await?;
+                    .fill_bodies_unlocked(
+                        session_ref,
+                        guard,
+                        newest,
+                        read.map(store::entries::BodyRead::cached),
+                    )
+                    .await??
+                    .pop();
                 let Some(message) =
                     newest.and_then(|entry| serde_json::from_str::<Value>(&entry.raw).ok())
                 else {

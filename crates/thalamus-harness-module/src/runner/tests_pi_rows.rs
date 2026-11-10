@@ -2,8 +2,9 @@
 //! batches and resyncs are stored: when each row was written, whether a reply is
 //! finished, and when a reply ended the model's loop. A send that waits for a tool
 //! result, taken back or replaced while it waits and once a model request carried it
-//! with that result. And an observation pass reading replies back from the harness with
-//! the session's lock released.
+//! with that result. And the reads from the harness that an observation pass, a model
+//! request's landing, `run.tool_calls` and a rewrite of the history make with the
+//! session's lock released.
 use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
 use crate::runner::*;
 
@@ -460,27 +461,54 @@ fn slow_down(rig: &Rig, journal: &Arc<SlowJournal>) {
     journal.block();
 }
 
-/// Observe the session in the background while `journal` holds the first harness read
-/// the pass makes, and say whether the session's lock could be taken while it waited.
-async fn lock_free_while_the_harness_reads(rig: &Rig, journal: &SlowJournal) -> bool {
-    let observing = tokio::spawn({
-        let runner = rig.runner.clone();
-        let reference = rig.reference.clone();
-        async move { runner.observe(&reference).await }
-    });
+/// Run `work` in the background while `journal` holds the first harness read it makes,
+/// and run `meanwhile` (another request's write, say) while that read waits. Answers
+/// whether the session's lock could be taken then, and what `work` answered once the
+/// read was released.
+async fn while_the_harness_reads<T: Send + 'static>(
+    rig: &Rig,
+    journal: &SlowJournal,
+    work: impl std::future::Future<Output = T> + Send + 'static,
+    meanwhile: impl FnOnce(&Rig),
+) -> (bool, T) {
+    let working = tokio::spawn(work);
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
         journal.entered.notified(),
     )
     .await
-    .expect("the pass never read a reply from the harness");
+    .expect("the work never read a message from the harness");
     let free = rig.runner.try_lock(&rig.reference).is_some();
+    meanwhile(rig);
     journal.release();
-    tokio::time::timeout(std::time::Duration::from_secs(10), observing)
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), working)
         .await
-        .expect("the pass didn't finish once the harness answered")
+        .expect("the work didn't finish once the harness answered")
         .unwrap();
-    free
+    (free, answer)
+}
+
+/// Observe the session in the background while `journal` holds the first harness read
+/// the pass makes, and say whether the session's lock could be taken while it waited.
+async fn lock_free_while_the_harness_reads(rig: &Rig, journal: &SlowJournal) -> bool {
+    let runner = rig.runner.clone();
+    let reference = rig.reference.clone();
+    let observing = async move { runner.observe(&reference).await };
+    while_the_harness_reads(rig, journal, observing, |_| {})
+        .await
+        .0
+}
+
+/// A write another request makes to the session while a read waits: an event appended to
+/// its log, which changes the version a released lock is checked against.
+fn written_elsewhere(rig: &Rig) {
+    rig.runner
+        .store
+        .write(&rig.reference, |tx| {
+            tx.event(json!({"event": "written_elsewhere"}));
+            Ok(())
+        })
+        .unwrap();
 }
 
 /// An observation pass reads the active run's newest reply back from the harness with the
@@ -509,4 +537,195 @@ async fn a_pass_reads_whether_a_tool_result_is_due_without_the_sessions_lock() {
         lock_free_while_the_harness_reads(&rig, &journal).await,
         "the session's lock was held while the harness was read"
     );
+}
+
+/// A message of a batch, as the extension's bridge hands `row` over.
+fn message(row: &Value) -> Message {
+    Message {
+        mid: row["id"].as_str().unwrap().into(),
+        live: false,
+        point_read: false,
+        tag_rendered: Some(false),
+        digest: store::transcript::digest(row),
+        edit: None,
+        tags: vec![],
+        message: row.clone(),
+    }
+}
+
+/// Landing the sends waiting for the request's tool results, as the module does when Pi
+/// asks before each model request (`Runner::land_request_rides`).
+fn landing(
+    rig: &Rig,
+) -> impl std::future::Future<Output = Result<(), crate::Error>> + Send + 'static {
+    let runner = rig.runner.clone();
+    let reference = rig.reference.clone();
+    async move { runner.land_request_rides(&reference, None).await }
+}
+
+/// The run's tool calls, as `run.tool_calls` serves them for `run`.
+fn listing(
+    rig: &Rig,
+    run: &str,
+) -> impl std::future::Future<Output = Result<Value, Refusal>> + Send + 'static {
+    let runner = rig.runner.clone();
+    let binding = rig.binding.clone();
+    let body = serde_json::to_vec(&json!({"method": "run.tool_calls", "params": {"run_id": run}}))
+        .unwrap();
+    async move {
+        let reply = runner.dispatch(&binding, &body).await?;
+        Ok(serde_json::from_str::<Value>(&reply).unwrap())
+    }
+}
+
+/// The host rewriting its history after the first entry: `u1` survives and a new reply
+/// `a2`, which `journal` holds too, follows it, taken in by the same write.
+fn rewrite_after_the_first(
+    rig: &Rig,
+    journal: &SlowJournal,
+) -> impl std::future::Future<Output = Result<crate::bridge::shim_v4::BatchAck, &'static str>>
+       + Send
+       + 'static {
+    let rewritten = row("a2", "assistant", 4, Some("stop"));
+    journal
+        .rows
+        .lock()
+        .unwrap()
+        .insert("a2".into(), rewritten.clone());
+    let runner = rig.runner.clone();
+    let reference = rig.reference.clone();
+    let lineage = runner.session(&reference).unwrap().unwrap().lineage;
+    async move {
+        let batch = Batch {
+            lineage,
+            base: None,
+            steps: vec![],
+            refusal: None,
+            resync: None,
+            messages: vec![message(&rewritten)],
+        };
+        let read_at = runner.dispatch_mark();
+        runner
+            .replace_after_prefix(&reference, 1, batch, Default::default(), read_at)
+            .await
+    }
+}
+
+/// How many times the session's log says `send` was delivered.
+fn deliveries(rig: &Rig, send: &str) -> usize {
+    rig.runner
+        .event_log(&rig.reference)
+        .iter()
+        .filter(|event| event["event"] == "delivered" && event["send_id"] == send)
+        .count()
+}
+
+/// A model request's landing reads the reply whose tool results it carries back from the
+/// harness with the session's lock released.
+#[tokio::test]
+async fn a_landing_reads_the_carrying_reply_from_the_harness_without_the_sessions_lock() {
+    let rig = Rig::new().await;
+    let journal = running_on_a_journal(&rig).await;
+    let rode = waiting_for_a_result(&rig, "rode").await;
+    slow_down(&rig, &journal);
+    let (free, landed) = while_the_harness_reads(&rig, &journal, landing(&rig), |_| {}).await;
+    assert!(
+        free,
+        "the session's lock was held while the harness was read"
+    );
+    landed.unwrap();
+    assert_eq!(deliveries(&rig, &rode), 1);
+}
+
+/// A landing whose session changed while the harness answered landed nothing, so it runs
+/// again under the lock, and the send is delivered exactly once.
+#[tokio::test]
+async fn a_landing_that_finds_the_session_changed_runs_again_and_lands_once() {
+    let rig = Rig::new().await;
+    let journal = running_on_a_journal(&rig).await;
+    let rode = waiting_for_a_result(&rig, "rode").await;
+    slow_down(&rig, &journal);
+    let (_, landed) =
+        while_the_harness_reads(&rig, &journal, landing(&rig), written_elsewhere).await;
+    landed.unwrap();
+    assert_eq!(deliveries(&rig, &rode), 1);
+    let delivered = send_record(&rig, &rode)
+        .delivered
+        .expect("the landing is recorded");
+    assert!(delivered.is_delivered(), "{delivered:?}");
+}
+
+/// `run.tool_calls` reads the run's messages back from the harness with the session's lock
+/// released. The observation it starts with finds the run's reply among the bodies read
+/// lately, so the first read the harness answers is the run's.
+#[tokio::test]
+async fn run_tool_calls_reads_the_runs_messages_without_the_sessions_lock() {
+    let rig = Rig::new().await;
+    let journal = running_on_a_journal(&rig).await;
+    let run = rig.entry("u1").run_id.expect("u1 started a run");
+    journal.block();
+    let (free, page) = while_the_harness_reads(&rig, &journal, listing(&rig, &run), |_| {}).await;
+    assert!(
+        free,
+        "the session's lock was held while the harness was read"
+    );
+    let page = page.unwrap();
+    assert!(page.to_string().contains("call_1"), "{page}");
+}
+
+/// A `run.tool_calls` read whose session changed while the harness answered wrote
+/// nothing, so it reads again under the lock and answers the page.
+#[tokio::test]
+async fn run_tool_calls_that_find_the_session_changed_read_again() {
+    let rig = Rig::new().await;
+    let journal = running_on_a_journal(&rig).await;
+    let run = rig.entry("u1").run_id.expect("u1 started a run");
+    journal.block();
+    let (_, page) =
+        while_the_harness_reads(&rig, &journal, listing(&rig, &run), written_elsewhere).await;
+    let page = page.unwrap();
+    assert!(page.to_string().contains("call_1"), "{page}");
+}
+
+/// A rewrite of the history after its first entries reads those survivors back from the
+/// harness with the session's lock released.
+#[tokio::test]
+async fn a_rewrite_reads_its_survivors_from_the_harness_without_the_sessions_lock() {
+    let rig = Rig::new().await;
+    let journal = running_on_a_journal(&rig).await;
+    journal.block();
+    let rewrite = rewrite_after_the_first(&rig, &journal);
+    let (free, ack) = while_the_harness_reads(&rig, &journal, rewrite, |_| {}).await;
+    assert!(
+        free,
+        "the session's lock was held while the harness was read"
+    );
+    let ack = ack.unwrap_or_else(|refusal| panic!("the rewrite was refused: {refusal}"));
+    let stored: Vec<_> = ack.assigned.iter().map(|a| a.mid.as_str()).collect();
+    assert_eq!(stored, ["a2"]);
+}
+
+/// A rewrite moves the session in one write with what it read, so one whose session
+/// changed while the harness answered is refused as busy, with nothing written, and the
+/// host hands the messages over again.
+#[tokio::test]
+async fn a_rewrite_that_finds_the_session_changed_is_refused_busy() {
+    let rig = Rig::new().await;
+    let journal = running_on_a_journal(&rig).await;
+    let lineage = rig.runner.session(&rig.reference).unwrap().unwrap().lineage;
+    journal.block();
+    let rewrite = rewrite_after_the_first(&rig, &journal);
+    let (_, ack) = while_the_harness_reads(&rig, &journal, rewrite, written_elsewhere).await;
+    assert_eq!(ack.map(|_| ()), Err(crate::bridge::shim_v4::SESSION_BUSY));
+    let session = rig.runner.session(&rig.reference).unwrap().unwrap();
+    assert_eq!(
+        session.lineage, lineage,
+        "the session moved to another line"
+    );
+    let stored = rig
+        .runner
+        .store
+        .snapshot(&rig.reference, |tx| tx.message_assignment("a2"))
+        .unwrap();
+    assert!(stored.is_none(), "the rewrite stored the new reply");
 }

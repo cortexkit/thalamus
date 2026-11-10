@@ -774,8 +774,9 @@ impl Runner {
     /// must serve are read with the lock released ([`Runner::session_io`]): that read can
     /// be an HTTP request to a server every session shares, and nothing waits on a host
     /// while holding a session's lock. The outer error is the session changing while the
-    /// lock was released, which makes the caller's pass stale; the inner one is the read's.
-    async fn fill_bodies_unlocked(
+    /// lock was released, which makes the caller's pass stale
+    /// ([`super::io_phase::stale`]); the inner one is the read's.
+    pub(super) async fn fill_bodies_unlocked(
         &self,
         session_ref: &str,
         guard: &mut Option<super::session_lock::SessionGuard>,
@@ -789,6 +790,27 @@ impl Runner {
             session_ref,
             guard,
             store::entries::fill_bodies_later(entries, read),
+        )
+        .await
+    }
+
+    /// [`store::entries::fill_each_later`] for a caller holding `session_ref`'s lock,
+    /// released for a read the harness must answer as in [`Self::fill_bodies_unlocked`].
+    pub(super) async fn fill_each_unlocked(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        mut entries: Vec<store::entries::Entry>,
+        read: Option<store::entries::BodyRead>,
+    ) -> Result<rusqlite::Result<Vec<Option<store::entries::Entry>>>, Error> {
+        if !store::entries::needs_harness(&mut entries, read.as_ref()) {
+            // Every body is held, so this read asks the harness nothing.
+            return Ok(store::entries::fill_each_later(entries, read).await);
+        }
+        self.session_io(
+            session_ref,
+            guard,
+            store::entries::fill_each_later(entries, read),
         )
         .await
     }

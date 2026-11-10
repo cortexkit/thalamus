@@ -43,6 +43,12 @@ pub(super) fn stale(error: &crate::Error) -> bool {
     error.downcast_ref::<Stale>().is_some()
 }
 
+/// Whether `refusal` is a [`Stale`] error turned into a refusal (`Refusal::from`): a
+/// transient refusal naming the session changing while its lock was released.
+pub(super) fn stale_refusal(refusal: &super::Refusal) -> bool {
+    *refusal == super::Refusal::from(Box::new(Stale) as crate::Error)
+}
+
 /// For tests: per session, how many times the runner released the session's lock to
 /// wait on work outside it ([`Runner::session_io`] and its variants).
 #[cfg(test)]
