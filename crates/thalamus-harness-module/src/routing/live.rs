@@ -289,9 +289,15 @@ impl Provider for Live {
             // A refusal naming a code is routing's own.
             Failure::Refusal(body) if body["code"].is_string() => CallFailure::Refused(body),
             Failure::Daemon(body) if body["code"].is_string() => {
-                // No module of that id is registered any more, or it was removed: routing
-                // may be back under another id, so the next discovery asks again.
-                if body["code"] == "unknown_module" || body["code"] == "module_removed" {
+                // No module of that id is registered any more, it was removed, or it isn't
+                // running: routing may be back under another id (a renamed module runs
+                // under its new id while the old entry stays stopped), so the next
+                // discovery asks again. Asking again costs one lookup when it is the same
+                // module after all.
+                if body["code"] == "unknown_module"
+                    || body["code"] == "module_removed"
+                    || body["code"] == "target_unavailable"
+                {
                     self.forget_provider(&connection, module);
                 }
                 CallFailure::Daemon(body)

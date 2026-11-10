@@ -370,6 +370,24 @@ async fn a_removed_module_is_discovered_again() {
     assert_eq!(live.discover().await.as_deref(), Ok("new-router"));
 }
 
+/// A routing module that isn't running is discovered again too: after a rename the old
+/// entry can stay configured but stopped while routing runs under its new id.
+#[tokio::test]
+async fn an_unavailable_module_is_discovered_again() {
+    let fake = Fake::new("old-router");
+    let (live, _) = live(vec![Ok(fake.clone())]);
+    assert_eq!(live.discover().await.as_deref(), Ok("old-router"));
+    fake.replies
+        .lock()
+        .unwrap()
+        .push_back(Reply::Fail(daemon("target_unavailable")));
+    live.call("old-router", "route.account_for", json!({}))
+        .await
+        .unwrap_err();
+    *fake.module.lock().unwrap() = "new-router".into();
+    assert_eq!(live.discover().await.as_deref(), Ok("new-router"));
+}
+
 #[tokio::test]
 async fn late_failure_on_old_consumer_does_not_evict_its_replacement() {
     let old = Fake::new("old-router");
