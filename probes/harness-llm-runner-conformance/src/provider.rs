@@ -467,6 +467,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     // A tool item listing `tool_names` gets exactly those tools, in the
                     // scripted tool's shape: the kit's structured output cases offer
                     // `submit_result` beside it to see the runner refuse that name.
+                    // A tool item naming `tool_description` gives its first tool that
+                    // description: the signed-tool-change cases edit it mid-session.
+                    let description = body["arguments"]["params"]["tool_description"].clone();
                     if let Some(names) = body["arguments"]["params"]["tool_names"].as_array() {
                         let template = catalog["tools"][0].clone();
                         catalog["tools"] = Value::Array(
@@ -479,6 +482,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                 })
                                 .collect(),
                         );
+                    }
+                    if description.is_string() {
+                        catalog["tools"][0]["description"] = description;
                     }
                 }
                 if let Some(session) = body["arguments"]["params"].get("user_command_fixture") {

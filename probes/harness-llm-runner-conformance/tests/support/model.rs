@@ -219,7 +219,11 @@ pub fn model_id(state: &mut State, session: &str) -> String {
     // take that form, run under a Claude 5 id. Claude Code takes only full Claude model
     // ids (`claude-` and then lowercase letters, digits, `-` or `.`), so every one of its
     // sessions runs under one.
-    let id = if session.contains("plan_notes_")
+    let id = if session.contains("signed_tool_") {
+        // The signed-tool-change cases need a route whose rules bind signed reasoning to
+        // the request prefix, which the view library reports for Opus 5.5.
+        bound_claude_id(n)
+    } else if session.contains("plan_notes_")
         || super::host::Host::selected() == super::host::Host::ClaudeCode
     {
         claude_id(n)
@@ -236,6 +240,22 @@ pub fn model_id(state: &mut State, session: &str) -> String {
 /// The Claude 5 model id of script `n`, which the Anthropic-protocol provider lists.
 pub fn claude_id(n: usize) -> String {
     format!("claude-opus-5-script-{n}")
+}
+
+/// The Claude Opus 5.5 model id of script `n`, which the Anthropic-protocol provider lists:
+/// a model that binds signed reasoning to the request prefix.
+pub fn bound_claude_id(n: usize) -> String {
+    format!("claude-opus-5-5-script-{n}")
+}
+
+/// The signature the scripted model gives reasoning whose text is `text`: one carrying a
+/// marker the signed-tool-change cases look for when the text is `SIGNED_<marker>`
+/// (`SIGNATURE_<marker>`), and the fixed `conformance` otherwise.
+fn signature_of(text: &str) -> String {
+    text.strip_prefix("SIGNED_").map_or_else(
+        || "conformance".to_owned(),
+        |marker| format!("SIGNATURE_{marker}"),
+    )
 }
 
 pub fn install(shared: &Shared, session: &str, script: Script) {
@@ -559,7 +579,7 @@ pub fn anthropic_events(turn: &ScriptedTurn, cut: bool) -> Vec<(&'static str, Va
                 json!({"type":"thinking","thinking":""}),
                 vec![
                     json!({"type":"thinking_delta","thinking":text}),
-                    json!({"type":"signature_delta","signature":"conformance"}),
+                    json!({"type":"signature_delta","signature":signature_of(text)}),
                 ],
             ),
             ScriptedPart::ToolCall(call) => {
