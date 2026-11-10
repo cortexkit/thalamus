@@ -159,7 +159,8 @@ impl Lockstep {
             for after in &afters {
                 assert_eq!(
                     self.indexed.transcript(with_reply, after.as_deref()),
-                    self.whole.reference_transcript(with_reply, after.as_deref()),
+                    self.whole
+                        .reference_transcript(with_reply, after.as_deref()),
                     "{label}: the transcript after {after:?}"
                 );
                 self.compared += 1;
@@ -194,7 +195,10 @@ impl Lockstep {
     /// message it doesn't hold, a hash in capitals, and none.
     fn requests(&mut self, entries: &[EntryRef], places: &[usize]) -> Vec<Vec<String>> {
         let unknown = hex(&[0xEE; 32]);
-        let hashes: Vec<String> = entries.iter().map(|entry| entry.body_hash.clone()).collect();
+        let hashes: Vec<String> = entries
+            .iter()
+            .map(|entry| entry.body_hash.clone())
+            .collect();
         let mut requests = vec![Vec::new(), vec![unknown.clone()]];
         for &at in places.iter().take(8) {
             let end = (at + 1 + self.gen.below(8)).min(hashes.len());
@@ -537,11 +541,11 @@ pub(crate) fn generated(seed: u64) -> String {
     // The first message after a boundary, once its prompt comes: the marker's text.
     let mut after: Option<String> = None;
     let ask = |file: &mut SessionFile,
-                   since: &mut Vec<Value>,
-                   previous: &mut Option<(String, usize)>,
-                   id: &str,
-                   new: Vec<Value>,
-                   restart: bool| {
+               since: &mut Vec<Value>,
+               previous: &mut Option<(String, usize)>,
+               id: &str,
+               new: Vec<Value>,
+               restart: bool| {
         let (base, keep) = match previous.take() {
             Some((base, keep)) if !restart => (Some(base), keep),
             _ => (None, 0),

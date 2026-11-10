@@ -74,9 +74,8 @@ fn follow(text: &str, label: &str) -> (usize, usize) {
             let Ok(history) = journal.history(with_reply) else {
                 continue;
             };
-            let entries = [false, true].map(|hash_ids| {
-                named_entries(&journal, with_reply, Named { hash_ids }).unwrap()
-            });
+            let entries = [false, true]
+                .map(|hash_ids| named_entries(&journal, with_reply, Named { hash_ids }).unwrap());
             let newest = handed.len().saturating_sub(24);
             for (_, (named, earlier, whole)) in handed
                 .iter()

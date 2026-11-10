@@ -199,7 +199,11 @@ impl Journal {
                 index.positions.len(),
             ),
             ("settled_index.at", table(&index.at), index.at.len()),
-            ("settled_index.roles", index.roles.owned(), index.roles.len()),
+            (
+                "settled_index.roles",
+                index.roles.owned(),
+                index.roles.len(),
+            ),
             (
                 "settled_index.unroled",
                 index.unroled.owned(),

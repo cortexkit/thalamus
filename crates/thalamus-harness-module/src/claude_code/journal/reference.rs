@@ -128,7 +128,12 @@ impl Journal {
             .collect())
     }
 
-    pub(super) fn reference_history_mid(&self, segment: usize, shown: &[Hash], at: usize) -> String {
+    pub(super) fn reference_history_mid(
+        &self,
+        segment: usize,
+        shown: &[Hash],
+        at: usize,
+    ) -> String {
         let hash = &shown[at];
         let before = match (
             segment
@@ -188,7 +193,10 @@ impl Journal {
             .collect()
     }
 
-    pub(crate) fn reference_entries(&self, with_reply: bool) -> Result<Vec<EntryRef>, JournalError> {
+    pub(crate) fn reference_entries(
+        &self,
+        with_reply: bool,
+    ) -> Result<Vec<EntryRef>, JournalError> {
         let settled = self.settled.as_ref().map_err(Clone::clone)?;
         let segment = self.reference_segment_refs(with_reply)?;
         settled

@@ -315,8 +315,7 @@ impl History {
             let returned = result(n, pad);
             push(&user_row(&format!("u{n}r"), &returned, &stamps.next()));
             self.tail.push(message_hash(&returned));
-            let journalled =
-                (4 * self.next).is_multiple_of(self.chunk) || self.next == self.turns;
+            let journalled = (4 * self.next).is_multiple_of(self.chunk) || self.next == self.turns;
             let mut request = None;
             if journalled {
                 let id = format!("history-{n}");

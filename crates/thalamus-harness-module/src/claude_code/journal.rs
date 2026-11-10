@@ -396,7 +396,13 @@ pub struct Journal {
 pub const PROMPT_SNAPSHOT: &str = "prompt_snapshot";
 
 fn hex(hash: &Hash) -> String {
-    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(2 * hash.len());
+    for byte in hash {
+        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    out
 }
 
 fn unhex(text: &str) -> Option<Hash> {
@@ -1827,14 +1833,20 @@ impl Journal {
         let mut rows = Vec::new();
         let mut next_marker = first_marker;
         for at in first_entry..len {
-            while let Some(boundary) = markers.get(next_marker).filter(|boundary| boundary.at <= at)
+            while let Some(boundary) = markers
+                .get(next_marker)
+                .filter(|boundary| boundary.at <= at)
             {
                 rows.push(marker_row(boundary));
                 next_marker += 1;
             }
             rows.push(self.transcript_row(&mut file, &history.entry(at))?);
         }
-        rows.extend(markers[next_marker..].iter().map(|boundary| marker_row(boundary)));
+        rows.extend(
+            markers[next_marker..]
+                .iter()
+                .map(|boundary| marker_row(boundary)),
+        );
         Ok(Some(rows))
     }
 
@@ -1855,12 +1867,7 @@ impl Journal {
         let mut file = self.open()?;
         let history = self.history(with_reply)?;
         // Read in history order, as the first entry each id names.
-        let mut positions: Vec<usize> = wanted
-            .iter()
-            .filter_map(|mid| history.position_of_mid(mid))
-            .collect();
-        positions.sort_unstable();
-        for at in positions {
+        for at in history.positions_of_mids(&wanted) {
             let entry = history.entry(at);
             let row = self.transcript_row(&mut file, &entry)?;
             out.insert(entry.mid, row);
@@ -2545,7 +2552,11 @@ impl HistoryView<'_> {
 
     /// The entry at position `at`.
     pub fn entry(&self, at: usize) -> EntryRef {
-        let Settled { hash, mid, hash_mid } = self.at(at);
+        let Settled {
+            hash,
+            mid,
+            hash_mid,
+        } = self.at(at);
         let role = self.role(at);
         let journal = self.journal;
         if role == "assistant"
@@ -2580,6 +2591,27 @@ impl HistoryView<'_> {
             .iter()
             .position(|entry| entry.mid == mid)
             .map(|after| self.settled.len() + after)
+    }
+
+    /// The position of the first entry named by each of `mids` that the history holds,
+    /// ascending: the settled ones through the index, the others by one walk of the
+    /// history since the newest compaction boundary ([`Self::segment`]), however many are
+    /// asked for.
+    fn positions_of_mids(&self, mids: &std::collections::HashSet<&str>) -> Vec<usize> {
+        let index = &self.journal.settled_index.at;
+        let mut positions: Vec<usize> = mids
+            .iter()
+            .filter_map(|mid| index.get(*mid).copied())
+            .collect();
+        let mut found = std::collections::HashSet::new();
+        for (after, entry) in self.segment.iter().enumerate() {
+            let mid = entry.mid.as_str();
+            if mids.contains(mid) && !index.contains_key(mid) && found.insert(mid) {
+                positions.push(self.settled.len() + after);
+            }
+        }
+        positions.sort_unstable();
+        positions
     }
 
     /// Where `wanted`, a request's message hashes in order ([`message_hash`]), lines up
