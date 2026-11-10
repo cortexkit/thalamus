@@ -314,7 +314,11 @@ pub struct Journal {
     assistant_blocks: HashMap<String, usize>,
     tool_messages: HashMap<String, std::collections::BTreeSet<String>>,
     latest_tool_message: HashMap<String, String>,
-    tool_result_rows: HashMap<(String, String), Span>,
+    /// The row holding each call's result, by the call's `tool_use` id: each answer that
+    /// made a call of that id (its provider message id) with the row holding its result.
+    /// Kept by call id so the results of given calls are found without walking every
+    /// result the file holds ([`Self::results_among`]).
+    tool_results: HashMap<String, Vec<(String, Span)>>,
     visible_fingerprints: HashMap<String, Hash>,
     unlinked_blobs: std::collections::HashSet<Hash>,
     logged_unlinked: std::sync::Mutex<std::collections::HashSet<(Hash, usize)>>,
@@ -705,7 +709,7 @@ impl Journal {
             assistant_rows: HashMap::new(),
             assistant_blocks: HashMap::new(),
             tool_messages: HashMap::new(),
-            tool_result_rows: HashMap::new(),
+            tool_results: HashMap::new(),
             latest_tool_message: HashMap::new(),
             visible_fingerprints: HashMap::new(),
             unlinked_blobs: Default::default(),
@@ -1025,8 +1029,11 @@ impl Journal {
             if block["type"] == "tool_result" {
                 if let Some(id) = block["tool_use_id"].as_str() {
                     if let Some(mid) = self.latest_tool_message.get(id) {
-                        self.tool_result_rows
-                            .insert((mid.clone(), id.to_owned()), span);
+                        let rows = self.tool_results.entry(id.to_owned()).or_default();
+                        match rows.iter_mut().find(|(answer, _)| answer == mid) {
+                            Some((_, row)) => *row = span,
+                            None => rows.push((mid.clone(), span)),
+                        }
                     }
                 }
             }
@@ -1627,13 +1634,10 @@ impl Journal {
         mid: &str,
         tool_use: &str,
     ) -> Result<Option<(Value, Value)>, JournalError> {
-        let Some(span) = self
-            .tool_result_rows
-            .get(&(mid.to_owned(), tool_use.to_owned()))
-        else {
+        let Some(span) = self.result_span(mid, tool_use) else {
             return Ok(None);
         };
-        let row = Self::read_line(&mut self.open()?, *span)?;
+        let row = Self::read_line(&mut self.open()?, span)?;
         let Some(block) = as_blocks(&row["message"]["content"])
             .into_iter()
             .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == tool_use)
@@ -1646,14 +1650,28 @@ impl Journal {
         Ok(Some((row, block)))
     }
 
+    /// The row holding the result of call `tool_use` of answer `mid`, once the file holds
+    /// one.
+    fn result_span(&self, mid: &str, tool_use: &str) -> Option<Span> {
+        self.tool_results
+            .get(tool_use)?
+            .iter()
+            .find(|(answer, _)| answer == mid)
+            .map(|(_, row)| *row)
+    }
+
     /// The calls whose results the file holds, as `(answer id, tool_use id)`, among the
     /// `tool_use` ids `ids`.
     pub fn results_among(&self, ids: &std::collections::BTreeSet<String>) -> Vec<(String, String)> {
-        let mut found: Vec<(String, String)> = self
-            .tool_result_rows
-            .keys()
-            .filter(|(_, id)| ids.contains(id))
-            .cloned()
+        let mut found: Vec<(String, String)> = ids
+            .iter()
+            .flat_map(|id| {
+                self.tool_results
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .map(|(answer, _)| (answer.clone(), id.clone()))
+            })
             .collect();
         found.sort();
         found
@@ -2209,11 +2227,8 @@ impl Journal {
         let mut facts = self.entry_facts(mid)?;
         for call in &mut facts.tool_calls {
             if call.started_at_ms.is_some() {
-                if let Some(span) = self
-                    .tool_result_rows
-                    .get(&(mid.to_owned(), call.call_id.clone()))
-                {
-                    let result = self.row_facts("", &[*span])?;
+                if let Some(span) = self.result_span(mid, &call.call_id) {
+                    let result = self.row_facts("", &[span])?;
                     if let Some(result) = result
                         .tool_calls
                         .iter()

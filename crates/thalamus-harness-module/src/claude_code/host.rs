@@ -373,8 +373,9 @@ impl Handed {
     }
 }
 
-/// Which id a pass hands an entry under: its id, or, for tests following a session as
-/// builds before provider message ids did, its hash id ([`HASH_IDS`]).
+/// Which id a pass hands an entry under: its id, or its hash id for tests that follow a
+/// session as the module named entries before it used provider message ids
+/// ([`HASH_IDS`]).
 #[derive(Clone, Copy)]
 struct Named {
     hash_ids: bool,

@@ -142,9 +142,9 @@ impl Journal {
                 self.latest_tool_message.len(),
             ),
             (
-                "tool_result_rows",
-                table(&self.tool_result_rows),
-                self.tool_result_rows.len(),
+                "tool_results",
+                table(&self.tool_results),
+                self.tool_results.len(),
             ),
             (
                 "visible_fingerprints",
