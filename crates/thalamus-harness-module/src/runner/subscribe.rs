@@ -2261,6 +2261,79 @@ impl Runner {
     }
 }
 
+/// The Claude Code calls of each run whose answer was stored and whose result isn't yet,
+/// by run: each call's `tool_use` id ([`ANTHROPIC_CALLS`]).
+pub(super) fn open_anthropic_calls(
+    tx: &store::Tx<'_>,
+) -> rusqlite::Result<BTreeMap<String, Vec<String>>> {
+    let (_, state) = tx.transport()?;
+    let mut open: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (id, call) in state[ANTHROPIC_CALLS].as_object().into_iter().flatten() {
+        if let Some(run) = call["run"].as_str() {
+            open.entry(run.to_owned()).or_default().push(id.clone());
+        }
+    }
+    Ok(open)
+}
+
+/// Finish the Claude Code calls that run `run`, ending at its step limit (`max_steps`),
+/// leaves waiting for their results, ahead of its end: [`finish_cut_calls`], with what the
+/// host's gate recorded when it refused each (`refusals`, by call key).
+pub(super) fn finish_calls_cut_at_step_limit(
+    tx: &mut store::Tx<'_>,
+    run: &str,
+    refusals: &HashMap<String, super::host::StepLimitRefusal>,
+) -> rusqlite::Result<()> {
+    let (_, mut state) = tx.transport()?;
+    if finish_cut_calls(tx, &mut state, run, refusals) {
+        tx.put_transport(&state)?;
+    }
+    Ok(())
+}
+
+/// Finish `denied` each Claude Code call of run `run` that `state` still holds waiting for
+/// its result, as the run ends at its step limit: the calls of the run's last allowed
+/// step, which the module's gate refuses unrun. A call whose refusal its gate recorded
+/// (`refusals`, by call key) finishes at the time it was refused, with the size of the
+/// refusal the model reads; one without finishes with neither. Claude Code writes a
+/// refused call's result before it ends its turn, so a call is left waiting only when that
+/// result never came: a warning names it. True when a call was finished.
+fn finish_cut_calls(
+    tx: &mut store::Tx<'_>,
+    state: &mut Value,
+    run: &str,
+    refusals: &HashMap<String, super::host::StepLimitRefusal>,
+) -> bool {
+    let Some(calls) = state
+        .get_mut(ANTHROPIC_CALLS)
+        .and_then(Value::as_object_mut)
+    else {
+        return false;
+    };
+    let open: Vec<String> = calls
+        .iter()
+        .filter(|(_, call)| call["run"] == run)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in &open {
+        let call = calls.remove(id).unwrap_or_default();
+        let key = call["key"].as_str().unwrap_or_default();
+        let refusal = refusals.get(key);
+        tracing::warn!(target: "runner", run, call = key, gate_recorded = refusal.is_some(),
+            "a call refused at its run's step limit had no result stored when the run ended; it finishes denied with the run");
+        let mut finished = json!({"type": "tool_finished", "mid": call["mid"],
+            "tool_call_id": id, "outcome": cortexkit_role_llm_runner::live::tool_outcomes::DENIED,
+            "output_bytes": refusal.map_or(0, |refusal| serde_json::to_vec(&refusal.content)
+                .expect("a refusal is JSON").len() as u64),
+            "call_key": key});
+        if let Some(refusal) = refusal {
+            finished["finished_at"] = json!(refusal.at_ms);
+        }
+        message_control(tx, finished);
+    }
+    !open.is_empty()
+}
+
 /// A terminal run cannot leave a live tool looking as though it is still running.
 /// The host supplied no completed result or finish time for these calls.
 pub(super) fn record_run_end(tx: &mut store::Tx<'_>, endings: &[Value]) -> rusqlite::Result<()> {
@@ -2279,6 +2352,13 @@ pub(super) fn record_run_end(tx: &mut store::Tx<'_>, endings: &[Value]) -> rusql
             "error" => Some("error"),
             _ => None,
         };
+        // A run ending at its step limit finishes each Claude Code call it leaves waiting
+        // for its result `denied`: the gate refused it unrun. The runner normally finishes
+        // those first, with what the gate recorded (`finish_calls_cut_at_step_limit`);
+        // one left here gets neither a time nor a size.
+        if ending["state"] == cortexkit_role_llm_runner::run::states::MAX_STEPS {
+            changed |= finish_cut_calls(tx, &mut state, run, &HashMap::new());
+        }
         // A Claude Code call of the run whose result was never stored (the process exited
         // while it ran, say) finishes with the run: no event of the run follows its end.
         if let Some(calls) = state
