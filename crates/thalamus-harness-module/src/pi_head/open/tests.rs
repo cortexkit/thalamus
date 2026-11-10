@@ -238,6 +238,13 @@ pub(crate) async fn reopened(f: Fixture) -> Fixture {
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+    // The old store may still be closing: its lease goes last.
+    let path = _dir.path().join("store.db");
+    tokio::task::spawn_blocking(move || {
+        crate::tests::await_lease(&path, std::time::Duration::from_secs(30))
+    })
+    .await
+    .unwrap();
     fixture_in(_dir, |handle| Arc::new(handle))
 }
 /// The lease epoch of `f`'s store.

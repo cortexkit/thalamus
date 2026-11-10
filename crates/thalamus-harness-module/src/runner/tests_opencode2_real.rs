@@ -491,7 +491,13 @@ impl Rig {
         }
         tokio::time::sleep(gap).await;
         while_away(port);
-        let (store, ledger) = crate::tests::open(&root.join("store.db"));
+        // The old instance's store may still be closing; its lease goes last.
+        let path = root.join("store.db");
+        let (store, ledger) = tokio::task::spawn_blocking(move || {
+            crate::tests::open_once_let_go(&path, std::time::Duration::from_secs(30))
+        })
+        .await
+        .unwrap();
         let generation = store.epoch().max(generation + 1);
         let (runner, running, watcher) = Self::open(
             &store,
