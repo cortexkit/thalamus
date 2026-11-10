@@ -410,6 +410,29 @@ impl Endpoint {
                     .await;
             }
             shim_v4::PI_STEP => return self.step(reference, session, &value).await,
+            // The extension's queued reports, sent before anything else once it attaches:
+            // each is applied as its route applies it, once.
+            shim_v4::PI_OUTBOX => {
+                let entries = value["entries"].as_array().ok_or("invalid_request")?;
+                return Ok(self
+                    .runner
+                    .drain_outbox(reference, entries, |entry| {
+                        let path = match entry["kind"].as_str() {
+                            Some("refused") => Some(shim_v4::PI_STEP_REFUSED),
+                            Some("rendered") => Some(shim_v4::PI_STEP_RENDERED),
+                            _ => None,
+                        };
+                        async move {
+                            let path = path.ok_or("invalid_request")?;
+                            let mut report = entry;
+                            report["session_id"] = json!(session);
+                            Box::pin(self.request(reference, session, path, report))
+                                .await
+                                .map(|_| ())
+                        }
+                    })
+                    .await);
+            }
             // The extension refused a model request: the run ends with its reason.
             shim_v4::PI_STEP_REFUSED => {
                 let reason = value["reason"].as_str().ok_or("invalid_request")?;
@@ -547,6 +570,12 @@ impl Endpoint {
             .is_some_and(|session| !session.senders.is_empty());
         answer["per_request"] =
             json!(answer.get("plan").is_some() || answer.get("ride_plan").is_some() || senders);
+        // What the extension keys a report about this request with, should it have to
+        // queue one: the run the request belongs to and the store it was answered from.
+        answer["store_epoch"] = json!(self.runner.store_epoch_token());
+        if let Some(run_id) = self.runner.active_run_id(reference) {
+            answer["report"] = json!({"run_id": run_id});
+        }
         Ok(answer)
     }
 
@@ -691,6 +720,9 @@ impl Endpoint {
 
     async fn open_launched(&self, launch: &str, value: Value) -> Result<Value, &'static str> {
         known_limits(&value["model"])?;
+        // An extension that keeps a report queue says so in its open
+        // ([`crate::runner::outbox`]); one that doesn't is served as before.
+        let outbox = value["outbox"] == 1;
         let request: OpenRequest = serde_json::from_value(value).map_err(|_| "invalid_request")?;
         if !SUPPORTED_PI_VERSIONS.contains(&request.pi_version.as_str())
             || request.cwd.is_empty()
@@ -747,6 +779,9 @@ impl Endpoint {
             .or_insert_with(secret)
             .clone();
         reply["session_token"] = json!(credential);
+        // The token the extension keeps with each report it queues.
+        reply["store_epoch"] = json!(self.runner.store_epoch_token());
+        self.runner.declare_outbox(&reference, outbox);
         self.liveness.attached(&request.session_id);
         Ok(reply)
     }

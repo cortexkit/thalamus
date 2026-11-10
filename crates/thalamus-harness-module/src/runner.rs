@@ -40,6 +40,7 @@ mod lifecycle;
 mod lineage;
 pub(crate) mod media;
 mod notices;
+pub(crate) mod outbox;
 mod output_refs;
 pub mod plan;
 pub(crate) mod plan_notes;
@@ -1583,6 +1584,8 @@ pub struct Runner {
     compaction: std::sync::RwLock<Option<Arc<Compacting>>>,
     recovery: Mutex<events::Recovery>,
     recovery_changed: tokio::sync::Notify,
+    /// The report queues of plugins that keep one ([`outbox`]).
+    outbox: outbox::Outboxes,
     /// Sessions whose held message bodies were already checked against the harness's
     /// store in this process; see [`Runner::release_held`].
     released: Mutex<std::collections::HashSet<String>>,
@@ -1877,6 +1880,7 @@ impl Runner {
             compaction: std::sync::RwLock::new(None),
             recovery: Mutex::new(events::Recovery::default()),
             recovery_changed: tokio::sync::Notify::new(),
+            outbox: Default::default(),
             released: Default::default(),
             resealing: Default::default(),
             media_backfill_retry: Default::default(),

@@ -7174,3 +7174,48 @@ async fn a_pi_routes_retry_after_a_stop_answers_the_same_and_commits_nothing_twi
         "the step's Setup didn't run once"
     );
 }
+
+/// An extension that keeps a report queue says so in its open and gets the token to keep
+/// with each report; its queue is applied once per report key, a report made against a
+/// store since restored is discarded, and an open that doesn't say so is served as before.
+#[tokio::test]
+async fn an_extensions_report_queue_is_declared_at_open_and_applied_once() {
+    let f = fixture();
+    let mut declared = payload("pi-one");
+    declared["outbox"] = json!(1);
+    let (_, opened) = f
+        .endpoint
+        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, declared)
+        .await;
+    assert_ne!(opened["accepted"], false, "{opened}");
+    let token = opened["store_epoch"]
+        .as_str()
+        .expect("the store token")
+        .to_owned();
+    let reference = reference("pi-one");
+    assert!(f.endpoint.runner.outbox_declared(&reference));
+    let credential = opened["session_token"].as_str().unwrap().to_owned();
+    let entry = |step: u64, made: &str| {
+        json!({"kind": "refused", "key": {"run_id": "", "step": step, "attempt": 0},
+            "store_epoch": made, "reason": "thalamus_unavailable"})
+    };
+    let queue = json!({"protocol_version": 4, "session_id": "pi-one",
+        "entries": [entry(1, &token), entry(2, "a-restored-store")]});
+    for _ in 0..2 {
+        let mut body = queue.clone();
+        body["request_id"] = json!(uuid::Uuid::new_v4());
+        let (status, acks) = f
+            .endpoint
+            .exchange(&credential, shim_v4::PI_OUTBOX, body)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{acks}");
+        assert_eq!(
+            acks["acks"],
+            json!([{"acked": true}, {"discarded": true}]),
+            "{acks}"
+        );
+    }
+    // An open that doesn't say so: the extension was rolled back.
+    open(&f, "pi-one").await;
+    assert!(!f.endpoint.runner.outbox_declared(&reference));
+}

@@ -1,0 +1,141 @@
+//! A plugin's report queue: applied once, acknowledged, discarded when made against a store
+//! since restored, and waited for by a session's recovery only when its plugin said it
+//! keeps one.
+use crate::runner::stand_in::{fixture, owner};
+use crate::runner::tests::send;
+use crate::runner::Runner;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// A runner with no host over the store at `path`, opened as a start opens it.
+fn runner_at(
+    path: &std::path::Path,
+) -> (Arc<Runner>, std::sync::Weak<cortexkit_store::SqliteStore>) {
+    let (store, ledger) = crate::tests::open(path);
+    let high_water = ledger.lock().unwrap().high_water().unwrap();
+    let weak = Arc::downgrade(&store);
+    let runner = Runner::with_hosts(store, high_water, ledger, BTreeMap::new(), None).unwrap();
+    (runner, weak)
+}
+
+/// Wait until the first start over a store has let it go.
+async fn released(store: std::sync::Weak<cortexkit_store::SqliteStore>) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while store.strong_count() > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first start still holds the store"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A queued step refusal for step `step` of run `r`, made against the store `token` names.
+fn refusal(step: u64, token: &str) -> Value {
+    json!({"kind": "refused", "key": {"run_id": "r", "step": step, "attempt": 0},
+        "store_epoch": token, "reason": "thalamus_unavailable"})
+}
+
+/// Drain `entries` for session `session`, counting the entries applied in `applied`.
+async fn drain(runner: &Runner, session: &str, entries: &[Value], applied: &AtomicU32) -> Value {
+    runner
+        .drain_outbox(session, entries, |_| async {
+            applied.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+}
+
+/// A session whose plugin said it keeps a report queue is recovered only once the plugin
+/// has sent its queue to this instance, and a queue sent again applies nothing twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declared_plugins_session_is_recovered_only_after_its_queue_drains() {
+    let f = fixture();
+    f.call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    let reference = owner().session_ref().unwrap();
+    f.runner.declare_outbox(&reference, true);
+    let recovery = tokio::spawn({
+        let runner = f.runner.clone();
+        async move { runner.recover().await }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !recovery.is_finished(),
+        "the session was recovered before its plugin's queue drained"
+    );
+    let token = f.runner.store_epoch_token();
+    let applied = AtomicU32::new(0);
+    let entries = [refusal(1, &token), refusal(2, &token)];
+    let acks = drain(&f.runner, &reference, &entries, &applied).await;
+    assert_eq!(acks, json!({"acks": [{"acked": true}, {"acked": true}]}));
+    tokio::time::timeout(Duration::from_secs(10), recovery)
+        .await
+        .expect("the session's recovery went on once its queue drained")
+        .unwrap()
+        .unwrap();
+    // The plugin lost the acknowledgement and sends the same queue again.
+    let acks = drain(&f.runner, &reference, &entries, &applied).await;
+    assert_eq!(acks, json!({"acks": [{"acked": true}, {"acked": true}]}));
+    assert_eq!(applied.load(Ordering::SeqCst), 2, "a report applied twice");
+}
+
+/// A plugin that never said it keeps a report queue (an older plugin, or a rolled-back
+/// one) is served as before: its session's recovery doesn't wait for a queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undeclared_plugins_session_is_recovered_without_waiting() {
+    let f = fixture();
+    f.call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    let reference = owner().session_ref().unwrap();
+    // Said once, then not: a plugin rolled back to one without a queue.
+    f.runner.declare_outbox(&reference, true);
+    f.runner.declare_outbox(&reference, false);
+    tokio::time::timeout(Duration::from_secs(10), f.runner.recover())
+        .await
+        .expect("an undeclared plugin's session waited for a queue")
+        .unwrap();
+}
+
+/// A report queued against a store since restored is acknowledged as discarded and never
+/// applied, while one made against the store in use is applied. The token a plugin keeps
+/// with its reports is the same across an ordinary restart and changes with a restore.
+#[tokio::test]
+async fn a_report_queued_before_a_restore_is_discarded_and_an_ordinary_restart_keeps_the_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let (runner, store) = runner_at(&path);
+    let first = runner.store_epoch_token();
+    drop(runner);
+    released(store).await;
+    let (runner, store) = runner_at(&path);
+    assert_eq!(
+        runner.store_epoch_token(),
+        first,
+        "an ordinary restart changed the token"
+    );
+    drop(runner);
+    released(store).await;
+    std::fs::remove_file(thalamus_high_water::sidecar_path(&path)).unwrap();
+    let (runner, _) = runner_at(&path);
+    let restored = runner.store_epoch_token();
+    assert_ne!(restored, first, "a restore kept the token");
+    let applied = AtomicU32::new(0);
+    let acks = drain(
+        &runner,
+        "s",
+        &[refusal(1, &first), refusal(2, &restored)],
+        &applied,
+    )
+    .await;
+    assert_eq!(
+        acks,
+        json!({"acks": [{"discarded": true}, {"acked": true}]})
+    );
+    assert_eq!(applied.load(Ordering::SeqCst), 1);
+}

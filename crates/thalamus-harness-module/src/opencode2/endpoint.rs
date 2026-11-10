@@ -36,6 +36,9 @@ pub const ROUTING: &str = "/oc2/routing";
 pub const MARKER: &str = "/oc2/marker";
 pub const ROWS: &str = "/oc2/rows";
 pub const STEP_REFUSED: &str = "/oc2/step/refused";
+/// The plugin's report queue for a session: the step refusals and render reports it
+/// couldn't send, applied once each ([`crate::runner::outbox`]).
+pub const OUTBOX: &str = "/oc2/outbox";
 /// A model request's render, as the plugin timed it: reported after the request went
 /// out, so it never holds the request up.
 pub const STEP_RENDERED: &str = "/oc2/step/rendered";
@@ -291,6 +294,7 @@ impl Endpoint {
                 | ROWS
                 | STEP_REFUSED
                 | STEP_RENDERED
+                | OUTBOX
         ) {
             return (StatusCode::NOT_FOUND, json!({"error": "unknown_route"}));
         }
@@ -311,6 +315,22 @@ impl Endpoint {
             // request there is refused, never sent unmanaged.
             if self.runner.fork_child(&session) {
                 return (StatusCode::OK, fork_idle(path));
+            }
+            // The plugin's report queue for a stored session this instance hasn't
+            // recovered yet: its recovery waits for it.
+            if path == OUTBOX {
+                if let Ok(Some(reference)) = self
+                    .runner
+                    .live_native_session(crate::opencode2::HARNESS, &session)
+                {
+                    self.runner.declare_outbox(&reference, value["outbox"] == 1);
+                    return match self.outbox(&reference, &session, &value).await {
+                        Ok(acks) => (StatusCode::OK, acks),
+                        Err(reason) => {
+                            (StatusCode::OK, json!({"accepted": false, "reason": reason}))
+                        }
+                    };
+                }
             }
             // A stored session this instance hasn't recovered yet, on a server it adopted:
             // the plugin waits out `503 recovering` and asks again once recovery has
@@ -335,6 +355,9 @@ impl Endpoint {
             // Not a session the module hosts: the plugin leaves it alone.
             return (StatusCode::OK, json!({"managed": false}));
         };
+        // A plugin that keeps a report queue says so in every request; one that doesn't
+        // is served as before ([`crate::runner::outbox`]).
+        self.runner.declare_outbox(&reference, value["outbox"] == 1);
         // A route with effects answers a repeat of one request id (a retry after a lost
         // reply) with the answer it gave, rather than running again. The plugin's request
         // id is optional here.
@@ -371,6 +394,36 @@ impl Endpoint {
         value: Value,
     ) -> Result<Value, &'static str> {
         self.request(key, reference, session, path, value).await
+    }
+
+    /// The plugin's queued reports for `session`, each applied once, as its own route
+    /// applies it ([`crate::runner::outbox`]).
+    async fn outbox(
+        &self,
+        reference: &str,
+        session: &str,
+        value: &Value,
+    ) -> Result<Value, &'static str> {
+        let entries = value["entries"].as_array().ok_or("invalid_request")?;
+        Ok(self
+            .runner
+            .drain_outbox(reference, entries, |entry| {
+                let path = match entry["kind"].as_str() {
+                    Some("refused") => Some(STEP_REFUSED),
+                    Some("rendered") => Some(STEP_RENDERED),
+                    _ => None,
+                };
+                async move {
+                    let path = path.ok_or("invalid_request")?;
+                    let mut report = entry;
+                    report["session_id"] = json!(session);
+                    // The report routes don't use the host's key.
+                    Box::pin(self.request("", reference, session, path, report))
+                        .await
+                        .map(|_| ())
+                }
+            })
+            .await)
     }
 
     async fn request(
@@ -549,9 +602,17 @@ impl Endpoint {
                     // Numbered and kept until the plugin reports the request it served from
                     // it, which a fork of this head is then based on.
                     self.host.forks().answered(session, &mut surface);
+                    // What the plugin keys a report about this request with, should it have
+                    // to queue one: the run the request belongs to and the store it was
+                    // answered from.
+                    surface["store_epoch"] = json!(self.runner.store_epoch_token());
+                    if let Some(run_id) = self.runner.active_run_id(reference) {
+                        surface["report"] = json!({"run_id": run_id});
+                    }
                 }
                 Ok(surface)
             }
+            OUTBOX => self.outbox(reference, session, &value).await,
             SURFACE_CONFIRM => {
                 let generation = value["generation"].as_u64().ok_or("invalid_request")?;
                 let verified = value["verified"].as_bool().ok_or("invalid_request")?;

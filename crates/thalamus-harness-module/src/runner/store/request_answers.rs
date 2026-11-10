@@ -80,6 +80,19 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Forget the session's answer to request `request_id` on `route`, if one is kept.
+    pub(crate) fn forget_request_answer(
+        &self,
+        route: &str,
+        request_id: &str,
+    ) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "DELETE FROM harness_runner_request_answers WHERE session_ref=?1 AND route=?2 AND request_id=?3",
+            params![self.session_ref, route, request_id],
+        )?;
+        Ok(())
+    }
+
     /// Keep `answer`, under plan generation `plan`, as the answer to the request of this
     /// session that [`crate::runner::Runner::answer_once`] is answering now, in this write:
     /// the effects the write commits and the answer that reports them are kept together,

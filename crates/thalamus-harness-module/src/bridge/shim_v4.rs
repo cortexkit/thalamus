@@ -49,6 +49,9 @@ pub const PI_MARKER: &str = "/pi/marker";
 /// An auth plugin in Pi asking routing for an account, or reporting the outcome, through
 /// the extension's `cortexkit.routing` accessor.
 pub const PI_ROUTING: &str = "/pi/routing";
+/// The extension's report queue for a session: the step refusals and render reports it
+/// couldn't send, applied once each ([`crate::runner::outbox`]).
+pub const PI_OUTBOX: &str = "/pi/outbox";
 pub fn pi_route(path: &str) -> bool {
     matches!(
         path,
@@ -76,6 +79,7 @@ pub fn pi_route(path: &str) -> bool {
             | PI_STEP_RENDERED
             | PI_MARKER
             | PI_ROUTING
+            | PI_OUTBOX
     )
 }
 pub const BATCH: &str = "/bridge/v4/shim/batch";
