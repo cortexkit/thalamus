@@ -176,11 +176,7 @@ impl Journal {
                 self.latest_mids.owned(),
                 self.latest_mids.len(),
             ),
-            (
-                "interrupt_rows",
-                table(&self.interrupt_rows),
-                self.interrupt_rows.len(),
-            ),
+            ("host_rows", table(&self.host_rows), self.host_rows.len()),
             (
                 "user_stretch",
                 self.user_stretch.owned(),
