@@ -1095,7 +1095,19 @@ impl PiHeadHost {
                 pending(&state)
             })
             .map_err(|_| DeliverError::TransportUnavailable)?;
-        Ok(waiting.is_empty())
+        // Only a push whose delivery can still reach Pi waits ahead of the switch. A push
+        // whose receipt left acceptance (a steer whose run ended, a hold that expired) stays
+        // in the row until something claims it, and the extension never claims a steer
+        // while Pi is idle: counting it here held every later run's switch for good.
+        let ledger = self.ledger.lock().unwrap();
+        let deliverable = waiting.iter().any(|push| {
+            ledger
+                .record(&DeliveryId(push.id().to_owned()))
+                .ok()
+                .flatten()
+                .is_some_and(|receipt| receipt.state == ReceiptState::Accepted)
+        });
+        Ok(!deliverable)
     }
 
     /// Before a run-starting delivery goes out, have Pi run the model its run was

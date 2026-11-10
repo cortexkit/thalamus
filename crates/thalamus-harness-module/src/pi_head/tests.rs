@@ -1123,6 +1123,47 @@ async fn a_switch_waits_for_an_idle_pi_and_later_runs_wait_behind_it() {
     );
 }
 
+/// A steer left in the row after its run ended (its receipt no longer accepted) doesn't
+/// hold up a later run's model switch. The extension never claims a steer while Pi is
+/// idle, so a switch that waited for the row to empty waited for good.
+#[tokio::test]
+async fn a_steer_whose_run_ended_does_not_hold_a_later_switch() {
+    let f = fixture().await;
+    f.pi.emit(json!({"type": "agent_start"}));
+    f.pi.until_busy(Some(true)).await;
+    f.host
+        .deliver(KEY, request(&f.session, "late-steer"))
+        .await
+        .unwrap();
+    f.pi.emit(json!({"type": "agent_settled", "aborted": false}));
+    f.pi.until_busy(Some(false)).await;
+    // The run the steer was for ended, so the runner took it back.
+    f.ledger
+        .lock()
+        .unwrap()
+        .transition(
+            &DeliveryId("late-steer".into()),
+            ReceiptState::NotSent {
+                reason: NotSentReason::RecheckUnavailable,
+            },
+            crate::now(),
+        )
+        .unwrap();
+    let next = starting(&f.session, "next", "other-model", None);
+    f.host.deliver(KEY, next).await.unwrap();
+    assert!(
+        pushes(&f.host, &f.session)
+            .iter()
+            .any(|push| push.id() == "next"),
+        "the next run's delivery went out after its switch"
+    );
+    assert!(
+        f.pi.kinds().contains(&"set_model".to_owned()),
+        "{:?}",
+        f.pi.kinds()
+    );
+}
+
 /// Pi refusing a run's model ends that run with Pi's error before any model call: the
 /// delivery never reaches Pi, and its receipt names the refusal the runner asks for.
 /// A variant that isn't one of Pi's thinking levels is refused before Pi is asked.
