@@ -846,7 +846,9 @@ impl Runner {
             .session(session_ref)
             .map_err(unreadable!())?
             .ok_or("session_missing")?;
-        let moving = self.plan_survivors(session_ref, session, survivors).await?;
+        let moving = self
+            .plan_survivors(session_ref, session, survivors, &mut guard)
+            .await?;
         self.store
             .write(session_ref, |tx| moving.write(tx))
             .map_err(unreadable!())?;
@@ -857,24 +859,32 @@ impl Runner {
 
     /// Plan the move of `session` to a new history line holding only its first `count`
     /// entries, for a write that also stores the messages after them
-    /// ([`Self::batch_locked_after_prefix`]). The caller holds the session's bridge lock.
+    /// ([`Self::batch_locked_after_prefix`]). The caller holds the session's bridge lock in
+    /// `guard`, which the read of the survivors releases ([`Self::plan_survivors`]).
     pub(super) async fn plan_surviving_prefix(
         &self,
         session_ref: &str,
         session: SessionRecord,
         count: usize,
+        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<SurvivorMove, &'static str> {
-        self.plan_survivors(session_ref, session, Survivors::Prefix(count))
+        self.plan_survivors(session_ref, session, Survivors::Prefix(count), guard)
             .await
     }
 
     /// Read what moving `session` to a new line holding only `survivors` needs, with no
-    /// write made yet: [`SurvivorMove::write`] makes the move.
+    /// write made yet: [`SurvivorMove::write`] makes the move. The caller holds the
+    /// session's lock in `guard`. Survivors read back from the harness are read with it
+    /// released ([`Runner::fill_bodies_unlocked`]), and the move is applied in one write
+    /// with everything read here, so a session that changed meanwhile can't be moved by
+    /// this plan: the request is refused [`crate::bridge::shim_v4::SESSION_BUSY`], with
+    /// nothing written, and the host hands the messages over again on its next pass.
     async fn plan_survivors(
         &self,
         session_ref: &str,
         mut session: SessionRecord,
         survivors: Survivors,
+        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<SurvivorMove, &'static str> {
         let old = session.lineage.clone();
         let (entries, cut) = self
@@ -898,13 +908,30 @@ impl Runner {
             Survivors::Prefix(count) => {
                 // Read from the harness with no store connection held; each body is
                 // checked against the digest its index row took at intake.
-                let ((), kept) = self
+                let (kept, read) = self
                     .store
-                    .entries_later(session_ref, false, |tx| {
-                        let index = tx.full_entry_index(&old)?.entries;
-                        Ok(((), index.into_iter().take(count).collect()))
+                    .snapshot(session_ref, |tx| {
+                        let mut kept: Vec<_> = tx
+                            .full_entry_index(&old)?
+                            .entries
+                            .into_iter()
+                            .take(count)
+                            .collect();
+                        let read = tx.body_read(&mut kept)?;
+                        Ok((kept, read))
                     })
+                    .map_err(unreadable!())?;
+                let kept = self
+                    .fill_bodies_unlocked(session_ref, guard, kept, read)
                     .await
+                    .map_err(|error| {
+                        if !super::io_phase::stale(&error) {
+                            return (unreadable!())(error);
+                        }
+                        tracing::info!(target: "runner", session = %session_ref,
+                            "the session changed while its surviving messages were read; the host hands them over again");
+                        crate::bridge::shim_v4::SESSION_BUSY
+                    })?
                     .map_err(unreadable!())?;
                 (
                     kept.iter().map(|entry| entry.raw.clone()).collect(),

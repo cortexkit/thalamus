@@ -87,7 +87,7 @@ impl Runner {
                 self.settle_deferred_turns(session_ref, &session)
                     .map_err(unreadable!())?;
                 let moving = self
-                    .plan_surviving_prefix(session_ref, session, rewrite.count)
+                    .plan_surviving_prefix(session_ref, session, rewrite.count, guard)
                     .await?;
                 session = moving.session.clone();
                 Some((moving, rewrite.earlier_ids))
