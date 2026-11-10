@@ -473,8 +473,8 @@ impl Runner {
         })
     }
 
-    /// Unfinished sources have no ordinal. Point reads validate only those sources;
-    /// the replacement transcript still comes exclusively from the plugin array. `kept`
+    /// Unfinished sources have no ordinal. Point reads validate only those sources; the
+    /// replacement history still comes only from the rows the resync carries. `kept`
     /// are the ids of the rows the resync stores. Each live source still unfinished is
     /// returned with the id it was read back under.
     async fn revert_sources(
