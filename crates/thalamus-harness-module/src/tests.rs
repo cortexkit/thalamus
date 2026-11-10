@@ -518,6 +518,7 @@ fn manifest_declares_this_runner_to_routing() {
             ("anthropic.messages", "oauth"),
             ("openai.chatgpt_responses", "chatgpt"),
             ("openai.chat_completions", "apikey"),
+            ("google.code_assist", "antigravity"),
         ]
     );
     // Routing may use only the providers the server signs in, so the API-key pair never
@@ -531,6 +532,7 @@ fn manifest_declares_this_runner_to_routing() {
             [
                 "anthropic",
                 "openai",
+                "google",
                 "deepseek",
                 "cerebras",
                 "openrouter",

@@ -408,6 +408,7 @@ fn forward_notices(
     runner: NoticeTarget,
     bound: String,
     module_id: String,
+    route: std::sync::Weak<dyn Route>,
     notified: Arc<std::sync::Mutex<HashSet<String>>>,
     ended: watch::Sender<bool>,
 ) {
@@ -445,21 +446,85 @@ fn forward_notices(
                 batch.push(push);
             }
             report_dropped();
-            let notices = {
-                let notified = notified.lock().unwrap_or_else(|p| p.into_inner());
-                bash_notices::notices(&bound, &batch, |key| notified.contains(key))
+            // Waiting for more pushes must not keep a dropped lane's route alive.
+            let Some(route) = route.upgrade() else {
+                break;
             };
-            for notice in notices {
-                if runner.send(&module_id, &notice).await {
-                    notified
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .extend(notice.keys);
-                }
-            }
+            send_notice_batch(
+                &runner,
+                route.as_ref(),
+                &bound,
+                &module_id,
+                &batch,
+                &notified,
+            )
+            .await;
         }
         report_dropped();
     });
+}
+
+pub(crate) async fn send_notice_batch(
+    runner: &NoticeTarget,
+    route: &dyn Route,
+    bound: &str,
+    module_id: &str,
+    batch: &[Value],
+    notified: &std::sync::Mutex<HashSet<String>>,
+) {
+    for notice in bash_notices::notices(bound, batch, |_| false) {
+        let filtered = {
+            let notified = notified.lock().unwrap_or_else(|p| p.into_inner());
+            notice.unsent(|key| notified.contains(key))
+        };
+        if match filtered {
+            Some(filtered) => runner.send(module_id, &filtered).await,
+            None => true,
+        } {
+            notified
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .extend(notice.keys.iter().cloned());
+            ack_completions(route, bound, module_id, &notice).await;
+        }
+    }
+}
+
+const ACK_COMPLETIONS: &str = "bash_ack_completions";
+static ACK_UNSUPPORTED_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn completion_ack(task_ids: &[&str]) -> Value {
+    json!({"name": ACK_COMPLETIONS, "arguments": {"task_ids": task_ids}})
+}
+
+async fn ack_completions(
+    route: &dyn Route,
+    session: &str,
+    module_id: &str,
+    notice: &ProviderNotice,
+) {
+    let task_ids = notice.completion_ids();
+    if task_ids.is_empty() {
+        return;
+    }
+    // The runner has returned from its committed send, releasing the session lock.
+    // Include durable duplicates: a previous ack may have failed after intake.
+    match route
+        .request(completion_ack(&task_ids), Duration::from_secs(10))
+        .await
+    {
+        Ok(_) => {}
+        Err(Outcome::ProviderError { code, .. }) if code == "unknown_tool" => {
+            if !ACK_UNSUPPORTED_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::info!(target: "native_tools", "the provider does not support completion acknowledgements yet");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(target: "native_tools", session, module_id, count = task_ids.len(), ?error,
+                "completion acknowledgement failed; the provider may offer the completions again");
+        }
+    }
 }
 
 pub struct Lane {
@@ -1236,9 +1301,7 @@ struct OwnerLane {
     bind: Option<SessionBind>,
     /// The module that carries this lane's calls ([`OwnerContext::carrier`]).
     carrier: String,
-    /// What this module's pushes reported in a notice the runner took, by
-    /// [`ProviderNotice::keys`]: AFT pushes each completion it still holds again whenever
-    /// a route to it opens, and a session hears of each one once.
+    /// An intake cache only: the runner's durable receipts survive replacing this lane.
     notified: Arc<std::sync::Mutex<HashSet<String>>>,
     /// Whether the module's catalog declares `late_results`: it may settle a call later,
     /// so a call it hands back can still deliver its result ([`call_yield`]).
@@ -1793,6 +1856,7 @@ impl OwnerLane {
             runner,
             bound,
             self.module_id.clone(),
+            Arc::downgrade(&route),
             self.notified.clone(),
             ended,
         );

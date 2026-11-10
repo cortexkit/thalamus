@@ -12,7 +12,7 @@ import type { QueueReply } from "../shim/queue.ts";
 import { fileQueue } from "./outbox.ts";
 import type { QueuedReport, ReportKey, ReportQueue } from "./outbox.ts";
 import type {
-  ClaimAnswer, ConfirmAnswer, ConfirmBody, DivergedBody, EventsBody, LandedBody, MarkerAnswer, OpenAnswer, OpenBody,
+  ConfirmAnswer, ConfirmBody, DivergedBody, EventsBody, MarkerAnswer, OpenAnswer, OpenBody,
   OpenState, PreUserAnswer, PreUserBody, RoutingAnswer, RoutingBody, StepAnswer, StepBody, StepRefusedBody,
   StepRenderedBody, SurfaceAnswer, SurfaceBody, ToolCallKey, ToolExecuteBody, ToolReply, WatchBody, WindowState,
 } from "../wire.ts";
@@ -275,8 +275,6 @@ export type HeadConnection = {
   hold(payload: Record<string, unknown>): Promise<unknown>;
   events(payload: EventsBody): Promise<QueueReply>;
   preUser(payload: PreUserBody, deadline?: number): Promise<PreUserAnswer>;
-  claim(payload: { id: string }): Promise<ClaimAnswer>;
-  landed(payload: LandedBody): Promise<unknown>;
   surface(payload: SurfaceBody): Promise<SurfaceAnswer>;
   confirmSurface(payload: ConfirmBody): Promise<ConfirmAnswer>;
   surfaceDiverged(payload: DivergedBody): Promise<unknown>;
@@ -516,10 +514,6 @@ export function createHeadConnector({
     events: (payload) => route("events", payload),
     // A message the person typed, through the session's pre-user hooks.
     preUser: (payload, deadline) => route("pre_user", payload, deadline),
-    // Answers whether this claim or a withdrawal won a pushed delivery.
-    claim: (payload) => routePath("/pi/push/claim", payload),
-    // Reports the entry Pi stored a claimed delivery as.
-    landed: (payload) => routePath("/pi/push/landed", payload),
     // At a run's start, the tools and system text that run must use, and whether an
     // installed change was read back.
     surface: (payload) => routePath("/pi/surface", payload),

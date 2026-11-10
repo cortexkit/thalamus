@@ -1514,14 +1514,14 @@ async fn real_pi_the_persons_steer_hands_back_a_waiting_call() {
 }
 
 /// On real Pi, a steer reaches the model only if Pi has queued it by the time the waiting
-/// call's interim result comes back, and Pi queues it only once the extension has claimed
-/// its push. So no waiting call is asked to hand back before that claim. Here the claim
-/// is held at the module for a second and a half, far longer than a hand-back takes. When
-/// the call was asked at once, it ended on its interim result while the steer was still
-/// unclaimed, and Pi's next request went out without the person's message.
+/// call's interim result comes back, and Pi queues it only once the module has given it
+/// to Pi. So no waiting call is asked to hand back before Pi holds the steer. Here the
+/// handoff is held at the module for a second and a half, far longer than a hand-back
+/// takes. When the call was asked at once, it ended on its interim result while Pi didn't
+/// hold the steer yet, and Pi's next request went out without the person's message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
-async fn real_pi_a_steer_hands_back_a_waiting_call_only_once_pi_has_claimed_it() {
+async fn real_pi_a_steer_hands_back_a_waiting_call_only_once_pi_holds_it() {
     use crate::pi_head::open::tests as pi;
     let (f, real, core) = pi_head_with_person_plan().await;
     let runner = pi::runner(&f);
@@ -1535,7 +1535,7 @@ async fn real_pi_a_steer_hands_back_a_waiting_call_only_once_pi_has_claimed_it()
     let key = bash_call_key(&provider).await;
     let run_id = started["run_id"].clone();
     assert!(!run_id.is_null(), "{started}");
-    let claims = pi::host(&f).hold_claims_for_test();
+    let handoffs = pi::host(&f).hold_handoffs_for_test();
     pi::call_as(
         &runner,
         &pi::head_binding(&real.session, "app"),
@@ -1552,10 +1552,10 @@ async fn real_pi_a_steer_hands_back_a_waiting_call_only_once_pi_has_claimed_it()
         .unwrap()
         .iter()
         .any(|(module, body)| module == "aft" && body["name"] == "tool.yield");
-    claims.close();
+    handoffs.close();
     assert!(
         !asked,
-        "the waiting call was asked to hand back before Pi claimed the steer"
+        "the waiting call was asked to hand back before Pi held the steer"
     );
     handed_back(&provider, &key).await;
     let status = super::tests::settle(&runner, &core, &run_id, 120).await;

@@ -9,7 +9,7 @@
 //! dropped in that gap may be the only thing that would wake an idle session.
 use crate::native_tools::{NoticeSender, ProviderNotice};
 use crate::runner::{Binding, Runner};
-use cortexkit_role_llm_runner::{errors, ops};
+use cortexkit_role_llm_runner::errors;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -160,11 +160,14 @@ impl NoticeSender for RunnerNotices {
             if binding.session_ref().ok().as_deref() != Some(self.reference.as_str()) {
                 return false;
             }
-            let body = json!({"method": ops::SESSION_SEND, "params": {
+            let params = json!({
                 "prompt": notice.text, "send_id": notice.send_id,
-                "delivery": delivery, "notice": true}})
-            .to_string();
-            match self.runner.dispatch(&binding, body.as_bytes()).await {
+                "delivery": delivery, "notice": true});
+            match self
+                .runner
+                .send_provider_notice(&binding, params, module_id, notice)
+                .await
+            {
                 Ok(_) => {
                     if let Some(since) = waiting {
                         tracing::info!(target: "head_tools", session = %self.reference, provider = module_id,

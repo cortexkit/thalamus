@@ -62,8 +62,8 @@ fn secret_eq(expected: &str, supplied: &str) -> bool {
 
 /// The routes whose effects a repeat of one request must not apply twice, so each keeps
 /// its answers by request id ([`crate::runner::Runner::answer_once`]): the step surface and
-/// its confirmations, `pre_user`, the step and routing reports, the marker and the push
-/// claims and landings. Tool calls are keyed by their own call keys instead.
+/// its confirmations, `pre_user`, the step and routing reports, and the marker. Tool calls
+/// and queued reports are keyed by their own call or report keys instead.
 fn answered_once(path: &str) -> bool {
     matches!(
         path,
@@ -74,8 +74,6 @@ fn answered_once(path: &str) -> bool {
             | shim_v4::PI_STEP_REFUSED
             | shim_v4::PI_ROUTING
             | shim_v4::PI_MARKER
-            | shim_v4::PI_PUSH_CLAIM
-            | shim_v4::PI_PUSH_LANDED
             | shim_v4::PRE_USER
     )
 }
@@ -331,23 +329,6 @@ impl Endpoint {
         value: Value,
     ) -> Result<Value, &'static str> {
         match path {
-            shim_v4::PI_PUSH_CLAIM => {
-                #[cfg(test)]
-                self.host.claim_held_for_test().await;
-                return self.push(reference, session, path, &value);
-            }
-            // Pi's run state comes from Pi's own RPC events, but a stored entry can start
-            // or end a run too, so the reports that bring entries make the runner look
-            // again: a landed delivery, and each batch of stored entries (a prompt's entry
-            // starts its run, a final answer's entry ends it).
-            shim_v4::PI_PUSH_LANDED => {
-                let landed = self.push(reference, session, path, &value)?;
-                self.runner.host_reported(reference).await;
-                // The delivery is now bound to its message, so a start held for its
-                // sender can go out, after the run it started.
-                self.runner.settle_held_starts(reference);
-                return Ok(landed);
-            }
             // The same relay the OpenCode bridge serves: the account routing chose for
             // the session's active run, or null for the plugin's own choice.
             shim_v4::PI_ROUTING => {
@@ -497,9 +478,19 @@ impl Endpoint {
                     .unwrap_or_else(|| json!({})))
             }
             shim_v4::WATCH => {}
+            // Pi's run state comes from Pi's own RPC events, but a stored entry can start
+            // or end a run too, so each batch of stored entries makes the runner look
+            // again: a prompt's entry starts its run, a final answer's entry ends it.
             shim_v4::BATCH => {
+                // The user messages the batch brings that the runner doesn't hold yet are
+                // the deliveries Pi stored since, which land under their entries' ids.
+                // Pi wrote every entry to its journal before the extension could hand it
+                // over, so a delivery among them lands before the runner stores them, and
+                // the runner attributes its entry to the delivery's run at once.
+                let fresh = self.fresh_user_entries(reference, &value);
+                let landed = self.land(reference, session, &fresh)?;
                 let stored = self.transport.request(reference, path, value).await?;
-                self.runner.host_reported(reference).await;
+                self.stored_by_pi(reference, landed).await;
                 // The session's compaction provider hears of the stored entries, and a
                 // marker due at its view's cut is asked for.
                 self.runner.compaction_wrote(reference);
@@ -685,40 +676,63 @@ impl Endpoint {
         }
     }
 
-    /// The extension's claim on a pushed delivery, and its report of the entry Pi stored
-    /// a claimed delivery as.
-    fn push(
+    /// The deliveries among `fresh`, a batch's user messages the runner doesn't hold yet,
+    /// land ([`PiHeadHost::land_stored`]). Answers whether any did.
+    pub(crate) fn land(
         &self,
         reference: &str,
         session: &str,
-        path: &str,
-        value: &Value,
-    ) -> Result<Value, &'static str> {
-        let id = value["id"]
-            .as_str()
-            .filter(|id| !id.is_empty() && id.len() <= 1024)
-            .ok_or("invalid_request")?;
+        fresh: &[Value],
+    ) -> Result<bool, &'static str> {
+        if fresh.is_empty() {
+            return Ok(false);
+        }
         let record = self
             .runner
             .session(reference)
             .map_err(|_| "shim_unavailable")?
             .ok_or("session_missing")?;
-        let session = SessionId(session.into());
-        if path == shim_v4::PI_PUSH_CLAIM {
-            let claim = self
-                .host
-                .confirm_push(&record.key, &session, id)
-                .map_err(|_| "not_admitted")?;
-            return Ok(json!({"claim": claim.as_str()}));
+        Ok(self
+            .host
+            .land_stored(&record.key, &SessionId(session.into()), fresh))
+    }
+
+    /// After the runner stored a batch of Pi's entries, it looks at the session's runs
+    /// again: a prompt's entry starts its run, a final answer's entry ends it.
+    pub(crate) async fn stored_by_pi(&self, reference: &str, landed: bool) {
+        self.runner.host_reported(reference).await;
+        if landed {
+            // A delivery is now bound to its message, so a start held for its sender can
+            // go out, after the run it started.
+            self.runner.settle_held_starts(reference);
         }
-        let entry = value["entry_id"]
-            .as_str()
-            .filter(|entry| !entry.is_empty() && entry.len() <= 1024)
-            .ok_or("invalid_request")?;
-        self.host
-            .land_push(&record.key, &session, id, entry)
-            .map_err(|_| "pi_push_refused")?;
-        Ok(json!({}))
+    }
+
+    /// The user-message entries in a batch the extension hands over that the runner
+    /// doesn't hold yet, in the batch's order. A message too large for one request comes
+    /// as an upload the batch names, read from there. A batch sent again, or one that
+    /// resends the whole path, carries entries the runner already holds; none of those is
+    /// a delivery landing now. An entry the store can't be asked about counts as held, so
+    /// nothing lands on a guess; its delivery lands when a later batch brings it.
+    pub(crate) fn fresh_user_entries(&self, reference: &str, batch: &Value) -> Vec<Value> {
+        batch["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|envelope| {
+                envelope["mid"].as_str().is_some_and(|mid| {
+                    self.runner
+                        .holds_message(reference, mid)
+                        .is_ok_and(|held| !held)
+                })
+            })
+            .filter_map(|envelope| match envelope["upload_id"].as_str() {
+                // The transport keeps uploads under the runner's session reference.
+                Some(upload) => self.transport.uploaded_message(reference, upload),
+                None => Some(envelope["message"].clone()),
+            })
+            .filter(|entry| entry["type"] == "message" && entry["message"]["role"] == "user")
+            .collect()
     }
 
     /// An attach is taken only from a Pi the module started and controls over RPC: it

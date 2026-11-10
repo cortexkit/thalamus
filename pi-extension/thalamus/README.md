@@ -36,18 +36,17 @@ The module starts each head as
 `pi --mode rpc --session <file> --no-extensions -e <this extension> -e <anthropic-auth>` and
 holds Pi's RPC pipe. The module reads from Pi's own RPC events whether a turn runs
 (`agent_start`, `agent_settled`, and `get_state` at attach), stops a turn (`clear_queue`,
-then `abort`), and sets each run's model (`set_model`, `set_thinking_level`). This extension
-carries everything about messages: deliveries of both kinds (plain prompts, and template sends
-Pi stores as its own extension messages), each request's render from the compaction plan, the
-plan's tools and system text, and the attach.
+then `abort`), sets each run's model (`set_model`, `set_thinking_level`), and gives Pi the
+messages sent to the head. This extension hands Pi's stored entries to the module, renders
+each request from the compaction plan, installs the plan's tools and system text, and
+attaches the session.
 
 The module gives the Pi it starts a launch token in `THALAMUS_HEAD_LAUNCH`. Bootstrap takes it
 once at load, removes it from the environment so Pi's tools don't inherit it, and names it in
 the attach, which ties the session to that Pi's RPC pipe. A Pi without a token doesn't attach.
 The attach reply must say `run_control: "rpc"`; from a module that doesn't, the extension
 refuses to attach and asks Pi to shut down, since such a module would expect the extension to
-report and stop turns itself. A stop clears Pi's queue first; the watch row then names the
-deliveries it cleared (`cleared`), which Pi never stored, so the deliveries after them go out.
+report and stop turns itself.
 
 ## Head mode
 
@@ -147,8 +146,6 @@ admits the session, and answers `run_control` and its initial state:
 
 - **Entries.** The extension sends Pi's new session entries to the module, which stores
   their ids, numbers and digests; Pi stays the only writer of its journal.
-- **Deliveries.** The extension watches the module for deliveries, claims each one
-  (`/pi/push/claim`), gives it to Pi and reports where Pi stored it (`/pi/push/landed`).
 - **Model requests.** Before a request, the `context` hook asks the module for the
   request's plan (`POST /pi/step`), which runs the session's compaction and answers the
   render plan. The request is rendered from Pi's own journal under that plan, and a
@@ -173,7 +170,7 @@ admits the session, and answers `run_control` and its initial state:
 | Path | Role |
 |---|---|
 | `index.ts` | Entry: head mode without launch variables, otherwise the module-launched path. |
-| `head/` | Head mode: `bootstrap.ts` (checks and attach), `connect.ts` (discovery and `/pi/open`), `compose.ts` (wiring), `window.ts` (entries), `deliver.ts`, `step.ts`, `tools.ts` with `arguments.ts` (plan tools and their argument check), `marker.ts` and the rest of the head's parts. |
+| `head/` | Head mode: `bootstrap.ts` (checks and attach), `connect.ts` (discovery and `/pi/open`), `compose.ts` (wiring), `window.ts` (entries), `step.ts`, `tools.ts` with `arguments.ts` (plan tools and their argument check), `marker.ts` and the rest of the head's parts. |
 | `shim/` | The host-neutral transport, queue, event and digest code. |
 | `vendor/compaction-view/` | The compaction view library built to WebAssembly, which stays JavaScript, with a declaration file beside its loader. |
 | `launch.ts`, `lifecycle.ts`, `bridge.ts` | The module-launched path. |

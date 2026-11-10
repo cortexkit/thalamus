@@ -7,6 +7,7 @@ import type { HeadSession } from "./bootstrap.ts";
 import type { EntryReader, Timing } from "./step.ts";
 import type { AgentMessage, EntryOf, ExtensionAPI, ExtensionContext, SessionEntry, SessionManager } from "../host.ts";
 import type { StepRenderedBody, WindowState } from "../wire.ts";
+import { unmarked } from "./mark.ts";
 
 // These entries take ordinals even when their Pi projection has no parts.
 export function counted(entry: SessionEntry | null | undefined) {
@@ -279,8 +280,7 @@ export function createWindow({ client, initial, persist = () => {}, queueOptions
 export type HeadWindow = ReturnType<typeof createWindow>;
 // The attached sessions a registrar acts for (head/bootstrap.ts `registerHead`).
 export type Head = { session(id: string | undefined): HeadSession | undefined };
-// What the registrar calls on a session's window: a plain window, or one with
-// deliveries (head/deliver.ts).
+// What the registrar calls on a session's window.
 export type ActiveWindow = {
   context(event: unknown, manager: SessionManager): unknown;
   render(event: { messages?: AgentMessage[] } | undefined, manager: SessionManager, timing?: Timing, model?: string):
@@ -330,7 +330,12 @@ export function registerWindow(pi: ExtensionAPI,
         // The renderer renders each request afresh; it never reuses an earlier one.
         view_version: timing.view_version!, cached: false,
       });
-      return messages ? { messages } : undefined;
+      // A message the module gave Pi with its command mark goes to the model without it,
+      // in a request rendered from a plan and in one Pi built alike (head/mark.ts).
+      const sent = messages ?? event?.messages;
+      if (!sent) return undefined;
+      const clean = unmarked(sent);
+      return messages || clean !== sent ? { messages: clean } : undefined;
     };
     const refuse = (error: unknown) => {
       onError(error);
@@ -357,5 +362,7 @@ export function registerWindow(pi: ExtensionAPI,
     windows.get(id)?.window!.queue.close();
     windows.delete(id);
   });
-  return { window: (id: string) => windows.get(id)?.window };
+  // A completed head attach starts its window and watch before its first turn arrives
+  // over Pi's RPC pipe, rather than waiting for that turn's context hook.
+  return { attached: active, window: (id: string) => windows.get(id)?.window };
 }

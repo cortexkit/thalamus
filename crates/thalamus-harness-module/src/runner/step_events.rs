@@ -12,10 +12,13 @@
 //! The hint carries what the host's stored row already says about its step: the run, the
 //! model, the token counts the provider reported (the counts `run_usage` and
 //! `session_usage` sum, less the zeros a host writes for a count it wasn't given), when
-//! the step started and finished, and how it ended. A step the host recorded as failed
-//! or stopped gets a hint too, as the contract asks; a step the host never finished (no
-//! finished row) has no hint, since it isn't a recorded step. Anything the runner
-//! doesn't know is left out, never sent as zero.
+//! the step started and finished, and how it ended. When a billing report was matched to
+//! the row before the hint was built, the hint also carries that report's cache facts.
+//! A report that arrives later is not waited for, and the hint is not republished:
+//! absence of `cache` means unknown. A step the host recorded as failed or stopped gets
+//! a hint too, as the contract asks; a step the host never finished (no finished row)
+//! has no hint, since it isn't a recorded step. Anything the runner doesn't know is left
+//! out, never sent as zero.
 use super::{usage::EntryFacts, RunRecord, Runner, SessionRecord};
 use crate::session_events::{Notice, Publisher};
 use cortexkit_role_llm_runner::step_events::{StepEvents, StepFinished, StepRef};
@@ -64,13 +67,21 @@ pub(super) struct RecordedStep<'a> {
     pub facts: &'a EntryFacts,
 }
 
+/// A live hint and its missing-cache reason, counted only after the write commits.
+pub(super) struct StagedHint {
+    pub notice: Notice,
+    pub missing_cache: Option<crate::payer::MissingCache>,
+}
+
 /// The hint for `step` of `session`, or `None` when the session's runner doesn't declare
 /// `step_events`, the message isn't a finished step, or its row lacks a fact the hint
-/// requires. `run` is the step's run record, when the store holds it.
+/// requires. `run` is the step's run record, when the store holds it. `cache` is the
+/// cache facts of the billing report matched to the row before this hint was built.
 pub(super) fn notice(
     session: &SessionRecord,
     run: Option<&RunRecord>,
     step: &RecordedStep<'_>,
+    cache: Option<cortexkit_role_llm_runner::cache::Report>,
 ) -> Option<Notice> {
     if !step.facts.step || !publishes(&session.harness) {
         return None;
@@ -129,6 +140,10 @@ pub(super) fn notice(
     // hint. Every reader of this module's hints decodes 0.8.7 or later.
     if let Some(decision) = run.and_then(|run| run.route_decision_id.as_deref()) {
         hint = hint.with_route_decision_id(decision);
+    }
+    // llm-runner 0.8.36 has no cache setter; these facts already passed Report::check().
+    if let Some(facts) = cache {
+        hint.cache = Some(facts);
     }
     let events_ref = events_session_ref(session).unwrap_or_else(|| hint.session_ref.clone());
     match Notice::step_finished(

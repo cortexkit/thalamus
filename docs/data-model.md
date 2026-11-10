@@ -48,6 +48,7 @@ fails when a fresh start records any chain or version the list lacks.
 | `runner_routing_outbox` | The routing relay | Account observations (`route.account_observe`) not yet sent to routing, keyed by event id and kept in the order they happened. A row is deleted once routing has it or routing itself refuses it, never on the daemon's refusal, and waits while routing is away, across a stop and across a crash. A row whose answer couldn't be read, that the daemon refuses for a reason no wait changes, or that can't be read back is kept, marked parked, and tried again at the next start. |
 | `high_water` | `thalamus-high-water` | The store's restore marker (§4). |
 | `runner_payer_queue` | Payer records (§6) | OpenCode 2 and Pi `billing` reports waiting for the transcript row their reply became, Pi rows waiting for their report, and payer rows decided but not yet written to the payer store. |
+| `runner_provider_notice_keys` v1 | Provider notice intake | `harness_runner_provider_notice_key`, keyed by `(session_ref, provider, notice_key)`. Each key, such as `bash_completed:<task id>`, is taken in the same transaction as its notice send. Keys are recorded from this build on; the migration does not backfill legacy batch send IDs. Rebatching, replacing a tool lane and restarting the module cannot deliver a recorded key again. Keys for running reminders and watched lines use their push kind and identity too; only completions are acknowledged to the provider. Retention erases these rows with the session's runner content. The separate chain leaves older builds able to open the store without changing a shipped migration or a session/send record's shape. |
 | `harness_shim` | An earlier step protocol's journal | Nothing writes it any more; it is still applied at start so a store that holds it opens, and a rollback build still finds it. |
 
 The `harness_ledger` chain's versions:
@@ -156,7 +157,13 @@ deletion rule are the contract's. The module is its only writer (`crate::payer`)
   `step_ref`. OpenCode 2's and Pi's auth plugins send a `billing` report through the
   routing accessor; `primary` reports wait in `runner_payer_queue` for their stored row
   (OpenCode 2 by usage, Pi by the provider's response id), and every other kind goes
-  out at once with its own `usage_json`. Decided rows wait in the same namespace's
+  out at once with its own `usage_json`. The end-of-request report may carry `cache`,
+  the step's actual cache lifetime and warming (`ttl_ms`, an integer number of
+  milliseconds, or `implicit: true`, never both, plus optional `warming` with boolean
+  `on` and optional `stop_reason`). Its shape and consistency rules are
+  llm-runner's `cache::Report`. A `cache` that doesn't decode, or that fails that
+  shape's check, is left off the step's hint; the payer row and its usage are kept.
+  `payer_record` does not store `cache`. Decided rows wait in the same namespace's
   outbox until a background writer copies them to `payer.db`, so a restart loses none,
   and nothing on a request's path waits for either store.
 - **Deletion.** A finished session's rows are deleted once Astrocyte's `watermark.get`

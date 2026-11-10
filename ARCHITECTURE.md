@@ -140,8 +140,9 @@ A Pi head runs the same runner with a different host:
   loopback address and a token) and opens the session (`POST /pi/open`) with Pi's
   session file, folder, version and model. The module asks core for the head's plan,
   admits and freezes it, and answers a session-scoped token.
-- **Sends.** The owner sends turns with `session.send`. The extension watches the
-  module for deliveries, claims each one and gives it to Pi.
+- **Sends.** The owner sends turns with `session.send`. The module gives each message
+  to Pi over Pi's RPC (`prompt` starts a turn, `steer` joins the running one), one at a
+  time, and the delivery lands when Pi's journal holds it.
 - **Control.** The module drives each hosted Pi over Pi's RPC, carried by its holder:
   Pi's records come in as the holder's events, and each command goes out as one `mutate`
   line whose id carries the module instance's generation. It reads run state

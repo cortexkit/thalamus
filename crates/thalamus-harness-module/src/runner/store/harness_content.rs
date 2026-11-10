@@ -837,7 +837,11 @@ impl HarnessContent for PiJournal {
                 Some(edit) if edit["replacement"].is_null() => PiEdit::Removed,
                 Some(edit) => PiEdit::Replaced(&edit["replacement"]),
             };
-            let served = pi_served_body(&found.entry, edit)
+            // Served as the runner stored it: without the module's command mark, which
+            // goes before any edit applies (`window_ingest::pi_served`).
+            let mut entry = found.entry;
+            crate::pi_head::unmark_entry(&mut entry);
+            let served = pi_served_body(&entry, edit)
                 .map_err(|error| format!("Pi entry {id} unreadable: {error}"))?;
             out.insert(id, served);
         }
@@ -850,7 +854,7 @@ impl PiJournal {
     /// `total` bytes together ([`PiKept`]). The journal is read on the calling thread.
     fn read_within(&self, after: Option<&str>, total: usize) -> Result<Option<Vec<Row>>, String> {
         use cortexkit_role_llm_runner::serializer_profile::{pi_served_body, PiEdit};
-        let serve = |entry: Value, last_edit: Option<&Value>| {
+        let serve = |mut entry: Value, last_edit: Option<&Value>| {
             let message = matches!(
                 entry["type"].as_str(),
                 Some("message" | "custom_message" | "branch_summary")
@@ -861,6 +865,9 @@ impl PiJournal {
                     Some(edit) if edit["replacement"].is_null() => PiEdit::Removed,
                     Some(edit) => PiEdit::Replaced(&edit["replacement"]),
                 };
+                // Served as the runner stored it: without the module's command mark, which
+                // goes before any edit applies (`window_ingest::pi_served`).
+                crate::pi_head::unmark_entry(&mut entry);
                 pi_served_body(&entry, edit)
                     .map_err(|error| format!("Pi entry {} unreadable: {error}", entry["id"]))?
             } else {

@@ -76,7 +76,39 @@ fn stand_in_model(repo: &std::path::Path) -> (Kill, u16) {
 /// The push side of each session tool route the stand-in tool provider opened, by module
 /// and the session the route was bound for.
 #[derive(Default)]
-struct Pushes(std::sync::Mutex<Vec<(String, String, tokio::sync::mpsc::Sender<Value>)>>);
+struct Pushes(
+    std::sync::Mutex<Vec<(String, String, tokio::sync::mpsc::WeakSender<Value>)>>,
+    Arc<std::sync::atomic::AtomicUsize>,
+);
+
+struct AckRecording {
+    inner: Arc<dyn crate::native_tools::Route>,
+    acks: Arc<std::sync::atomic::AtomicUsize>,
+    _pushes: tokio::sync::mpsc::Sender<Value>,
+}
+
+#[async_trait::async_trait]
+impl crate::native_tools::Route for AckRecording {
+    async fn request(
+        &self,
+        body: Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value, crate::native_tools::Outcome> {
+        if body["name"] == "bash_ack_completions" {
+            self.acks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Ok(
+                json!({"acked_task_ids": body["arguments"]["task_ids"], "acked_matches": []}),
+            );
+        }
+        self.inner.request(body, timeout).await
+    }
+    async fn close(&self) {
+        self.inner.close().await;
+    }
+    fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+}
 
 impl Pushes {
     /// Push `frame` on the newest route `module` opened for bound session `session` whose
@@ -89,8 +121,8 @@ impl Pushes {
             .unwrap()
             .iter()
             .rev()
-            .find(|(m, s, route)| m == module && s == session && !route.is_closed())
-            .map(|(_, _, route)| route.clone())
+            .filter(|(m, s, _)| m == module && s == session)
+            .find_map(|(_, _, route)| route.upgrade().filter(|route| !route.is_closed()))
             .unwrap_or_else(|| panic!("{module} opened no route for {session}"));
         route.send(frame).await.unwrap();
     }
@@ -100,7 +132,11 @@ impl Pushes {
         let routes = self.0.lock().unwrap();
         routes
             .iter()
-            .filter(|(m, s, route)| m == module && s == session && !route.is_closed())
+            .filter(|(m, s, route)| {
+                m == module
+                    && s == session
+                    && route.upgrade().is_some_and(|route| !route.is_closed())
+            })
             .count()
     }
 }
@@ -150,11 +186,16 @@ impl crate::native_tools::Provider for Pushing {
         let mut opened = self.inner.open(module_id, bind, scope).await?;
         if let Some(bind) = bind {
             let (pushes, received) = tokio::sync::mpsc::channel(64);
+            opened.route = Arc::new(AckRecording {
+                inner: opened.route,
+                acks: self.pushes.1.clone(),
+                _pushes: pushes.clone(),
+            });
             opened.pushes = received;
             self.pushes.0.lock().unwrap().push((
                 module_id.to_owned(),
                 bind.session.clone(),
-                pushes,
+                pushes.downgrade(),
             ));
         }
         Ok(opened)
@@ -4115,16 +4156,11 @@ async fn real_opencode2_a_completion_after_a_restart_wakes_an_idle_session() {
     )
     .await;
     let output = "RESTART_OUTPUT";
-    rig.pushes
-        .push(
-            "aft",
-            bound,
-            json!({"type": "bash_completed", "task_id": "bgb-restart", "session_id": bound,
+    let pushed = json!({"type": "bash_completed", "task_id": "bgb-restart", "session_id": bound,
                 "status": "completed", "exit_code": 0, "command": "make",
                 "output_preview": output, "output_truncated": false,
-                "tokens_skipped": false, "live_descendants": null}),
-        )
-        .await;
+                "tokens_skipped": false, "live_descendants": null});
+    rig.pushes.push("aft", bound, pushed.clone()).await;
     let aft_sends = || -> usize {
         let sends: Vec<Value> = rig.runner.store.read(&reference, |tx| tx.sends()).unwrap();
         sends.iter().filter(|send| send["sender"] == "aft").count()
@@ -4141,6 +4177,49 @@ async fn real_opencode2_a_completion_after_a_restart_wakes_an_idle_session() {
             .any(|request| request["body"]["messages"].to_string().contains(notice))
     })
     .await;
+    let notice_run = {
+        let sends: Vec<Value> = rig.runner.store.read(&reference, |tx| tx.sends()).unwrap();
+        sends.iter().find(|send| send["sender"] == "aft").unwrap()["run_id"].clone()
+    };
+    let status = settle(&rig.runner, &binding, &notice_run, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    wait_until("the stored completion was not acknowledged", || {
+        rig.pushes.1.load(std::sync::atomic::Ordering::SeqCst) == 1
+    })
+    .await;
+    rig.restart().await;
+    wait_until("the next restart never opened the notice route", || {
+        rig.pushes.listening("aft", bound) == 1
+    })
+    .await;
+    rig.pushes.push("aft", bound, pushed).await;
+    wait_until("the durable duplicate was not acknowledged", || {
+        rig.pushes.1.load(std::sync::atomic::Ordering::SeqCst) == 2
+    })
+    .await;
+    let sends: Vec<Value> = rig.runner.store.read(&reference, |tx| tx.sends()).unwrap();
+    assert_eq!(
+        sends.iter().filter(|send| send["sender"] == "aft").count(),
+        1,
+        "replayed completion made a new send: {sends:?}"
+    );
+    let page = rig
+        .call(&binding, "session.read", json!({"from_ordinal":1}))
+        .await;
+    let delivered = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| {
+            entry["message"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains(output))
+        })
+        .count();
+    assert_eq!(
+        delivered, 1,
+        "replayed completion was delivered twice: {page}"
+    );
     rig.running.shutdown().await;
 }
 

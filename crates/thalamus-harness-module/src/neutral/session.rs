@@ -309,6 +309,9 @@ pub struct Compaction {
     /// behind the prompt size a notice or ride reports ([`prompt_view`]).
     steps: prompt_view::RenderedSteps,
     pub(crate) plan_note_previews: crate::runner::plan_notes::Previews,
+    /// Whether each compaction provider declares separate note counts, by provider, and
+    /// when the daemon's catalog said so ([`Self::notes_declared`]).
+    notes_declared: Mutex<HashMap<String, (std::time::Instant, bool)>>,
     /// Set by tests that compare requests built from kept entries with requests built
     /// afresh, on the runner that builds them afresh: the view library's plan is then
     /// also run again rather than taken from the estimate.
@@ -328,6 +331,7 @@ impl Compaction {
             counts: super::counts::Cache::default(),
             steps: prompt_view::RenderedSteps::default(),
             plan_note_previews: Default::default(),
+            notes_declared: Mutex::new(HashMap::new()),
             #[cfg(test)]
             fresh: std::sync::atomic::AtomicBool::new(false),
         }
@@ -931,6 +935,40 @@ impl Compaction {
             .await
     }
 
+    /// Whether `provider` declares separate note counts
+    /// ([`cortexkit_role_compaction::COMPACTION_NOTES_TOKENS_PROVIDES`]), as the daemon's
+    /// catalog says, read at most once a minute per provider. Setup records the answer too,
+    /// but a session already set up keeps its Setup until it loses its provider, and a
+    /// provider starts declaring with a new build, not a new Setup. Note counts are a
+    /// notice member only, never part of an entry, so the provider gets them from its
+    /// next notice on. (Entry attribution changes entry bytes, so it stays fixed at Setup.)
+    /// `None` when the catalog can't say now; the caller then keeps the Setup's answer.
+    async fn notes_declared(&self, provider: &str, route: &dyn Route) -> Option<bool> {
+        const READ_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+        if let Some((read_at, declared)) = self.notes_declared.lock().unwrap().get(provider) {
+            if read_at.elapsed() < READ_AGAIN_AFTER {
+                return Some(*declared);
+            }
+        }
+        match route
+            .provides(cortexkit_role_compaction::COMPACTION_NOTES_TOKENS_PROVIDES)
+            .await
+        {
+            Ok(declared) => {
+                self.notes_declared
+                    .lock()
+                    .unwrap()
+                    .insert(provider.to_owned(), (std::time::Instant::now(), declared));
+                Some(declared)
+            }
+            Err(error) => {
+                tracing::debug!(target: "compaction", provider, %error,
+                    "the catalog couldn't say whether the provider takes separate note counts; the Setup's answer stands");
+                None
+            }
+        }
+    }
+
     async fn send_notices(
         &self,
         session_ref: &str,
@@ -939,6 +977,7 @@ impl Compaction {
         entries: &[Entry],
         now_ms: u64,
     ) -> Result<(), String> {
+        let notes_declared = self.notes_declared(&facts.provider, route).await;
         loop {
             let notice = {
                 let _guard = self.lock(session_ref).lock_owned().await;
@@ -956,7 +995,7 @@ impl Compaction {
                     stored.views.moved.as_ref(),
                     &self.steps.of(session_ref),
                     stored.setup.signed_floor,
-                    stored.setup.notes_tokens,
+                    notes_declared.unwrap_or(stored.setup.notes_tokens),
                 );
                 let counting = self.counts.counting(&facts.model);
                 let speaks_for = stored.setup.entry_speaks_for;

@@ -1,7 +1,5 @@
 use super::*;
 use crate::pi_hosted::rpc::tests::FakePi;
-use rusqlite::OptionalExtension;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use thalamus_harness::{
     contract::{DeliveryClass, DeliveryOrigin},
     ledger::DeliveryCaller,
@@ -76,17 +74,6 @@ fn starting(session: &SessionId, id: &str, model: &str, variant: Option<&str>) -
         ..request(session, id)
     }
 }
-fn pushes(host: &PiHeadHost, session: &SessionId) -> Vec<Push> {
-    serde_json::from_value(
-        host.watch_snapshot(KEY, session)
-            .unwrap()
-            .fields
-            .get("pushes")
-            .cloned()
-            .unwrap_or(json!([])),
-    )
-    .unwrap()
-}
 fn receipt(f: &Fixture, id: &str) -> Receipt {
     f.ledger
         .lock()
@@ -94,6 +81,38 @@ fn receipt(f: &Fixture, id: &str) -> Receipt {
         .record(&DeliveryId(id.into()))
         .unwrap()
         .unwrap()
+}
+/// The Pi user-message entry `id` holding `text`, as Pi writes it.
+fn user_entry(id: &str, text: &str) -> Value {
+    json!({"type": "message", "id": id, "parentId": null, "timestamp": "2026-11-10T00:00:00.000Z",
+        "message": {"role": "user", "content": [{"type": "text", "text": text}], "timestamp": 1}})
+}
+/// The messages the stand-in Pi was given, as `(command, text)`, in order.
+fn given(f: &Fixture) -> Vec<(String, String)> {
+    f.pi.commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|command| command["type"] == "prompt" || command["type"] == "steer")
+        .map(|command| {
+            (
+                command["type"].as_str().unwrap().to_owned(),
+                command["message"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+async fn until_given(f: &Fixture, count: usize) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while given(f).len() < count {
+        assert!(tokio::time::Instant::now() < deadline, "{:?}", given(f));
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+/// Wait until the task giving Pi the newest delivery let go of the session.
+async fn until_handed(f: &Fixture) {
+    let handing = f.host.attached.lock().unwrap()[KEY].handing.clone();
+    let _ = handing.lock().await;
 }
 
 impl PiHeadHost {
@@ -108,354 +127,191 @@ impl PiHeadHost {
     }
 }
 
+/// A delivery that starts a run goes to an idle Pi as a `prompt` with its exact text,
+/// handed before Pi is asked, and lands once Pi's journal holds it, under the entry's id.
 #[tokio::test]
-async fn a_push_is_durable_before_it_is_offered() {
+async fn a_delivery_goes_to_pi_over_rpc_and_lands_when_pi_stores_it() {
     let f = fixture().await;
-    let mut changes = f.host.watch_changes(KEY, &f.session).unwrap();
-    let path = f.dir.path().join("store.db");
-    let offers = Arc::new(AtomicUsize::new(0));
-    let seen = offers.clone();
-    *f.host.offer_observer.lock().unwrap() = Some(Arc::new(move |key| {
-        // An independent connection cannot see an uncommitted writer's snapshot.
-        let reader = rusqlite::Connection::open(&path).unwrap();
-        let raw: Option<String> = reader
-            .query_row(
-                "SELECT record FROM harness_runner_window_transport WHERE session_ref=?1",
-                [key],
-                |row| row.get(0),
-            )
-            .optional()
-            .unwrap();
-        let count = raw
-            .map(|raw| {
-                serde_json::from_str::<Value>(&raw).unwrap()["pushes"]
-                    .as_array()
-                    .unwrap()
-                    .len()
-            })
-            .unwrap_or(0);
-        assert_eq!(
-            count,
-            seen.fetch_add(1, Ordering::SeqCst) + 1,
-            "push offered before durable commit"
-        );
-    }));
-    f.host
-        .deliver(KEY, request(&f.session, "delivery-one"))
-        .await
-        .unwrap();
-    assert!(changes.has_changed().unwrap());
-    changes.borrow_and_update();
-    f.host
-        .deliver(KEY, request(&f.session, "delivery-two"))
-        .await
-        .unwrap();
-    assert!(changes.has_changed().unwrap());
-    assert_eq!(offers.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        pushes(&f.host, &f.session)[0],
-        Push::Deliver {
-            id: DeliveryId("delivery-one".into()),
-            request: Box::new(request(&f.session, "delivery-one"))
-        }
+    let queued = DeliveryRequest {
+        class: DeliveryClass::Queue,
+        ..request(&f.session, "one")
+    };
+    let handed = f.host.deliver(KEY, queued.clone()).await.unwrap();
+    assert_eq!(handed.state, ReceiptState::HandedToHost);
+    until_given(&f, 1).await;
+    assert_eq!(given(&f), [("prompt".to_owned(), queued.text.clone())]);
+    // An entry the runner already held, or one that isn't a user message, lands nothing.
+    let reply = json!({"type": "message", "id": "r1", "parentId": null,
+        "message": {"role": "assistant", "content": []}});
+    assert!(!f.host.land_stored(KEY, &f.session, &[reply]));
+    assert!(f
+        .host
+        .land_stored(KEY, &f.session, &[user_entry("e1", &queued.text)]));
+    let landed = receipt(&f, "one");
+    assert!(
+        matches!(landed.state, ReceiptState::Landed { .. }),
+        "{landed:?}"
     );
+    assert_eq!(landed.host_metadata.unwrap().message_id.0, "e1");
 }
 
+/// Text Pi would run as one of its commands (it starts with `/`), or text that starts with
+/// the mark itself, goes to Pi with one mark in front, and lands as the entry Pi stores
+/// with it. Taking one mark off a stored entry gives back the text sent.
 #[tokio::test]
-async fn reconnect_reoffers_each_unconfirmed_push_exactly_once() {
+async fn a_message_pi_would_take_for_a_command_goes_with_the_mark_and_lands() {
     let f = fixture().await;
-    f.host
-        .store
-        .write(REFERENCE, |tx| {
-            tx.put_transport(&json!({"render_tags":true,"limits":{"max_steps":3}}))?;
-            Ok(())
-        })
-        .unwrap();
-    f.host
-        .prepare_ids(KEY, request(&f.session, "a"))
-        .await
-        .unwrap();
-    f.host.deliver(KEY, request(&f.session, "a")).await.unwrap();
-    f.host.deliver(KEY, request(&f.session, "b")).await.unwrap();
-    f.host.deliver(KEY, request(&f.session, "c")).await.unwrap();
-    let before = f.host.watch_snapshot(KEY, &f.session).unwrap();
-    f.host.deliver(KEY, request(&f.session, "a")).await.unwrap();
-    assert_eq!(
-        f.host.watch_snapshot(KEY, &f.session).unwrap().seq,
-        before.seq
-    );
-    assert_eq!(pushes(&f.host, &f.session).len(), 3);
-    f.host.confirm_push(KEY, &f.session, "a").unwrap();
-    let expected = pushes(&f.host, &f.session);
-    assert_eq!(expected.len(), 2);
-    drop(f.host);
-    let host = PiHeadHost::new(f.ledger.clone()).unwrap();
-    host.attach(KEY, REFERENCE, f.session.clone(), model())
-        .unwrap();
-    assert_eq!(pushes(&host, &f.session), expected);
-    assert_eq!(pushes(&host, &f.session), expected);
-    let snapshot = host.watch_snapshot(KEY, &f.session).unwrap();
-    assert_eq!(snapshot.fields["limits"], json!({"max_steps":3}));
-    host.deliver(KEY, request(&f.session, "a")).await.unwrap();
-    assert_eq!(pushes(&host, &f.session), expected);
-    for push in expected {
-        host.confirm_push(KEY, &f.session, push.id()).unwrap();
+    let sent = "/model other-model, then read the notes";
+    let queued = DeliveryRequest {
+        class: DeliveryClass::Queue,
+        text: sent.into(),
+        ..request(&f.session, "slash")
+    };
+    f.host.deliver(KEY, queued).await.unwrap();
+    until_given(&f, 1).await;
+    let marked = format!("{MARK}{sent}");
+    assert_eq!(given(&f), [("prompt".to_owned(), marked.clone())]);
+    let mut stored = user_entry("e1", &marked);
+    assert!(f
+        .host
+        .land_stored(KEY, &f.session, std::slice::from_ref(&stored)));
+    assert!(unmark_entry(&mut stored));
+    assert_eq!(stored["message"]["content"][0]["text"], sent);
+    for (text, given) in [
+        ("plain", "plain".to_owned()),
+        ("/x", format!("{MARK}/x")),
+        ("\u{E000}x", format!("{MARK}{MARK}x")),
+        ("a /x", "a /x".to_owned()),
+    ] {
+        assert_eq!(to_pi(text), given, "{text:?}");
+        let mut entry = user_entry("e", &given);
+        unmark_entry(&mut entry);
+        assert_eq!(entry["message"]["content"][0]["text"], text, "{text:?}");
     }
-    assert!(pushes(&host, &f.session).is_empty());
+    // Only a user message's first text loses a mark.
+    let mut reply = json!({"type": "message", "id": "r", "message": {"role": "assistant",
+        "content": [{"type": "text", "text": format!("{MARK}/x")}]}});
+    assert!(!unmark_entry(&mut reply));
 }
 
-/// A stop an older build left in the row for the extension is dropped: the Pi it was for
-/// has stopped since, and a claim of it doesn't hand anything to Pi.
+/// A steer goes to a running turn as a `steer`. One for a Pi that runs no turn stays
+/// accepted, for the runner to take back, and is never given to Pi.
 #[tokio::test]
-async fn a_stop_push_left_by_an_older_build_is_dropped() {
+async fn a_steer_goes_to_a_running_turn_and_never_to_an_idle_pi() {
     let f = fixture().await;
-    f.host
-        .store
-        .write(REFERENCE, |tx| {
-            tx.put_transport(
-                &json!({"pushes": [{"kind": "interrupt", "id": "pi-interrupt:old"}]}),
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(
-        f.host
-            .confirm_push(KEY, &f.session, "pi-interrupt:old")
-            .unwrap(),
-        Claim::Withdrawn
-    );
-    f.host
-        .deliver(KEY, request(&f.session, "new"))
+    let idle = f
+        .host
+        .deliver(KEY, request(&f.session, "late"))
         .await
         .unwrap();
-    assert_eq!(
-        pushes(&f.host, &f.session),
-        vec![Push::Deliver {
-            id: DeliveryId("new".into()),
-            request: Box::new(request(&f.session, "new"))
-        }]
-    );
+    assert_eq!(idle.state, ReceiptState::Accepted);
+    f.pi.emit(json!({"type": "agent_start"}));
+    f.pi.until_busy(Some(true)).await;
+    let steer = request(&f.session, "joins");
+    let handed = f.host.deliver(KEY, steer.clone()).await.unwrap();
+    assert_eq!(handed.state, ReceiptState::HandedToHost);
+    until_given(&f, 1).await;
+    assert_eq!(given(&f), [("steer".to_owned(), steer.text)]);
 }
 
+/// A steer left accepted after its run ended doesn't hold up a later run: the runner
+/// takes it back, and the next run's model switch and prompt go out. (A steer the
+/// extension never claimed while Pi was idle once held every later run's switch.)
 #[tokio::test]
-async fn confirmation_commits_receipt_and_push_before_notifying_once() {
-    let f = fixture().await;
-    let request = request(&f.session, "confirmed");
-    assert_eq!(
-        f.host.deliver(KEY, request.clone()).await.unwrap().state,
-        ReceiptState::Accepted
-    );
-    let path = f.dir.path().join("store.db");
-    let calls = Arc::new(AtomicUsize::new(0));
-    let seen = calls.clone();
-    f.ledger
-        .lock()
-        .unwrap()
-        .on_receipt_change(Arc::new(move |change| {
-            let reader = rusqlite::Connection::open(&path).unwrap();
-            let receipt: String = reader
-                .query_row(
-                    "SELECT receipt FROM harness_delivery WHERE id='confirmed'",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(
-                serde_json::from_str::<Receipt>(&receipt).unwrap().state,
-                ReceiptState::HandedToHost
-            );
-            let state: String = reader
-                .query_row(
-                    "SELECT record FROM harness_runner_window_transport WHERE session_ref=?1",
-                    [REFERENCE],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(
-                serde_json::from_str::<Value>(&state).unwrap()["pushes"],
-                json!([])
-            );
-            assert_eq!(change.from, ReceiptState::Accepted);
-            assert_eq!(change.receipt.state, ReceiptState::HandedToHost);
-            seen.fetch_add(1, Ordering::SeqCst);
-        }));
-    f.host.confirm_push(KEY, &f.session, "confirmed").unwrap();
-    f.host.confirm_push(KEY, &f.session, "confirmed").unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        f.ledger
-            .lock()
-            .unwrap()
-            .record(&request.delivery_id)
-            .unwrap()
-            .unwrap()
-            .state,
-        ReceiptState::HandedToHost
-    );
-}
-
-#[tokio::test]
-async fn a_claim_reports_who_won_and_a_landing_binds_the_pi_entry() {
+async fn a_steer_whose_run_ended_does_not_hold_a_later_run() {
     let f = fixture().await;
     f.host
-        .deliver(KEY, request(&f.session, "won"))
+        .deliver(KEY, request(&f.session, "late-steer"))
         .await
         .unwrap();
-    f.host
-        .deliver(KEY, request(&f.session, "expired"))
-        .await
-        .unwrap();
-    assert_eq!(
-        f.host.confirm_push(KEY, &f.session, "won").unwrap(),
-        Claim::Handed
-    );
-    // Repeating a claim that won answers the same, and changes nothing.
-    assert_eq!(
-        f.host.confirm_push(KEY, &f.session, "won").unwrap(),
-        Claim::Handed
-    );
-    // A push whose hold expired is still in the row, but must not reach Pi.
     f.ledger
         .lock()
         .unwrap()
         .transition(
-            &DeliveryId("expired".into()),
+            &DeliveryId("late-steer".into()),
             ReceiptState::NotSent {
-                reason: thalamus_harness::ledger::NotSentReason::RecheckUnavailable,
+                reason: NotSentReason::RecheckUnavailable,
             },
             crate::now(),
         )
         .unwrap();
-    assert_eq!(
-        f.host.confirm_push(KEY, &f.session, "expired").unwrap(),
-        Claim::Withdrawn
-    );
-    assert!(pushes(&f.host, &f.session).is_empty());
+    let next = starting(&f.session, "next", "other-model", None);
+    let handed = f.host.deliver(KEY, next.clone()).await.unwrap();
+    assert_eq!(handed.state, ReceiptState::HandedToHost);
+    until_given(&f, 1).await;
+    assert_eq!(given(&f), [("prompt".to_owned(), next.text)]);
+    assert!(f.pi.kinds().contains(&"set_model".to_owned()));
+}
 
-    f.host.land_push(KEY, &f.session, "won", "entry-7").unwrap();
-    let landed = f
-        .ledger
-        .lock()
-        .unwrap()
-        .record(&DeliveryId("won".into()))
-        .unwrap()
-        .unwrap();
-    assert!(matches!(landed.state, ReceiptState::Landed { .. }));
+/// Deliveries reach Pi one at a time: a second one waits, accepted, while Pi hasn't
+/// stored the first, and each lands as the user message Pi stored in that order.
+#[tokio::test]
+async fn deliveries_go_one_at_a_time_and_land_in_the_order_given() {
+    let f = fixture().await;
+    let queued = |id: &str| DeliveryRequest {
+        class: DeliveryClass::Queue,
+        ..request(&f.session, id)
+    };
+    f.host.deliver(KEY, queued("first")).await.unwrap();
+    until_given(&f, 1).await;
+    until_handed(&f).await;
+    let waiting = f.host.deliver(KEY, queued("second")).await.unwrap();
+    assert_eq!(waiting.state, ReceiptState::Accepted);
     assert_eq!(
-        landed.host_metadata.as_ref().unwrap().message_id.0,
-        "entry-7"
+        given(&f).len(),
+        1,
+        "a second message went to Pi before it stored the first"
     );
-    assert_eq!(landed.host_metadata.unwrap().encoding, PI_ENTRY_ENCODING);
-    // The same landing again is a no-op; a different entry is refused.
-    f.host.land_push(KEY, &f.session, "won", "entry-7").unwrap();
-    assert!(f.host.land_push(KEY, &f.session, "won", "entry-8").is_err());
-    // An unclaimed or withdrawn delivery can't land.
+    // A user message that isn't the delivery given longest ago lands nothing.
+    assert!(!f
+        .host
+        .land_stored(KEY, &f.session, &[user_entry("stray", "typed by someone")]));
     assert!(f
         .host
-        .land_push(KEY, &f.session, "expired", "entry-9")
-        .is_err());
+        .land_stored(KEY, &f.session, &[user_entry("e1", &queued("first").text)]));
+    // Pi stored the first (the pipe counts the message Pi stored), so the second goes.
+    f.pi.emit(json!({"type": "message_end", "message": {"role": "user", "content": []}}));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while f.pi.rpc.stored() == 0 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let handed = f.host.deliver(KEY, queued("second")).await.unwrap();
+    assert_eq!(handed.state, ReceiptState::HandedToHost);
+    until_given(&f, 2).await;
+    assert!(f
+        .host
+        .land_stored(KEY, &f.session, &[user_entry("e2", &queued("second").text)]));
+    assert_eq!(
+        receipt(&f, "second").host_metadata.unwrap().message_id.0,
+        "e2"
+    );
 }
 
-/// Two offers of one delivery, a send's own and the runner's once Pi is idle, can both
-/// read its receipt as accepted and decide to push it. When the extension claims the
-/// first offer's push before the second offer writes, that write must not put the
-/// claimed delivery back in the row: an extension starting again (after a restart or a
-/// move) would hand Pi the message a second time. The second write is the push
-/// `deliver` makes after it read the receipt, here made after the claim committed.
+/// A delivery the runner withdrew before it was given to Pi never reaches Pi.
 #[tokio::test]
-async fn a_push_decided_before_its_claim_never_returns_to_the_row() {
+async fn a_withdrawn_delivery_never_reaches_pi() {
     let f = fixture().await;
-    let raced = request(&f.session, "raced");
-    let push = || Push::Deliver {
-        id: raced.delivery_id.clone(),
-        request: Box::new(raced.clone()),
+    let gone = DeliveryRequest {
+        class: DeliveryClass::Queue,
+        ..request(&f.session, "gone")
     };
-    f.host.deliver(KEY, raced.clone()).await.unwrap();
-    // The second offer reads the receipt now, as accepted.
-    assert_eq!(receipt(&f, "raced").state, ReceiptState::Accepted);
-    assert_eq!(
-        f.host.confirm_push(KEY, &f.session, "raced").unwrap(),
-        Claim::Handed
-    );
-    f.host.enqueue(REFERENCE, push()).unwrap();
-    assert!(
-        pushes(&f.host, &f.session).is_empty(),
-        "a claimed delivery went back in the row"
-    );
-    // Nor once Pi stored it.
-    f.host
-        .land_push(KEY, &f.session, "raced", "entry-1")
-        .unwrap();
-    f.host.enqueue(REFERENCE, push()).unwrap();
-    assert!(pushes(&f.host, &f.session).is_empty());
-}
-
-/// A push still in the row for a delivery that already landed, as an older build could
-/// leave one, is withdrawn when the extension claims it: Pi stored the message already
-/// and must not get it again. The push leaves the row and the receipt stays landed.
-#[tokio::test]
-async fn a_claim_of_a_landed_delivery_is_withdrawn_and_leaves_the_row() {
-    let f = fixture().await;
-    let stale = request(&f.session, "stale");
-    f.host.deliver(KEY, stale.clone()).await.unwrap();
-    let row = f.host.watch_snapshot(KEY, &f.session).unwrap().fields;
-    assert_eq!(
-        f.host.confirm_push(KEY, &f.session, "stale").unwrap(),
-        Claim::Handed
-    );
-    f.host
-        .land_push(KEY, &f.session, "stale", "entry-1")
-        .unwrap();
-    // The row as it was before the claim, push and all.
-    f.host
-        .store
-        .write(REFERENCE, |tx| {
-            tx.put_transport(&Value::Object(row))?;
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(pushes(&f.host, &f.session).len(), 1);
-    assert_eq!(
-        f.host.confirm_push(KEY, &f.session, "stale").unwrap(),
-        Claim::Withdrawn
-    );
-    assert!(pushes(&f.host, &f.session).is_empty());
-    assert!(matches!(
-        receipt(&f, "stale").state,
-        ReceiptState::Landed { .. }
-    ));
-}
-
-#[tokio::test]
-async fn rolled_back_confirmation_changes_neither_receipt_nor_push() {
-    let f = fixture().await;
-    let request = request(&f.session, "rollback");
-    f.host.deliver(KEY, request.clone()).await.unwrap();
-    let before = f.host.watch_snapshot(KEY, &f.session).unwrap();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let seen = calls.clone();
+    f.host.prepare_ids(KEY, gone.clone()).await.unwrap();
     f.ledger
         .lock()
         .unwrap()
-        .on_receipt_change(Arc::new(move |_| {
-            seen.fetch_add(1, Ordering::SeqCst);
-        }));
-    f.host.db.with_conn_fenced(|tx| tx.execute_batch("CREATE TRIGGER reject_confirmation BEFORE UPDATE ON harness_runner_window_transport BEGIN SELECT RAISE(ABORT,'injected transport failure'); END")).unwrap();
-    assert!(f.host.confirm_push(KEY, &f.session, "rollback").is_err());
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        f.ledger
-            .lock()
-            .unwrap()
-            .record(&request.delivery_id)
-            .unwrap()
-            .unwrap()
-            .state,
-        ReceiptState::Accepted
-    );
-    let after = f.host.watch_snapshot(KEY, &f.session).unwrap();
-    assert_eq!(after.seq, before.seq);
-    assert_eq!(after.fields, before.fields);
+        .transition(
+            &gone.delivery_id,
+            ReceiptState::NotSent {
+                reason: NotSentReason::NoLongerCurrent,
+            },
+            crate::now(),
+        )
+        .unwrap();
+    let answer = f.host.deliver(KEY, gone).await.unwrap();
+    assert!(matches!(answer.state, ReceiptState::NotSent { .. }));
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(given(&f).is_empty());
 }
 
 /// A runner launch never starts a Pi: a relaunch resumes the session's attached Pi, and
@@ -501,7 +357,6 @@ async fn stop_and_delete_detach_without_writing_the_pi_session_file() {
         .deliver(KEY, request(&f.session, "retained"))
         .await
         .unwrap();
-    let before = pushes(&f.host, &f.session);
     f.host.stop(KEY, &f.session).await.unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), original);
     assert_eq!(
@@ -515,7 +370,7 @@ async fn stop_and_delete_detach_without_writing_the_pi_session_file() {
     f.host
         .attach(KEY, REFERENCE, f.session.clone(), model())
         .unwrap();
-    assert_eq!(pushes(&f.host, &f.session), before);
+    assert_eq!(receipt(&f, "retained").state, ReceiptState::Accepted);
     assert!(f.host.delete(KEY, &f.session).await);
     assert_eq!(std::fs::read(&file).unwrap(), original);
     assert_eq!(
@@ -603,33 +458,34 @@ async fn state_comes_from_pis_rpc_pipe_and_limits_from_the_attach_or_pi() {
 }
 
 /// A stop clears Pi's queue, then aborts the turn, and answers once Pi is idle. Of the
-/// deliveries handed to Pi, one Pi stored stays handed (it lands with the next model
-/// step that carries it); one Pi never stored was still queued, and is recorded as not
-/// delivered.
+/// deliveries handed to Pi, one Pi stored stays handed (it lands once Pi's entry is
+/// handed over); one Pi never stored was still queued, and is recorded as not delivered.
 #[tokio::test]
 async fn a_stop_clears_pis_queue_aborts_and_records_what_pi_never_stored() {
     let f = fixture().await;
     f.pi.emit(json!({"type": "agent_start"}));
     f.pi.until_busy(Some(true)).await;
-    for id in ["stored", "queued"] {
-        f.host.deliver(KEY, request(&f.session, id)).await.unwrap();
-    }
-    assert_eq!(
-        f.host.confirm_push(KEY, &f.session, "stored").unwrap(),
-        Claim::Handed
-    );
+    let stored = request(&f.session, "stored");
+    f.host.deliver(KEY, stored.clone()).await.unwrap();
+    until_handed(&f).await;
+    // Pi takes it into the turn and stores it.
+    f.pi.state.lock().unwrap().queued.clear();
     f.pi.emit(json!({"type": "message_end", "message": {"role": "user", "content": "stored"}}));
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     while f.pi.rpc.stored() != 1 {
         assert!(tokio::time::Instant::now() < deadline);
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    assert_eq!(
-        f.host.confirm_push(KEY, &f.session, "queued").unwrap(),
-        Claim::Handed
-    );
+    f.host
+        .deliver(KEY, request(&f.session, "queued"))
+        .await
+        .unwrap();
+    until_handed(&f).await;
     f.host.interrupt(KEY, &f.session).await.unwrap();
-    assert_eq!(f.pi.kinds(), ["get_state", "clear_queue", "abort"]);
+    assert_eq!(
+        f.pi.kinds(),
+        ["get_state", "steer", "steer", "clear_queue", "abort"]
+    );
     assert_eq!(
         f.host.state(KEY, &f.session).await.unwrap().0,
         HostState::Idle
@@ -641,15 +497,10 @@ async fn a_stop_clears_pis_queue_aborts_and_records_what_pi_never_stored() {
             reason: NotSentReason::WithdrawnByInterrupt
         }
     );
-    // The extension, which holds it as handed and not yet stored, learns it was cleared.
-    assert_eq!(
-        f.host.watch_snapshot(KEY, &f.session).unwrap().fields[CLEARED],
-        json!(["queued"])
-    );
     // The stored one lands as usual; a second stop finds nothing left to clear.
-    f.host
-        .land_push(KEY, &f.session, "stored", "entry-1")
-        .unwrap();
+    assert!(f
+        .host
+        .land_stored(KEY, &f.session, &[user_entry("entry-1", &stored.text)]));
     f.host.interrupt(KEY, &f.session).await.unwrap();
     assert!(matches!(
         receipt(&f, "stored").state,
@@ -658,12 +509,11 @@ async fn a_stop_clears_pis_queue_aborts_and_records_what_pi_never_stored() {
 }
 
 /// Pi answers `abort` only once the turn it stops has settled, and that answer can come
-/// well after Pi is idle again. A delivery handed to the idle Pi in between was never in
-/// the queue the stop cleared, and Pi runs it: the stop leaves it handed, so it lands
-/// when Pi stores it. One handed before the stop and never stored is still recorded as
-/// cleared.
+/// well after Pi is idle again. A run-starting delivery offered in between waits while a
+/// steer handed before the stop may still be in Pi's queue, so it can never be among
+/// what the stop clears; once the stop recorded that steer as not delivered, it goes out.
 #[tokio::test]
-async fn a_late_abort_answer_leaves_a_delivery_handed_after_the_stop_began() {
+async fn a_late_abort_answer_holds_the_next_run_until_the_clear_is_recorded() {
     let f = fixture().await;
     f.pi.emit(json!({"type": "agent_start"}));
     f.pi.until_busy(Some(true)).await;
@@ -671,98 +521,29 @@ async fn a_late_abort_answer_leaves_a_delivery_handed_after_the_stop_began() {
         .deliver(KEY, request(&f.session, "queued"))
         .await
         .unwrap();
-    assert_eq!(
-        f.host.confirm_push(KEY, &f.session, "queued").unwrap(),
-        Claim::Handed
-    );
+    until_handed(&f).await;
+    let next = DeliveryRequest {
+        class: DeliveryClass::Queue,
+        ..request(&f.session, "next")
+    };
     f.pi.state.lock().unwrap().hold = Some("abort");
     let stop = f.host.interrupt(KEY, &f.session);
     let meanwhile = async {
         // Pi settles at once, but its answer to `abort` is held back.
         f.pi.until_busy(Some(false)).await;
-        // The extension hands an idle Pi a run-starting delivery, never a steer.
-        f.host
-            .deliver(
-                KEY,
-                DeliveryRequest {
-                    class: DeliveryClass::Queue,
-                    ..request(&f.session, "next")
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            f.host.confirm_push(KEY, &f.session, "next").unwrap(),
-            Claim::Handed
-        );
+        let waiting = f.host.deliver(KEY, next.clone()).await.unwrap();
+        assert_eq!(waiting.state, ReceiptState::Accepted);
         f.pi.release_held().await;
     };
     let (stopped, ()) = tokio::join!(stop, meanwhile);
     stopped.unwrap();
-    assert_eq!(f.pi.kinds(), ["get_state", "clear_queue", "abort"]);
-    assert_eq!(
-        receipt(&f, "queued").state,
-        ReceiptState::NotSent {
-            reason: NotSentReason::WithdrawnByInterrupt
-        }
-    );
-    assert_eq!(receipt(&f, "next").state, ReceiptState::HandedToHost);
-    assert_eq!(
-        f.host.watch_snapshot(KEY, &f.session).unwrap().fields[CLEARED],
-        json!(["queued"])
-    );
-    // Pi runs it, and it lands as any other delivery does.
-    f.pi.emit(json!({"type": "message_end", "message": {"role": "user", "content": "next"}}));
-    f.host
-        .land_push(KEY, &f.session, "next", "entry-next")
-        .unwrap();
-    assert!(matches!(
-        receipt(&f, "next").state,
-        ReceiptState::Landed { .. }
-    ));
-}
-
-/// A delivery handed to Pi after the stop began but before Pi answered the clear may
-/// have been in the queue Pi cleared. When Pi never stores it, it is recorded as
-/// cleared like any other, so the extension, which hands Pi nothing more while one waits
-/// to be stored, is told and goes on.
-#[tokio::test]
-async fn a_delivery_handed_before_pi_answers_the_clear_can_be_cleared() {
-    let f = fixture().await;
-    f.pi.emit(json!({"type": "agent_start"}));
-    f.pi.until_busy(Some(true)).await;
-    f.host
-        .deliver(KEY, request(&f.session, "racing"))
-        .await
-        .unwrap();
-    f.pi.state.lock().unwrap().hold = Some("clear_queue");
-    let stop = f.host.interrupt(KEY, &f.session);
-    let meanwhile = async {
-        // The clear is on its way to Pi, which hasn't answered it yet.
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !f.pi.kinds().iter().any(|kind| kind == "clear_queue") {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        assert_eq!(
-            f.host.confirm_push(KEY, &f.session, "racing").unwrap(),
-            Claim::Handed
-        );
-        f.pi.release_held().await;
-    };
-    let (stopped, ()) = tokio::join!(stop, meanwhile);
-    stopped.unwrap();
-    assert_eq!(f.pi.kinds(), ["get_state", "clear_queue", "abort"]);
-    assert_eq!(
-        receipt(&f, "racing").state,
-        ReceiptState::NotSent {
-            reason: NotSentReason::WithdrawnByInterrupt
-        }
-    );
-    assert_eq!(
-        f.host.watch_snapshot(KEY, &f.session).unwrap().fields[CLEARED],
-        json!(["racing"])
-    );
+    assert_eq!(f.pi.kinds(), ["get_state", "steer", "clear_queue", "abort"]);
+    assert_eq!(receipt(&f, "queued").state, WITHDRAWN);
+    // Offered again once Pi is idle, as the runner does, it goes out.
+    let handed = f.host.deliver(KEY, next.clone()).await.unwrap();
+    assert_eq!(handed.state, ReceiptState::HandedToHost);
+    until_given(&f, 2).await;
+    assert_eq!(given(&f)[1], ("prompt".to_owned(), next.text));
 }
 
 /// Waits until `id`'s receipt is `state`.
@@ -784,63 +565,44 @@ const WITHDRAWN: ReceiptState = ReceiptState::NotSent {
 
 /// Pi keeps a queued steer through an abort it didn't get from the module, such as the
 /// extension aborting a turn whose model step it refused: the steer would run only with
-/// some later run, and the extension hands Pi nothing more while it waits for the steer
-/// to be stored. Once Pi settles aborted, its queue is cleared and the steer recorded as
-/// not delivered, so the extension is told and goes on.
+/// some later run, and no run starts while it waits to be stored. Once Pi settles
+/// aborted, its queue is cleared and the steer recorded as not delivered.
 #[tokio::test]
 async fn an_aborted_turn_clears_a_steer_pi_kept_queued() {
     let f = fixture().await;
     f.pi.emit(json!({"type": "agent_start"}));
     f.pi.until_busy(Some(true)).await;
-    let steer = request(&f.session, "steer");
-    f.host.deliver(KEY, steer.clone()).await.unwrap();
-    assert_eq!(
-        f.host.confirm_push(KEY, &f.session, "steer").unwrap(),
-        Claim::Handed
-    );
-    // The extension hands it to Pi, which queues it for the running turn.
-    f.pi.state.lock().unwrap().queued.push(steer.text.clone());
+    f.host
+        .deliver(KEY, request(&f.session, "steer"))
+        .await
+        .unwrap();
+    until_handed(&f).await;
     f.pi.emit(json!({"type": "agent_settled", "aborted": true}));
     until_receipt(&f, "steer", WITHDRAWN).await;
-    assert_eq!(f.pi.kinds(), ["get_state", "clear_queue"]);
+    assert_eq!(f.pi.kinds(), ["get_state", "steer", "clear_queue"]);
     assert!(f.pi.state.lock().unwrap().queued.is_empty());
-    assert_eq!(
-        f.host.watch_snapshot(KEY, &f.session).unwrap().fields[CLEARED],
-        json!(["steer"])
-    );
     // A turn that ends as usual leaves Pi's queue alone.
     f.pi.emit(json!({"type": "agent_start"}));
     f.pi.emit(json!({"type": "agent_settled", "aborted": false}));
     f.pi.until_busy(Some(false)).await;
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    assert_eq!(f.pi.kinds(), ["get_state", "clear_queue"]);
+    assert_eq!(f.pi.kinds(), ["get_state", "steer", "clear_queue"]);
 }
 
-/// After an aborted turn only what Pi can still hold queued is cleared: a template send,
-/// which Pi queues as its own message and never lists, when Pi never stored it; a user
-/// steer only when Pi lists it among the messages the clear removed (one Pi hasn't queued
-/// yet starts a run of its own); and nothing handed once the abort was seen, which went
-/// to an idle Pi.
+/// After an aborted turn a steer is cleared only when Pi lists it among the messages the
+/// clear removed: one Pi doesn't list was no longer in its queue, and stays handed.
 #[tokio::test]
-async fn an_aborted_turn_clears_only_what_pi_can_still_hold_queued() {
+async fn an_aborted_turn_clears_only_a_steer_pi_lists() {
     let f = fixture().await;
     f.pi.emit(json!({"type": "agent_start"}));
     f.pi.until_busy(Some(true)).await;
-    let template = DeliveryRequest {
-        template: Some("note".into()),
-        ..request(&f.session, "template")
-    };
-    for delivery in [request(&f.session, "unlisted"), template] {
-        f.host.deliver(KEY, delivery).await.unwrap();
-    }
-    for id in ["unlisted", "template"] {
-        f.host.confirm_push(KEY, &f.session, id).unwrap();
-    }
     f.host
-        .deliver(KEY, request(&f.session, "late"))
+        .deliver(KEY, request(&f.session, "unlisted"))
         .await
         .unwrap();
-    f.pi.state.lock().unwrap().hold = Some("clear_queue");
+    until_handed(&f).await;
+    // Pi took it out of its queue on its own.
+    f.pi.state.lock().unwrap().queued.clear();
     f.pi.emit(json!({"type": "agent_settled", "aborted": true}));
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     while !f.pi.kinds().iter().any(|kind| kind == "clear_queue") {
@@ -850,21 +612,12 @@ async fn an_aborted_turn_clears_only_what_pi_can_still_hold_queued() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    // Handed once the abort was seen, while the clear is on its way.
-    f.host.confirm_push(KEY, &f.session, "late").unwrap();
-    f.pi.release_held().await;
-    until_receipt(&f, "template", WITHDRAWN).await;
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert_eq!(receipt(&f, "unlisted").state, ReceiptState::HandedToHost);
-    assert_eq!(receipt(&f, "late").state, ReceiptState::HandedToHost);
-    assert_eq!(
-        f.host.watch_snapshot(KEY, &f.session).unwrap().fields[CLEARED],
-        json!(["template"])
-    );
 }
 
-/// A steer the extension hands Pi after Pi answered a stop's clear, while the turn is
-/// still stopping, waits in Pi's queue through the abort: the stop clears it once Pi has
+/// A steer given to Pi after Pi answered a stop's clear, while the turn is still
+/// stopping, waits in Pi's queue through the abort: the stop clears it once Pi has
 /// settled.
 #[tokio::test]
 async fn a_steer_queued_while_a_stop_aborts_the_turn_is_cleared_after_it() {
@@ -872,7 +625,6 @@ async fn a_steer_queued_while_a_stop_aborts_the_turn_is_cleared_after_it() {
     f.pi.emit(json!({"type": "agent_start"}));
     f.pi.until_busy(Some(true)).await;
     let steer = request(&f.session, "late");
-    f.host.deliver(KEY, steer.clone()).await.unwrap();
     {
         let mut state = f.pi.state.lock().unwrap();
         // Pi takes its time to end the turn: it settles only when the test says so.
@@ -886,11 +638,9 @@ async fn a_steer_queued_while_a_stop_aborts_the_turn_is_cleared_after_it() {
             assert!(tokio::time::Instant::now() < deadline);
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        assert_eq!(
-            f.host.confirm_push(KEY, &f.session, "late").unwrap(),
-            Claim::Handed
-        );
-        f.pi.state.lock().unwrap().queued.push(steer.text.clone());
+        let handed = f.host.deliver(KEY, steer.clone()).await.unwrap();
+        assert_eq!(handed.state, ReceiptState::HandedToHost);
+        until_handed(&f).await;
         f.pi.emit(json!({"type": "agent_settled", "aborted": true}));
         f.pi.release_held().await;
     };
@@ -899,11 +649,7 @@ async fn a_steer_queued_while_a_stop_aborts_the_turn_is_cleared_after_it() {
     until_receipt(&f, "late", WITHDRAWN).await;
     assert_eq!(
         f.pi.kinds(),
-        ["get_state", "clear_queue", "abort", "clear_queue"]
-    );
-    assert_eq!(
-        f.host.watch_snapshot(KEY, &f.session).unwrap().fields[CLEARED],
-        json!(["late"])
+        ["get_state", "clear_queue", "abort", "steer", "clear_queue"]
     );
 }
 
@@ -914,11 +660,12 @@ async fn a_steer_queued_while_a_stop_aborts_the_turn_is_cleared_after_it() {
 #[tokio::test]
 async fn a_delivery_handed_to_a_pi_that_goes_away_has_an_unknown_outcome() {
     let f = fixture().await;
-    f.host
-        .deliver(KEY, request(&f.session, "gone"))
-        .await
-        .unwrap();
-    f.host.confirm_push(KEY, &f.session, "gone").unwrap();
+    let queued = |id: &str| DeliveryRequest {
+        class: DeliveryClass::Queue,
+        ..request(&f.session, id)
+    };
+    f.host.deliver(KEY, queued("gone")).await.unwrap();
+    until_handed(&f).await;
     f.host.release_pi(LAUNCH);
     assert_eq!(receipt(&f, "gone").state, ReceiptState::OutcomeUnknown);
 
@@ -928,11 +675,9 @@ async fn a_delivery_handed_to_a_pi_that_goes_away_has_an_unknown_outcome() {
     f.host
         .bind_launch("first", KEY, &f.session, "/project")
         .unwrap();
-    f.host
-        .deliver(KEY, request(&f.session, "replaced"))
-        .await
-        .unwrap();
-    f.host.confirm_push(KEY, &f.session, "replaced").unwrap();
+    f.host.deliver(KEY, queued("replaced")).await.unwrap();
+    until_handed(&f).await;
+    assert_eq!(receipt(&f, "replaced").state, ReceiptState::HandedToHost);
     let second = FakePi::start();
     let _second = f
         .host
@@ -1019,16 +764,25 @@ async fn a_runs_model_is_switched_to_before_its_delivery_goes_out() {
             .deliver(KEY, starting(&f.session, id, model, variant))
             .await
             .unwrap();
-        assert_eq!(delivered.state, ReceiptState::Accepted);
-        assert_eq!(commands(from), expected, "{id}");
-        assert_eq!(pushes(&f.host, &f.session).len(), 1, "{id} didn't go out");
+        assert_eq!(
+            delivered.state,
+            ReceiptState::HandedToHost,
+            "{id} didn't go out"
+        );
+        until_handed(&f).await;
+        let mut switched = commands(from);
+        assert_eq!(
+            switched.pop().map(|command| command["type"].clone()),
+            Some(json!("prompt")),
+            "{id}"
+        );
+        assert_eq!(switched, expected, "{id}");
         assert_eq!(
             f.pi.state.lock().unwrap().level,
             variant.unwrap_or("medium"),
             "{id}"
         );
-        // The extension claims it, and Pi stores it, before the next one may switch.
-        f.host.confirm_push(KEY, &f.session, id).unwrap();
+        // Pi stores it before the next one may switch.
         f.pi.emit(json!({"type": "message_end", "message": {"role": "user", "content": id}}));
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         while f.pi.rpc.stored() <= stored as u64 {
@@ -1052,11 +806,12 @@ async fn after_pi_starts_a_run_with_no_variant_runs_at_the_level_a_fresh_session
             state.level = "high".into();
             state.settings_level = settings.map(str::to_owned);
         }
-        f.host
+        let handed = f
+            .host
             .deliver(KEY, starting(&f.session, "plain", "pi-model", None))
             .await
             .unwrap();
-        assert_eq!(pushes(&f.host, &f.session).len(), 1);
+        assert_eq!(handed.state, ReceiptState::HandedToHost);
         assert_eq!(f.pi.state.lock().unwrap().level, expected, "{settings:?}");
     }
 }
@@ -1082,7 +837,7 @@ async fn a_variant_pi_would_run_at_another_level_is_refused() {
     assert_eq!(refused.state, ReceiptState::HandedToHost);
     let metadata = refused.host_metadata.unwrap();
     assert_eq!(metadata.encoding, PI_REFUSED_ENCODING);
-    assert!(pushes(&f.host, &f.session).is_empty());
+    assert!(given(&f).is_empty());
     let error = f
         .host
         .refused_delivery(KEY, &f.session, &metadata.message_id.0, 0)
@@ -1098,7 +853,7 @@ async fn a_variant_pi_would_run_at_another_level_is_refused() {
         .deliver(KEY, starting(&f.session, "next", "plain-model", None))
         .await
         .unwrap();
-    assert_eq!(pushes(&f.host, &f.session).len(), 1);
+    until_given(&f, 1).await;
 }
 
 /// While Pi runs a turn, a delivery whose run needs another model waits in the ledger
@@ -1116,26 +871,69 @@ async fn a_switch_waits_for_an_idle_pi_and_later_runs_wait_behind_it() {
         ReceiptState::Accepted
     );
     f.host.deliver(KEY, second.clone()).await.unwrap();
-    assert!(pushes(&f.host, &f.session).is_empty());
+    assert!(given(&f).is_empty());
     assert_eq!(f.pi.kinds(), ["get_state"]);
     f.pi.emit(json!({"type": "agent_settled", "aborted": false}));
     f.pi.until_busy(Some(false)).await;
     // Offered again in send order, as the runner does once the host is idle.
     f.host.deliver(KEY, second.clone()).await.unwrap();
-    assert!(pushes(&f.host, &f.session).is_empty());
-    f.host.deliver(KEY, first).await.unwrap();
+    assert!(given(&f).is_empty());
+    f.host.deliver(KEY, first.clone()).await.unwrap();
+    until_handed(&f).await;
     f.host.deliver(KEY, second.clone()).await.unwrap();
     assert_eq!(
-        pushes(&f.host, &f.session)
-            .iter()
-            .map(|push| push.id().to_owned())
-            .collect::<Vec<_>>(),
-        ["first"],
-        "the second switched while the first waited for the extension"
+        given(&f),
+        [("prompt".to_owned(), first.text)],
+        "the second switched while Pi hadn't stored the first"
     );
     assert_eq!(
         f.pi.kinds(),
-        ["get_state", "set_model", "set_thinking_level", "set_model"]
+        [
+            "get_state",
+            "set_model",
+            "set_thinking_level",
+            "set_model",
+            "prompt"
+        ]
+    );
+}
+
+/// A steer given to a running turn and then taken back by the runner once its run ended
+/// (its receipt no longer handed) doesn't hold up a later run's model switch, though Pi
+/// never stored it. Counting every delivery ever handed held every later run for good.
+#[tokio::test]
+async fn a_steer_taken_back_after_its_run_ended_does_not_hold_a_later_switch() {
+    let f = fixture().await;
+    f.pi.emit(json!({"type": "agent_start"}));
+    f.pi.until_busy(Some(true)).await;
+    f.host
+        .deliver(KEY, request(&f.session, "late-steer"))
+        .await
+        .unwrap();
+    until_handed(&f).await;
+    f.pi.emit(json!({"type": "agent_settled", "aborted": false}));
+    f.pi.until_busy(Some(false)).await;
+    // The run the steer was for ended, so the runner took it back.
+    f.ledger
+        .lock()
+        .unwrap()
+        .transition(
+            &DeliveryId("late-steer".into()),
+            ReceiptState::NotSent {
+                reason: NotSentReason::RecheckUnavailable,
+            },
+            crate::now(),
+        )
+        .unwrap();
+    let next = starting(&f.session, "next", "other-model", None);
+    let handed = f.host.deliver(KEY, next.clone()).await.unwrap();
+    assert_eq!(handed.state, ReceiptState::HandedToHost);
+    until_given(&f, 2).await;
+    assert_eq!(given(&f)[1], ("prompt".to_owned(), next.text));
+    assert!(
+        f.pi.kinds().contains(&"set_model".to_owned()),
+        "{:?}",
+        f.pi.kinds()
     );
 }
 
@@ -1153,7 +951,7 @@ async fn a_model_pi_refuses_ends_the_run_with_pis_error() {
     assert_eq!(refused.state, ReceiptState::HandedToHost);
     let metadata = refused.host_metadata.unwrap();
     assert_eq!(metadata.encoding, PI_REFUSED_ENCODING);
-    assert!(pushes(&f.host, &f.session).is_empty());
+    assert!(given(&f).is_empty());
     let error = f
         .host
         .refused_delivery(KEY, &f.session, &metadata.message_id.0, 0)
@@ -1199,7 +997,7 @@ async fn a_model_pi_refuses_ends_the_run_with_pis_error() {
         .deliver(KEY, starting(&f.session, "next", "pi-model", None))
         .await
         .unwrap();
-    assert_eq!(pushes(&f.host, &f.session).len(), 1);
+    until_given(&f, 1).await;
 }
 
 /// A model can be chosen for a session in a folder where an attached head's Pi lists it.
@@ -1301,8 +1099,9 @@ async fn an_attach_is_tied_to_the_pi_started_with_its_launch_token() {
 }
 
 #[tokio::test]
-async fn opencode_watch_bytes_are_unchanged_and_cannot_receive_pi_pushes() {
+async fn opencode_watch_bytes_are_unchanged_by_a_pi_host() {
     let f = fixture().await;
+    let db = f.ledger.lock().unwrap().agent_data_store().clone();
     let key = "opencode-session";
     let original = json!({"render_tags":true,"limits":{"max_steps":7},"pending_steers":[]});
     f.host
@@ -1312,10 +1111,15 @@ async fn opencode_watch_bytes_are_unchanged_and_cannot_receive_pi_pushes() {
             Ok(())
         })
         .unwrap();
-    f.host.db.with_conn_fenced(|tx| { tx.execute("INSERT INTO harness_runner_session(session_ref,record,updated_at) VALUES (?1,?2,0)", rusqlite::params![key, json!({"harness":"opencode"}).to_string()])?; Ok(()) }).unwrap();
-    let before: String = f
-        .host
-        .db
+    db.with_conn_fenced(|tx| {
+        tx.execute(
+            "INSERT INTO harness_runner_session(session_ref,record,updated_at) VALUES (?1,?2,0)",
+            rusqlite::params![key, json!({"harness":"opencode"}).to_string()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let before: String = db
         .with_conn(|conn| {
             conn.query_row(
                 "SELECT record FROM harness_runner_window_transport WHERE session_ref=?1",
@@ -1333,9 +1137,7 @@ async fn opencode_watch_bytes_are_unchanged_and_cannot_receive_pi_pushes() {
         f.host.interrupt(key, &f.session).await,
         Err(InterruptError::SessionGone)
     );
-    let after: String = f
-        .host
-        .db
+    let after: String = db
         .with_conn(|conn| {
             conn.query_row(
                 "SELECT record FROM harness_runner_window_transport WHERE session_ref=?1",
@@ -1346,7 +1148,6 @@ async fn opencode_watch_bytes_are_unchanged_and_cannot_receive_pi_pushes() {
         .unwrap();
     assert_eq!(after, before);
     assert_eq!(serde_json::from_str::<Value>(&after).unwrap(), original);
-    assert!(!after.contains("pushes"));
 }
 
 /// The value of the constant `name` as `source` writes it (`const NAME = 10_000;`, or a

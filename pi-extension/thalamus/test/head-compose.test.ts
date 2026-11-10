@@ -14,15 +14,14 @@ const SESSION = "pi-session";
 
 // A connector that records every module call. Watches wait until a reply is
 // offered, the way the module holds an unchanged watch as a long poll.
-function connector({ claim = "handed", opened = {}, toolReply, eventsDelayMs = 0 }: {
-  claim?: string;
+function connector({ opened = {}, toolReply, eventsDelayMs = 0 }: {
   opened?: object;
   toolReply?: (payload: ToolExecuteBody) => unknown;
   eventsDelayMs?: number;
 } = {}) {
   // What the extension sent on each route, and the order entries and controls arrived in.
-  const calls: { batch: Observed[]; claim: string[]; landed: Observed[]; state: Observed[]; tool: Observed[]; events: Observed[]; preUser: Observed[]; order: string[] } =
-    { batch: [], claim: [], landed: [], state: [], tool: [], events: [], preUser: [], order: [] };
+  const calls: { batch: Observed[]; state: Observed[]; tool: Observed[]; events: Observed[]; preUser: Observed[]; order: string[] } =
+    { batch: [], state: [], tool: [], events: [], preUser: [], order: [] };
   const waiters: ((reply: unknown) => void)[] = [];
   const replies: unknown[] = [];
   let closed = false;
@@ -59,8 +58,6 @@ function connector({ claim = "handed", opened = {}, toolReply, eventsDelayMs = 0
         watches++;
         return replies.length ? Promise.resolve(replies.shift()) : new Promise((resolve) => waiters.push(resolve));
       },
-      claim: async (payload: { id: string }) => { calls.claim.push(payload.id); return { claim }; },
-      landed: async (payload: Observed) => { calls.landed.push(payload); return {}; },
       // A typed message through the session's pre-user hooks, which leave it as it is.
       preUser: async (payload: Observed) => { calls.preUser.push(payload); return { blocks: payload.blocks }; },
       // No longer called: whether Pi runs a turn is the module's to read over Pi's RPC
@@ -165,36 +162,23 @@ test("a turn's lifecycle reaches the module before the entries that store it", a
   assert.deepEqual(pi.errors, []);
 });
 
-test("a pushed delivery is claimed before Pi sees it, and its stored entry is reported", async (t) => {
+// The module gives Pi its messages over Pi's RPC pipe: a watch reply, even one an older
+// module wrote with deliveries in it, never makes the extension send Pi anything.
+test("a watch reply never sends Pi a message", async (t) => {
   const pi = await managedPi(t);
   pi.module.offer({ seq: 1, pushes: [{ kind: "deliver", id: "d1",
     request: { delivery_id: "d1", class: "queue", text: "from the phone" } }] });
-  await until(() => pi.sends.length === 1, "the delivery sent to Pi");
-  assert.deepEqual(pi.module.calls.claim, ["d1"], "Pi saw the message before the module's claim");
-  assert.equal(pi.sends[0].text, "from the phone");
-  await pi.idle();
-  await until(() => pi.module.calls.landed.length === 1, "the landing reported");
-  assert.deepEqual(pi.module.calls.landed, [{ id: "d1", entry_id: "entry-1" }]);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.deepEqual(pi.sends, []);
   assert.deepEqual(pi.errors, []);
 });
 
-test("a delivery the module withdrew never reaches Pi", async (t) => {
-  const pi = await managedPi(t, { module: connector({ claim: "withdrawn" }) });
-  pi.module.offer({ seq: 1, pushes: [{ kind: "deliver", id: "gone",
-    request: { delivery_id: "gone", class: "queue", text: "retracted" } }] });
-  await until(() => pi.module.calls.claim.length === 1, "the claim");
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.deepEqual(pi.sends, []);
-  assert.deepEqual(pi.module.calls.landed, []);
-});
-
-// A template send is stored as Pi's own extension message, a `custom_message` entry that
-// holds no message object: its lifecycle is named by that entry, and later runs stream.
-test("a template send's lifecycle is named by its stored entry, and the next run still streams", async (t) => {
+// An extension's own message is stored as a `custom_message` entry that holds no message
+// object: its lifecycle is named by that entry, and later runs stream.
+test("an extension message's lifecycle is named by its stored entry, and the next run still streams", async (t) => {
   const pi = await managedPi(t);
-  pi.module.offer({ seq: 1, pushes: [{ kind: "deliver", id: "t1",
-    request: { delivery_id: "t1", class: "queue", text: "NOTE 3", template: "note" } }] });
-  await until(() => pi.module.calls.landed.length === 1, "the template send's landing");
+  pi.pi.sendMessage({ customType: "cortexkit:note", content: "NOTE 3", display: true }, { triggerTurn: true });
+  await until(() => pi.manager.getEntry("entry-1"), "the extension message stored");
   await pi.idle();
   pi.start("hello");
   await pi.idle();
@@ -208,7 +192,6 @@ test("a template send's lifecycle is named by its stored entry, and the next run
     "message_started entry-2", "message_finished entry-2",
     "message_started entry-3", "message_finished entry-3",
     "message_started entry-4", "message_finished entry-4"]);
-  assert.deepEqual(pi.module.calls.landed, [{ id: "t1", entry_id: "entry-1" }]);
   assert.deepEqual(pi.errors, []);
 });
 
@@ -349,10 +332,10 @@ test("session_start returns before the open is answered; the session is set up o
 });
 
 // While the attach is still settling, a managed head's run and any message sent to it wait
-// for it, its tool calls are blocked and the module's deliveries don't reach it. Declined,
-// the run is stopped with nothing sent; attached, the run goes on with the plan's text and
-// tools in place, and the message meets the session's pre-user hooks.
-test("until it attaches, a managed head's run waits, its tool calls are blocked and no delivery reaches it", async (t) => {
+// for it, its tool calls are blocked and its window never starts. Declined, the run is
+// stopped with nothing sent; attached, the run goes on with the plan's text and tools in
+// place, and the message meets the session's pre-user hooks. A watch never delivers text.
+test("until it attaches, a managed head's run waits, its tool calls are blocked and its window waits", async (t) => {
   for (const outcome of ["declined", "attached"] as const) {
     const module = connector();
     const open = heldOpen(module, PLAN);
@@ -387,7 +370,8 @@ test("until it attaches, a managed head's run waits, its tool calls are blocked 
       assert.deepEqual(results.filter(Boolean), [{ systemPrompt: "You are WERNI." }]);
       assert.deepEqual(pi.active, ["read"], "the run started without the plan's tools");
       assert.deepEqual(pi.module.calls.preUser.map((call) => call.blocks), [["hello"]], "the message passed by the pre-user hooks");
-      await until(() => pi.sends.length === 1, "the delivery, once attached");
+      await until(() => pi.module.watches === 1, "the window, once attached");
+      assert.deepEqual(pi.sends, [], "a watch delivered a message instead of Pi's RPC pipe");
     }
   }
 });

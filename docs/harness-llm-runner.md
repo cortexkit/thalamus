@@ -248,8 +248,27 @@ prompt.
   when the provider or the module restarts: it waits 1 s before opening a closed route
   again, and doubles the wait after each open that fails, up to 60 s. The route binds
   exactly as the session's tool calls do, so the provider hands over the completions it
-  held while no route was open. A completion handed over again is the same send and
-  reaches the session once.
+  held while no route was open. Each push's key is recorded durably per session and
+  provider in the same transaction as its notice send. Repeated completions, running
+  reminders and watched lines are left out even when offered in different batches,
+  after a plan change recreates the session's tool routes, or after a module restart.
+  The remaining pushes keep their original order within each push kind and use AFT's
+  notice text templates.
+  Keys are recorded starting with `runner_provider_notice_keys` v1; its migration does
+  not backfill legacy batch send IDs. Older completions don't come back because AFT,
+  from its 0.64 release, marks every completion still pending when that release first
+  starts as delivered, without pushing it again.
+  After intake commits and releases the session lock, the module calls
+  `bash_ack_completions` on the same session's tool route with
+  `{"task_ids": ["<task id>", "..."]}`. It acknowledges only valid completions that
+  were stored, including ones the durable filter recognized from an earlier offer;
+  never a running reminder, watched line, malformed push or another session's push.
+  A notice held and then dropped because the plan never names its provider stays
+  unacknowledged. An acknowledgement failure leaves the send and its delivery alone;
+  the provider's next offer gives another chance, with no retry loop. While AFT does
+  not yet admit the acknowledgement tool, `unknown_tool` is expected and logged at
+  INFO once per module run; other acknowledgement failures warn with the session and
+  completion count. Retention erases the push keys with the session's runner content.
 - **Stop everything** (`stop_all`, both hosts). `session.stop_all {request_id, run_id?}`,
   from the owner or a plan sender granted `interrupt`, ends the addressed run (or the
   running one) as an immediate `run.cancel` does. Once that run's end is stored, it asks
@@ -340,8 +359,10 @@ reports move.
   as given. Both are kept in memory: after a module start the expiry is unknown until
   the next touch, and a session that expires, is deleted or ends for good drops them. A
   `warm` touch moves only that clock: it is never a step, a notice or spend, and never
-  moves `last_prompt_tokens`. The runner doesn't yet put cache facts on
-  `step.finished.v1`.
+  moves `last_prompt_tokens`. That clock is not copied onto `step.finished.v1`. A step's
+  hint carries cache facts only when the billing report matched to its row, by the time the
+  hint is built, gives them (`cache` on the report's end part: `ttl_ms` or `implicit`, and
+  `warming` when sent). Absent on the hint means unknown.
 - **Cache expiry for compaction.** For a session whose model's provider is listed, the
   compaction Setup lists `cache_expired` among the ride causes the runner detects (the
   compaction contract's rule RD5), and a step rides with `cache_expired` exactly when the

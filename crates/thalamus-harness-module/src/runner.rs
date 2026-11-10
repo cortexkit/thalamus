@@ -2278,6 +2278,17 @@ impl Runner {
         body: &[u8],
         deadline: tokio::time::Instant,
     ) -> Result<String, Refusal> {
+        self.dispatch_with_notice(binding, body, deadline, None)
+            .await
+    }
+
+    async fn dispatch_with_notice(
+        &self,
+        binding: &Binding,
+        body: &[u8],
+        deadline: tokio::time::Instant,
+        provider_notice: Option<(&str, &crate::native_tools::ProviderNotice)>,
+    ) -> Result<String, Refusal> {
         let request: Value =
             serde_json::from_slice(body).map_err(|_| Refusal::invalid("method"))?;
         let object = request
@@ -2424,7 +2435,10 @@ impl Runner {
             ops::SESSION_USER_COMMAND_STATUS => {
                 text(self.user_command_status(binding, &params, deadline).await?)
             }
-            ops::SESSION_SEND => text(Box::pin(self.send(binding, params)).await?),
+            ops::SESSION_SEND => text(match provider_notice {
+                Some(notice) => Box::pin(self.send_inner(binding, params, Some(notice))).await?,
+                None => Box::pin(self.send(binding, params)).await?,
+            }),
             ops::SESSION_UPLOAD_BEGIN
             | ops::SESSION_UPLOAD_APPEND
             | ops::SESSION_UPLOAD_STATUS

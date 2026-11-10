@@ -18,12 +18,9 @@ pub const PREFIX: &str = "/bridge/v4/shim/";
 pub const OPEN: &str = "/bridge/v4/shim/open";
 pub const PI_OPEN: &str = "/pi/open";
 
-/// Pi has its own entry point, but shares the existing post-open transport routes.
-/// A Pi head's extension claims a pushed delivery before giving it to Pi, and reports
-/// the entry Pi stored it as. Whether Pi runs a turn, stopping one and the model a run
-/// uses go over Pi's RPC pipe, which the module holds (`pi_hosted::rpc`), not here.
-pub const PI_PUSH_CLAIM: &str = "/pi/push/claim";
-pub const PI_PUSH_LANDED: &str = "/pi/push/landed";
+// Pi has its own entry point, but shares the existing post-open transport routes.
+// Whether Pi runs a turn, stopping one, the model a run uses and the messages Pi is
+// given go over Pi's RPC pipe, which the module holds (`pi_hosted::rpc`), not here.
 /// At a run's start, the tools and system text that run must use, with any plan change
 /// now due offered for install.
 pub const PI_SURFACE: &str = "/pi/surface";
@@ -66,8 +63,6 @@ pub fn pi_route(path: &str) -> bool {
             // A message the person types into Pi, through the session's pre-user hooks.
             | PRE_USER
             | "/bridge/v4/shim/hold"
-            | PI_PUSH_CLAIM
-            | PI_PUSH_LANDED
             | PI_SURFACE
             | PI_SURFACE_CONFIRM
             | PI_SURFACE_DIVERGED
@@ -559,6 +554,17 @@ impl Transport {
     ) -> Result<(), &'static str> {
         self.ingest()?
             .record_call_dispatch(session, key, module, pin)
+    }
+    /// The message a complete upload of `session` holds, which a batch names by
+    /// `upload_id` in place of the message; `None` for any other upload or one that
+    /// can't be read.
+    pub(crate) fn uploaded_message(&self, session: &str, id: &str) -> Option<Value> {
+        let mut uploads = self.uploads.lock().ok()?;
+        let upload = uploads
+            .get_mut(id)
+            .filter(|upload| upload.session == session && upload.complete)?;
+        upload.file.seek(SeekFrom::Start(0)).ok()?;
+        serde_json::from_reader(std::io::BufReader::new(&mut upload.file)).ok()
     }
     fn chunk(&self, session: &str, value: &Value, gate: &WaitGate) -> Result<(), &'static str> {
         let id = value["upload_id"]

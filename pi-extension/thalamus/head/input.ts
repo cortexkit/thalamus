@@ -2,10 +2,10 @@
 // builds and stores it: Pi awaits its `input` handlers ahead of both, so Pi's own
 // journal holds the result and the hooks run once.
 //
-// Only input that didn't come from an extension counts (`interactive`, or `rpc` from a
-// client driving Pi). Input from an extension (`source: "extension"`) is skipped: the
-// runner's own deliveries reach Pi that way and passed the hooks when the runner wrote
-// them, and another extension's message isn't something the person typed.
+// Only input typed into Pi counts (`interactive`). Input over Pi's RPC (`rpc`) is the
+// module's own deliveries, the only client of a head's RPC pipe, which passed the hooks
+// when the runner wrote them; input from an extension (`extension`) isn't something the
+// person typed either.
 //
 // A failure leaves the message as typed, except a hook planned `refuse`, which refuses
 // it: Pi then drops the message, and the person sees why.
@@ -26,7 +26,7 @@ export function registerPreUser(pi: ExtensionAPI, { session, onError = () => {} 
   onError?: (error: unknown) => void;
 }) {
   pi.on("input", async (event, ctx) => {
-    if (event?.source === "extension" || typeof event?.text !== "string") return undefined;
+    if (event?.source !== "interactive" || typeof event?.text !== "string") return undefined;
     const attached = session(ctx?.sessionManager?.getSessionId?.());
     if (!attached) return undefined;
     let reply: PreUserAnswer;

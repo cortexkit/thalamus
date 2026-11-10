@@ -567,8 +567,8 @@ async fn boot_token_cannot_call_non_open_route() {
 }
 
 /// At a stop the module closes the endpoint before the runner seals its runs: from then
-/// on no head can attach, start a run, take a delivery, render a model request or call a
-/// tool, and a refused attach leaves no session behind. A caller without a valid token is
+/// on no head can attach, start a run, apply queued reports, render a model request or call
+/// a tool, and a refused attach leaves no session behind. A caller without a valid token is
 /// still told so first.
 #[tokio::test]
 async fn a_closed_endpoint_refuses_every_route_before_its_handler() {
@@ -592,7 +592,8 @@ async fn a_closed_endpoint_refuses_every_route_before_its_handler() {
         .is_none());
     for path in [
         shim_v4::PRE_USER,
-        shim_v4::PI_PUSH_CLAIM,
+        shim_v4::PI_OUTBOX,
+        shim_v4::PI_MARKER,
         shim_v4::PI_SURFACE,
         shim_v4::PI_STEP,
         shim_v4::PI_STEP_REFUSED,
@@ -750,7 +751,7 @@ async fn simultaneous_opens_share_one_fetch_and_credential() {
 }
 
 #[tokio::test]
-async fn watch_observes_host_pushes_in_the_shared_transport_row() {
+async fn watch_observes_a_marker_the_host_asks_for_in_the_shared_transport_row() {
     let f = fixture();
     let opened = open(&f, "pi-one").await;
     let mut request = payload("pi-one");
@@ -765,28 +766,16 @@ async fn watch_observes_host_pushes_in_the_shared_transport_row() {
         .session(&reference("pi-one"))
         .unwrap()
         .unwrap();
-    let delivery = thalamus_harness::ledger::DeliveryRequest {
-        delivery_id: thalamus_harness::contract::DeliveryId("watched".into()),
-        session: SessionId("pi-one".into()),
-        class: thalamus_harness::contract::DeliveryClass::Steer,
-        origin: thalamus_harness::contract::DeliveryOrigin::Person,
-        text: "watched".into(),
-        template: None,
-        caller: thalamus_harness::ledger::DeliveryCaller::Core,
-        hold_limit: None,
-        model: None,
-    };
     f.endpoint
         .host
-        .deliver(&record.key, delivery)
+        .place_marker(&record.key, &SessionId("pi-one".into()), "marker-1")
         .await
         .unwrap();
     let (_, reply) = tokio::time::timeout(std::time::Duration::from_secs(5), watch)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(reply["pushes"].as_array().unwrap().len(), 1);
-    assert_eq!(reply["pushes"][0]["kind"], "deliver");
+    assert_eq!(reply["marker"], "marker-1");
 }
 
 /// The attach reply says the module controls the Pi's turns over RPC, and the attach
@@ -2007,8 +1996,7 @@ async fn a_reattach_records_pis_model_and_keeps_the_selection() {
 async fn a_delivered_user_message_starts_once_its_landing_names_the_sender() {
     use crate::bridge::shim_v4::{Batch, EventBatch, Message, WindowIngest};
     let f = fixture();
-    let opened = open(&f, "pi-one").await;
-    let token = opened["session_token"].as_str().unwrap().to_owned();
+    open(&f, "pi-one").await;
     let key = reference("pi-one");
     let core = crate::runner::Binding {
         identity: subc_protocol::BindIdentity::new("pi", "pi-one"),
@@ -2055,53 +2043,10 @@ async fn a_delivered_user_message_starts_once_its_landing_names_the_sender() {
         json!({"send_id": "core-send", "prompt": "hello"}),
     )
     .await;
-    let mut watch = payload("pi-one");
-    watch["after_seq"] = opened["seq"].clone();
-    let (_, pushed) = f.endpoint.exchange(&token, shim_v4::WATCH, watch).await;
-    let push = pushed["pushes"][0]["id"].as_str().unwrap().to_owned();
-    // The extension's requests name their session beside the route's own fields.
-    let report = |fields: Value| {
-        let mut body = payload("pi-one");
-        body.as_object_mut()
-            .unwrap()
-            .extend(fields.as_object().unwrap().clone());
-        body
-    };
-    let (_, claimed) = f
-        .endpoint
-        .exchange(&token, shim_v4::PI_PUSH_CLAIM, report(json!({"id": push})))
-        .await;
-    assert_eq!(claimed["claim"], "handed", "{claimed}");
+    given_to_pi(&f, 1).await;
 
-    // Pi stores the message, and the extension reports its start and finish.
-    let entry = json!({"type":"message","id":"entry-user","parentId":null,
-        "timestamp":"2026-11-01T12:00:00.000Z",
-        "message":{"role":"user","content":[{"type":"text","text":"hello"}],"timestamp":1793530800000u64}});
-    let lineage = f.endpoint.runner.session(&key).unwrap().unwrap().lineage;
-    f.endpoint
-        .runner
-        .batch(
-            &key,
-            Batch {
-                lineage,
-                base: None,
-                steps: vec![],
-                refusal: None,
-                resync: None,
-                messages: vec![Message {
-                    mid: "entry-user".into(),
-                    digest: crate::runner::store::transcript::digest(&entry),
-                    edit: None,
-                    message: entry,
-                    tags: vec![],
-                    live: false,
-                    point_read: false,
-                    tag_rendered: Some(false),
-                }],
-            },
-        )
-        .await
-        .unwrap();
+    // The extension reports the message's start and finish ahead of the batch that
+    // stores it, as it does: they wait while no delivery names the message's sender.
     let control = |event: Value| json!({"kind": "control", "event": event, "role": "user"});
     f.endpoint
         .runner
@@ -2130,16 +2075,43 @@ async fn a_delivered_user_message_starts_once_its_landing_names_the_sender() {
         "the message started before its delivery named its sender: {before:?}"
     );
 
-    // The extension reports which delivery wrote it; the start goes out now.
-    let (_, landed) = f
-        .endpoint
-        .exchange(
-            &token,
-            shim_v4::PI_PUSH_LANDED,
-            report(json!({"id": push, "entry_id": "entry-user"})),
+    // Pi's batch brings the stored message, which the delivery lands as; the start goes
+    // out now.
+    let entry = json!({"type":"message","id":"entry-user","parentId":null,
+        "timestamp":"2026-11-01T12:00:00.000Z",
+        "message":{"role":"user","content":[{"type":"text","text":"hello"}],"timestamp":1793530800000u64}});
+    let fresh = f.endpoint.fresh_user_entries(
+        &key,
+        &json!({"messages": [{"mid": "entry-user", "message": entry}]}),
+    );
+    let landed = f.endpoint.land(&key, "pi-one", &fresh).unwrap();
+    assert!(landed, "the stored message didn't land the delivery");
+    let lineage = f.endpoint.runner.session(&key).unwrap().unwrap().lineage;
+    f.endpoint
+        .runner
+        .batch(
+            &key,
+            Batch {
+                lineage,
+                base: None,
+                steps: vec![],
+                refusal: None,
+                resync: None,
+                messages: vec![Message {
+                    mid: "entry-user".into(),
+                    digest: crate::runner::store::transcript::digest(&entry),
+                    edit: None,
+                    message: entry,
+                    tags: vec![],
+                    live: false,
+                    point_read: false,
+                    tag_rendered: Some(false),
+                }],
+            },
         )
-        .await;
-    assert!(landed.get("error").is_none(), "{landed}");
+        .await
+        .unwrap();
+    f.endpoint.stored_by_pi(&key, landed).await;
     let after = f.endpoint.runner.poll(&mut live).unwrap();
     assert_eq!(
         lifecycle(&after),
@@ -2150,8 +2122,8 @@ async fn a_delivered_user_message_starts_once_its_landing_names_the_sender() {
     // prompt row at its message_started and finds its sender there.
 }
 
-/// A Pi head on `f` whose core send `core-send` (prompt `hello`) the extension has
-/// claimed: the delivery is handed to Pi, and no entry is named for it yet.
+/// A Pi head on `f` whose core send `core-send` (prompt `hello`) the module has given
+/// to Pi: the delivery is handed, and Pi hasn't stored it yet.
 struct Handed {
     /// The session token the extension's requests carry.
     token: String,
@@ -2159,8 +2131,8 @@ struct Handed {
     key: String,
     /// Core's binding on the head.
     core: crate::runner::Binding,
-    /// The delivery the extension claimed.
-    push: String,
+    /// The delivery given to Pi.
+    delivery: String,
     /// The run the send started.
     run: String,
 }
@@ -2205,25 +2177,19 @@ async fn handed_send(f: &Fixture) -> Handed {
     call_as(&runner, &core, "session.send", send.clone())
         .await
         .unwrap_or_else(|refusal| panic!("session.send refused: {refusal:?}"));
-    let mut watch = payload("pi-one");
-    watch["after_seq"] = opened["seq"].clone();
-    let (_, pushed) = f.endpoint.exchange(&token, shim_v4::WATCH, watch).await;
-    let push = pushed["pushes"][0]["id"].as_str().unwrap().to_owned();
-    let (_, claimed) = f
-        .endpoint
-        .exchange(&token, shim_v4::PI_PUSH_CLAIM, report(json!({"id": push})))
-        .await;
-    assert_eq!(claimed["claim"], "handed", "{claimed}");
+    let given = given_to_pi(f, 1).await;
+    assert_eq!(given, [("prompt".to_owned(), "hello".to_owned())]);
     let sent = went_out(&runner, &core, &send).await;
     let run = sent["run_id"]
         .as_str()
         .unwrap_or_else(|| panic!("{sent}"))
         .to_owned();
+    let delivery = receipts_with(f, "hello")[0].request.delivery_id.0.clone();
     Handed {
         token,
         key: reference("pi-one"),
         core,
-        push,
+        delivery,
         run,
     }
 }
@@ -2238,17 +2204,29 @@ fn report(fields: Value) -> Value {
     body
 }
 
-/// The extension's report that Pi stored the delivery `handed` as entry `entry`.
-async fn land(f: &Fixture, handed: &Handed, entry: &str) {
-    let (_, landed) = f
-        .endpoint
-        .exchange(
-            &handed.token,
-            shim_v4::PI_PUSH_LANDED,
-            report(json!({"id": handed.push, "entry_id": entry})),
-        )
-        .await;
-    assert!(landed.get("error").is_none(), "{landed}");
+/// The messages the module gave the session's stand-in Pi, as `(command, text)`, once
+/// there are at least `count`.
+async fn given_to_pi(f: &Fixture, count: usize) -> Vec<(String, String)> {
+    let given = || -> Vec<(String, String)> {
+        f.pi.commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|command| command["type"] == "prompt" || command["type"] == "steer")
+            .map(|command| {
+                (
+                    command["type"].as_str().unwrap().to_owned(),
+                    command["message"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while given().len() < count {
+        assert!(tokio::time::Instant::now() < deadline, "{:?}", given());
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    given()
 }
 
 /// A Pi journal entry `id` holding `message`, stamped `after_ms` after now, so it was
@@ -2294,7 +2272,8 @@ fn pi_aborted(id: &str, after_ms: u64) -> Value {
 
 /// The extension's batch of the journal `entries` Pi stored. Pi writes an entry to the
 /// session's journal before the extension can hand it over, so each is appended there
-/// first, as the child of the journal's newest entry.
+/// first, as the child of the journal's newest entry. A delivery among them lands, as
+/// the module's batch route lands it, before the runner stores them.
 async fn store_entries(f: &Fixture, key: &str, entries: &[Value]) {
     use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
     use crate::runner::store::harness_content::ContentLocator;
@@ -2320,6 +2299,12 @@ async fn store_entries(f: &Fixture, key: &str, entries: &[Value]) {
         })
         .collect();
     std::fs::write(&file, journal + &lines).unwrap();
+    let session = record.host.as_ref().unwrap().id.0.clone();
+    let batch = json!({"messages": entries.iter()
+        .map(|entry| json!({"mid": entry["id"], "message": entry}))
+        .collect::<Vec<_>>()});
+    let fresh = f.endpoint.fresh_user_entries(key, &batch);
+    let landed = f.endpoint.land(key, &session, &fresh).unwrap();
     let lineage = record.lineage;
     f.endpoint
         .runner
@@ -2348,6 +2333,7 @@ async fn store_entries(f: &Fixture, key: &str, entries: &[Value]) {
         )
         .await
         .unwrap();
+    f.endpoint.stored_by_pi(key, landed).await;
 }
 
 /// The run each of `mids` belongs to on `key`'s history.
@@ -2422,7 +2408,6 @@ async fn a_message_named_twice_is_read_back_for_both() {
     let f = fixture();
     let handed = handed_send(&f).await;
     let key = handed.key.clone();
-    land(&f, &handed, "entry-user").await;
     store_entries(
         &f,
         &key,
@@ -2453,6 +2438,58 @@ async fn a_message_named_twice_is_read_back_for_both() {
     }
 }
 
+/// Core's send that Pi would take for one of its commands goes to Pi with the mark in
+/// front, and Pi stores it that way. The entry lands as the send's, and every read serves
+/// it as sent, without the mark: from the batch that brought it and read back from Pi's
+/// journal alike, so the body matches the digest taken when it arrived.
+#[tokio::test]
+async fn a_send_pi_would_take_for_a_command_is_served_as_sent() {
+    let f = fixture();
+    open_on_journal(&f, "pi-one").await;
+    let runner = f.endpoint.runner.clone();
+    let core = head_binding("pi-one", "prefrontal-core");
+    let plan = head_plan(false, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    let send = json!({"send_id": "core-slash", "prompt": "/compact now"});
+    call_as(&runner, &core, "session.send", send.clone())
+        .await
+        .unwrap_or_else(|refusal| panic!("session.send refused: {refusal:?}"));
+    let marked = format!("{}/compact now", crate::pi_head::MARK);
+    assert_eq!(
+        given_to_pi(&f, 1).await,
+        [("prompt".to_owned(), marked.clone())]
+    );
+    let run = went_out(&runner, &core, &send).await["run_id"].clone();
+    let key = reference("pi-one");
+    store_entries(
+        &f,
+        &key,
+        &[
+            pi_user("entry-user", 10, &marked),
+            pi_reply("entry-reply", 20),
+        ],
+    )
+    .await;
+    assert_eq!(
+        runs_of(&f, &key, &["entry-user"]),
+        [run.as_str().map(str::to_owned)]
+    );
+    let text = |entries: &std::collections::BTreeMap<String, Value>| {
+        entries["entry-user"]["message"]["message"]["content"][0]["text"].clone()
+    };
+    assert_eq!(text(&served_entries(&runner, &core).await), "/compact now");
+    runner.forget_cached_bodies(&key);
+    assert_eq!(text(&served_entries(&runner, &core).await), "/compact now");
+}
+
 /// `run.tool_calls` on a Pi head lists every call of the run's stored replies, rebuilt
 /// from Pi's journal at each read: in reply order, then block order, each at its reply's
 /// ordinal and its position among the reply's calls, under the key `session.read` serves
@@ -2472,7 +2509,6 @@ async fn a_pi_runs_tool_calls_are_listed_from_its_replies_and_results() {
     let handed = handed_send(&f).await;
     let key = handed.key.clone();
     let runner = f.endpoint.runner.clone();
-    land(&f, &handed, "entry-user").await;
     store_entries(
         &f,
         &key,
@@ -2613,56 +2649,50 @@ async fn a_pi_runs_tool_calls_are_listed_from_its_replies_and_results() {
     assert_eq!(list(restarted.runner.clone(), rest).await, second);
 }
 
-/// The extension reports Pi's journal entries and the landing of core's delivery on two
-/// requests that nothing orders, so the module can store the delivery's entry before it
-/// learns that entry is the delivery's. Whichever comes first, the entry and its reply
-/// are the send's run, no person's run is started for them, and the send's run ends.
+/// The batch that brings core's delivery's entry lands the delivery before the runner
+/// stores it, so the entry and its reply are the send's run, no person's run is started
+/// for them, and the send's run ends. The same holds when the entry and its reply come
+/// in separate batches.
 #[tokio::test]
-async fn a_sends_entry_stored_before_or_after_its_landing_is_the_sends_turn() {
-    // When the landing comes: before the entry, between the entry and its reply, or
-    // after both.
-    for landing in 0..3 {
+async fn a_sends_entry_is_the_sends_turn() {
+    for split in [false, true] {
         let f = fixture();
         let handed = handed_send(&f).await;
         let key = handed.key.clone();
-        let batches = [
-            vec![pi_user("entry-user", 10, "hello")],
-            vec![pi_reply("entry-reply", 20)],
-        ];
-        for (at, batch) in batches.iter().enumerate() {
-            if at == landing {
-                land(&f, &handed, "entry-user").await;
-            }
-            store_entries(&f, &key, batch).await;
-        }
-        if landing == batches.len() {
-            land(&f, &handed, "entry-user").await;
+        let (user, reply) = (
+            pi_user("entry-user", 10, "hello"),
+            pi_reply("entry-reply", 20),
+        );
+        if split {
+            store_entries(&f, &key, &[user]).await;
+            store_entries(&f, &key, &[reply]).await;
+        } else {
+            store_entries(&f, &key, &[user, reply]).await;
         }
         let send = Some(handed.run.clone());
         assert_eq!(
             runs_of(&f, &key, &["entry-user", "entry-reply"]),
             [send.clone(), send],
-            "landing {landing}"
+            "split {split}"
         );
         let person = f.endpoint.runner.person_run_of(&key, "entry-user");
         assert_eq!(
             f.endpoint.runner.run_origin(&key, &person),
             None,
-            "landing {landing}: the send's entry started a person's run"
+            "split {split}: the send's entry started a person's run"
         );
         f.pi.until_busy(Some(false)).await;
         f.endpoint.runner.host_reported(&key).await;
         let status = run_end(&f.endpoint.runner, &handed.core, &json!(handed.run)).await;
-        assert_eq!(status["state"], "completed", "landing {landing}: {status}");
+        assert_eq!(status["state"], "completed", "split {split}: {status}");
     }
 }
 
-/// A person types into Pi while core's delivery is handed to it and not yet named: the
-/// module can't yet tell which stored entry is the delivery's, so it gives neither entry
-/// a run. Once the delivery lands, its entry and reply are the send's run, and the
-/// person's entry and reply are a run of their own, with no send, and both runs end.
+/// A user message Pi stored that isn't the delivery given to it (one typed into Pi
+/// itself) lands nothing: core's delivery lands on its own entry in the same batch, and
+/// the typed entry and its reply are a run of their own, with no send. Both runs end.
 #[tokio::test]
-async fn a_turn_typed_while_a_delivery_is_out_gets_its_run_once_the_delivery_lands() {
+async fn a_turn_typed_while_a_delivery_is_out_is_a_run_of_its_own() {
     let f = fixture();
     let handed = handed_send(&f).await;
     let key = handed.key.clone();
@@ -2683,9 +2713,6 @@ async fn a_turn_typed_while_a_delivery_is_out_gets_its_run_once_the_delivery_lan
         ],
     )
     .await;
-    assert_eq!(runs_of(&f, &key, &mids), [None, None, None, None]);
-
-    land(&f, &handed, "entry-user").await;
     let person = f.endpoint.runner.person_run_of(&key, "entry-typed");
     let (typed, send) = (Some(person.clone()), Some(handed.run.clone()));
     assert_eq!(
@@ -2737,7 +2764,7 @@ async fn a_turn_typed_while_a_delivery_is_out_gets_its_run_once_the_delivery_is_
         .lock()
         .unwrap()
         .transition(
-            &DeliveryId(handed.push.clone()),
+            &DeliveryId(handed.delivery.clone()),
             ReceiptState::NotSent {
                 reason: NotSentReason::WithdrawnByInterrupt,
             },
@@ -2761,6 +2788,18 @@ async fn a_turn_typed_while_a_delivery_is_out_gets_its_run_once_the_delivery_is_
     let status = run_end(&f.endpoint.runner, &handed.core, &json!(person)).await;
     assert_eq!(status["state"], "completed", "{status}");
 }
+/// The ledger's receipt of delivery `id`.
+fn receipt_of(f: &Fixture, id: &str) -> thalamus_harness::ledger::Receipt {
+    f.endpoint
+        .host
+        .ledger()
+        .lock()
+        .unwrap()
+        .record(&thalamus_harness::contract::DeliveryId(id.into()))
+        .unwrap()
+        .unwrap()
+}
+
 /// The ledger's receipts of the deliveries on session `pi-one` carrying `text`.
 fn receipts_with(f: &Fixture, text: &str) -> Vec<thalamus_harness::ledger::Receipt> {
     f.endpoint
@@ -2775,79 +2814,53 @@ fn receipts_with(f: &Fixture, text: &str) -> Vec<thalamus_harness::ledger::Recei
         .collect()
 }
 
-/// The extension's claim of the delivery offered as `id`: `handed` once it won, so the
-/// extension gives it to Pi, or `withdrawn`.
-async fn claim(f: &Fixture, token: &str, id: &str) -> Value {
-    let (_, claimed) = f
-        .endpoint
-        .exchange(token, shim_v4::PI_PUSH_CLAIM, report(json!({"id": id})))
-        .await;
-    claimed["claim"].clone()
-}
-
-/// The extension's report that Pi stored the delivery offered as `id` as entry `entry`.
-async fn land_offer(f: &Fixture, token: &str, id: &str, entry: &str) {
-    let (_, landed) = f
-        .endpoint
-        .exchange(
-            token,
-            shim_v4::PI_PUSH_LANDED,
-            report(json!({"id": id, "entry_id": entry})),
-        )
-        .await;
-    assert!(landed.get("error").is_none(), "{landed}");
-}
-
-/// Core steers its running turn on a Pi head, and Pi settles before the extension claims
-/// the steer's offer: the extension hands a steer only to a running Pi, so the steer never
-/// reaches Pi. When the module sees Pi idle it takes the offer back (`no_longer_current`;
-/// a late claim answers `withdrawn`) and returns the steer to the queue, where it waits,
-/// `pending`, for a later run: a steer never starts a run of its own. Core's turn ends
-/// `completed` without it. Core's next turn is the next boundary: once Pi runs it, the
-/// steer is offered again, joins that run and lands in it.
+/// Core steers its turn on a Pi head after Pi settled: a steer only joins a running turn,
+/// so it never reaches Pi. The module takes it back (`no_longer_current`) and returns the
+/// steer to the queue, where it waits, `pending`, for a later run: a steer never starts a
+/// run of its own. Core's turn ends `completed` without it, and the steer holds nothing
+/// up: core's next turn goes to Pi, the steer is given to Pi for that run, joins it and
+/// lands in it.
 #[tokio::test]
-async fn a_steer_pi_settles_before_claiming_waits_for_the_next_turn_and_joins_it() {
+async fn a_steer_after_pi_settled_waits_for_the_next_turn_and_joins_it() {
     use thalamus_harness::ledger::{NotSentReason, ReceiptState};
     let f = fixture();
     let handed = handed_send(&f).await;
-    let (key, token, core) = (
-        handed.key.clone(),
-        handed.token.clone(),
-        handed.core.clone(),
-    );
+    let (key, core) = (handed.key.clone(), handed.core.clone());
     let runner = f.endpoint.runner.clone();
-    // Pi runs core's turn and has stored its prompt.
+    // Pi runs core's turn, stores its prompt and reply, and settles.
     f.pi.emit(json!({"type": "agent_start"}));
     f.pi.until_busy(Some(true)).await;
     store_entries(&f, &key, &[pi_user("entry-user", 10, "hello")]).await;
-    land(&f, &handed, "entry-user").await;
-
-    // Core steers it. The steer joins the running turn and is offered to the extension,
-    // which hasn't claimed it yet.
-    let steer = json!({"send_id": "core-steer", "prompt": "steer me", "delivery": ["steer"]});
-    let steered = call_as(&runner, &core, "session.send", steer)
-        .await
-        .unwrap_or_else(|refusal| panic!("the steer was refused: {refusal:?}"));
-    assert_eq!(steered["state"], "pending", "{steered}");
-    let offered = receipts_with(&f, "steer me");
-    assert_eq!(offered.len(), 1, "{offered:?}");
-    assert_eq!(offered[0].state, ReceiptState::Accepted, "{offered:?}");
-    let first = offered[0].request.delivery_id.0.clone();
-
-    // Pi answers and settles first.
     store_entries(&f, &key, &[pi_reply("entry-reply", 20)]).await;
     f.pi.emit(json!({"type": "agent_settled"}));
     f.pi.until_busy(Some(false)).await;
     runner.host_reported(&key).await;
     let ended = run_end(&runner, &core, &json!(handed.run)).await;
     assert_eq!(ended["state"], "completed", "{ended}");
-    assert_eq!(
-        receipts_with(&f, "steer me")[0].state,
-        ReceiptState::NotSent {
-            reason: NotSentReason::NoLongerCurrent
-        }
+
+    // Core steers now.
+    let steer = json!({"send_id": "core-steer", "prompt": "steer me", "delivery": ["steer"]});
+    let steered = call_as(&runner, &core, "session.send", steer)
+        .await
+        .unwrap_or_else(|refusal| panic!("the steer was refused: {refusal:?}"));
+    assert_eq!(steered["state"], "pending", "{steered}");
+    runner.host_reported(&key).await;
+    let offered = receipts_with(&f, "steer me");
+    assert!(
+        offered
+            .iter()
+            .all(|receipt| receipt.state == ReceiptState::Accepted
+                || receipt.state
+                    == ReceiptState::NotSent {
+                        reason: NotSentReason::NoLongerCurrent
+                    }),
+        "{offered:?}"
     );
-    assert_eq!(claim(&f, &token, &first).await, "withdrawn");
+    assert_eq!(
+        given_to_pi(&f, 1).await.len(),
+        1,
+        "the steer went to an idle Pi"
+    );
     let call_status = || async {
         call_as(
             &runner,
@@ -2861,45 +2874,41 @@ async fn a_steer_pi_settles_before_claiming_waits_for_the_next_turn_and_joins_it
     let waiting = call_status().await;
     assert_eq!(waiting["state"], "pending", "{waiting}");
     assert!(waiting.get("run_id").is_none(), "{waiting}");
-    // Pi stays idle: looking again offers the steer nowhere.
-    runner.host_reported(&key).await;
-    assert_eq!(receipts_with(&f, "steer me").len(), 1);
 
-    // Core's next turn. Its prompt starts Pi; the steer is offered again, for that run.
+    // Core's next turn: its prompt goes to Pi, which starts running it.
     let next = json!({"send_id": "core-next", "prompt": "next"});
     call_as(&runner, &core, "session.send", next.clone())
         .await
         .unwrap_or_else(|refusal| panic!("the next send was refused: {refusal:?}"));
     // The prompt can be offered on a later observation pass than the send's own. Running,
     // the module's background sweep makes those passes; here the test asks for passes
-    // until the prompt's offer is made.
-    let mut prompt = receipts_with(&f, "next");
+    // until the prompt is given to Pi.
     for _ in 0..10 {
-        if !prompt.is_empty() {
+        if given_to_pi(&f, 1).await.len() >= 2 {
             break;
         }
         runner.host_reported(&key).await;
-        prompt = receipts_with(&f, "next");
     }
-    assert_eq!(prompt.len(), 1, "{prompt:?}");
     assert_eq!(
-        claim(&f, &token, &prompt[0].request.delivery_id.0).await,
-        "handed"
+        given_to_pi(&f, 2).await[1],
+        ("prompt".to_owned(), "next".to_owned())
     );
     f.pi.emit(json!({"type": "agent_start"}));
     f.pi.until_busy(Some(true)).await;
-    runner.host_reported(&key).await;
+    store_entries(&f, &key, &[pi_user("entry-next", 30, "next")]).await;
     let next_run = went_out(&runner, &core, &next).await["run_id"].clone();
     assert!(next_run.is_string(), "{next_run}");
-    let again: Vec<_> = receipts_with(&f, "steer me")
-        .into_iter()
-        .filter(|receipt| receipt.request.delivery_id.0 != first)
-        .collect();
-    assert_eq!(again.len(), 1, "the steer wasn't offered again: {again:?}");
-    let again = again[0].request.delivery_id.0.clone();
-    assert_eq!(claim(&f, &token, &again).await, "handed");
-    store_entries(&f, &key, &[pi_user("entry-next", 30, "next")]).await;
-    land_offer(&f, &token, &prompt[0].request.delivery_id.0, "entry-next").await;
+    // The steer is given to Pi for the run now running.
+    for _ in 0..10 {
+        if given_to_pi(&f, 2).await.len() >= 3 {
+            break;
+        }
+        runner.host_reported(&key).await;
+    }
+    assert_eq!(
+        given_to_pi(&f, 3).await[2],
+        ("steer".to_owned(), "steer me".to_owned())
+    );
     store_entries(
         &f,
         &key,
@@ -2909,7 +2918,6 @@ async fn a_steer_pi_settles_before_claiming_waits_for_the_next_turn_and_joins_it
         ],
     )
     .await;
-    land_offer(&f, &token, &again, "entry-steer").await;
     store_entries(&f, &key, &[pi_reply("entry-steer-reply", 60)]).await;
     f.pi.emit(json!({"type": "agent_settled"}));
     f.pi.until_busy(Some(false)).await;
@@ -2920,7 +2928,6 @@ async fn a_steer_pi_settles_before_claiming_waits_for_the_next_turn_and_joins_it
     let ended = run_end(&runner, &core, &next_run).await;
     assert_eq!(ended["state"], "completed", "{ended}");
 }
-
 /// Every file under `dir`, recursively.
 fn walkdir_files(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
@@ -3702,8 +3709,8 @@ async fn pi_route(f: &Fixture, token: &str, path: &'static str, fields: Value) -
 /// Pi's first run on `pi-one` has made its model request on `probe` and finished, but
 /// the extension's report of its reply hasn't landed, so the runner still holds it active.
 /// Core has changed the plan meanwhile under `policy` (`required` as given), and sent its
-/// next turn, which the extension has claimed for the idle Pi. Answers the first run's
-/// handover, the next turn's delivery and its send.
+/// next turn, which the module has given the idle Pi. Answers the first run's handover,
+/// the next turn's delivery and its send.
 async fn a_lingering_run_and_a_pending_change(
     f: &Fixture,
     policy: &str,
@@ -3724,7 +3731,6 @@ async fn a_lingering_run_and_a_pending_change(
     f.pi.emit(json!({"type": "agent_start"}));
     f.pi.until_busy(Some(true)).await;
     store_entries(f, key, &[pi_user("entry-user", 10, "hello")]).await;
-    land(f, &handed, "entry-user").await;
     let step = pi_route(f, token, shim_v4::PI_STEP, json!({"at_ms": 1})).await;
     assert!(step.get("refused").is_none(), "{step}");
 
@@ -3746,7 +3752,8 @@ async fn a_lingering_run_and_a_pending_change(
     );
 
     // Pi answers and settles, but the extension's report of the reply hasn't landed: the
-    // runner still holds the run active, and hands core's next turn to the idle Pi.
+    // runner still holds the run active, and gives core's next turn to the idle Pi, so
+    // the send's own run is active at once.
     f.pi.emit(json!({"type": "agent_settled", "aborted": false}));
     f.pi.until_busy(Some(false)).await;
     runner.host_reported(key).await;
@@ -3755,7 +3762,7 @@ async fn a_lingering_run_and_a_pending_change(
     let queued = call_as(&runner, core, "session.send", next.clone())
         .await
         .unwrap_or_else(|refusal| panic!("the next send was refused: {refusal:?}"));
-    assert_eq!(queued["state"], "pending", "{queued}");
+    assert_eq!(queued["state"], "active", "{queued}");
     let mut offered = receipts_with(f, "next");
     for _ in 0..10 {
         if !offered.is_empty() {
@@ -3766,7 +3773,10 @@ async fn a_lingering_run_and_a_pending_change(
     }
     assert_eq!(offered.len(), 1, "{offered:?}");
     let push = offered[0].request.delivery_id.0.clone();
-    assert_eq!(claim(f, token, &push).await, "handed");
+    assert_eq!(
+        given_to_pi(f, 2).await[1],
+        ("prompt".to_owned(), "next".to_owned())
+    );
     (handed, push, next)
 }
 
@@ -3832,7 +3842,10 @@ async fn a_run_pi_starts_before_the_last_run_ends_in_the_runner_applies_a_model_
     // its reply, before the next run starts.
     store_entries(&f, &key, &[pi_reply("entry-reply", 20)]).await;
     store_entries(&f, &key, &[pi_user("entry-next", 30, "next")]).await;
-    land_offer(&f, &token, &push, "entry-next").await;
+    assert!(matches!(
+        receipt_of(&f, &push).state,
+        thalamus_harness::ledger::ReceiptState::Landed { .. }
+    ));
     let started = went_out(&runner, &core, &next).await;
     let next_run = started["run_id"].as_str().unwrap().to_owned();
     assert_eq!(state(&next_run), "active");
@@ -3924,7 +3937,10 @@ async fn failed_required_install_under(policy: &str) {
     // before its first request, an aborted reply, and settles.
     store_entries(&f, &key, &[pi_reply("entry-reply", 20)]).await;
     store_entries(&f, &key, &[pi_user("entry-next", 30, "next")]).await;
-    land_offer(&f, &token, &push, "entry-next").await;
+    assert!(matches!(
+        receipt_of(&f, &push).state,
+        thalamus_harness::ledger::ReceiptState::Landed { .. }
+    ));
     store_entries(&f, &key, &[pi_aborted("entry-next-aborted", 40)]).await;
     f.pi.emit(json!({"type": "agent_settled", "aborted": true}));
     f.pi.until_busy(Some(false)).await;

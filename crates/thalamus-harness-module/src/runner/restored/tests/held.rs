@@ -260,6 +260,8 @@ async fn a_restore_history_read_releases_the_lock_and_discards_a_changed_snapsho
     reopen(&mut f);
     let (started, read_started) = tokio::sync::oneshot::channel();
     let (resume, resumed) = tokio::sync::oneshot::channel();
+    let (retried, read_again) = tokio::sync::oneshot::channel();
+    let (finish, finished) = tokio::sync::oneshot::channel();
     *f.host.pause_next_history.lock().unwrap() = Some((started, resumed));
     let runner = f.runner.clone();
     let recovery = tokio::spawn(async move { runner.recover().await });
@@ -277,14 +279,20 @@ async fn a_restore_history_read_releases_the_lock_and_discards_a_changed_snapsho
             .unwrap();
         drop(guard);
     }
+    *f.host.pause_next_history.lock().unwrap() = Some((retried, finished));
     resume.send(()).unwrap();
+    let retried = tokio::time::timeout(std::time::Duration::from_secs(1), read_again)
+        .await
+        .is_ok();
+    let _ = finish.send(());
     recovery.await.unwrap().unwrap();
     assert!(unlocked, "restore history I/O held the session lock");
     assert!(
-        f.runner.restore_waits(&key),
-        "a changed snapshot settled the restore"
+        retried,
+        "a changed snapshot settled the restore without a fresh history read"
     );
-    assert_eq!(listed(&f), [key]);
+    assert!(!f.runner.restore_waits(&key));
+    assert!(listed(&f).is_empty());
 }
 
 /// Sessions are repaired one by one: one whose host can't be read waits while another is
