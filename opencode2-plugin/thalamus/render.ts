@@ -396,9 +396,10 @@ function renderMessage(
 
 // A call whose arguments a view edited, without the thought signature a Gemini model put
 // on it. Nobody has seen whether Google checks a signature against the arguments it was
-// given with; with none, the request carries Google's documented skip value for that call
-// instead, which OpenCode's Gemini lowering and antigravity-auth both put on an unsigned
-// first call of a step. Other provider state on the call (an item id, say) stays.
+// given with. With none, the call goes out signed `skip_thought_signature_validator`,
+// the value Google documents for telling it not to check that call's signature, which
+// OpenCode's Gemini lowering and antigravity-auth both put on an unsigned first call of
+// a step. Other provider state on the call (an item id, say) stays.
 function withoutThoughtSignature(call: ToolCallPart): ToolCallPart {
   const metadata = call.providerMetadata as Record<string, Record<string, unknown> | undefined> | undefined;
   if (!metadata || !Object.values(metadata).some((state) => state && "thoughtSignature" in state)) return call;
