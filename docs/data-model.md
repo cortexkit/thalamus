@@ -157,8 +157,10 @@ deletion rule are the contract's. The module is its only writer (`crate::payer`)
   routing accessor; `primary` reports wait in `runner_payer_queue` for their stored row
   (OpenCode 2 by usage, Pi by the provider's response id), and every other kind goes
   out at once with its own `usage_json`. The end-of-request report may carry `cache`,
-  the step's actual cache lifetime and warming (`ttl_ms` or `implicit: true`, never
-  both, plus optional `warming`). A `cache` that doesn't decode, or that fails that
+  the step's actual cache lifetime and warming (`ttl_ms`, an integer number of
+  milliseconds, or `implicit: true`, never both, plus optional `warming` with boolean
+  `on` and optional `stop_reason`). Its shape and consistency rules are
+  llm-runner's `cache::Report`. A `cache` that doesn't decode, or that fails that
   shape's check, is left off the step's hint; the payer row and its usage are kept.
   `payer_record` does not store `cache`. Decided rows wait in the same namespace's
   outbox until a background writer copies them to `payer.db`, so a restart loses none,

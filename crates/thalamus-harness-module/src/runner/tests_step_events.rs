@@ -647,8 +647,7 @@ async fn a_runner_publishes_step_hints_exactly_when_its_describe_declares_them()
     }
 }
 
-/// A payer store on the fixture, declaring no host. Matching is not limited to
-/// `payer.declare`, so an OpenCode 2 or Pi session still gets cache facts.
+/// A payer store on the fixture, declaring no host to Astrocyte.
 struct HeldPayer {
     _dir: tempfile::TempDir,
     payer: std::sync::Arc<crate::payer::Payer>,
@@ -779,37 +778,52 @@ async fn a_matched_billing_report_puts_its_cache_facts_on_the_step_event() {
     );
 }
 
-/// An unusable `cache` drops only those facts. The payer row and its usage are the row of
-/// the same report without `cache`, and the step event carries no cache.
 #[tokio::test]
-async fn an_unusable_cache_keeps_the_payer_row_and_leaves_the_event_without_cache_facts() {
+async fn a_pi_step_takes_the_cache_of_its_matching_response() {
     let f = fixture();
     let publisher = publisher(&f);
     let held = attach_payer(&f);
     let (key, run) = active_run(&f).await;
-    let report = billing(
-        "step-bad",
-        json!({"input": 12, "output": 3}),
-        Some(json!({"ttl_ms": 300_000, "implicit": true})),
+    let pi = crate::pi_head::HARNESS;
+    host_session_as(&f, &key, pi, HarnessIdentity::Pi);
+    let cache = json!({"implicit": true, "warming": {"on": true}});
+    let mut report = billing(
+        "pi-cache",
+        json!({"input": 11, "output": 7, "cache_read": 900}),
+        Some(cache.clone()),
     );
-    let logs = Logs::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(logs.clone())
-        .with_ansi(false)
-        .finish();
-    {
-        let _logging = tracing::subscriber::set_default(subscriber);
-        assert!(f.runner.take_billing_report(&key, &report));
-    }
-    let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-    assert!(
-        logged.contains("reason=\"cache_facts_unusable\"")
-            && logged.contains("attempt_id=\"step-bad\"")
-            && logged.contains("field=\"cache.implicit\""),
-        "{logged}"
+    report["provider_response_id"] = json!("response-cache");
+    assert!(f.runner.take_billing_report(&key, &report));
+    let mut row = pi_step("p_cache", Some("stop"));
+    row["message"]["responseId"] = json!("response-cache");
+    let queued = store_row(&f, &publisher, &key, pi, (&run, "p_cache", &row), None).await;
+    let hints = steps(&queued);
+    assert_eq!(hints.len(), 1, "{queued:?}");
+    assert_eq!(serde_json::to_value(&hints[0].cache).unwrap(), cache);
+    let rows = payer_rows(&f, &held.payer);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0]["step_ref"],
+        hints[0].harness_step_ref.as_deref().unwrap()
     );
+    assert_eq!(
+        held.payer.health_detail()["steps_without_cache"],
+        json!({"no_report_yet": 0, "report_without_cache": 0})
+    );
+}
+
+#[tokio::test]
+async fn a_matched_report_without_cache_counts_the_missing_facts() {
+    let f = fixture();
+    let publisher = publisher(&f);
+    let held = attach_payer(&f);
+    let (key, run) = active_run(&f).await;
+    assert!(f.runner.take_billing_report(
+        &key,
+        &billing("no-cache", json!({"input": 12, "output": 3}), None)
+    ));
     let row = opencode2_step(
-        "m_bad",
+        "m_no_cache",
         2_000,
         2_400,
         "stop",
@@ -820,7 +834,7 @@ async fn an_unusable_cache_keeps_the_payer_row_and_leaves_the_event_without_cach
         &publisher,
         &key,
         crate::opencode2::HARNESS,
-        (&run, "m_bad", &row),
+        (&run, "m_no_cache", &row),
         None,
     )
     .await;
@@ -828,21 +842,139 @@ async fn an_unusable_cache_keeps_the_payer_row_and_leaves_the_event_without_cach
     assert_eq!(hints.len(), 1, "{queued:?}");
     assert_eq!(hints[0].cache, None);
     assert_eq!(
-        payer_rows(&f, &held.payer),
-        vec![json!({
-            "attempt_id": "step-bad",
-            "harness": "opencode",
-            "session": native_of(&f, &key),
-            "request_kind": "main",
-            "step_ref": "m_bad",
-            "usage_json": null,
-            "outcome": "completed",
-        })]
-    );
-    assert_eq!(
         held.payer.health_detail()["steps_without_cache"],
         json!({"no_report_yet": 0, "report_without_cache": 1})
     );
+}
+
+#[tokio::test]
+async fn a_rolled_back_step_does_not_count_as_an_event_without_cache() {
+    let f = fixture();
+    let publisher = publisher(&f);
+    let held = attach_payer(&f);
+    let (key, run) = active_run(&f).await;
+    let row = opencode2_step("m_rolled_back", 2_000, 2_400, "stop", json!({"input": 12}));
+    let raw = row.to_string();
+    let digest = super::super::store::transcript::digest(&row);
+    let lineage = f.runner.session(&key).unwrap().unwrap().lineage;
+    let before = publisher.pending_for_test(0).await.len();
+    let result: Result<(), _> = f.runner.store.write(&key, |tx| {
+        tx.append_entries_as(
+            crate::compaction::serializer_profile(crate::opencode2::HARNESS).unwrap(),
+            &lineage,
+            &[EntryInput {
+                mid: "m_rolled_back",
+                raw: &raw,
+                written_at: 1_000,
+                role: "assistant",
+                parent_mid: None,
+                origin: "host",
+                host_semantic_digest: &digest,
+                entry_digest: &digest,
+                run_id: Some(&run),
+                delivered_as: None,
+                anchor_mid: None,
+                tag_rendered: false,
+            }],
+            SourceCheckpoint::default(),
+        )?;
+        Err(rusqlite::Error::InvalidQuery)
+    });
+    assert!(result.is_err());
+    assert_eq!(publisher.pending_for_test(0).await.len(), before);
+    assert_eq!(
+        held.payer.health_detail()["steps_without_cache"],
+        json!({"no_report_yet": 0, "report_without_cache": 0})
+    );
+}
+
+/// An unusable `cache` drops only those facts. The payer row and its usage are the row of
+/// the same report without `cache`, and the step event carries no cache.
+#[tokio::test]
+async fn an_unusable_cache_keeps_the_payer_row_and_leaves_the_event_without_cache_facts() {
+    for (cache, field) in [
+        (
+            json!({"ttl_ms": 300_000, "implicit": true}),
+            "cache.implicit",
+        ),
+        (json!({"implicit": false}), "cache.implicit"),
+        (
+            json!({"warming": {"on": true, "stop_reason": "cost-cap"}}),
+            "cache.warming.stop_reason",
+        ),
+        (json!({"ttl_ms": "bad"}), "cache"),
+        (json!({"warming": {"on": "bad"}}), "cache"),
+        (json!({"ttl_ms": 1, "extra": true}), "cache"),
+        (Value::Null, "cache"),
+    ] {
+        let f = fixture();
+        let publisher = publisher(&f);
+        let held = attach_payer(&f);
+        let (key, run) = active_run(&f).await;
+        let report = billing(
+            "step-bad",
+            json!({"input": 12, "output": 3}),
+            Some(cache.clone()),
+        );
+        let logs = Logs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish();
+        {
+            let _logging = tracing::subscriber::set_default(subscriber);
+            assert!(f.runner.take_billing_report(&key, &report));
+        }
+        let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(logged.matches("WARN").count(), 1, "{cache}: {logged}");
+        assert!(
+            logged.contains("reason=\"cache_facts_unusable\"")
+                && logged.contains("attempt_id=\"step-bad\"")
+                && logged.contains(&format!("field=\"{field}\"")),
+            "{cache}: {logged}"
+        );
+        if field == "cache" {
+            assert!(logged.contains("error="), "{cache}: {logged}");
+        }
+        let row = opencode2_step(
+            "m_bad",
+            2_000,
+            2_400,
+            "stop",
+            json!({"input": 12, "output": 3, "reasoning": 0, "cache": {"read": 0, "write": 0}}),
+        );
+        let queued = store_row(
+            &f,
+            &publisher,
+            &key,
+            crate::opencode2::HARNESS,
+            (&run, "m_bad", &row),
+            None,
+        )
+        .await;
+        let hints = steps(&queued);
+        assert_eq!(hints.len(), 1, "{cache}: {queued:?}");
+        assert_eq!(hints[0].cache, None);
+        assert_eq!(hints[0].input_tokens, Some(12));
+        assert_eq!(hints[0].output_tokens, Some(3));
+        assert_eq!(
+            payer_rows(&f, &held.payer),
+            vec![json!({
+                "attempt_id": "step-bad",
+                "harness": "opencode",
+                "session": native_of(&f, &key),
+                "request_kind": "main",
+                "step_ref": "m_bad",
+                "usage_json": null,
+                "outcome": "completed",
+            })],
+            "{cache}"
+        );
+        assert_eq!(
+            held.payer.health_detail()["steps_without_cache"],
+            json!({"no_report_yet": 0, "report_without_cache": 1})
+        );
+    }
 }
 
 /// A report that arrives after its row does not change the hint already built. The hint

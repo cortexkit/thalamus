@@ -292,7 +292,7 @@ ck.{acct}.live.thalamus-harness.step.finished.v1
 | `started_at_ms`, `finished_at_ms` | OpenCode 2: the message's `time.created` and `time.completed`. Pi: the reply's `timestamp`, stamped as its model call starts, and its journal entry's `timestamp`, written as the reply ends. |
 
 Every other member is left out: the runner doesn't know a provider request id, an attempt id,
-a work class, the cache-write split by lifetime, request size, the context limit
+`work_class`, the cache-write split by lifetime, request size, the context limit
 or content timings. `route_decision_id` is held back by llm-runner's readers-first rule until
 every reader of these hints decodes with llm-runner 0.8.7 or later (`SEND_ROUTE_DECISION_ID` in
 `runner/step_events.rs`).

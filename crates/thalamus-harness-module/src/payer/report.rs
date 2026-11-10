@@ -225,14 +225,13 @@ fn read_cache(
     value: Option<&Value>,
     attempt_id: &str,
 ) -> Option<cortexkit_role_llm_runner::cache::Report> {
-    let Some(value) = value.filter(|value| !value.is_null()) else {
-        return None;
-    };
+    let value = value?;
     let facts =
         match serde_json::from_value::<cortexkit_role_llm_runner::cache::Report>(value.clone()) {
             Ok(facts) => facts,
             Err(error) => {
-                warn_cache(attempt_id, &cache_decode_field(&error));
+                tracing::warn!(target: "payer", reason = "cache_facts_unusable", attempt_id,
+                    field = names::CACHE, %error, "a billing report's cache facts were left out");
                 return None;
             }
         };
@@ -248,31 +247,13 @@ fn warn_cache(attempt_id: &str, field: &str) {
         "a billing report's cache facts were left out");
 }
 
-/// The field a `cache` decode failed on. `cache` itself when the error names none.
-fn cache_decode_field(error: &serde_json::Error) -> String {
-    let text = error.to_string();
-    let Some(start) = text.find('`') else {
-        return names::CACHE.to_owned();
-    };
-    let rest = &text[start + 1..];
-    let Some(end) = rest.find('`') else {
-        return names::CACHE.to_owned();
-    };
-    let name = &rest[..end];
-    if name.is_empty() || name.contains(' ') || name.len() > 64 || name == names::CACHE {
-        return names::CACHE.to_owned();
-    }
-    format!("cache.{name}")
-}
-
 impl Report {
     /// Read `report`, a routing report the plugin sent.
     pub(crate) fn read(report: &Value) -> Read {
         if report[names::KIND] != names::BILLING {
             return Read::NotBilling;
         }
-        // The cache facts go out in a part of their own when the response starts, keyed by
-        // the same attempt; only the part sent when the request ends has an outcome.
+        // Only the part sent when the request ends has an outcome; ignore preliminary parts.
         if report.get(names::OUTCOME).is_none_or(Value::is_null) {
             return Read::Early;
         }
@@ -323,10 +304,7 @@ impl Report {
                     .ok_or(names::ATTEMPT)?,
             };
             let attempt_id = text(names::ATTEMPT_ID)?;
-            // Read after the members a payer row needs, so a report that is dropped for
-            // one of those doesn't also warn about its cache.
-            let cache = read_cache(report.get(names::CACHE), &attempt_id);
-            Ok(Report {
+            let mut parsed = Report {
                 attempt_id,
                 request_kind: text(names::REQUEST_KIND)?,
                 credential_id: text(names::CREDENTIAL_ID)?,
@@ -343,8 +321,11 @@ impl Report {
                 attempt,
                 charge_basis: optional(names::CHARGE_BASIS)
                     .filter(|basis| CHARGE_BASES.contains(&basis.as_str())),
-                cache,
-            })
+                cache: None,
+            };
+            // A malformed payer report is refused without also warning about its cache.
+            parsed.cache = read_cache(report.get(names::CACHE), &parsed.attempt_id);
+            Ok(parsed)
         };
         match read() {
             Ok(report) => Read::Billing(Box::new(report)),

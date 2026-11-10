@@ -67,6 +67,12 @@ pub(super) struct RecordedStep<'a> {
     pub facts: &'a EntryFacts,
 }
 
+/// A live hint and its missing-cache reason, counted only after the write commits.
+pub(super) struct StagedHint {
+    pub notice: Notice,
+    pub missing_cache: Option<crate::payer::MissingCache>,
+}
+
 /// The hint for `step` of `session`, or `None` when the session's runner doesn't declare
 /// `step_events`, the message isn't a finished step, or its row lacks a fact the hint
 /// requires. `run` is the step's run record, when the store holds it. `cache` is the
@@ -135,9 +141,7 @@ pub(super) fn notice(
     if let Some(decision) = run.and_then(|run| run.route_decision_id.as_deref()) {
         hint = hint.with_route_decision_id(decision);
     }
-    // The hint type exposes `cache` as a field; it has no setter. Absent means unknown.
-    // Only facts that already passed `cache::Report::check` are passed in, so the hint's
-    // own check keeps the step rather than dropping it for a bad cache.
+    // llm-runner 0.8.36 has no cache setter; these facts already passed Report::check().
     if let Some(facts) = cache {
         hint.cache = Some(facts);
     }

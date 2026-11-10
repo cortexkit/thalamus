@@ -83,7 +83,7 @@ impl Tx<'_> {
             Err(error) => {
                 tracing::warn!(target: "payer", session = %self.session_ref, %error,
                     "a stored step could not be matched to its payer row");
-                super::payer_queue::StepCache::Uncovered
+                super::payer_queue::StepCache::NoReport
             }
         };
         let mut usage = self
@@ -136,15 +136,12 @@ impl Tx<'_> {
         if let Some(notice) =
             crate::runner::step_events::notice(&session, run.as_ref(), step, cache.facts())
         {
-            hints.borrow_mut().push(notice);
-            // Count only a hint that went out, and only for a harness matching covers.
-            if let Some(reason) = cache.missing() {
-                tracing::debug!(target: "payer", session = %self.session_ref, reason = reason.as_str(),
-                    "a step event went out without cache facts");
-                if let Some(payer) = self.payer {
-                    payer.count_step_without_cache(reason);
-                }
-            }
+            hints
+                .borrow_mut()
+                .push(crate::runner::step_events::StagedHint {
+                    notice,
+                    missing_cache: cache.missing(),
+                });
         }
     }
 
