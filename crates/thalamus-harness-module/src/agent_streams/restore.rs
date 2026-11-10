@@ -268,7 +268,9 @@ pub(crate) async fn reread<T: Transport + ?Sized>(
                 Vec::new(),
             )
         }
-        Source::Records { database, native } => {
+        Source::Records {
+            database, native, ..
+        } => {
             let puts: Vec<Put> = replay
                 .records
                 .iter()
@@ -366,10 +368,11 @@ fn held_prefix(
 pub(crate) trait ImportHost: Send + Sync {
     /// Whether the server holds session `native`; `Err` when the server can't answer.
     async fn holds(&self, native: &str) -> Result<bool, String>;
-    /// The server's OpenCode version.
-    async fn version(&self) -> Result<String, String>;
-    /// `POST /api/experimental/session/import` with `body`.
-    async fn import(&self, body: Value) -> Result<Value, String>;
+    /// The version of the server whose state folder is `server`.
+    async fn version(&self, server: &str) -> Result<String, String>;
+    /// `POST /api/experimental/session/import` with `body`, the request's JSON text, to
+    /// the server whose state folder is `server`; the reply's `data`.
+    async fn import(&self, server: &str, body: Vec<u8>) -> Result<Value, String>;
 }
 
 #[async_trait::async_trait]
@@ -386,32 +389,12 @@ impl ImportHost for crate::opencode2::Opencode2Host {
             .is_some())
     }
 
-    async fn version(&self) -> Result<String, String> {
-        let client = self
-            .running_client()
-            .await
-            .ok_or("the OpenCode 2 server isn't running")?;
-        let info = client
-            .request("GET", "/api/info", None)
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or("the server has no info route")?;
-        info["version"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| "the server's info names no version".into())
+    async fn version(&self, server: &str) -> Result<String, String> {
+        super::server::version(server).await
     }
 
-    async fn import(&self, body: Value) -> Result<Value, String> {
-        let client = self
-            .running_client()
-            .await
-            .ok_or("the OpenCode 2 server isn't running")?;
-        client
-            .request("POST", "/api/experimental/session/import", Some(body))
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "the server has no import route".into())
+    async fn import(&self, server: &str, body: Vec<u8>) -> Result<Value, String> {
+        super::server::import(server, body).await
     }
 }
 
@@ -558,7 +541,7 @@ impl Restorer {
                     .and_then(|()| file.sync_all())
                     .map_err(|error| refuse("agent_stream_write_failed", error.to_string()))?;
             }
-            Source::Records { native, .. } => {
+            Source::Records { native, server, .. } => {
                 let host = self.import_host()?;
                 if !replay.blobs.is_empty() {
                     return Err(refuse(
@@ -573,7 +556,7 @@ impl Restorer {
                     .and_then(|header| header["host_version"].as_str().map(str::to_owned))
                     .unwrap_or_else(|| cursor.host_version.clone());
                 let version = host
-                    .version()
+                    .version(server)
                     .await
                     .map_err(|why| refuse("opencode2_unavailable", why))?;
                 if version != streamed_version {
@@ -588,20 +571,10 @@ impl Restorer {
                         "the stream holds no session info".into(),
                     )
                 })?;
-                let info: Value = serde_json::from_slice(info)
-                    .map_err(|error| refuse("agent_stream_replay_refused", error.to_string()))?;
-                let messages = replay
-                    .records
-                    .iter()
-                    .map(|(_, payload)| serde_json::from_slice::<Value>(payload))
-                    .collect::<Result<Vec<_>, _>>()
+                let body = import_body(info, &replay.records, &head.project_root)
                     .map_err(|error| refuse("agent_stream_replay_refused", error.to_string()))?;
                 let imported = host
-                    .import(json!({
-                        "info": info,
-                        "messages": messages,
-                        "location": {"directory": head.project_root},
-                    }))
+                    .import(server, body)
                     .await
                     .map_err(|why| refuse("opencode2_import_refused", why))?;
                 if imported["id"].as_str() != Some(native.as_str()) {
@@ -630,4 +603,57 @@ impl Restorer {
 fn with(mut entry: Value, key: &str, value: Value) -> Value {
     entry[key] = value;
     entry
+}
+
+/// The import request's JSON text: `{info, messages, location}`, with the session info and
+/// each message exactly as the stream holds them. Each is checked to be one JSON value but
+/// never decoded into a `Value`, which would sort its keys: OpenCode keeps a tool call's
+/// input in the order it was stored, and sends the model that order.
+fn import_body(
+    info: &[u8],
+    records: &[(String, Vec<u8>)],
+    directory: &str,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let check =
+        |bytes: &[u8]| serde_json::from_slice::<&serde_json::value::RawValue>(bytes).map(drop);
+    check(info)?;
+    let mut body = b"{\"info\":".to_vec();
+    body.extend_from_slice(info);
+    body.extend_from_slice(b",\"messages\":[");
+    for (at, (_, payload)) in records.iter().enumerate() {
+        check(payload)?;
+        if at > 0 {
+            body.push(b',');
+        }
+        body.extend_from_slice(payload);
+    }
+    body.extend_from_slice(b"],\"location\":");
+    body.extend_from_slice(&serde_json::to_vec(&json!({ "directory": directory }))?);
+    body.push(b'}');
+    Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::import_body;
+
+    /// The import request carries the session info and every message as the stream holds
+    /// them, keys in their stored order, and refuses a message that isn't one JSON value.
+    #[test]
+    fn an_import_carries_each_message_byte_for_byte() {
+        let records = vec![
+            (
+                "m1".to_owned(),
+                br#"{"id":"m1","type":"assistant","content":[{"input":{"oldString":"a","newString":"b"}}]}"#.to_vec(),
+            ),
+            ("m2".to_owned(), br#"{"id":"m2","type":"user","text":"hi"}"#.to_vec()),
+        ];
+        let body = import_body(br#"{"id":"ses_1","title":"t"}"#, &records, "/work/p").unwrap();
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            r#"{"info":{"id":"ses_1","title":"t"},"messages":[{"id":"m1","type":"assistant","content":[{"input":{"oldString":"a","newString":"b"}}]},{"id":"m2","type":"user","text":"hi"}],"location":{"directory":"/work/p"}}"#
+        );
+        let broken = vec![("m3".to_owned(), br#"{"id":"m3""#.to_vec())];
+        assert!(import_body(b"{}", &broken, "/work/p").is_err());
+    }
 }

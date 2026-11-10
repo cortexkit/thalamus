@@ -49,8 +49,13 @@ impl std::fmt::Display for SourceError {
 /// Where a streamed session's harness data lives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Source {
-    /// An OpenCode 2 session: rows in the shared server's database.
-    Records { database: PathBuf, native: String },
+    /// An OpenCode 2 session: rows in the shared server's database. `server` is the
+    /// server's state folder, the key its running endpoint is known by.
+    Records {
+        database: PathBuf,
+        native: String,
+        server: String,
+    },
     /// A Pi or Claude Code session file.
     File { path: PathBuf },
 }
@@ -66,6 +71,7 @@ impl Source {
                 Source::Records {
                     database: crate::opencode2::stored_media::database(server),
                     native: session.clone(),
+                    server: server.clone(),
                 },
                 session.clone(),
             )),

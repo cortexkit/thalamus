@@ -66,8 +66,8 @@ impl Hosts for FileHosts {
     async fn session_info(&self, _native: &str) -> Result<Option<Vec<u8>>, String> {
         Ok(None)
     }
-    async fn version(&self, _harness: &str) -> String {
-        self.0.clone()
+    async fn version(&self, _head: &Head) -> Option<String> {
+        Some(self.0.clone())
     }
 }
 

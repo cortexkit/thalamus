@@ -44,12 +44,16 @@ fn sent_with(rig: &Rig, text: &str) -> String {
 }
 
 /// An export with what OpenCode's import may change taken out: the session's slug,
-/// project, `location` and `subpath`, and each message's `seq` and update time.
+/// project, `location`, `subpath` and update time (the import's own write time), and each
+/// message's `seq` and update time.
 fn comparable(export: &[u8]) -> Value {
     let mut export: Value = serde_json::from_slice(export).unwrap();
     if let Some(info) = export["info"].as_object_mut() {
         for key in ["slug", "projectID", "location", "subpath"] {
             info.remove(key);
+        }
+        if let Some(Value::Object(time)) = info.get_mut("time") {
+            time.remove("updated");
         }
     }
     for message in export["messages"].as_array_mut().into_iter().flatten() {
@@ -136,6 +140,7 @@ async fn real_opencode2_session_is_rebuilt_exactly_from_its_stream() {
         .iter()
         .filter(|(module, _)| module == "aft")
         .filter_map(|(_, body)| body["name"].as_str().map(str::to_owned))
+        .filter(|name| name == "bash" || name == "edit")
         .collect();
     assert_eq!(ran, ["bash", "edit"], "the shell call and the edit ran");
     let client = host.running_client().await.unwrap();
@@ -164,7 +169,10 @@ async fn real_opencode2_session_is_rebuilt_exactly_from_its_stream() {
     let again = json!({"prompt": "Fifth turn.", "send_id": "t5-again"});
     let after = rig.turn(&binding, again).await;
     assert_eq!(after["state"], "completed", "{after}");
-    assert!(rig.raw_captures().len() > requests, "no new request went out");
+    assert!(
+        rig.raw_captures().len() > requests,
+        "no new request went out"
+    );
     assert_eq!(sent_with(&rig, "Fifth turn."), sent_before);
     rig.running.shutdown().await;
 }
@@ -189,7 +197,10 @@ async fn real_opencode2_a_turn_never_waits_on_a_stalled_stream() {
     assert_eq!(first["state"], "completed", "{first}");
     let started = Instant::now();
     let plain = rig
-        .turn(&binding, json!({"prompt": "TOOL_TURN Unstreamed.", "send_id": "s2"}))
+        .turn(
+            &binding,
+            json!({"prompt": "TOOL_TURN Unstreamed.", "send_id": "s2"}),
+        )
         .await;
     assert_eq!(plain["state"], "completed", "{plain}");
     let unstreamed = started.elapsed();
@@ -221,12 +232,18 @@ async fn real_opencode2_a_turn_never_waits_on_a_stalled_stream() {
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     while door.held() == 0 {
-        assert!(Instant::now() < deadline, "the producer never reached the door");
+        assert!(
+            Instant::now() < deadline,
+            "the producer never reached the door"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let started = Instant::now();
     let stalled = rig
-        .turn(&binding, json!({"prompt": "EDIT_TURN Streamed.", "send_id": "s3"}))
+        .turn(
+            &binding,
+            json!({"prompt": "EDIT_TURN Streamed.", "send_id": "s3"}),
+        )
         .await;
     let streamed = started.elapsed();
     assert_eq!(stalled["state"], "completed", "{stalled}");

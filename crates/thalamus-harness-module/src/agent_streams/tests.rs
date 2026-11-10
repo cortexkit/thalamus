@@ -30,8 +30,8 @@ impl Hosts for FixedHosts {
     async fn session_info(&self, _native: &str) -> Result<Option<Vec<u8>>, String> {
         Ok(Some(self.0.lock().unwrap().clone()))
     }
-    async fn version(&self, _harness: &str) -> String {
-        "test-1".into()
+    async fn version(&self, _head: &Head) -> Option<String> {
+        Some("test-1".into())
     }
 }
 
@@ -692,6 +692,7 @@ fn record_rig() -> (Rig, Database) {
         source: Source::Records {
             database,
             native: "ses_1".into(),
+            server: rig.dir.path().display().to_string(),
         },
         project_root: rig.dir.path().display().to_string(),
         last_activity: 1,

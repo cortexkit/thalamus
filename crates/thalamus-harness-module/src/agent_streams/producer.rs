@@ -35,14 +35,17 @@ pub(crate) trait Heads: Send + Sync {
     async fn heads(&self) -> Result<Vec<Head>, crate::Error>;
 }
 
-/// What the producer asks the hosts: OpenCode 2's public session info and each host's
-/// version for a stream's header.
+/// What the producer asks the hosts: OpenCode 2's public session info and the version of
+/// the host a stream's header names.
 #[async_trait::async_trait]
 pub(crate) trait Hosts: Send + Sync {
     /// The session's public `Session.Info`, encoded; `None` when the server holds no such
     /// session or isn't running.
     async fn session_info(&self, native: &str) -> Result<Option<Vec<u8>>, String>;
-    async fn version(&self, harness: &str) -> String;
+    /// The version of the host `head` runs on, for the stream's header; `None` while an
+    /// OpenCode 2 server's can't be read, since a restore compares it with the receiving
+    /// server's. A file host whose version isn't known answers `unknown`.
+    async fn version(&self, head: &Head) -> Option<String>;
 }
 
 /// Reports which streams are stopped, for the module's health: `None` when none is.
@@ -394,9 +397,9 @@ impl Task {
             .iter()
             .filter(|(_, stream)| !stream.dirty && stream.cursor.is_some())
             .filter_map(|(key, stream)| match &stream.head.source {
-                Source::Records { database, native } => {
-                    Some((key.clone(), database.clone(), native.clone()))
-                }
+                Source::Records {
+                    database, native, ..
+                } => Some((key.clone(), database.clone(), native.clone())),
                 Source::File { .. } => None,
             })
             .collect();
@@ -472,12 +475,21 @@ impl Task {
         };
         let head = stream.head.clone();
         if stream.cursor.is_none() {
+            let Some(host_version) = self.hosts.version(&head).await else {
+                return self.settle(
+                    key,
+                    Outcome::Retry(DoorError::new(
+                        "unavailable",
+                        "the OpenCode 2 server's version can't be read yet",
+                    )),
+                );
+            };
             let cursor = Cursor {
                 session_ref: head.session_ref.clone(),
                 container: super::container_ref(&head.session_ref),
                 harness: head.harness.clone(),
                 native_session: head.native.clone(),
-                host_version: self.hosts.version(&head.harness).await,
+                host_version,
                 end: 0,
                 hash: super::hash::save(&super::hash::State::default()),
                 position: head.source.initial_position(),
@@ -605,7 +617,9 @@ impl Task {
                 .await
                 .map_err(|error| SourceError::Busy(error.to_string()))?
             }
-            Source::Records { database, native } => {
+            Source::Records {
+                database, native, ..
+            } => {
                 let info = self
                     .hosts
                     .session_info(&native)
@@ -872,23 +886,15 @@ impl Hosts for LiveHosts {
         Ok(info.map(|info| serde_json::to_vec(&info).expect("a session record encodes")))
     }
 
-    async fn version(&self, harness: &str) -> String {
-        if harness == crate::opencode2::HARNESS {
-            if let Some(host) = &self.opencode2 {
-                if let Some(client) = host.running_client().await {
-                    if let Ok(Some(info)) = client.request("GET", "/api/info", None).await {
-                        if let Some(version) = info["version"].as_str() {
-                            return version.to_owned();
-                        }
-                    }
-                }
-            }
+    async fn version(&self, head: &Head) -> Option<String> {
+        if let Source::Records { server, .. } = &head.source {
+            return super::server::version(server).await.ok();
         }
-        if harness == crate::claude_code::HARNESS {
+        if head.harness == crate::claude_code::HARNESS {
             if let Some(version) = &self.claude_code_version {
-                return version.clone();
+                return Some(version.clone());
             }
         }
-        "unknown".into()
+        Some("unknown".into())
     }
 }
