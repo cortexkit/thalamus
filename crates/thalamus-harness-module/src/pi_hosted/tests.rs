@@ -451,6 +451,7 @@ fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Settings {
         endpoint: None,
         health: None,
         hello_wait: Duration::from_secs(10),
+        serve_wait: Duration::from_secs(10),
         reask: Duration::from_secs(1),
         compat: Default::default(),
         end_runs: None,
@@ -1034,7 +1035,9 @@ done
         let health = std::sync::Arc::new(crate::health::Health::default());
         let mut second = settings(&layout, &home, Some("012345678"));
         second.generation = 2;
-        second.hello_wait = Duration::from_secs(1);
+        // The Pi's get_state is given 1 s; its holder's hello keeps the full wait, so a
+        // slow hello on a loaded machine doesn't name the head for the wrong reason.
+        second.serve_wait = Duration::from_secs(1);
         second.reask = Duration::from_secs(1);
         second.attach_within = Duration::from_secs(1);
         second.health = Some(health.clone());
@@ -1219,7 +1222,9 @@ done
             settings.end_runs = Some(end_runs.clone());
             settings
         };
-        let hosted = start_held(with_ends(1));
+        let first_settings = with_ends(1);
+        let host = first_settings.host.clone();
+        let hosted = start_held(first_settings);
         until("the head to start", || pids(&bin).len() == 1).await;
         assert!(reasons().is_empty(), "{:?}", reasons());
 
@@ -1243,8 +1248,21 @@ done
         assert!(proven_gone(&second.host.clone().unwrap().identity));
         until("the head to start again", || pids(&bin).len() == 3).await;
 
-        // Its holder dies while the module lives: the keeper stops Pi.
+        // Its holder dies while the module lives: the keeper stops Pi. The holder records
+        // Pi before the module has attached to it; only a holder lost from an attachment
+        // is `holder_lost`, so the module must hold the Pi's pipe first.
         let third = holder_of_pi(&layout.data, "demo", pids(&bin)[2]).await;
+        let token_file = bin.join(format!("token-{}", pids(&bin)[2]));
+        until("the third Pi's launch token", || token_file.exists()).await;
+        let token = std::fs::read_to_string(&token_file)
+            .unwrap()
+            .trim()
+            .to_owned();
+        let session_file = layout.session_file.to_str().unwrap().to_owned();
+        until("the module to attach to the third Pi's holder", || {
+            host.check_launch(&token, &session_file).is_ok()
+        })
+        .await;
         assert!(!reasons().contains(&"holder_lost"));
         assert!(matches!(
             signal_process(&third.holder.identity, libc::SIGKILL),
@@ -1252,6 +1270,8 @@ done
         ));
         until("holder_lost", || reasons().contains(&"holder_lost")).await;
         assert!(proven_gone(&third.host.clone().unwrap().identity));
+        // The host holds the module's storage, which the next start below opens again.
+        drop(host);
         until("the head to start again", || pids(&bin).len() == 4).await;
         hosted.release().await;
 

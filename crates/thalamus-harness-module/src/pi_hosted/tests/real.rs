@@ -367,6 +367,7 @@ impl Rig {
             endpoint: Some(std::sync::Arc::downgrade(endpoint)),
             health: None,
             hello_wait: Duration::from_secs(10),
+            serve_wait: Duration::from_secs(10),
             reask: Duration::from_secs(1),
             compat: Default::default(),
             end_runs: Some(super::super::supervise::runner_ends(

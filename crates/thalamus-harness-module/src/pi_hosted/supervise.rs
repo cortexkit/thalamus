@@ -90,6 +90,11 @@ pub(crate) struct Settings {
     /// often an unknown head's holder is asked again ([`crate::holder::reask_every`]).
     pub hello_wait: Duration,
     pub reask: Duration,
+    /// How long an adopted head's Pi has to answer `get_state` through its holder before
+    /// the head is left Unknown: the hello wait, as a module runs. A test that adopts a Pi
+    /// that doesn't answer shortens this alone, so its holders still get the full hello
+    /// wait on a loaded machine.
+    pub serve_wait: Duration,
     /// What this build serves of a head an earlier instance left under its holder; a
     /// holder whose record fails it at `hello` stays Unknown and unattached.
     pub compat: crate::holder::compat::Compat,
@@ -247,6 +252,7 @@ pub fn start(
         health: Some(health),
         hello_wait: crate::holder::hello_wait(),
         reask: crate::holder::reask_every(),
+        serve_wait: crate::holder::hello_wait(),
         compat,
         end_runs: Some(runner_ends(runner)),
     })
@@ -1210,7 +1216,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
         if !launched {
             // An adopted Pi counts only once it serves; until then it is Unknown, never
             // stopped, and asked again.
-            if let Err(why) = serves(&rpc, settings.hello_wait).await {
+            if let Err(why) = serves(&rpc, settings.serve_wait).await {
                 let reason = format!("its Pi doesn't answer through its holder: {why}");
                 tracing::warn!(target: "pi_hosted", head = %name, pid, %reason,
                     "hosted Pi head is unknown; no second Pi starts, and it is asked again");
