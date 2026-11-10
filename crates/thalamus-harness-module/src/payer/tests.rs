@@ -735,6 +735,29 @@ fn input_totals_match_while_reported_cache_counts_are_checked_separately() {
 }
 
 #[test]
+fn a_report_giving_no_input_count_leaves_the_input_side_unchecked() {
+    let row = RowCounts {
+        input: 100,
+        output: 195,
+        reasoning: 468,
+        cache_read: 20,
+        ..RowCounts::default()
+    };
+    let report = with_usage(
+        "output-only",
+        json!({"output": 663, "reasoning": 468, "reasoning_included_in_output": true}),
+    );
+    assert!(matching::agrees(&report, &row));
+    assert!(!matching::agrees(
+        &report,
+        &RowCounts {
+            reasoning: 467,
+            ..row
+        }
+    ));
+}
+
+#[test]
 fn fallback_output_uses_only_a_unanimous_explicit_reasoning_flag() {
     let mut value = report::stand_in("fallback", "primary", "completed");
     value["usage_by_model"] = json!([

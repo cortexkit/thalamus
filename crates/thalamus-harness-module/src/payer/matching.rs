@@ -88,6 +88,10 @@ pub(crate) fn agrees(report: &Report, row: &RowCounts) -> bool {
         return false;
     };
     let same = |given: Option<u64>, stored: u64| given.is_none_or(|given| given == stored);
+    // The input side is checked only when the report gives some input count; like any
+    // other count, input the provider didn't report vouches for nothing either way.
+    let reported_input =
+        total.input.is_some() || total.cache_read.is_some() || total.cache_write_total().is_some();
     let input = u128::from(total.input.unwrap_or(0))
         + u128::from(total.cache_read.unwrap_or(0))
         + u128::from(total.cache_write_total().unwrap_or(0));
@@ -103,7 +107,7 @@ pub(crate) fn agrees(report: &Report, row: &RowCounts) -> bool {
         (Some(output), Some(false)) => output == row.output,
         _ => true,
     };
-    input == stored_input
+    (!reported_input || input == stored_input)
         && output_agrees
         && same(total.cache_read, row.cache_read)
         && same(total.cache_write_total(), row.cache_write)
