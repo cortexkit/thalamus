@@ -1,8 +1,6 @@
 //! Routes to provider modules, and what the runner reads from each host's stored
-//! messages: OpenCode 2 rows (`opencode2`) and Pi journal rows (`pi`). `opencode` holds
-//! the last OpenCode 1 message rule the runner still applies.
+//! messages: OpenCode 2 rows (`opencode2`) and Pi journal rows (`pi`).
 pub mod client;
-pub mod opencode;
 pub(crate) mod pi;
 
 /// The harness the module's shared compaction route binds with: a route shared across

@@ -78,23 +78,19 @@ pub(super) struct EntryFacts {
     pub usage: StepUsage,
 }
 
-/// The run-summary facts of one message, by the same rules the full-history readers
-/// apply to a parsed row (`is_step`, and the step limit's count of completed steps).
-pub(super) fn facts(value: &Value) -> EntryFacts {
-    let info = &value["info"];
-    let assistant = info["role"] == "assistant";
-    let completed = info["time"]["completed"].is_number();
-    let summary = info["summary"] == true;
-    let marker = crate::compaction::opencode::marker(value);
-    EntryFacts {
-        assistant,
-        errored: info.get("error").is_some(),
-        finish: info["finish"].as_str().map(str::to_owned),
-        step: assistant && completed && !summary && !marker,
-        completed_step: assistant && !summary && completed && info.get("error").is_none(),
-        provider: info["providerID"].as_str().unwrap_or_default().to_owned(),
-        model: info["modelID"].as_str().unwrap_or_default().to_owned(),
-        variant: info["variant"].as_str().map(str::to_owned),
-        usage: step(info),
+impl EntryFacts {
+    /// The facts of an entry that adds nothing to its run: no answer, no step.
+    pub(super) fn none() -> Self {
+        Self {
+            assistant: false,
+            errored: false,
+            finish: None,
+            step: false,
+            completed_step: false,
+            provider: String::new(),
+            model: String::new(),
+            variant: None,
+            usage: StepUsage::unreported(),
+        }
     }
 }

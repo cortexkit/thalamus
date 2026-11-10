@@ -96,6 +96,7 @@ impl EntryCodec for Anthropic {
             // messages created after the head was hosted count) from taking one of
             // these for a person's turn: nobody types into a hosted Claude Code session.
             created: 0,
+            finished_at: None,
             native: true,
             settled: true,
             turn: is_turn(value),

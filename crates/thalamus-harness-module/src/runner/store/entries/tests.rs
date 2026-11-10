@@ -765,6 +765,18 @@ fn forget_summaries(db: &SqliteStore) {
     .unwrap();
 }
 
+/// Record that session `session` is hosted by `harness`: a summary rebuilt from stored
+/// entries reads them by that host's codec. Only the harness is recorded.
+fn name_host(db: &SqliteStore, harness: &str) {
+    db.with_conn(|c| {
+        c.execute(
+            "INSERT INTO harness_runner_session(session_ref,record,updated_at) VALUES ('session',?1,0)",
+            [serde_json::json!({ "harness": harness }).to_string()],
+        )
+    })
+    .unwrap();
+}
+
 #[test]
 fn entries_stored_without_summaries_get_them_when_the_store_opens() {
     let (path, db) = database("entry-projection-open");
@@ -772,6 +784,7 @@ fn entries_stored_without_summaries_get_them_when_the_store_opens() {
     store
         .write("session", |tx| tx.create_lineage("lineage"))
         .unwrap();
+    name_host(&db, crate::opencode2::HARNESS);
     append_steps(&store, "lineage", &[("a", 3), ("b", 4)]);
     let expected = facts(&store, "lineage");
     forget_summaries(&db);
@@ -784,6 +797,7 @@ fn entries_stored_without_summaries_get_them_when_the_store_opens() {
 #[test]
 fn an_append_after_lost_summaries_rebuilds_them_first() {
     let (db, store) = fixture();
+    name_host(&db, crate::opencode2::HARNESS);
     append_steps(&store, "lineage", &[("a", 3), ("b", 4)]);
     forget_summaries(&db);
     append_steps(&store, "lineage", &[("c", 5)]);
@@ -791,6 +805,57 @@ fn an_append_after_lost_summaries_rebuilds_them_first() {
     assert_eq!(
         (rebuilt.usage.steps, rebuilt.usage.input_tokens),
         (3, Some(12))
+    );
+}
+
+/// A Pi step, as Pi's journal stores it, that reported `input` uncached input tokens.
+fn pi_step_raw(mid: &str, input: u64) -> String {
+    serde_json::json!({"type":"message","id":mid,"parentId":null,
+        "timestamp":"2026-01-01T00:00:00.000Z",
+        "message":{"role":"assistant","provider":"p","model":"m","stopReason":"stop",
+            "usage":{"input":input,"output":1,"cacheRead":0,"cacheWrite":0},
+            "content":[{"type":"text","text":"t"}],"timestamp":1}})
+    .to_string()
+}
+
+/// A summary rebuilt from a Pi session's stored entries reads each by Pi's own codec, so
+/// its steps and their tokens count again, as they did when the entries were stored.
+#[test]
+fn a_pi_sessions_lost_summaries_are_rebuilt_from_its_own_entries() {
+    let (db, store) = fixture();
+    name_host(&db, crate::pi_head::HARNESS);
+    let append = |steps: &[(&str, u64)]| {
+        store
+            .write("session", |tx| {
+                for (mid, tokens) in steps {
+                    let raw = pi_step_raw(mid, *tokens);
+                    tx.append_entries_as(
+                        crate::compaction::PI_SERIALIZER_PROFILE,
+                        "lineage",
+                        &[input(mid, &raw)],
+                        SourceCheckpoint::default(),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    };
+    append(&[("a", 3), ("b", 4)]);
+    let stored = facts(&store, "lineage");
+    assert_eq!(
+        (stored.usage.steps, stored.usage.input_tokens),
+        (2, Some(7))
+    );
+    forget_summaries(&db);
+    append(&[("c", 5)]);
+    let rebuilt = facts(&store, "lineage");
+    assert_eq!(
+        (
+            rebuilt.usage.steps,
+            rebuilt.usage.input_tokens,
+            rebuilt.final_assistant
+        ),
+        (3, Some(12), Some(3))
     );
 }
 

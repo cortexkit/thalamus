@@ -1183,7 +1183,7 @@ impl Tx<'_> {
 
     /// The harness this session's entries are stored under ([`Self::describe_entry`]),
     /// `None` for a session with no record.
-    fn entry_harness(&self) -> rusqlite::Result<Option<String>> {
+    pub(super) fn entry_harness(&self) -> rusqlite::Result<Option<String>> {
         Ok(self
             .tx
             .query_row(

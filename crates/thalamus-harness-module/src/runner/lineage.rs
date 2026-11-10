@@ -127,15 +127,13 @@ impl Runner {
         // message, extension-message and branch-summary entries, never a compaction entry),
         // so it names no native cut: the replacement line has none and starts at 1.
         // The host's own bytes, kept as they are: entries are stored and checked by them.
+        // The line ends before the first reply the host is still writing, as the codec
+        // reads it: that reply and what follows are stored once a later batch has it
+        // finished.
         let raws: Vec<String> = values
             .iter()
+            .take_while(|row| codec.decode(row).settled)
             .map(Value::to_string)
-            .take_while(|raw| {
-                let value: Value = serde_json::from_str(raw).expect("batch JSON");
-                value["info"]["role"] != "assistant"
-                    || value["info"]["time"]["completed"].is_number()
-                    || value["info"]["error"].is_object()
-            })
             .collect();
         // The line starts at its first ordinal, 1. Native deletion can expose an
         // intermediate suffix snapshot, which must not become a lineage with a missing
@@ -282,10 +280,10 @@ impl Runner {
             .collect();
         let snapshot = store::transcript::FullSnapshot {
             cut: None,
-            written_at: raws
+            // When the host wrote each row, as its codec reads it.
+            written_at: rows
                 .iter()
-                .map(|raw| serde_json::from_str::<Value>(raw).expect("batch JSON"))
-                .map(|row| super::read::written_at(&row["info"]["time"], now))
+                .map(|(_, row)| codec.decode(row).written_at(now))
                 .collect(),
             history: raws,
             // The rows name their own ids: `resync_row_mid` refused any row whose
@@ -886,13 +884,16 @@ impl Runner {
             .map_err(unreadable!())?;
         let now = self.now();
         let (raws, mids, written_at): (Vec<String>, Vec<String>, Vec<u64>) = match survivors {
-            Survivors::Rows(rows) => (
-                rows.iter().map(Value::to_string).collect(),
-                Vec::new(),
-                rows.iter()
-                    .map(|row| super::read::written_at(&row["time"], now))
-                    .collect(),
-            ),
+            Survivors::Rows(rows) => {
+                let codec = store::entry_codec::for_session(&session).map_err(unreadable!())?;
+                (
+                    rows.iter().map(Value::to_string).collect(),
+                    Vec::new(),
+                    rows.iter()
+                        .map(|row| codec.decode(row).written_at(now))
+                        .collect(),
+                )
+            }
             Survivors::Prefix(count) => {
                 // Read from the harness with no store connection held; each body is
                 // checked against the digest its index row took at intake.

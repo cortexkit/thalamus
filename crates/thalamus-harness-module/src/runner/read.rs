@@ -65,6 +65,9 @@ pub(super) struct Row {
     pub marker: bool,
     pub text: Vec<String>,
     pub tool_calls: Vec<String>,
+    /// The reply asked for a tool call the host runs for the model, so the model needs
+    /// another step for its result. A call the provider ran itself needs none.
+    pub calls_host_tools: bool,
 }
 
 pub(super) fn parse_rows(raw: Vec<Box<RawValue>>) -> Vec<Row> {
@@ -96,6 +99,7 @@ pub(super) fn parse_rows(raw: Vec<Box<RawValue>>) -> Vec<Row> {
                 marker: false,
                 text: Vec::new(),
                 tool_calls: Vec::new(),
+                calls_host_tools: false,
                 raw,
             }
         })
@@ -138,6 +142,9 @@ fn anthropic_row(raw: Box<RawValue>, value: &Value, id: String) -> Row {
             .filter(|block| block["type"] == "tool_use")
             .filter_map(|block| block["id"].as_str().map(str::to_owned))
             .collect(),
+        // Claude Code runs every `tool_use` block for the model; the provider's own server
+        // tools use other block types.
+        calls_host_tools: blocks.iter().any(|block| block["type"] == "tool_use"),
         raw,
     }
 }
@@ -206,6 +213,8 @@ fn pi_row(raw: Box<RawValue>, value: &Value) -> Row {
             .filter(|block| block["type"] == "toolCall")
             .filter_map(|block| block["id"].as_str().map(str::to_owned))
             .collect(),
+        // Pi runs every call its model asks for.
+        calls_host_tools: content.iter().any(|block| block["type"] == "toolCall"),
         raw,
     }
 }
@@ -249,6 +258,10 @@ fn opencode2_row(raw: Box<RawValue>, value: &Value) -> Row {
             .filter(|item| item["type"] == "tool")
             .filter_map(|item| item["id"].as_str().map(str::to_owned))
             .collect(),
+        // `executed` marks a call the provider ran itself (`providerExecuted`).
+        calls_host_tools: content
+            .iter()
+            .any(|item| item["type"] == "tool" && item["executed"] != true),
         raw,
     }
 }
@@ -265,11 +278,6 @@ pub(super) fn check_media_refs(media: Option<MediaMode>, declared: &[&str]) -> R
             .map_err(Refusal::invalid),
         _ => Ok(()),
     }
-}
-
-/// Host creation time when present; otherwise the durable observation time.
-pub(super) fn written_at(time: &Value, observed_at: u64) -> u64 {
-    time["created"].as_u64().unwrap_or(observed_at)
 }
 
 /// The run each row belongs to. A user row is attributed by its host id, which the

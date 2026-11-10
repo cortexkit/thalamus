@@ -364,7 +364,7 @@ impl Runner {
         // completed is a new loop, and so a new run, not part of the active one. A turn
         // typed before it completed was folded into the running loop and joins it.
         let mut latest_user: Option<String> = None;
-        let mut loop_ended_at: Option<i64> = None;
+        let mut loop_ended_at: Option<u64> = None;
         // Whether the newest user turn came after the loop before it ended.
         let mut new_loop = false;
         // Turns that would start or join a person's run while a delivery handed to the host
@@ -373,9 +373,9 @@ impl Runner {
         // delivery is, or the delivery settles unsent (`settle_deferred_turns`).
         let mut deferred: Vec<Value> = Vec::new();
         for (m, entry) in batch.messages.iter().zip(&decoded) {
-            let info = &m.message["info"];
             if entry.role == Some("user") && entry.turn {
-                let created = info["time"]["created"].as_i64();
+                // A turn whose body names no time can't be placed after the loop's end.
+                let created = (entry.created > 0).then_some(entry.created);
                 new_loop = session.head
                     && loop_ended_at.is_some_and(|ended| created.is_some_and(|at| at >= ended));
                 if new_loop {
@@ -384,13 +384,19 @@ impl Runner {
                 loop_ended_at = None;
                 latest_user = Some(m.mid.clone());
             } else if session.head && entry.role == Some("assistant") {
-                let rows = super::read::parse_rows(vec![serde_json::value::RawValue::from_string(
-                    m.message.to_string(),
-                )
-                .map_err(unreadable!())?]);
+                let mut rows =
+                    super::read::parse_rows(vec![serde_json::value::RawValue::from_string(
+                        m.message.to_string(),
+                    )
+                    .map_err(unreadable!())?]);
+                // No host's reply names the user turn it answers: a reply after this
+                // batch's newest turn answers it.
+                for row in &mut rows {
+                    row.parent = latest_user.clone();
+                }
                 let rows: Vec<&super::read::Row> = rows.iter().collect();
                 if super::read::outcome(&rows, false, latest_user.as_deref()).is_some() {
-                    loop_ended_at = info["time"]["completed"].as_i64();
+                    loop_ended_at = entry.finished_at;
                 }
             }
             // A user row nobody took a turn with (a host's own switch note) belongs to the
@@ -455,14 +461,13 @@ impl Runner {
             .zip(&tags)
             .zip(&batch.messages)
             .zip(&owners)
+            .zip(&decoded)
             .map(
-                |(((raw, tags), message), owner)| store::window::WindowInput {
+                |((((raw, tags), message), owner), entry)| store::window::WindowInput {
                     entry: store::transcript::NewEntry {
                         raw,
-                        written_at: restored(&message.mid).map_or_else(
-                            || super::read::written_at(&message.message["info"]["time"], now),
-                            |removed| removed.written_at,
-                        ),
+                        written_at: restored(&message.mid)
+                            .map_or_else(|| entry.written_at(now), |removed| removed.written_at),
                         run_id: owner.as_deref(),
                         // A message a rewrite removed and stores again is the same message:
                         // it keeps how its removed entry says it was delivered, which only
@@ -1326,3 +1331,7 @@ mod pi_served_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tests_pi_rows.rs"]
+mod pi_rows_tests;
