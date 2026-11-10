@@ -1,8 +1,10 @@
 //! Host control for a Pi head the module started (`pi_hosted`). Pi remains the only
 //! session-file writer. The Pi process is driven over Pi's RPC mode ([`PiRpc`]): whether
-//! it runs a turn, stopping a turn, and the model a run uses. Everything about messages
-//! goes through the Thalamus extension inside Pi: deliveries share the runner's durable
-//! protocol-4 watch snapshot, which the extension reads.
+//! it runs a turn, stopping a turn, the model a run uses, and the messages sent to it,
+//! which the module gives Pi itself (`prompt`, `steer`), as it posts a prompt to an
+//! OpenCode 2 server. A delivery lands when Pi's journal holds the user message it became
+//! ([`PiHeadHost::land_stored`]). The Thalamus extension inside Pi hands over Pi's stored
+//! entries and renders each model request; it never carries a delivery.
 use crate::{
     bridge::shim_v4::WatchState,
     management::{OpenModel, SharedLedger},
@@ -12,11 +14,10 @@ use crate::{
         host::{
             ExportCount, ExportError, Host, HostExport, HostState, Launch, Launched, ModelsUnknown,
         },
-        store::{harness_content::ContentLocator, Store, Tx},
+        store::{harness_content::ContentLocator, Store},
     },
 };
 use async_trait::async_trait;
-use cortexkit_store::SqliteStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
 use std::{
@@ -50,27 +51,6 @@ pub const PI_REFUSED_ENCODING: &str = "pi-model-refused-v1";
 /// The member of a Pi compaction entry's `details` that names the marker the runner
 /// asked for, so the runner recognises the entry as that marker.
 pub const MARKER_DETAIL: &str = "thalamus_marker";
-
-/// The member of a Pi session's watch row naming the deliveries a stop cleared from Pi's
-/// queue, newest last, so the extension stops waiting for Pi to store them.
-pub const CLEARED: &str = "cleared";
-/// How many cleared deliveries the watch row keeps naming.
-const CLEARED_KEPT: usize = 32;
-
-/// Who won a push: the extension's claim, or a withdrawal that removed it first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Claim {
-    Handed,
-    Withdrawn,
-}
-impl Claim {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Handed => "handed",
-            Self::Withdrawn => "withdrawn",
-        }
-    }
-}
 
 /// The model and limits reported by the extension when it attaches.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -109,29 +89,6 @@ pub mod core_plan;
 mod export;
 pub mod open;
 
-/// Pending deliveries in the flat watch reply's `pushes` array. Delivery ids are the
-/// ledger's ids.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Push {
-    Deliver {
-        id: DeliveryId,
-        request: Box<DeliveryRequest>,
-    },
-    /// A stop the extension applied, written by builds that stopped Pi's turns through
-    /// the extension. Pi's turns are now stopped over RPC, so one still in a stored row
-    /// is read only to be dropped ([`pending`]).
-    Interrupt { id: String },
-}
-impl Push {
-    pub fn id(&self) -> &str {
-        match self {
-            Self::Deliver { id, .. } => &id.0,
-            Self::Interrupt { id } => id,
-        }
-    }
-}
-
 /// How far the extension inside a Pi the module started has got with attaching it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttachState {
@@ -159,6 +116,11 @@ struct Attached {
     rpc: Option<(String, Arc<PiRpc>)>,
     /// Each delivery handed to the bound Pi and not yet landed.
     handed: BTreeMap<String, Handed>,
+    /// The order of the next delivery handed to the bound Pi ([`Handed::order`]).
+    next_order: u64,
+    /// Held while a delivery is handed to Pi, so deliveries reach Pi one at a time, in the
+    /// order they are handed, and each is stored in that order.
+    handing: Arc<tokio::sync::Mutex<()>>,
     /// Taken by whatever clears the bound Pi's queue after an aborted turn (a stop the
     /// module made, or [`PiHeadHost::after_abort`]), holding how many of that Pi's aborted
     /// turns ([`PiRpc::aborts`]) were dealt with, so each is dealt with once.
@@ -176,23 +138,24 @@ struct Attached {
 struct Handed {
     /// [`PiRpc::stored`] when it was handed. A stop that leaves that count where it was
     /// means Pi never stored the delivery: it was still in Pi's queue, which the stop
-    /// cleared. The extension hands Pi no delivery while another waits to be stored, so
-    /// at most one is ever in Pi's hands unstored.
+    /// cleared. No delivery is handed while another waits to be stored, so at most one is
+    /// ever in Pi's hands unstored.
     at: u64,
     /// [`PiRpc::aborts`] when it was handed: one handed once an aborted turn was seen went
     /// to an idle Pi, never into the queue that turn left behind.
     aborts: u64,
-    /// For a steer, which alone can wait in Pi's queue, how Pi's queue holds it.
-    steer: Option<Queued>,
-}
-
-/// How a steer waits in Pi's queue.
-#[derive(Clone, Debug)]
-enum Queued {
-    /// As this user text, which Pi lists when a clear removes it.
-    Text(String),
-    /// As Pi's own extension message (a template send), which Pi never lists.
-    Template,
+    /// Its place among the deliveries handed to this Pi. Pi stores the messages it is
+    /// given in the order it is given them, so the oldest delivery not landed yet is the
+    /// one the next user message Pi stores is ([`PiHeadHost::land_stored`]).
+    order: u64,
+    /// The text Pi was given ([`to_pi`]): what it stores, and lists when a clear removes
+    /// the message from its queue.
+    text: String,
+    /// Whether it is a steer, which alone can wait in Pi's queue.
+    steer: bool,
+    /// Whether Pi has answered the command that gave it the message: until then Pi may
+    /// not hold it yet ([`Host::holds_handed`]).
+    given: bool,
 }
 
 impl Attached {
@@ -223,14 +186,11 @@ enum ModelStep {
 
 type StateListener = Arc<dyn Fn(&str) + Send + Sync>;
 
-#[cfg(test)]
-type OfferObserver = Arc<dyn Fn(&str) + Send + Sync>;
-
 pub struct PiHeadHost {
-    db: Arc<SqliteStore>,
     store: Store,
     ledger: SharedLedger,
-    attached: Mutex<BTreeMap<String, Attached>>,
+    /// Shared with the task that gives Pi a delivery ([`Self::hand`]).
+    attached: Arc<Mutex<BTreeMap<String, Attached>>>,
     /// The Pis the module started, by launch token, until each is stopped or gone.
     hosted: Mutex<BTreeMap<String, HostedPi>>,
     signals: Mutex<BTreeMap<String, tokio::sync::watch::Sender<u64>>>,
@@ -241,54 +201,73 @@ pub struct PiHeadHost {
     /// The models the Pi of a head in each folder last listed, by folder: a send's model
     /// is checked against them while that Pi is starting again.
     models: Arc<Mutex<BTreeMap<String, Vec<Value>>>>,
+    /// While set, each delivery waits before it is given to Pi until this gate is closed
+    /// ([`Self::hold_handoffs_for_test`]).
     #[cfg(test)]
-    offer_observer: Mutex<Option<OfferObserver>>,
-    /// While set, the extension's claims of pushed deliveries wait at the module until
-    /// this gate is closed ([`Self::hold_claims_for_test`]).
-    #[cfg(test)]
-    claim_hold: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    handoff_hold: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
-fn sql_error(error: impl std::error::Error + Send + Sync + 'static) -> rusqlite::Error {
-    rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+/// The character in front of a message the module gives Pi that Pi would otherwise take
+/// for one of its own: Pi 1.5.0 runs RPC `prompt` and `steer` text that starts with `/` as
+/// an extension command, a skill or a prompt template, as it does typed text, and no RPC
+/// option turns that off. It is the mark a Claude Code head's host uses for the same
+/// reason (`claude_code::stream::prompt_text`). Pi stores the message with it, and every
+/// reader of Pi's journal takes that one mark off a user message's first text again
+/// ([`unmark_entry`]): the module's reads, and the extension's render of each model
+/// request (`head/mark.ts`). A message that already starts with the mark gets one more,
+/// so taking exactly one off always gives back the text sent.
+pub(crate) const MARK: char = crate::claude_code::stream::prompt_text::MARK;
+
+/// The text to give Pi for `text`: with one [`MARK`] in front when it starts with `/` or
+/// with the mark itself, and as sent otherwise.
+pub(crate) fn to_pi(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.starts_with('/') || text.starts_with(MARK) {
+        std::borrow::Cow::Owned(format!("{MARK}{text}"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
 }
 
-fn pending(state: &Value) -> rusqlite::Result<Vec<Push>> {
-    let pushes: Vec<Push> = state.get("pushes").map_or(Ok(Vec::new()), |value| {
-        serde_json::from_value(value.clone()).map_err(sql_error)
-    })?;
-    // A stop an older build left for the extension: the Pi it was for has stopped since.
-    Ok(pushes
-        .into_iter()
-        .filter(|push| matches!(push, Push::Deliver { .. }))
-        .collect())
+/// Take the one [`MARK`] [`to_pi`] put in front off `entry`, a Pi journal entry: a user
+/// message's first text (its string content, or its first text part) loses a mark at its
+/// start. Every other entry, and every other text, is left as it is. Answers whether the
+/// entry changed.
+pub(crate) fn unmark_entry(entry: &mut Value) -> bool {
+    if entry["type"] != "message" || entry["message"]["role"] != "user" {
+        return false;
+    }
+    let text = match entry["message"].get_mut("content") {
+        Some(Value::String(text)) => text,
+        Some(Value::Array(parts)) => match parts
+            .iter_mut()
+            .find(|part| part["type"] == "text")
+            .and_then(|part| part.get_mut("text"))
+        {
+            Some(Value::String(text)) => text,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    if !text.starts_with(MARK) {
+        return false;
+    }
+    text.replace_range(..MARK.len_utf8(), "");
+    true
 }
 
-/// A receipt read inside the caller's transaction, so a claim decides on the same
-/// snapshot it writes.
-fn receipt_state(
-    tx: &rusqlite::Transaction<'_>,
-    id: &DeliveryId,
-) -> rusqlite::Result<Option<ReceiptState>> {
-    use rusqlite::OptionalExtension;
-    let raw: Option<String> = tx
-        .query_row(
-            "SELECT receipt FROM harness_delivery WHERE id = ?1",
-            [&id.0],
-            |row| row.get(0),
-        )
-        .optional()?;
-    raw.map(|raw| serde_json::from_str::<Receipt>(&raw).map(|receipt| receipt.state))
-        .transpose()
-        .map_err(sql_error)
-}
-
-/// A receipt that moved past acceptance was handed to Pi by an earlier claim; any
-/// other outcome means the message must not reach Pi.
-fn claim_of(state: Option<&ReceiptState>) -> Claim {
-    match state {
-        Some(ReceiptState::HandedToHost | ReceiptState::Landed { .. }) => Claim::Handed,
-        _ => Claim::Withdrawn,
+/// The text of a Pi user message: its content when that is a string, else its text parts
+/// joined. `None` for a message with no text.
+fn user_text(message: &Value) -> Option<String> {
+    match &message["content"] {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(parts) => Some(
+            parts
+                .iter()
+                .filter(|part| part["type"] == "text")
+                .filter_map(|part| part["text"].as_str())
+                .collect(),
+        ),
+        _ => None,
     }
 }
 
@@ -313,38 +292,34 @@ impl PiHeadHost {
     pub fn new(ledger: SharedLedger) -> Result<Self, crate::Error> {
         let db = ledger.lock().unwrap().agent_data_store().clone();
         Ok(Self {
-            store: Store::open(db.clone())?,
-            db,
+            store: Store::open(db)?,
             ledger,
-            attached: Mutex::new(BTreeMap::new()),
+            attached: Arc::default(),
             hosted: Mutex::new(BTreeMap::new()),
             signals: Mutex::new(BTreeMap::new()),
             liveness: std::sync::RwLock::new(None),
             listener: std::sync::RwLock::new(None),
             models: Arc::new(Mutex::new(BTreeMap::new())),
             #[cfg(test)]
-            offer_observer: Mutex::new(None),
-            #[cfg(test)]
-            claim_hold: Mutex::new(None),
+            handoff_hold: Mutex::new(None),
         })
     }
 
-    /// Hold every claim of a pushed delivery that arrives from now on at the module,
-    /// unanswered and unrecorded, until the returned gate is closed: the extension then
-    /// can't hand the delivery to Pi meanwhile.
+    /// Hold every delivery from now on before it is given to Pi, until the returned gate
+    /// is closed.
     #[cfg(test)]
-    pub(crate) fn hold_claims_for_test(&self) -> Arc<tokio::sync::Semaphore> {
+    pub(crate) fn hold_handoffs_for_test(&self) -> Arc<tokio::sync::Semaphore> {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
-        *self.claim_hold.lock().unwrap() = Some(gate.clone());
+        *self.handoff_hold.lock().unwrap() = Some(gate.clone());
         gate
     }
 
-    /// Wait while a test holds claims ([`Self::hold_claims_for_test`]).
+    /// Wait while a test holds handoffs ([`Self::hold_handoffs_for_test`]).
     #[cfg(test)]
-    pub(crate) async fn claim_held_for_test(&self) {
-        let gate = self.claim_hold.lock().unwrap().clone();
+    async fn handoff_held_for_test(&self) {
+        let gate = self.handoff_hold.lock().unwrap().clone();
         if let Some(gate) = gate {
-            // A closed gate lets every claim through.
+            // A closed gate lets every handoff through.
             let _ = gate.acquire().await;
         }
     }
@@ -366,9 +341,8 @@ impl PiHeadHost {
     }
 
     /// Register an attached Pi's session. `reference` is the runner session reference,
-    /// distinct from its host key. Reattaching keeps every push Pi hasn't confirmed yet,
-    /// so the new connection offers it again, and keeps the session's Pi and what was
-    /// handed to it.
+    /// distinct from its host key. Reattaching keeps the session's Pi and what was handed
+    /// to it.
     pub fn attach(
         &self,
         key: &str,
@@ -397,6 +371,8 @@ impl PiHeadHost {
                 cwd: String::new(),
                 rpc: None,
                 handed: BTreeMap::new(),
+                next_order: 0,
+                handing: Arc::default(),
                 stops: Arc::default(),
                 switching: Vec::new(),
                 refused: BTreeMap::new(),
@@ -605,48 +581,36 @@ impl PiHeadHost {
         Ok(())
     }
 
+    /// Wake the extension's watch of session `key`'s row, which changed.
     fn offer(&self, key: &str) {
-        #[cfg(test)]
-        if let Some(observer) = self.offer_observer.lock().unwrap().as_ref() {
-            observer(key);
-        }
         if let Some(signal) = self.signals.lock().unwrap().get(key) {
             signal.send_modify(|value| *value = value.wrapping_add(1));
         }
     }
 
-    /// Put `push` in the session `key`'s watch row, where the extension finds it. A
-    /// delivery goes in only while its receipt is still accepted, read in the transaction
-    /// that writes the row. A claim takes its push out of the row and moves the receipt
-    /// past accepted in one transaction ([`Self::confirm_push`]), while [`Host::deliver`]
-    /// reads the receipt when it accepts the delivery and pushes later, after Pi's model
-    /// switch when one is needed. Two offers of one delivery (a send's own, and the
-    /// runner's once Pi is idle) can both read it as accepted. Without the check here,
-    /// the later push, written after the extension claimed the first, would put the
-    /// claimed delivery back in the row, and an extension that starts again (after a
-    /// restart or a move) would hand Pi that message a second time.
-    fn enqueue(&self, key: &str, push: Push) -> Result<(), crate::Error> {
-        self.db.with_conn_fenced(|tx| {
-            let transport = Tx::detached(tx, key);
-            let (_, mut state) = transport.transport()?;
-            let mut pushes = pending(&state)?;
-            let offered = match &push {
-                Push::Deliver { id, .. } => receipt_state(tx, id)? == Some(ReceiptState::Accepted),
-                Push::Interrupt { .. } => true,
-            };
-            if offered && !pushes.iter().any(|current| current.id() == push.id()) {
-                pushes.push(push);
-            }
-            state["pushes"] = serde_json::to_value(pushes).map_err(sql_error)?;
-            transport.put_transport(&state)?;
-            Ok(())
-        })?;
-        self.offer(key);
-        Ok(())
+    /// Subscribe before reading a snapshot, then combine these commit hints with
+    /// the runner's view/tag notifications when serving the shared watch route.
+    pub fn watch_changes(
+        &self,
+        key: &str,
+        session: &SessionId,
+    ) -> Result<tokio::sync::watch::Receiver<u64>, crate::Error> {
+        let attached = self.attached.lock().unwrap();
+        let current = attached
+            .get(key)
+            .filter(|current| &current.session == session)
+            .ok_or("pi_head_detached")?;
+        Ok(self
+            .signals
+            .lock()
+            .unwrap()
+            .entry(current.reference.clone())
+            .or_insert_with(|| tokio::sync::watch::channel(0).0)
+            .subscribe())
     }
 
-    /// Read the existing watch row. A cursor is not a confirmation: every snapshot
-    /// retains every unconfirmed control, once each, even after reconnect.
+    /// Read the existing watch row: the window state the extension resumes from, and the
+    /// marker the runner asked for.
     pub fn watch_snapshot(
         &self,
         key: &str,
@@ -672,188 +636,205 @@ impl PiHeadHost {
         })
     }
 
-    /// Subscribe before reading a snapshot, then combine these commit hints with
-    /// the runner's view/tag notifications when serving the shared watch route.
-    pub fn watch_changes(
-        &self,
-        key: &str,
-        session: &SessionId,
-    ) -> Result<tokio::sync::watch::Receiver<u64>, crate::Error> {
-        let attached = self.attached.lock().unwrap();
-        let current = attached
-            .get(key)
-            .filter(|current| &current.session == session)
-            .ok_or("pi_head_detached")?;
-        Ok(self
-            .signals
-            .lock()
-            .unwrap()
-            .entry(current.reference.clone())
-            .or_insert_with(|| tokio::sync::watch::channel(0).0)
-            .subscribe())
-    }
-
-    /// Remove a confirmed push and hand its delivery receipt to the host in one
-    /// transaction. Repeated confirmations are no-ops.
+    /// Give `request`'s message to the Pi session `key` runs in, over Pi's RPC pipe, as
+    /// the module posts a prompt to an OpenCode 2 server: a steer with `steer`, which Pi
+    /// takes into the turn it is running at its next step, and any other delivery with
+    /// `prompt`, which starts a turn. Text Pi would take for one of its commands goes with
+    /// [`MARK`] in front ([`to_pi`]).
     ///
-    /// This is the extension's claim before it gives Pi the message, so the answer
-    /// says who won: [`Claim::Handed`] when this or an earlier claim took the push,
-    /// [`Claim::Withdrawn`] when the push left the row first, for example because
-    /// its send was retracted or superseded, or when its delivery already landed (a
-    /// stale push, which leaves the row). Pi must not see a withdrawn message.
-    pub fn confirm_push(
+    /// A steer for a Pi that runs no turn stays accepted: the run it was for ended, and
+    /// the runner takes it back. A run-starting delivery stays accepted while Pi runs a
+    /// turn or holds a message it hasn't stored yet, and any delivery while another is
+    /// still being given to Pi: the runner offers it again when Pi's state changes. The
+    /// receipt moves past acceptance before Pi is asked, so a delivery the runner withdrew
+    /// meanwhile never reaches Pi, and deliveries are given one at a time, so Pi stores
+    /// them in the order they were given ([`Self::land_stored`]).
+    ///
+    /// Pi answers `prompt` only once the run has started, after its extensions' start
+    /// hooks, which ask this module for the run's surface. So the message goes to Pi on a
+    /// task of its own, and the receipt answers at once, handed.
+    async fn hand(
         &self,
         key: &str,
-        session: &SessionId,
-        id: &str,
-    ) -> Result<Claim, crate::Error> {
-        let mut attached = self.attached.lock().unwrap();
-        let Some(current) = attached
-            .get_mut(key)
-            .filter(|current| &current.session == session)
-        else {
-            return Err("pi_head_detached".into());
+        reference: &str,
+        request: &DeliveryRequest,
+        receipt: Receipt,
+    ) -> Result<Receipt, DeliverError> {
+        #[cfg(test)]
+        self.handoff_held_for_test().await;
+        let (rpc, handing) = {
+            let attached = self.attached.lock().unwrap();
+            let current = attached.get(key).ok_or(DeliverError::SessionGone)?;
+            (
+                current.rpc().ok_or(DeliverError::TransportUnavailable)?,
+                current.handing.clone(),
+            )
         };
-        // How many messages Pi had stored before it got this one: a stop that leaves
-        // the count here means this one never left Pi's queue.
-        let stored = current
-            .rpc
-            .as_ref()
-            .map(|(_, rpc)| (rpc.stored(), rpc.aborts()));
-        let ledger = self.ledger.lock().unwrap();
-        let reference = current.reference.clone();
-        // `None`: the push had already left the row before this claim.
-        let mut found: Option<Claim> = None;
-        // How a steer handed now would wait in Pi's queue.
-        let mut queued: Option<Queued> = None;
-        // Whether the push was stale: its delivery had already landed.
-        let mut stale = false;
-        let notification = self.db.with_conn_fenced(|tx| {
-            let transport = Tx::detached(tx, &reference);
-            let (_, mut state) = transport.transport()?;
-            let mut pushes = pending(&state)?;
-            let Some(index) = pushes.iter().position(|push| push.id() == id) else {
-                return Ok(None);
-            };
-            let notification = match pushes.remove(index) {
-                Push::Deliver { id, request } => {
-                    queued =
-                        (request.class == DeliveryClass::Steer).then(|| match request.template {
-                            Some(_) => Queued::Template,
-                            None => Queued::Text(request.text.clone()),
-                        });
-                    // A push still in the row can outlive its receipt's acceptance, for
-                    // example when its hold expired. Only an accepted receipt is handed.
-                    match receipt_state(tx, &id)? {
-                        Some(ReceiptState::Accepted) => {
-                            found = Some(Claim::Handed);
-                            Some(
-                                ledger
-                                    .transition_in_transaction(
-                                        tx,
-                                        &id,
-                                        ReceiptState::HandedToHost,
-                                        crate::now(),
-                                    )
-                                    .map_err(sql_error)?,
-                            )
-                        }
-                        // A landed receipt says Pi stored the message, so a push for it
-                        // still in the row is stale: it was put back after its claim, or
-                        // left by an older build. The receipt is the authority: the push
-                        // leaves the row and Pi never gets the message again.
-                        Some(ReceiptState::Landed { .. }) => {
-                            stale = true;
-                            found = Some(Claim::Withdrawn);
-                            None
-                        }
-                        Some(state) => {
-                            found = Some(claim_of(Some(&state)));
-                            None
-                        }
-                        None => {
-                            found = Some(Claim::Withdrawn);
-                            None
-                        }
-                    }
-                }
-                // `pending` reads deliveries only.
-                Push::Interrupt { .. } => None,
-            };
-            state["pushes"] = serde_json::to_value(pushes).map_err(sql_error)?;
-            transport.put_transport(&state)?;
-            Ok(notification)
-        })?;
-        // A push already gone repeats a claim that won only if its receipt moved past
-        // acceptance; one with no receipt at all was never a delivery Pi may see.
-        let claim = match found {
-            Some(claim) => claim,
-            None => match ledger.record(&DeliveryId(id.into()))? {
-                Some(receipt) => claim_of(Some(&receipt.state)),
-                None => Claim::Withdrawn,
-            },
+        let Ok(handing) = handing.try_lock_owned() else {
+            return Ok(receipt);
         };
-        drop(ledger);
-        if stale {
-            tracing::info!(target: "pi_head", session = %reference, delivery = %id,
-                "a push for a delivery that already landed was still offered; it is withdrawn, not handed to Pi again");
+        let steer = request.class == DeliveryClass::Steer;
+        let ready = match steer {
+            true => rpc.busy() == Some(true),
+            false => self.quiet(key, &rpc),
+        };
+        if !ready {
+            return Ok(receipt);
         }
-        if let (Some((at, aborts)), Some(_)) = (stored, &notification) {
+        let handed = {
+            let mut ledger = self.ledger.lock().unwrap();
+            match ledger.record(&request.delivery_id) {
+                Ok(Some(current)) if current.state == ReceiptState::Accepted => {}
+                Ok(Some(current)) => return Ok(current),
+                _ => return Err(DeliverError::TransportUnavailable),
+            }
+            ledger
+                .transition(
+                    &request.delivery_id,
+                    ReceiptState::HandedToHost,
+                    crate::now(),
+                )
+                .map_err(delivery_error)?
+        };
+        let id = request.delivery_id.0.clone();
+        // What Pi is given, stores and lists from its queue.
+        let text = to_pi(&request.text).into_owned();
+        if let Some(current) = self.attached.lock().unwrap().get_mut(key) {
+            let order = current.next_order;
+            current.next_order += 1;
             current.handed.insert(
-                id.to_owned(),
+                id.clone(),
                 Handed {
-                    at,
-                    aborts,
-                    steer: queued,
+                    at: rpc.stored(),
+                    aborts: rpc.aborts(),
+                    order,
+                    text: text.clone(),
+                    steer,
+                    given: false,
                 },
             );
         }
-        drop(attached);
-        if let Some(notification) = notification {
-            notification.publish();
-        }
-        self.offer(&reference);
-        Ok(claim)
+        let (attached, ledger, listener) = (
+            self.attached.clone(),
+            self.ledger.clone(),
+            self.listener.read().unwrap().clone(),
+        );
+        let (key, reference, delivery) = (
+            key.to_owned(),
+            reference.to_owned(),
+            request.delivery_id.clone(),
+        );
+        tokio::spawn(async move {
+            let _handing = handing;
+            let sent = match steer {
+                true => rpc.steer(&text).await,
+                false => rpc.prompt(&text).await,
+            };
+            let given = |attached: &Mutex<BTreeMap<String, Attached>>| {
+                if let Some(handed) = attached
+                    .lock()
+                    .unwrap()
+                    .get_mut(&key)
+                    .and_then(|current| current.handed.get_mut(&id))
+                {
+                    handed.given = true;
+                }
+            };
+            match sent {
+                Ok(()) => given(&attached),
+                Err(RpcError::Refused(error)) => {
+                    // Pi didn't take the message, so it never lands.
+                    tracing::warn!(target: "pi_head", session = %reference, delivery = %id, %error,
+                        "Pi refused a message the runner sent; it is recorded as not delivered");
+                    if let Some(current) = attached.lock().unwrap().get_mut(&key) {
+                        current.handed.remove(&id);
+                    }
+                    let refused = ledger.lock().unwrap().transition(
+                        &delivery,
+                        ReceiptState::NotSent {
+                            reason: NotSentReason::AdapterRefused {
+                                refusal: DeliverError::NotAdmitted,
+                            },
+                        },
+                        crate::now(),
+                    );
+                    if let Err(error) = refused {
+                        tracing::warn!(target: "pi_head", session = %reference, delivery = %id, %error,
+                            "a message Pi refused could not be recorded as not delivered");
+                    }
+                }
+                // Pi may hold the message: it lands if Pi stores it, and a Pi that is gone
+                // has it recorded with an unknown outcome ([`PiHeadHost::release_pi`]).
+                Err(error) => {
+                    tracing::warn!(target: "pi_head", session = %reference, delivery = %id, %error,
+                        "a message the runner sent got no answer from Pi; it lands if Pi stored it");
+                    given(&attached);
+                }
+            }
+            drop(_handing);
+            // A delivery that waited while this one was given goes out now.
+            if let Some(listener) = listener {
+                listener(&reference);
+            }
+        });
+        Ok(handed)
     }
 
-    /// Record that Pi stored a claimed delivery as entry `entry_id`. The id is bound
-    /// and the receipt lands in one transaction, so the runner's reconciliation finds
-    /// the stored entry the way it finds a host message it named before writing.
-    pub fn land_push(
-        &self,
-        key: &str,
-        session: &SessionId,
-        id: &str,
-        entry_id: &str,
-    ) -> Result<(), crate::Error> {
-        let mut attached = self.attached.lock().unwrap();
-        let current = attached
-            .get_mut(key)
-            .filter(|current| &current.session == session)
-            .ok_or("pi_head_detached")?;
-        let receipt = self
-            .ledger
-            .lock()
-            .unwrap()
-            .record(&DeliveryId(id.into()))?
-            .ok_or("pi_push_unknown")?;
-        if receipt.request.session != *session {
-            return Err("pi_push_unknown".into());
+    /// Pi stored `entries`, entries the module didn't hold before, in Pi's order. Each
+    /// user message among them is the delivery handed to this Pi longest ago and not
+    /// landed yet: only the module gives a hosted Pi messages, one at a time, and Pi
+    /// stores them in the order given. Its receipt lands under the entry's id, which the
+    /// runner then finds as the message it sent. A user message whose text isn't that
+    /// delivery's lands nothing, and is logged. Answers whether any delivery landed.
+    pub fn land_stored(&self, key: &str, session: &SessionId, entries: &[Value]) -> bool {
+        let mut landed = Vec::new();
+        {
+            let mut attached = self.attached.lock().unwrap();
+            let Some(current) = attached
+                .get_mut(key)
+                .filter(|current| &current.session == session)
+            else {
+                return false;
+            };
+            for entry in entries {
+                if entry["type"] != "message" || entry["message"]["role"] != "user" {
+                    continue;
+                }
+                let Some(entry_id) = entry["id"].as_str() else {
+                    continue;
+                };
+                let Some((id, text)) = current
+                    .handed
+                    .iter()
+                    .min_by_key(|(_, handed)| handed.order)
+                    .map(|(id, handed)| (id.clone(), handed.text.clone()))
+                else {
+                    tracing::warn!(target: "pi_head", session = %current.reference, entry = %entry_id,
+                        "Pi stored a user message no delivery was handed for");
+                    continue;
+                };
+                if user_text(&entry["message"]).as_deref() != Some(text.as_str()) {
+                    tracing::warn!(target: "pi_head", session = %current.reference, entry = %entry_id, delivery = %id,
+                        "Pi stored a user message other than the delivery handed to it; nothing lands");
+                    continue;
+                }
+                current.handed.remove(&id);
+                landed.push((id, entry_id.to_owned(), current.reference.clone()));
+            }
         }
-        self.ledger.lock().unwrap().land_named(
-            &DeliveryId(id.into()),
-            HostDeliveryMetadata {
+        let mut ledger = self.ledger.lock().unwrap();
+        for (id, entry_id, reference) in &landed {
+            let metadata = HostDeliveryMetadata {
                 encoding: PI_ENTRY_ENCODING.into(),
-                message_id: MessageId(entry_id.into()),
+                message_id: MessageId(entry_id.clone()),
                 part_id: String::new(),
-            },
-            crate::now(),
-        )?;
-        current.handed.remove(id);
-        let reference = current.reference.clone();
-        drop(attached);
-        self.offer(&reference);
-        Ok(())
+            };
+            if let Err(error) = ledger.land_named(&DeliveryId(id.clone()), metadata, crate::now()) {
+                tracing::warn!(target: "pi_head", session = %reference, delivery = %id, %error,
+                    "a delivery Pi stored could not be recorded as landed");
+            }
+        }
+        !landed.is_empty()
     }
 
     fn detach(&self, key: &str, session: &SessionId) {
@@ -890,7 +871,7 @@ impl PiHeadHost {
 
     /// After a stop: each delivery handed to Pi that Pi never stored was still in its
     /// queue, which the stop cleared, so it is recorded as not delivered. One Pi stored
-    /// stays handed: it lands with the next model step that carries it. `before` holds
+    /// stays handed: it lands once the extension hands over Pi's entry. `before` holds
     /// the deliveries handed when Pi answered the clear, the only ones the queue it
     /// cleared can have held; one handed later, for example to a Pi that had settled
     /// while the answer to `abort` was still on its way, is one Pi runs.
@@ -916,7 +897,7 @@ impl PiHeadHost {
     }
 
     /// Records each of `cleared`, deliveries handed to Pi that a clear removed from Pi's
-    /// queue, as not delivered, and names them to the extension.
+    /// queue, as not delivered.
     fn withdraw_cleared(&self, reference: &str, cleared: &[String]) {
         if cleared.is_empty() {
             return;
@@ -940,22 +921,6 @@ impl PiHeadHost {
             }
         }
         drop(ledger);
-        // The extension still holds each one as handed and not yet stored, and hands Pi
-        // nothing more until it is stored, so the watch row names the cleared ones.
-        let named = self.store.write(reference, |tx| {
-            let (_, mut state) = tx.transport()?;
-            let mut named: Vec<Value> = state[CLEARED].as_array().cloned().unwrap_or_default();
-            named.extend(cleared.iter().map(|id| json!(id)));
-            let excess = named.len().saturating_sub(CLEARED_KEPT);
-            named.drain(..excess);
-            state[CLEARED] = Value::Array(named);
-            tx.put_transport(&state)?;
-            Ok(())
-        });
-        if let Err(error) = named {
-            tracing::warn!(target: "pi_head", session = %reference, %error, "the deliveries a stop cleared could not be named to the extension");
-        }
-        self.offer(reference);
         self.state_changed(reference);
     }
 
@@ -974,8 +939,7 @@ impl PiHeadHost {
     /// Pi ended a turn aborted, an abort the module may not have made: the extension
     /// aborts a turn whose model step it refuses. Pi keeps its queue through an abort, so
     /// a steer handed for that turn and still queued would run only with some later run,
-    /// and the extension hands Pi nothing more while it waits for that steer to be stored.
-    /// So the queue is looked at ([`Self::clear_after_abort`]), once for each aborted
+    /// and no run starts while that steer waits to be stored. So the queue is looked at ([`Self::clear_after_abort`]), once for each aborted
     /// turn: a stop the module made does it itself.
     async fn after_abort(&self, key: &str, rpc: &Arc<PiRpc>) {
         let Some(stops) = self.stops_of(key, rpc) else {
@@ -992,18 +956,15 @@ impl PiHeadHost {
 
     /// After Pi's `aborts`th aborted turn: clears Pi's queue when a steer handed for that
     /// turn may still wait in it, and records each one the clear removed as not
-    /// delivered, naming it to the extension.
+    /// delivered.
     ///
     /// Only a steer Pi never stored can wait in Pi's queue, and only one handed before
     /// that aborted turn was seen: one handed later went to an idle Pi, which runs or
-    /// stores it at once. A user steer must be among the texts Pi lists as removed: one
-    /// Pi doesn't list hadn't reached the queue yet (its input hooks were still running),
-    /// and it starts a run of its own. A template steer Pi queues as its own message,
-    /// which it never lists; one it gets while idle it stores at once, so one Pi never
-    /// stored was in the queue.
+    /// stores it at once. A steer must be among the texts Pi lists as removed: one Pi
+    /// doesn't list wasn't in the queue.
     async fn clear_after_abort(&self, key: &str, rpc: &Arc<PiRpc>, aborts: u64) {
         let waiting = |handed: &Handed, stored: u64| {
-            handed.steer.is_some() && handed.at == stored && handed.aborts < aborts
+            handed.steer && handed.at == stored && handed.aborts < aborts
         };
         let candidates = self.stops_of(key, rpc).is_some()
             && self
@@ -1041,21 +1002,18 @@ impl PiHeadHost {
                 .handed
                 .iter()
                 .filter(|(_, handed)| waiting(handed, stored))
-                .filter(|(_, handed)| match (&handed.steer, &mut listed) {
-                    (Some(Queued::Template), _) => true,
+                .filter(|(_, handed)| match &mut listed {
                     // Pi's answer was too long to read: it listed a long message, and
-                    // the steer waiting is the one the extension handed.
-                    (Some(Queued::Text(_)), None) => true,
-                    (Some(Queued::Text(text)), Some(listed)) => {
-                        match listed.iter().position(|removed| removed == text) {
-                            Some(index) => {
-                                listed.remove(index);
-                                true
-                            }
-                            None => false,
+                    // the steer waiting is the one the module handed.
+                    None => true,
+                    Some(listed) => match listed.iter().position(|removed| *removed == handed.text)
+                    {
+                        Some(index) => {
+                            listed.remove(index);
+                            true
                         }
-                    }
-                    (None, _) => false,
+                        None => false,
+                    },
                 })
                 .map(|(id, _)| id.clone())
                 .collect();
@@ -1070,44 +1028,32 @@ impl PiHeadHost {
         self.withdraw_cleared(&reference, &cleared);
     }
 
-    /// Whether Pi can take another model now: idle, with no delivery waiting for the
-    /// extension and none handed to Pi and not stored yet. Pi switches the model of a
-    /// turn already running, so a switch at any other time would change a turn that
-    /// isn't this delivery's.
-    fn quiet(&self, key: &str, reference: &str, rpc: &PiRpc) -> Result<bool, DeliverError> {
-        if rpc.busy() != Some(false) {
-            return Ok(false);
-        }
+    /// Whether Pi can take another model now: idle, with no delivery handed to it and not
+    /// stored yet ([`Self::unstored`]). Pi switches the model of a turn already running,
+    /// so a switch at any other time would change a turn that isn't this delivery's.
+    fn quiet(&self, key: &str, rpc: &PiRpc) -> bool {
+        rpc.busy() == Some(false) && !self.unstored(key, rpc)
+    }
+
+    /// Whether Pi may still hold a message session `key` was given and hasn't stored yet:
+    /// one handed since Pi last stored a message. A delivery whose receipt has left
+    /// `handed_to_host` since (the runner took it back, or recorded it as not delivered)
+    /// can no longer land, so it is forgotten here and holds nothing up.
+    fn unstored(&self, key: &str, rpc: &PiRpc) -> bool {
         let stored = rpc.stored();
-        if self
-            .attached
-            .lock()
-            .unwrap()
-            .get(key)
-            .is_some_and(|current| current.handed.values().any(|handed| handed.at == stored))
-        {
-            return Ok(false);
-        }
-        let waiting = self
-            .store
-            .snapshot(reference, |tx| {
-                let (_, state) = tx.transport()?;
-                pending(&state)
-            })
-            .map_err(|_| DeliverError::TransportUnavailable)?;
-        // Only a push whose delivery can still reach Pi waits ahead of the switch. A push
-        // whose receipt left acceptance (a steer whose run ended, a hold that expired) stays
-        // in the row until something claims it, and the extension never claims a steer
-        // while Pi is idle: counting it here held every later run's switch for good.
+        let mut attached = self.attached.lock().unwrap();
+        let Some(current) = attached.get_mut(key) else {
+            return false;
+        };
         let ledger = self.ledger.lock().unwrap();
-        let deliverable = waiting.iter().any(|push| {
+        current.handed.retain(|id, _| {
             ledger
-                .record(&DeliveryId(push.id().to_owned()))
+                .record(&DeliveryId(id.clone()))
                 .ok()
                 .flatten()
-                .is_some_and(|receipt| receipt.state == ReceiptState::Accepted)
+                .is_none_or(|receipt| receipt.state == ReceiptState::HandedToHost)
         });
-        Ok(!deliverable)
+        current.handed.values().any(|handed| handed.at == stored)
     }
 
     /// Before a run-starting delivery goes out, have Pi run the model its run was
@@ -1169,7 +1115,7 @@ impl PiHeadHost {
                 );
                 return self.refuse_model(key, reference, request, error);
             }
-            if !self.quiet(key, reference, &rpc)? {
+            if !self.quiet(key, &rpc) {
                 return Ok(ModelStep::Wait);
             }
             let applied = match level {
@@ -1346,15 +1292,26 @@ impl Host for PiHeadHost {
     }
 
     /// Pi assigns an entry's id only when it appends it, so a steer can't have its ids
-    /// reserved: it goes to the extension as a push, like any delivery.
+    /// reserved: it goes to Pi like any delivery, and lands once Pi stored it.
     fn steer_handoff(&self) -> crate::runner::host::SteerHandoff {
         crate::runner::host::SteerHandoff::Delivered
     }
 
-    /// The extension reports a landing once the model step that carried the entry is
-    /// under way (`step.included_through_mid`), never on the write alone.
+    /// Pi stores a steer only when it takes the steer into its turn, just before the
+    /// model request that carries it, so a steer that landed is on its way to the model.
     fn landing_proves_step(&self) -> bool {
         true
+    }
+
+    /// A delivery is given to Pi on a task of its own after its receipt moved past
+    /// acceptance; Pi holds it once it answered that command.
+    fn holds_handed(&self, key: &str, delivery: &str) -> bool {
+        self.attached
+            .lock()
+            .unwrap()
+            .get(key)
+            .and_then(|current| current.handed.get(delivery))
+            .is_none_or(|handed| handed.given)
     }
 
     /// Pi isn't restarted for a plan change: the extension can register tools, choose
@@ -1381,8 +1338,7 @@ impl Host for PiHeadHost {
 
     /// A delivery that starts a run names the model the run was started under, and Pi
     /// is switched to it first ([`Self::run_model`]); a steer joins the running turn
-    /// on its model. Only then does the delivery go to the extension, which hands it to
-    /// Pi.
+    /// on its model. Only then is the message given to Pi ([`Self::hand`]).
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
         let (reference, _) = self
             .bound(key, &request.session)
@@ -1404,15 +1360,7 @@ impl Host for PiHeadHost {
                 ModelStep::Refused(receipt) => return Ok(*receipt),
             }
         }
-        self.enqueue(
-            &reference,
-            Push::Deliver {
-                id: request.delivery_id.clone(),
-                request: Box::new(request),
-            },
-        )
-        .map_err(|_| DeliverError::TransportUnavailable)?;
-        Ok(receipt)
+        self.hand(key, &reference, &request, receipt).await
     }
 
     /// Stop Pi's turn over RPC: `clear_queue`, so Pi doesn't run what was queued once

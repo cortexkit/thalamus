@@ -36,15 +36,14 @@ test("a_typed_message_takes_the_hooks_text_before_pi_stores_it", async () => {
   assert.deepEqual(result, { action: "transform", text: "HOOKED: hello" });
   assert.deepEqual(r.requests[0].payload.blocks, ["hello"]);
   assert.ok(r.requests[0].deadline > r.requests[0].payload.deadline_ms, "the exchange outlasts the hooks");
-  // An RPC client driving Pi is a person too.
-  assert.deepEqual(await r.input({ text: "via rpc", source: "rpc" }), { action: "transform", text: "HOOKED: via rpc" });
 });
 
-test("an_extensions_message_and_an_unattached_session_skip_the_hooks", async () => {
+test("the_modules_messages_an_extensions_and_an_unattached_session_skip_the_hooks", async () => {
   const r = rig(() => assert.fail("the hooks ran"));
-  // The runner's own deliveries reach Pi through sendUserMessage, source "extension":
+  // The module, the only client of a head's RPC pipe, gives Pi the runner's deliveries:
   // they passed the hooks when the runner wrote them.
-  assert.equal(await r.input({ text: "delivered", source: "extension" }), undefined);
+  assert.equal(await r.input({ text: "delivered", source: "rpc" }), undefined);
+  assert.equal(await r.input({ text: "another extension's", source: "extension" }), undefined);
   assert.equal(await r.input({ text: "elsewhere", source: "interactive" }, "other"), undefined);
   assert.equal(r.requests.length, 0);
 });

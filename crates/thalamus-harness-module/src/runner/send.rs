@@ -675,13 +675,13 @@ impl Runner {
     /// Ask the waiting calls of the host's session `host_session` to hand back for the
     /// steer `send_id`, once the steer can reach the model request that follows their
     /// interim results. On OpenCode 2 it can at once: the prompt is in the server's inbox
-    /// before the send is answered. Pi queues a steer only once the extension has claimed
-    /// its push, which moves its receipt past `accepted`, the module's own record of the
-    /// handoff. A call handed back sooner can end on its interim result before then, and
-    /// Pi's next request goes out without the person's message. So on Pi the asks wait
-    /// for the claim, on a task of their own, at most the five seconds a provider has to
-    /// answer a yield. Past that they go out anyway: a yield that finds the steer one step
-    /// late beats a call that is never handed back.
+    /// before the send is answered. Pi queues a steer only once the module has handed it
+    /// (its receipt past `accepted`) and Pi has answered the command that gave it
+    /// ([`Host::holds_handed`]). A call handed back sooner can end on its interim result
+    /// before then, and Pi's next request goes out without the person's message. So on Pi
+    /// the asks wait for Pi to hold the steer, on a task of their own, at most the five
+    /// seconds a provider has to answer a yield. Past that they go out anyway: a yield
+    /// that finds the steer one step late beats a call that is never handed back.
     fn hand_back_once_the_steer_can_reach(
         &self,
         binding: &Binding,
@@ -701,6 +701,15 @@ impl Runner {
             .ok()
             .flatten()
             .map(|send| DeliveryId(send.delivery_id));
+        let host = self
+            .session(session_ref)
+            .ok()
+            .flatten()
+            .and_then(|session| {
+                self.host_for(&session)
+                    .ok()
+                    .map(|host| (host.clone(), session.key.clone()))
+            });
         let receipts = self.receipts.clone();
         let session_ref = session_ref.to_owned();
         let send_id = send_id.to_owned();
@@ -711,12 +720,16 @@ impl Runner {
             let deadline = tokio::time::Instant::now() + budget;
             loop {
                 let unclaimed = match &delivery {
-                    Some(id) => matches!(
-                        receipts
-                            .record(id)
-                            .map(|receipt| receipt.map(|receipt| receipt.state)),
-                        Ok(None) | Ok(Some(ReceiptState::Accepted))
-                    ),
+                    Some(id) => {
+                        matches!(
+                            receipts
+                                .record(id)
+                                .map(|receipt| receipt.map(|receipt| receipt.state)),
+                            Ok(None) | Ok(Some(ReceiptState::Accepted))
+                        ) || host
+                            .as_ref()
+                            .is_some_and(|(host, key)| !host.holds_handed(key, &id.0))
+                    }
                     // The send can't be read: nothing to wait for.
                     None => false,
                 };

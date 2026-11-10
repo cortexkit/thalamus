@@ -102,29 +102,15 @@ export type OpenBody = {
   launch: string;
 };
 
-// One delivery the module offers Pi in a window state (`pushes`): a send to deliver as a
-// steer during a run, or as the next run's prompt.
-export type DeliveryRequest = {
-  delivery_id: string;
-  class: "steer" | "queue";
-  text: string;
-  // A send rendered from a plan template, stored as Pi's extension message of that type.
-  template?: string;
-};
-export type Push = { id: string; kind: string; request?: DeliveryRequest };
-
-// The window state the module answers an open with and pushes on each watch: the
-// window's lineage and acknowledged position, its ordinals, the deliveries on offer,
-// and the marker the module waits for. An open's answer also carries the plan's surface.
+// The window state the module answers an open with and on each watch: the window's
+// lineage and acknowledged position, its ordinals, and the marker the module waits for.
+// An open's answer also carries the plan's surface.
 export type WindowState = Partial<QueueReply> & {
   lineage?: string;
   seq?: number;
   acked?: Cursor | null;
   bounds?: Record<string, number>;
   ordinals?: OrdinalRange[];
-  pushes?: Push[];
-  // Deliveries a stop cleared from Pi's queue: handed, and never stored.
-  cleared?: string[];
   // The compaction marker the module waits for Pi to write, or null for none.
   marker?: string | null;
   refusal?: { reason?: string } | null;
@@ -214,11 +200,6 @@ export type MarkerAnswer = {
   summary?: string;
   checkpoint?: { checkpoint: number; through: string; session: string };
 };
-
-// POST /pi/push/claim: whether this claim or a withdrawal won a pushed delivery.
-export type ClaimAnswer = { claim?: "handed" | "withdrawn" | string };
-// POST /pi/push/landed: the entry Pi stored a claimed delivery as.
-export type LandedBody = { id: string; entry_id: string; step?: { included_through_mid: string | null } };
 
 // POST /pi/routing (`Runner::route_account`): an auth plugin's account question or
 // report, relayed under the head's session scope.
