@@ -151,6 +151,7 @@ fn facts(fills: StepFills) -> Facts {
         context_window: 1_000_000,
         output_reserve: 32_000,
         surface: None,
+        notes_tokens: None,
         fills,
         detects_cache_expiry: false,
         child_harness: None,

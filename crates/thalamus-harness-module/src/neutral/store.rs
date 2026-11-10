@@ -189,6 +189,10 @@ pub struct SetupState {
     /// stored before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub signed_floor: bool,
+    /// Whether the provider declared `compaction-notes-tokens/v1` at its latest
+    /// Setup. False keeps the persistent notes in the notice's system count.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notes_tokens: bool,
 }
 
 pub struct CompactionStore(Arc<SqliteStore>);

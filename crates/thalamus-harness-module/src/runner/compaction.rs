@@ -160,6 +160,7 @@ impl Runner {
             context_window,
             output_reserve,
             surface: None,
+            notes_tokens: None,
             fills: Default::default(),
             detects_cache_expiry,
             child_harness: child_harness(&session.harness).map(str::to_owned),
@@ -892,6 +893,26 @@ impl Runner {
         let compaction = self
             .compaction()
             .expect("checked by implements_compaction_for");
+        let plan = compaction
+            .sessions
+            .next_plan(session_ref, &facts, &entries, window.as_ref())
+            .await
+            .map_err(unavailable)?;
+        let preview = self.peek_plan_note_preview(session_ref);
+        let notes = notes::Notes::read(
+            self,
+            session_ref,
+            &session,
+            &entries,
+            preview.as_ref(),
+            &facts.model.model,
+            false,
+        )?;
+        facts.notes_tokens = self
+            .plan_note_count_known(session_ref, &session.change, preview.as_ref())
+            .then(|| {
+                u64::try_from(notes.size(&entries, &plan).persistent_bytes / 4).unwrap_or(u64::MAX)
+            });
         // The host's own compaction marker for the applied view's cut: recorded once it's
         // in the transcript and finished, so this notice reports it, and asked for when
         // due.

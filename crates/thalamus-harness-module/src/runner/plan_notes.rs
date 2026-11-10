@@ -202,15 +202,35 @@ pub(crate) struct ListedNote {
 /// its preview once; later requests use the delivered, listed note. After a restart
 /// a missing preview is normal and never prevents a request. A run cancelled before
 /// stepping can leave one inert entry per session, replaced at its next run start.
+/// A run whose form produces no note still records a known zero until its first step.
 #[derive(Default)]
-pub(crate) struct Previews(std::sync::Mutex<std::collections::HashMap<String, PlanNote>>);
+pub(crate) struct Previews(std::sync::Mutex<std::collections::HashMap<String, Preview>>);
+
+struct Preview {
+    run_id: String,
+    generation: Option<u64>,
+    note: Option<PlanNote>,
+}
 
 impl Previews {
-    fn record(&self, session: &str, note: Option<PlanNote>) {
+    fn record(
+        &self,
+        session: &str,
+        run: Option<&str>,
+        generation: Option<u64>,
+        note: Option<PlanNote>,
+    ) {
         let mut previews = self.0.lock().expect("plan-note previews");
         previews.remove(session);
-        if let Some(note) = note {
-            previews.insert(session.to_owned(), note);
+        if let Some(run_id) = run {
+            previews.insert(
+                session.to_owned(),
+                Preview {
+                    run_id: run_id.to_owned(),
+                    generation,
+                    note,
+                },
+            );
         }
     }
 
@@ -219,7 +239,27 @@ impl Previews {
             .lock()
             .expect("plan-note previews")
             .remove(session)
-            .filter(|note| Some(note.run_id.as_str()) == run)
+            .filter(|preview| Some(preview.run_id.as_str()) == run)
+            .and_then(|preview| preview.note)
+    }
+
+    fn peek(&self, session: &str, run: Option<&str>) -> Option<PlanNote> {
+        self.0
+            .lock()
+            .expect("plan-note previews")
+            .get(session)
+            .filter(|preview| Some(preview.run_id.as_str()) == run)
+            .and_then(|preview| preview.note.clone())
+    }
+
+    fn knows(&self, session: &str, run: Option<&str>, generation: Option<u64>) -> bool {
+        self.0
+            .lock()
+            .expect("plan-note previews")
+            .get(session)
+            .is_some_and(|preview| {
+                Some(preview.run_id.as_str()) == run && preview.generation == generation
+            })
     }
 }
 
@@ -362,12 +402,44 @@ pub(crate) fn listed(change: &ChangeState) -> Vec<ListedNote> {
 
 impl Runner {
     pub(super) fn take_plan_note_preview(&self, session_ref: &str) -> Option<PlanNote> {
+        self.plan_note_preview(session_ref, true)
+    }
+
+    pub(super) fn peek_plan_note_preview(&self, session_ref: &str) -> Option<PlanNote> {
+        self.plan_note_preview(session_ref, false)
+    }
+
+    /// Before the host reports the first request's route and note form, an eligible
+    /// pending note has an unknown size, not zero. A recorded no-note preview is a
+    /// known zero; requests after the run's first one use only the listed notes.
+    pub(super) fn plan_note_count_known(
+        &self,
+        session_ref: &str,
+        change: &ChangeState,
+        preview: Option<&PlanNote>,
+    ) -> bool {
         let run = self.active_run(session_ref);
-        let preview = self
-            .compaction()?
-            .sessions
-            .plan_note_previews
-            .take(session_ref, run.as_ref().map(|run| run.run_id.as_str()))?;
+        preview.is_some()
+            || self.compaction().is_some_and(|compaction| {
+                compaction.sessions.plan_note_previews.knows(
+                    session_ref,
+                    run.as_ref().map(|run| run.run_id.as_str()),
+                    change.pending.as_ref().map(|pending| pending.generation),
+                )
+            })
+            || self.pending_note_texts(session_ref, change).is_empty()
+    }
+
+    fn plan_note_preview(&self, session_ref: &str, consume: bool) -> Option<PlanNote> {
+        let run = self.active_run(session_ref);
+        let compaction = self.compaction()?;
+        let previews = &compaction.sessions.plan_note_previews;
+        let run_id = run.as_ref().map(|run| run.run_id.as_str());
+        let preview = if consume {
+            previews.take(session_ref, run_id)
+        } else {
+            previews.peek(session_ref, run_id)
+        }?;
         let session = self.session(session_ref).ok().flatten()?;
         self.plan_note_candidate(
             session_ref,
@@ -484,10 +556,20 @@ impl Runner {
                     .ok()
                     .flatten()
             });
-            compaction
-                .sessions
-                .plan_note_previews
-                .record(session_ref, note);
+            let run = session
+                .compaction
+                .as_ref()
+                .and_then(|_| self.active_run(session_ref));
+            compaction.sessions.plan_note_previews.record(
+                session_ref,
+                run.as_ref().map(|run| run.run_id.as_str()),
+                session
+                    .change
+                    .pending
+                    .as_ref()
+                    .map(|pending| pending.generation),
+                note,
+            );
         }
         Ok(())
     }
@@ -609,7 +691,7 @@ impl Runner {
             compaction
                 .sessions
                 .plan_note_previews
-                .record(session_ref, None);
+                .record(session_ref, None, None, None);
         }
         let note = match note {
             Ok(Some(note)) => note,
@@ -650,8 +732,33 @@ impl Runner {
         route: Option<&str>,
         form: Option<&str>,
     ) -> Result<Option<PlanNote>, String> {
-        let Some(pending) = change.pending.as_ref() else {
+        let texts = self.pending_note_texts(session_ref, change);
+        let (Some(form), false) = (form, texts.is_empty()) else {
             return Ok(None);
+        };
+        let Some(run) = self.active_run(session_ref) else {
+            return Ok(None);
+        };
+        let after = run.start_message.ok_or_else(|| run.run_id.clone())?;
+        Ok(Some(PlanNote {
+            generation: change
+                .pending
+                .as_ref()
+                .expect("note text requires a pending change")
+                .generation,
+            run_id: run.run_id,
+            after,
+            texts,
+            form: form.to_owned(),
+            route: route.unwrap_or_default().to_owned(),
+            at_ms: self.now(),
+            lost_at_ms: None,
+        }))
+    }
+
+    fn pending_note_texts(&self, session_ref: &str, change: &ChangeState) -> Vec<String> {
+        let Some(pending) = change.pending.as_ref() else {
+            return Vec::new();
         };
         if pending.policy != NOTES_UNTIL_REBUILD
             || change.flush_requested
@@ -663,26 +770,9 @@ impl Runner {
                 .iter()
                 .any(|note| note.generation == pending.generation && note.lost_at_ms.is_none())
         {
-            return Ok(None);
+            return Vec::new();
         }
-        let texts = note_texts(pending);
-        let (Some(form), false) = (form, texts.is_empty()) else {
-            return Ok(None);
-        };
-        let Some(run) = self.active_run(session_ref) else {
-            return Ok(None);
-        };
-        let after = run.start_message.ok_or_else(|| run.run_id.clone())?;
-        Ok(Some(PlanNote {
-            generation: pending.generation,
-            run_id: run.run_id,
-            after,
-            texts,
-            form: form.to_owned(),
-            route: route.unwrap_or_default().to_owned(),
-            at_ms: self.now(),
-            lost_at_ms: None,
-        }))
+        note_texts(pending)
     }
 
     /// Puts the notes a model request lists in its answer, `plan_notes`: none on a
@@ -797,14 +887,22 @@ mod preview_tests {
             at_ms: 1,
             lost_at_ms: None,
         };
-        previews.record("one", Some(note("old")));
-        previews.record("two", Some(note("other")));
+        previews.record("one", Some("old"), Some(2), Some(note("old")));
+        previews.record("two", Some("other"), Some(2), Some(note("other")));
         assert!(previews.take("one", Some("new")).is_none());
         assert!(previews.take("one", Some("old")).is_none());
+        assert_eq!(previews.peek("two", Some("other")), Some(note("other")));
+        assert_eq!(previews.peek("two", Some("other")), Some(note("other")));
         assert_eq!(previews.take("two", Some("other")), Some(note("other")));
         assert!(previews.take("two", Some("other")).is_none());
-        previews.record("one", Some(note("old")));
-        previews.record("one", Some(note("new")));
+        previews.record("one", Some("old"), Some(2), Some(note("old")));
+        previews.record("one", Some("new"), Some(2), Some(note("new")));
         assert_eq!(previews.take("one", Some("new")), Some(note("new")));
+        previews.record("one", Some("no-note"), Some(2), None);
+        assert!(previews.knows("one", Some("no-note"), Some(2)));
+        assert!(!previews.knows("one", Some("no-note"), Some(3)));
+        assert!(previews.peek("one", Some("no-note")).is_none());
+        assert!(previews.take("one", Some("no-note")).is_none());
+        assert!(!previews.knows("one", Some("no-note"), Some(2)));
     }
 }

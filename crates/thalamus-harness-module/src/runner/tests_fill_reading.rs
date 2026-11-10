@@ -333,6 +333,19 @@ async fn a_new_plan_note_is_measured_once_from_its_first_request() {
         .run_start_reconcile(&noted.key, route, Some(forms::SYSTEM), RunStart::Runner)
         .await
         .unwrap();
+    for rig in [&plain, &noted] {
+        rig.runner.compaction_notify(&rig.key).await.unwrap();
+    }
+    assert_eq!(
+        newest(&noted, "compaction.notice")["conditions"]["system_tokens"]["count"]
+            .as_u64()
+            .unwrap(),
+        newest(&plain, "compaction.notice")["conditions"]["system_tokens"]["count"]
+            .as_u64()
+            .unwrap()
+            + 32,
+        "legacy providers receive the pending note in the system count"
+    );
     let without = plain.step(&system, &tools).await;
     let with = noted.step(&system, &tools).await;
     assert_eq!(
@@ -429,6 +442,52 @@ async fn a_new_plan_note_is_measured_once_from_its_first_request() {
         newest(&noted, "compaction.ride")["request_tokens"],
         newest(&plain, "compaction.ride")["request_tokens"],
         "the note leaves the measured anchor on the first request without it"
+    );
+}
+
+#[tokio::test]
+async fn a_pending_notes_count_is_unknown_until_its_request_form_is_known() {
+    use super::plan_notes::{forms, RunStart};
+    let mut rig = Rig::new(Shape::Opencode2, Shape::Opencode2.turns(0, 1, 1, 1_000)).await;
+    let (system, tools) = surface();
+    rig.step(&system, &tools).await;
+    rig.mc.unrecorded.store(false, Ordering::Relaxed);
+    rig.runner.compaction_notify(&rig.key).await.unwrap();
+    let initial = newest(&rig, "compaction.notice")["conditions"].clone();
+    let system_count = initial["system_tokens"]["count"].as_u64().unwrap();
+    pending_note(&rig, &"é".repeat(64));
+    rig.runner.compaction_notify(&rig.key).await.unwrap();
+    let unknown = newest(&rig, "compaction.notice")["conditions"].clone();
+    assert!(unknown.get("notes_tokens").is_none());
+    assert!(
+        unknown.get("system_tokens").is_none(),
+        "the legacy combined count is unknown"
+    );
+    assert_eq!(unknown["tools_tokens"], initial["tools_tokens"]);
+    rig.runner
+        .run_start_reconcile(
+            &rig.key,
+            Some("anthropic/claude-opus-5"),
+            Some(forms::SYSTEM),
+            RunStart::Runner,
+        )
+        .await
+        .unwrap();
+    rig.runner.compaction_notify(&rig.key).await.unwrap();
+    assert_eq!(
+        newest(&rig, "compaction.notice")["conditions"]["system_tokens"]["count"],
+        system_count + 32
+    );
+    rig.rewrite(|session| {
+        let pending = session.change.pending.as_mut().unwrap();
+        pending.system_changed = false;
+        pending.system_note = None;
+    });
+    rig.runner.compaction_notify(&rig.key).await.unwrap();
+    assert_eq!(
+        newest(&rig, "compaction.notice")["conditions"]["system_tokens"]["count"],
+        system_count,
+        "a change that produces no note has a known zero count"
     );
 }
 
@@ -550,6 +609,15 @@ async fn turn_notes_are_sized_once_and_clear_at_the_next_user_message() {
                 entries_page(&live).await,
                 page,
                 "sizing never edits the entries page"
+            );
+            for rig in [&live, &cleared] {
+                rig.mc.unrecorded.store(false, Ordering::Relaxed);
+                rig.runner.compaction_notify(&rig.key).await.unwrap();
+            }
+            assert_eq!(
+                newest(&live, "compaction.notice")["conditions"]["system_tokens"],
+                newest(&cleared, "compaction.notice")["conditions"]["system_tokens"],
+                "cleared turn reminders are outside persistent notice counts"
             );
             for (rig, measured) in [(&live, FILL + 48), (&cleared, FILL)] {
                 rig.mc.unrecorded.store(false, Ordering::Relaxed);
