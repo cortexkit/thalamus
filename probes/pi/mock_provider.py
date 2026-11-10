@@ -13,6 +13,8 @@ sent, and answers from markers in the newest user text:
   finish. A release that comes before the reply reaches its hold is kept for it.
 - `TOOL_TURN`: while the newest message is that user text, the answer is a `bash` tool call
   (`printf PROBE_TOOL`); once a tool result follows it the answer is plain text `PROBE_DONE`.
+- `EDIT_TURN`: while the newest message is that user text, the answer is an `edit` tool
+  call on `notes.txt`; once a tool result follows it the answer is plain text `PROBE_DONE`.
 - `GATE_DENY`: as `TOOL_TURN`, but the command prints `PROBE_GATE`, which the probe
   extension blocks.
 - `LONG_TOOL`: as `TOOL_TURN`, but the command sleeps for about 42 seconds first.
@@ -128,6 +130,12 @@ class Mock(BaseHTTPRequestHandler):
             delta = {"role": "assistant", "content": None, "tool_calls": [{
                 "index": 0, "id": "call_probe_%d" % len(Mock.requests), "type": "function",
                 "function": {"name": "bash", "arguments": json.dumps(arguments)}}]}
+            finish = "tool_calls"
+        if "EDIT_TURN" in newest_user and messages and messages[-1].get("role") == "user":
+            arguments = {"path": "notes.txt", "oldText": "draft", "newText": "final"}
+            delta = {"role": "assistant", "content": None, "tool_calls": [{
+                "index": 0, "id": "call_edit_%d" % len(Mock.requests), "type": "function",
+                "function": {"name": "edit", "arguments": json.dumps(arguments)}}]}
             finish = "tool_calls"
         # `SLOW_TURN` answers like a real model: after a pause, its text in two pieces
         # with a gap, so the host's lifecycle and live text spread over the turn.

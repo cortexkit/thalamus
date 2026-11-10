@@ -47,6 +47,8 @@ struct Inner {
     /// Refusals to answer, in order, for the next calls of their method.
     refusals: VecDeque<(String, String, Value)>,
     stalled: HashSet<String>,
+    /// Calls waiting on a stalled method now.
+    held: usize,
     /// Every call, by method.
     calls: Vec<String>,
     /// Upload every admit to the cloud at once.
@@ -137,6 +139,11 @@ impl StandInDoor {
 
     pub fn release(&self, method: &str) {
         self.lock().stalled.remove(method);
+    }
+
+    /// How many calls are waiting on a stalled method now.
+    pub fn held(&self) -> usize {
+        self.lock().held
     }
 
     /// How many times `method` was called.
@@ -296,11 +303,19 @@ fn refusal(code: &str, detail: Value) -> DoorError {
 #[async_trait::async_trait]
 impl Transport for StandInDoor {
     async fn call(&self, method: &str, params: Value) -> Result<Value, DoorError> {
-        loop {
-            if !self.lock().stalled.contains(method) {
-                break;
+        if self.lock().stalled.contains(method) {
+            /// Counts the call as held until it goes on or its caller drops it.
+            struct Holding<'a>(&'a StandInDoor);
+            impl Drop for Holding<'_> {
+                fn drop(&mut self) {
+                    self.0.lock().held -= 1;
+                }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            self.lock().held += 1;
+            let _holding = Holding(self);
+            while self.lock().stalled.contains(method) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
         }
         self.execute(method, &params)
     }

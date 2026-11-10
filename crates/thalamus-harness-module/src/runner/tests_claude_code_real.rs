@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use subc_protocol::BindIdentity;
 
+mod agent_streams;
 mod compaction;
 mod compaction_live;
 mod groups;

@@ -152,6 +152,15 @@ LOCAL_HOST_BINARY = {
     # tools, and reads them back.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_runs_a_turn_and_stores_it",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_sessions_each_get_their_own_plan_tools",
+    # Agent streams on each real host (OpenCode 2 in THALAMUS_OPENCODE2_BIN, Pi in PI_BIN,
+    # Claude Code in THALAMUS_CLAUDE_CODE_BIN, each with python3): a head streamed to a
+    # stand-in session door through turns with a tool call and an edit, its harness data
+    # deleted and rebuilt from the stream, and its next model request byte for byte the
+    # one sent before; and an OpenCode 2 turn that completes while the door answers nothing.
+    "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_session_is_rebuilt_exactly_from_its_stream",
+    "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_a_turn_never_waits_on_a_stalled_stream",
+    "thalamus-harness-module pi_head::open::tests::agent_streams::real_pi_session_file_is_rebuilt_exactly_from_its_stream",
+    "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_session_file_is_rebuilt_exactly_from_its_stream",
     # A plan offering apply_patch and write but no edit, as the AFT tool provider's catalog
     # does for GPT models, is admitted on a GPT model id, and its apply_patch call runs in
     # the module with no permission prompt and its result reaching the model.

@@ -22,6 +22,8 @@ pub(crate) mod producer;
 pub(crate) mod records;
 pub mod refusals;
 pub mod restore;
+#[cfg(test)]
+pub(crate) mod round_trip;
 pub(crate) mod sources;
 #[cfg(any(test, feature = "test-support"))]
 pub mod stand_in;

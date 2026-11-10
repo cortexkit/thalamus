@@ -851,9 +851,9 @@ pub(crate) fn head_of(session_ref: &str, record: &crate::runner::SessionRecord) 
 }
 
 /// The module's own hosts.
-struct LiveHosts {
-    opencode2: Option<Arc<crate::opencode2::Opencode2Host>>,
-    claude_code_version: Option<String>,
+pub(crate) struct LiveHosts {
+    pub opencode2: Option<Arc<crate::opencode2::Opencode2Host>>,
+    pub claude_code_version: Option<String>,
 }
 
 #[async_trait::async_trait]
