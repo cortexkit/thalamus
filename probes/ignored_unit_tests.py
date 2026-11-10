@@ -227,6 +227,7 @@ LOCAL_HOST_BINARY = {
     # nothing before its step is answered; one whose newest message isn't stored yet
     # brings the session's messages in first.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_step_with_nothing_new_asks_the_server_nothing",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_routes_retry_after_a_stop_answers_the_same_and_commits_nothing_twice",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_replay_reads_tool_calls_by_page",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_refused_step_ends_its_run_without_a_model_call",
     # A moved head whose applied view was dropped, and a request over the model's window

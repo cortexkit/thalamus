@@ -317,9 +317,10 @@ pub(crate) struct Selection {
 /// admission id made from that request id ([`admission_id`]). Routing looks a repeated
 /// admission id up first and answers a matching request with the reply it committed, with
 /// no second hold or decision. So a plugin's retry after the module stopped between
-/// routing's answer and the module keeping it gets the same admission, where a fresh id
-/// would be admitted again, or refused `pin_generation_conflict` once the first admission
-/// moved the pin.
+/// routing's answer and the module keeping it gets the same admission. A fresh id would
+/// be admitted a second time; or, since routing pins a conversation to the account it
+/// admitted and the first admission already moved that pin, the retry still expecting the
+/// old pin would be refused `pin_generation_conflict`.
 pub(crate) const DERIVED_ADMISSION_IDS: bool = true;
 
 /// The admission id for attempt `attempt` (from 0) of plugin request `request_id` of

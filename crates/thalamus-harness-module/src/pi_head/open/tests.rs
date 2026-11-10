@@ -7121,10 +7121,10 @@ async fn a_pi_routes_retry_after_a_stop_answers_the_same_and_commits_nothing_twi
     hand_over_entries(&f.endpoint, &token, &session, &lineage, &history).await;
     wait_for_notices(&runner, &reference).await;
 
-    // Setup isn't sent again once the provider is set up. A Ride is: provider calls carry
-    // no id the provider could recognise a repeat by, so one whose cause still holds (a
-    // cache the unsent request never touched) is asked again, and its result replaces the
-    // first's.
+    // Setup isn't sent again once the provider is set up. A Ride (asking the compaction
+    // provider for a fresh view) may be: provider calls carry no id the provider could
+    // recognise a repeat by, so a Ride whose cause still holds (a cache the unsent request
+    // never touched) is asked again, and its result replaces the first's.
     let provider_calls = || mc.calls_to("compaction.setup").len();
     let writes_outside_answers = || -> u64 {
         runner
