@@ -4,7 +4,7 @@
 //! which checks the digest before reading and deletes the file once the session it fed is
 //! durable. This is a Thalamus extension of the runner role, not an llm-runner op.
 //!
-//! The op writes two files into Broca's import folder,
+//! The op writes three files into Broca's import folder,
 //! `<data home>/cortexkit/broca/import-sources/` (Broca's only default import root):
 //!
 //! - the host's own history: OpenCode 2's export of the session (`<name>.json`), or a copy
@@ -12,11 +12,14 @@
 //!   only ever read;
 //! - `<name>.sends.json`, what no transcript holds and the apps show: for each message a
 //!   send wrote, its sender, `client_message_id` and marks, and each send that rode a tool
-//!   result, listed by the call it rode with the text it carried.
+//!   result, listed by the call it rode with the text it carried;
+//! - `<name>.calls.json`, each call's key and the carrier, schema pin, times and
+//!   unanswered reason served by reads, omitting facts the runner does not serve.
 //!
-//! Both are written owner-only under a temporary name and renamed into place, the side
-//! file first, so a reader never finds a half-written export or an export without its
-//! side file. The answer is `{path, sha256, messages | bytes, newest_mid, tag_floor}`.
+//! All are written owner-only under temporary names and renamed into place, the side
+//! files first, so a reader never finds a half-written export or an export without its
+//! side files. The answer is `{path, sha256, messages | bytes, newest_mid, tag_floor}`;
+//! the checksum and count cover the host's export, as before.
 //!
 //! It is refused, with nothing written, unless the session is held and idle:
 //! `session_not_held` while anything is still on its way to the session (a run whose
@@ -236,6 +239,7 @@ struct Snapshot {
     newest_mid: Option<String>,
     tag_floor: Option<u64>,
     rows: Vec<Value>,
+    calls: Vec<Value>,
 }
 
 fn refused(code: &str, condition: &str, message: &str, more: Option<(&str, &str)>) -> Refusal {
@@ -381,7 +385,38 @@ fn side_rows(
     rows
 }
 
-/// The name both files share: the module, the session and a fresh id, in characters any
+/// A call side-file row contains only frozen call facts, not the host's local call id.
+/// Imported calls can share a key with a call minted here, so deduplicate by carrier too.
+fn call_row(
+    served: &Value,
+    seen: &mut std::collections::HashSet<(String, String)>,
+) -> Option<Value> {
+    let key = served["call_key"].as_str()?;
+    let carrier = served["call_carrier"]
+        .as_str()
+        .unwrap_or("thalamus-harness");
+    if !seen.insert((carrier.to_owned(), key.to_owned())) {
+        return None;
+    }
+    let row = [
+        "call_key",
+        "call_carrier",
+        "schema_pin",
+        "started_at",
+        "finished_at",
+        "unanswered",
+    ]
+    .into_iter()
+    .filter_map(|name| {
+        served
+            .get(name)
+            .map(|value| (name.to_owned(), value.clone()))
+    })
+    .collect();
+    Some(Value::Object(row))
+}
+
+/// The name all files share: the module, the session and a fresh id, in characters any
 /// file system takes, so two exports of one session never meet.
 fn export_name(harness: &str, session: &str) -> String {
     let clean: String = session
@@ -427,7 +462,7 @@ impl Runner {
         }
         let (session, before) = {
             let _guard = self.lock(&reference).await;
-            self.export_snapshot(binding, &reference)?
+            self.export_snapshot(binding, &reference).await?
         };
         let host = self.host_for(&session).map_err(unavailable)?;
         let native = session
@@ -458,13 +493,21 @@ impl Runner {
             .write_all(&serde_json::to_vec(&before.rows).expect("side-file rows are JSON"))
             .map_err(unavailable)?;
         let (sends, _, _) = finish(sends).await?;
+        let mut calls =
+            ExportFile::stage(&folder, &format!("{name}.calls")).map_err(unavailable)?;
+        calls
+            .write_all(
+                &serde_json::to_vec(&json!({"calls": before.calls})).expect("call facts are JSON"),
+            )
+            .map_err(unavailable)?;
+        let (calls, _, _) = finish(calls).await?;
 
         // Look again before publishing: whatever arrived while the host wrote would be
         // missing from the export or the side file.
         self.catch_up(&reference).await;
         self.require_idle(host, &session.key, &native).await?;
         let _guard = self.lock(&reference).await;
-        let (_, after) = self.export_snapshot(binding, &reference)?;
+        let (_, after) = self.export_snapshot(binding, &reference).await?;
         if after != before {
             return Err(not_held(
                 "changed_during_export",
@@ -473,9 +516,15 @@ impl Runner {
         }
         let path = folder.join(format!("{name}.{}", made.extension));
         let sends_path = folder.join(format!("{name}.sends.json"));
+        let calls_path = folder.join(format!("{name}.calls.json"));
         sends.publish(&sends_path).map_err(unavailable)?;
+        if let Err(error) = calls.publish(&calls_path) {
+            let _ = std::fs::remove_file(&sends_path);
+            return Err(unavailable(error));
+        }
         if let Err(error) = file.publish(&path) {
             let _ = std::fs::remove_file(&sends_path);
+            let _ = std::fs::remove_file(&calls_path);
             return Err(unavailable(error));
         }
         sync_folder(&folder);
@@ -497,7 +546,7 @@ impl Runner {
     /// The session as its owner holds it, refused unless it is held and no run is active,
     /// with what the export answers: the newest message the runner stored, the tag floor
     /// and the side file's rows. Called under the session's lock.
-    fn export_snapshot(
+    async fn export_snapshot(
         &self,
         binding: &Binding,
         reference: &str,
@@ -591,14 +640,76 @@ impl Runner {
         }
         let rows = self.export_rows(reference, &session, &sends)?;
         let tag_floor = self.tag_floor(reference, &session)?;
+        let calls = self.export_calls(reference, &session).await?;
         Ok((
             session,
             Snapshot {
                 newest_mid,
                 tag_floor,
                 rows,
+                calls,
             },
         ))
+    }
+
+    /// Freeze the same per-call facts as reads, in current-history order. In particular,
+    /// neither a missing schema pin nor a missing time is inferred from another fact.
+    async fn export_calls(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+    ) -> Result<Vec<Value>, Refusal> {
+        use super::store::entries::{PageFrom, MAX_ENTRY_BYTES};
+        let mut calls = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut next = 0;
+        loop {
+            let page = self
+                .store
+                .entry_page_later(
+                    reference,
+                    &session.lineage,
+                    PageFrom::Range(next),
+                    128,
+                    MAX_ENTRY_BYTES,
+                )
+                .await?;
+            if page.entries.is_empty() {
+                break;
+            }
+            for entry in page.entries {
+                next = entry.ordinal + 1;
+                let mut parsed = super::read::parse_indexed(vec![(
+                    entry.mid.clone(),
+                    serde_json::value::RawValue::from_string(entry.raw.clone())
+                        .map_err(unavailable)?,
+                )]);
+                let row = parsed
+                    .pop()
+                    .ok_or_else(|| unavailable("an export entry is not a message"))?;
+                let message = serde_json::from_str(row.raw.get()).map_err(unavailable)?;
+                let facts = self.beside(
+                    reference,
+                    session,
+                    entry.ordinal,
+                    &row.id,
+                    &row.role,
+                    &message,
+                    entry.run_id.as_deref(),
+                    super::read::ReadOptions {
+                        display_facts: true,
+                        ..Default::default()
+                    },
+                )?;
+                for time in facts.tool_times {
+                    let served = serde_json::to_value(time).expect("tool times are JSON");
+                    if let Some(call) = call_row(&served, &mut seen) {
+                        calls.push(call);
+                    }
+                }
+            }
+        }
+        Ok(calls)
     }
 
     /// The side file's rows ([`side_rows`]), each message looked up in the session's
@@ -730,9 +841,122 @@ mod tests;
 #[cfg(test)]
 mod tests_opencode2_real;
 
+#[cfg(test)]
+mod calls_tests;
+
+/// Simulate a call dispatched before schema pins were retained, without changing the
+/// host transcript. Only the scratch runner database made by the test is opened here.
+#[cfg(test)]
+pub(crate) fn forget_test_pin(database: &Path, reference: &str, key: &str) {
+    let db = rusqlite::Connection::open(database).unwrap();
+    let changed = db
+        .execute(
+            "DELETE FROM harness_runner_call_dispatch WHERE session_ref=?1 AND call_key IN (?2,?3)",
+            rusqlite::params![reference, key, key.rsplit('/').next().unwrap()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "no dispatch to forget: {key}");
+}
+
+/// Compare the side file independently against reads and the native export's calls.
+#[cfg(test)]
+pub(crate) async fn assert_exported_calls(
+    runner: &Runner,
+    binding: &Binding,
+    reply: &Value,
+    native: &[Value],
+) -> Vec<Value> {
+    let reference = binding.session_ref().unwrap();
+    let session = runner.session(&reference).unwrap().unwrap();
+    let path = PathBuf::from(reply["path"].as_str().unwrap());
+    let stem = path.file_stem().unwrap().to_str().unwrap();
+    let side: Value = serde_json::from_slice(
+        &std::fs::read(path.with_file_name(format!("{stem}.calls.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(side.as_object().unwrap().len(), 1, "{side}");
+    let calls = side["calls"].as_array().unwrap();
+    let mut expected = Vec::new();
+    let mut from = 0;
+    loop {
+        let params = json!({"from_ordinal": from, "limit": 100, "include_display_facts": true});
+        let page = runner.read(binding, &params).await.unwrap();
+        let page: Value = serde_json::from_str(&page).unwrap();
+        for message in page["messages"].as_array().unwrap() {
+            for time in message["tool_times"].as_array().into_iter().flatten() {
+                let mut time = time.as_object().unwrap().clone();
+                time.remove("tool_call_id");
+                expected.push(Value::Object(time));
+            }
+        }
+        match page["next_from_ordinal"].as_u64() {
+            Some(next) => from = next,
+            None => break,
+        }
+    }
+    assert_eq!(*calls, expected, "export facts differ from session.read");
+    let keys = super::call_identity::CallKeys::of(&session);
+    let held: Vec<Value> = runner
+        .store
+        .snapshot(&reference, |tx| {
+            let mut held = Vec::new();
+            for message in native {
+                for (_, keyed) in keys.of_message(&super::call_identity::index_of(tx), message)? {
+                    if let Some(keyed) = keyed {
+                        let mut row = json!({"call_key": keyed.key});
+                        if let Some(carrier) = keyed.carrier {
+                            row["call_carrier"] = json!(carrier);
+                        }
+                        held.push(row);
+                    }
+                }
+            }
+            Ok(held)
+        })
+        .unwrap();
+    let identities: Vec<Value> = calls
+        .iter()
+        .map(|call| {
+            assert!(
+                call.as_object().unwrap().keys().all(|name| matches!(
+                    name.as_str(),
+                    "call_key"
+                        | "call_carrier"
+                        | "schema_pin"
+                        | "started_at"
+                        | "finished_at"
+                        | "unanswered"
+                )),
+                "{call}"
+            );
+            let mut row = json!({"call_key": call["call_key"]});
+            if let Some(carrier) = call.get("call_carrier") {
+                row["call_carrier"] = carrier.clone();
+            }
+            row
+        })
+        .collect();
+    assert_eq!(
+        identities, held,
+        "call keys/carriers differ from native export"
+    );
+    let mut seen = std::collections::HashSet::new();
+    for call in calls {
+        assert!(
+            seen.insert((
+                call["call_carrier"].as_str().unwrap_or("thalamus-harness"),
+                call["call_key"].as_str().unwrap()
+            )),
+            "duplicate call: {call}"
+        );
+    }
+    calls.clone()
+}
+
 /// Record a real export into `THALAMUS_RECORD_DIR` (a folder relative to the repository
 /// root), under `host/`: the export as `export.<extension>`, its side file as
-/// `export.sends.json` and the answer as `reply.json`. Each folder of `scratch` is
+/// `export.sends.json`, its call facts as `export.calls.json` and the answer as
+/// `reply.json`. Each folder of `scratch` is
 /// written as `/scratch` and the repository's own folder as `/repo` (Pi's system entry
 /// names its documentation there), so no test machine's paths are kept; the answer's
 /// `path` names the file as Broca's import folder would hold it, and its digest (and a
@@ -751,6 +975,8 @@ pub(crate) fn record_sample(host: &str, reply: &Value, scratch: &[&Path]) {
     let export = scrub(&path);
     std::fs::write(dir.join(format!("export.{extension}")), &export).unwrap();
     std::fs::write(dir.join("export.sends.json"), scrub(&side)).unwrap();
+    let calls = path.with_file_name(format!("{stem}.calls.json"));
+    std::fs::write(dir.join("export.calls.json"), scrub(&calls)).unwrap();
     let mut reply = reply.clone();
     reply["path"] = json!(format!(
         "/data/cortexkit/broca/import-sources/export.{extension}"

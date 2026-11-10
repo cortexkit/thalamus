@@ -564,7 +564,7 @@ head (sends it nothing more), calls `session.export {session_ref}` on the sessio
 route, and hands the file it names to Broca's `session.import`. Only the session's owner
 may call it, and `session_ref` must be the route's own session.
 
-- **Files.** Both are written owner-only under a temporary name and renamed into place,
+- **Files.** All three are written owner-only under temporary names and renamed into place,
   in Broca's import folder, `<data home>/cortexkit/broca/import-sources/` (the data home
   as every CortexKit store resolves it: `XDG_DATA_HOME`, else the platform's data folder),
   created owner-only when missing.
@@ -583,6 +583,20 @@ may call it, and `session_ref` must be the route's own session.
     (`turn_system_cleared`, or `turn_system` for one landed with that switch off)
     has no row: it is shown only until the next user message, and the first request
     after the move starts with one.
+  - The call facts, `<name>.calls.json`: `{"calls": [...]}`, one object per tool call
+    in the exported history's order. Each has `call_key`, and only the facts reads serve
+    for that call: `call_carrier`, `schema_pin`, `started_at`, `finished_at` and
+    `unanswered`. When present, `unanswered` is the string reason the provider never
+    answered the call, such as `not_executed` for a step-limit refusal.
+    A draft tool item that never received a served `call_key` is not
+    listed: no call identity was minted for it. Values come from the same builder as
+    `session.read`'s `tool_times`;
+    missing facts stay absent, including pins for calls dispatched before pins were
+    recorded. No host-local call id or other member is included. A call's identity is
+    (`call_carrier`, `call_key`), with `thalamus-harness` as the effective carrier when
+    the member is absent; each identity appears once, without adding the default carrier
+    to the row. Both side files are published before the native export, and removed if
+    publishing a later file fails. The snapshot recheck covers their facts too.
 - **Answer.** `{path, sha256, messages, newest_mid, tag_floor}` on OpenCode 2, where
   `messages` counts the export's `messages` list, and `{path, sha256, bytes, newest_mid,
   tag_floor}` on Pi. `sha256` is the export file's digest, `newest_mid` the newest
@@ -590,6 +604,8 @@ may call it, and `session_ref` must be the route's own session.
   the highest part number any of the session's model requests showed, messages since
   undone included, and at least a moved head's numbering checkpoint; `null` when the
   session's requests show no numbers.
+  The digest and counts cover only the native export, not either sibling side file;
+  neither side file adds a reply member.
 - **Refusals.** Nothing is written when it is refused. `session_not_held` while
   anything is still on its way to the session: a run whose prompt hasn't reached the
   host, an ordered send still waiting for the point it may go out at (such as the next
