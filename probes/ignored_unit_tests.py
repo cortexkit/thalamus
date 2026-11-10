@@ -187,6 +187,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_plan_change_waits_as_a_note_until_its_reconcile_point",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_route_without_a_note_form_applies_a_system_change_and_holds_tools",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_model_change_applies_a_waiting_plan_change",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_tool_change_strips_earlier_signed_reasoning",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_tool_change_strips_earlier_signed_reasoning_under_a_view",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_records_the_pages_apps_read",
     # A tool call held by its provider when the module stops is answered from its durable
     # record after the module comes back, and reaches the provider exactly once.
