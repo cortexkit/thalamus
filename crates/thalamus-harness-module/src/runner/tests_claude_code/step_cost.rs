@@ -612,6 +612,7 @@ impl Measured {
             session_ref: reference,
             launch_secret: LaunchSecret::generate(),
             image_notes: None,
+            continuations_out: false,
         };
         Self {
             size,
