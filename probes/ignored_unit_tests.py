@@ -136,6 +136,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_turn_survives_a_restart_and_runs_end_by_holder_evidence",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_switches_to_a_sends_model_before_its_prompt",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_whose_attach_is_refused_runs_until_its_deadline",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_applies_a_report_queued_while_the_module_was_away_once",
     # The same setup: a tool call held by its provider when the module stops is answered
     # from its durable record after the module comes back, and reaches the provider once.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_held_tool_call_survives_a_module_restart",

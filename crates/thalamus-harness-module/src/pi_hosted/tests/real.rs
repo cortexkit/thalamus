@@ -217,6 +217,10 @@ async fn rig() -> Rig {
         .with_test_writer()
         .try_init();
     let repo = std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
+    // The holder image is built once per test process, by the first head that starts. A
+    // build inside a test's wait for its head would take that wait's time, so it is
+    // built before any head starts.
+    crate::holder::image().expect("the holder image");
     let f = open_tests::fixture();
     let dir = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(dir.path()).unwrap();
@@ -1664,4 +1668,45 @@ async fn real_hosted_pi_heads_auth_plugin_reads_its_share_through_the_vault_rela
     hosted.shutdown().await;
     drop(relay);
     real_tests::check(&seen, &vault);
+}
+
+/// A report the head's extension queued while the module was away (here a step refusal,
+/// written to the head's queue as the extension writes it) reaches the module once it is
+/// back, before anything else the extension asks, and is applied once. Its file goes with
+/// its acknowledgement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_applies_a_report_queued_while_the_module_was_away_once() {
+    let mut rig = rig().await;
+    let hosted = rig.start().await;
+    let reference = rig.reference();
+    let token = open_tests::runner(&rig.f).store_epoch_token();
+    let queue = rig
+        .data
+        .join("pi-heads/demo/outbox")
+        .join(format!("{}.jsonl", rig.session));
+    rig.go_away(hosted).await;
+    std::fs::create_dir_all(queue.parent().unwrap()).unwrap();
+    let entry = json!({"kind": "refused", "key": {"run_id": "", "step": 1, "attempt": 0},
+        "store_epoch": token, "made_at_ms": 1, "reason": "thalamus_unavailable"});
+    std::fs::write(&queue, format!("{entry}\n")).unwrap();
+    let hosted = rig.come_back().await;
+    until(
+        "the queued report's acknowledgement",
+        90,
+        &rig.stderr,
+        || !queue.exists(),
+    )
+    .await;
+    let applied = || {
+        open_tests::runner(&rig.f)
+            .outbox_applied()
+            .into_iter()
+            .filter(|(session, key)| session == &reference && key.starts_with("refused/"))
+            .count()
+    };
+    assert_eq!(applied(), 1, "the queued report wasn't applied once");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(applied(), 1, "the queued report was applied again");
+    hosted.shutdown().await;
 }
