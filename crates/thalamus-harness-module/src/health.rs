@@ -37,6 +37,9 @@ struct Readiness {
     /// because routing's answer couldn't be read, and the oldest one's event id. Cleared
     /// once none is parked.
     routing_outbox: Option<String>,
+    /// Which agent streams stopped and on what code, e.g. `agent stream stopped:
+    /// <session_ref>: lease_held_elsewhere`. Cleared once none is stopped.
+    agent_streams: Option<String>,
     host_errors: std::collections::BTreeMap<String, String>,
     bridge_errors: std::collections::BTreeMap<String, String>,
     native_tools_configured: bool,
@@ -71,6 +74,7 @@ impl Default for Health {
                 bridge: None,
                 observation: None,
                 routing_outbox: None,
+                agent_streams: None,
                 host_errors: Default::default(),
                 bridge_errors: Default::default(),
                 native_tools_configured: false,
@@ -247,6 +251,13 @@ impl Health {
         log_error_change("routing_outbox", &r.routing_outbox, &error);
         r.routing_outbox = error;
     }
+    /// Record the agent streams that stopped (`Some` naming the session and code) or that
+    /// none is stopped (`None`).
+    pub(crate) fn agent_streams(&self, error: Option<String>) {
+        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        log_error_change("agent_streams", &r.agent_streams, &error);
+        r.agent_streams = error;
+    }
     pub fn report(&self) -> (HealthStatus, Option<String>, Value) {
         let r = self.readiness.read().unwrap_or_else(|p| p.into_inner());
         let control = (!self.control.load(Ordering::Relaxed))
@@ -267,6 +278,7 @@ impl Health {
             &r.observation,
             &billing,
             &r.routing_outbox,
+            &r.agent_streams,
         ]
         .into_iter()
         .find_map(|e| e.clone());
@@ -287,6 +299,7 @@ impl Health {
             "host_readiness":component(&r.host),"bridge_handshake":component(&r.bridge),
             "observation_quality":component(&r.observation),
             "routing_outbox":component(&r.routing_outbox),
+            "agent_streams":component(&r.agent_streams),
             "opencode_billing":component(&billing),
         },"sessions":r.sessions,"observations":self.observed.load(Ordering::Relaxed)});
         if r.native_tools_configured {
@@ -401,6 +414,26 @@ mod tests {
             json!({"ready":false,"reason":parked})
         );
         health.routing_outbox(None);
+        assert_eq!(health.report().0, HealthStatus::Ok);
+    }
+
+    /// A stopped agent stream degrades the module, naming the session and the code, and
+    /// the module is healthy again once none is stopped.
+    #[test]
+    fn a_stopped_agent_stream_degrades_naming_its_session_and_code() {
+        let health = Health::default();
+        health.storage(None);
+        health.connected(true);
+        let stopped = "agent stream stopped: s1: lease_held_elsewhere";
+        health.agent_streams(Some(stopped.into()));
+        let (status, reason, metrics) = health.report();
+        assert_eq!(status, HealthStatus::Degraded);
+        assert_eq!(reason.as_deref(), Some(stopped));
+        assert_eq!(
+            metrics["components"]["agent_streams"],
+            json!({"ready":false,"reason":stopped})
+        );
+        health.agent_streams(None);
         assert_eq!(health.report().0, HealthStatus::Ok);
     }
 

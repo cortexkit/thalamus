@@ -623,6 +623,17 @@ impl Driver {
             Ok(false) => Activity::Idle,
             Err(_) => Activity::Unknown,
         };
+        // The session's agent stream, if it has one, follows what this pass handed over:
+        // a note never blocks, and the stream is written by its own task.
+        if removed {
+            crate::agent_streams::note(&reference, crate::agent_streams::Change::Removed);
+        }
+        if removed || !unchanged {
+            crate::agent_streams::note(&reference, crate::agent_streams::Change::Finished);
+            if activity == Activity::Idle {
+                crate::agent_streams::note(&reference, crate::agent_streams::Change::RunEnded);
+            }
+        }
         Ok((activity, removed || !unchanged))
     }
 
