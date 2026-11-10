@@ -87,6 +87,7 @@ fn a_batch_makes_one_notice_per_kind() {
         made,
         vec![
             ProviderNotice {
+                pushes: completed.iter().map(|push| (*push).clone()).collect(),
                 send_id: "bash_completed:bgb-1,bgb-2".into(),
                 text: Kind::Completed.render(&completed),
                 wakes: true,
@@ -94,12 +95,14 @@ fn a_batch_makes_one_notice_per_kind() {
             },
             ProviderNotice {
                 send_id: "bash_long_running:bgb-8@300000".into(),
+                pushes: vec![samples["long_running"][0].clone()],
                 text: Kind::LongRunning.render(&[&samples["long_running"][0]]),
                 wakes: false,
                 keys: vec!["bash_long_running:bgb-8@300000".into()],
             },
             ProviderNotice {
                 send_id: "bash_pattern_match:bgb-12/w2@7".into(),
+                pushes: vec![samples["pattern_match"][1].clone()],
                 text: Kind::PatternMatch.render(&[&samples["pattern_match"][1]]),
                 wakes: false,
                 keys: vec!["bash_pattern_match:bgb-12/w2@7".into()],

@@ -1186,6 +1186,7 @@ mod plan_wait {
     /// A finished background command's notice, as AFT's template words it.
     fn completed(task: &str) -> ProviderNotice {
         ProviderNotice {
+            pushes: vec![],
             send_id: format!("bash_completed:{task}"),
             text: format!(
                 "<system-reminder>\n[BACKGROUND BASH COMPLETED]\n- task {task} (exit 0)\n    ok\n</system-reminder>"

@@ -11,7 +11,8 @@
 //! The keeper opens the route through the session's lane, exactly as a tool call does, so
 //! the two share one route bound with the same identity and scope, and a provider that held
 //! completions for the session while no route was open hands them over on it. A completion
-//! handed over again on a later route is the same send to the runner, which keeps one.
+//! handed over again on a later route is filtered by the runner's durable per-push
+//! receipt, even if the provider offers it in a different batch.
 //!
 //! A keeper starts at module start for every live session hosted here, when a tool call
 //! freezes a session's lane, and when a plan change replaces it. It reads its session's
