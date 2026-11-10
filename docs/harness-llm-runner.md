@@ -238,17 +238,18 @@ prompt.
   naming `speaks_for`. Claude Code doesn't declare the group, so there both marks
   together are refused naming `notice`, and a name naming `speaks_for.name`.
 - **Provider notices.** A tool provider whose manifest declares `session-notices/v1`
-  (AFT) pushes a session's notices, such as a background command's completion, on the
-  route the session's tool calls reach it by. Each one reaches the session as a send
-  from that provider with the `notice` mark, when the plan names the provider as a
-  sender. The module keeps that route open whether or not a tool call runs, for every
-  live session it hosts whose plan names the provider as a sender and runs its tools.
-  It opens the route when the module starts, when a tool call or a plan change
-  freezes the session's tools, and again whenever the route closes, as it does when
-  the provider or the module restarts. A failed open is retried after 1 s, then after
-  twice the last wait, up to 60 s. The route binds exactly as the session's tool calls
-  do, so the provider hands over the completions it held while no route was open. A
-  completion handed over again is the same send and reaches the session once.
+  (the `aft` module) pushes a session's notices, such as a background command's
+  completion, on the route the session's tool calls reach it by. Each one reaches the
+  session as a send from that provider with the `notice` mark, when the plan names the
+  provider as a sender. The module keeps that route open whether or not a tool call
+  runs, for every live session it hosts whose plan names the provider as a sender and
+  runs its tools. It opens the route when the module starts, when a tool call or a plan
+  change freezes the session's tools, and again whenever the route closes, as it does
+  when the provider or the module restarts: it waits 1 s before opening a closed route
+  again, and doubles the wait after each open that fails, up to 60 s. The route binds
+  exactly as the session's tool calls do, so the provider hands over the completions it
+  held while no route was open. A completion handed over again is the same send and
+  reaches the session once.
 - **Stop everything** (`stop_all`, both hosts). `session.stop_all {request_id, run_id?}`,
   from the owner or a plan sender granted `interrupt`, ends the addressed run (or the
   running one) as an immediate `run.cancel` does. Once that run's end is stored, it asks
