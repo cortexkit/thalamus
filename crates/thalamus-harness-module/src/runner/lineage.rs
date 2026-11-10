@@ -125,7 +125,8 @@ impl Runner {
         };
         // A resync carries only the entries the host counts (Pi's extension sends its
         // message, extension-message and branch-summary entries, never a compaction entry),
-        // so it names no native cut: the replacement line has none and starts at 1.
+        // so it carries no compaction cut the host wrote itself: the replacement line has
+        // none and starts at 1.
         // The host's own bytes, kept as they are: entries are stored and checked by them.
         // The line ends before the first reply the host is still writing, as the codec
         // reads it: that reply and what follows are stored once a later batch has it
@@ -135,9 +136,9 @@ impl Runner {
             .take_while(|row| codec.decode(row).settled)
             .map(Value::to_string)
             .collect();
-        // The line starts at its first ordinal, 1. Native deletion can expose an
-        // intermediate suffix snapshot, which must not become a lineage with a missing
-        // prefix.
+        // The line always starts at ordinal 1: a resync is the session's whole history.
+        // Numbering it from a later ordinal, say after the host deleted earlier messages
+        // from its own store, would leave a line whose start is missing.
         let first_ordinal = 1;
         // The id of each row the resync stores, position for position with `raws`.
         let mids: Vec<String> = raws

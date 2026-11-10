@@ -199,8 +199,8 @@ impl Facts {
     /// A notice's conditions: [`Self::conditions`], the newest request's system-text
     /// and tool-definition counts, and the persistent notes the next request carries.
     /// A declaring provider gets notes separately; others get them in the system
-    /// count. All are inexact because the host renders them. Compaction ride requests
-    /// omit all three surface counts.
+    /// count. All are inexact because the host renders them. A ride request (the runner
+    /// asking the provider for a new view just before a model request) omits all three.
     fn notice_conditions(
         &self,
         entries: &[Entry],
