@@ -285,6 +285,9 @@ LOCAL_HOST_BINARY = {
     # session started by a send, reaches the model as AFT's notice text, riding the next
     # tool result or starting a run on an idle session, never as raw JSON.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_background_completion_reaches_the_model_as_afts_notice",
+    # The same server, restarted: an idle session's route to AFT opens again with no
+    # tool call, so a completion pushed after the restart starts a run carrying it.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_completion_after_a_restart_wakes_an_idle_session",
     # The same server: rides are served as notices on their carrying message and
     # announced live, and a send's display marks are kept, served and refused before any
     # write.

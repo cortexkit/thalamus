@@ -418,9 +418,11 @@ async fn a_closed_route_is_opened_again_with_backoff_and_carries_the_next_comple
     provider
         .push("aft", &bound, completion(&bound, "bgb-2", "AFTER_REOPEN"))
         .await;
-    let sent = until("the completion on the reopened route never arrived", 10, || {
-        Some(aft_sends(&f, &reference)).filter(|sent| !sent.is_empty())
-    })
+    let sent = until(
+        "the completion on the reopened route never arrived",
+        10,
+        || Some(aft_sends(&f, &reference)).filter(|sent| !sent.is_empty()),
+    )
     .await;
     assert_eq!(sent[0]["send_id"], aft_send_id("bash_completed:bgb-2"));
 }
@@ -435,7 +437,11 @@ async fn an_ended_sessions_keeper_stops_and_opens_nothing() {
     end(&f, &reference);
     let tools = module_tools(&f);
     tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(provider.routes("aft", &bound), 0, "an ended session's route opened");
+    assert_eq!(
+        provider.routes("aft", &bound),
+        0,
+        "an ended session's route opened"
+    );
     assert!(tools.kept_sessions().is_empty(), "an ended session is kept");
 
     let (f, provider) = notifying_fixture();
@@ -445,7 +451,7 @@ async fn an_ended_sessions_keeper_stops_and_opens_nothing() {
         (provider.routes("aft", &bound) == 1).then_some(())
     })
     .await;
-    assert_eq!(tools.kept_sessions(), [reference.clone()]);
+    assert_eq!(tools.kept_sessions(), vec![reference.clone()]);
     end(&f, &reference);
     tools.let_go().await;
     until("the ended session's keeper never stopped", 10, || {
@@ -453,7 +459,9 @@ async fn an_ended_sessions_keeper_stops_and_opens_nothing() {
     })
     .await;
     assert!(
-        provider.opened.lock().unwrap()[0].closed.load(Ordering::SeqCst),
+        provider.opened.lock().unwrap()[0]
+            .closed
+            .load(Ordering::SeqCst),
         "the ended session's route stayed open"
     );
     let after = Instant::now();
