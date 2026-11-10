@@ -72,12 +72,20 @@ impl Tx<'_> {
         if self.tx.changes() == 0 {
             return Ok(());
         }
-        // The step's payer row, matched once, the first time the step is stored. A payer
-        // fault never costs the step its record.
-        if let Err(error) = self.payer_on_step(step.mid, step.row) {
-            tracing::warn!(target: "payer", session = %self.session_ref, %error,
-                "a stored step could not be matched to its payer row");
-        }
+        // Match before the hint is staged. On OpenCode 2 and on Pi a report already
+        // queued is matched here, so the hint can carry its cache facts. A report that
+        // arrives after this write is matched later (Pi, by the provider response id) or
+        // left queued (OpenCode 2) and is not put on the hint: the hint is not held for
+        // the report, and not republished when the report arrives. A payer fault never
+        // costs the step its record.
+        let cache = match self.payer_on_step(step.mid, step.row) {
+            Ok(cache) => cache,
+            Err(error) => {
+                tracing::warn!(target: "payer", session = %self.session_ref, %error,
+                    "a stored step could not be matched to its payer row");
+                super::payer_queue::StepCache::NoReport
+            }
+        };
         let mut usage = self
             .session_usage()?
             .unwrap_or_else(|| SessionUsage::new(step.run_id));
@@ -92,7 +100,7 @@ impl Tx<'_> {
              ON CONFLICT(session_ref) DO UPDATE SET usage=excluded.usage",
             params![self.session_ref, super::encode(&usage)?],
         )?;
-        self.stage_step_hint(step);
+        self.stage_step_hint(step, &cache);
         Ok(())
     }
 
@@ -113,7 +121,8 @@ impl Tx<'_> {
     /// Stage `step`'s live hint (`step.finished.v1`) for the publisher to queue once this
     /// write commits (`Store::transact`); a write with no publisher stages nothing. A
     /// session or run record that can't be read costs the hint, never the step's record.
-    fn stage_step_hint(&self, step: &RecordedStep<'_>) {
+    /// `cache` is what the payer match knew when this write stored the step.
+    fn stage_step_hint(&self, step: &RecordedStep<'_>, cache: &super::payer_queue::StepCache) {
         let Some(hints) = &self.step_hints else {
             return;
         };
@@ -124,8 +133,15 @@ impl Tx<'_> {
             .run_state::<crate::runner::RunRecord>(step.run_id)
             .ok()
             .flatten();
-        if let Some(notice) = crate::runner::step_events::notice(&session, run.as_ref(), step) {
-            hints.borrow_mut().push(notice);
+        if let Some(notice) =
+            crate::runner::step_events::notice(&session, run.as_ref(), step, cache.facts())
+        {
+            hints
+                .borrow_mut()
+                .push(crate::runner::step_events::StagedHint {
+                    notice,
+                    missing_cache: cache.missing(),
+                });
         }
     }
 

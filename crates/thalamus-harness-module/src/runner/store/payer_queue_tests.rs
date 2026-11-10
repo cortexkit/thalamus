@@ -699,6 +699,7 @@ fn payer_mismatches_are_visible_in_health_without_degrading_it() {
         health.report().2["payer"],
         json!({
             "usage_mismatches": 0, "last_usage_mismatch_at_ms": null,
+            "steps_without_cache": {"no_report_yet": 0, "report_without_cache": 0},
         })
     );
     rig.session("head", "opencode2", "ses_head");
@@ -717,6 +718,7 @@ fn payer_mismatches_are_visible_in_health_without_degrading_it() {
         detail["payer"],
         json!({
             "usage_mismatches": 2, "last_usage_mismatch_at_ms": 3_000,
+            "steps_without_cache": {"no_report_yet": 0, "report_without_cache": 0},
         })
     );
 }

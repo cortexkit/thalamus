@@ -246,6 +246,14 @@ A stopped agent stream degrades the module with the detail `agent stream stopped
 <session_ref>: <code>`, proven by
 `health::tests::a_stopped_agent_stream_degrades_naming_its_session_and_code`.
 
+When the payer store is open, `payer.steps_without_cache` counts live
+`step.finished.v1` hints queued for publication since module start on the harnesses
+whose reports it matches (OpenCode 2 and Pi). `no_report_yet` means no billing report
+was matched when the hint was built; `report_without_cache` means a report matched but
+gave no usable `cache`. These counters do not degrade health. Matching is independent
+of `payer.declare`, which controls only session declarations to Astrocyte. A late
+report never republishes a hint or changes these counters.
+
 `lease` is brought up to date as each report is built, with no timer: it reads the
 store's writer fence, bounded to one second, and reports the lease lost once a newer
 writer has stamped a higher epoch. Proven by

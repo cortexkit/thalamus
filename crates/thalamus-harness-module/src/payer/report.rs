@@ -10,6 +10,13 @@
 //! `reasoning_included_in_output`), with counts the provider didn't report left out.
 //! [`usage_json`] maps it onto the `usage_json` shape the payer store's contract names
 //! (BROCA's `bill-attempts/v1` envelope usage).
+//!
+//! The end-of-request part may also carry `cache`, the step's actual cache facts
+//! ([`cortexkit_role_llm_runner::cache::Report`]): `ttl_ms` or `implicit: true`, never
+//! both, and `warming` when the plugin knows it. A `cache` that doesn't decode, or that
+//! fails that type's check, is left out of the report. The usage and the payer row are
+//! kept, and a warning names the attempt and the failing field. A report without `cache`
+//! is read as before.
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -29,6 +36,8 @@ pub(crate) mod names {
     pub const USER_MESSAGE_ID: &str = "user_message_id";
     pub const STATUS: &str = "status";
     pub const OUTCOME: &str = "outcome";
+    /// The step's cache facts, on the end-of-request part (the part that has `outcome`).
+    pub const CACHE: &str = "cache";
     pub const USAGE: &str = "usage";
     pub const USAGE_BY_MODEL: &str = "usage_by_model";
     /// A `usage_by_model` entry's model.
@@ -178,6 +187,10 @@ pub(crate) struct Report {
     pub attempt: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charge_basis: Option<String>,
+    /// Cache lifetime and warming from the end-of-request part. Absent when the plugin
+    /// left `cache` out, or when that member didn't decode or failed its check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<cortexkit_role_llm_runner::cache::Report>,
 }
 
 /// What [`Report::read`] made of a routing report.
@@ -204,14 +217,43 @@ pub(crate) enum Class {
     RowLess(&'static str),
 }
 
+/// `cache` on an end-of-request report, or `None` when the plugin left it out.
+/// A member that doesn't decode, or that fails [`cortexkit_role_llm_runner::cache::Report::check`],
+/// is left out: the rest of the report stands, and one warning names the attempt and the
+/// failing field.
+fn read_cache(
+    value: Option<&Value>,
+    attempt_id: &str,
+) -> Option<cortexkit_role_llm_runner::cache::Report> {
+    let value = value?;
+    let facts =
+        match serde_json::from_value::<cortexkit_role_llm_runner::cache::Report>(value.clone()) {
+            Ok(facts) => facts,
+            Err(error) => {
+                tracing::warn!(target: "payer", reason = "cache_facts_unusable", attempt_id,
+                    field = names::CACHE, %error, "a billing report's cache facts were left out");
+                return None;
+            }
+        };
+    if let Err(field) = facts.check() {
+        warn_cache(attempt_id, field);
+        return None;
+    }
+    Some(facts)
+}
+
+fn warn_cache(attempt_id: &str, field: &str) {
+    tracing::warn!(target: "payer", reason = "cache_facts_unusable", attempt_id, field,
+        "a billing report's cache facts were left out");
+}
+
 impl Report {
     /// Read `report`, a routing report the plugin sent.
     pub(crate) fn read(report: &Value) -> Read {
         if report[names::KIND] != names::BILLING {
             return Read::NotBilling;
         }
-        // The cache facts go out in a part of their own when the response starts, keyed by
-        // the same attempt; only the part sent when the request ends has an outcome.
+        // Only the part sent when the request ends has an outcome; ignore preliminary parts.
         if report.get(names::OUTCOME).is_none_or(Value::is_null) {
             return Read::Early;
         }
@@ -261,8 +303,9 @@ impl Report {
                     .filter(|attempt| *attempt > 0)
                     .ok_or(names::ATTEMPT)?,
             };
-            Ok(Report {
-                attempt_id: text(names::ATTEMPT_ID)?,
+            let attempt_id = text(names::ATTEMPT_ID)?;
+            let mut parsed = Report {
+                attempt_id,
                 request_kind: text(names::REQUEST_KIND)?,
                 credential_id: text(names::CREDENTIAL_ID)?,
                 account_id: optional(names::ACCOUNT_ID),
@@ -278,7 +321,11 @@ impl Report {
                 attempt,
                 charge_basis: optional(names::CHARGE_BASIS)
                     .filter(|basis| CHARGE_BASES.contains(&basis.as_str())),
-            })
+                cache: None,
+            };
+            // A malformed payer report is refused without also warning about its cache.
+            parsed.cache = read_cache(report.get(names::CACHE), &parsed.attempt_id);
+            Ok(parsed)
         };
         match read() {
             Ok(report) => Read::Billing(Box::new(report)),

@@ -156,7 +156,13 @@ deletion rule are the contract's. The module is its only writer (`crate::payer`)
   `step_ref`. OpenCode 2's and Pi's auth plugins send a `billing` report through the
   routing accessor; `primary` reports wait in `runner_payer_queue` for their stored row
   (OpenCode 2 by usage, Pi by the provider's response id), and every other kind goes
-  out at once with its own `usage_json`. Decided rows wait in the same namespace's
+  out at once with its own `usage_json`. The end-of-request report may carry `cache`,
+  the step's actual cache lifetime and warming (`ttl_ms`, an integer number of
+  milliseconds, or `implicit: true`, never both, plus optional `warming` with boolean
+  `on` and optional `stop_reason`). Its shape and consistency rules are
+  llm-runner's `cache::Report`. A `cache` that doesn't decode, or that fails that
+  shape's check, is left off the step's hint; the payer row and its usage are kept.
+  `payer_record` does not store `cache`. Decided rows wait in the same namespace's
   outbox until a background writer copies them to `payer.db`, so a restart loses none,
   and nothing on a request's path waits for either store.
 - **Deletion.** A finished session's rows are deleted once Astrocyte's `watermark.get`

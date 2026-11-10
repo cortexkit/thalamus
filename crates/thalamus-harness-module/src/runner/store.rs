@@ -289,7 +289,7 @@ pub(crate) struct Tx<'a> {
     tx: &'a Transaction<'a>,
     session_ref: &'a str,
     events: Vec<Value>,
-    step_hints: Option<std::cell::RefCell<Vec<crate::session_events::Notice>>>,
+    step_hints: Option<std::cell::RefCell<Vec<super::step_events::StagedHint>>>,
     /// Runs this transaction wrote in a terminal state, with how each ended: routing
     /// hears of them once the transaction commits.
     finished_runs: std::cell::RefCell<std::collections::BTreeMap<String, crate::routing::RunEnd>>,
@@ -1161,7 +1161,18 @@ impl Store {
             .map_err(|error| typed_store_error(changed.into_inner(), error))?;
         // The transaction has committed. Queueing never waits on the bus.
         if let (Some(publisher), Some(hints)) = (publisher, hints) {
+            let (hints, missing): (Vec<_>, Vec<_>) = hints
+                .into_iter()
+                .map(|hint| (hint.notice, hint.missing_cache))
+                .unzip();
             super::event_publish::queue(&publisher, turns, hints);
+            if let Some(payer) = &payer {
+                for reason in missing.into_iter().flatten() {
+                    tracing::debug!(target: "payer", session = %session_ref, reason = reason.as_str(),
+                        "a step event went out without cache facts");
+                    payer.count_step_without_cache(reason);
+                }
+            }
         }
         self.finish_routing(session_ref, finished);
         if let Some(payer) = &payer {

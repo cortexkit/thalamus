@@ -340,8 +340,10 @@ reports move.
   as given. Both are kept in memory: after a module start the expiry is unknown until
   the next touch, and a session that expires, is deleted or ends for good drops them. A
   `warm` touch moves only that clock: it is never a step, a notice or spend, and never
-  moves `last_prompt_tokens`. The runner doesn't yet put cache facts on
-  `step.finished.v1`.
+  moves `last_prompt_tokens`. That clock is not copied onto `step.finished.v1`. A step's
+  hint carries cache facts only when the billing report matched to its row, by the time the
+  hint is built, gives them (`cache` on the report's end part: `ttl_ms` or `implicit`, and
+  `warming` when sent). Absent on the hint means unknown.
 - **Cache expiry for compaction.** For a session whose model's provider is listed, the
   compaction Setup lists `cache_expired` among the ride causes the runner detects (the
   compaction contract's rule RD5), and a step rides with `cache_expired` exactly when the
