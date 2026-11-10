@@ -370,6 +370,12 @@ async fn real_opencode2_head_exports_for_broca() {
     )
     .await;
 
+    // Keep one historical dispatch without a pin, as on runners predating pin retention.
+    forget_test_pin(
+        &rig.root.join("store.db"),
+        &reference,
+        call_key.as_str().unwrap(),
+    );
     let reply = rig.call(&binding, SESSION_EXPORT, export_params).await;
     let mut members: Vec<&String> = reply.as_object().unwrap().keys().collect();
     members.sort();
@@ -422,6 +428,15 @@ async fn real_opencode2_head_exports_for_broca() {
     assert_eq!(reply["sha256"], hex(&Sha256::digest(&bytes)));
     let export: Value = serde_json::from_slice(&bytes).unwrap();
     let rows = export["messages"].as_array().unwrap();
+    let calls = assert_exported_calls(&rig.runner, &binding, &reply, rows).await;
+    assert!(
+        calls.iter().any(|call| call.get("schema_pin").is_some()),
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().any(|call| call.get("schema_pin").is_none()),
+        "{calls:?}"
+    );
     assert_eq!(reply["messages"], json!(rows.len()), "{reply}");
     let newest = rig.runner.newest_stored_mid(&reference).unwrap();
     assert_eq!(reply["newest_mid"], json!(newest), "{reply}");
@@ -475,9 +490,10 @@ async fn real_opencode2_head_exports_for_broca() {
         "{}",
         serde_json::to_string_pretty(&listed).unwrap()
     );
-    // Both files are owner-only, and nothing else of the session's is left.
+    // All files are owner-only, and nothing else of the session's is left.
+    let calls_path = path.with_file_name(format!("{stem}.calls.json"));
     #[cfg(unix)]
-    for file in [&path, &side] {
+    for file in [&path, &side, &calls_path] {
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "{}: {mode:o}", file.display());
@@ -486,7 +502,11 @@ async fn real_opencode2_head_exports_for_broca() {
     left.sort();
     assert_eq!(
         left,
-        [format!("{stem}.json"), format!("{stem}.sends.json")],
+        [
+            format!("{stem}.calls.json"),
+            format!("{stem}.json"),
+            format!("{stem}.sends.json")
+        ],
         "{left:?}"
     );
 

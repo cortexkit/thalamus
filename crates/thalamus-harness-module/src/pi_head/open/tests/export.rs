@@ -7,7 +7,7 @@
 //! there under `pi/`, with the test's scratch folder replaced by `/scratch`.
 use super::*;
 use crate::runner::export::{
-    record_entries, record_sample,
+    assert_exported_calls, forget_test_pin, record_entries, record_sample,
     test_folder::{self, highest_prefixed, written},
     SESSION_BUSY, SESSION_EXPORT, SESSION_NOT_HELD,
 };
@@ -138,6 +138,7 @@ async fn exports_for_broca() {
             "template": {"id": "note", "digest": digest, "slots": {"n": 3}}}),
     )
     .await;
+
     {
         let RealPi { rx, events, .. } = &mut pi;
         wait(
@@ -208,6 +209,21 @@ async fn exports_for_broca() {
     )
     .await;
 
+    // A second tool dispatch remains pinned; the first stands for a pre-pin dispatch.
+    let status = turn(
+        &runner,
+        &core,
+        &mut pi,
+        json!({"send_id": "pinned", "prompt": "TOOL_TURN pinned"}),
+    )
+    .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    forget_test_pin(
+        &f._dir.path().join("store.db"),
+        &reference,
+        call_key.as_str().unwrap(),
+    );
+
     // Only the owner exports.
     let refusal = export(&runner, &notifier).await.unwrap_err();
     assert_eq!(refusal.code, "scope_owner_mismatch", "{refusal:?}");
@@ -254,6 +270,15 @@ async fn exports_for_broca() {
         .filter(|line| !line.is_empty())
         .map(|line| serde_json::from_slice(line).unwrap())
         .collect();
+    let calls = assert_exported_calls(&runner, &core, &reply, &entries).await;
+    assert!(
+        calls.iter().any(|call| call.get("schema_pin").is_some()),
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().any(|call| call.get("schema_pin").is_none()),
+        "{calls:?}"
+    );
     let newest = runner.newest_stored_mid(&reference).unwrap();
     assert_eq!(reply["newest_mid"], json!(newest), "{reply}");
     assert!(
@@ -303,6 +328,8 @@ async fn exports_for_broca() {
                 "sender": "prefrontal-core", "delivered_as": "queue"}),
             json!({"mid": mid("STEER_TURN"), "send_id": "steer", "sender": "prefrontal-core",
                 "delivered_as": "steer"}),
+            json!({"mid": mid("TOOL_TURN pinned"), "send_id": "pinned", "sender": "prefrontal-core",
+                "delivered_as": "queue"}),
         ],
         "{}",
         serde_json::to_string_pretty(&listed).unwrap()

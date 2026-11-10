@@ -279,7 +279,7 @@ fn condition(refusal: &Refusal) -> &str {
 }
 
 /// A session with one finished turn, held and idle.
-async fn idle_session(f: &Fixture, binding: &Binding) {
+pub(super) async fn idle_session(f: &Fixture, binding: &Binding) {
     f.call(
         binding,
         "session.send",

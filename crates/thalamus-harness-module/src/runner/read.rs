@@ -610,7 +610,7 @@ pub(super) fn opencode2_unanswered(item: &Value) -> Option<&'static str> {
 
 /// What [`Runner::beside`] finds to serve beside an entry.
 #[derive(Default)]
-struct Beside {
+pub(super) struct Beside {
     /// The role apps read the entry under, when it isn't the one stored: `user` for
     /// Claude Code's mid-turn message for a steer (`steer_rows`).
     role: Option<&'static str>,
@@ -621,7 +621,7 @@ struct Beside {
     speaks_for: Option<cortexkit_role_llm_runner::message_marks::SpeaksFor>,
     notice: bool,
     keep: bool,
-    tool_times: Vec<cortexkit_role_llm_runner::read::ToolTime>,
+    pub(super) tool_times: Vec<cortexkit_role_llm_runner::read::ToolTime>,
     notices: Vec<cortexkit_role_llm_runner::read::NoticeFact>,
     host_parts: Vec<cortexkit_role_llm_runner::read::HostPart>,
 }
@@ -1615,7 +1615,7 @@ impl Runner {
     /// dispatch records, the ride records naming it and, for a Pi reply, the result
     /// entries Pi stored after it.
     #[allow(clippy::too_many_arguments)]
-    fn beside(
+    pub(super) fn beside(
         &self,
         session_ref: &str,
         session: &SessionRecord,
