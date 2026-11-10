@@ -21,12 +21,12 @@ fn the_manifest_is_the_union_of_every_hosted_harness() {
         ])
     );
     assert_eq!(manifest["provides"].as_array().unwrap().len(), 1);
-    // One routing runner entry lists every harness that relays account choices.
+    // One routing runner entry lists every harness that follows routing's account choice.
     let declarations = manifest["role_declarations"].as_object().unwrap();
     assert_eq!(declarations.keys().collect::<Vec<_>>(), ["routing/v1"]);
     assert_eq!(
         declarations["routing/v1"]["runner"]["harnesses"],
-        serde_json::json!(["opencode2", "pi"])
+        serde_json::json!(["opencode2", "pi", "claude-code"])
     );
     assert_eq!(
         declarations["routing/v1"]["runner"]["default_harness"],

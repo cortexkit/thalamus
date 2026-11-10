@@ -3100,7 +3100,8 @@ pub(crate) async fn run_end(
 
 /// Ordered delivery on a Pi head (runner contract `delivery_order`), from a sender the
 /// plan names. A list Pi can't take is refused at once; a template send that may start
-/// a run starts one and is stored as Pi's extension message named by the template; a
+/// a run starts one, and Pi stores its rendered text as a user message, as it does every
+/// message it takes over RPC (Pi's RPC has no way to store an extension message); a
 /// steer list waits while Pi is idle and starts nothing; a later send with the same
 /// dedupe key replaces it; an expired send never goes out; core's next turn takes the
 /// waiting steer.
@@ -3160,10 +3161,20 @@ async fn a_plan_named_sender_delivers_ordered_and_template_sends() {
     let stored = journal
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|entry| entry["type"] == "custom_message")
-        .unwrap_or_else(|| panic!("no extension message in Pi's journal: {journal}"));
-    assert_eq!(stored["customType"], "cortexkit:note", "{stored}");
-    assert_eq!(stored["content"], "NOTE 3", "{stored}");
+        .find(|entry| {
+            entry["type"] == "message"
+                && entry["message"]["role"] == "user"
+                && entry["message"]["content"].to_string().contains("NOTE 3")
+        })
+        .unwrap_or_else(|| {
+            panic!("the template's text isn't a user message in Pi's journal: {journal}")
+        });
+    assert!(
+        !stored["message"]["content"]
+            .to_string()
+            .contains('\u{e000}'),
+        "text not starting with a slash is sent as written: {stored}"
+    );
     let again = send(note).await.unwrap();
     eprintln!("pi delivery test: template send after delivery {again}");
     assert_ne!(again["state"], "pending", "{again}");
