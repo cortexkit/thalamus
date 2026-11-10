@@ -569,14 +569,27 @@ impl Tx<'_> {
         Ok(())
     }
 
-    pub(crate) fn unfinished_native_before(&self, message: &Value) -> rusqlite::Result<bool> {
-        if message["info"]["thalamus_delivery"]["mode"] == "tool_result" {
+    /// Whether `decoded`, a host message the runner hasn't numbered, must wait: another
+    /// unfinished host message it hasn't numbered either comes before it, or it is itself
+    /// still unfinished. The message's id, creation time and whether the host wrote it
+    /// come from its codec, because a Pi entry keeps its id at the top level where an
+    /// OpenCode 1 message keeps it in `info`.
+    pub(crate) fn unfinished_native_before(
+        &self,
+        decoded: &super::entry_codec::DecodedEntry<'_>,
+    ) -> rusqlite::Result<bool> {
+        if !decoded.native {
             return Ok(false);
         }
-        let Some(mid) = message["info"]["id"].as_str() else {
-            return Err(rusqlite::Error::InvalidQuery);
+        let Some(mid) = decoded.mid else {
+            return Err(super::entries::refusal(
+                super::entries::EntryError::Invalid(
+                    "the host's entry codec read no id from the entry",
+                ),
+            ));
         };
-        let created = message["info"]["time"]["created"].as_u64().unwrap_or(0);
+        let message = decoded.value;
+        let created = decoded.created;
         let (_, state) = self.transport()?;
         for (other, fence) in state["native_pending"].as_object().into_iter().flatten() {
             if self.message_assignment(other)?.is_some() {

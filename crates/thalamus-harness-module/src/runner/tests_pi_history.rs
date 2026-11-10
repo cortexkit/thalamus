@@ -541,3 +541,93 @@ async fn a_moved_sessions_calls_keep_their_old_keys_and_name_their_carrier() {
         ]
     );
 }
+
+/// The runner's line is a turn ahead of Pi's journal, as after a restore that brought back
+/// a store newer than the session file: the line holds e0..e9, while Pi's active path is
+/// e0..e7 and a new prompt, n8. The extension, no longer finding the entry the runner
+/// acknowledged, resyncs with its whole path. The runner takes that as an undo of the turn
+/// Pi no longer holds: the session moves to a line that holds Pi's path, numbered as
+/// before with the new prompt next, and its history version rises once.
+#[tokio::test]
+async fn a_resync_from_a_journal_a_turn_behind_the_store_serves_the_journals_path() {
+    use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
+    let rows: Vec<Value> = (0..10u32)
+        .map(|index| {
+            let parent = (index > 0).then(|| format!("e{}", index - 1));
+            let role = if index % 2 == 0 { "user" } else { "assistant" };
+            let text = format!("text {index}");
+            entry(&format!("e{index}"), parent.as_deref(), role, &text, index)
+        })
+        .collect();
+    let rig = Rig::journal(rows.clone(), None).await;
+    let reference = rig.binding.session_ref().unwrap();
+    let prompt = entry("n8", Some("e7"), "user", "the fifth turn again", 40);
+    let path: Vec<Value> = rows[..8].iter().cloned().chain([prompt]).collect();
+    // Pi's session file as it stands now: the turn after e7 is gone, the new prompt follows.
+    let mut journal = std::fs::File::create(rig._dir.path().join("session.jsonl")).unwrap();
+    writeln!(
+        journal,
+        "{}",
+        json!({"type":"session","version":3,"id":"pi-history","cwd":"/p"})
+    )
+    .unwrap();
+    for row in &path {
+        writeln!(journal, "{row}").unwrap();
+    }
+    drop(journal);
+
+    let before = rig.runner.session(&reference).unwrap().unwrap();
+    let ack = rig
+        .runner
+        .batch(
+            &reference,
+            Batch {
+                lineage: before.lineage.clone(),
+                base: None,
+                steps: vec![],
+                refusal: None,
+                resync: Some(json!({"id": uuid::Uuid::new_v4().to_string(),
+                    "reason": "cursor_not_found", "offset": 0, "final": true, "native": true})),
+                messages: path
+                    .iter()
+                    .map(|row| Message {
+                        mid: row["id"].as_str().unwrap().into(),
+                        live: false,
+                        point_read: false,
+                        tag_rendered: Some(false),
+                        digest: store::transcript::digest(row),
+                        edit: None,
+                        tags: vec![],
+                        message: row.clone(),
+                    })
+                    .collect(),
+            },
+        )
+        .await
+        .unwrap_or_else(|refusal| panic!("the resync was refused: {refusal}"));
+    assert!(ack.staged && ack.reopen, "{ack:?}");
+    let assigned: Vec<_> = ack
+        .assigned
+        .iter()
+        .map(|a| (a.mid.as_str(), a.ordinal))
+        .collect();
+    let expected: Vec<(String, u64)> = (0..8)
+        .map(|index| (format!("e{index}"), index + 1))
+        .chain([("n8".into(), 9)])
+        .collect();
+    assert_eq!(
+        assigned,
+        expected
+            .iter()
+            .map(|(mid, ordinal)| (mid.as_str(), *ordinal))
+            .collect::<Vec<_>>()
+    );
+
+    let after = rig.runner.session(&reference).unwrap().unwrap();
+    assert_ne!(after.lineage, before.lineage, "the session kept its line");
+    assert_eq!(after.history_version, before.history_version + 1);
+    let newest = rig.history(json!({"limit": 3})).await.unwrap();
+    assert_eq!(ids(&newest), ["e6", "e7", "n8"]);
+    assert_eq!(ordinals(&newest), [Some(7), Some(8), Some(9)]);
+    assert!(newest["newer"].is_null());
+}

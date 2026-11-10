@@ -160,6 +160,11 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_session_is_rebuilt_exactly_from_its_stream",
     "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_a_turn_never_waits_on_a_stalled_stream",
     "thalamus-harness-module pi_head::open::tests::agent_streams::real_pi_session_file_is_rebuilt_exactly_from_its_stream",
+    # Pi in PI_BIN with python3: the module's store a turn ahead of a Pi session file
+    # rebuilt from its stream, as a restore can leave it. The extension's resync succeeds,
+    # the runner serves the file's path with the history version raised once, and the
+    # repeated turn's request is byte for byte the one the file gave before.
+    "thalamus-harness-module pi_head::open::tests::agent_streams::real_pi_resyncs_a_store_a_turn_ahead_of_its_rebuilt_session_file",
     "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_session_file_is_rebuilt_exactly_from_its_stream",
     # A plan offering apply_patch and write but no edit, as the AFT tool provider's catalog
     # does for GPT models, is admitted on a GPT model id, and its apply_patch call runs in
