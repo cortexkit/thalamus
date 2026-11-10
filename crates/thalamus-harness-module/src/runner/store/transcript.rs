@@ -164,11 +164,6 @@ impl Tx<'_> {
             let prior = prior_entries.get(mid).copied();
             let catalog = self.entry_catalog(&session.lineage)?;
             let assigned = self.message_assignment(mid)?;
-            if assigned.is_none() && self.unfinished_native_before(&decoded)? {
-                return Err(rusqlite::Error::InvalidParameterName(
-                    "unfinished_native_prefix".into(),
-                ));
-            }
             let ordinal = assigned.as_ref().map_or(catalog.end, |a| a.ordinal);
             if ordinal < catalog.end {
                 // A message numbered earlier sits after messages appended in this pass: the

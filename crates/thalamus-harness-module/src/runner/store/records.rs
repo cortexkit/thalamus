@@ -356,25 +356,16 @@ impl Tx<'_> {
     }
 
     pub(crate) fn live_source_mids(&self) -> rusqlite::Result<Vec<String>> {
-        let mut mids: std::collections::BTreeSet<String> = self.tx.prepare("SELECT native_mid FROM harness_runner_live_call WHERE session_ref=?1 UNION SELECT mid FROM harness_runner_native_pending WHERE session_ref=?1")?.query_map([self.session_ref], |row|row.get(0))?.collect::<rusqlite::Result<_>>()?;
-        if let Some(controls) = self.transport()?.1["live_controls"].as_object() {
-            mids.extend(controls.keys().cloned());
-        }
-        Ok(mids.into_iter().collect())
+        self.tx.prepare("SELECT DISTINCT native_mid FROM harness_runner_live_call WHERE session_ref=?1 ORDER BY native_mid")?.query_map([self.session_ref], |row|row.get(0))?.collect()
     }
 
-    /// Whether any source is still in flight for a run boundary: a live tool call, an
-    /// unfinished native message, or a live entry for anything but a user message. A
-    /// user message is complete once OpenCode stores it; its entry only records that its
-    /// start was announced until a batch takes it in, and a step refused before any
-    /// batch can leave it there for good. An entry whose role isn't recorded still
-    /// counts.
+    /// Whether any source is still in flight for a run boundary: a live tool call.
     pub(crate) fn sources_in_flight(&self) -> rusqlite::Result<bool> {
-        let rows: bool = self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_live_call WHERE session_ref=?1) OR EXISTS(SELECT 1 FROM harness_runner_native_pending WHERE session_ref=?1)", [self.session_ref], |row| row.get(0))?;
-        Ok(rows
-            || self.transport()?.1["live_controls"]
-                .as_object()
-                .is_some_and(|controls| controls.values().any(|entry| entry["role"] != "user")))
+        self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_live_call WHERE session_ref=?1)",
+            [self.session_ref],
+            |row| row.get(0),
+        )
     }
 
     pub(crate) fn source_retired(&self, mid: &str) -> rusqlite::Result<bool> {
@@ -385,27 +376,15 @@ impl Tx<'_> {
         if mids.is_empty() {
             return Ok(());
         }
-        let (_, mut state) = self.transport()?;
         for mid in mids {
             self.clear_live_message(mid)?;
-            self.forget_pending_native(mid)?;
-            if let Some(pending) = state["native_pending"].as_object_mut() {
-                pending.remove(mid);
-                if pending.is_empty() {
-                    state.as_object_mut().unwrap().remove("native_pending");
-                }
-            }
             // Native IDs are never reused. Keep only an ID fence so a delayed
             // plugin update cannot recreate a source that cleanup removed.
             self.tx.execute(
                 "INSERT OR IGNORE INTO harness_runner_retired_source VALUES (?1,?2)",
                 params![self.session_ref, mid],
             )?;
-            if let Some(controls) = state["live_controls"].as_object_mut() {
-                controls.remove(mid);
-            }
         }
-        self.put_transport(&state)?;
         Ok(())
     }
 
@@ -493,131 +472,8 @@ impl Tx<'_> {
     }
 
     pub(crate) fn pending_call_mids(&self) -> rusqlite::Result<Vec<String>> {
-        self.tx.prepare("SELECT native_mid FROM harness_runner_call WHERE session_ref=?1 AND outcome='pending' UNION SELECT mid FROM harness_runner_native_pending WHERE session_ref=?1")?
+        self.tx.prepare("SELECT native_mid FROM harness_runner_call WHERE session_ref=?1 AND outcome='pending'")?
             .query_map([self.session_ref], |row| row.get(0))?.collect()
-    }
-
-    pub(crate) fn note_pending_native(&self, mid: &str, message: &Value) -> rusqlite::Result<()> {
-        if (message["info"]["role"] == "assistant"
-            && !message["info"]["time"]["completed"].is_number()
-            && !message["info"]["error"].is_object())
-            || message["parts"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|part| part["type"] == "tool" && part["state"]["status"] == "pending")
-        {
-            self.defer_native_input(
-                mid,
-                message,
-                message["info"]["time"]["completed"].is_number(),
-            )?;
-        } else if !message["info"]["role"].is_null() {
-            self.forget_pending_native(mid)?;
-        }
-        // A report carrying only one of a message's parts (a tool part's update, with
-        // no role) says nothing about whether the message has finished. OpenCode keeps
-        // updating a running call's title and metadata, so forgetting here would drop the
-        // fence of an assistant still running and let a later message take its ordinal
-        // ahead of it.
-        Ok(())
-    }
-
-    pub(crate) fn forget_pending_native(&self, mid: &str) -> rusqlite::Result<()> {
-        self.tx.execute(
-            "DELETE FROM harness_runner_native_pending WHERE session_ref=?1 AND mid=?2",
-            params![self.session_ref, mid],
-        )?;
-        let (_, mut state) = self.transport()?;
-        if state["native_pending"]
-            .as_object_mut()
-            .and_then(|map| map.remove(mid))
-            .is_some()
-        {
-            if state["native_pending"]
-                .as_object()
-                .is_some_and(|map| map.is_empty())
-            {
-                state.as_object_mut().unwrap().remove("native_pending");
-            }
-            self.put_transport(&state)?;
-        }
-        Ok(())
-    }
-
-    /// Keep a native write's identity and existing creation time without giving it
-    /// a transcript ordinal. Receipts and owners do not prove a finished prefix.
-    pub(crate) fn defer_native_input(
-        &self,
-        mid: &str,
-        message: &Value,
-        settled: bool,
-    ) -> rusqlite::Result<()> {
-        self.tx.execute(
-            "INSERT OR IGNORE INTO harness_runner_native_pending(session_ref,mid) VALUES (?1,?2)",
-            params![self.session_ref, mid],
-        )?;
-        let (_, mut state) = self.transport()?;
-        if !state["native_pending"].is_object() {
-            state["native_pending"] = serde_json::json!({});
-        }
-        let previous = &state["native_pending"][mid];
-        let parent = message["info"]
-            .get("parentID")
-            .cloned()
-            .unwrap_or_else(|| previous["parent"].clone());
-        let pending = serde_json::json!({"created":message["info"]["time"]["created"].as_u64().or_else(||previous["created"].as_u64()).unwrap_or(0),"role":message["info"]["role"],"parent":parent,"settled":settled || previous["settled"]==true});
-        if previous == &pending {
-            return Ok(());
-        }
-        state["native_pending"][mid] = pending;
-        self.put_transport(&state)?;
-        Ok(())
-    }
-
-    /// Whether `decoded`, a host message the runner hasn't numbered, must wait: another
-    /// unfinished host message it hasn't numbered either comes before it, or it is itself
-    /// still unfinished. The message's id, creation time and whether the host wrote it
-    /// come from its codec, because a Pi entry keeps its id at the top level where an
-    /// OpenCode 1 message keeps it in `info`.
-    pub(crate) fn unfinished_native_before(
-        &self,
-        decoded: &super::entry_codec::DecodedEntry<'_>,
-    ) -> rusqlite::Result<bool> {
-        if !decoded.native {
-            return Ok(false);
-        }
-        let Some(mid) = decoded.mid else {
-            return Err(super::entries::refusal(
-                super::entries::EntryError::Invalid(
-                    "the host's entry codec read no id from the entry",
-                ),
-            ));
-        };
-        let message = decoded.value;
-        let created = decoded.created;
-        let (_, state) = self.transport()?;
-        for (other, fence) in state["native_pending"].as_object().into_iter().flatten() {
-            if self.message_assignment(other)?.is_some() {
-                continue;
-            }
-            if other == mid {
-                if fence["settled"] != true
-                    && !message["info"]["time"]["completed"].is_number()
-                    && !message["info"]["error"].is_object()
-                {
-                    return Ok(true);
-                }
-            } else if fence["parent"].as_str() == Some(mid) {
-                continue;
-            } else if fence["created"].as_u64().unwrap_or(0) == 0
-                || created == 0
-                || (fence["created"].as_u64().unwrap_or(0), other.as_str()) < (created, mid)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     /// Where each of a run's calls sits, in slot order: the message that holds it and
@@ -990,11 +846,6 @@ impl Tx<'_> {
         delivered: Option<&str>,
     ) -> rusqlite::Result<()> {
         self.tx.execute("INSERT INTO harness_runner_mid_owner(session_ref,mid,run_id,delivered_as) VALUES (?1,?2,?3,?4) ON CONFLICT(session_ref,mid) DO UPDATE SET run_id=excluded.run_id,delivered_as=COALESCE(excluded.delivered_as,delivered_as)",params![self.session_ref,mid,run,delivered])?;
-        let (_, mut state) = self.transport()?;
-        if state["last_user_mid"] == mid && state["last_user_run"] != run {
-            state["last_user_run"] = json!(run);
-            self.put_transport(&state)?;
-        }
         Ok(())
     }
     pub(crate) fn window_landings(

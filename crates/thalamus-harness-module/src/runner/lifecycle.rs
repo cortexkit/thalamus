@@ -17,11 +17,6 @@ struct Activity {
     version: u64,
     entries: u64,
     idle_since: Option<u64>,
-    /// A dead step was retired with the host idle, and the host hasn't been busy since:
-    /// its loop for the open run is over, so the run's stall is due now, not after the
-    /// idle backstop's wait. Messages the module takes in afterwards (catching up on what
-    /// the host stored before the step died) don't revive the loop; only a busy host does.
-    dead_step: bool,
 }
 
 impl Lifecycle {
@@ -314,26 +309,11 @@ impl Runner {
         }
         if state != host::HostState::Idle {
             activity.idle_since = None;
-            if state == host::HostState::Busy {
-                activity.dead_step = false;
-            }
             return None;
         }
         let since = *activity.idle_since.get_or_insert(now);
         let stall_ms = now.saturating_sub(since.max(activity.event_at).max(session.last_activity));
-        (activity.dead_step || stall_ms >= self.lifecycle.run_idle_ms).then_some(stall_ms)
-    }
-
-    /// A dead step was retired on an idle host: a still-open run will get no further step
-    /// from it, so the next stall check ends that run without the idle backstop's wait,
-    /// unless the host has been busy since.
-    pub(super) fn dead_step_retired(&self, reference: &str) {
-        let mut sessions = self
-            .lifecycle
-            .sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        sessions.entry(reference.into()).or_default().dead_step = true;
+        (stall_ms >= self.lifecycle.run_idle_ms).then_some(stall_ms)
     }
 
     pub(super) fn forget_host_activity(&self, reference: &str) {
@@ -581,9 +561,6 @@ impl Runner {
                 return Ok(false);
             }
             self.store.snapshot(reference, |tx| {
-                let no_entries = |value: &Value| {
-                    value.is_null() || value.as_object().is_some_and(|entries| entries.is_empty())
-                };
                 let (_, transport) = tx.transport()?;
                 let runs: Vec<super::read::RunMeta> = tx.run_summaries()?;
                 let restored = tx
@@ -612,7 +589,6 @@ impl Runner {
                     && !tx.sources_in_flight()?
                     && tx.pending_call_mids()?.is_empty()
                     && tx.prepared_cut::<Value>()?.is_none()
-                    && no_entries(&transport["native_pending"])
                     && transport["cut_ready"] != true)
             })
         };
@@ -770,7 +746,6 @@ impl Runner {
         let pending = self.store.snapshot(reference, |tx| {
             let runs: Vec<RunRecord> = tx.live_runs()?;
             let sends: Vec<SendRecord> = tx.live_sends()?;
-            let (_, transport) = tx.transport()?;
             Ok(runs
                 .iter()
                 .any(|run| run.lineage == session.lineage && !run.terminal())
@@ -780,9 +755,6 @@ impl Runner {
                         && (send.delivered.as_ref().is_none_or(|d| d.r#as == "pending")
                             || send.reconcile_deadline_ms.is_some())
                 })
-                || transport["native_pending"]
-                    .as_object()
-                    .is_some_and(|m| !m.is_empty())
                 || tx.commands_pending()?)
         })?;
         if !pending

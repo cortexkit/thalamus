@@ -316,9 +316,8 @@ impl Runner {
                     }
                 }
                 tx.put_transcript(&session, &snapshot, &attribution, &runs, None)?;
-                for (mid, value) in &rows {
+                for (mid, _) in &rows {
                     tx.clear_live_message(mid)?;
-                    tx.note_pending_native(mid, value)?;
                 }
                 tx.set_window_cut(&session.lineage, None)?;
                 tx.put_session(&session, now)?;

@@ -308,14 +308,10 @@ impl Runner {
         let (mut current, fresh_users, mut active_run) = self
             .store
             .snapshot(session_ref, |tx| {
-                let state = tx.transport()?.1;
-                let current = match state.get("last_user_run") {
-                    Some(value) => value.as_str().map(str::to_owned),
-                    None => match &moving {
-                        // The new line isn't written yet.
-                        Some((moving, _)) => moving.newest_kept_run(),
-                        None => tx.newest_entry_run(&session.lineage)?.flatten(),
-                    },
+                let current = match &moving {
+                    // The new line isn't written yet.
+                    Some((moving, _)) => moving.newest_kept_run(),
+                    None => tx.newest_entry_run(&session.lineage)?.flatten(),
                 };
                 let active_run = if session.head {
                     tx.live_runs::<super::RunRecord>()?
@@ -558,28 +554,6 @@ impl Runner {
                             .map(|a| a.is_none() && seen.insert(message.mid.clone()))
                     })
                     .collect::<rusqlite::Result<_>>()?;
-                for ((message, owner), fresh) in batch.messages.iter().zip(&owners).zip(&fresh) {
-                    if *fresh && message.message["info"]["role"] == "user" {
-                        if let Some(owner) = owner {
-                            tx.bind_mid_owner(
-                                &message.mid,
-                                owner,
-                                deliveries.get(&message.mid).map(String::as_str),
-                            )?;
-                        }
-                    }
-                }
-                for message in &batch.messages {
-                    if tx.transport()?.1["native_pending"]
-                        .get(&message.mid)
-                        .is_some()
-                    {
-                        let settled = message.message["info"]["role"] != "assistant"
-                            || message.message["info"]["time"]["completed"].is_number()
-                            || message.message["info"]["error"].is_object();
-                        tx.defer_native_input(&message.mid, &message.message, settled)?;
-                    }
-                }
                 let assigned = tx.ingest_decoded_window(&session, &inputs, &decoded, None)?;
                 if moving.is_some() {
                     super::lineage::rewrite_step(session_ref, super::lineage::RewriteStep::Stored)?;
@@ -638,8 +612,6 @@ impl Runner {
                 for (at, message) in batch.messages.iter().enumerate() {
                     if !assigned.iter().any(|entry| entry.mid == message.mid) {
                         fresh[at] = false;
-                    } else {
-                        tx.note_pending_native(&message.mid, &message.message)?;
                     }
                 }
                 // Only a turn this write stored waits for its owner; one left unstored is
@@ -664,38 +636,6 @@ impl Runner {
                         }
                     }
                     state[DEFERRED_TURNS] = json!(waiting);
-                    tx.put_transport(&state)?;
-                }
-                if batch
-                    .messages
-                    .iter()
-                    .zip(&fresh)
-                    .any(|(message, fresh)| *fresh && message.message["info"]["role"] == "user")
-                {
-                    let (_, mut state) = tx.transport()?;
-                    state["lineage"] = json!(session.lineage);
-                    if let Some(at) =
-                        batch
-                            .messages
-                            .iter()
-                            .zip(&fresh)
-                            .rposition(|(message, fresh)| {
-                                *fresh && message.message["info"]["role"] == "user"
-                            })
-                    {
-                        state["last_user_mid"] = json!(batch.messages[at].mid);
-                        state["last_user_run"] = json!(owners[at]);
-                    }
-                    for (at, (message, fresh)) in batch.messages.iter().zip(&fresh).enumerate() {
-                        if *fresh && message.message["info"]["role"] == "user" {
-                            state["last_native_user_mid"] = json!(message.mid);
-                            // No send's limits bind a person's own turn.
-                            state["native_unlimited"] = json!(
-                                owners[at].is_none()
-                                    || person_runs.iter().any(|(_, mid)| *mid == message.mid)
-                            );
-                        }
-                    }
                     tx.put_transport(&state)?;
                 }
                 for ((message, fresh), owner) in batch.messages.iter().zip(&fresh).zip(&owners) {
@@ -991,8 +931,8 @@ impl Runner {
                 let Some(entry) = tx.entry_index_by_mid(&session.lineage, mid)? else {
                     continue;
                 };
-                let (owner, started) = match tx.delivered_run(mid)?.or(entry.run_id) {
-                    Some(owner) => (owner, false),
+                let owner = match tx.delivered_run(mid)?.or(entry.run_id) {
+                    Some(owner) => owner,
                     None if awaiting => {
                         waiting.push(turn.clone());
                         continue;
@@ -1011,7 +951,7 @@ impl Runner {
                             ));
                         }
                         active = Some(run_id.clone());
-                        (run_id, started)
+                        run_id
                     }
                 };
                 let moved = tx.attribute_turn(&session.lineage, mid, &owner, codec)?;
@@ -1032,12 +972,6 @@ impl Runner {
                             tx.upsert_call(&owner, &entry.mid, &call)?;
                         }
                     }
-                }
-                // No send's limits bind a person's own turn.
-                let (_, mut state) = tx.transport()?;
-                if state["last_native_user_mid"] == mid {
-                    state["native_unlimited"] = json!(started);
-                    tx.put_transport(&state)?;
                 }
                 settled = true;
             }

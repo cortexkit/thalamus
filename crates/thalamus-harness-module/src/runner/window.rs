@@ -372,7 +372,6 @@ impl Runner {
             let newest = tx.newest_entry_run(&session.lineage)?.flatten();
             let mut run: Option<super::read::RunMeta> = match newest.as_deref() { Some(id) => tx.run_state(id)?, None => None };
             if run.is_none() {run=tx.live_runs::<super::read::RunMeta>()?.into_iter().rev().find(|run|run.state=="active");}
-            if state["native_unlimited"]==true {run=None;}
             let facts=match &run {Some(run)=>tx.run_facts(&session.lineage,&run.run_id)?,None=>None};
             let steps=facts.as_ref().map_or(0,|facts|facts.completed_steps);
             // Wire limits must be exact JavaScript integers. OpenCode still applies

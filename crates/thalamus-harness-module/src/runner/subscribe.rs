@@ -1158,11 +1158,10 @@ fn tool_sources(
 /// it after a reconnect. The extension's own run frames are dropped, since the runner
 /// starts and ends runs.
 ///
-/// This lifecycle is kept in `canonical_controls`, apart from `live_controls`, because
-/// an entry there never holds the session off a run boundary: the stored entries, not
-/// these hints, decide when a run is over. A run's end clears it, except an OpenCode 2
-/// message one of whose calls started here: that entry stays until the message is
-/// stored.
+/// This lifecycle is kept in `canonical_controls`. An entry there never holds the
+/// session off a run boundary: the stored entries, not these hints, decide when a run is
+/// over. A run's end clears it, except an OpenCode 2 message one of whose calls started
+/// here: that entry stays until the message is stored.
 ///
 /// Each control is written with `order`, its place among the live text frames, so a
 /// subscription merges the two lanes in the order the extension sent them.
@@ -1941,12 +1940,7 @@ pub(super) fn record_run_end(tx: &mut store::Tx<'_>, endings: &[Value]) -> rusql
         };
         for (mid, call) in tx.live_tool_ids(run)? {
             let key = tx.live_tool(&mid, &call)?.and_then(|call| call.call_key);
-            let map = if state["canonical_controls"][&mid]["tools"][&call]["started"] == true {
-                "canonical_controls"
-            } else {
-                "live_controls"
-            };
-            let previous = &mut state[map][&mid]["tools"][&call];
+            let previous = &mut state["canonical_controls"][&mid]["tools"][&call];
             if previous["started"] != true || previous["finished"] == true {
                 continue;
             }
@@ -2011,17 +2005,10 @@ pub(super) fn record_legacy_message(
         .as_str()
         .ok_or(rusqlite::Error::InvalidQuery)?
         .to_owned();
-    let (_, mut state) = tx.transport()?;
-    if state["live_controls"][&mid]["started"] != true {
-        message_control(tx, json!({"type":"message_started","mid":mid}));
-    }
+    message_control(tx, json!({"type":"message_started","mid":mid}));
     event["runner_event"] = json!("message");
     event["event"] = json!({"type":"message_finished","mid":mid});
     tx.event(event);
-    if let Some(pending) = state["live_controls"].as_object_mut() {
-        pending.remove(&mid);
-    }
-    tx.put_transport(&state)?;
     Ok(())
 }
 

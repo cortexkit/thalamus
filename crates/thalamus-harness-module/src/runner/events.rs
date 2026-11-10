@@ -722,59 +722,6 @@ impl Runner {
     }
 
     /// Reconcile outstanding receipts and open runs from indexed window witnesses.
-    /// Retire the assistant messages a dead step left behind. OpenCode stores a step's
-    /// assistant message before the plugin's transform runs (OpenCode 1.18.35
-    /// `session/prompt.ts`, the step loop) and finalizes it only when the loop is
-    /// interrupted, so a step the plugin refuses, or any step whose loop fails before the
-    /// model call, leaves it with no parts and no completion time forever. Held as
-    /// pending, it would keep the session from parking and hold every later message's
-    /// ordinal. It never reaches the model (OpenCode skips part-less messages), so once
-    /// the host is idle, each such message is retired: the candidates were listed before
-    /// the host's state was read, and the host's own copy is checked to still have no
-    /// parts and no completion time. A late update can't revive a retired message.
-    async fn retire_abandoned(
-        &self,
-        session_ref: &str,
-        session: &SessionRecord,
-        host: &thalamus_harness::contract::SessionId,
-        candidates: Vec<String>,
-        guard: &mut Option<super::session_lock::SessionGuard>,
-    ) -> Result<(), Error> {
-        let mut dead = Vec::new();
-        for mid in candidates {
-            let Ok(Some(raw)) = self
-                .session_io(
-                    session_ref,
-                    guard,
-                    self.host_for(session)?.message(&session.key, host, &mid),
-                )
-                .await?
-            else {
-                continue;
-            };
-            let message: Value = serde_json::from_str(raw.get())?;
-            let info = &message["info"];
-            if info["role"] == "assistant"
-                && !info["time"]["completed"].is_number()
-                && !info["error"].is_object()
-                && message["parts"]
-                    .as_array()
-                    .is_none_or(|parts| parts.is_empty())
-            {
-                dead.push(mid);
-            }
-        }
-        if dead.is_empty() {
-            return Ok(());
-        }
-        tracing::info!(target: "runner", session_ref, messages = ?dead, "retired assistant messages a dead step left unfinished");
-        self.store
-            .write(session_ref, |tx| tx.retire_sources(&dead))?;
-        self.dead_step_retired(session_ref);
-        self.store.window_changed(session_ref);
-        Ok(())
-    }
-
     /// Whether the lineage's newest reply asked for tool results the host hasn't sent yet
     /// ([`super::tool_result::due`]). The reply is read from the harness with no store
     /// connection held, and kept for the next read of it. `None` when the harness can't
@@ -832,18 +779,6 @@ impl Runner {
         let Some(host) = session.host.clone() else {
             return Ok(host::HostState::Unknown);
         };
-        // Taken before the host's state, so a message a step creates after that read
-        // can't be mistaken for one left behind; see `retire_abandoned`.
-        let unfinished_assistants = self.store.read(session_ref, |tx| {
-            let (_, transport) = tx.transport()?;
-            Ok(transport["native_pending"]
-                .as_object()
-                .into_iter()
-                .flatten()
-                .filter(|(_, fence)| fence["role"] == "assistant" && fence["settled"] != true)
-                .map(|(mid, _)| mid.clone())
-                .collect::<Vec<_>>())
-        })?;
         // Noted before the host's state is read, with the session's lock released: a call
         // handed out while the read waits belongs to a turn it didn't see.
         let mut read_at = self.dispatch_mark();
@@ -918,16 +853,6 @@ impl Runner {
             host::HostState::Ended => self.dispatched_calls.forget(session_ref),
             host::HostState::Idle => self.dispatched_calls.forget_before(session_ref, read_at),
             _ => {}
-        }
-        if state == host::HostState::Idle && !unfinished_assistants.is_empty() {
-            self.retire_abandoned(
-                session_ref,
-                &session,
-                &host.id,
-                unfinished_assistants,
-                guard,
-            )
-            .await?;
         }
         // A user turn stored while a delivery was out with no entry named yet may now be
         // known as that delivery's, or, once none is out, as a person's: give it its run
@@ -1595,9 +1520,7 @@ impl Runner {
             if matches!(receipt.state, ReceiptState::Landed { .. }) && !ordered_steer {
                 let assigned = match &receipt.host_metadata {
                     Some(ids) => self.store.snapshot(session_ref, |tx| {
-                        Ok(tx.message_assignment(&ids.message_id.0)?.is_some()
-                            || tx.transport()?.1["native_pending"][&ids.message_id.0]["role"]
-                                == "user")
+                        Ok(tx.message_assignment(&ids.message_id.0)?.is_some())
                     })?,
                     None => false,
                 };
