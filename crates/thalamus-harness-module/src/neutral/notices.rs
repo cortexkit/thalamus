@@ -139,7 +139,8 @@ impl Outbox {
         }
         let counted = carried.iter().any(carries_counts)
             || conditions.system_tokens.is_some()
-            || conditions.tools_tokens.is_some();
+            || conditions.tools_tokens.is_some()
+            || conditions.notes_tokens.is_some();
         let mut events = Vec::new();
         self.sending_changed_from = self.changed_from.take();
         if let Some(from) = self.sending_changed_from {

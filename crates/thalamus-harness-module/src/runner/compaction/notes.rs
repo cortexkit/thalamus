@@ -118,7 +118,9 @@ impl Notes {
                 .iter()
                 .any(|entry| entry.mid == note.after && kept(entry, None))
             {
-                size.bytes += note.texts.iter().map(String::len).sum::<usize>();
+                let bytes = note.texts.iter().map(String::len).sum::<usize>();
+                size.bytes += bytes;
+                size.persistent_bytes += bytes;
             }
         }
         if self.turns.is_empty() {

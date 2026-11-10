@@ -126,6 +126,9 @@ pub fn plan_tokens_sized(entries: &[Entry], plan: &HostPlan, sizes: Option<&Part
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoteSize {
     pub bytes: usize,
+    /// Persistent plan notes, including tool-removal sentences, but not cleared
+    /// turn reminders. Notices report these separately from the system text.
+    pub persistent_bytes: usize,
     pub history_bytes: usize,
 }
 

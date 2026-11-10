@@ -92,6 +92,9 @@ pub struct Facts {
     /// host for the session's newest request, sent on notices only. The host renders
     /// them into the provider's request, so they are estimates.
     pub surface: Option<SurfaceCounts>,
+    /// Persistent notes the next request renders, estimated at four UTF-8 bytes a
+    /// token. Cleared turn reminders are excluded. Only notices use this count.
+    pub notes_tokens: Option<u64>,
     /// The fill of each step whose usage isn't how full the window was, read from the
     /// host rows the session's entries were mapped from ([`fill`]). Empty, every step's
     /// usage is its fill reading.
@@ -193,21 +196,42 @@ impl Facts {
         }
     }
 
-    /// A notice's conditions: [`Self::conditions`] and, when known, the newest request's
-    /// system-text and tool-definition counts, marked inexact because the host renders
-    /// them. Rides never carry these.
+    /// A notice's conditions: [`Self::conditions`], the newest request's system-text
+    /// and tool-definition counts, and the persistent notes the next request carries.
+    /// A declaring provider gets notes separately; others get them in the system
+    /// count. All are inexact because the host renders them. Compaction ride requests
+    /// omit all three surface counts.
     fn notice_conditions(
         &self,
         entries: &[Entry],
         moved: Option<&Moved>,
         steps: &prompt_view::Recent,
         floor_declared: bool,
+        notes_declared: bool,
     ) -> Conditions {
-        let conditions = self.conditions(entries, moved, steps, floor_declared);
+        let mut conditions = self.conditions(entries, moved, steps, floor_declared);
+        if let Some(notes) = self.notes_tokens {
+            conditions =
+                conditions.with_notes_tokens(SurfaceTokens::new(notes, false), notes_declared);
+        }
         match self.surface {
-            Some(counts) => conditions
-                .with_system_tokens(SurfaceTokens::new(counts.system, false))
-                .with_tools_tokens(SurfaceTokens::new(counts.tools, false)),
+            Some(counts) => {
+                let conditions =
+                    conditions.with_tools_tokens(SurfaceTokens::new(counts.tools, false));
+                if !notes_declared && self.notes_tokens.is_none() {
+                    // An unknown note count also makes the legacy combined count
+                    // unknown; the tool definitions remain independently countable.
+                    return conditions;
+                }
+                conditions.with_system_tokens(SurfaceTokens::new(
+                    counts.system.saturating_add(if notes_declared {
+                        0
+                    } else {
+                        self.notes_tokens.unwrap_or(0)
+                    }),
+                    false,
+                ))
+            }
             None => conditions,
         }
     }
@@ -464,6 +488,8 @@ impl Compaction {
     /// The catalog is read the same way for `compaction-signed-floor/v1` before Setup is
     /// sent, since Setup itself carries the session's signed floor only to a provider that
     /// declares it; conditions follow the same answer until the next Setup.
+    /// The separate note-count declaration is also read at each Setup and kept for
+    /// notices until the next one; an unreadable catalog keeps the legacy combined count.
     pub async fn setup(
         &self,
         session_ref: &str,
@@ -489,9 +515,10 @@ impl Compaction {
         // Both calls leave the module with the session's lock released, as every call to
         // another module does here: that lock also orders the session's model steps. What
         // they answer is stored under the lock below.
-        let (outcome, declared) = tokio::join!(
+        let (outcome, declared, notes_declared) = tokio::join!(
             provider::setup(route, &request),
-            route.provides(cortexkit_role_compaction::COMPACTION_ENTRY_SPEAKS_FOR_PROVIDES)
+            route.provides(cortexkit_role_compaction::COMPACTION_ENTRY_SPEAKS_FOR_PROVIDES),
+            route.provides(cortexkit_role_compaction::COMPACTION_NOTES_TOKENS_PROVIDES)
         );
         let entry_speaks_for = declared.unwrap_or_else(|error| {
             tracing::info!(target: "runner", session_ref, provider = %facts.provider, %error,
@@ -502,6 +529,11 @@ impl Compaction {
         let mut stored = self.load(session_ref)?;
         stored.setup.entry_speaks_for = entry_speaks_for;
         stored.setup.signed_floor = signed_floor;
+        stored.setup.notes_tokens = notes_declared.unwrap_or_else(|error| {
+            tracing::info!(target: "runner", session_ref, provider = %facts.provider, %error,
+                "the catalog couldn't say whether the provider takes separate note counts; they stay in the system count until the next Setup");
+            false
+        });
         match &outcome {
             SetupOutcome::Ready => {
                 stored.setup.ready = true;
@@ -924,6 +956,7 @@ impl Compaction {
                     stored.views.moved.as_ref(),
                     &self.steps.of(session_ref),
                     stored.setup.signed_floor,
+                    stored.setup.notes_tokens,
                 );
                 let counting = self.counts.counting(&facts.model);
                 let speaks_for = stored.setup.entry_speaks_for;
