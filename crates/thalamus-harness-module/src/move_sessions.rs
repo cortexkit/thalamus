@@ -226,6 +226,10 @@ pub(crate) const TABLES: &[(&str, Treatment)] = {
         ("harness_runner_output_ref_catalog", SessionRef),
         ("harness_runner_output_ref_id", ByTrigger),
         ("harness_runner_resealed_replies", SessionRef),
+        // The session's agent stream: its cursor, and the record ids the stream holds. The
+        // moved session goes on writing the same container's stream, which the row names.
+        ("harness_runner_agent_stream", SessionRef),
+        ("harness_runner_agent_stream_id", SessionRef),
         ("runner_compaction_session", SessionRef),
         ("runner_compaction_progress", SessionRef),
         ("runner_history_floor", SessionRef),

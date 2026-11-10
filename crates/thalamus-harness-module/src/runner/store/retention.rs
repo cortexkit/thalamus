@@ -47,6 +47,8 @@ const CONTENT_TABLES: &[&str] = &[
     "harness_runner_session_usage",
     "harness_runner_model_digest",
     "harness_runner_content_source",
+    "harness_runner_agent_stream",
+    "harness_runner_agent_stream_id",
 ];
 
 pub(super) fn enable(db: &SqliteStore) -> Result<(), Error> {

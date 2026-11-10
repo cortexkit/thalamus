@@ -1,0 +1,807 @@
+//! The agent streams against the stand-in session door: frames, the cursor rule, the
+//! resend after Engram loses bytes, pacing, snapshots with their checkpoint and trim,
+//! Stop codes, a restored store, and rebuilding missing harness data.
+use super::cursor::Position;
+use super::door::Door;
+use super::frame::{self, Decoder, Kind};
+use super::producer::{Driver, Head, Heads, Hosts, Parts};
+use super::restore::Replay;
+use super::sources::Source;
+use super::stand_in::StandInDoor;
+use super::*;
+use std::time::Duration;
+
+/// The sessions a test streams, changed as it goes.
+#[derive(Default)]
+struct FixedHeads(Mutex<Vec<Head>>);
+
+#[async_trait::async_trait]
+impl Heads for FixedHeads {
+    async fn heads(&self) -> Result<Vec<Head>, crate::Error> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+}
+
+/// A host whose OpenCode 2 session info is fixed.
+struct FixedHosts(Mutex<Vec<u8>>);
+
+#[async_trait::async_trait]
+impl Hosts for FixedHosts {
+    async fn session_info(&self, _native: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(Some(self.0.lock().unwrap().clone()))
+    }
+    async fn version(&self, _harness: &str) -> String {
+        "test-1".into()
+    }
+}
+
+struct Rig {
+    dir: tempfile::TempDir,
+    store: Arc<cortexkit_store::SqliteStore>,
+    _ledger: crate::management::SharedLedger,
+    door: Arc<StandInDoor>,
+    heads: Arc<FixedHeads>,
+    hosts: Arc<FixedHosts>,
+    stops: Arc<Mutex<Vec<Option<String>>>>,
+}
+
+fn pacing() -> Pacing {
+    Pacing {
+        backoff_start: Duration::ZERO,
+        backoff_max: Duration::ZERO,
+        poll: Duration::ZERO,
+        sweep: Duration::ZERO,
+        ..Pacing::default()
+    }
+}
+
+fn rig(door: StandInDoor) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
+    Rig {
+        dir,
+        store,
+        _ledger: ledger,
+        door: Arc::new(door),
+        heads: Arc::default(),
+        hosts: Arc::new(FixedHosts(Mutex::new(
+            br#"{"id":"ses_1","title":"t"}"#.to_vec(),
+        ))),
+        stops: Arc::default(),
+    }
+}
+
+impl Rig {
+    fn driver(&self, pacing: Pacing, restored: bool) -> Driver {
+        let stops = self.stops.clone();
+        Driver::new(Parts {
+            store: self.store.clone(),
+            door: self.door.clone(),
+            heads: self.heads.clone(),
+            hosts: self.hosts.clone(),
+            pacing,
+            restored,
+            stops: Arc::new(move |reason| stops.lock().unwrap().push(reason)),
+        })
+        .unwrap()
+    }
+
+    /// A Pi-like session streaming the file `name` in the rig's folder.
+    fn file_head(&self, session_ref: &str, name: &str, activity: u64) -> std::path::PathBuf {
+        let path = self.dir.path().join(name);
+        self.heads.0.lock().unwrap().push(Head {
+            session_ref: session_ref.into(),
+            harness: "pi".into(),
+            native: name.into(),
+            source: Source::File { path: path.clone() },
+            project_root: self.dir.path().display().to_string(),
+            last_activity: activity,
+        });
+        path
+    }
+
+    /// What the door's stream replays to, read from its floor.
+    fn replay(&self, session_ref: &str) -> Replay {
+        let (floor, bytes) = self.door.stream(&container_ref(session_ref));
+        let mut replay = Replay::default();
+        let mut decoder = Decoder::new(floor);
+        for frame in decoder.feed(&bytes).unwrap() {
+            replay.apply(frame).unwrap();
+        }
+        decoder.finish().unwrap();
+        replay
+    }
+
+    fn stored(&self, session_ref: &str) -> cursor::Cursor {
+        cursor::Cursors::open(self.store.clone())
+            .unwrap()
+            .load(session_ref)
+            .unwrap()
+            .unwrap()
+    }
+}
+
+fn append(path: &std::path::Path, lines: &[&str]) {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    for line in lines {
+        writeln!(file, "{line}").unwrap();
+    }
+}
+
+#[test]
+fn frames_decode_across_any_page_split_and_refuse_what_they_cant_place() {
+    let frames = [
+        (Kind::Header, b"{\"format\":1}".to_vec()),
+        (Kind::FileAppend, vec![b'x'; 70]),
+        (Kind::RecordPut, Vec::new()),
+        (Kind::RecordSnapshot, b"{}".to_vec()),
+    ];
+    let bytes: Vec<u8> = frames
+        .iter()
+        .flat_map(|(kind, payload)| frame::encode(*kind, payload))
+        .collect();
+    assert_eq!(&bytes[..4], b"TAS1");
+    assert_eq!(bytes[4], 1);
+    assert_eq!(&bytes[5..8], &[0, 0, 0]);
+    assert_eq!(u64::from_be_bytes(bytes[8..16].try_into().unwrap()), 12);
+    for page in [1, 3, 16, 17, 64, bytes.len()] {
+        let mut decoder = Decoder::new(0);
+        let mut decoded = Vec::new();
+        for chunk in bytes.chunks(page) {
+            decoded.extend(decoder.feed(chunk).unwrap());
+        }
+        decoder.finish().unwrap();
+        let got: Vec<(Kind, Vec<u8>)> = decoded
+            .into_iter()
+            .map(|frame| (frame.kind, frame.payload))
+            .collect();
+        assert_eq!(got, frames.to_vec(), "page size {page}");
+    }
+    let mut bad = bytes.clone();
+    bad[0] = b'X';
+    assert_eq!(
+        Decoder::new(0).feed(&bad).unwrap_err().code(),
+        "agent_stream_unknown_magic"
+    );
+    let mut bad = bytes.clone();
+    bad[4] = 200;
+    assert_eq!(
+        Decoder::new(0).feed(&bad).unwrap_err().code(),
+        "agent_stream_unknown_kind"
+    );
+    let mut bad = bytes.clone();
+    bad[6] = 1;
+    assert_eq!(
+        Decoder::new(0).feed(&bad).unwrap_err().code(),
+        "agent_stream_reserved_byte"
+    );
+    let mut decoder = Decoder::new(0);
+    decoder.feed(&bytes[..20]).unwrap();
+    assert_eq!(
+        decoder.finish().unwrap_err().code(),
+        "agent_stream_truncated"
+    );
+    // A stream read from a trimmed floor starts its offsets there.
+    let mut decoder = Decoder::new(1000);
+    assert_eq!(decoder.feed(&bytes).unwrap()[1].start, 1000 + 16 + 12);
+}
+
+#[test]
+fn a_container_is_the_labelled_hash_of_the_session_ref() {
+    use sha2::{Digest, Sha256};
+    let reference = "thalamus-harness:pi:ses_1";
+    let mut hasher = Sha256::new();
+    hasher.update(b"thalamus-agent-stream/v1\0thalamus-harness:pi:ses_1");
+    assert_eq!(
+        container_ref(reference),
+        door::hex(&hasher.finalize()[..16])
+    );
+    assert_eq!(container_ref(reference).len(), 32);
+    assert_ne!(
+        container_ref(reference),
+        container_ref("thalamus-harness:pi:ses_2")
+    );
+}
+
+/// The cursor moves only in the transaction recording a successful admit: a refused
+/// admit leaves the stored end at Engram's, and the next admit goes on from there.
+#[tokio::test]
+async fn the_cursor_moves_only_with_a_successful_admit() {
+    let rig = rig(StandInDoor::uploading());
+    let path = rig.file_head("s1", "s1.jsonl", 1);
+    let container = container_ref("s1");
+    append(&path, &["{\"n\":1}", "{\"n\":2}"]);
+    let mut driver = rig.driver(pacing(), false);
+    driver.settle().await;
+    let first = rig.stored("s1");
+    assert_eq!(first.end, rig.door.stream(&container).1.len() as u64);
+    assert!(first.end > 0);
+
+    append(&path, &["{\"n\":3}"]);
+    rig.door
+        .refuse_next("session.admit", "unavailable", serde_json::Value::Null);
+    driver.round().await;
+    // Refused: Engram's end and the stored cursor are where they were.
+    assert_eq!(rig.door.stream(&container).1.len() as u64, first.end);
+    assert_eq!(rig.stored("s1").end, first.end);
+    assert_eq!(rig.stored("s1").position, first.position);
+
+    driver.settle().await;
+    let after = rig.stored("s1");
+    assert_eq!(after.end, rig.door.stream(&container).1.len() as u64);
+    assert!(after.end > first.end);
+    assert_eq!(rig.replay("s1").file, std::fs::read(&path).unwrap());
+    assert_eq!(driver.cursor("s1").unwrap(), after);
+}
+
+/// Engram loses admitted bytes its cloud copy didn't hold. The producer checks Engram's
+/// digest at its end against the hash state recorded there, and derives the missing
+/// frames again from the file: the stream ends up holding the file exactly.
+#[tokio::test]
+async fn bytes_engram_lost_are_resent_from_its_end() {
+    let rig = rig(StandInDoor::new());
+    let path = rig.file_head("s1", "s1.jsonl", 1);
+    let container = container_ref("s1");
+    append(&path, &["{\"a\":1}"]);
+    let mut driver = rig.driver(pacing(), false);
+    driver.settle().await;
+    // The first fill was covered: the cloud holds it.
+    let covered = rig.stored("s1");
+    assert!(covered.covered);
+    assert_eq!(covered.cloud, covered.end);
+
+    append(&path, &["{\"b\":2}"]);
+    driver.settle().await;
+    let through_b = rig.stored("s1").end;
+    rig.door.upload(&container, Some(through_b));
+    append(&path, &["{\"c\":3}"]);
+    driver.settle().await;
+    append(&path, &["{\"d\":4}"]);
+    driver.settle().await;
+    let before = rig.stored("s1").end;
+    assert!(before > through_b);
+
+    // Engram loses everything past its cloud copy, then a new line arrives.
+    rig.door.lose_unconfirmed(&container);
+    assert_eq!(rig.door.stream(&container).1.len() as u64, through_b);
+    append(&path, &["{\"e\":5}"]);
+    driver.settle().await;
+
+    assert_eq!(driver.stopped("s1"), None);
+    assert_eq!(rig.replay("s1").file, std::fs::read(&path).unwrap());
+    assert_eq!(
+        rig.stored("s1").end,
+        rig.door.stream(&container).1.len() as u64
+    );
+}
+
+/// Engram's end below ours that is no frame end this stream recorded, or whose digest
+/// isn't the one recorded there, stops the stream by name; nothing is admitted at a
+/// guessed offset.
+#[tokio::test]
+async fn an_engram_end_the_stream_cant_verify_stops_it_by_name() {
+    let rig = rig(StandInDoor::new());
+    let path = rig.file_head("s1", "s1.jsonl", 1);
+    let container = container_ref("s1");
+    append(&path, &["{\"a\":1}"]);
+    let mut driver = rig.driver(pacing(), false);
+    driver.settle().await;
+    append(&path, &["{\"b\":2}"]);
+    driver.settle().await;
+    // Corrupt the hash state recorded for the cloud's end.
+    let cursors = cursor::Cursors::open(rig.store.clone()).unwrap();
+    let mut stored = rig.stored("s1");
+    let cloud = stored.cloud;
+    for entry in &mut stored.unconfirmed {
+        if entry.end == cloud {
+            let mut state = hash::State::default();
+            state.update(b"something else");
+            entry.hash = hash::save(&state);
+        }
+    }
+    cursors.rewound(&stored).unwrap();
+    let mut driver = rig.driver(pacing(), false);
+    rig.door.lose_unconfirmed(&container);
+    append(&path, &["{\"c\":3}"]);
+    driver.settle().await;
+    assert_eq!(
+        driver.stopped("s1").map(|(code, _)| code).as_deref(),
+        Some("agent_stream_digest_mismatch")
+    );
+    assert_eq!(rig.door.stream(&container).1.len() as u64, cloud);
+}
+
+/// A first fill admits up to its own window past the cloud, within the first-fill total,
+/// then covers once; after that the stream keeps to the steady window, polling
+/// `session.offsets` while it is full, and all steady streams keep to the steady total.
+#[tokio::test]
+async fn first_fill_and_steady_windows_hold_and_a_first_fill_covers_once() {
+    let rig = rig(StandInDoor::new());
+    let a = rig.file_head("a", "a.jsonl", 2);
+    let b = rig.file_head("b", "b.jsonl", 1);
+    let line = "x".repeat(99);
+    for _ in 0..100 {
+        append(&a, &[&line]);
+        append(&b, &[&line]);
+    }
+    let windows = Pacing {
+        steady_window: 1_000,
+        steady_total: 1_500,
+        first_fill_window: 4_000,
+        first_fill_total: 6_000,
+        pass_budget: 300,
+        ..pacing()
+    };
+    let frame = 300 + frame::HEADER_LEN as u64;
+    let mut driver = rig.driver(windows.clone(), false);
+    // The newest session fills first, up to its window, and covers once.
+    let mut rounds = 0;
+    while rig.door.calls("session.cover") == 0 {
+        driver.round().await;
+        let ahead = rig.stored("a").end - rig.stored("a").cloud;
+        assert!(ahead <= windows.first_fill_window + frame, "{ahead}");
+        rounds += 1;
+        assert!(rounds < 1000);
+    }
+    assert!(rig.stored("a").end >= windows.first_fill_window);
+    driver.round().await;
+    assert!(rig.stored("a").covered);
+    assert_eq!(rig.door.calls("session.cover"), 1);
+    // Both streams go on until they are caught up or full; neither covers twice.
+    driver.settle().await;
+    for key in ["a", "b"] {
+        let stored = rig.stored(key);
+        assert!(stored.covered, "{key}");
+        assert!(
+            stored.end - stored.cloud <= windows.steady_window + frame,
+            "{key}: {}",
+            stored.end - stored.cloud
+        );
+    }
+    assert_eq!(rig.door.calls("session.cover"), 2);
+    let total: u64 = ["a", "b"]
+        .iter()
+        .map(|key| rig.stored(key).end - rig.stored(key).cloud)
+        .sum();
+    assert!(total <= windows.steady_total + frame, "{total}");
+    // While full, the streams poll offsets; once the cloud catches up they go on, and
+    // never cover again.
+    let polls = rig.door.calls("session.offsets");
+    driver.round().await;
+    assert!(rig.door.calls("session.offsets") > polls);
+    for _ in 0..100 {
+        rig.door.upload(&container_ref("a"), None);
+        rig.door.upload(&container_ref("b"), None);
+        driver.settle().await;
+    }
+    assert_eq!(rig.replay("a").file, std::fs::read(&a).unwrap());
+    assert_eq!(rig.replay("b").file, std::fs::read(&b).unwrap());
+    assert_eq!(rig.door.calls("session.cover"), 2);
+}
+
+/// A first fill whose session is smaller than its window covers when it is fully
+/// admitted, once; later lines go out under the steady window without another cover.
+#[tokio::test]
+async fn a_small_first_fill_covers_once_when_fully_admitted() {
+    let rig = rig(StandInDoor::new());
+    let path = rig.file_head("s1", "s1.jsonl", 1);
+    append(&path, &["{\"a\":1}", "{\"b\":2}"]);
+    let mut driver = rig.driver(pacing(), false);
+    driver.settle().await;
+    assert_eq!(rig.door.calls("session.cover"), 1);
+    let stored = rig.stored("s1");
+    assert!(stored.covered);
+    assert_eq!(stored.cloud, stored.end);
+    for n in 0..5 {
+        append(&path, &[&format!("{{\"n\":{n}}}")]);
+        driver.settle().await;
+    }
+    assert_eq!(rig.door.calls("session.cover"), 1);
+    assert_eq!(rig.replay("s1").file, std::fs::read(&path).unwrap());
+}
+
+/// A rewritten file goes out whole as a `file_snapshot` on admits of its own; the
+/// producer checkpoints exactly that frame, trims to its start once the cloud holds it,
+/// and a read from the new floor still rebuilds the file.
+#[tokio::test]
+async fn a_snapshot_is_checkpointed_then_trimmed_once_the_cloud_holds_it() {
+    let rig = rig(StandInDoor::new());
+    let path = rig.file_head("s1", "s1.jsonl", 1);
+    let container = container_ref("s1");
+    append(&path, &["{\"a\":1}", "{\"b\":2}"]);
+    let mut driver = rig.driver(pacing(), false);
+    driver.settle().await;
+    let before = rig.stored("s1").end;
+    std::fs::write(&path, b"{\"rewritten\":true}\n").unwrap();
+    driver.settle().await;
+    let stored = rig.stored("s1");
+    let start = before;
+    let end = stored.end;
+    // The snapshot is one admit: it starts and ends on admit boundaries.
+    assert!(rig.door.records(&container).contains(&(start, end)));
+    assert_eq!(rig.door.checkpoints(&container), [(start, end)].into());
+    // The cloud doesn't hold it yet: the trim waits.
+    assert_eq!(rig.door.stream(&container).0, 0);
+    assert_eq!(rig.door.calls("session.trim"), 0);
+    assert!(stored.retention.is_some());
+    rig.door.upload(&container, None);
+    driver.settle().await;
+    assert_eq!(rig.door.stream(&container).0, start);
+    assert_eq!(rig.stored("s1").retention, None);
+    assert_eq!(rig.replay("s1").file, b"{\"rewritten\":true}\n");
+    // The stream goes on above the floor.
+    append(&path, &["{\"c\":3}"]);
+    driver.settle().await;
+    assert_eq!(rig.replay("s1").file, std::fs::read(&path).unwrap());
+}
+
+/// Every Stop code in Engram's admit table stops the stream, names it on health, and is
+/// never sent again; a Retry code is retried.
+#[tokio::test]
+async fn stop_codes_are_never_retried() {
+    let stops: Vec<&str> = refusals::STREAM_REFUSALS
+        .iter()
+        .filter(|row| {
+            row.methods.contains(&"session.admit")
+                && row.next == refusals::Next::Stop
+                && row.code != "offset_mismatch"
+        })
+        .map(|row| row.code)
+        .collect();
+    assert!(stops.contains(&"lease_held_elsewhere"));
+    assert!(stops.contains(&"cut_pending_handoff"));
+    assert!(stops.contains(&"record_too_large"));
+    for code in stops {
+        let rig = rig(StandInDoor::uploading());
+        let path = rig.file_head("s1", "s1.jsonl", 1);
+        append(&path, &["{\"a\":1}"]);
+        rig.door
+            .refuse_next("session.admit", code, serde_json::Value::Null);
+        let mut driver = rig.driver(pacing(), false);
+        for _ in 0..20 {
+            append(&path, &["{\"more\":1}"]);
+            driver.round().await;
+        }
+        assert_eq!(rig.door.calls("session.admit"), 1, "{code} was sent again");
+        assert_eq!(
+            driver.stopped("s1").map(|(stopped, _)| stopped).as_deref(),
+            Some(code)
+        );
+        assert_eq!(
+            rig.stops.lock().unwrap().last().cloned().flatten(),
+            Some(format!("agent stream stopped: s1: {code}"))
+        );
+    }
+    for code in ["unavailable", "lease_acquiring", "lease_unavailable"] {
+        let rig = rig(StandInDoor::uploading());
+        let path = rig.file_head("s1", "s1.jsonl", 1);
+        append(&path, &["{\"a\":1}"]);
+        rig.door
+            .refuse_next("session.admit", code, serde_json::Value::Null);
+        let mut driver = rig.driver(pacing(), false);
+        // The refused pass ends one settling; the retry comes with the next.
+        driver.settle().await;
+        driver.settle().await;
+        assert_eq!(driver.stopped("s1"), None, "{code}");
+        assert_eq!(
+            rig.replay("s1").file,
+            std::fs::read(&path).unwrap(),
+            "{code}"
+        );
+    }
+}
+
+/// Our store restored to an older copy: the cursor is behind Engram. The producer checks
+/// it against Engram's offsets and digest, reads the stream back and verifies it, and
+/// stands at Engram's end; the next pass sends only what the file holds beyond it.
+#[tokio::test]
+async fn a_restored_store_reads_the_stream_back_before_admitting() {
+    let rig = rig(StandInDoor::uploading());
+    let path = rig.file_head("s1", "s1.jsonl", 1);
+    let container = container_ref("s1");
+    append(&path, &["{\"a\":1}"]);
+    let mut driver = rig.driver(pacing(), false);
+    driver.settle().await;
+    let old = rig.stored("s1");
+    append(&path, &["{\"b\":2}", "{\"c\":3}"]);
+    driver.settle().await;
+    let engram_end = rig.door.stream(&container).1.len() as u64;
+    drop(driver);
+    // Put the older cursor back, as a restored store holds it.
+    cursor::Cursors::open(rig.store.clone())
+        .unwrap()
+        .rewound(&old)
+        .unwrap();
+    append(&path, &["{\"d\":4}"]);
+    let admits = rig.door.calls("session.admit");
+    let mut driver = rig.driver(pacing(), true);
+    driver.settle().await;
+    assert_eq!(driver.stopped("s1"), None);
+    assert!(rig.door.calls("session.read") > 0);
+    assert_eq!(rig.replay("s1").file, std::fs::read(&path).unwrap());
+    // Only the new line went out after the read.
+    assert_eq!(rig.door.calls("session.admit"), admits + 1);
+    assert!(rig.stored("s1").end > engram_end);
+}
+
+/// The restore lists what it would rebuild before doing anything, rebuilds a missing
+/// session file byte for byte from its stream, and leaves present data alone.
+#[tokio::test]
+async fn restore_rebuilds_a_missing_file_and_leaves_present_data_alone() {
+    let rig = rig(StandInDoor::uploading());
+    let gone = rig.file_head("gone", "gone.jsonl", 2);
+    let kept = rig.file_head("kept", "kept.jsonl", 1);
+    append(&gone, &["{\"a\":1}", "{\"b\":2}"]);
+    append(&kept, &["{\"k\":1}"]);
+    let mut driver = rig.driver(pacing(), false);
+    driver.settle().await;
+    let original = std::fs::read(&gone).unwrap();
+    std::fs::remove_file(&gone).unwrap();
+    struct Known(Vec<Head>);
+    impl restore::RestoreHeads for Known {
+        fn head(&self, session_ref: &str) -> Option<Head> {
+            self.0
+                .iter()
+                .find(|head| head.session_ref == session_ref)
+                .cloned()
+        }
+    }
+    let restorer = Restorer {
+        door: Door::new(rig.door.clone() as Arc<dyn door::Transport>),
+        cursors: Arc::new(cursor::Cursors::open(rig.store.clone()).unwrap()),
+        heads: Arc::new(Known(rig.heads.0.lock().unwrap().clone())),
+        opencode2: None,
+    };
+    let plan = restorer
+        .run(RestoreRequest {
+            dry_run: true,
+            sessions: None,
+        })
+        .await
+        .unwrap();
+    let actions: Vec<(String, String)> = plan["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            (
+                entry["session_ref"].as_str().unwrap().into(),
+                entry["action"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            ("gone".to_string(), "rebuild".to_string()),
+            ("kept".to_string(), "present".to_string())
+        ]
+    );
+    assert!(!gone.exists(), "a dry run writes nothing");
+    let done = restorer
+        .run(RestoreRequest {
+            dry_run: false,
+            sessions: Some(vec!["gone".into(), "nobody".into()]),
+        })
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&gone).unwrap(), original);
+    let sessions = done["sessions"].as_array().unwrap();
+    assert!(sessions
+        .iter()
+        .any(|entry| entry["session_ref"] == "gone" && entry["action"] == "rebuilt"));
+    assert!(sessions.iter().any(|entry| entry["session_ref"] == "nobody"
+        && entry["refused"]["code"] == "agent_stream_unknown_session"));
+}
+
+/// Only an unscoped direct caller, the operator, may run the restore.
+#[tokio::test]
+async fn only_the_operator_may_restore() {
+    let body = br#"{"method":"agent_streams.restore","params":{"dry_run":true}}"#;
+    assert!(is_restore(body));
+    assert!(!is_restore(br#"{"method":"events_get"}"#));
+    let module = subc_protocol::Principal::Reserved {
+        module_id: "prefrontal-core".into(),
+    };
+    for (principal, scoped) in [
+        (Some(&module), false),
+        (None, false),
+        (Some(&subc_protocol::Principal::Direct), true),
+    ] {
+        assert_eq!(
+            serve_restore(None, principal, scoped, body)
+                .await
+                .unwrap_err()
+                .0,
+            "caller_forbidden"
+        );
+    }
+    assert_eq!(
+        serve_restore(None, Some(&subc_protocol::Principal::Direct), false, body)
+            .await
+            .unwrap_err()
+            .0,
+        "unavailable"
+    );
+}
+
+const OPENCODE2_SCHEMA: &str = "
+    CREATE TABLE `session_message` (`id` text PRIMARY KEY, `session_id` text NOT NULL,
+        `type` text NOT NULL, `seq` integer NOT NULL, `time_created` integer NOT NULL,
+        `time_updated` integer NOT NULL, `data` text NOT NULL);
+    CREATE TABLE `session_part` (`message_id` text NOT NULL, `session_id` text NOT NULL,
+        `ordinal` integer NOT NULL, `type` text NOT NULL, `call_id` text,
+        `time_created` integer NOT NULL, `time_updated` integer NOT NULL,
+        `data` text NOT NULL, CONSTRAINT `session_part_pk` PRIMARY KEY(`message_id`, `ordinal`));
+    CREATE TABLE `blob_ref` (`session_id` text NOT NULL, `message_id` text NOT NULL,
+        `hash` text NOT NULL, `seq` integer NOT NULL,
+        CONSTRAINT `blob_ref_pk` PRIMARY KEY(`session_id`, `message_id`, `hash`));
+    CREATE TABLE `blob` (`hash` text PRIMARY KEY, `mime` text NOT NULL, `bytes` integer NOT NULL,
+        `width` integer, `height` integer, `data` blob NOT NULL, `time_created` integer NOT NULL);
+    CREATE UNIQUE INDEX `session_message_session_seq_idx` ON `session_message` (`session_id`,`seq`);";
+
+struct Database(rusqlite::Connection);
+
+impl Database {
+    fn put(&self, id: &str, kind: &str, seq: i64, updated: i64, data: &str) {
+        self.0
+            .execute(
+                "INSERT INTO session_message VALUES (?1,'ses_1',?2,?3,1,?4,?5)
+                 ON CONFLICT(id) DO UPDATE SET time_updated = ?4, data = ?5",
+                rusqlite::params![id, kind, seq, updated, data],
+            )
+            .unwrap();
+    }
+
+    /// Every message as the stream should hold it, in `seq` order, up to the first
+    /// unfinished reply.
+    fn expected(&self) -> Vec<(String, Vec<u8>)> {
+        let mut statement = self
+            .0
+            .prepare("SELECT id, type, data FROM session_message ORDER BY seq")
+            .unwrap();
+        let rows: Vec<(String, String, String)> = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        rows.into_iter()
+            .take_while(|(_, kind, data)| kind != "assistant" || data.contains("completed"))
+            .map(|(id, kind, data)| {
+                let payload = records::record(&id, &kind, &data);
+                (id, payload)
+            })
+            .collect()
+    }
+}
+
+fn record_rig() -> (Rig, Database) {
+    let rig = rig(StandInDoor::uploading());
+    let database = rig.dir.path().join("opencode.db");
+    let db = rusqlite::Connection::open(&database).unwrap();
+    db.execute_batch(OPENCODE2_SCHEMA).unwrap();
+    rig.heads.0.lock().unwrap().push(Head {
+        session_ref: "oc".into(),
+        harness: "opencode2".into(),
+        native: "ses_1".into(),
+        source: Source::Records {
+            database,
+            native: "ses_1".into(),
+        },
+        project_root: rig.dir.path().display().to_string(),
+        last_activity: 1,
+    });
+    (rig, Database(db))
+}
+
+/// An OpenCode 2 session streams its info and each finished message as OpenCode's public
+/// shape, holds back an unfinished reply, sends an edited message again and a removal
+/// once the session's run ends, and its stream replays to the session's rows.
+#[tokio::test]
+async fn a_record_stream_follows_puts_edits_and_removals() {
+    let (rig, db) = record_rig();
+    let user = r#"{"time":{"created":1},"text":"hello"}"#;
+    let done = |text: &str| format!(r#"{{"time":{{"created":2,"completed":3}},"text":"{text}"}}"#);
+    db.put("msg_1", "user", 1, 10, user);
+    db.put("msg_2", "assistant", 2, 11, &done("hi"));
+    db.put("msg_3", "user", 3, 12, user);
+    db.put("msg_4", "assistant", 4, 13, r#"{"time":{"created":4}}"#);
+    let mut driver = rig.driver(pacing(), false);
+    driver.settle().await;
+    let replay = rig.replay("oc");
+    assert_eq!(replay.records, db.expected());
+    assert_eq!(replay.records.len(), 3, "the unfinished reply waits");
+    assert_eq!(
+        replay.info.as_deref(),
+        Some(&br#"{"id":"ses_1","title":"t"}"#[..])
+    );
+    assert_eq!(replay.header.unwrap()["harness"], "opencode2");
+
+    // The reply finishes; an earlier message is edited.
+    db.put("msg_4", "assistant", 4, 20, &done("there"));
+    db.put("msg_2", "assistant", 2, 21, &done("hi, edited"));
+    note("oc", Change::Finished);
+    driver.settle().await;
+    assert_eq!(rig.replay("oc").records, db.expected());
+
+    // An undo removes the newest turn; the run's end compares ids and sends the removal.
+    db.0.execute("DELETE FROM session_message WHERE seq >= 3", [])
+        .unwrap();
+    note("oc", Change::RunEnded);
+    driver.settle().await;
+    assert_eq!(rig.replay("oc").records, db.expected());
+    assert_eq!(rig.replay("oc").records.len(), 2);
+    let ids = cursor::Cursors::open(rig.store.clone())
+        .unwrap()
+        .ids("oc")
+        .unwrap();
+    assert_eq!(ids, ["msg_1".to_string(), "msg_2".to_string()].into());
+}
+
+/// A record stream that grew past twice its message bytes is rewritten as one
+/// `record_snapshot`, checkpointed and trimmed to; a read from the floor still rebuilds
+/// the session.
+#[tokio::test]
+async fn a_record_stream_grown_past_twice_its_messages_is_snapshotted() {
+    let (rig, db) = record_rig();
+    let mut driver = rig.driver(pacing(), false);
+    db.put(
+        "msg_1",
+        "user",
+        1,
+        10,
+        r#"{"time":{"created":1},"text":"a"}"#,
+    );
+    driver.settle().await;
+    for edit in 0..10 {
+        db.put(
+            "msg_1",
+            "user",
+            1,
+            11 + edit,
+            &format!(r#"{{"time":{{"created":1}},"text":"edit {edit}"}}"#),
+        );
+        note("oc", Change::RunEnded);
+        driver.settle().await;
+    }
+    let container = container_ref("oc");
+    let floor = rig.door.stream(&container).0;
+    assert!(floor > 0, "the stream was trimmed to a snapshot");
+    assert_eq!(rig.door.checkpoints(&container).keys().last(), Some(&floor));
+    let replay = rig.replay("oc");
+    assert!(replay.header.is_none(), "the header was trimmed away");
+    assert_eq!(replay.records, db.expected());
+    // Once snapshotted, the stream doesn't snapshot again until its own edits grow it.
+    let snapshots = rig.door.checkpoints(&container).len();
+    note("oc", Change::RunEnded);
+    driver.settle().await;
+    assert_eq!(rig.door.checkpoints(&container).len(), snapshots);
+    assert!(matches!(
+        rig.stored("oc").position,
+        Position::Records { .. }
+    ));
+}
+
+/// A message OpenCode keeps partly in `session_part` rows stops its stream by name rather
+/// than stream a record its restore would get wrong.
+#[tokio::test]
+async fn a_message_with_parts_stops_its_stream_by_name() {
+    let (rig, db) = record_rig();
+    db.put("msg_1", "user", 1, 10, r#"{"time":{"created":1}}"#);
+    db.0.execute(
+        "INSERT INTO session_part VALUES ('msg_1','ses_1',0,'text',NULL,1,1,'{}')",
+        [],
+    )
+    .unwrap();
+    let mut driver = rig.driver(pacing(), false);
+    driver.settle().await;
+    assert_eq!(
+        driver.stopped("oc").map(|(code, _)| code).as_deref(),
+        Some("agent_stream_record_parts")
+    );
+}

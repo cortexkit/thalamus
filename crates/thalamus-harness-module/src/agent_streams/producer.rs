@@ -1,0 +1,894 @@
+//! The one background task that produces every agent stream.
+//!
+//! Each round it gives every steady stream with new data a pass, then the one stream in
+//! its first fill, newest activity first, so a first fill never delays another session's
+//! new messages. A pass derives frames from the harness data with read-only handles,
+//! never takes a session's lock, and runs on this task, not on any step or turn path:
+//! hosts only [`super::note`] a change, which never blocks.
+use super::cursor::{Cursor, Cursors, IdChanges, Position, Unconfirmed};
+use super::door::{Door, DoorError, Transport};
+use super::frame::Kind;
+use super::sources::{Out, Produced, Source, SourceError};
+use super::writer::{Outcome, PendingFrame, Writer};
+use super::{Change, Pacing};
+use cortexkit_store::SqliteStore;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+/// One session the producer streams.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Head {
+    pub session_ref: String,
+    pub harness: String,
+    pub native: String,
+    pub source: Source,
+    /// The session's project folder, where a restored OpenCode 2 session is imported.
+    pub project_root: String,
+    /// When the session was last active (runner clock, ms): first fills go newest first.
+    pub last_activity: u64,
+}
+
+/// The sessions to stream: every agent head the runner holds a record for.
+#[async_trait::async_trait]
+pub(crate) trait Heads: Send + Sync {
+    async fn heads(&self) -> Result<Vec<Head>, crate::Error>;
+}
+
+/// What the producer asks the hosts: OpenCode 2's public session info and each host's
+/// version for a stream's header.
+#[async_trait::async_trait]
+pub(crate) trait Hosts: Send + Sync {
+    /// The session's public `Session.Info`, encoded; `None` when the server holds no such
+    /// session or isn't running.
+    async fn session_info(&self, native: &str) -> Result<Option<Vec<u8>>, String>;
+    async fn version(&self, harness: &str) -> String;
+}
+
+/// Reports which streams are stopped, for the module's health: `None` when none is.
+pub(crate) type StopSink = Arc<dyn Fn(Option<String>) + Send + Sync>;
+
+/// A stream's state in this run of the producer.
+struct Stream {
+    head: Head,
+    cursor: Option<Cursor>,
+    /// The harness data may hold something the stream doesn't.
+    dirty: bool,
+    /// Compare the session's record ids with the stream's on the next caught-up pass.
+    removals: bool,
+    /// Look at every streamed record for edits, or the whole file prefix for changes.
+    full_scan: bool,
+    retry_at: Option<Instant>,
+    backoff: Duration,
+    stopped: Option<(String, String)>,
+    pending: Option<PendingFrame>,
+    covering: bool,
+    /// When `session.offsets` was last read for this stream.
+    polled: Option<Instant>,
+}
+
+impl Stream {
+    fn new(head: Head) -> Self {
+        Self {
+            head,
+            cursor: None,
+            dirty: true,
+            removals: true,
+            full_scan: true,
+            retry_at: None,
+            backoff: Duration::ZERO,
+            stopped: None,
+            pending: None,
+            covering: false,
+            polled: None,
+        }
+    }
+
+    fn ahead(&self) -> u64 {
+        self.cursor
+            .as_ref()
+            .map_or(0, |cursor| cursor.end.saturating_sub(cursor.cloud))
+    }
+
+    fn covered(&self) -> bool {
+        self.cursor.as_ref().is_some_and(|cursor| cursor.covered)
+    }
+
+    fn ready(&self, now: Instant) -> bool {
+        self.stopped.is_none() && !self.covering && self.retry_at.is_none_or(|at| at <= now)
+    }
+}
+
+/// A running producer. Dropping it stops the task.
+pub struct Producer {
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Producer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+pub(crate) struct Parts {
+    pub store: Arc<SqliteStore>,
+    pub door: Arc<dyn Transport>,
+    pub heads: Arc<dyn Heads>,
+    pub hosts: Arc<dyn Hosts>,
+    pub pacing: Pacing,
+    /// The store was restored under this run: check every cursor against Engram first.
+    pub restored: bool,
+    pub stops: StopSink,
+}
+
+/// Start the producer for the module's start.
+#[allow(clippy::too_many_arguments)]
+pub fn start(
+    store: Arc<SqliteStore>,
+    door: Arc<dyn Transport>,
+    runner: &Arc<crate::runner::Runner>,
+    opencode2: Option<Arc<crate::opencode2::Opencode2Host>>,
+    claude_code_version: Option<String>,
+    health: &Arc<crate::health::Health>,
+    restored: bool,
+) -> Result<Producer, crate::Error> {
+    let health = health.clone();
+    spawn(Parts {
+        heads: Arc::new(RunnerHeads::new(store.clone(), runner)),
+        hosts: Arc::new(LiveHosts {
+            opencode2,
+            claude_code_version,
+        }),
+        store,
+        door,
+        pacing: Pacing::default(),
+        restored,
+        stops: Arc::new(move |reason| health.agent_streams(reason)),
+    })
+}
+
+pub(crate) fn spawn(parts: Parts) -> Result<Producer, crate::Error> {
+    let mut task = task(parts)?;
+    Ok(Producer {
+        task: tokio::spawn(async move { task.run().await }),
+    })
+}
+
+fn task(parts: Parts) -> Result<Task, crate::Error> {
+    let cursors = Arc::new(Cursors::open(parts.store.clone())?);
+    let (inbox, wake) = super::subscribe();
+    Ok(Task {
+        writer: Writer {
+            door: Door::new(parts.door),
+            cursors: cursors.clone(),
+        },
+        cursors,
+        heads: parts.heads,
+        hosts: parts.hosts,
+        pacing: parts.pacing,
+        stops: parts.stops,
+        streams: BTreeMap::new(),
+        filling: None,
+        restored: parts.restored,
+        recheck: BTreeSet::new(),
+        covers: tokio::task::JoinSet::new(),
+        inbox,
+        wake,
+        swept: None,
+        measured: false,
+    })
+}
+
+/// The producer's task driven a round at a time, for tests.
+#[cfg(test)]
+pub(crate) struct Driver {
+    task: Task,
+}
+
+#[cfg(test)]
+impl Driver {
+    pub(crate) fn new(parts: Parts) -> Result<Self, crate::Error> {
+        Ok(Self { task: task(parts)? })
+    }
+
+    /// One round, after any cover in flight has answered.
+    pub(crate) async fn round(&mut self) -> bool {
+        while let Some(Ok((session, cursor, outcome, bytes, took))) =
+            self.task.covers.join_next().await
+        {
+            self.task.covered(&session, cursor, outcome, bytes, took);
+        }
+        self.task.round().await
+    }
+
+    /// Rounds until one runs nothing.
+    pub(crate) async fn settle(&mut self) {
+        for _ in 0..10_000 {
+            let worked = self.round().await;
+            if !worked && self.task.covers.is_empty() {
+                return;
+            }
+        }
+        panic!("the producer never settled");
+    }
+
+    pub(crate) fn cursor(&self, key: &str) -> Option<Cursor> {
+        self.task
+            .streams
+            .get(key)
+            .and_then(|stream| stream.cursor.clone())
+    }
+
+    pub(crate) fn stopped(&self, key: &str) -> Option<(String, String)> {
+        self.task
+            .streams
+            .get(key)
+            .and_then(|stream| stream.stopped.clone())
+    }
+}
+
+struct Task {
+    writer: Writer<dyn Transport>,
+    cursors: Arc<Cursors>,
+    heads: Arc<dyn Heads>,
+    hosts: Arc<dyn Hosts>,
+    pacing: Pacing,
+    stops: StopSink,
+    streams: BTreeMap<String, Stream>,
+    /// The stream whose first fill is admitting now: one at a time.
+    filling: Option<String>,
+    restored: bool,
+    /// Streams whose cursor is checked against Engram before their next pass.
+    recheck: BTreeSet<String>,
+    covers: tokio::task::JoinSet<(String, Cursor, Outcome, u64, Duration)>,
+    inbox: Arc<Mutex<Vec<(String, Change)>>>,
+    wake: Arc<tokio::sync::Notify>,
+    swept: Option<Instant>,
+    /// The first covered first fill's upload rate was logged.
+    measured: bool,
+}
+
+impl Task {
+    async fn run(&mut self) {
+        loop {
+            let worked = self.round().await;
+            if worked {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            let wait = self.idle_wait();
+            tokio::select! {
+                _ = self.wake.notified() => {}
+                Some(Ok((session, cursor, outcome, bytes, took))) = self.covers.join_next() => {
+                    self.covered(&session, cursor, outcome, bytes, took);
+                }
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+    }
+
+    /// One round: sweep for sessions, take notes, then give each stream that has work one
+    /// pass. Answers whether anything ran.
+    async fn round(&mut self) -> bool {
+        let now = Instant::now();
+        while let Some(Ok((session, cursor, outcome, bytes, took))) = self.covers.try_join_next() {
+            self.covered(&session, cursor, outcome, bytes, took);
+        }
+        if self
+            .swept
+            .is_none_or(|at| now.duration_since(at) >= self.pacing.sweep)
+        {
+            self.sweep().await;
+            self.swept = Some(now);
+        }
+        self.take_notes();
+        if self.restored {
+            self.restored = false;
+            self.recheck.extend(self.streams.keys().cloned());
+        }
+        if !self.recheck.is_empty() {
+            let keys = std::mem::take(&mut self.recheck);
+            self.check(keys).await;
+        }
+        let mut worked = false;
+        // Steady streams first, most recently active first.
+        let mut steady: Vec<(u64, String)> = self
+            .streams
+            .iter()
+            .filter(|(_, stream)| stream.covered() && stream.ready(now) && self.has_work(stream))
+            .map(|(key, stream)| (stream.head.last_activity, key.clone()))
+            .collect();
+        steady.sort_by(|a, b| b.cmp(a));
+        for (_, key) in steady {
+            worked |= self.pass(&key).await;
+        }
+        // Then one first fill.
+        if let Some(key) = self.next_fill(now) {
+            worked |= self.pass(&key).await;
+        }
+        worked
+    }
+
+    fn has_work(&self, stream: &Stream) -> bool {
+        let Some(cursor) = &stream.cursor else {
+            return true;
+        };
+        stream.dirty || cursor.partial.is_some() || cursor.retention.is_some()
+    }
+
+    fn next_fill(&mut self, now: Instant) -> Option<String> {
+        if let Some(key) = &self.filling {
+            match self.streams.get(key) {
+                Some(stream)
+                    if !stream.covered() && !stream.covering && stream.stopped.is_none() =>
+                {
+                    return stream.ready(now).then(|| key.clone());
+                }
+                _ => self.filling = None,
+            }
+        }
+        let next = self
+            .streams
+            .iter()
+            .filter(|(_, stream)| !stream.covered() && stream.ready(now))
+            .max_by_key(|(_, stream)| stream.head.last_activity)
+            .map(|(key, _)| key.clone())?;
+        self.filling = Some(next.clone());
+        Some(next)
+    }
+
+    fn idle_wait(&self) -> Duration {
+        let now = Instant::now();
+        let mut wait = self.pacing.sweep;
+        for stream in self.streams.values() {
+            if let Some(at) = stream.retry_at {
+                wait = wait.min(at.saturating_duration_since(now));
+            }
+            if stream.stopped.is_none()
+                && !stream.covering
+                && (stream.dirty
+                    || stream
+                        .cursor
+                        .as_ref()
+                        .is_some_and(|c| c.retention.is_some()))
+            {
+                wait = wait.min(self.pacing.poll);
+            }
+        }
+        wait.max(Duration::from_millis(10))
+    }
+
+    /// Find new agent heads, and streams whose harness data grew.
+    async fn sweep(&mut self) {
+        let heads = match self.heads.heads().await {
+            Ok(heads) => heads,
+            Err(error) => {
+                tracing::warn!(target: "agent_streams", %error, "couldn't list the sessions to stream");
+                return;
+            }
+        };
+        for head in heads {
+            match self.streams.get_mut(&head.session_ref) {
+                Some(stream) => {
+                    stream.head.last_activity = head.last_activity;
+                    stream.head.source = head.source;
+                }
+                None => {
+                    let key = head.session_ref.clone();
+                    let mut stream = Stream::new(head);
+                    match self.cursors.load(&key) {
+                        Ok(cursor) => stream.cursor = cursor,
+                        Err(error) => {
+                            tracing::warn!(target: "agent_streams", session = %key, %error, "couldn't read a stream's cursor");
+                            continue;
+                        }
+                    }
+                    self.streams.insert(key, stream);
+                }
+            }
+        }
+        // A file that grew past its stream, or a database whose session has newer rows:
+        // a size, or one indexed read of the newest `seq`, per stream.
+        let records: Vec<(String, std::path::PathBuf, String)> = self
+            .streams
+            .iter()
+            .filter(|(_, stream)| !stream.dirty && stream.cursor.is_some())
+            .filter_map(|(key, stream)| match &stream.head.source {
+                Source::Records { database, native } => {
+                    Some((key.clone(), database.clone(), native.clone()))
+                }
+                Source::File { .. } => None,
+            })
+            .collect();
+        let newest = tokio::task::spawn_blocking(move || super::records::newest(&records))
+            .await
+            .unwrap_or_default();
+        for (key, stream) in self.streams.iter_mut() {
+            if stream.dirty {
+                continue;
+            }
+            let Some(cursor) = &stream.cursor else {
+                continue;
+            };
+            stream.dirty = match (&stream.head.source, &cursor.position) {
+                (Source::File { path }, Position::File { offset, .. }) => {
+                    std::fs::metadata(path).is_ok_and(|meta| meta.len() != *offset)
+                }
+                (Source::Records { .. }, Position::Records { seq, .. }) => {
+                    newest.get(key).is_some_and(|newest| newest > seq)
+                }
+                _ => false,
+            };
+        }
+    }
+
+    fn take_notes(&mut self) {
+        let notes = std::mem::take(&mut *self.inbox.lock().unwrap_or_else(|p| p.into_inner()));
+        for (session, change) in notes {
+            let Some(stream) = self.streams.get_mut(&session) else {
+                // A session the producer doesn't know yet is found by the next sweep.
+                if change == Change::Finished {
+                    self.swept = None;
+                }
+                continue;
+            };
+            stream.dirty = true;
+            match change {
+                Change::Finished => {}
+                Change::RunEnded => {
+                    stream.removals = true;
+                    stream.full_scan = true;
+                }
+                Change::Removed => stream.removals = true,
+            }
+        }
+    }
+
+    /// The bytes this stream may admit now: its own window less what it is ahead of the
+    /// cloud, and the total window less what every stream of its kind is ahead.
+    fn room(&self, key: &str) -> u64 {
+        let stream = &self.streams[key];
+        let covered = stream.covered();
+        let (window, total) = if covered {
+            (self.pacing.steady_window, self.pacing.steady_total)
+        } else {
+            (self.pacing.first_fill_window, self.pacing.first_fill_total)
+        };
+        let ahead_all: u64 = self
+            .streams
+            .values()
+            .filter(|other| other.covered() == covered)
+            .map(Stream::ahead)
+            .sum();
+        window
+            .saturating_sub(stream.ahead())
+            .min(total.saturating_sub(ahead_all))
+    }
+
+    /// One pass for one stream. Answers whether it admitted or changed anything.
+    async fn pass(&mut self, key: &str) -> bool {
+        let Some(stream) = self.streams.get(key) else {
+            return false;
+        };
+        let head = stream.head.clone();
+        if stream.cursor.is_none() {
+            let cursor = Cursor {
+                session_ref: head.session_ref.clone(),
+                container: super::container_ref(&head.session_ref),
+                harness: head.harness.clone(),
+                native_session: head.native.clone(),
+                host_version: self.hosts.version(&head.harness).await,
+                end: 0,
+                hash: super::hash::save(&super::hash::State::default()),
+                position: head.source.initial_position(),
+                unconfirmed: vec![Unconfirmed {
+                    end: 0,
+                    hash: super::hash::save(&super::hash::State::default()),
+                    position: head.source.initial_position(),
+                }],
+                cloud: 0,
+                covered: false,
+                partial: None,
+                retention: None,
+            };
+            if let Err(error) = self.cursors.create(&cursor) {
+                tracing::warn!(target: "agent_streams", session = %key, %error, "couldn't record a new stream");
+                return false;
+            }
+            self.streams.get_mut(key).expect("present").cursor = Some(cursor);
+        }
+        let mut cursor = self.streams[key].cursor.clone().expect("set above");
+        // A snapshot's checkpoint and trim come before anything new.
+        if cursor.retention.is_some() {
+            let outcome = self.writer.retain(&mut cursor).await;
+            self.streams.get_mut(key).expect("present").cursor = Some(cursor.clone());
+            if !matches!(outcome, Outcome::Done | Outcome::Waiting) {
+                return self.settle(key, outcome);
+            }
+        }
+        let mut room = self.room(key);
+        if room == 0 {
+            let polled = self.streams[key].polled;
+            if polled.is_some_and(|at| at.elapsed() < self.pacing.poll) {
+                return false;
+            }
+            self.streams.get_mut(key).expect("present").polled = Some(Instant::now());
+            let outcome = self.writer.poll(&mut cursor).await;
+            self.streams.get_mut(key).expect("present").cursor = Some(cursor.clone());
+            if outcome != Outcome::Done {
+                return self.settle(key, outcome);
+            }
+            room = self.room(key);
+            if room == 0 {
+                return false;
+            }
+        }
+        let produced = match self.derive(key, &cursor).await {
+            Ok(produced) => produced,
+            Err(SourceError::Busy(why)) => {
+                tracing::debug!(target: "agent_streams", session = %key, why, "harness data busy");
+                return self.settle(key, Outcome::Retry(DoorError::new("unavailable", why)));
+            }
+            Err(SourceError::Unsupported { code, message }) => {
+                return self.settle(key, Outcome::stop(code, message));
+            }
+        };
+        let mut frames = produced.frames;
+        if cursor.end == 0 && cursor.partial.is_none() {
+            frames.insert(0, self.header(&cursor));
+        }
+        let had_frames = !frames.is_empty();
+        let started = cursor.end;
+        let mut pending = self.streams.get_mut(key).expect("present").pending.take();
+        let outcome = self
+            .writer
+            .write(&mut cursor, frames, room, &mut pending)
+            .await;
+        let stream = self.streams.get_mut(key).expect("present");
+        stream.pending = pending;
+        stream.cursor = Some(cursor.clone());
+        if outcome == Outcome::Done && produced.caught_up {
+            stream.dirty = false;
+            stream.removals = false;
+            stream.full_scan = false;
+        }
+        let moved = cursor.end != started;
+        let caught_up = outcome == Outcome::Done && produced.caught_up;
+        let worked = self.settle(key, outcome) || moved;
+        // A first fill covers once: when it is fully admitted, or its window is full.
+        let stream = &self.streams[key];
+        if !stream.covered()
+            && stream.stopped.is_none()
+            && (caught_up || self.room(key) == 0)
+            && !stream.covering
+        {
+            self.start_cover(key);
+        }
+        worked || (had_frames && moved)
+    }
+
+    fn header(&self, cursor: &Cursor) -> Out {
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "format": 1,
+            "harness": cursor.harness,
+            "session_ref": cursor.session_ref,
+            "native_session": cursor.native_session,
+            "host_version": cursor.host_version,
+            "created_at_ms": crate::now().0,
+        }))
+        .expect("a header encodes");
+        Out {
+            kind: Kind::Header,
+            payload,
+            after: cursor.position.clone(),
+            ids: IdChanges::default(),
+            snapshot: false,
+        }
+    }
+
+    /// Derive the frames past the cursor's position, off this task's thread.
+    async fn derive(&self, key: &str, cursor: &Cursor) -> Result<Produced, SourceError> {
+        let stream = &self.streams[key];
+        let budget = self.pacing.pass_budget;
+        match stream.head.source.clone() {
+            Source::File { path } => {
+                let position = cursor.position.clone();
+                let full_check = stream.full_scan;
+                tokio::task::spawn_blocking(move || {
+                    super::files::produce(super::files::Input {
+                        path: &path,
+                        position: &position,
+                        full_check,
+                        budget,
+                    })
+                })
+                .await
+                .map_err(|error| SourceError::Busy(error.to_string()))?
+            }
+            Source::Records { database, native } => {
+                let info = self
+                    .hosts
+                    .session_info(&native)
+                    .await
+                    .map_err(SourceError::Busy)?
+                    .ok_or_else(|| SourceError::Busy("the server holds no such session".into()))?;
+                let cursors = self.cursors.clone();
+                let session_ref = key.to_owned();
+                let position = cursor.position.clone();
+                let full_scan = stream.full_scan;
+                let removals = stream.removals;
+                let ratio = self.pacing.snapshot_ratio;
+                tokio::task::spawn_blocking(move || {
+                    let busy = |error: crate::Error| SourceError::Busy(error.to_string());
+                    let streamed = cursors.digests(&session_ref).map_err(busy)?;
+                    let message_bytes = cursors.message_bytes(&session_ref).map_err(busy)?;
+                    super::records::produce(super::records::Input {
+                        database: &database,
+                        native: &native,
+                        position: &position,
+                        streamed: &streamed,
+                        message_bytes,
+                        info: &info,
+                        full_scan,
+                        check_removals: removals,
+                        budget,
+                        snapshot_ratio: ratio,
+                    })
+                })
+                .await
+                .map_err(|error| SourceError::Busy(error.to_string()))?
+            }
+        }
+    }
+
+    fn start_cover(&mut self, key: &str) {
+        let stream = self.streams.get_mut(key).expect("present");
+        let Some(cursor) = stream.cursor.clone() else {
+            return;
+        };
+        stream.covering = true;
+        if self.filling.as_deref() == Some(key) {
+            self.filling = None;
+        }
+        let writer = Writer {
+            door: self.writer.door.clone(),
+            cursors: self.cursors.clone(),
+        };
+        let key = key.to_owned();
+        let bytes = cursor.end.saturating_sub(cursor.cloud);
+        self.covers.spawn(async move {
+            let started = Instant::now();
+            let mut cursor = cursor;
+            let outcome = writer.cover(&mut cursor).await;
+            (key, cursor, outcome, bytes, started.elapsed())
+        });
+    }
+
+    fn covered(&mut self, key: &str, cursor: Cursor, outcome: Outcome, bytes: u64, took: Duration) {
+        let Some(stream) = self.streams.get_mut(key) else {
+            return;
+        };
+        stream.covering = false;
+        stream.cursor = Some(cursor);
+        if outcome == Outcome::Done && !self.measured && bytes > 0 {
+            self.measured = true;
+            let rate = bytes as f64 / took.as_secs_f64().max(0.001);
+            tracing::info!(target: "agent_streams", session = %key, bytes, took_ms = took.as_millis() as u64,
+                bytes_per_second = rate as u64, "the first first-fill cover's upload rate");
+        }
+        self.settle(key, outcome);
+    }
+
+    /// Apply a pass's outcome to its stream. Answers whether the stream changed.
+    fn settle(&mut self, key: &str, outcome: Outcome) -> bool {
+        let stream = self.streams.get_mut(key).expect("present");
+        match outcome {
+            Outcome::Done => {
+                stream.retry_at = None;
+                stream.backoff = Duration::ZERO;
+                false
+            }
+            Outcome::Waiting => false,
+            Outcome::Retry(error) => {
+                stream.backoff = if stream.backoff.is_zero() {
+                    self.pacing.backoff_start
+                } else {
+                    (stream.backoff * 2).min(self.pacing.backoff_max)
+                };
+                stream.retry_at = Some(Instant::now() + stream.backoff);
+                tracing::info!(target: "agent_streams", session = %key, code = %error.code, message = %error.message,
+                    backoff_ms = stream.backoff.as_millis() as u64, "stream paused; retrying later");
+                false
+            }
+            Outcome::Stop { code, message } => {
+                tracing::error!(target: "agent_streams", session = %key, %code, %message, "stream stopped");
+                stream.stopped = Some((code, message));
+                self.report_stops();
+                true
+            }
+            Outcome::Rewound => {
+                stream.dirty = true;
+                stream.pending = None;
+                true
+            }
+            Outcome::Reread => {
+                stream.dirty = true;
+                stream.pending = None;
+                // Our cursor is behind Engram: verify the stream from Engram's bytes before
+                // anything is admitted. Run on the next round so this one stays short.
+                stream.retry_at = None;
+                if let Some(cursor) = stream.cursor.as_mut() {
+                    cursor.partial = None;
+                }
+                let key = key.to_owned();
+                self.recheck.insert(key.clone());
+                tracing::warn!(target: "agent_streams", session = %key, "Engram holds more of the stream than our store records; reading it back");
+                true
+            }
+        }
+    }
+
+    fn report_stops(&self) {
+        let stopped: Vec<String> = self
+            .streams
+            .iter()
+            .filter_map(|(key, stream)| {
+                stream
+                    .stopped
+                    .as_ref()
+                    .map(|(code, _)| format!("{key}: {code}"))
+            })
+            .collect();
+        (self.stops)(match stopped.as_slice() {
+            [] => None,
+            [one] => Some(format!("agent stream stopped: {one}")),
+            [first, rest @ ..] => Some(format!(
+                "agent stream stopped: {first}; and {} more",
+                rest.len()
+            )),
+        });
+    }
+
+    /// After a store restore, or when Engram holds more of a stream than its cursor: check
+    /// each cursor against Engram's offsets and digest, and where they disagree read the
+    /// stream back and stand the cursor at Engram's end, verified. Never admits at a
+    /// guessed offset.
+    async fn check(&mut self, keys: BTreeSet<String>) {
+        for key in keys {
+            if !self.streams.contains_key(&key) {
+                continue;
+            }
+            let Some(mut cursor) = self.streams[&key].cursor.clone() else {
+                continue;
+            };
+            if self.streams[&key].stopped.is_some() {
+                continue;
+            }
+            let outcome = super::restore::verify(&self.writer, &mut cursor).await;
+            let outcome = match outcome {
+                Outcome::Reread => {
+                    let source = self.streams[&key].head.source.clone();
+                    super::restore::reread(&self.writer, &mut cursor, &source).await
+                }
+                other => other,
+            };
+            let stream = self.streams.get_mut(&key).expect("present");
+            stream.cursor = Some(cursor);
+            stream.full_scan = true;
+            stream.removals = true;
+            self.settle(&key, outcome);
+        }
+    }
+}
+
+/// The runner's agent heads, read from its store. A session record is decoded again only
+/// when its row changed.
+pub(crate) struct RunnerHeads {
+    store: Arc<SqliteStore>,
+    runner: Weak<crate::runner::Runner>,
+    seen: Mutex<HashMap<String, (i64, Option<Head>)>>,
+}
+
+impl RunnerHeads {
+    pub(crate) fn new(store: Arc<SqliteStore>, runner: &Arc<crate::runner::Runner>) -> Self {
+        Self {
+            store,
+            runner: Arc::downgrade(runner),
+            seen: Mutex::default(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Heads for RunnerHeads {
+    async fn heads(&self) -> Result<Vec<Head>, crate::Error> {
+        let store = self.store.clone();
+        let rows: Vec<(String, i64)> = tokio::task::spawn_blocking(move || {
+            store.with_read(|conn| {
+                conn.prepare("SELECT session_ref, updated_at FROM harness_runner_session")?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+        })
+        .await??;
+        let Some(runner) = self.runner.upgrade() else {
+            return Ok(Vec::new());
+        };
+        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        seen.retain(|key, _| rows.iter().any(|(row, _)| row == key));
+        let mut heads = Vec::new();
+        for (session_ref, updated) in rows {
+            if let Some((at, head)) = seen.get(&session_ref) {
+                if *at == updated {
+                    heads.extend(head.clone());
+                    continue;
+                }
+            }
+            let head = match runner.session(&session_ref) {
+                Ok(Some(record)) => head_of(&session_ref, &record),
+                _ => None,
+            };
+            heads.extend(head.clone());
+            seen.insert(session_ref, (updated, head));
+        }
+        Ok(heads)
+    }
+}
+
+pub(crate) fn head_of(session_ref: &str, record: &crate::runner::SessionRecord) -> Option<Head> {
+    if !super::is_agent_head(record) {
+        return None;
+    }
+    let (source, native) = Source::of(record.content.as_ref()?)?;
+    Some(Head {
+        session_ref: session_ref.to_owned(),
+        harness: record.harness.clone(),
+        native,
+        source,
+        project_root: record.project_root.clone(),
+        last_activity: record.last_activity,
+    })
+}
+
+/// The module's own hosts.
+struct LiveHosts {
+    opencode2: Option<Arc<crate::opencode2::Opencode2Host>>,
+    claude_code_version: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl Hosts for LiveHosts {
+    async fn session_info(&self, native: &str) -> Result<Option<Vec<u8>>, String> {
+        let Some(host) = &self.opencode2 else {
+            return Ok(None);
+        };
+        let Some(client) = host.running_client().await else {
+            return Ok(None);
+        };
+        let info = client
+            .session(native)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(info.map(|info| serde_json::to_vec(&info).expect("a session record encodes")))
+    }
+
+    async fn version(&self, harness: &str) -> String {
+        if harness == crate::opencode2::HARNESS {
+            if let Some(host) = &self.opencode2 {
+                if let Some(client) = host.running_client().await {
+                    if let Ok(Some(info)) = client.request("GET", "/api/info", None).await {
+                        if let Some(version) = info["version"].as_str() {
+                            return version.to_owned();
+                        }
+                    }
+                }
+            }
+        }
+        if harness == crate::claude_code::HARNESS {
+            if let Some(version) = &self.claude_code_version {
+                return version.clone();
+            }
+        }
+        "unknown".into()
+    }
+}

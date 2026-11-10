@@ -21,6 +21,7 @@ pub mod logging;
 #[path = "../../../tests/support/tracing.rs"]
 mod test_tracing;
 
+pub mod agent_streams;
 pub mod bridge;
 pub mod claude_code;
 pub mod cli;

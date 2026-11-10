@@ -1,0 +1,633 @@
+//! Reading a stream back from Engram: to check a cursor after our store was restored, and
+//! to rebuild a session's missing harness data (`agent_streams.restore`).
+use super::cursor::{Cursor, Cursors, Position, Put, Unconfirmed, WINDOW};
+use super::door::{Door, DoorError, Transport, PAYLOAD_CAP};
+use super::frame::{Decoder, Frame, Kind};
+use super::hash;
+use super::sources::Source;
+use super::writer::{Outcome, Writer};
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Weak};
+
+/// A stream read back and verified against Engram's digest.
+pub(crate) struct ReadBack {
+    /// Engram's durable end, which the bytes reach.
+    pub end: u64,
+    /// The committed trim floor the bytes start at.
+    pub floor: u64,
+    /// SHA-256 state over the whole stream `[0, end)`.
+    pub state: hash::State,
+}
+
+/// Read our stream in `container` from its floor to Engram's durable end, page by page,
+/// handing each decoded frame to `sink`, and check the bytes against `session.digest`: the
+/// hash resumes from the midstate at the floor, so it covers the original `[0, end)`.
+pub(crate) async fn read_stream<T: Transport + ?Sized>(
+    door: &Door<T>,
+    container: &str,
+    mut sink: impl FnMut(Frame) -> Result<(), String>,
+) -> Result<ReadBack, Outcome> {
+    let digest = door
+        .digest(container, None)
+        .await
+        .map_err(|error| Outcome::refused("session.digest", error))?;
+    let mut state = hash::from_midstate(&digest.midstate, digest.floor)
+        .map_err(|error| Outcome::stop("agent_stream_midstate_invalid", error.to_string()))?;
+    let mut decoder = Decoder::new(digest.floor);
+    let mut from = digest.floor;
+    while from < digest.end {
+        let limit = (digest.end - from).min(PAYLOAD_CAP as u64);
+        let page = door
+            .read(container, from, limit)
+            .await
+            .map_err(|error| Outcome::refused("session.read", error))?;
+        if page.bytes.is_empty() {
+            return Err(Outcome::Retry(DoorError::new(
+                "unavailable",
+                "a read page made no progress",
+            )));
+        }
+        state.update(&page.bytes);
+        for frame in decoder
+            .feed(&page.bytes)
+            .map_err(|error| Outcome::stop(error.code(), error.to_string()))?
+        {
+            sink(frame).map_err(|why| Outcome::stop("agent_stream_replay_refused", why))?;
+        }
+        from = page.end_offset;
+    }
+    if state.hex() != digest.digest {
+        return Err(Outcome::stop(
+            "agent_stream_read_digest_mismatch",
+            format!(
+                "the bytes read through {} don't match Engram's digest",
+                digest.end
+            ),
+        ));
+    }
+    decoder
+        .finish()
+        .map_err(|error| Outcome::stop(error.code(), error.to_string()))?;
+    Ok(ReadBack {
+        end: digest.end,
+        floor: digest.floor,
+        state,
+    })
+}
+
+/// What a stream's frames rebuild.
+#[derive(Debug, Default)]
+pub(crate) struct Replay {
+    pub header: Option<Value>,
+    /// Pi or Claude Code: the session file's bytes.
+    pub file: Vec<u8>,
+    /// OpenCode 2: the session's info, as last sent.
+    pub info: Option<Vec<u8>>,
+    /// OpenCode 2: each record's newest payload, in the order the stream first put it.
+    pub records: Vec<(String, Vec<u8>)>,
+    index: HashMap<String, usize>,
+    /// OpenCode 2: blob hashes the stream holds.
+    pub blobs: BTreeSet<String>,
+    /// Where the last snapshot frame started, if the stream holds one.
+    pub snapshot_at: Option<u64>,
+}
+
+impl Replay {
+    pub(crate) fn apply(&mut self, frame: Frame) -> Result<(), String> {
+        match frame.kind {
+            Kind::Header => {
+                self.header = Some(
+                    serde_json::from_slice(&frame.payload)
+                        .map_err(|error| format!("header frame: {error}"))?,
+                )
+            }
+            Kind::SessionInfo => self.info = Some(frame.payload),
+            Kind::RecordPut => {
+                #[derive(serde::Deserialize)]
+                struct Id {
+                    id: String,
+                }
+                let id = serde_json::from_slice::<Id>(&frame.payload)
+                    .map_err(|error| format!("record_put frame at {}: {error}", frame.start))?
+                    .id;
+                self.put(id, frame.payload);
+            }
+            Kind::RecordRemove => {
+                #[derive(serde::Deserialize)]
+                struct Ids {
+                    ids: Vec<String>,
+                }
+                let ids = serde_json::from_slice::<Ids>(&frame.payload)
+                    .map_err(|error| format!("record_remove frame at {}: {error}", frame.start))?
+                    .ids;
+                let gone: BTreeSet<String> = ids.into_iter().collect();
+                self.records.retain(|(id, _)| !gone.contains(id));
+                self.reindex();
+            }
+            Kind::Blob => {
+                #[derive(serde::Deserialize)]
+                struct Blob {
+                    hash: String,
+                }
+                let blob = serde_json::from_slice::<Blob>(&frame.payload)
+                    .map_err(|error| format!("blob frame at {}: {error}", frame.start))?;
+                self.blobs.insert(blob.hash);
+            }
+            Kind::RecordSnapshot => {
+                #[derive(serde::Deserialize)]
+                struct Snapshot<'a> {
+                    #[serde(borrow)]
+                    info: &'a serde_json::value::RawValue,
+                    #[serde(borrow)]
+                    messages: Vec<&'a serde_json::value::RawValue>,
+                }
+                let snapshot =
+                    serde_json::from_slice::<Snapshot<'_>>(&frame.payload).map_err(|error| {
+                        format!("record_snapshot frame at {}: {error}", frame.start)
+                    })?;
+                self.info = Some(snapshot.info.get().as_bytes().to_vec());
+                self.records.clear();
+                self.index.clear();
+                self.blobs.clear();
+                for message in snapshot.messages {
+                    #[derive(serde::Deserialize)]
+                    struct Id {
+                        id: String,
+                    }
+                    let id = serde_json::from_str::<Id>(message.get())
+                        .map_err(|error| format!("record_snapshot message: {error}"))?
+                        .id;
+                    self.put(id, message.get().as_bytes().to_vec());
+                }
+                self.snapshot_at = Some(frame.start);
+            }
+            Kind::FileAppend | Kind::FileSnapshot => {
+                if frame.kind == Kind::FileSnapshot {
+                    self.snapshot_at = Some(frame.start);
+                }
+                super::files::replay(&mut self.file, frame.kind, &frame.payload);
+            }
+            // A move's runner rows travel with a move, never into the harness data.
+            Kind::RunnerState => {}
+        }
+        Ok(())
+    }
+
+    fn put(&mut self, id: String, payload: Vec<u8>) {
+        match self.index.get(&id) {
+            Some(&at) => self.records[at].1 = payload,
+            None => {
+                self.index.insert(id.clone(), self.records.len());
+                self.records.push((id, payload));
+            }
+        }
+    }
+
+    fn reindex(&mut self) {
+        self.index = self
+            .records
+            .iter()
+            .enumerate()
+            .map(|(at, (id, _))| (id.clone(), at))
+            .collect();
+    }
+}
+
+/// Check a cursor against Engram: `Done` when Engram's end and digest are ours, `Rewound`
+/// when Engram lost bytes past an end this stream recorded and holds that end's digest,
+/// and `Reread` for anything else: the stream must then be read back.
+pub(crate) async fn verify<T: Transport + ?Sized>(
+    writer: &Writer<T>,
+    cursor: &mut Cursor,
+) -> Outcome {
+    let offsets = match writer.door.offsets(&cursor.container).await {
+        Ok(offsets) => offsets,
+        Err(error) => return Outcome::refused("session.offsets", error),
+    };
+    let durable = offsets.durable_offset;
+    if durable > cursor.end {
+        return Outcome::Reread;
+    }
+    if durable < cursor.end {
+        if !cursor.unconfirmed.iter().any(|entry| entry.end == durable) {
+            return Outcome::Reread;
+        }
+        return match writer.rewind(cursor, durable).await {
+            Outcome::Stop { code, .. } if code == "agent_stream_digest_mismatch" => Outcome::Reread,
+            other => other,
+        };
+    }
+    if cursor.end == 0 {
+        return Outcome::Done;
+    }
+    let theirs = match writer
+        .door
+        .digest(&cursor.container, Some(cursor.end))
+        .await
+    {
+        Ok(digest) => digest.digest,
+        Err(error) => return Outcome::refused("session.digest", error),
+    };
+    match hash::load(&cursor.hash) {
+        Ok(ours) if ours.hex() == theirs => writer.poll(cursor).await,
+        _ => Outcome::Reread,
+    }
+}
+
+/// Stand the cursor at Engram's end after reading the stream back and verifying it: the
+/// producer's position is rebuilt from the frames, so the next pass sends only what the
+/// harness data holds beyond them.
+pub(crate) async fn reread<T: Transport + ?Sized>(
+    writer: &Writer<T>,
+    cursor: &mut Cursor,
+    source: &Source,
+) -> Outcome {
+    let offsets = match writer.door.offsets(&cursor.container).await {
+        Ok(offsets) => offsets,
+        Err(error) => return Outcome::refused("session.offsets", error),
+    };
+    let mut replay = Replay::default();
+    let read = match read_stream(&writer.door, &cursor.container, |frame| replay.apply(frame)).await
+    {
+        Ok(read) => read,
+        Err(outcome) => return outcome,
+    };
+    let since_snapshot = read.end - replay.snapshot_at.unwrap_or(read.floor);
+    let (position, puts) = match source {
+        Source::File { .. } => {
+            let mut state = hash::State::default();
+            state.update(&replay.file);
+            let tail = replay.file.len().saturating_sub(WINDOW as usize);
+            (
+                Position::File {
+                    offset: replay.file.len() as u64,
+                    prefix: hash::save(&state),
+                    window: hash::digest_hex(&replay.file[tail..]),
+                },
+                Vec::new(),
+            )
+        }
+        Source::Records { database, native } => {
+            let puts: Vec<Put> = replay
+                .records
+                .iter()
+                .map(|(id, payload)| Put {
+                    id: id.clone(),
+                    bytes: payload.len() as u64,
+                    digest: hash::digest_hex(payload),
+                })
+                .collect();
+            let digests: HashMap<String, String> = puts
+                .iter()
+                .map(|put| (put.id.clone(), put.digest.clone()))
+                .collect();
+            let (database, native) = (database.clone(), native.clone());
+            let (seq, time_updated) =
+                tokio::task::spawn_blocking(move || held_prefix(&database, &native, &digests))
+                    .await
+                    .unwrap_or((i64::MIN, i64::MIN));
+            (
+                Position::Records {
+                    seq,
+                    time_updated,
+                    count: puts.len() as u64,
+                    info: replay.info.as_deref().map(hash::digest_hex),
+                    since_snapshot,
+                    blobs: replay.blobs.clone(),
+                },
+                puts,
+            )
+        }
+    };
+    let mut next = cursor.clone();
+    next.end = read.end;
+    next.hash = hash::save(&read.state);
+    next.position = position.clone();
+    next.unconfirmed = vec![Unconfirmed {
+        end: read.end,
+        hash: next.hash.clone(),
+        position,
+    }];
+    next.cloud = offsets.cloud_offset.min(read.end);
+    next.partial = None;
+    next.retention = None;
+    if let Err(error) = writer.cursors.reset(&next, &puts) {
+        return Outcome::Retry(DoorError::new(
+            "unavailable",
+            format!("cursor write failed: {error}"),
+        ));
+    }
+    tracing::warn!(target: "agent_streams", session = %cursor.session_ref, from = cursor.end, to = read.end,
+        "a stream's cursor now stands at Engram's end, read back and verified");
+    *cursor = next;
+    Outcome::Done
+}
+
+/// The `(seq, time_updated)` cursor of the longest run of the session's rows, in `seq`
+/// order, whose payloads the stream holds as they are now. Rows past it are sent again.
+fn held_prefix(
+    database: &std::path::Path,
+    native: &str,
+    digests: &HashMap<String, String>,
+) -> (i64, i64) {
+    let read = || -> Result<(i64, i64), crate::Error> {
+        let reader = crate::host_db::open_readonly(database)?;
+        reader.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT id, type, seq, time_updated, data FROM session_message
+                 WHERE session_id = ?1 ORDER BY seq",
+            )?;
+            let mut rows = statement.query([native])?;
+            let (mut seq, mut time_updated) = (i64::MIN, i64::MIN);
+            while let Some(row) = rows.next()? {
+                let (id, kind, at, updated, data): (String, String, i64, i64, String) = (
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                );
+                let payload = super::records::record(&id, &kind, &data);
+                if digests.get(&id) != Some(&hash::digest_hex(&payload)) {
+                    break;
+                }
+                seq = at;
+                time_updated = time_updated.max(updated);
+            }
+            Ok((seq, time_updated))
+        })
+    };
+    read().unwrap_or((i64::MIN, i64::MIN))
+}
+
+/// The OpenCode 2 server a restore imports into.
+#[async_trait::async_trait]
+pub(crate) trait ImportHost: Send + Sync {
+    /// Whether the server holds session `native`; `Err` when the server can't answer.
+    async fn holds(&self, native: &str) -> Result<bool, String>;
+    /// The server's OpenCode version.
+    async fn version(&self) -> Result<String, String>;
+    /// `POST /api/experimental/session/import` with `body`.
+    async fn import(&self, body: Value) -> Result<Value, String>;
+}
+
+#[async_trait::async_trait]
+impl ImportHost for crate::opencode2::Opencode2Host {
+    async fn holds(&self, native: &str) -> Result<bool, String> {
+        let client = self
+            .running_client()
+            .await
+            .ok_or("the OpenCode 2 server isn't running")?;
+        Ok(client
+            .session(native)
+            .await
+            .map_err(|error| error.to_string())?
+            .is_some())
+    }
+
+    async fn version(&self) -> Result<String, String> {
+        let client = self
+            .running_client()
+            .await
+            .ok_or("the OpenCode 2 server isn't running")?;
+        let info = client
+            .request("GET", "/api/info", None)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or("the server has no info route")?;
+        info["version"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "the server's info names no version".into())
+    }
+
+    async fn import(&self, body: Value) -> Result<Value, String> {
+        let client = self
+            .running_client()
+            .await
+            .ok_or("the OpenCode 2 server isn't running")?;
+        client
+            .request("POST", "/api/experimental/session/import", Some(body))
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "the server has no import route".into())
+    }
+}
+
+/// `agent_streams.restore`: rebuild the harness data of streamed sessions whose data is
+/// missing, by replaying their streams. A dry run lists what would be rebuilt; a session
+/// whose harness data is present is left alone and said so.
+pub struct Restorer {
+    pub(crate) door: Door<dyn Transport>,
+    pub(crate) cursors: Arc<Cursors>,
+    pub(crate) heads: Arc<dyn RestoreHeads>,
+    pub(crate) opencode2: Option<Arc<dyn ImportHost>>,
+}
+
+/// Where each streamed session's harness data belongs, from the runner's records.
+pub(crate) trait RestoreHeads: Send + Sync {
+    fn head(&self, session_ref: &str) -> Option<super::producer::Head>;
+}
+
+pub(crate) struct RunnerRecords(pub Weak<crate::runner::Runner>);
+
+impl RestoreHeads for RunnerRecords {
+    fn head(&self, session_ref: &str) -> Option<super::producer::Head> {
+        let runner = self.0.upgrade()?;
+        let record = runner.session(session_ref).ok()??;
+        let (source, native) = Source::of(record.content.as_ref()?)?;
+        Some(super::producer::Head {
+            session_ref: session_ref.to_owned(),
+            harness: record.harness.clone(),
+            native,
+            source,
+            project_root: record.project_root.clone(),
+            last_activity: record.last_activity,
+        })
+    }
+}
+
+/// The operation's parameters.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreRequest {
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Restrict to these session references; every streamed session when absent.
+    #[serde(default)]
+    pub sessions: Option<Vec<String>>,
+}
+
+impl Restorer {
+    pub fn new(
+        store: Arc<cortexkit_store::SqliteStore>,
+        door: Arc<dyn Transport>,
+        runner: &Arc<crate::runner::Runner>,
+        opencode2: Option<Arc<crate::opencode2::Opencode2Host>>,
+    ) -> Result<Self, crate::Error> {
+        Ok(Self {
+            door: Door::new(door),
+            cursors: Arc::new(Cursors::open(store)?),
+            heads: Arc::new(RunnerRecords(Arc::downgrade(runner))),
+            opencode2: opencode2.map(|host| host as Arc<dyn ImportHost>),
+        })
+    }
+
+    pub async fn run(&self, request: RestoreRequest) -> Result<Value, crate::Error> {
+        let cursors = self.cursors.all()?;
+        let named: Option<BTreeSet<String>> = request
+            .sessions
+            .map(|sessions| sessions.into_iter().collect());
+        let mut sessions = Vec::new();
+        if let Some(named) = &named {
+            for missing in named
+                .iter()
+                .filter(|name| !cursors.iter().any(|cursor| &&cursor.session_ref == name))
+            {
+                sessions.push(json!({"session_ref": missing, "refused": {
+                    "code": "agent_stream_unknown_session",
+                    "message": "no stream is recorded for this session"}}));
+            }
+        }
+        for cursor in cursors {
+            if named
+                .as_ref()
+                .is_some_and(|named| !named.contains(&cursor.session_ref))
+            {
+                continue;
+            }
+            let entry = json!({
+                "session_ref": cursor.session_ref,
+                "harness": cursor.harness,
+                "native_session": cursor.native_session,
+                "stream_end": cursor.end,
+            });
+            sessions.push(match self.one(&cursor, request.dry_run).await {
+                Ok(action) => with(entry, "action", json!(action)),
+                Err((code, message)) => {
+                    with(entry, "refused", json!({"code": code, "message": message}))
+                }
+            });
+        }
+        Ok(json!({"dry_run": request.dry_run, "sessions": sessions}))
+    }
+
+    async fn one(&self, cursor: &Cursor, dry_run: bool) -> Result<&'static str, (String, String)> {
+        let refuse = |code: &str, message: String| (code.to_owned(), message);
+        let head = self.heads.head(&cursor.session_ref).ok_or_else(|| {
+            refuse(
+                "agent_stream_no_session_record",
+                "the runner holds no record of where this session's data lives".into(),
+            )
+        })?;
+        let present = match &head.source {
+            Source::File { path } => path.exists(),
+            Source::Records { native, .. } => self
+                .import_host()?
+                .holds(native)
+                .await
+                .map_err(|why| refuse("opencode2_unavailable", why))?,
+        };
+        if present {
+            return Ok("present");
+        }
+        if dry_run {
+            return Ok("rebuild");
+        }
+        let mut replay = Replay::default();
+        read_stream(&self.door, &cursor.container, |frame| replay.apply(frame))
+            .await
+            .map_err(|outcome| match outcome {
+                Outcome::Stop { code, message } => (code, message),
+                Outcome::Retry(error) => (error.code, error.message),
+                other => refuse("agent_stream_read_failed", format!("{other:?}")),
+            })?;
+        match &head.source {
+            Source::File { path } => {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|error| refuse("agent_stream_write_failed", error.to_string()))?;
+                }
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                    .map_err(|error| refuse("agent_stream_write_failed", error.to_string()))?;
+                std::io::Write::write_all(&mut file, &replay.file)
+                    .and_then(|()| file.sync_all())
+                    .map_err(|error| refuse("agent_stream_write_failed", error.to_string()))?;
+            }
+            Source::Records { native, .. } => {
+                let host = self.import_host()?;
+                if !replay.blobs.is_empty() {
+                    return Err(refuse(
+                        "agent_stream_blob_restore_unsupported",
+                        "the stream holds media by reference, which OpenCode's import doesn't take"
+                            .into(),
+                    ));
+                }
+                let streamed_version = replay
+                    .header
+                    .as_ref()
+                    .and_then(|header| header["host_version"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| cursor.host_version.clone());
+                let version = host
+                    .version()
+                    .await
+                    .map_err(|why| refuse("opencode2_unavailable", why))?;
+                if version != streamed_version {
+                    return Err(refuse(
+                        "agent_stream_host_version_differs",
+                        format!("the stream was written by OpenCode {streamed_version}; this server is {version}"),
+                    ));
+                }
+                let info = replay.info.as_deref().ok_or_else(|| {
+                    refuse(
+                        "agent_stream_no_session_info",
+                        "the stream holds no session info".into(),
+                    )
+                })?;
+                let info: Value = serde_json::from_slice(info)
+                    .map_err(|error| refuse("agent_stream_replay_refused", error.to_string()))?;
+                let messages = replay
+                    .records
+                    .iter()
+                    .map(|(_, payload)| serde_json::from_slice::<Value>(payload))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| refuse("agent_stream_replay_refused", error.to_string()))?;
+                let imported = host
+                    .import(json!({
+                        "info": info,
+                        "messages": messages,
+                        "location": {"directory": head.project_root},
+                    }))
+                    .await
+                    .map_err(|why| refuse("opencode2_import_refused", why))?;
+                if imported["id"].as_str() != Some(native.as_str()) {
+                    return Err(refuse(
+                        "opencode2_import_refused",
+                        format!("the import answered {imported}"),
+                    ));
+                }
+            }
+        }
+        tracing::info!(target: "agent_streams", session = %cursor.session_ref, harness = %cursor.harness,
+            "rebuilt a session's harness data from its stream");
+        Ok("rebuilt")
+    }
+
+    fn import_host(&self) -> Result<&Arc<dyn ImportHost>, (String, String)> {
+        self.opencode2.as_ref().ok_or_else(|| {
+            (
+                "opencode2_unavailable".to_owned(),
+                "this module hosts no OpenCode 2 server".to_owned(),
+            )
+        })
+    }
+}
+
+fn with(mut entry: Value, key: &str, value: Value) -> Value {
+    entry[key] = value;
+    entry
+}
