@@ -75,8 +75,9 @@ fn stand_in_model(repo: &std::path::Path) -> (Kill, u16) {
 struct Pushes(std::sync::Mutex<Vec<(String, String, tokio::sync::mpsc::Sender<Value>)>>);
 
 impl Pushes {
-    /// Push `frame` on the newest route `module` opened for bound session `session`, as
-    /// a tool provider pushes a frame on its own.
+    /// Push `frame` on the newest route `module` opened for bound session `session` whose
+    /// pushes someone still takes, as a tool provider pushes a frame on its own. A route
+    /// opened for one command request (`user_commands`) takes no pushes.
     async fn push(&self, module: &str, session: &str, frame: Value) {
         let route = self
             .0
@@ -84,18 +85,18 @@ impl Pushes {
             .unwrap()
             .iter()
             .rev()
-            .find(|(m, s, _)| m == module && s == session)
+            .find(|(m, s, route)| m == module && s == session && !route.is_closed())
             .map(|(_, _, route)| route.clone())
             .unwrap_or_else(|| panic!("{module} opened no route for {session}"));
         route.send(frame).await.unwrap();
     }
 
-    /// How many routes `module` opened for bound session `session`.
-    fn opened(&self, module: &str, session: &str) -> usize {
+    /// How many routes `module` opened for bound session `session` still take pushes.
+    fn listening(&self, module: &str, session: &str) -> usize {
         let routes = self.0.lock().unwrap();
         routes
             .iter()
-            .filter(|(m, s, _)| m == module && s == session)
+            .filter(|(m, s, route)| m == module && s == session && !route.is_closed())
             .count()
     }
 }
@@ -3945,15 +3946,15 @@ async fn real_opencode2_a_completion_after_a_restart_wakes_an_idle_session() {
     let status = settle(&rig.runner, &binding, &run_id, 120).await;
     assert_eq!(status["state"], "completed", "{status}");
     assert_eq!(
-        rig.pushes.opened("aft", bound),
+        rig.pushes.listening("aft", bound),
         0,
-        "a turn with no tool call opened a route to aft"
+        "a turn with no tool call opened a route to aft that takes pushes"
     );
 
     rig.restart().await;
     wait_until(
         "the restarted module never opened the idle session's route to aft",
-        || rig.pushes.opened("aft", bound) == 1,
+        || rig.pushes.listening("aft", bound) == 1,
     )
     .await;
     let output = "RESTART_OUTPUT";
