@@ -776,7 +776,11 @@ async fn captured_requests_reach_the_provider_renamed_and_otherwise_unchanged() 
         .collect();
     attempts.sort_unstable();
     attempts.dedup();
-    assert_eq!(attempts.len(), requests.len(), "each request is its own attempt");
+    assert_eq!(
+        attempts.len(),
+        requests.len(),
+        "each request is its own attempt"
+    );
 
     let outcomes = rig.sessions.outcomes.lock().unwrap();
     assert_eq!(outcomes.len(), requests.len());
@@ -1272,7 +1276,11 @@ async fn a_spent_subscription_window_is_reported_to_routing() {
     // request that failed.
     let billed = eventually(|| rig.sessions.billing_reports().pop()).await;
     assert_eq!(
-        (&billed["status"], &billed["outcome"], &billed["credential_id"]),
+        (
+            &billed["status"],
+            &billed["outcome"],
+            &billed["credential_id"]
+        ),
         (&json!(429), &json!("failed"), &json!(ONE)),
         "{billed}"
     );
