@@ -680,8 +680,9 @@ impl Runner {
     /// ([`Host::holds_handed`]). A call handed back sooner can end on its interim result
     /// before then, and Pi's next request goes out without the person's message. So on Pi
     /// the asks wait for Pi to hold the steer, on a task of their own, at most the five
-    /// seconds a provider has to answer a yield. Past that they go out anyway: a yield
-    /// that finds the steer one step late beats a call that is never handed back.
+    /// seconds a provider has to answer a request to hand a call back. Past that they go
+    /// out anyway: a call handed back with the steer one step late beats a call that is
+    /// never handed back.
     fn hand_back_once_the_steer_can_reach(
         &self,
         binding: &Binding,
