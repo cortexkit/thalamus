@@ -3,6 +3,7 @@ use crate::runner::plan::{HeadPlan, HeadPlanSource};
 use crate::runner::test_fakes as fakes;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+mod adopted_handoffs;
 mod agent_streams;
 mod export;
 mod moved;

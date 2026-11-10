@@ -39,6 +39,55 @@ impl Lifecycle {
 }
 
 impl Runner {
+    /// Snapshot only the index before host I/O. A changed lineage, incarnation or intake
+    /// cursor invalidates the tail read rather than applying evidence to another session.
+    pub(crate) async fn recover_pi_handoffs(
+        &self,
+        host: &crate::pi_head::PiHeadHost,
+        reference: &str,
+    ) -> Result<(), String> {
+        let snapshot = || {
+            self.store
+                .snapshot(reference, |tx| {
+                    let Some(record) = tx.session::<super::SessionRecord>()? else {
+                        return Ok(None);
+                    };
+                    let after = tx.newest_host_mid(&record.lineage)?;
+                    Ok(Some((record, after)))
+                })
+                .map_err(|error| error.to_string())
+        };
+        let Some((record, after)) = snapshot()? else {
+            return Ok(());
+        };
+        let Some(super::store::harness_content::ContentLocator::Pi { file, session }) =
+            record.content.clone()
+        else {
+            return Err("the Pi session has no journal locator".into());
+        };
+        host.recover_handed(
+            &record.key,
+            &thalamus_harness::contract::SessionId(session),
+            file,
+            after.clone(),
+            || {
+                let unchanged = snapshot()?.is_some_and(|(current, now)| {
+                    current.incarnation == record.incarnation
+                        && current.key == record.key
+                        && current.session == record.session
+                        && current.lineage == record.lineage
+                        && current.history_version == record.history_version
+                        && current.content == record.content
+                        && now == after
+                });
+                unchanged.then_some(()).ok_or_else(|| {
+                    "the session changed while its Pi journal tail was read".to_owned()
+                })
+            },
+        )
+        .await
+    }
+
     /// Apply a head's installation plan before attaching its external host. The
     /// session gate spans selection and fetch, so concurrent opens cannot refetch.
     pub(crate) async fn open_pi_head(

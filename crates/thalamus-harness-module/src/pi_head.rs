@@ -134,6 +134,9 @@ struct Attached {
     rpc: Option<(String, Arc<PiRpc>)>,
     /// Each delivery handed to the bound Pi and not yet landed.
     handed: BTreeMap<String, Handed>,
+    /// With no stored cursor yet, the first intake, not an unbounded journal scan,
+    /// supplies the evidence for adopted handoffs.
+    adopting_intake: bool,
     /// The order of the next delivery handed to the bound Pi ([`Handed::order`]).
     next_order: u64,
     /// Held while a delivery is handed to Pi, so deliveries reach Pi one at a time, in the
@@ -157,8 +160,9 @@ struct Handed {
     /// [`PiRpc::stored`] when it was handed. A stop that leaves that count where it was
     /// means Pi never stored the delivery: it was still in Pi's queue, which the stop
     /// cleared. No delivery is handed while another waits to be stored, so at most one is
-    /// ever in Pi's hands unstored.
-    at: u64,
+    /// ever in Pi's hands unstored. An adopted handoff has no count from this RPC pipe;
+    /// only its journal tail or an idle, empty Pi can settle it.
+    at: Option<u64>,
     /// [`PiRpc::aborts`] when it was handed: one handed once an aborted turn was seen went
     /// to an idle Pi, never into the queue that turn left behind.
     aborts: u64,
@@ -380,6 +384,29 @@ impl PiHeadHost {
             current.model = model;
             return Ok(());
         }
+        let handed: BTreeMap<_, _> = self
+            .ledger
+            .lock()
+            .unwrap()
+            .session_receipts(&session)?
+            .into_iter()
+            .filter(|receipt| receipt.state == ReceiptState::HandedToHost)
+            .enumerate()
+            .map(|(order, receipt)| {
+                (
+                    receipt.request.delivery_id.0,
+                    Handed {
+                        at: None,
+                        aborts: 0,
+                        order: order as u64,
+                        text: to_pi(&receipt.request.text).into_owned(),
+                        steer: receipt.request.class == DeliveryClass::Steer,
+                        given: true,
+                    },
+                )
+            })
+            .collect();
+        let next_order = handed.len() as u64;
         attached.insert(
             key.into(),
             Attached {
@@ -388,8 +415,9 @@ impl PiHeadHost {
                 model,
                 cwd: String::new(),
                 rpc: None,
-                handed: BTreeMap::new(),
-                next_order: 0,
+                handed,
+                adopting_intake: false,
+                next_order,
                 handing: Arc::default(),
                 stops: Arc::default(),
                 switching: Vec::new(),
@@ -659,7 +687,7 @@ impl PiHeadHost {
                 .as_ref()
                 .is_some_and(|(bound, _)| bound == token);
             let mut abandoned = BTreeMap::new();
-            if !same {
+            if !same && current.rpc.is_some() {
                 // What was handed to another Pi can't be judged by this one's counts.
                 abandoned = std::mem::take(&mut current.handed);
                 current.stops = Arc::default();
@@ -837,7 +865,7 @@ impl PiHeadHost {
             current.handed.insert(
                 id.clone(),
                 Handed {
-                    at: rpc.stored(),
+                    at: Some(rpc.stored()),
                     aborts: rpc.aborts(),
                     order,
                     text: text.clone(),
@@ -935,19 +963,26 @@ impl PiHeadHost {
                 let Some(entry_id) = entry["id"].as_str() else {
                     continue;
                 };
-                let Some((id, text)) = current
-                    .handed
-                    .iter()
-                    .min_by_key(|(_, handed)| handed.order)
-                    .map(|(id, handed)| (id.clone(), handed.text.clone()))
+                let Some((id, handed)) =
+                    current.handed.iter().min_by_key(|(_, handed)| handed.order)
                 else {
                     tracing::warn!(target: "pi_head", session = %current.reference, entry = %entry_id,
                         "Pi stored a user message no delivery was handed for");
                     continue;
                 };
+                // An adopted handoff is matched against the complete journal tail, not
+                // a possibly partial batch that could skip an earlier user entry.
+                if handed.at.is_none() && !current.adopting_intake {
+                    break;
+                }
+                let adopted = handed.at.is_none();
+                let (id, text) = (id.clone(), handed.text.clone());
                 if user_text(&entry["message"]).as_deref() != Some(text.as_str()) {
                     tracing::warn!(target: "pi_head", session = %current.reference, entry = %entry_id, delivery = %id,
                         "Pi stored a user message other than the delivery handed to it; nothing lands");
+                    if adopted {
+                        break;
+                    }
                     continue;
                 }
                 current.handed.remove(&id);
@@ -967,6 +1002,139 @@ impl PiHeadHost {
             }
         }
         !landed.is_empty()
+    }
+
+    /// Settle handoffs from the earlier module using Pi's own ordered journal tail.
+    /// The state answer precedes the read: Pi writes an entry before answering RPC, so
+    /// an idle, empty answer and no matching entry prove that Pi never took the message.
+    /// No session lock or store connection is held while either host read waits.
+    pub(crate) async fn recover_handed(
+        &self,
+        key: &str,
+        session: &SessionId,
+        file: PathBuf,
+        after: Option<String>,
+        unchanged: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Some((rpc, handing)) = self.attached.lock().unwrap().get(key).and_then(|current| {
+            (current.session == *session && current.handed.values().any(|h| h.at.is_none()))
+                .then(|| Some((current.rpc()?, current.handing.clone())))
+                .flatten()
+        }) else {
+            return Ok(());
+        };
+        let _handing = handing.lock().await;
+        let pending = self
+            .attached
+            .lock()
+            .unwrap()
+            .get(key)
+            .is_some_and(|current| {
+                current.rpc().is_some_and(|bound| Arc::ptr_eq(&bound, &rpc))
+                    && current.handed.values().any(|handed| handed.at.is_none())
+            });
+        if !pending {
+            return Ok(());
+        }
+        let Some(after) = after else {
+            if let Some(current) = self.attached.lock().unwrap().get_mut(key) {
+                current.adopting_intake = true;
+                tracing::info!(target: "pi_head", session = %current.reference,
+                    "the adopted Pi's handoffs await their first intake cursor; no journal scan or settlement is attempted");
+            }
+            return Ok(());
+        };
+        let state = rpc.get_state().await.map_err(|error| error.to_string())?;
+        let empty = state["isStreaming"] == false && state["pendingMessageCount"] == 0;
+        let native = session.0.clone();
+        let rows = tokio::task::spawn_blocking(move || {
+            thalamus_harness_pi::content::Journal::new(&file, &native)
+                .path_after(Some(&after))
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "the stored Pi entry is no longer on its journal path".to_owned())
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        unchanged()?;
+        let mut attached = self.attached.lock().unwrap();
+        let current = attached
+            .get_mut(key)
+            .filter(|current| {
+                current.session == *session
+                    && current.rpc().is_some_and(|bound| Arc::ptr_eq(&bound, &rpc))
+            })
+            .ok_or("the adopted Pi changed while its journal was read")?;
+        current.adopting_intake = false;
+        let mut ledger = self.ledger.lock().unwrap();
+        let attributed: std::collections::BTreeSet<_> = ledger
+            .session_receipts(session)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .filter(|receipt| matches!(receipt.state, ReceiptState::Landed { .. }))
+            .filter_map(|receipt| receipt.host_metadata)
+            .filter(|metadata| metadata.encoding == PI_ENTRY_ENCODING)
+            .map(|metadata| metadata.message_id.0)
+            .collect();
+        // An attributed entry may occur in a replayed tail. Earlier unattributed user
+        // entries are not evidence for a delivery handed after that known entry.
+        let first = rows
+            .iter()
+            .rposition(|row| {
+                row.entry["id"]
+                    .as_str()
+                    .is_some_and(|id| attributed.contains(id))
+            })
+            .map_or(0, |at| at + 1);
+        for row in &rows[first..] {
+            let entry = &row.entry;
+            if entry["type"] != "message" || entry["message"]["role"] != "user" {
+                continue;
+            }
+            let Some((id, handed)) = current
+                .handed
+                .iter()
+                .filter(|(_, handed)| handed.at.is_none())
+                .min_by_key(|(_, handed)| handed.order)
+            else {
+                break;
+            };
+            let entry_id = entry["id"].as_str().ok_or("a Pi entry has no id")?;
+            if user_text(&entry["message"]).as_deref() != Some(&handed.text) {
+                break;
+            }
+            let id = id.clone();
+            ledger
+                .land_named(
+                    &DeliveryId(id.clone()),
+                    HostDeliveryMetadata {
+                        encoding: PI_ENTRY_ENCODING.into(),
+                        message_id: MessageId(entry_id.to_owned()),
+                        part_id: String::new(),
+                    },
+                    crate::now(),
+                )
+                .map_err(|error| error.to_string())?;
+            current.handed.remove(&id);
+        }
+        if empty {
+            let unmatched: Vec<_> = current
+                .handed
+                .iter()
+                .filter(|(_, handed)| handed.at.is_none())
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in unmatched {
+                ledger
+                    .transition(
+                        &DeliveryId(id.clone()),
+                        ReceiptState::OutcomeUnknown,
+                        crate::now(),
+                    )
+                    .map_err(|error| error.to_string())?;
+                current.handed.remove(&id);
+            }
+        }
+        Ok(())
     }
 
     fn detach(&self, key: &str, session: &SessionId) {
@@ -1017,7 +1185,7 @@ impl PiHeadHost {
             let cleared: Vec<String> = current
                 .handed
                 .iter()
-                .filter(|(id, handed)| before.contains(*id) && handed.at == stored)
+                .filter(|(id, handed)| before.contains(*id) && handed.at == Some(stored))
                 .map(|(id, _)| id.clone())
                 .collect();
             for id in &cleared {
@@ -1096,7 +1264,7 @@ impl PiHeadHost {
     /// doesn't list wasn't in the queue.
     async fn clear_after_abort(&self, key: &str, rpc: &Arc<PiRpc>, aborts: u64) {
         let waiting = |handed: &Handed, stored: u64| {
-            handed.steer && handed.at == stored && handed.aborts < aborts
+            handed.steer && handed.at == Some(stored) && handed.aborts < aborts
         };
         let candidates = self.stops_of(key, rpc).is_some()
             && self
@@ -1185,7 +1353,10 @@ impl PiHeadHost {
                 .flatten()
                 .is_none_or(|receipt| receipt.state == ReceiptState::HandedToHost)
         });
-        current.handed.values().any(|handed| handed.at == stored)
+        current
+            .handed
+            .values()
+            .any(|handed| handed.at.is_none_or(|at| at == stored))
     }
 
     /// Before a run-starting delivery goes out, have Pi run the model its run was

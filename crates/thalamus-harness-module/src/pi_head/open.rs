@@ -104,12 +104,19 @@ impl Endpoint {
         // A change of Pi's run state makes the runner look again, as a stored entry does:
         // runs start, end and are cancelled from what it sees.
         let weak = Arc::downgrade(&runner);
+        let weak_host = Arc::downgrade(&host);
         host.set_state_listener(Arc::new(move |reference: &str| {
-            let Some(runner) = weak.upgrade() else {
+            let (Some(runner), Some(host)) = (weak.upgrade(), weak_host.upgrade()) else {
                 return;
             };
             let reference = reference.to_owned();
-            tokio::spawn(async move { runner.host_reported(&reference).await });
+            tokio::spawn(async move {
+                if let Err(error) = runner.recover_pi_handoffs(&host, &reference).await {
+                    tracing::warn!(target: "pi_head", session = %reference, %error,
+                        "the adopted Pi's handoffs are still awaiting journal evidence");
+                }
+                runner.host_reported(&reference).await;
+            });
         }));
         let tools = crate::head_tools::HeadTools::new(
             runner.clone(),
@@ -482,6 +489,14 @@ impl Endpoint {
             // or end a run too, so each batch of stored entries makes the runner look
             // again: a prompt's entry starts its run, a final answer's entry ends it.
             shim_v4::BATCH => {
+                self.runner
+                    .recover_pi_handoffs(&self.host, reference)
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!(target: "pi_head", session = %reference, %error,
+                            "the adopted Pi's handoffs could not be reconciled before intake");
+                        "recovering"
+                    })?;
                 // The user messages the batch brings that the runner doesn't hold yet are
                 // the deliveries Pi stored since, which land under their entries' ids.
                 // Pi wrote every entry to its journal before the extension could hand it
@@ -700,6 +715,10 @@ impl Endpoint {
     /// After the runner stored a batch of Pi's entries, it looks at the session's runs
     /// again: a prompt's entry starts its run, a final answer's entry ends it.
     pub(crate) async fn stored_by_pi(&self, reference: &str, landed: bool) {
+        if let Err(error) = self.runner.recover_pi_handoffs(&self.host, reference).await {
+            tracing::warn!(target: "pi_head", session = %reference, %error,
+                "the adopted Pi's handoffs are still recovering after intake");
+        }
         self.runner.host_reported(reference).await;
         if landed {
             // A delivery is now bound to its message, so a start held for its sender can
@@ -815,6 +834,14 @@ impl Endpoint {
                 &request.cwd,
             )
             .map_err(|_| "pi_head_not_hosted")?;
+        self.runner
+            .recover_pi_handoffs(&self.host, &reference)
+            .await
+            .map_err(|error| {
+                tracing::warn!(target: "pi_head", session = %reference, %error,
+                    "the adopted Pi's handoffs could not be reconciled at attach");
+                "recovering"
+            })?;
         let mut reply = self
             .transport
             .request(&reference, shim_v4::OPEN, json!({}))

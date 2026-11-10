@@ -1,0 +1,397 @@
+use super::*;
+use std::io::Write;
+use thalamus_harness::contract::DeliveryId;
+use thalamus_harness::ledger::{Receipt, ReceiptState};
+
+/// A second prompt answered by Pi after an earlier, attributed turn. The earlier
+/// reply is the stored journal cursor; the second prompt has not reached intake.
+async fn handed_after_history(f: &Fixture, text: &str) -> Handed {
+    let first = handed_send(f).await;
+    store_entries(
+        f,
+        &first.key,
+        &[
+            pi_entry(
+                "old-user",
+                1,
+                json!({"role":"user", "content":"hello", "timestamp":1}),
+            ),
+            pi_step(
+                "old-reply",
+                2,
+                "stop",
+                json!([{"type":"text", "text":"earlier answer"}]),
+            ),
+        ],
+    )
+    .await;
+    let send = json!({"send_id":"surviving-send", "prompt":text});
+    call_as(
+        &f.endpoint.runner,
+        &first.core,
+        "session.send",
+        send.clone(),
+    )
+    .await
+    .unwrap();
+    let given = given_to_pi(f, 2).await;
+    assert_eq!(
+        given[1],
+        ("prompt".into(), crate::pi_head::to_pi(text).into_owned())
+    );
+    let key = f.endpoint.runner.session(&first.key).unwrap().unwrap().key;
+    let handed = f.endpoint.host.attached.lock().unwrap()[&key]
+        .handing
+        .clone();
+    let _answered = handed.lock().await;
+    let sent = went_out(&f.endpoint.runner, &first.core, &send).await;
+    Handed {
+        token: first.token,
+        key: first.key,
+        core: first.core,
+        delivery: receipts_with(f, text)[0].request.delivery_id.0.clone(),
+        run: sent["run_id"].as_str().unwrap().to_owned(),
+    }
+}
+
+fn receipt(f: &Fixture, handed: &Handed) -> Receipt {
+    f.endpoint
+        .host
+        .ledger()
+        .lock()
+        .unwrap()
+        .record(&DeliveryId(handed.delivery.clone()))
+        .unwrap()
+        .unwrap()
+}
+
+fn file(f: &Fixture) -> PathBuf {
+    f._dir.path().join("pi-one.jsonl")
+}
+
+fn append(f: &Fixture, id: &str, parent: &str, text: &str) -> Value {
+    let mut entry = pi_entry(id, 3, json!({"role":"user", "content":text, "timestamp":3}));
+    entry["parentId"] = json!(parent);
+    let mut journal = std::fs::OpenOptions::new()
+        .append(true)
+        .open(file(f))
+        .unwrap();
+    writeln!(journal, "{entry}").unwrap();
+    entry
+}
+
+/// Replace every host/runner/endpoint object, keeping only the durable store and
+/// stand-in Pi's RPC pipe. The old host releases, rather than abandons, its receipts.
+fn replace_endpoint(f: &mut Fixture, key: &str) -> Value {
+    let key = f.endpoint.runner.session(key).unwrap().unwrap().key;
+    let hash = f.endpoint.host.attached.lock().unwrap()[&key]
+        .rpc
+        .as_ref()
+        .unwrap()
+        .0
+        .clone();
+    f.endpoint.host.let_go_pi_hashed(&hash);
+    f.endpoint.close();
+    f.endpoint = restarted(f);
+    let mut body = payload("pi-one");
+    body["session_file"] = json!(file(f));
+    body["launch"] = json!(launch_for_file(f, &file(f)));
+    body
+}
+
+async fn adopt(f: &mut Fixture, key: &str) -> (StatusCode, Value) {
+    let body = replace_endpoint(f, key);
+    f.endpoint
+        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, body)
+        .await
+}
+
+async fn intake(f: &Fixture, opened: &Value, entries: &[Value]) {
+    let lineage = f
+        .endpoint
+        .runner
+        .session(&reference("pi-one"))
+        .unwrap()
+        .unwrap()
+        .lineage;
+    let (status, answer) = f
+        .endpoint
+        .exchange(
+            opened["session_token"].as_str().unwrap(),
+            shim_v4::BATCH,
+            json!({"protocol_version":4, "request_id":uuid::Uuid::new_v4(),
+            "session_id":"pi-one", "lineage":lineage, "base":null, "steps":[],
+            "messages":entries.iter().map(|entry| json!({"mid":entry["id"],
+                "message":entry, "tags":[], "tag_rendered":false,
+                "digest":crate::runner::store::transcript::digest(entry)})).collect::<Vec<_>>()}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["accepted"], true, "{answer}");
+}
+
+#[tokio::test]
+async fn a_surviving_pi_lands_an_answered_prompt_before_intake_and_attributes_its_run() {
+    let mut f = fixture();
+    let text = "/a literal prompt, not a Pi command";
+    let handed = handed_after_history(&f, text).await;
+    let entry = append(
+        &f,
+        "survived-user",
+        "old-reply",
+        &crate::pi_head::to_pi(text),
+    );
+    assert_eq!(receipt(&f, &handed).state, ReceiptState::HandedToHost);
+    let (status, opened) = adopt(&mut f, &handed.key).await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    let landed = receipt(&f, &handed);
+    assert!(
+        matches!(landed.state, ReceiptState::Landed { .. }),
+        "{landed:?}"
+    );
+    assert_eq!(landed.host_metadata.unwrap().message_id.0, "survived-user");
+    intake(&f, &opened, &[entry]).await;
+    assert_eq!(
+        runs_of(&f, &handed.key, &["survived-user"]),
+        [Some(handed.run)]
+    );
+    assert_eq!(
+        given_to_pi(&f, 2).await.len(),
+        2,
+        "an adopted prompt must never be redelivered"
+    );
+}
+
+#[tokio::test]
+async fn a_surviving_pi_idle_with_an_empty_queue_marks_an_unstored_prompt_unknown() {
+    let mut f = fixture();
+    let handed = handed_after_history(&f, "never stored").await;
+    assert_eq!(receipt(&f, &handed).state, ReceiptState::HandedToHost);
+    let (status, opened) = adopt(&mut f, &handed.key).await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    assert_eq!(receipt(&f, &handed).state, ReceiptState::OutcomeUnknown);
+    assert_eq!(
+        given_to_pi(&f, 2).await.len(),
+        2,
+        "an unknown prompt must never be redelivered"
+    );
+}
+
+#[tokio::test]
+async fn adopted_handoffs_never_land_on_a_text_match_out_of_journal_order() {
+    let mut f = fixture();
+    let handed = handed_after_history(&f, "first pending").await;
+    let mut second = receipt(&f, &handed).request;
+    second.delivery_id = DeliveryId("second-pending".into());
+    second.text = "second pending".into();
+    {
+        let shared = f.endpoint.host.ledger();
+        let mut ledger = shared.lock().unwrap();
+        ledger.accept(second.clone(), crate::now()).unwrap();
+        ledger
+            .transition(
+                &second.delivery_id,
+                ReceiptState::HandedToHost,
+                crate::now(),
+            )
+            .unwrap();
+    }
+    append(&f, "wrong-first", "old-reply", "second pending");
+    append(&f, "wrong-second", "wrong-first", "first pending");
+    f.pi.state.lock().unwrap().streaming = true;
+    let (status, opened) = adopt(&mut f, &handed.key).await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    let first = receipt(&f, &handed);
+    let second = f
+        .endpoint
+        .host
+        .ledger()
+        .lock()
+        .unwrap()
+        .record(&second.delivery_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.state, ReceiptState::HandedToHost);
+    assert_eq!(second.state, ReceiptState::HandedToHost);
+    assert!(first.host_metadata.is_none() && second.host_metadata.is_none());
+}
+
+#[tokio::test]
+async fn an_adopted_handoff_waits_while_pi_still_lists_a_queued_message() {
+    let mut f = fixture();
+    let handed = handed_after_history(&f, "queued before restart").await;
+    f.pi.state
+        .lock()
+        .unwrap()
+        .queued
+        .push("queued before restart".into());
+    let (status, opened) = adopt(&mut f, &handed.key).await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    assert_eq!(receipt(&f, &handed).state, ReceiptState::HandedToHost);
+    f.pi.state.lock().unwrap().queued.clear();
+    f.endpoint
+        .runner
+        .recover_pi_handoffs(&f.endpoint.host, &handed.key)
+        .await
+        .unwrap();
+    assert_eq!(receipt(&f, &handed).state, ReceiptState::OutcomeUnknown);
+    assert_eq!(given_to_pi(&f, 2).await.len(), 2);
+}
+
+#[tokio::test]
+async fn an_unreadable_adopted_tail_keeps_the_receipt_handed_and_refuses_adoption() {
+    let mut f = fixture();
+    let handed = handed_after_history(&f, "do not guess").await;
+    append(&f, "changed-branch", "missing-parent", "do not guess");
+    let (status, refused) = adopt(&mut f, &handed.key).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert_eq!(refused["error"], "recovering", "{refused}");
+    assert_eq!(receipt(&f, &handed).state, ReceiptState::HandedToHost);
+    assert_eq!(given_to_pi(&f, 2).await.len(), 2);
+}
+
+#[tokio::test]
+async fn adoption_reads_only_the_journal_tail_after_the_stored_entry() {
+    let mut f = fixture();
+    let handed = handed_after_history(&f, "tail only").await;
+    let old = std::fs::read_to_string(file(&f)).unwrap();
+    let mut lines = old.lines();
+    let header = lines.next().unwrap();
+    let anchor = lines.last().unwrap();
+    // A deliberately unreadable, large prefix makes a full-path parse fail. The
+    // stored anchor and its descendants remain readable without touching that prefix.
+    std::fs::write(
+        file(&f),
+        format!("{header}\n{}\n{anchor}\n", "?".repeat(2 << 20)),
+    )
+    .unwrap();
+    append(&f, "tail-user", "old-reply", "tail only");
+    let (status, opened) = adopt(&mut f, &handed.key).await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    assert_eq!(
+        receipt(&f, &handed).host_metadata.unwrap().message_id.0,
+        "tail-user"
+    );
+}
+
+#[tokio::test]
+async fn an_adopted_state_read_does_not_lock_the_runners_session() {
+    let mut f = fixture();
+    let handed = handed_after_history(&f, "answer before intake").await;
+    append(&f, "unlocked-user", "old-reply", "answer before intake");
+    let body = replace_endpoint(&mut f, &handed.key);
+    f.pi.state.lock().unwrap().hold = Some("get_state");
+    let before = f.pi.commands.lock().unwrap().len();
+    let endpoint = f.endpoint.clone();
+    let opening = tokio::spawn(async move {
+        endpoint
+            .exchange(&endpoint.boot, shim_v4::PI_OPEN, body)
+            .await
+    });
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !f.pi.commands.lock().unwrap()[before..]
+        .iter()
+        .any(|command| command["type"] == "get_state")
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "adoption never asked Pi for state"
+        );
+        tokio::task::yield_now().await;
+    }
+    let responsive = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        call_as(
+            &f.endpoint.runner,
+            &handed.core,
+            "run.status",
+            json!({"run_id":handed.run}),
+        ),
+    )
+    .await;
+    f.pi.release_held().await;
+    let (status, answer) = opening.await.unwrap();
+    assert!(
+        responsive.is_ok(),
+        "adoption held the runner session lock while reading Pi"
+    );
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(matches!(
+        receipt(&f, &handed).state,
+        ReceiptState::Landed { .. }
+    ));
+}
+
+#[tokio::test]
+async fn a_surviving_first_prompt_without_a_cursor_lands_through_intake() {
+    let mut f = fixture();
+    let handed = handed_send(&f).await;
+    let key = f.endpoint.runner.session(&handed.key).unwrap().unwrap().key;
+    let handing = f.endpoint.host.attached.lock().unwrap()[&key]
+        .handing
+        .clone();
+    let answered = handing.lock().await;
+    drop(answered);
+    let entry = append(&f, "first-user", "", "hello");
+    let mut entry = entry;
+    entry["parentId"] = Value::Null;
+    let header = std::fs::read_to_string(file(&f))
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_owned();
+    std::fs::write(file(&f), format!("{header}\n{entry}\n")).unwrap();
+    let (status, opened) = adopt(&mut f, &handed.key).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the open must not wait for a cursor: {opened}"
+    );
+    assert_eq!(
+        receipt(&f, &handed).state,
+        ReceiptState::HandedToHost,
+        "no cursor permits neither a whole-journal read nor an idle-empty settlement"
+    );
+    intake(&f, &opened, &[entry]).await;
+    assert!(matches!(
+        receipt(&f, &handed).state,
+        ReceiptState::Landed { .. }
+    ));
+    assert_eq!(
+        runs_of(&f, &handed.key, &["first-user"]),
+        [Some(handed.run)]
+    );
+    assert_eq!(given_to_pi(&f, 1).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_surviving_first_prompt_waits_for_a_cursor_before_idle_empty_settlement() {
+    let mut f = fixture();
+    let handed = handed_send(&f).await;
+    let key = f.endpoint.runner.session(&handed.key).unwrap().unwrap().key;
+    let handing = f.endpoint.host.attached.lock().unwrap()[&key]
+        .handing
+        .clone();
+    let answered = handing.lock().await;
+    drop(answered);
+    let (status, opened) = adopt(&mut f, &handed.key).await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    assert_eq!(receipt(&f, &handed).state, ReceiptState::HandedToHost);
+    let mut entry = pi_step(
+        "first-indexed",
+        1,
+        "stop",
+        json!([{"type":"text", "text":"not the missing prompt"}]),
+    );
+    entry["parentId"] = Value::Null;
+    let mut journal = std::fs::OpenOptions::new()
+        .append(true)
+        .open(file(&f))
+        .unwrap();
+    writeln!(journal, "{entry}").unwrap();
+    drop(journal);
+    intake(&f, &opened, &[entry]).await;
+    assert_eq!(receipt(&f, &handed).state, ReceiptState::OutcomeUnknown);
+    assert_eq!(given_to_pi(&f, 1).await.len(), 1);
+}
