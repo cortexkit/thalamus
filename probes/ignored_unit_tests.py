@@ -515,6 +515,18 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_ends_a_run_when_a_required_tools_change_cant_be_installed",
     "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_checks_a_runs_first_request_against_the_tools_change",
     "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_goes_ahead_on_a_route_change_with_a_tools_change_pending",
+    # The conformance kit's Claude Code defects: Claude Code's own ask for visible output
+    # read as host text, each sender's send starting a row named for it, a run cut at its
+    # output cap ending there, Claude Code's context guard ending a run as
+    # context_overflow, a reused tool_use id refused unrun, reasoning tokens reported only
+    # when the provider did, and a plan with no system text running.
+    "thalamus-harness-module runner::tests_claude_code_real::host_parts::real_claude_code_marks_its_ask_for_visible_output_as_host_text",
+    "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_each_senders_send_starts_a_row_naming_it",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_ends_a_run_cut_at_its_output_cap_without_going_on",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_ends_a_run_its_context_guard_refuses_as_context_overflow",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_refuses_a_tool_use_id_a_later_step_uses_again",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_reports_reasoning_tokens_only_when_the_provider_did",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_runs_a_plan_with_no_system_text",
     # Each run's model and effort (head selection): set by the mod's turn.step hook from
     # what the module writes before the run's prompt, a request without them held at the
     # gateway, selections Claude Code can't run refused, and a plan's model taking effect
