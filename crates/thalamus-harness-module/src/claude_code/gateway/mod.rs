@@ -458,6 +458,19 @@ pub trait GatewaySessions: Send + Sync {
     /// The gateway refused a compaction step of the session itself, for the reason `why`:
     /// its run ends `error` with `code` ([`COMPACTION_UNAVAILABLE`]).
     async fn compaction_refused(&self, _session_ref: &str, _code: &str, _why: &str) {}
+
+    /// The signed reasoning the session's signed floor leaves out of every request
+    /// (llm-runner §11.1.1) that `sent`, a main-thread request as Claude Code sent it,
+    /// carries: the `signature` of each such `thinking` block and the `data` of each such
+    /// `redacted_thinking` block ([`request::strip_signed`]). Empty, the default, for a
+    /// session without a floor. `Err` says why it can't be told.
+    async fn signed_floor(
+        &self,
+        _session_ref: &str,
+        _sent: &Value,
+    ) -> Result<std::collections::BTreeSet<String>, String> {
+        Ok(Default::default())
+    }
 }
 
 /// What the gateway is started with.
@@ -785,6 +798,20 @@ async fn serve(
             request::strip_image_notes(&sent, notes).map_err(|error| Refusal::invalid(&error))?
         }
         _ => sent,
+    };
+    // The signed reasoning the session's signed floor retires goes the same way, by its
+    // own bytes wherever the rendering left its block. A request rendered from the view's
+    // plan already left it out.
+    let sent = match notes_out {
+        false => {
+            let retired = state
+                .sessions
+                .signed_floor(&hosted.session_ref, &value)
+                .await
+                .map_err(|why| Refusal::plan_unavailable(&why))?;
+            request::strip_signed(&sent, &retired).map_err(|error| Refusal::invalid(&error))?
+        }
+        true => sent,
     };
     outbound::check(&sent).map_err(|error| Refusal::invalid(&error))?;
     #[cfg(test)]

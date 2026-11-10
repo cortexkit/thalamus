@@ -473,6 +473,33 @@ test("a request carries the module's rides after their calls' results", async ()
   assert.equal(endpoint.calls.find((c) => c.path === "/oc2/surface")!.body.step, true);
 });
 
+test("a request leaves out the signed reasoning its signed floor's drop names", async () => {
+  const ctx = context();
+  ctx.rows = [
+    { id: "msg_u", type: "user", text: "go" },
+    { id: "msg_a", type: "assistant", finish: "stop", content: [{ type: "reasoning", text: "thought" }, { type: "text", text: "done" }] },
+    { id: "msg_u2", type: "user", text: "more" },
+  ];
+  // A session with no compaction plan whose tools changed: its rides-only plan names the
+  // reasoning item (position 0 of `msg_a`) the floor retired, and carries no ride.
+  const surface = { ...plan, ride_plan: { items: [], drop: { msg_a: ["0"] } } };
+  const thalamus = createThalamus({ call: module({ "/oc2/surface": surface }).call });
+  const reasoning = { type: "reasoning", text: "thought", providerMetadata: { anthropic: { signature: "SIG" } } };
+  const event = request({
+    sessionID: "ses_1",
+    tools: { board: {} },
+    messages: [
+      { id: "msg_u", role: "user", content: [{ type: "text", text: "go" }] },
+      { id: "msg_a", role: "assistant", content: [reasoning, { type: "text", text: "done" }] },
+      { id: "msg_u2", role: "user", content: [{ type: "text", text: "more" }] },
+    ],
+  });
+  await thalamus.context(ctx, event);
+  assert.deepEqual(event.messages[1]!.content, [{ type: "text", text: "done" }]);
+  assert.equal(event.messages.length, 3);
+  assert.equal(JSON.stringify(event.messages).includes("SIG"), false);
+});
+
 test("a request names the newest stored message it carries", async () => {
   const endpoint = module({ "/oc2/surface": plan, "/oc2/step/rendered": {} });
   const thalamus = createThalamus({ call: endpoint.call });

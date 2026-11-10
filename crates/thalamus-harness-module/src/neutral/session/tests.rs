@@ -84,6 +84,7 @@ fn facts() -> Facts {
         fills: Default::default(),
         detects_cache_expiry: false,
         child_harness: None,
+        signed_floor: None,
     }
 }
 
@@ -530,7 +531,7 @@ async fn a_notice_in_flight_when_the_process_stopped_goes_again_with_its_events(
         let _ = stored.outbox.next(
             &entries(),
             None,
-            super::Facts::conditions(&facts(), &entries(), None, &Default::default()),
+            super::Facts::conditions(&facts(), &entries(), None, &Default::default(), false),
             None,
             false,
         );
@@ -574,7 +575,7 @@ async fn a_notice_left_in_flight_is_released_even_when_nothing_is_saved_first() 
         let _ = stored.outbox.next(
             &entries(),
             None,
-            super::Facts::conditions(&facts(), &entries(), None, &Default::default()),
+            super::Facts::conditions(&facts(), &entries(), None, &Default::default(), false),
             None,
             false,
         );
@@ -914,9 +915,13 @@ fn a_moved_session_reports_no_prompt_size_from_before_its_move() {
     let mut before_move = vec![question("u0"), reply("old", 635_507)];
     let mut entries = opencode2::entries(&before_move, 1, &Known::default()).unwrap();
     number(0, &mut entries);
-    let conditions =
-        serde_json::to_value(facts().conditions(&entries, Some(&moved), &Default::default()))
-            .unwrap();
+    let conditions = serde_json::to_value(facts().conditions(
+        &entries,
+        Some(&moved),
+        &Default::default(),
+        false,
+    ))
+    .unwrap();
     assert!(
         conditions.get("last_prompt_tokens").is_none(),
         "{conditions}"
@@ -924,9 +929,13 @@ fn a_moved_session_reports_no_prompt_size_from_before_its_move() {
     before_move.extend([question("u1"), reply("new", 1_000)]);
     let mut entries = opencode2::entries(&before_move, 1, &Known::default()).unwrap();
     number(0, &mut entries);
-    let conditions =
-        serde_json::to_value(facts().conditions(&entries, Some(&moved), &Default::default()))
-            .unwrap();
+    let conditions = serde_json::to_value(facts().conditions(
+        &entries,
+        Some(&moved),
+        &Default::default(),
+        false,
+    ))
+    .unwrap();
     assert_eq!(conditions["last_prompt_tokens"], 1_000, "{conditions}");
 }
 
@@ -1205,7 +1214,7 @@ fn prompt_view_notices_match_the_contracts_samples() {
         let steps = super::prompt_view::RenderedSteps::default();
         // The question was the newest message when the step answered.
         steps.record("s1", entries[0].ordinal, view);
-        let conditions = facts.notice_conditions(&entries, None, &steps.of("s1"));
+        let conditions = facts.notice_conditions(&entries, None, &steps.of("s1"), false);
         let notice = match view {
             Some(version) => NoticeRequest::new(3, conditions).with_applied_view(AppliedView::new(
                 version,
@@ -1551,9 +1560,12 @@ async fn a_marker_whose_view_was_dropped_is_not_written_and_is_asked_for_again()
     // The provider's next view cuts again: a new marker is asked for at once.
     hand_over(&compaction, cutting(2, "a1"), &entries).await;
     let mut stored = compaction.load("s1").unwrap();
-    stored
-        .views
-        .at_step_boundary(&entries, None, &facts().rules());
+    stored.views.at_step_boundary(
+        &entries,
+        None,
+        &facts().rules(),
+        cortexkit_compaction_view::rules::Floor::none(),
+    );
     compaction.save("s1", &mut stored).unwrap();
     let again = compaction
         .marker_due("s1", &[], &entries, None, 2_000, || "second".into())

@@ -3211,3 +3211,225 @@ async fn real_claude_code_gateway_writes_a_payer_row_per_forwarded_request() {
         "the session was declared before any of its rows: {declared:?} {rows:?}"
     );
 }
+
+/// An answer that thinks with a signature, then says something, streamed as Anthropic
+/// does: `marker` is in the thinking's text (`Thought <marker>`), its signature
+/// (`SIG_<marker>`) and the text (`Said <marker>`), and names the message.
+fn signed_reply(marker: &str) -> crate::claude_code::gateway::tests::Reply {
+    let events = [
+        json!({"type":"message_start","message":{"id":format!("msg_{marker}"),"type":"message","role":"assistant","model":"claude-haiku-5-5","content":[],"stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":format!("Thought {marker}")}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":format!("SIG_{marker}")}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":format!("Said {marker}")}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":5}}),
+        json!({"type":"message_stop"}),
+    ];
+    let mut reply = text_reply("");
+    reply.body = events
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
+        .collect::<String>()
+        .into_bytes();
+    reply
+}
+
+/// An answer saying `text`, under its own message id.
+fn named_reply(id: &str, text: &str) -> crate::claude_code::gateway::tests::Reply {
+    let mut reply = text_reply(text);
+    reply.body = String::from_utf8(reply.body)
+        .unwrap()
+        .replace("msg_routed", id)
+        .into_bytes();
+    reply
+}
+
+/// [`plan`], offering `tools` from `prefrontal-core`.
+fn plan_with(tools: &[&str]) -> Value {
+    let mut plan = plan();
+    plan["composition"]["providers"][0]["tools"] = tools
+        .iter()
+        .map(|name| json!({"name": name, "capabilities": ["prefrontal-core:knowhow.read/v1"]}))
+        .collect();
+    plan["composition_digest"] = json!(cortexkit_role_tool_provider::catalog::composition_digest(
+        &plan["composition"]
+    )
+    .unwrap());
+    plan
+}
+
+/// `value` without its prompt-cache breakpoints: Claude Code moves them to the newest
+/// messages on each request, which the provider's cache allows, so they are not part of
+/// what has to stay the same.
+fn uncached(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| key.as_str() != "cache_control")
+                .map(|(key, value)| (key.clone(), uncached(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(uncached).collect()),
+        other => other.clone(),
+    }
+}
+
+/// The main-thread requests the stand-in provider received holding `marker`, as sent,
+/// without their cache breakpoints ([`uncached`]).
+fn main_requests(routed: &Routed, marker: &str) -> Vec<Value> {
+    routed
+        .upstream
+        .received
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|got| serde_json::from_slice::<Value>(&got.body).ok())
+        .filter(|body| {
+            body["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty())
+        })
+        .filter(|body| body["messages"].to_string().contains(marker))
+        .map(|body| uncached(&body))
+        .collect()
+}
+
+/// The signed floor (llm-runner §11.1.1) on real Claude Code 2.1.318, through the
+/// module's gateway, on Claude Haiku 5.5. Claude Code's floor follows the tools its
+/// requests offer, as the gateway reads them. A plan change that adds a tool, which Claude
+/// Code offers at its next run's first request, moves the floor in the write before that
+/// request goes, and the request already leaves the earlier signed reasoning out; the
+/// answer's text and later reasoning are kept. A plan change that takes the tool away
+/// again moves no floor while Claude Code still offers it, and a module restart on the
+/// same tools moves nothing and sends the same history bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_a_tool_change_strips_earlier_signed_reasoning() {
+    let mut rig = Rig::start("real-claude-code-signed-floor").await;
+    let routed = rig.route_through_gateway().await;
+    routed.answer([
+        signed_reply("CCFLOOR"),
+        named_reply("msg_second", "second answer"),
+        named_reply("msg_third", "third answer"),
+        signed_reply("CCTWO"),
+        named_reply("msg_fifth", "fifth answer"),
+        named_reply("msg_sixth", "sixth answer"),
+    ]);
+    let binding = rig.binding("cc-signed-floor");
+    let reference = binding.session_ref().unwrap();
+    let turn = |prompt: &str, send_id: &str| json!({"prompt": prompt, "send_id": send_id});
+    let refresh = |tools: &[&str], generation: u64| json!({"plan": plan_with(tools), "policy": "immediately", "generation": generation});
+    let mut first = turn("first turn", "first");
+    first["model"] = model();
+    first["plan"] = plan_with(&["echo"]);
+    assert_eq!(rig.turn(&binding, first).await["state"], "completed");
+    read_when_answered(&rig, &binding, "Said CCFLOOR").await;
+    assert_eq!(
+        rig.turn(&binding, turn("second turn", "second")).await["state"],
+        "completed"
+    );
+    let before = main_requests(&routed, "second turn").remove(0);
+    assert!(before.to_string().contains("SIG_CCFLOOR"), "{before}");
+    assert!(!before["tools"].to_string().contains("knowhow"), "{before}");
+    assert_eq!(rig.runner.stored_floor(&reference), None);
+
+    // The plan adds `knowhow`, which Claude Code offers from its next run on.
+    let reply = rig
+        .call(
+            &binding,
+            "session.refresh",
+            refresh(&["echo", "knowhow"], 1),
+        )
+        .await;
+    assert_eq!(reply["accepted_generation"], 1, "{reply}");
+    assert_eq!(
+        rig.turn(&binding, turn("third turn", "third")).await["state"],
+        "completed"
+    );
+    let third = main_requests(&routed, "third turn").remove(0);
+    assert!(third["tools"].to_string().contains("knowhow"), "{third}");
+    for retired in ["SIG_CCFLOOR", "Thought CCFLOOR"] {
+        assert!(
+            !third.to_string().contains(retired),
+            "the first request offering the new tools carries {retired}: {third}"
+        );
+    }
+    assert!(
+        third.to_string().contains("Said CCFLOOR"),
+        "the answer's text went too: {third}"
+    );
+    let floor = rig
+        .runner
+        .stored_floor(&reference)
+        .expect("the request offering other tools recorded no floor");
+    assert_eq!(floor.through_mid, "msg_second");
+
+    assert_eq!(
+        rig.turn(&binding, turn("fourth turn", "fourth")).await["state"],
+        "completed"
+    );
+    read_when_answered(&rig, &binding, "Said CCTWO").await;
+    assert_eq!(
+        rig.turn(&binding, turn("fifth turn", "fifth")).await["state"],
+        "completed"
+    );
+    let fifth = main_requests(&routed, "fifth turn").remove(0);
+    assert!(fifth.to_string().contains("SIG_CCTWO"), "{fifth}");
+    assert!(!fifth.to_string().contains("SIG_CCFLOOR"), "{fifth}");
+
+    // The plan takes `knowhow` away again; Claude Code goes on offering it, so nothing
+    // moves.
+    let reply = rig
+        .call(&binding, "session.refresh", refresh(&["echo"], 2))
+        .await;
+    assert_eq!(reply["accepted_generation"], 2, "{reply}");
+    assert_eq!(
+        rig.turn(&binding, turn("sixth turn", "sixth")).await["state"],
+        "completed"
+    );
+    let baseline = rig.call(&binding, "session.baseline", json!({})).await;
+    assert_eq!(baseline["baseline"]["applied_generation"], 2, "{baseline}");
+    let sixth = main_requests(&routed, "sixth turn").remove(0);
+    assert!(
+        sixth["tools"].to_string().contains("knowhow"),
+        "Claude Code stopped offering the removed tool: {sixth}"
+    );
+    assert!(
+        sixth.to_string().contains("SIG_CCTWO"),
+        "a request offering the same tools left signed reasoning out: {sixth}"
+    );
+    // The digest beside the floor follows the plan in effect; the floor stays put.
+    let floor_now = rig.runner.stored_floor(&reference).expect("the floor went");
+    assert_eq!(
+        (&floor_now.through_mid, floor_now.through_ordinal),
+        (&floor.through_mid, floor.through_ordinal),
+        "a plan change whose tools Claude Code didn't offer moved the floor"
+    );
+    let floor = floor_now;
+
+    // A restart, on the same tools: nothing moves, and the history goes out with the same
+    // bytes.
+    rig.restart().await;
+    let routed = rig.route_through_gateway().await;
+    routed.answer([named_reply("msg_seventh", "seventh answer")]);
+    assert_eq!(
+        rig.turn(&binding, turn("seventh turn", "seventh")).await["state"],
+        "completed"
+    );
+    let seventh = main_requests(&routed, "seventh turn").remove(0);
+    let shared = sixth["messages"].as_array().unwrap().len() - 1;
+    assert_eq!(
+        seventh["messages"].as_array().unwrap()[..shared],
+        sixth["messages"].as_array().unwrap()[..shared],
+        "the history before the restart renders other bytes"
+    );
+    assert_eq!(rig.runner.stored_floor(&reference), Some(floor));
+}

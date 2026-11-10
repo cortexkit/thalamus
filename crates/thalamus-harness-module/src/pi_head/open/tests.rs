@@ -879,6 +879,18 @@ async fn start_real_pi_with(f: &Fixture, extra: &[std::ffi::OsString]) -> RealPi
 /// [`start_real_pi_with`], with Pi run in `cwd` when one is named, such as the folder a
 /// session file it resumes was started in.
 async fn start_real_pi_in(f: &Fixture, extra: &[std::ffi::OsString], cwd: Option<&Path>) -> RealPi {
+    start_real_pi_on(f, extra, cwd, ("probe", "probe")).await
+}
+
+/// [`start_real_pi_in`], with Pi on `model` (provider, id): `probe`'s models answer over
+/// OpenAI completions, and `claude`'s, Claude model ids, over Anthropic Messages, where
+/// the stand-in writes signed reasoning.
+async fn start_real_pi_on(
+    f: &Fixture,
+    extra: &[std::ffi::OsString],
+    cwd: Option<&Path>,
+    model: (&str, &str),
+) -> RealPi {
     let pi = std::env::var("PI_BIN").expect("PI_BIN names the pi binary");
     // The module's warnings, such as a refused Pi request, print with the test output.
     let _ = tracing_subscriber::fmt()
@@ -917,13 +929,18 @@ async fn start_real_pi_in(f: &Fixture, extra: &[std::ffi::OsString], cwd: Option
                 // A second model, so a test can start a run on another route.
                 {"id": "probe-b", "name": "probe-b", "contextWindow": 32768, "maxTokens": 1024,
                 "input": ["text"], "reasoning": false}],
+        }, "claude": {
+            "baseUrl": format!("http://127.0.0.1:{port}"), "api": "anthropic-messages",
+            "apiKey": "probe-key",
+            "models": [{"id": "claude-opus-5-5", "name": "Opus 5.5", "contextWindow": 32768,
+                "maxTokens": 1024, "input": ["text"], "reasoning": true}],
         }}})
         .to_string(),
     )
     .unwrap();
     std::fs::write(
         agent.join("settings.json"),
-        json!({"defaultProvider": "probe", "defaultModel": "probe", "cacheWarming": "off",
+        json!({"defaultProvider": model.0, "defaultModel": model.1, "cacheWarming": "off",
             "compaction": {"enabled": false}, "retry": {"enabled": false}, "steeringMode": "all"})
         .to_string(),
     )
@@ -947,9 +964,9 @@ async fn start_real_pi_in(f: &Fixture, extra: &[std::ffi::OsString], cwd: Option
             "--no-approve",
             "--offline",
             "--provider",
-            "probe",
+            model.0,
             "--model",
-            "probe",
+            model.1,
         ])
         .current_dir(cwd.map_or_else(|| root.path().join("work"), Path::to_path_buf))
         .env_clear()
@@ -3334,6 +3351,124 @@ async fn real_pi_head_applies_a_plan_change_at_the_next_run() {
         baseline["baseline"].get("pending").is_none(),
         "the change still reads pending: {baseline}"
     );
+}
+
+/// The signed floor (llm-runner §11.1.1) on real Pi, on Claude Opus 5.5 over Anthropic
+/// Messages, whose signed reasoning the stand-in writes with a marker in its text and
+/// signature (`THINK_SIGNED:<marker>`). Pi's session has no compaction provider, so the
+/// extension takes the floor's parts out of Pi's messages through the rides-only plan.
+/// A plan change that removes a tool leaves the reasoning from before it out of the next
+/// run's first request and every later one, keeps the answer's text and later reasoning,
+/// and Pi restarted on the same session sends the same history bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_a_tool_change_strips_earlier_signed_reasoning() {
+    let f = fixture();
+    let claude = ("claude", "claude-opus-5-5");
+    let mut pi = start_real_pi_on(&f, &[], None, claude).await;
+    let port = pi.port;
+    let session = pi.session.clone();
+    let runner = f.endpoint.runner.clone();
+    let core = head_binding(&session, "prefrontal-core");
+    let reference = core.session_ref().unwrap();
+    let plan = head_plan(false, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan.clone()}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("adopt refused: {refusal:?}"));
+    let carrying = |port: u16, marker: &str| -> Vec<Value> {
+        let all = captures(port);
+        let found: Vec<Value> = all
+            .iter()
+            .filter(|request| {
+                request["path"]
+                    .as_str()
+                    .is_some_and(|p| p.split('?').next().unwrap_or(p).ends_with("/messages"))
+            })
+            .map(|request| request["body"].clone())
+            .filter(|body| body["messages"].to_string().contains(marker))
+            .collect();
+        assert!(
+            !found.is_empty(),
+            "no Anthropic request carries {marker}; requests: {:?}",
+            all.iter()
+                .map(|r| (r["path"].clone(), r["body"]["model"].clone()))
+                .collect::<Vec<_>>()
+        );
+        found
+    };
+    core_turn(
+        &runner,
+        &core,
+        &mut pi,
+        "first",
+        "THINK_SIGNED:PIFLOOR First turn.",
+    )
+    .await;
+    core_turn(&runner, &core, &mut pi, "second", "Second turn.").await;
+    let before = carrying(port, "Second turn.").remove(0);
+    assert!(before.to_string().contains("SIG_PIFLOOR"), "{before}");
+    assert!(before.to_string().contains("Thought PIFLOOR"), "{before}");
+
+    let accepted = call_as(
+        &runner,
+        &core,
+        "session.refresh",
+        json!({"plan": changed_plan(plan), "policy": "immediately", "generation": 1}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("refresh refused: {refusal:?}"));
+    assert_eq!(accepted["accepted_generation"], 1, "{accepted}");
+    core_turn(&runner, &core, &mut pi, "third", "Third turn.").await;
+    let after = carrying(port, "Third turn.").remove(0);
+    assert!(!after["tools"].to_string().contains("knowhow"), "{after}");
+    for retired in ["SIG_PIFLOOR", "Thought PIFLOOR"] {
+        assert!(
+            !after.to_string().contains(retired),
+            "the first request with the new tools carries {retired}: {after}"
+        );
+    }
+    assert!(
+        after.to_string().contains("Said PIFLOOR"),
+        "the answer's text went too: {after}"
+    );
+    let floor = runner
+        .stored_floor(&reference)
+        .expect("the tool change recorded no floor");
+
+    core_turn(
+        &runner,
+        &core,
+        &mut pi,
+        "fourth",
+        "THINK_SIGNED:PITWO Fourth turn.",
+    )
+    .await;
+    core_turn(&runner, &core, &mut pi, "fifth", "Fifth turn.").await;
+    let fifth = carrying(port, "Fifth turn.").remove(0);
+    assert!(fifth.to_string().contains("SIG_PITWO"), "{fifth}");
+    assert!(!fifth.to_string().contains("SIG_PIFLOOR"), "{fifth}");
+
+    // Pi restarts on the same session, as a hosted head does when its module restarts.
+    let original = session_file(pi.root.path());
+    let _ = pi.child.kill().await;
+    let mut again =
+        start_real_pi_on(&f, &["--session".into(), original.into()], None, claude).await;
+    core_turn(&runner, &core, &mut again, "sixth", "Sixth turn.").await;
+    let sixth = carrying(again.port, "Sixth turn.").remove(0);
+    let shared = fifth["messages"].as_array().unwrap().len() - 1;
+    assert_eq!(
+        sixth["messages"].as_array().unwrap()[..shared],
+        fifth["messages"].as_array().unwrap()[..shared],
+        "the history before the restart renders other bytes"
+    );
+    assert!(!sixth.to_string().contains("SIG_PIFLOOR"), "{sixth}");
+    assert_eq!(runner.stored_floor(&reference), Some(floor));
 }
 
 /// The extension's request to `path` on the session `pi-one`, with `fields`, as `token`

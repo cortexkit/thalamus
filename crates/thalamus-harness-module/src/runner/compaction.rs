@@ -119,6 +119,14 @@ impl Runner {
                     .and_then(|run| run.model))
             })
             .map_err(|error| unavailable(format!("the session's runs are unreadable: {error}")))?;
+        // The floor the session's views are checked under and Setup names; a step reads it
+        // again with its catch-up ([`Runner::render_floor`]).
+        let signed_floor = self
+            .store
+            .read(&reference, |tx| tx.signed_floor())
+            .map_err(|error| {
+                unavailable(format!("the session's signed floor is unreadable: {error}"))
+            })?;
         let model = running
             .map(|run| crate::management::OpenModel {
                 provider: run.provider,
@@ -155,6 +163,7 @@ impl Runner {
             fills: Default::default(),
             detects_cache_expiry,
             child_harness: child_harness(&session.harness).map(str::to_owned),
+            signed_floor,
         }))
     }
 
@@ -468,7 +477,7 @@ impl Runner {
     /// them when `after` is `None`), from the host, or from the harness's store for a
     /// host that doesn't list its transcript (Pi, whose extension hands entries over as
     /// they finish). `None` when `after` isn't on the path any more.
-    async fn host_rows(
+    pub(super) async fn host_rows(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -507,7 +516,7 @@ impl Runner {
     /// `rows` as numbered entries. Read as `window` says: the window's entries continue
     /// its cut's ordinals and numbers; the whole transcript is numbered from the first
     /// entry, as a moved session's numbering says ([`crate::neutral::number_session`]).
-    async fn map_rows(
+    pub(super) async fn map_rows(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -1173,6 +1182,9 @@ impl Runner {
         let Some(mut facts) = facts else {
             return Ok(None);
         };
+        // A run's first request offered a change that moves the floor renders under the
+        // floor that change records once the host confirms it.
+        facts.signed_floor = self.render_floor(session_ref, &session, offered)?;
         let refuse = |runner: &Runner, refusal: Refusal| {
             runner.refuse_step(session_ref, super::steps::COMPACTION_UNAVAILABLE);
             refusal

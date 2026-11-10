@@ -33,6 +33,10 @@ pub struct Session<'a> {
     /// such as summarizer children (`child_harness`). Sent only when the session's
     /// own host can't create sessions; `None` leaves them on the session's own harness.
     pub child_harness: Option<&'a str>,
+    /// The session's signed floor, for a provider that declared
+    /// `compaction-signed-floor/v1`; `None` for every other provider and for a session
+    /// without a floor.
+    pub signed_floor: Option<cortexkit_role_compaction::SignedFloor>,
 }
 
 pub fn request(
@@ -58,6 +62,9 @@ pub fn request(
     }
     if let Some(newest) = newest {
         request = request.with_newest(newest);
+    }
+    if let Some(floor) = &session.signed_floor {
+        request = request.with_signed_floor(floor.clone(), true);
     }
     // Opt in to anchored views (`view_anchor`): a provider then puts `built_through`
     // and `new_signed` in its views and their checksums only for a runner that says it

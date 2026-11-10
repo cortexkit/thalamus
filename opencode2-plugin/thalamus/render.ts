@@ -521,6 +521,30 @@ export function renderWithPlan(
   return out;
 }
 
+// `messages` without the parts `drop` names: by stored row id, the contract part ids that
+// row's messages leave out. Once the tools a session offers its model change, Anthropic
+// rejects the signed reasoning (thinking with a signature) written before the change, so
+// the module names those parts this way (the session's "signed floor"), and a session
+// without a compaction plan gets them in its rides-only plan (`RidePlan.drop`). Each message is traced to the row it
+// renders, as for a plan, and loses only the named parts, so every other byte goes out as
+// OpenCode built it; a message left with no part goes out not at all, as a plan leaves it.
+export function withoutParts(
+  messages: readonly Message[],
+  rows: readonly StoredRow[],
+  drop: Readonly<Record<string, readonly string[]>> | undefined,
+): readonly Message[] {
+  if (!drop || Object.keys(drop).length === 0) return messages;
+  const out: Message[] = [];
+  for (const { message, owner, ids } of trace(messages, rows)) {
+    const dropped = new Set(owner === null ? [] : drop[owner] ?? []);
+    const all = parts(message);
+    const kept = all.filter((_, index) => !(ids[index] != null && dropped.has(ids[index]!)));
+    if (kept.length === all.length) out.push(message);
+    else if (kept.length > 0) out.push({ ...message, content: kept });
+  }
+  return out;
+}
+
 // `messages` with each plan note placed right after the user message it names: one
 // system message per text, notes for the same message in the order listed. A plan note
 // tells the model of a plan change that waits for the next prompt-cache rebuild

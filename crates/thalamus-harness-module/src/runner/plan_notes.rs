@@ -411,9 +411,28 @@ impl Runner {
                 .get_or_insert_with(Default::default)
                 .route = Some(route.to_owned());
         }
+        // A switch to another model or route rewrites the prompt anyway, so a model that
+        // binds signed reasoning to the prefix starts it with a floor at the newest entry
+        // (llm-runner §11.1.1). That also retires reasoning from before a tool change this
+        // build never saw. The route only counts as switched against one a request of this
+        // session went to before, so a restart or a deploy never moves the floor.
+        let switched = previous.is_some()
+            && previous.as_deref() != route
+            && route
+                .and_then(|route| route.split_once('/'))
+                .is_some_and(|(_, model)| super::signed_floor::binds(Some(model)));
         if session.change != before {
-            self.store
-                .write(session_ref, |tx| tx.put_session(&session, now))?;
+            let digest = super::signed_floor::offered_tools(&session).digest();
+            let floored = self.store.write(session_ref, |tx| {
+                let floored = switched && super::signed_floor::record(tx, &session, digest)?;
+                tx.put_session(&session, now)?;
+                Ok(floored.then(|| tx.signed_floor()).transpose()?.flatten())
+            })?;
+            if let Some(floor) = floored {
+                tracing::info!(target: "runner", session = %session_ref, ?previous, ?route,
+                    through = %floor.through_mid,
+                    "a run went to another model that binds signed reasoning; signed reasoning before it is left out from now on");
+            }
         }
         Ok(())
     }

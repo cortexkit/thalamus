@@ -52,7 +52,8 @@ pub struct RefusedView {
 /// for the route, the session's provider: a view it hands over is recorded as applied by
 /// it (W5.6). `entries` are the session's numbered entries on the active path: its whole
 /// transcript when `window` is `None`, else the window after `window`'s cut. `counting`
-/// counts the entries a page carries ([`read`]). `Ok(None)` when the window can't answer
+/// counts the entries a page carries ([`read`]). `floor` is the session's signed floor as
+/// a view's check takes it. `Ok(None)` when the window can't answer
 /// (a read of entries before it, a view naming one), and nothing changed: answer again
 /// from the whole transcript.
 #[allow(clippy::too_many_arguments)]
@@ -63,6 +64,7 @@ pub fn serve(
     entries: &[Entry],
     window: Option<&WindowBase>,
     rules: &ProviderRules,
+    floor: cortexkit_compaction_view::rules::Floor<'_>,
     stored: &mut Stored,
     counting: Option<&Counting<'_>>,
 ) -> Result<Option<Served>, Refusal> {
@@ -110,7 +112,7 @@ pub fn serve(
             let accepted =
                 stored
                     .views
-                    .accept_from(Some(caller), request.view, entries, window, rules);
+                    .accept_from(Some(caller), request.view, entries, window, rules, floor);
             let (reply, changed, refused_view) = match accepted {
                 Ok(()) => (ApplyViewAnswer::Accepted, true, None),
                 Err(Fit::Refused(refusal)) => {

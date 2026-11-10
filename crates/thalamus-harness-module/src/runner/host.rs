@@ -187,6 +187,16 @@ pub trait Host: Send + Sync {
     fn reinstalls_in_place(&self) -> bool {
         false
     }
+    /// Whether the runner sees each model request's tools as the host sends them (a host
+    /// whose requests go through the module's gateway). Such a host's signed floor
+    /// (llm-runner §11.1.1) moves only when the tools a request offers differ from the
+    /// last request's ([`super::Runner::observe_offered_tools`]), never at a plan change:
+    /// the host may go on offering the tools it had, and a floor then would strip the
+    /// model's earlier reasoning for nothing. Every other host's floor moves in the write
+    /// that applies a change of the plan's tools.
+    fn observes_offered_tools(&self) -> bool {
+        false
+    }
     /// Whether a plan change that is due is put in effect between runs, at the idle
     /// boundary or before the send that starts the next run, rather than offered at that
     /// run's start (`run_start_surface`). Only for a host that `reinstalls_in_place`: the

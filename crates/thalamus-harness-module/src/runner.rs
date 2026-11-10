@@ -53,6 +53,7 @@ mod run_params;
 mod send;
 mod session_change;
 mod session_lock;
+pub mod signed_floor;
 mod steer_rows;
 mod step_events;
 mod step_transform;
@@ -1659,6 +1660,10 @@ pub struct Runner {
     /// [`HOST_PARTS`] as this runner applies it ([`host_parts_switch`]), unless a unit
     /// test set it otherwise (`Runner::set_host_parts`).
     host_parts: std::sync::atomic::AtomicBool,
+    /// The parts each session's signed floor leaves out of a request rendered without a
+    /// compaction view, kept while nothing they were read from can change
+    /// ([`signed_floor::FloorDrops`]).
+    floor_drops: signed_floor::FloorDrops,
     /// How many times compaction read a session's transcript from its host, for tests
     /// that check a path doesn't read it.
     #[cfg(test)]
@@ -1920,6 +1925,7 @@ impl Runner {
             history_changing_refusals: std::sync::atomic::AtomicU64::new(0),
             turn_system_cleared: std::sync::atomic::AtomicBool::new(TURN_SYSTEM_CLEARED),
             host_parts: std::sync::atomic::AtomicBool::new(host_parts_switch()),
+            floor_drops: Default::default(),
             #[cfg(test)]
             transcript_reads: std::sync::atomic::AtomicU64::new(0),
         }))

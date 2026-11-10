@@ -2,7 +2,7 @@ import { pathToFileURL } from "node:url";
 import { failure, within } from "../shim/deadline.ts";
 import { load } from "../vendor/compaction-view/index.mjs";
 import { readPiPackage, SUPPORTED_VERSIONS } from "./bootstrap.ts";
-import { renderWithPlan } from "./plan.ts";
+import { blockId, renderWithPlan } from "./plan.ts";
 import type { Row, ToMessages } from "./plan.ts";
 import type { HeadConnection } from "./connect.ts";
 import type { AgentMessage, ContentBlock, EntryOf, SessionEntry, SessionManager, TextBlock, ToolResultMessage } from "../host.ts";
@@ -232,6 +232,59 @@ export function withRides(messages: readonly AgentMessage[], items: readonly Pla
   });
 }
 
+// `messages`, Pi's own, without the parts `drop` names: by entry id, the contract part ids
+// (a block's tool-call id, else its position) that entry's message leaves out. Once the
+// tools a session offers its model change, Anthropic rejects the signed reasoning
+// (thinking with a signature) written before the change, so the module names those parts
+// this way (the session's "signed floor"), and a session without a compaction plan gets
+// them in its rides-only plan (`RidePlan.drop`). A context handler gets copies of Pi's
+// messages, so each named entry's message is found among them by its content as the
+// module serves the entry, walking Pi's active path back from the leaf: a named message
+// holds a thinking block whose signature the provider minted for that one reply, so no
+// other message has the same content. Only the
+// named blocks go, in a copy; a message left with no block goes out not at all, and an
+// entry the request doesn't carry is left alone.
+export function withoutParts(messages: readonly AgentMessage[],
+  drop: Readonly<Record<string, readonly string[]>> | undefined, manager: EntryReader): AgentMessage[] {
+  const wanted = new Set(Object.keys(drop ?? {}));
+  if (!drop || wanted.size === 0) return messages as AgentMessage[];
+  // The content of each named entry's assistant message, as served, by its body's JSON.
+  const named = new Map<string, string[]>();
+  const edits = new Map<string, EntryOf<"context_edit">>();
+  const visited = new Set<string>();
+  let id = manager.getLeafId();
+  while (wanted.size > 0 && id !== null && id !== undefined && !visited.has(id)) {
+    visited.add(id);
+    const entry = manager.getEntry(id);
+    if (!entry) break;
+    if (entry.type === "context_edit" && !edits.has(entry.targetId)) edits.set(entry.targetId, entry);
+    if (wanted.delete(entry.id)) {
+      const served = servedEntry(entry, edits.get(entry.id));
+      if (served.type === "message" && served.message?.role === "assistant" && Array.isArray(served.message.content)) {
+        const key = JSON.stringify(served.message.content);
+        named.set(key, [...(named.get(key) ?? []), entry.id]);
+      }
+    }
+    id = entry.parentId;
+  }
+  if (named.size === 0) return messages as AgentMessage[];
+  const out: AgentMessage[] = [];
+  for (const message of messages) {
+    const blocks = message?.role === "assistant" && Array.isArray(message.content)
+      ? message.content as ContentBlock[] : undefined;
+    const owner = blocks && named.get(JSON.stringify(blocks))?.shift();
+    if (blocks === undefined || owner === undefined) {
+      out.push(message);
+      continue;
+    }
+    const dropped = new Set(drop[owner] ?? []);
+    const content = blocks.filter((block, index) => !dropped.has(blockId(block, index)));
+    if (content.length > 0) out.push({ ...message, content } as AgentMessage);
+  }
+  return out;
+}
+
+
 // For each of Pi's own messages that is a tool result, the entry holding its call, as far
 // as the rides `items` list need it. A context handler gets copies of Pi's messages, so
 // only their order ties them to Pi's entries. A result follows the message holding its
@@ -359,8 +412,12 @@ export function createStep({ queue, connection, helpers, clean = libraryClean, n
       if (answer?.per_request !== true) asking = false;
       if (!answer?.plan) {
         const items = answer?.ride_plan?.items;
-        if (!carriesRides(items)) return undefined;
-        const messages = event?.messages ?? [];
+        // Signed reasoning written before the session's tools changed, which the provider
+        // would now reject, leaves Pi's messages first, on this request and every later one.
+        const drop = answer?.ride_plan?.drop;
+        const strips = drop !== undefined && Object.keys(drop).length > 0;
+        if (!carriesRides(items) && !strips) return undefined;
+        const messages = strips ? withoutParts(event?.messages ?? [], drop, manager) : event?.messages ?? [];
         return withRides(messages, items, contextOwners(messages, items, manager));
       }
       const cleaner = await clean();

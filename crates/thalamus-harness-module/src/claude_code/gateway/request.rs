@@ -370,6 +370,74 @@ fn edit_blocks(
     Ok(())
 }
 
+/// Take out of `body`, a request about to be sent, every `thinking` block whose
+/// `signature` and every `redacted_thinking` block whose `data` is in `retired`: the
+/// signed reasoning the session's signed floor leaves out of every request (llm-runner
+/// §11.1.1, [`super::GatewaySessions::signed_floor`]). Only those blocks' bytes change: each
+/// goes with its separator, and a message left with no block goes the same way. A
+/// signature names its block wherever the rendering left it, so this runs on the request
+/// as rendered.
+pub(super) fn strip_signed(body: &[u8], retired: &BTreeSet<String>) -> Result<Vec<u8>, String> {
+    if retired.is_empty() {
+        return Ok(body.to_vec());
+    }
+    let walk = |Malformed(at)| format!("the request body could not be walked at byte {at}");
+    let top = scan::object(body, &scan::root(body).map_err(walk)?).map_err(walk)?;
+    let Some(messages) = scan::member(&top, "messages").filter(|m| scan::is_array(body, &m.value))
+    else {
+        return Ok(body.to_vec());
+    };
+    let mut edits = Edits::default();
+    let items = scan::array(body, &messages.value).map_err(walk)?;
+    let mut emptied = Vec::new();
+    for (at, message) in items.iter().enumerate() {
+        if !scan::is_object(body, message) {
+            continue;
+        }
+        let fields = scan::object(body, message).map_err(walk)?;
+        let Some(content) =
+            scan::member(&fields, "content").filter(|content| scan::is_array(body, &content.value))
+        else {
+            continue;
+        };
+        let blocks = scan::array(body, &content.value).map_err(walk)?;
+        let mut removed = Vec::new();
+        for (index, block) in blocks.iter().enumerate() {
+            if !scan::is_object(body, block) {
+                continue;
+            }
+            let fields = scan::object(body, block).map_err(walk)?;
+            let kind =
+                scan::member(&fields, "type").and_then(|kind| scan::string(body, &kind.value));
+            let seal = match kind.as_deref() {
+                Some("thinking") => "signature",
+                Some("redacted_thinking") => "data",
+                _ => continue,
+            };
+            if scan::member(&fields, seal)
+                .and_then(|seal| scan::string(body, &seal.value))
+                .is_some_and(|seal| retired.contains(&seal))
+            {
+                removed.push(index);
+            }
+        }
+        if !blocks.is_empty() && removed.len() == blocks.len() {
+            emptied.push(at);
+            continue;
+        }
+        for span in scan::removals(&blocks, &removed) {
+            edits.remove(span);
+        }
+    }
+    for span in scan::removals(&items, &emptied) {
+        edits.remove(span);
+    }
+    if edits.is_empty() {
+        return Ok(body.to_vec());
+    }
+    edits.apply(body).map_err(walk)
+}
+
 /// Take the host's mark off the string literal at `literal`, the first text of a message
 /// of `role`, removing only the mark's own bytes.
 fn unmark(body: &[u8], role: &str, literal: &Span, edits: &mut Edits) {
@@ -716,6 +784,36 @@ mod tests {
         let user_only = Notes::new(std::path::Path::new(folder));
         assert_eq!(
             strip_image_notes(body.as_bytes(), &user_only).unwrap(),
+            body.as_bytes()
+        );
+    }
+
+    #[test]
+    fn the_floor_takes_out_only_the_signed_blocks_it_retires() {
+        use super::strip_signed;
+        let body = r#"{"model":"claude-fable-5-2","messages":[{"role":"user","content":"go"},
+ {"role":"assistant","content":[{"type":"thinking","thinking":"old","signature":"SIG_OLD"}, {"type":"text","text":"done"}]},
+ {"role":"assistant","content":[{"type":"redacted_thinking","data":"RED_OLD"},{"type":"thinking","thinking":"only","signature":"SIG_ALONE"}]},
+ {"role":"user","content":[{"type":"text","text":"more"}]},
+ {"role":"assistant","content":[{"type":"thinking","thinking":"new","signature":"SIG_NEW"},{"type":"tool_use","id":"t","name":"echo","input":{}}]}]}"#;
+        let retired = ["SIG_OLD", "RED_OLD", "SIG_ALONE"]
+            .map(str::to_owned)
+            .into();
+        let expected = r#"{"model":"claude-fable-5-2","messages":[{"role":"user","content":"go"},
+ {"role":"assistant","content":[{"type":"text","text":"done"}]},
+ {"role":"user","content":[{"type":"text","text":"more"}]},
+ {"role":"assistant","content":[{"type":"thinking","thinking":"new","signature":"SIG_NEW"},{"type":"tool_use","id":"t","name":"echo","input":{}}]}]}"#;
+        let out = strip_signed(body.as_bytes(), &retired).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
+        serde_json::from_str::<Value>(expected).unwrap();
+        // Nothing retired, or nothing the request carries: the bytes are as written.
+        assert_eq!(
+            strip_signed(body.as_bytes(), &Default::default()).unwrap(),
+            body.as_bytes()
+        );
+        let other = ["SIG_ELSEWHERE"].map(str::to_owned).into();
+        assert_eq!(
+            strip_signed(body.as_bytes(), &other).unwrap(),
             body.as_bytes()
         );
     }

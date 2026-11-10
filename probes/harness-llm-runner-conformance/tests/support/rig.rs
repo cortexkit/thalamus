@@ -5,6 +5,8 @@ use super::{claude_code, crash, model, native, route};
 mod capture;
 #[path = "shown.rs"]
 mod shown;
+#[path = "signed_tool.rs"]
+mod signed_tool;
 use cortexkit_role_harness::{
     Harness, HarnessError, KillPoint, KillReport, PointDeclaration, RouteStamp, ScopeStamp, Trigger,
 };
@@ -727,6 +729,10 @@ impl Subject {
             anthropic_models.insert(
                 model::claude_id(n),
                 json!({"name":format!("Claude script {n}"),"limit":{"context":1048576,"output":32768}}),
+            );
+            anthropic_models.insert(
+                model::bound_claude_id(n),
+                json!({"name":format!("Claude 5.5 script {n}"),"limit":{"context":1048576,"output":32768}}),
             );
         }
         let mut opencode2 = json!({"executable":self.executable,"plugin":self.repo.join("opencode2-plugin/thalamus"),"providers":{"enabled_providers":["conformance",ANTHROPIC_PROVIDER],"provider":{"conformance":{"npm":"@ai-sdk/openai-compatible","name":"Conformance loopback","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models},ANTHROPIC_PROVIDER:{"npm":"@ai-sdk/anthropic","name":"Conformance loopback (Anthropic protocol)","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":anthropic_models}}}});
@@ -2189,6 +2195,27 @@ impl LlmRunnerSubject for Subject {
         })
         .await
         .map_err(error)
+    }
+    /// OpenCode 2 only ([`signed_tool`]). Not applicable: an addition of deferred tools,
+    /// since no host here offers a plan tool with `defer_loading` (the plugin hands
+    /// OpenCode each tool's description and schema alone), and resume, since a module
+    /// restart ends an OpenCode 2 step in flight as interrupted rather than sending it
+    /// again.
+    async fn signed_tool_change_observation(
+        &self,
+        session: &str,
+        change: cortexkit_role_llm_runner_conformance::SignedToolChange,
+    ) -> Result<
+        Option<cortexkit_role_llm_runner_conformance::SignedToolChangeObservation>,
+        HarnessError,
+    > {
+        use cortexkit_role_llm_runner_conformance::SignedToolChange;
+        if self.host != Host::OpenCode2
+            || !matches!(change, SignedToolChange::Edit | SignedToolChange::Reorder)
+        {
+            return Ok(None);
+        }
+        signed_tool::observe(self, session, change).await.map(Some)
     }
     async fn raw_model_requests(
         &self,

@@ -48,6 +48,7 @@ fn setup_carries_limits_rules_detected_causes_view_and_newest_entry() {
         output_reserve: 32_000,
         detects_cache_expiry: false,
         child_harness: None,
+        signed_floor: None,
     };
     let view = AppliedView::new(3, "c");
     let newest = Cursor::new(9, "m9", "d");
@@ -86,6 +87,7 @@ fn setup_names_the_child_harness_only_when_it_has_one() {
         output_reserve: 32_000,
         detects_cache_expiry: false,
         child_harness: None,
+        signed_floor: None,
     };
     let own = serde_json::to_value(request(&session, None, None, 42)).unwrap();
     assert!(own.get("child_harness").is_none(), "{own}");

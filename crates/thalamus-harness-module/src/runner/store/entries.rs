@@ -1340,6 +1340,28 @@ impl Tx<'_> {
         found
     }
 
+    /// The id and ordinal of the newest assistant entry on `lineage`, at or before ordinal
+    /// `at_most` when one is given, from the index columns alone: no body is read. `None`
+    /// when the line holds none.
+    pub(crate) fn newest_assistant_entry(
+        &self,
+        lineage: &str,
+        at_most: Option<u64>,
+    ) -> rusqlite::Result<Option<(String, u64)>> {
+        let at_most = i64::try_from(at_most.unwrap_or(i64::MAX as u64)).unwrap_or(i64::MAX);
+        self.tx.query_row("SELECT mid,ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND role='assistant' AND ordinal<=?3 ORDER BY ordinal DESC LIMIT 1",
+            params![self.session_ref, lineage, at_most], |r| Ok((r.get(0)?, r.get(1)?))).optional()
+    }
+
+    /// Whether `lineage` holds any entry.
+    pub(crate) fn line_holds_entries(&self, lineage: &str) -> rusqlite::Result<bool> {
+        self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2)",
+            params![self.session_ref, lineage],
+            |r| r.get(0),
+        )
+    }
+
     pub(crate) fn newest_entry(&self, lineage: &str) -> rusqlite::Result<Option<Entry>> {
         self.tx.query_row(&format!("SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 ORDER BY ordinal DESC LIMIT 1"),
             params![self.session_ref, lineage], extract).optional().and_then(|e| self.hydrate_one(e))

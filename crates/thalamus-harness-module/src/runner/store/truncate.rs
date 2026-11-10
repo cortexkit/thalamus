@@ -345,6 +345,8 @@ impl Tx<'_> {
             session.tool_result_step = None;
             self.put_session(&session, now)?;
         }
+        // A signed floor whose entry is gone moves to the newest entry left before it.
+        crate::runner::signed_floor::settle(self, lineage)?;
         self.raise_history_version(now)?;
         // The line's boundary in the event log: a subscription `from: "start"` begins
         // here, so no event of a removed message replays to it, and a cursor from before

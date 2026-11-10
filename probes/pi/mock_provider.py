@@ -34,6 +34,7 @@ probe act while a turn is provably in flight. Nothing here contacts a real model
 Run directly to serve on an ephemeral port (printed on stdout); probe.py imports it instead.
 """
 import json
+import re
 import time
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -89,6 +90,8 @@ class Mock(BaseHTTPRequestHandler):
             Mock.arrived.set()
             Mock.release.wait(timeout=20)
             Mock.release.clear()
+        if self.path.split("?")[0].endswith("/messages"):
+            return self._anthropic(body)
         messages = body.get("messages", [])
         users = [m for m in messages if m.get("role") == "user"]
         newest_user = _text_of(users[-1]) if users else ""
@@ -179,6 +182,43 @@ class Mock(BaseHTTPRequestHandler):
                "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
                "usage": usage}
         payload = "data: " + json.dumps(chunk) + "\n\ndata: " + json.dumps(end) + "\n\ndata: [DONE]\n\n"
+        try:
+            self.wfile.write(payload.encode())
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _anthropic(self, body):
+        """Answer an Anthropic Messages request as a stream: `PROBE_DONE`, or, when the
+        newest user turn holds `THINK_SIGNED:<marker>`, signed reasoning whose text and
+        signature carry the marker, then text carrying it."""
+        users = [m for m in body.get("messages", []) if m.get("role") == "user"]
+        newest_user = _text_of(users[-1]) if users else ""
+        signed = re.search(r"THINK_SIGNED:([A-Za-z0-9_]+)", newest_user)
+        blocks = []
+        if signed:
+            marker = signed.group(1)
+            blocks.append(({"type": "thinking", "thinking": ""},
+                           [{"type": "thinking_delta", "thinking": "Thought " + marker},
+                            {"type": "signature_delta", "signature": "SIG_" + marker}]))
+            blocks.append(({"type": "text", "text": ""}, [{"type": "text_delta", "text": "Said " + marker}]))
+        else:
+            blocks.append(({"type": "text", "text": ""}, [{"type": "text_delta", "text": "PROBE_DONE"}]))
+        events = [("message_start", {"type": "message_start", "message": {
+            "id": "msg_probe", "type": "message", "role": "assistant", "model": body.get("model", "probe"),
+            "content": [], "stop_reason": None, "stop_sequence": None,
+            "usage": {"input_tokens": 11, "output_tokens": 0}}})]
+        for index, (block, deltas) in enumerate(blocks):
+            events.append(("content_block_start", {"type": "content_block_start", "index": index, "content_block": block}))
+            for delta in deltas:
+                events.append(("content_block_delta", {"type": "content_block_delta", "index": index, "delta": delta}))
+            events.append(("content_block_stop", {"type": "content_block_stop", "index": index}))
+        events.append(("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                                         "usage": {"output_tokens": 2}}))
+        events.append(("message_stop", {"type": "message_stop"}))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        payload = "".join("event: %s\ndata: %s\n\n" % (name, json.dumps(data)) for name, data in events)
         try:
             self.wfile.write(payload.encode())
         except (BrokenPipeError, ConnectionResetError):

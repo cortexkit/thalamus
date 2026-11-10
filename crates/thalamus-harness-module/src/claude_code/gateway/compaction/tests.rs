@@ -431,6 +431,7 @@ fn plan_of(entries: &[Entry], view: &View) -> HostPlan {
         cortexkit_compaction_view::PLAN_VERSION,
         None,
         &unbound(),
+        None,
     )
     .unwrap()
 }
