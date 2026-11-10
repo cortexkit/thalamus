@@ -584,7 +584,8 @@ may call it, and `session_ref` must be the route's own session.
     has no row: it is shown only until the next user message, and the first request
     after the move starts with one.
   - The call facts, `<name>.calls.json`: `{"calls": [...]}`, one object per tool call
-    in the exported history's order. Each has `call_key`, and only the facts reads serve
+    in the exported history's order. Each has `mid`, `tool_call_id`, `call_key`, and only
+    the facts reads serve
     for that call: `call_carrier`, `schema_pin`, `started_at`, `finished_at` and
     `unanswered`. When present, `unanswered` is the string reason the provider never
     answered the call, such as `not_executed` for a step-limit refusal.
@@ -592,7 +593,11 @@ may call it, and `session_ref` must be the route's own session.
     listed: no call identity was minted for it. Values come from the same builder as
     `session.read`'s `tool_times`;
     missing facts stay absent, including pins for calls dispatched before pins were
-    recorded. No host-local call id or other member is included. A call's identity is
+    recorded. `mid` is exactly the native export's message id (the Pi entry holding the
+    `toolCall`), and `tool_call_id` is the call's id in that message. Both come from the
+    message and call used to serve the key, never by parsing the opaque `call_key`.
+    Readers join the side file to the native export by (`mid`, `tool_call_id`). No other
+    member is included. A call's identity is
     (`call_carrier`, `call_key`), with `thalamus-harness` as the effective carrier when
     the member is absent; each identity appears once, without adding the default carrier
     to the row. Both side files are published before the native export, and removed if

@@ -13,8 +13,9 @@
 //! - `<name>.sends.json`, what no transcript holds and the apps show: for each message a
 //!   send wrote, its sender, `client_message_id` and marks, and each send that rode a tool
 //!   result, listed by the call it rode with the text it carried;
-//! - `<name>.calls.json`, each call's key and the carrier, schema pin, times and
-//!   unanswered reason served by reads, omitting facts the runner does not serve.
+//! - `<name>.calls.json`, each call's message id, host call id, key and the carrier,
+//!   schema pin, times and unanswered reason served by reads, omitting facts the runner
+//!   does not serve.
 //!
 //! All are written owner-only under temporary names and renamed into place, the side
 //! files first, so a reader never finds a half-written export or an export without its
@@ -385,20 +386,23 @@ fn side_rows(
     rows
 }
 
-/// A call side-file row contains only frozen call facts, not the host's local call id.
+/// A call side-file row contains frozen facts and the call's explicit host locators.
+/// The key is opaque: neither locator is obtained by splitting or interpreting it.
 /// Imported calls can share a key with a call minted here, so deduplicate by carrier too.
 fn call_row(
+    mid: &str,
     served: &Value,
     seen: &mut std::collections::HashSet<(String, String)>,
 ) -> Option<Value> {
     let key = served["call_key"].as_str()?;
+    let tool_call_id = served["tool_call_id"].as_str()?;
     let carrier = served["call_carrier"]
         .as_str()
         .unwrap_or("thalamus-harness");
     if !seen.insert((carrier.to_owned(), key.to_owned())) {
         return None;
     }
-    let row = [
+    let mut row: Map<String, Value> = [
         "call_key",
         "call_carrier",
         "schema_pin",
@@ -413,6 +417,8 @@ fn call_row(
             .map(|value| (name.to_owned(), value.clone()))
     })
     .collect();
+    row.insert("mid".into(), json!(mid));
+    row.insert("tool_call_id".into(), json!(tool_call_id));
     Some(Value::Object(row))
 }
 
@@ -703,7 +709,7 @@ impl Runner {
                 )?;
                 for time in facts.tool_times {
                     let served = serde_json::to_value(time).expect("tool times are JSON");
-                    if let Some(call) = call_row(&served, &mut seen) {
+                    if let Some(call) = call_row(&row.id, &served, &mut seen) {
                         calls.push(call);
                     }
                 }
@@ -866,8 +872,6 @@ pub(crate) async fn assert_exported_calls(
     reply: &Value,
     native: &[Value],
 ) -> Vec<Value> {
-    let reference = binding.session_ref().unwrap();
-    let session = runner.session(&reference).unwrap().unwrap();
     let path = PathBuf::from(reply["path"].as_str().unwrap());
     let stem = path.file_stem().unwrap().to_str().unwrap();
     let side: Value = serde_json::from_slice(
@@ -884,8 +888,11 @@ pub(crate) async fn assert_exported_calls(
         let page: Value = serde_json::from_str(&page).unwrap();
         for message in page["messages"].as_array().unwrap() {
             for time in message["tool_times"].as_array().into_iter().flatten() {
+                if !time["call_key"].is_string() {
+                    continue;
+                }
                 let mut time = time.as_object().unwrap().clone();
-                time.remove("tool_call_id");
+                time.insert("mid".into(), message["mid"].clone());
                 expected.push(Value::Object(time));
             }
         }
@@ -895,51 +902,47 @@ pub(crate) async fn assert_exported_calls(
         }
     }
     assert_eq!(*calls, expected, "export facts differ from session.read");
-    let keys = super::call_identity::CallKeys::of(&session);
-    let held: Vec<Value> = runner
-        .store
-        .snapshot(&reference, |tx| {
-            let mut held = Vec::new();
-            for message in native {
-                for (_, keyed) in keys.of_message(&super::call_identity::index_of(tx), message)? {
-                    if let Some(keyed) = keyed {
-                        let mut row = json!({"call_key": keyed.key});
-                        if let Some(carrier) = keyed.carrier {
-                            row["call_carrier"] = json!(carrier);
-                        }
-                        held.push(row);
-                    }
-                }
-            }
-            Ok(held)
-        })
-        .unwrap();
-    let identities: Vec<Value> = calls
-        .iter()
-        .map(|call| {
-            assert!(
-                call.as_object().unwrap().keys().all(|name| matches!(
-                    name.as_str(),
-                    "call_key"
-                        | "call_carrier"
-                        | "schema_pin"
-                        | "started_at"
-                        | "finished_at"
-                        | "unanswered"
-                )),
-                "{call}"
-            );
-            let mut row = json!({"call_key": call["call_key"]});
-            if let Some(carrier) = call.get("call_carrier") {
-                row["call_carrier"] = carrier.clone();
-            }
-            row
-        })
-        .collect();
-    assert_eq!(
-        identities, held,
-        "call keys/carriers differ from native export"
-    );
+    // Locate calls in the actual native file, without deriving or interpreting keys.
+    let mut held = Vec::new();
+    for message in native {
+        let content = message["content"]
+            .as_array()
+            .or_else(|| message["message"]["content"].as_array());
+        for tool in content
+            .into_iter()
+            .flatten()
+            .filter(|tool| matches!(tool["type"].as_str(), Some("tool" | "toolCall")))
+        {
+            held.push((message["id"].clone(), tool["id"].clone()));
+        }
+    }
+    for call in calls {
+        assert!(
+            call["mid"].is_string() && call["tool_call_id"].is_string(),
+            "{call}"
+        );
+        assert!(
+            call.as_object().unwrap().keys().all(|name| matches!(
+                name.as_str(),
+                "mid"
+                    | "tool_call_id"
+                    | "call_key"
+                    | "call_carrier"
+                    | "schema_pin"
+                    | "started_at"
+                    | "finished_at"
+                    | "unanswered"
+            )),
+            "{call}"
+        );
+        assert_eq!(
+            held.iter()
+                .filter(|(mid, id)| *mid == call["mid"] && *id == call["tool_call_id"])
+                .count(),
+            1,
+            "locator does not identify exactly one native exported call: {call}"
+        );
+    }
     let mut seen = std::collections::HashSet::new();
     for call in calls {
         assert!(

@@ -2,38 +2,47 @@
 use super::*;
 
 #[test]
-fn call_rows_preserve_absence_and_only_the_six_import_members() {
+fn call_rows_preserve_absence_and_only_the_eight_import_members() {
     let mut seen = Default::default();
     let served = json!({"tool_call_id": "host-id", "call_key": "message/tool",
         "started_at": 12, "extra": "not an import fact"});
     assert_eq!(
-        call_row(&served, &mut seen),
-        Some(json!({"call_key": "message/tool", "started_at": 12}))
+        call_row("exported-message", &served, &mut seen),
+        Some(json!({"mid": "exported-message", "tool_call_id": "host-id",
+            "call_key": "message/tool", "started_at": 12}))
     );
     let served = json!({"tool_call_id": "id", "call_key": "message/finished",
         "call_carrier": "thalamus-pi", "schema_pin": "pin", "started_at": 1,
         "finished_at": 2, "unanswered": "step_limit"});
     assert_eq!(
-        call_row(&served, &mut seen),
-        Some(
-            json!({"call_key": "message/finished", "call_carrier": "thalamus-pi",
+        call_row("exported-message", &served, &mut seen),
+        Some(json!({"mid": "exported-message", "tool_call_id": "id",
+            "call_key": "message/finished", "call_carrier": "thalamus-pi",
             "schema_pin": "pin", "started_at": 1, "finished_at": 2,
-            "unanswered": "step_limit"})
-        )
+            "unanswered": "step_limit"}))
     );
 }
 
 #[test]
 fn call_rows_are_unique_by_effective_carrier_and_key() {
     let mut seen = Default::default();
-    let own = json!({"call_key": "same"});
-    let explicit = json!({"call_key": "same", "call_carrier": "thalamus-harness"});
-    let imported = json!({"call_key": "same", "call_carrier": "thalamus-pi"});
-    assert_eq!(call_row(&own, &mut seen), Some(own.clone()));
-    assert_eq!(call_row(&explicit, &mut seen), None);
-    assert_eq!(call_row(&imported, &mut seen), Some(imported.clone()));
-    assert_eq!(call_row(&own, &mut seen), None);
-    assert_eq!(call_row(&imported, &mut seen), None);
+    let own = json!({"call_key": "same", "tool_call_id": "own-id"});
+    let explicit = json!({"call_key": "same", "tool_call_id": "explicit-id", "call_carrier": "thalamus-harness"});
+    let imported =
+        json!({"call_key": "same", "tool_call_id": "imported-id", "call_carrier": "thalamus-pi"});
+    assert_eq!(
+        call_row("own-mid", &own, &mut seen),
+        Some(json!({"mid": "own-mid", "tool_call_id": "own-id", "call_key": "same"}))
+    );
+    assert_eq!(call_row("other-mid", &explicit, &mut seen), None);
+    assert_eq!(
+        call_row("imported-mid", &imported, &mut seen),
+        Some(
+            json!({"mid": "imported-mid", "tool_call_id": "imported-id", "call_key": "same", "call_carrier": "thalamus-pi"})
+        )
+    );
+    assert_eq!(call_row("own-mid", &own, &mut seen), None);
+    assert_eq!(call_row("imported-mid", &imported, &mut seen), None);
 }
 
 #[tokio::test]
@@ -113,11 +122,11 @@ async fn exported_session_calls_keep_pins_unanswered_running_and_only_held_ident
     assert_eq!(
         calls,
         vec![
-            json!({"call_key": "original-key", "call_carrier": "thalamus-pi",
+            json!({"mid": "facts", "tool_call_id": "pinned", "call_key": "original-key", "call_carrier": "thalamus-pi",
             "schema_pin": "tp1:bash:frozen", "started_at": 10, "finished_at": 20}),
-            json!({"call_key": "facts/old"}),
-            json!({"call_key": "facts/limit", "unanswered": "not_executed"}),
-            json!({"call_key": "facts/running", "started_at": 40}),
+            json!({"mid": "facts", "tool_call_id": "old", "call_key": "facts/old"}),
+            json!({"mid": "facts", "tool_call_id": "limit", "call_key": "facts/limit", "unanswered": "not_executed"}),
+            json!({"mid": "facts", "tool_call_id": "running", "call_key": "facts/running", "started_at": 40}),
         ]
     );
     let page = f
@@ -141,10 +150,16 @@ async fn exported_session_calls_keep_pins_unanswered_running_and_only_held_ident
         .as_array()
         .unwrap()
         .iter()
-        .flat_map(|message| message["tool_times"].as_array().into_iter().flatten())
-        .map(|time| {
+        .flat_map(|message| {
+            message["tool_times"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(move |time| (message, time))
+        })
+        .map(|(message, time)| {
             let mut row = time.as_object().unwrap().clone();
-            row.remove("tool_call_id");
+            row.insert("mid".into(), message["mid"].clone());
             Value::Object(row)
         })
         .collect();
