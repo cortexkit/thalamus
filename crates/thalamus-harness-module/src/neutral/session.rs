@@ -542,13 +542,7 @@ impl Compaction {
             SetupOutcome::Ready => {
                 stored.setup.ready = true;
                 stored.setup.failed_at_ms = None;
-                // Everything the provider was told before it lost the session is told
-                // again by the next notice.
-                stored.outbox.sent_newest = None;
-                // A notice still in flight then tells only part of it, so its answer
-                // doesn't count as telling the provider anything.
-                stored.outbox.sending_newest = None;
-                stored.outbox.wrote();
+                stored.outbox.set_up();
             }
             SetupOutcome::Refused(refusal) => {
                 tracing::warn!(target: "runner", session_ref, provider = %facts.provider,
@@ -999,14 +993,18 @@ impl Compaction {
                 );
                 let counting = self.counts.counting(&facts.model);
                 let speaks_for = stored.setup.entry_speaks_for;
-                let Some(notice) =
+                let was_dirty = stored.outbox.dirty;
+                let notice =
                     stored
                         .outbox
-                        .next(entries, applied, conditions, Some(&counting), speaks_for)
-                else {
+                        .next(entries, applied, conditions, Some(&counting), speaks_for);
+                // Suppressing a redundant write also settles its stored obligation.
+                if notice.is_some() || was_dirty != stored.outbox.dirty {
+                    self.save(session_ref, &mut stored)?;
+                }
+                let Some(notice) = notice else {
                     return Ok(());
                 };
-                self.save(session_ref, &mut stored)?;
                 notice
             };
             let started = std::time::Instant::now();
