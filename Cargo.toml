@@ -87,13 +87,13 @@ cortexkit-role-step-transform-provider = "=0.5.0"
 cortexkit-role-agent-data = "0.1"
 cortexkit-agent-identity = "=0.1.2"
 cortexkit-project-identity = "=0.1.4"
-cortexkit-role-llm-runner = "=0.8.36"
+cortexkit-role-llm-runner = "=0.8.37"
 # The daemon's own project-root canonicalization: the spelling every route bind presents.
 cortexkit-paths = "=0.1.2"
-# The step key Astrocyte records a Pi step under (`pi_step_ref`). A Pi step hint carries
-# it as `harness_step_ref`, so its live row joins the recorded one; both sides must derive
-# it with the same release.
-cortexkit-usage-steps = "=0.2.5"
+# The host step keys Astrocyte records (`pi_step_ref`, `claude_code_step_ref`). Step
+# hints carry these as `harness_step_ref`, so live and recorded rows join; both sides
+# must derive the keys with the same release.
+cortexkit-usage-steps = "=0.2.7"
 
 # The Anthropic /v1/messages codec lives in Broca. broca-ck carries the conversation
 # message types shared with Magic Context's transform; broca-provider carries the

@@ -4841,6 +4841,7 @@ async fn core_turn(
 async fn real_pi_head_a_two_step_turn_publishes_a_step_hint_per_step() {
     use crate::session_events::STEP_FINISHED;
     let f = fixture();
+    f.endpoint.runner.set_step_message_id(true);
     let publisher =
         crate::session_events::Publisher::open(f.store.clone(), &crate::health::Health::default())
             .unwrap();
@@ -4920,12 +4921,27 @@ async fn real_pi_head_a_two_step_turn_publishes_a_step_hint_per_step() {
             .unwrap()
         })
         .collect();
+    let read = call_as(
+        &runner,
+        &core,
+        "session.read",
+        json!({"from_ordinal": 1, "limit": 50}),
+    )
+    .await
+    .unwrap();
     let journal: Vec<Value> = std::fs::read_to_string(session_file(pi.root.path()))
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     for hint in &hints {
+        let reply = read["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["mid"] == hint.step_id)
+            .unwrap();
+        assert_eq!(hint.message_id.as_deref(), reply["mid"].as_str());
         assert_eq!(hint.run_id, sent["run_id"].as_str().unwrap(), "{hint:?}");
         assert_eq!(hint.session_ref, core.session_ref().unwrap(), "{hint:?}");
         assert_eq!(
@@ -6543,6 +6559,29 @@ async fn an_entries_page_and_a_render_report_each_log_one_line() {
     assert_eq!(
         served[0].fields["entries"],
         page["entries"].as_array().unwrap().len().to_string()
+    );
+    // The line also says what the read asked for: this one named nothing and set no
+    // limit of its own.
+    assert_eq!(served[0].fields["select"], "after");
+    assert_eq!(served[0].fields["named"], "-");
+    assert_eq!(served[0].fields["limit"], "-");
+    // A read that names messages says how many, never which.
+    let first = page["entries"][0]["mid"].as_str().unwrap().to_owned();
+    call_as(
+        &runner,
+        &provider,
+        "session.entries",
+        json!({"select": {"by": "mids", "mids": [first.clone()]}, "detail": "full"}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("a named read refused: {refusal:?}"));
+    let named = logged.taken();
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert_eq!(named[0].fields["select"], "mids");
+    assert_eq!(named[0].fields["named"], "1");
+    assert!(
+        !format!("{:?}", named[0].fields).contains(&first),
+        "{named:?}"
     );
 
     let (_, answer) = f

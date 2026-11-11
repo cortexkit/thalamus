@@ -1005,11 +1005,12 @@ fn declared(root: &std::path::Path, id: uuid::Uuid) -> Option<Value> {
 fn the_entry_is_on_disk_before_the_process_starts() {
     let (_dir, root) = data_home();
     let host = host_with(&root, Some(repo_plugin()));
+    host.billing.set_owner_session(false);
     let id = uuid::Uuid::new_v4();
     let session = hosted_session(&host, &root, id);
     let roots_file = root.join("claude-code/roots.json");
     let at_start = host
-        .declare_then_start(&session, "prefrontal-core", || {
+        .declare_then_start(&session, "prefrontal-core", "runner-session", || {
             Ok(std::fs::read(&roots_file).ok())
         })
         .unwrap()
@@ -1036,10 +1037,11 @@ fn the_entry_is_on_disk_before_the_process_starts() {
     let undeclarable = hosted_session(&host, &root, uuid::Uuid::new_v4());
     std::fs::remove_dir_all(undeclarable.folder.join("config")).unwrap();
     let mut started = false;
-    let refused = host.declare_then_start(&undeclarable, "prefrontal-core", || {
-        started = true;
-        Ok(())
-    });
+    let refused =
+        host.declare_then_start(&undeclarable, "prefrontal-core", "runner-session", || {
+            started = true;
+            Ok(())
+        });
     assert!(refused.is_err(), "{refused:?}");
     assert!(
         !started,
@@ -1054,6 +1056,7 @@ fn the_entry_is_on_disk_before_the_process_starts() {
 async fn an_idle_head_is_declared_when_the_runner_records_it() {
     let (_dir, root) = data_home();
     let host = host_with(&root, Some(repo_plugin()));
+    host.billing.set_owner_session(false);
     let id = session_uuid("cctest-head-billing");
     // A session the host ran before: launching it asks nothing of the executable.
     std::fs::create_dir_all(root.join("claude-code/sessions").join(id.to_string())).unwrap();
@@ -1065,8 +1068,15 @@ async fn an_idle_head_is_declared_when_the_runner_records_it() {
     let owner = subc_protocol::Principal::Reserved {
         module_id: "prefrontal-core".into(),
     };
-    host.session_recorded("key", "ref", &launched.session.id, &owner, true)
-        .unwrap();
+    host.session_recorded(
+        "key",
+        "ref",
+        "runner-session",
+        &launched.session.id,
+        &owner,
+        true,
+    )
+    .unwrap();
     let config = root
         .canonicalize()
         .unwrap()
@@ -1088,6 +1098,7 @@ async fn an_idle_head_is_declared_when_the_runner_records_it() {
         .session_recorded(
             "key",
             "ref",
+            "runner-session",
             &launched.session.id,
             &subc_protocol::Principal::Unverified,
             true
@@ -1116,8 +1127,15 @@ async fn deleting_a_session_waits_for_astrocytes_acknowledgement_and_an_hour() {
     let owner = subc_protocol::Principal::Reserved {
         module_id: "prefrontal-core".into(),
     };
-    host.session_recorded("key", "ref", &launched.session.id, &owner, false)
-        .unwrap();
+    host.session_recorded(
+        "key",
+        "ref",
+        "runner-session",
+        &launched.session.id,
+        &owner,
+        false,
+    )
+    .unwrap();
     let folder = root.join("claude-code/sessions").join(id.to_string());
     let at = |now: u64| *host.clock.lock().unwrap() = Some(now);
     let acknowledge = |listed: bool| {
@@ -1655,6 +1673,7 @@ async fn abandoning_a_refused_launch_removes_only_the_folder_it_made() {
     host.session_recorded(
         "declared",
         "ref",
+        "runner-session",
         &declared.session.id,
         &subc_protocol::Principal::Reserved {
             module_id: "prefrontal-core".into(),

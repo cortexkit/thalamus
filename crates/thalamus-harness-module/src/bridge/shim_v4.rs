@@ -323,6 +323,12 @@ pub struct Step {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct StepFacts {
     pub mid: String,
+    /// The host's request id for this reply, kept beside its model-visible body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_request_id: Option<String>,
+    /// The host's message id for this reply, not a substitute for the served `mid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_message_id: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub provider: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]

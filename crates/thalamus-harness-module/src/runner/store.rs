@@ -333,6 +333,8 @@ pub(crate) struct Store {
     pub(crate) payer: Arc<std::sync::RwLock<Option<Arc<crate::payer::Payer>>>>,
     pub(super) step_publisher:
         Arc<std::sync::RwLock<Option<Arc<crate::session_events::Publisher>>>>,
+    pub(super) step_message_id: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) claude_code_step_key: Arc<std::sync::atomic::AtomicBool>,
     high_water: Option<Arc<thalamus_high_water::HighWater>>,
     /// Readers of each session's harness store, from which host messages are read back.
     pub(crate) content: Arc<harness_content::ContentSources>,
@@ -356,7 +358,7 @@ pub(crate) struct Tx<'a> {
     tx: &'a Transaction<'a>,
     session_ref: &'a str,
     events: Vec<Value>,
-    step_hints: Option<std::cell::RefCell<Vec<super::step_events::StagedHint>>>,
+    step_hints: Option<super::step_events::HintQueue>,
     /// Runs this transaction wrote in a terminal state, with how each ended: routing
     /// hears of them once the transaction commits.
     finished_runs: std::cell::RefCell<std::collections::BTreeMap<String, crate::routing::RunEnd>>,
@@ -1130,6 +1132,12 @@ impl Store {
             routing: Arc::default(),
             payer: Arc::default(),
             step_publisher: Arc::default(),
+            step_message_id: Arc::new(std::sync::atomic::AtomicBool::new(
+                super::step_events::MESSAGE_ID,
+            )),
+            claude_code_step_key: Arc::new(std::sync::atomic::AtomicBool::new(
+                crate::claude_code::billing::STEP_KEY_AND_OWNER_SESSION,
+            )),
             event_reads: Arc::default(),
             lines_changed: Arc::default(),
             #[cfg(test)]
@@ -1236,7 +1244,11 @@ impl Store {
                     tx,
                     session_ref,
                     events: Vec::new(),
-                    step_hints: publisher.as_ref().map(|_| Default::default()),
+                    step_hints: publisher.as_ref().map(|_| super::step_events::HintQueue {
+                        pending: Default::default(),
+                        message_id: self.step_message_id.load(Ordering::Relaxed),
+                        claude_code_step_key: self.claude_code_step_key.load(Ordering::Relaxed),
+                    }),
                     finished_runs: Default::default(),
                     high_water: self.high_water.as_deref(),
                     lifetime_changed: Default::default(),
@@ -1249,7 +1261,7 @@ impl Store {
                 line_changed.set(handle.line_changed.get());
                 let lifetime = handle.lifetime_changed.get();
                 let finished = handle.finished_runs.take();
-                let hints = handle.step_hints.as_ref().map(|hints| hints.take());
+                let hints = handle.step_hints.as_ref().map(|hints| hints.pending.take());
                 let turns = match &hints {
                     Some(_) => handle.turn_notices()?,
                     None => Vec::new(),

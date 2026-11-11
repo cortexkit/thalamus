@@ -1581,12 +1581,21 @@ impl Runner {
         params: Value,
     ) -> Result<Value, Refusal> {
         let started = std::time::Instant::now();
+        // What the read asked for, taken before the request is handed on: its kind, how
+        // many messages or part numbers it names, and an `after` read's own entry limit.
+        // The provider chooses all three, so the line shows what it asks of the runner.
+        let asked = (method == cortexkit_role_compaction::ops::SESSION_ENTRIES)
+            .then(|| crate::neutral::serve::selection(method, &params));
         let answer = self.compaction_answer(binding, method, params).await?;
-        if method == cortexkit_role_compaction::ops::SESSION_ENTRIES {
+        if let Some(asked) = asked {
             let session = binding.session_ref().unwrap_or_default();
             let entries = answer["entries"].as_array().map_or(0, Vec::len);
+            let count = |n: Option<u64>| n.map_or_else(|| "-".to_owned(), |n| n.to_string());
             tracing::info!(target: "compaction", session = %session,
                 elapsed_ms = crate::logging::elapsed_ms(started), entries,
+                select = asked.kind,
+                named = %count(asked.named.map(|n| n as u64)),
+                limit = %count(asked.limit),
                 "session.entries page served");
         }
         Ok(answer)

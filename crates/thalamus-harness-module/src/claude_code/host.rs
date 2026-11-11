@@ -924,6 +924,14 @@ impl ClaudeCodeHost {
     /// The runner this host reports to.
     pub fn attach_runner(&self, runner: &Arc<Runner>) {
         let _ = self.runner.set(Arc::downgrade(runner));
+        if let Err(error) = self.billing.refresh_owner_sessions(|reference| {
+            runner
+                .session(reference)
+                .map(|record| record.map(|record| record.session))
+                .map_err(|error| error.message)
+        }) {
+            tracing::warn!(target: "claude_code", %error, "billing session names could not be refreshed");
+        }
     }
 
     /// The module's health, which reports Degraded, naming the session, while a done
@@ -987,10 +995,11 @@ impl ClaudeCodeHost {
         &self,
         session: &Session,
         owner: &str,
+        owner_session: &str,
         start: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
         self.billing
-            .declare(session.id, &session.reference, owner)
+            .declare(session.id, &session.reference, owner, owner_session)
             .map_err(|error| format!("the session couldn't be declared to Astrocyte: {error}"))?;
         start()
     }
@@ -1025,7 +1034,8 @@ impl ClaudeCodeHost {
                     .map_err(|refusal| refusal.message)?
                     .ok_or("the runner holds no record of the session")?;
                 let owner = super::billing::owner_principal(&record.owner.principal)?;
-                self.billing.declare(id, reference, &owner)?;
+                self.billing
+                    .declare(id, reference, &owner, &record.session)?;
                 self.billing.retire(id, now)?;
             }
             self.billing.delete_if_read(id, now)
@@ -1497,7 +1507,9 @@ impl ClaudeCodeHost {
             system: spec.system.clone(),
             tools: tools_offered.clone(),
         });
-        let started = match self.declare_then_start(session, &owner, || process::start(&spec)) {
+        let started = match self
+            .declare_then_start(session, &owner, &record.session, || process::start(&spec))
+        {
             Ok(started) => started,
             Err(error) => {
                 tools.server.revoke(&claude_session, &registration.token);
@@ -4805,6 +4817,7 @@ impl Host for ClaudeCodeHost {
         &self,
         key: &str,
         session_ref: &str,
+        owner_session: &str,
         session: &SessionId,
         owner: &subc_protocol::Principal,
         _head: bool,
@@ -4813,7 +4826,8 @@ impl Host for ClaudeCodeHost {
             .matching(key, session)
             .ok_or("the session isn't hosted here")?;
         let owner = super::billing::owner_principal(owner)?;
-        self.billing.declare(found.id, session_ref, &owner)
+        self.billing
+            .declare(found.id, session_ref, &owner, owner_session)
     }
 
     /// Retire the session for good: its process stops, and its roots entry becomes done.

@@ -530,13 +530,15 @@ pub trait Host: Send + Sync {
         session: &SessionId,
     ) -> Result<(HostState, Option<Usage>), ReadError>;
     /// The runner is about to record the session it launched as `key`, owned by `owner`
-    /// (a head when `head`). A host that declares its sessions to another module (Claude
-    /// Code's billing roots) does so here; an error refuses the start. Other hosts keep
-    /// nothing.
+    /// (a head when `head`). `owner_session` is the session's name as its owner addresses
+    /// it, the same name reads and events carry. A host may need that name to declare
+    /// the session before its runner record exists; an error refuses the start. Hosts
+    /// that do not declare sessions use the default no-op.
     fn session_recorded(
         &self,
         _key: &str,
         _session_ref: &str,
+        _owner_session: &str,
         _session: &SessionId,
         _owner: &subc_protocol::Principal,
         _head: bool,

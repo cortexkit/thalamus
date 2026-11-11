@@ -104,6 +104,8 @@ impl EntryCodec for Pi {
                     .collect()
             }),
             run_facts: EntryFacts {
+                host_request_id: None,
+                host_message_id: None,
                 assistant,
                 errored,
                 // Pi's own reason, as written; `finish::normalize("pi-ai", …)` reads it.

@@ -4256,6 +4256,7 @@ async fn real_opencode2_a_completion_after_a_restart_wakes_an_idle_session() {
 async fn real_opencode2_a_two_step_turn_publishes_a_step_hint_per_step() {
     use crate::session_events::STEP_FINISHED;
     let rig = Rig::start("real-opencode2-step-hints").await;
+    rig.runner.set_step_message_id(true);
     let publisher = crate::session_events::Publisher::open(
         rig.store.clone(),
         &crate::health::Health::default(),
@@ -4317,7 +4318,21 @@ async fn real_opencode2_a_two_step_turn_publishes_a_step_hint_per_step() {
             .unwrap()
         })
         .collect();
+    let read = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50}),
+        )
+        .await;
     for hint in &hints {
+        let reply = read["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["mid"] == hint.step_id)
+            .unwrap();
+        assert_eq!(hint.message_id.as_deref(), reply["mid"].as_str());
         assert_eq!(hint.run_id, run_id.as_str().unwrap(), "{hint:?}");
         assert_eq!(hint.session_ref, binding.session_ref().unwrap(), "{hint:?}");
         assert_eq!(hint.harness, "opencode2", "{hint:?}");
