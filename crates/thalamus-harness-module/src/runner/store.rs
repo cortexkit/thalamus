@@ -29,6 +29,8 @@ struct WriterTiming<'a> {
     session: &'a str,
     caller: &'static std::panic::Location<'static>,
     started: std::time::Instant,
+    /// A pass of the store's open, before any session is served.
+    at_open: bool,
 }
 
 impl<'a> WriterTiming<'a> {
@@ -38,6 +40,21 @@ impl<'a> WriterTiming<'a> {
             session,
             caller: std::panic::Location::caller(),
             started: std::time::Instant::now(),
+            at_open: false,
+        }
+    }
+
+    /// For the passes the store runs once while it opens. They cover the whole store
+    /// and delay nothing but the start itself, so a long one is reported as the start's
+    /// cost, not as a fault: a warning on every start would teach its reader to skip
+    /// warnings.
+    #[track_caller]
+    fn at_open() -> WriterTiming<'static> {
+        WriterTiming {
+            session: "",
+            caller: std::panic::Location::caller(),
+            started: std::time::Instant::now(),
+            at_open: true,
         }
     }
 }
@@ -45,10 +62,15 @@ impl<'a> WriterTiming<'a> {
 impl Drop for WriterTiming<'_> {
     fn drop(&mut self) {
         let elapsed = self.started.elapsed();
-        if elapsed > LONG_WRITER_CALL {
-            tracing::warn!(target: "store", session = self.session,
-                held_ms = elapsed.as_millis() as u64,
-                caller = %format_args!("{}:{}", self.caller.file(), self.caller.line()),
+        if elapsed <= LONG_WRITER_CALL {
+            return;
+        }
+        let held_ms = elapsed.as_millis() as u64;
+        let caller = format_args!("{}:{}", self.caller.file(), self.caller.line()).to_string();
+        if self.at_open {
+            tracing::info!(target: "store", held_ms, %caller, "store open pass");
+        } else {
+            tracing::warn!(target: "store", session = self.session, held_ms, %caller,
                 "long writer call");
         }
     }
@@ -990,7 +1012,7 @@ impl Tx<'_> {
 impl Store {
     #[track_caller]
     pub fn open(store: Arc<SqliteStore>) -> Result<Self, Error> {
-        let _timing = WriterTiming::new("");
+        let _timing = WriterTiming::at_open();
         thalamus_harness::ledger::llm_runner::enable(&store)?;
         thalamus_harness::ledger::llm_runner::enable_window(&store)?;
         if store

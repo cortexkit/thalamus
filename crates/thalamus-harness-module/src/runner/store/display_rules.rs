@@ -67,7 +67,7 @@ impl Store {
     /// all again next time; history versions only ever go up, so that is harmless.
     #[track_caller]
     pub fn raise_history_for_display_rules(&self, now: u64) -> Result<usize, Error> {
-        let _timing = super::WriterTiming::new("");
+        let _timing = super::WriterTiming::at_open();
         let applied: i64 = self.db.with_read(|c| {
             c.query_row(
                 "SELECT applied FROM harness_runner_display_rules",
