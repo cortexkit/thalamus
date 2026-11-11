@@ -36,6 +36,8 @@ mod rollback_floor;
 mod session_change;
 #[path = "tests_signed_floor.rs"]
 mod signed_floor_runner;
+#[path = "tests_statement_seq.rs"]
+mod statement_seq_runner;
 #[path = "tests_subscribe.rs"]
 mod subscribe;
 #[path = "tests_undo.rs"]

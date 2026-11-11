@@ -242,6 +242,9 @@ pub(crate) const TABLES: &[(&str, Treatment)] = {
         ("runner_history_floor", SessionRef),
         ("runner_part_number", SessionRef),
         ("runner_reply_view", SessionRef),
+        // The highest statement stamp the session reserved, so the moved session's stamps
+        // keep rising above the ones its provider already holds.
+        ("runner_statement_seq", SessionRef),
         ("harness_event_body", EventBodies),
         ("harness_delivery", HostSession { sequence: None }),
         ("harness_provider_target", HostSession { sequence: None }),
