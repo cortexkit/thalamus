@@ -24,6 +24,12 @@ struct Rig {
 impl Rig {
     /// A Pi head with an empty line, on a runner whose clock reads [`NOW`].
     async fn new() -> Self {
+        Self::named("pi-rows").await
+    }
+
+    /// [`Self::new`], with its own session id, for a test that counts something the
+    /// runner keeps per session across tests running at once.
+    async fn named(session: &str) -> Self {
         // A session admitted by a send, moved onto a Pi head in its own store.
         let template = stand_in::fixture();
         template
@@ -41,10 +47,10 @@ impl Rig {
             .unwrap();
         let mut binding = stand_in::owner();
         binding.identity.harness = "pi".into();
-        binding.identity.session = "pi-rows".into();
+        binding.identity.session = session.into();
         let reference = binding.session_ref().unwrap();
         record.harness = "pi".into();
-        record.session = "pi-rows".into();
+        record.session = session.into();
         record.key = "pi-rows-head".into();
         record.launch.session_ref = reference.clone();
         let handle = record.host.as_mut().unwrap();
@@ -236,6 +242,56 @@ async fn a_pi_resync_stores_each_row_at_the_time_pi_wrote_it() {
             "{mid}"
         );
     }
+}
+
+/// A Pi resync with no unfinished message to ask Pi about is stored even while another
+/// operation waits for the session's lock to change the session. Had the resync released
+/// the lock before storing, that operation would take it, and the resync would be
+/// discarded as stale; on a long history a resync holds the lock for seconds, so
+/// something always waits, and the extension would send the same resync again without
+/// end.
+#[tokio::test]
+async fn a_pi_resync_is_stored_while_another_operation_waits_to_change_the_session() {
+    let rig = Arc::new(Rig::named("pi-rows-resync-waiter").await);
+    rig.send(&[row("u1", "user", 1, None)], false).await;
+    let rows = vec![
+        row("u1", "user", 1, None),
+        row("a1", "assistant", 2, Some("stop")),
+        row("u2", "user", 3, None),
+    ];
+    // The session's lock is fair: holding it here queues the resync, then the operation
+    // that changes the session, in that order.
+    let held = rig.runner.lock(&rig.reference).await;
+    let resync = {
+        let rig = rig.clone();
+        tokio::spawn(async move { rig.send(&rows, true).await })
+    };
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    let changer = {
+        let (runner, reference) = (rig.runner.clone(), rig.reference.clone());
+        tokio::spawn(async move {
+            let _guard = runner.lock(&reference).await;
+            runner
+                .store
+                .write(&reference, |tx| {
+                    let (_, mut transport) = tx.transport()?;
+                    transport["changed_by_test"] = json!(true);
+                    tx.put_transport(&transport).map(|_| ())
+                })
+                .unwrap();
+        })
+    };
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    drop(held);
+    assert_eq!(
+        resync.await.expect("the resync was refused"),
+        ["u1", "a1", "u2"]
+    );
+    changer.await.unwrap();
 }
 
 /// A send that waits for the run's next tool result, under dedupe key `k`, with the

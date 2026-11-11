@@ -161,14 +161,20 @@ impl Runner {
             }
         }
         let old_lineage = session.lineage.clone();
-        let retired = self
-            .session_io(
-                session_ref,
-                guard,
-                self.revert_sources(session_ref, &session, &mids),
-            )
-            .await
-            .map_err(|_| "reopen")??;
+        let (mut retired, unread) = self.revert_sources(session_ref, &mids)?;
+        // The session's lock is released only while the host is read, and only when there
+        // is something to read. Released with nothing to read, it still lets any operation
+        // waiting for it move the session, which discards this resync as stale; a resync
+        // holds the lock for seconds on a long history, so one is always waiting (the
+        // session events watcher, say), and the host would send the same resync again and
+        // again.
+        if !unread.is_empty() {
+            retired.extend(
+                self.session_io(session_ref, guard, self.sources_gone(&session, unread))
+                    .await
+                    .map_err(|_| "reopen")??,
+            );
+        }
         let (mut entries, previous_cut) = self
             .store
             .snapshot(session_ref, |tx| {
@@ -372,17 +378,17 @@ impl Runner {
         })
     }
 
-    /// Unfinished sources have no ordinal. Point reads validate only those sources; the
-    /// replacement history still comes only from the rows the resync carries. `kept` are
-    /// the ids of the rows the resync stores. Answers the sources to retire: each the
-    /// replacement drops that was stored, or that the host no longer holds. A source the
-    /// host still holds unfinished stays as it is.
-    async fn revert_sources(
+    /// The sources a resync retires, as far as the store can tell. `kept` are the ids of
+    /// the rows the resync stores. A source the replacement drops is retired when it was
+    /// stored; an unfinished one (it has no ordinal) is retired only when the host no
+    /// longer holds it, which only the host can say, so those are answered apart, to be
+    /// read with [`Self::sources_gone`]. The replacement history itself still comes only
+    /// from the rows the resync carries.
+    fn revert_sources(
         &self,
         session_ref: &str,
-        session: &SessionRecord,
         kept: &[String],
-    ) -> Result<Vec<String>, &'static str> {
+    ) -> Result<(Vec<String>, Vec<String>), &'static str> {
         let kept: std::collections::BTreeSet<&str> = kept.iter().map(String::as_str).collect();
         let sources = self
             .store
@@ -393,28 +399,41 @@ impl Runner {
                     .collect::<rusqlite::Result<Vec<_>>>()
             })
             .map_err(unreadable!())?;
-        let mut retired = Vec::new();
+        let (mut retired, mut unread) = (Vec::new(), Vec::new());
         for (assigned, mid) in sources {
             if kept.contains(mid.as_str()) {
                 continue;
             }
             if assigned {
                 retired.push(mid);
-                continue;
+            } else {
+                unread.push(mid);
             }
-            let host = session.host.as_ref().ok_or("host_missing")?;
-            if self
-                .host_for(session)
-                .map_err(|_| "host_missing")?
+        }
+        Ok((retired, unread))
+    }
+
+    /// Of `unread`, the unfinished sources a resync drops, the ones the host no longer
+    /// holds, which a resync retires. A source the host still holds unfinished stays.
+    async fn sources_gone(
+        &self,
+        session: &SessionRecord,
+        unread: Vec<String>,
+    ) -> Result<Vec<String>, &'static str> {
+        let host = session.host.as_ref().ok_or("host_missing")?;
+        let reader = self.host_for(session).map_err(|_| "host_missing")?;
+        let mut gone = Vec::new();
+        for mid in unread {
+            if reader
                 .message(&session.key, &host.id, &mid)
                 .await
                 .map_err(|_| "live_source_unreadable")?
                 .is_none()
             {
-                retired.push(mid);
+                gone.push(mid);
             }
         }
-        Ok(retired)
+        Ok(gone)
     }
 }
 
