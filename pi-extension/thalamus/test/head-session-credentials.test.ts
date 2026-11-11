@@ -47,7 +47,7 @@ test("head_routes_switch_to_session_credentials_and_keep_two_sessions_separate",
   const [first] = await Promise.all([one.open(metadata("one")), two.open(metadata("two"))]);
   assert(!("session_token" in first), "credential must stay inside the connector");
   await one.events(events({ batch: [] }));
-  await two.batch({ messages: [] });
+  await two.wrote();
   assert.equal(server.calls[2].auth, `Bearer ${"a".repeat(62)}00`);
   assert.equal(server.calls[3].auth, `Bearer ${"b".repeat(62)}00`);
   assert.equal(server.calls[2].request.session_id, "one");

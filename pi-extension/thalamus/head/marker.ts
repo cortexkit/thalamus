@@ -1,6 +1,6 @@
 import { within } from "../shim/deadline.ts";
 import type { HeadConnection } from "./connect.ts";
-import type { EntryReader, Idle } from "./step.ts";
+import type { EntryReader } from "./step.ts";
 import type { BoundaryDraft, BoundaryResult, SessionEntry } from "../host.ts";
 import type { WindowState } from "../wire.ts";
 
@@ -43,8 +43,7 @@ function pathAfter(manager: EntryReader, through: unknown) {
 // have added to already.
 export type BoundaryEvent = { entries?: BoundaryDraft[] } | undefined;
 
-export function createMarker({ queue, connection, deadlineMs = MARKER_DEADLINE_MS, onError = () => {} }: {
-  queue: Idle;
+export function createMarker({ connection, deadlineMs = MARKER_DEADLINE_MS, onError = () => {} }: {
   connection: Pick<HeadConnection, "marker">;
   deadlineMs?: number;
   onError?: (error: unknown) => void;
@@ -66,8 +65,8 @@ export function createMarker({ queue, connection, deadlineMs = MARKER_DEADLINE_M
       const id = pending;
       const deadline = Date.now() + deadlineMs;
       try {
-        // The marker's cut is checked against the entries the module holds.
-        await within(queue.idle(), deadline, Date.now);
+        // The module reads what Pi wrote this turn before it answers, so the marker's
+        // cut is checked against the entries it holds.
         const marker = await within(connection.marker({}), deadline, Date.now);
         // An empty answer: the module no longer waits for this marker.
         if (marker?.id !== id || typeof marker.summary !== "string") {

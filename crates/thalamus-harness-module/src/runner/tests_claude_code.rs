@@ -274,6 +274,58 @@ fn mids(page: &Value) -> Vec<String> {
         .collect()
 }
 
+#[tokio::test]
+async fn step_message_id_matches_the_claude_reply_served_by_session_read() {
+    let user = says("user", "answer please");
+    let mut request: Value =
+        serde_json::from_str(&request("r-message-id", None, 0, &[&user])).unwrap();
+    request["timestamp"] = json!("2026-01-01T00:00:00.123Z");
+    request["params"] = json!({"model": "claude-from-journal"});
+    let mut answer: Value = serde_json::from_str(&facts_row(
+        "msg_reply",
+        json!([{"type":"text","text":"answer"}]),
+        2,
+        "end_turn",
+        12,
+        3,
+    ))
+    .unwrap();
+    answer["requestRef"] = json!("r-message-id");
+    let rig = Rig::new(&format!(
+        "{}\n{request}\n{answer}\n",
+        json!({"type":"user", "message":user})
+    ))
+    .await;
+    own_fact_turn(&rig, &user);
+    let publisher = crate::session_events::Publisher::open(
+        rig._f.store.clone(),
+        &crate::health::Health::default(),
+    )
+    .unwrap();
+    rig.runner.set_step_publisher(publisher.clone());
+    rig.catch_up().await;
+    let page = rig
+        .call("session.read", json!({"from_ordinal": 0, "limit": 50}))
+        .await;
+    let reply = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["mid"] == "msg_reply")
+        .unwrap();
+    let notices = publisher.pending_for_test(1).await;
+    let notice = notices
+        .iter()
+        .find(|notice| notice.event_name == crate::session_events::STEP_FINISHED)
+        .unwrap();
+    let hint = cortexkit_role_llm_runner::step_events::decode_step_finished(
+        &notice.subject_for("acme", crate::MODULE_ID).unwrap(),
+        notice.body.as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(hint.message_id.as_deref(), reply["mid"].as_str());
+}
+
 /// Window ingest, `session.read` and `session.history` (raw and display) name every
 /// entry by the id the host gave it, and serve the body read back from the file.
 #[tokio::test]
@@ -503,6 +555,7 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
         groups::STEER,
         groups::QUEUE,
         groups::FINISH_REASON,
+        groups::STEP_EVENTS,
         groups::READ_DISPLAY_FACTS,
         groups::RUN_USAGE,
         groups::SESSION_USAGE,
@@ -574,8 +627,9 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
 }
 
 /// After an interrupt Claude Code merges the stopped prompt with the record of the
-/// interruption into one message. The entries before it keep their ids and numbers on a
-/// new history line; the merged message and what follows are stored after them.
+/// interruption into one message. The entries before it keep their ids and numbers on
+/// the same history line, whose history version rises; the merged message and what
+/// follows replace the newer entries in place.
 #[tokio::test]
 async fn a_rewritten_newest_message_keeps_what_came_before() {
     let rig = Rig::new(&before_resume()).await;
@@ -583,6 +637,12 @@ async fn a_rewritten_newest_message_keeps_what_came_before() {
     let first = rig.runner.stored_mids(&rig.reference()).unwrap();
     assert_eq!(first.len(), 10, "the interrupted request's messages");
     let head = rig.call("session.head", json!({})).await;
+    let lineage = rig
+        .runner
+        .session(&rig.reference())
+        .unwrap()
+        .unwrap()
+        .lineage;
     std::fs::write(&rig.file, SESSION).unwrap();
     rig.catch_up().await;
     let now = rig.runner.stored_mids(&rig.reference()).unwrap();
@@ -595,6 +655,14 @@ async fn a_rewritten_newest_message_keeps_what_came_before() {
     );
     assert_ne!(now[9], first[9], "the stopped prompt was merged");
     let after = rig.call("session.head", json!({})).await;
+    assert_eq!(
+        rig.runner
+            .session(&rig.reference())
+            .unwrap()
+            .unwrap()
+            .lineage,
+        lineage
+    );
     assert!(
         after["history_version"].as_u64() > head["history_version"].as_u64(),
         "{head} then {after}"
@@ -1206,7 +1274,6 @@ async fn a_run_ends_as_the_host_reports_its_turn_ended() {
                     }],
                     steps: Vec::new(),
                     refusal: None,
-                    resync: None,
                 },
             )
             .await
@@ -1395,7 +1462,6 @@ async fn start_reported_turn(
                 }],
                 steps: Vec::new(),
                 refusal: None,
-                resync: None,
             },
         )
         .await
@@ -1888,6 +1954,93 @@ fn own_fact_turn(rig: &Rig, user: &Value) {
         .unwrap();
 }
 
+/// An answer written while the module is down has no gateway observation in the new
+/// host. Its native request and response rows still supply the hint's timing and model.
+#[tokio::test]
+async fn a_step_written_while_the_module_is_down_publishes_its_journal_facts_at_intake() {
+    use std::io::Write;
+    let user = says("user", "recover this step");
+    let mut request_row: Value =
+        serde_json::from_str(&request("recover-request", None, 0, &[&user])).unwrap();
+    request_row["timestamp"] = json!("2026-01-01T00:00:00.123Z");
+    request_row["params"] = json!({"model": "claude-from-journal"});
+    let prefix = format!(
+        "{}\n{request_row}\n",
+        json!({"type": "user", "message": user})
+    );
+    let mut rig = Rig::new(&prefix).await;
+    own_fact_turn(&rig, &user);
+    rig.host.shutdown().await;
+    let mut answer: Value = serde_json::from_str(&facts_row(
+        "msg_recovered_step",
+        json!([{"type": "text", "text": "recovered answer"}]),
+        2,
+        "end_turn",
+        12,
+        3,
+    ))
+    .unwrap();
+    answer["requestRef"] = json!("recover-request");
+    answer["message"]["model"] = json!("claude-from-journal");
+    writeln!(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&rig.file)
+            .unwrap(),
+        "{answer}"
+    )
+    .unwrap();
+    rig.restart().await;
+    let publisher = crate::session_events::Publisher::open(
+        rig._f.store.clone(),
+        &crate::health::Health::default(),
+    )
+    .unwrap();
+    rig.runner.set_step_publisher(publisher.clone());
+    rig.catch_up().await;
+    let queued = match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        publisher.pending_for_test(1),
+    )
+    .await
+    {
+        Ok(queued) => queued,
+        Err(_) => publisher.pending_for_test(0).await,
+    };
+    let hints: Vec<_> = queued
+        .iter()
+        .filter(|notice| notice.event_name == crate::session_events::STEP_FINISHED)
+        .map(|notice| {
+            cortexkit_role_llm_runner::step_events::decode_step_finished(
+                &notice.subject_for("acme", crate::MODULE_ID).unwrap(),
+                notice.body.as_bytes(),
+            )
+            .unwrap()
+        })
+        .collect();
+    assert_eq!(hints.len(), 1, "{queued:?}");
+    let hint = &hints[0];
+    assert_eq!(hint.session_ref, rig.reference());
+    assert_eq!(hint.session, rig.binding.identity.session);
+    assert_eq!(hint.run_id, "facts-run");
+    assert_eq!(hint.step_id, "msg_recovered_step");
+    assert_eq!(hint.model, "claude-from-journal");
+    assert_eq!(hint.provider, "anthropic");
+    assert_eq!(
+        (hint.started_at_ms, hint.finished_at_ms),
+        (1_767_225_600_123, 1_767_225_602_000)
+    );
+    assert_eq!((hint.input_tokens, hint.output_tokens), (Some(12), Some(3)));
+    assert_eq!(hint.terminal_status, "completed");
+    assert!(hint.cache.is_none());
+    rig.catch_up().await;
+    assert_eq!(
+        publisher.pending_for_test(0).await.len(),
+        queued.len(),
+        "a replay must not publish twice"
+    );
+}
+
 // The shared page serializer with display facts, read directly rather than through
 // `session.read`, so the tests that use it hold whatever the session's declared groups.
 async fn facts_page(runner: &Arc<Runner>, binding: &Binding) -> Value {
@@ -2287,6 +2440,7 @@ async fn a_pre_deploy_history_moves_to_provider_ids_in_one_write() {
     let hashed: Vec<String> = journal.iter().map(|entry| entry.hash_mid.clone()).collect();
     assert_eq!(rig.runner.stored_mids(&reference).unwrap(), hashed);
     let before = everything_read(&rig, &runs).await;
+    let lineage = rig.runner.session(&reference).unwrap().unwrap().lineage;
     assert_eq!(before["usage"]["input_tokens"], 100, "{before}");
     assert_eq!(before["usage"]["output_tokens"], 20, "{before}");
     assert_eq!(before["runs"][0]["input_tokens"], 30, "{before}");
@@ -2339,6 +2493,10 @@ async fn a_pre_deploy_history_moves_to_provider_ids_in_one_write() {
         .remove(&(reference.clone(), RewriteStep::Finished));
     rig.catch_up().await;
     let after = everything_read(&rig, &runs).await;
+    assert_eq!(
+        rig.runner.session(&reference).unwrap().unwrap().lineage,
+        lineage
+    );
     assert_eq!(
         after["version"].as_u64(),
         Some(before["version"].as_u64().unwrap() + 1),

@@ -699,6 +699,37 @@ Code does something of its own. The conformance kit runs against it with
 - **Reasoning tokens.** Claude Code writes `thinking_tokens: 0` beside every answer, so a
   step's reasoning count is taken from the provider's response as the gateway saw it, and
   is absent when the response reported none.
+- **Step hints.** Claude Code declares `step_events` with `{granularity:
+  "per_completed_step", history_key: "harness"}` and publishes `step.finished.v1` for
+  each completed model step, including failed or stopped steps. Each hint names the
+  runner's session id and reference, not Claude Code's native UUID, and carries the run's
+  routing decision, model, usage and start and finish times. Reported zero token counts
+  stay zero. Timing and model come from the session's request and response rows, so an
+  answer written while the module was down can publish at intake; gateway observations
+  fill only facts the journal lacks. Publication follows the durable history write without
+  changing or holding a model request. Claude Code declares no `cache_policy`, so hints
+  omit `cache`: its absence means unknown, not a cache-policy failure.
+  A placed reply carries `message_id`, the same `mid` served by `session.read`; failed
+  steps without a placed reply omit it. For a reply with non-zero usage,
+  `harness_step_ref` is `claude_code_step_ref(requestId)` from usage-steps 0.2.7, using
+  the native transcript entry's request id verbatim. An upstream with no request id
+  falls back to its message id through the same function. With neither id there is no
+  event and a warning names the runner session and mid; no guessed key is published.
+  Failed and zero-usage steps keep their existing served-mid key. The session name
+  never changes. Independent rollback switches can omit `message_id` (for readers
+  before llm-runner 0.8.37) or restore the previous step key and roots shape.
+- **Billing roots.** `<module root>/claude-code/roots.json` is a version-1 document
+  with a `roots` array. Each entry has `session` (Claude Code's native UUID),
+  `session_ref` (the runner's opaque reference), `path` (the canonical private config
+  folder), `owner_principal` (the attested owner module), `state` (`active` or `done`),
+  and `done_at_ms` (null until retired). `owner_session` is present from the build that
+  sends the new request-id step key: it is the runner session name carried by the step
+  events, not the UUID or reference. The usage feed records transcript rows under this
+  name so they match the apps. Older entries without the member still read. At start,
+  attaching the runner fills missing names on active entries from stored runner records
+  in one atomic rewrite, without restarting sessions; a second start leaves an unchanged
+  file alone. New declarations also supply the name before a process starts. Rolling
+  back the step-key switch omits the member on writes as well as restoring the old key.
 - **An answer of reasoning alone.** Claude Code leaves it out of its next request and asks
   the model again (`[Your previous response had no visible output. …]`); the model's
   answer to that is the run's final message. The module leaves Claude Code's retry alone,

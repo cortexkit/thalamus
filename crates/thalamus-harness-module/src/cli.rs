@@ -214,6 +214,10 @@ pub fn chain_versions() -> Vec<(&'static str, u32)> {
             crate::runner::store::forks::VERSION,
         ),
         (
+            crate::runner::store::scenario_copies::NAMESPACE,
+            crate::runner::store::scenario_copies::VERSION,
+        ),
+        (
             crate::runner::store::payer_queue::NAMESPACE,
             crate::runner::store::payer_queue::VERSION,
         ),
@@ -456,6 +460,7 @@ mod tests {
                     ("runner_restore_calls", 1_u32),
                     ("runner_retention", 1_u32),
                     ("runner_routing_outbox", 1_u32),
+                    ("runner_scenario_copies", 1_u32),
                     ("runner_session_parts", 1_u32),
                     ("runner_session_usage", 1_u32),
                     ("runner_signed_floor", 1_u32),

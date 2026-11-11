@@ -11,8 +11,15 @@
 //! just those messages from the host, and maps each one exactly as the whole-transcript
 //! read maps it, so the answer is the same bytes:
 //!
-//! - its ordinal is the index's, which numbers the same messages in the same order as
-//!   the mapping does; the cut's ordinal, which the window knows, is checked against it;
+//! - its ordinal is the one the whole-transcript read gives it. The runner's index holds
+//!   the host's messages in the host's order, and besides them any entry the runner wrote
+//!   itself (origin `runner`: an older build stored each send delivered with a tool
+//!   result as an entry of its own). The host's transcript doesn't hold those, so the
+//!   mapping neither numbers nor serves them; such a send reaches the provider on the
+//!   tool part of the call it rode instead. A message's ordinal is therefore its index
+//!   ordinal less the number of runner-written entries the index holds before it on the
+//!   session's line ([`Line`]), and a runner-written entry is never served. The cut's
+//!   ordinal, which the window knows, is checked against the one the index gives it so;
 //! - the runner's own facts about it (whether a module's send delivered it, the view a
 //!   reply was written under, the sends delivered with a tool's result) are read for
 //!   the messages read, as the whole-transcript read reads them for every message;
@@ -100,6 +107,49 @@ type Why = &'static str;
 
 /// The lowest and highest part numbers requests recorded for a message, if any did.
 type Recorded = Option<(u64, u64)>;
+
+/// How the runner's index numbers the session's line up to the window's cut, against the
+/// ordinals the whole-transcript read gives the same messages. The index numbers every
+/// entry it holds, one after another; the whole-transcript read numbers only the host's
+/// messages, which leave out the entries the runner wrote itself. So the host message the
+/// index holds at ordinal `i` takes `i` less the runner-written entries before it.
+struct Line {
+    /// The cut's ordinal in the index.
+    cut: u64,
+    /// The index ordinals of the runner-written entries at or before the cut, lowest
+    /// first.
+    written: Vec<u64>,
+}
+
+impl Line {
+    /// The ordinal the whole-transcript read gives the index's entry at `indexed`, at or
+    /// before the cut. `None` for a runner-written entry, which that read doesn't hold, and
+    /// for an entry after the cut, which this line doesn't count up to.
+    fn mapped(&self, indexed: u64) -> Option<u64> {
+        if indexed > self.cut {
+            return None;
+        }
+        let before = self.written.partition_point(|&written| written < indexed);
+        if self.written.get(before) == Some(&indexed) {
+            return None;
+        }
+        Some(indexed - before as u64)
+    }
+
+    /// The index ordinal of the host message the whole-transcript read gives ordinal
+    /// `mapped`, at or before the cut's: each runner-written entry at or before it moves it
+    /// one further on.
+    fn indexed(&self, mapped: u64) -> u64 {
+        let mut at = mapped;
+        for &written in &self.written {
+            if written > at {
+                break;
+            }
+            at += 1;
+        }
+        at
+    }
+}
 
 /// How the whole-transcript read numbers the parts of the messages up to a window's cut,
 /// as far as the window's base and the session's move tell without reading them all.
@@ -257,24 +307,31 @@ impl Runner {
             .map_err(|_| "the read doesn't decode")?;
         let wanted = before_window(&request, window.entries, base)
             .ok_or("the read's selector isn't one this runner knows")?;
-        // The index numbers the messages before the cut as the mapping does only if it
-        // gives the cut the ordinal the window starts after.
+        // The index numbers the messages before the cut as the mapping does, once the
+        // entries the runner wrote itself are left out ([`Line`]), only if that gives the
+        // cut the ordinal the window starts after.
         let lineage = session.lineage.clone();
         let through = base.through.clone();
-        let cut = self
+        let line = self
             .store
-            .read(session_ref, |tx| tx.entry_ordinal(&lineage, &through))
+            .read(session_ref, |tx| {
+                let Some(cut) = tx.entry_ordinal(&lineage, &through)? else {
+                    return Ok(None);
+                };
+                let written = tx.runner_written_through(&lineage, cut)?;
+                Ok(Some(Line { cut, written }))
+            })
             .map_err(|_| "the runner's index is unreadable")?;
-        if cut != Some(base.ordinal) {
+        let Some(line) = line.filter(|line| line.mapped(line.cut) == Some(base.ordinal)) else {
             return Err("the runner's index doesn't number the cut as the window does");
-        }
-        let numbering = self.numbering(session_ref, session, base)?;
+        };
+        let numbering = self.numbering(session_ref, session, base, &line)?;
         let mut messages = 0;
         let mut before = match wanted {
             Before::Mids(mids) => {
-                let at = self.indexed(session_ref, session, &mids, base)?;
+                let at = self.indexed(session_ref, session, &mids, &line)?;
                 numbering.each(
-                    self.entries_at(session_ref, session, &at, window, &mut messages)
+                    self.entries_at(session_ref, session, &at, window, &line, &mut messages)
                         .await?,
                 )?
             }
@@ -284,6 +341,7 @@ impl Runner {
                     session,
                     &tags,
                     window,
+                    &line,
                     &numbering,
                     &mut messages,
                 )
@@ -296,6 +354,7 @@ impl Runner {
                     &request,
                     from,
                     window,
+                    &line,
                     &numbering,
                     &mut messages,
                 )
@@ -308,7 +367,7 @@ impl Runner {
             let at = [(base.ordinal, base.through.clone())];
             before.extend(
                 numbering.each(
-                    self.entries_at(session_ref, session, &at, window, &mut messages)
+                    self.entries_at(session_ref, session, &at, window, &line, &mut messages)
                         .await?,
                 )?,
             );
@@ -398,15 +457,17 @@ impl Runner {
         Ok(())
     }
 
-    /// How the parts of the messages up to `base`'s cut are numbered ([`Numbering`]).
-    /// `Err` for a moved session whose move's cut the runner's index doesn't hold at or
-    /// before the window's cut: a revert removed it, or a later view cut further back,
-    /// and its numbering then isn't one this read derives.
+    /// How the parts of the messages up to `base`'s cut are numbered ([`Numbering`]), with
+    /// the move's cut at the ordinal `line` gives it. `Err` for a moved session whose
+    /// move's cut the runner's index doesn't hold at or before the window's cut: a revert
+    /// removed it, or a later view cut further back, and its numbering then isn't one
+    /// this read derives.
     fn numbering(
         &self,
         session_ref: &str,
         session: &SessionRecord,
         base: &WindowBase,
+        line: &Line,
     ) -> Result<Numbering, Why> {
         let compaction = self
             .compaction()
@@ -425,7 +486,7 @@ impl Runner {
                     .store
                     .read(session_ref, |tx| tx.entry_ordinal(&lineage, &through))
                     .map_err(|_| "the runner's index is unreadable")?
-                    .filter(|at| *at <= base.ordinal)
+                    .and_then(|at| line.mapped(at))
                     .ok_or("a moved session's own cut isn't at or before the window's")?;
                 Some((at, moved.checkpoint))
             }
@@ -437,16 +498,16 @@ impl Runner {
         })
     }
 
-    /// The ordinal the runner's index gives each of `mids`, each one before the window
-    /// after `base`'s cut, oldest first. `Err` when the index doesn't hold one there: it
-    /// may be a message the index hasn't taken in yet, which only the whole transcript
-    /// has.
+    /// The ordinal the whole-transcript read gives each of `mids`, each one at or before
+    /// the window's cut on `line`, oldest first. `Err` when the index doesn't hold one
+    /// there: it may be a message the index hasn't taken in yet, which only the whole
+    /// transcript has, or an entry the runner wrote itself, which that read doesn't hold.
     fn indexed(
         &self,
         session_ref: &str,
         session: &SessionRecord,
         mids: &[String],
-        base: &WindowBase,
+        line: &Line,
     ) -> Result<Vec<(u64, String)>, Why> {
         let lineage = session.lineage.clone();
         let ordinals = self
@@ -459,8 +520,8 @@ impl Runner {
             .map_err(|_| "the runner's index is unreadable")?;
         let mut at = Vec::with_capacity(mids.len());
         for (mid, ordinal) in mids.iter().zip(ordinals) {
-            match ordinal {
-                Some(ordinal) if ordinal <= base.ordinal => at.push((ordinal, mid.clone())),
+            match ordinal.and_then(|ordinal| line.mapped(ordinal)) {
+                Some(ordinal) => at.push((ordinal, mid.clone())),
                 _ => return Err("the read names a message the index holds nowhere before the cut"),
             }
         }
@@ -471,12 +532,14 @@ impl Runner {
     /// The entries carrying part numbers `tags`, all at or below the window's checkpoint:
     /// the message each number was recorded for, read and numbered, and each number
     /// found on it.
+    #[allow(clippy::too_many_arguments)]
     async fn tagged_before(
         &self,
         session_ref: &str,
         session: &SessionRecord,
         tags: &[u64],
         window: &Window<'_>,
+        line: &Line,
         numbering: &Numbering,
         messages: &mut usize,
     ) -> Result<Vec<Entry>, Why> {
@@ -505,9 +568,9 @@ impl Runner {
             mids.insert(mid);
         }
         let mids: Vec<String> = mids.into_iter().collect();
-        let at = self.indexed(session_ref, session, &mids, window.base)?;
+        let at = self.indexed(session_ref, session, &mids, line)?;
         let entries = numbering.each(
-            self.entries_at(session_ref, session, &at, window, messages)
+            self.entries_at(session_ref, session, &at, window, line, messages)
                 .await?,
         )?;
         let carried = |tag: u64| {
@@ -526,7 +589,9 @@ impl Runner {
     /// read from the cut's own entry on reads that one message. While every entry read
     /// can be numbered on its own ([`Numbering::one`]), the page may end before the cut;
     /// otherwise every entry up to the cut is read, and numbered from the cut down
-    /// ([`Numbering::through_cut`]).
+    /// ([`Numbering::through_cut`]). Ordinals are the whole-transcript read's; each is
+    /// looked up in the index at the ordinal `line` gives it there, so the entries the
+    /// runner wrote itself are passed over.
     #[allow(clippy::too_many_arguments)]
     async fn range_before(
         &self,
@@ -535,6 +600,7 @@ impl Runner {
         request: &ReadRequest,
         from: u64,
         window: &Window<'_>,
+        line: &Line,
         numbering: &Numbering,
         messages: &mut usize,
     ) -> Result<Vec<Entry>, Why> {
@@ -565,7 +631,7 @@ impl Runner {
                 .store
                 .read(session_ref, |tx| {
                     (next..=last)
-                        .map(|ordinal| tx.entry_mid(&lineage, ordinal))
+                        .map(|ordinal| tx.entry_mid(&lineage, line.indexed(ordinal)))
                         .collect::<rusqlite::Result<Vec<_>>>()
                 })
                 .map_err(|_| "the runner's index is unreadable")?;
@@ -575,7 +641,7 @@ impl Runner {
                 .collect::<Option<Vec<_>>>()
                 .ok_or("the runner's index misses an entry before the cut")?;
             let page = self
-                .entries_at(session_ref, session, &at, window, messages)
+                .entries_at(session_ref, session, &at, window, line, messages)
                 .await?;
             alone = alone.and_then(|mut numbered| {
                 numbered.extend(numbering.each(page.clone()).ok()?);
@@ -597,17 +663,19 @@ impl Runner {
         numbering.through_cut(read)
     }
 
-    /// The entries of the messages `at`, each an ordinal and message id from the runner's
-    /// index, all before `window`, oldest first, each with the numbers requests recorded
-    /// for it: read from the host, with what each one's mapping reads beside it, and
-    /// mapped as the whole-transcript read maps them. Their parts aren't numbered yet
-    /// ([`Numbering`]).
+    /// The entries of the messages `at`, each the ordinal the whole-transcript read gives
+    /// it and its message id, all before `window`, oldest first, each with the numbers
+    /// requests recorded for it: read from the host, with what each one's mapping reads
+    /// beside it, and mapped as the whole-transcript read maps them. Their parts aren't
+    /// numbered yet ([`Numbering`]). A message after one of them is found in the index at
+    /// the ordinal `line` gives it there.
     async fn entries_at(
         &self,
         session_ref: &str,
         session: &SessionRecord,
         at: &[(u64, String)],
         window: &Window<'_>,
+        line: &Line,
         messages: &mut usize,
     ) -> Result<Vec<(Entry, Recorded)>, Why> {
         let mids: Vec<String> = at.iter().map(|(_, mid)| mid.clone()).collect();
@@ -617,8 +685,11 @@ impl Runner {
         // A tool call whose result the host stores in a later message takes its result
         // from there ([`unanswered`]). Pi's results of one model step follow it, one
         // message each, so a step with `n` calls unanswered among the messages read finds
-        // them in the `n` messages after it; Claude Code's are all in the one message after
-        // it. Those past the cut are the window's own, already read.
+        // them in the `n` messages after it, unless a message Pi treats as closing the
+        // step without them comes first (`crate::neutral::pi::results_in_runs`), which
+        // those messages show too; Claude Code's are all in the one message after it.
+        // Those past the cut are the window's own, already read; the window may end
+        // before all `n`, and the messages it holds may already settle every call.
         let waiting = unanswered(&session.harness, at, &order, &rows);
         if !waiting.is_empty() {
             let wanted: BTreeSet<u64> = waiting
@@ -629,7 +700,11 @@ impl Runner {
             let (inside, outside): (Vec<u64>, Vec<u64>) = wanted
                 .into_iter()
                 .partition(|ordinal| *ordinal > window.base.ordinal);
-            for ordinal in inside {
+            let newest = window
+                .entries
+                .last()
+                .map_or(window.base.ordinal, |e| e.ordinal);
+            for ordinal in inside.into_iter().filter(|ordinal| *ordinal <= newest) {
                 let (mid, row) = window
                     .message_at(ordinal)
                     .ok_or("the window misses the messages after a tool call")?;
@@ -642,7 +717,7 @@ impl Runner {
                 .read(session_ref, |tx| {
                     outside
                         .iter()
-                        .map(|&ordinal| tx.entry_mid(&lineage, ordinal))
+                        .map(|&ordinal| tx.entry_mid(&lineage, line.indexed(ordinal)))
                         .collect::<rusqlite::Result<Vec<_>>>()
                 })
                 .map_err(|_| "the runner's index is unreadable")?;
@@ -667,7 +742,7 @@ impl Runner {
             .compaction_known(session_ref, session, &read)
             .await
             .map_err(|_| "the runner's facts about the messages are unreadable")?;
-        let results = Results::of(&session.harness, &read);
+        let results = Results::of(&session.harness, &order, &read);
         let compaction = self
             .compaction()
             .ok_or("this module holds no compaction state")?;
@@ -793,7 +868,7 @@ fn unanswered(
         return Vec::new();
     }
     let read: Vec<Value> = order.values().map(|mid| rows[mid].clone()).collect();
-    let results = Results::of(harness, &read);
+    let results = Results::of(harness, order, &read);
     at.iter()
         .filter_map(|(ordinal, mid)| {
             let known = crate::neutral::Known::default();
@@ -823,10 +898,24 @@ enum Results<'a> {
 }
 
 impl<'a> Results<'a> {
-    /// The results among `read`, the messages read, oldest first.
-    fn of(harness: &str, read: &'a [Value]) -> Self {
+    /// The results among `read`, the messages read, oldest first, each at the ordinal
+    /// `order` gives it. Pi's are taken from each run of messages that follow one another
+    /// with nothing left out between them: whether a call Pi closed without a result is
+    /// closed shows only in the messages right after its own.
+    fn of(harness: &str, order: &BTreeMap<u64, String>, read: &'a [Value]) -> Self {
         match harness {
-            "pi" => Self::Pi(crate::neutral::pi::results(read)),
+            "pi" => {
+                let ordinals: Vec<u64> = order.keys().copied().collect();
+                let mut runs = Vec::new();
+                let mut start = 0;
+                for end in 1..=read.len() {
+                    if end == read.len() || ordinals[end] != ordinals[end - 1] + 1 {
+                        runs.push(&read[start..end]);
+                        start = end;
+                    }
+                }
+                Self::Pi(crate::neutral::pi::results_in_runs(runs))
+            }
             crate::claude_code::HARNESS => {
                 Self::ClaudeCode(crate::neutral::claude_code::results(read))
             }

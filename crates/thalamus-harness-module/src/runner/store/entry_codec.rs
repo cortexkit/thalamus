@@ -127,9 +127,6 @@ pub(crate) struct DecodedEntry<'a> {
     /// entry is still being written, or when its body names no time.
     pub finished_at: Option<u64>,
     pub native: bool,
-    /// Whether the host has finished writing the entry: a reply whose model step is still
-    /// running is not.
-    pub settled: bool,
     /// Whether a `user`-role row is a turn someone took: a prompt, not a note the host
     /// writes for itself, such as OpenCode 2's record of a model or folder switch. Only a
     /// turn starts a person's run or answers as the run's newest prompt.

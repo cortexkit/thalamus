@@ -64,13 +64,14 @@ fn the_entry_names_the_sessions_config_folder_exactly() {
     let link = real.path().join("link");
     std::os::unix::fs::symlink(real.path().join("home"), &link).unwrap();
     let billing = Billing::new(&link.join("thalamus-harness/claude-code"));
+    billing.set_owner_session(false);
     let id = uuid::Uuid::new_v4();
     let folder = link
         .join("thalamus-harness/claude-code/sessions")
         .join(id.to_string());
     std::fs::create_dir_all(folder.join("config")).unwrap();
     billing
-        .declare(id, "runner/worker", "prefrontal-core")
+        .declare(id, "runner/worker", "prefrontal-core", "runner-session")
         .unwrap();
     let expected = real
         .path()
@@ -102,12 +103,22 @@ fn the_entry_names_the_sessions_config_folder_exactly() {
     std::fs::create_dir_all(&aliased_folder).unwrap();
     std::os::unix::fs::symlink(&elsewhere, aliased_folder.join("config")).unwrap();
     let refused = billing
-        .declare(aliased, "runner/aliased", "prefrontal-core")
+        .declare(
+            aliased,
+            "runner/aliased",
+            "prefrontal-core",
+            "runner-session",
+        )
         .unwrap_err();
     assert!(refused.contains("resolves to"), "{refused}");
     // A session with no config folder can't be declared either.
     let missing = billing
-        .declare(uuid::Uuid::new_v4(), "runner/missing", "prefrontal-core")
+        .declare(
+            uuid::Uuid::new_v4(),
+            "runner/missing",
+            "prefrontal-core",
+            "runner-session",
+        )
         .unwrap_err();
     assert!(missing.contains("can't be resolved"), "{missing}");
     let file: Value =
@@ -123,12 +134,16 @@ fn an_atomic_rewrite_keeps_the_other_entries() {
     let home = Home::new();
     let (a, b, c) = (home.session(), home.session(), home.session());
     home.billing
-        .declare(a, "runner/a", "prefrontal-core")
+        .declare(a, "runner/a", "prefrontal-core", "runner-session")
         .unwrap();
-    home.billing.declare(b, "runner/b", "alfonso").unwrap();
+    home.billing
+        .declare(b, "runner/b", "alfonso", "runner-session")
+        .unwrap();
     // The module restarts: a new host reads the file it finds.
     let again = Billing::new(&home.host_folder());
-    again.declare(c, "runner/c", "prefrontal-core").unwrap();
+    again
+        .declare(c, "runner/c", "prefrontal-core", "runner-session")
+        .unwrap();
     again.retire(a, T).unwrap();
     let file = home.file();
     let roots = file["roots"].as_array().unwrap();
@@ -163,7 +178,7 @@ fn done_stamps_the_time_of_its_first_write() {
     let home = Home::new();
     let id = home.session();
     home.billing
-        .declare(id, "runner/a", "prefrontal-core")
+        .declare(id, "runner/a", "prefrontal-core", "runner-session")
         .unwrap();
     assert_eq!(home.file()["roots"][0]["done_at_ms"], Value::Null);
     assert_eq!(home.billing.retire(id, T).unwrap(), Some(T));
@@ -173,7 +188,7 @@ fn done_stamps_the_time_of_its_first_write() {
     assert_eq!(home.file()["roots"][0]["done_at_ms"], T);
     let refused = home
         .billing
-        .declare(id, "runner/a", "prefrontal-core")
+        .declare(id, "runner/a", "prefrontal-core", "runner-session")
         .unwrap_err();
     assert!(refused.contains("retired"), "{refused}");
     assert_eq!(home.file()["roots"][0]["state"], "done");
@@ -191,7 +206,7 @@ fn a_done_folder_is_deleted_only_after_the_ack_and_an_hour() {
     let (id, other, active) = (home.session(), home.session(), home.session());
     for (session, reference) in [(id, "runner/a"), (other, "runner/b"), (active, "runner/c")] {
         home.billing
-            .declare(session, reference, "prefrontal-core")
+            .declare(session, reference, "prefrontal-core", "runner-session")
             .unwrap();
     }
     home.billing.retire(id, T).unwrap();
@@ -259,10 +274,10 @@ fn an_unacknowledged_done_session_degrades_health_after_a_day() {
     let home = Home::new();
     let (id, active) = (home.session(), home.session());
     home.billing
-        .declare(id, "runner/a", "prefrontal-core")
+        .declare(id, "runner/a", "prefrontal-core", "runner-session")
         .unwrap();
     home.billing
-        .declare(active, "runner/b", "prefrontal-core")
+        .declare(active, "runner/b", "prefrontal-core", "runner-session")
         .unwrap();
     assert_eq!(home.billing.health_reason(T + 30 * OVERDUE_MS), None);
     home.billing.retire(id, T).unwrap();
@@ -287,11 +302,112 @@ fn a_roots_file_that_cant_be_read_is_never_written_over() {
     .unwrap();
     assert!(home
         .billing
-        .declare(id, "runner/a", "prefrontal-core")
+        .declare(id, "runner/a", "prefrontal-core", "runner-session")
         .is_err());
     assert_eq!(
         std::fs::read_to_string(home.host_folder().join(ROOTS)).unwrap(),
         "{\"version\": 1, \"roots\": ["
     );
     assert!(home.billing.health_reason(T).is_some());
+}
+
+#[test]
+fn owner_session_off_is_byte_identical() {
+    let home = Home::new();
+    home.billing.set_owner_session(false);
+    let id = home.session();
+    home.billing
+        .declare(id, "reference", "prefrontal-core", "runner-name")
+        .unwrap();
+    let path = serde_json::to_string(
+        &home
+            .session_folder(id)
+            .join("config")
+            .canonicalize()
+            .unwrap(),
+    )
+    .unwrap();
+    let expected = format!(
+        r#"{{"version":1,"roots":[{{"session":"{id}","session_ref":"reference","path":{path},"owner_principal":"prefrontal-core","state":"active","done_at_ms":null}}]}}"#
+    );
+    let bytes = std::fs::read_to_string(home.billing.roots_file()).unwrap();
+    assert_eq!(bytes, expected);
+    println!("ROOTS_BEFORE {bytes}");
+}
+
+#[test]
+fn owner_session_on_is_written_and_old_entries_read_and_refresh_atomically() {
+    use std::os::unix::fs::MetadataExt;
+    // The shipped default: this stops compiling if the switch is committed off.
+    const { assert!(STEP_KEY_AND_OWNER_SESSION) };
+    let home = Home::new();
+    let first = home.session();
+    let second = home.session();
+    home.billing.set_owner_session(false);
+    home.billing
+        .declare(first, "reference-a", "prefrontal-core", "runner-a")
+        .unwrap();
+    home.billing
+        .declare(second, "reference-b", "prefrontal-core", "runner-b")
+        .unwrap();
+    let before = std::fs::read(home.billing.roots_file()).unwrap();
+    let on = Billing::new(&home.host_folder());
+    assert!(on
+        .roots()
+        .unwrap()
+        .iter()
+        .all(|root| root.owner_session.is_none()));
+    assert!(on
+        .refresh_owner_sessions(|reference| if reference == "reference-a" {
+            Ok(Some("runner-a".into()))
+        } else {
+            Err("record unreadable".into())
+        })
+        .is_err());
+    assert_eq!(
+        std::fs::read(on.roots_file()).unwrap(),
+        before,
+        "no partial update"
+    );
+    on.refresh_owner_sessions(|reference| {
+        Ok(Some(
+            if reference == "reference-a" {
+                "runner-a"
+            } else {
+                "runner-b"
+            }
+            .into(),
+        ))
+    })
+    .unwrap();
+    let after = std::fs::read(on.roots_file()).unwrap();
+    let rows: Value = serde_json::from_slice(&after).unwrap();
+    assert_eq!(rows["roots"][0]["owner_session"], "runner-a");
+    assert_eq!(rows["roots"][1]["owner_session"], "runner-b");
+    println!("ROOTS_AFTER {}", String::from_utf8(after.clone()).unwrap());
+    let inode = std::fs::metadata(on.roots_file()).unwrap().ino();
+    on.refresh_owner_sessions(|_| panic!("already complete"))
+        .unwrap();
+    on.declare(first, "reference-a", "prefrontal-core", "runner-a")
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(on.roots_file()).unwrap().ino(),
+        inode,
+        "unchanged entries do not rewrite"
+    );
+    assert_eq!(std::fs::read(on.roots_file()).unwrap(), after);
+    let third = home.session();
+    on.declare(third, "reference-c", "prefrontal-core", "runner-c")
+        .unwrap();
+    assert_eq!(
+        on.roots().unwrap()[2].owner_session.as_deref(),
+        Some("runner-c")
+    );
+    on.set_owner_session(false);
+    on.retire(third, T).unwrap();
+    assert!(home.file()["roots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|root| root.get("owner_session").is_none()));
 }

@@ -8,18 +8,22 @@ import { promisify } from "node:util";
 import { readTokenFd } from "../launch.ts";
 import { encode, failure, MAX_BYTES, within } from "../transport.ts";
 import type { CodedError } from "../transport.ts";
-import type { QueueReply } from "../shim/queue.ts";
 import { fileQueue } from "./outbox.ts";
 import type { QueuedReport, ReportKey, ReportQueue } from "./outbox.ts";
 import type {
   ConfirmAnswer, ConfirmBody, DivergedBody, EventsBody, MarkerAnswer, OpenAnswer, OpenBody,
-  OpenState, PreUserAnswer, PreUserBody, RoutingAnswer, RoutingBody, StepAnswer, StepBody, StepRefusedBody,
+  OpenState, PreUserAnswer, PreUserBody, Reply, RoutingAnswer, RoutingBody, StepAnswer, StepBody, StepRefusedBody,
   StepRenderedBody, SurfaceAnswer, SurfaceBody, ToolCallKey, ToolExecuteBody, ToolReply, WatchBody, WindowState,
 } from "../wire.ts";
 
 const exec = promisify(execFile);
 const DISCOVERY_BYTES = 16_384;
 const OPEN_DEADLINE_MS = 5_000;
+// An attach waits in the module for the session's lock (up to 10 s) and the store (up to
+// 5 s), and a first attach fetches the plan. A shorter deadline here gives up on an
+// attach the module then completes. The module stops a Pi that hasn't attached 30 s
+// after it started, so a longer one gains nothing.
+const ATTACH_DEADLINE_MS = 25_000;
 const WATCH_DEADLINE_MS = 27_000;
 // The plugin bound (design "Plugins wait"): once a request on the holder's link fails
 // with a refused connection, a timeout or a 5xx (the holder answers `503 recovering`
@@ -46,6 +50,8 @@ export const MANAGED_HEAD_ENV = "THALAMUS_MANAGED_HEAD";
 // descriptor can be read only once, and an extension loaded again in the same process (a
 // reload) must still find it.
 const HOLDER_LINK = Symbol.for("thalamus.pi.holder-link.v1");
+// The module reads the journal before it answers, and waits up to 10 s for a busy store.
+const WROTE_DEADLINE_MS = 15_000;
 
 // Where the module listens and the credential a request carries: the boot's discovery
 // token for an open, the session's own token after it. Through a holder, both are the
@@ -254,6 +260,7 @@ export type ConnectorOptions = {
   // there with the holder's token, and an outage is waited out on it.
   link?: Credentials;
   fetchImpl?: typeof fetch;
+  // Each request's deadline, the attach included unless `attachDeadlineMs` is given.
   deadlineMs?: number;
   outageMs?: number;
   retryMs?: number;
@@ -263,17 +270,18 @@ export type ConnectorOptions = {
   // the open tells the module the extension keeps one, and its step refusals and render
   // reports go through the queue; without it they are sent as before.
   outboxDir?: string;
+  // The attach's own deadline for each attempt; without it, `deadlineMs` when given, else
+  // ATTACH_DEADLINE_MS.
+  attachDeadlineMs?: number;
 };
 
 // One session's connection to the module, as the connector answers it.
 export type HeadConnection = {
   open(payload: OpenBody): Promise<OpenState>;
-  batch(payload: Record<string, unknown>): Promise<QueueReply>;
-  chunk(payload: Record<string, unknown>): Promise<QueueReply>;
   watch(payload: WatchBody): Promise<WindowState>;
   ride(payload: Record<string, unknown>): Promise<unknown>;
   hold(payload: Record<string, unknown>): Promise<unknown>;
-  events(payload: EventsBody): Promise<QueueReply>;
+  events(payload: EventsBody): Promise<Reply>;
   preUser(payload: PreUserBody, deadline?: number): Promise<PreUserAnswer>;
   surface(payload: SurfaceBody): Promise<SurfaceAnswer>;
   confirmSurface(payload: ConfirmBody): Promise<ConfirmAnswer>;
@@ -297,6 +305,8 @@ export type HeadConnection = {
   // How long this connection has spent in outages, the current one included: a tool
   // call's own reply limit doesn't count that time (head/tools.ts).
   outageMs(): number;
+  // Tells the module Pi wrote entries to the session's journal.
+  wrote(): Promise<unknown>;
   close(): void;
 };
 
@@ -310,10 +320,12 @@ type Retry = "wait" | "once" | "queue";
 // the connection. Credentials never leave this implementation. A connector is for
 // one session only, with no arbitrary-route or caller-supplied-token escape hatch.
 export function createHeadConnector({
-  path = discoveryPath(), discover = readDiscovery, link, fetchImpl = fetch, deadlineMs = OPEN_DEADLINE_MS,
+  path = discoveryPath(), discover = readDiscovery, link, fetchImpl = fetch, deadlineMs: routeDeadlineMs, attachDeadlineMs,
   outageMs = OUTAGE_MS, retryMs = RETRY_MS, now = () => performance.now(),
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), outboxDir,
 }: ConnectorOptions = {}): HeadConnection {
+  const deadlineMs = routeDeadlineMs ?? OPEN_DEADLINE_MS;
+  const attachDeadline = attachDeadlineMs ?? routeDeadlineMs ?? ATTACH_DEADLINE_MS;
   let session: string | undefined;
   let opening: Promise<OpenState> | undefined;
   let metadata: Record<string, unknown> | undefined;
@@ -395,7 +407,7 @@ export function createHeadConnector({
     credentials = discovered;
     let reply: OpenAnswer;
     try {
-      reply = await send("/pi/open", prepare(queue ? { ...metadata!, outbox: 1 } : metadata!), deadlineMs);
+      reply = await send("/pi/open", prepare(queue ? { ...metadata!, outbox: 1 } : metadata!), attachDeadline);
     } catch (error) {
       credentials = previous;
       throw error;
@@ -505,8 +517,6 @@ export function createHeadConnector({
       opening ??= attach();
       return opening;
     },
-    batch: (payload) => route("batch", payload),
-    chunk: (payload) => route("chunk", payload),
     // The module holds an unchanged watch for up to 25 s before answering.
     watch: (payload) => route("watch", payload, WATCH_DEADLINE_MS),
     ride: (payload) => route("ride", payload),
@@ -580,5 +590,8 @@ export function createHeadConnector({
       closed = true;
       for (const waiter of waiting.splice(0)) waiter.reject(failure("closed"));
     },
+    // Pi wrote entries to the session's journal: the module reads them from the file.
+    // The request names no entry.
+    wrote: () => routePath("/pi/wrote", {}, WROTE_DEADLINE_MS),
   };
 }

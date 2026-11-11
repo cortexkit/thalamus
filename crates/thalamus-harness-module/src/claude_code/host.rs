@@ -76,16 +76,21 @@ const PROVIDER: &str = "anthropic";
 /// report ([`Session::reasoning`]): far more than a session's file can hold unread.
 const REASONING_KEPT: usize = 1024;
 
-/// The accounting facts beside an answer: the counts Claude Code recorded from its final
-/// response row, and the reasoning tokens the response itself reported, as the gateway saw
-/// it (`reasoning`, by provider message id). Claude Code writes
-/// `output_tokens_details.thinking_tokens` beside every answer, 0 when the response
-/// reported none, so its own member can't tell a reported count from none: an answer whose
-/// response the gateway didn't see whole, or that reported none, has no reasoning count.
+#[derive(Clone)]
+struct ObservedStep {
+    message: Option<String>,
+    model: String,
+    timing: crate::bridge::shim_v4::StepTiming,
+}
+
+/// The accounting facts beside an answer: Claude Code's counts and request timing,
+/// enriched with gateway observations. Claude Code always writes thinking_tokens (even when
+/// unreported), so only the gateway can distinguish reported reasoning from unknown.
 fn step_facts(
     mid: &str,
     response: &super::journal::Response,
     reasoning: &Mutex<std::collections::VecDeque<(String, Option<u64>)>>,
+    observed: &Mutex<std::collections::VecDeque<ObservedStep>>,
 ) -> crate::bridge::shim_v4::StepFacts {
     let mut facts = response.step_facts(mid);
     let reported = reasoning
@@ -97,6 +102,24 @@ fn step_facts(
         .and_then(|(_, count)| *count);
     let counted = facts.input_tokens.is_some() || facts.output_tokens.is_some();
     facts.reasoning_tokens = reported.filter(|_| counted);
+    let mut observed = observed.lock().unwrap_or_else(|p| p.into_inner());
+    let index = observed
+        .iter()
+        .rposition(|step| step.message.as_deref() == Some(mid))
+        .or_else(|| {
+            (facts.row_kind == Some(crate::bridge::shim_v4::RowKind::ApiError))
+                .then(|| observed.iter().rposition(|step| step.message.is_none()))
+                .flatten()
+        });
+    if let Some(step) = index.and_then(|index| observed.get_mut(index)) {
+        step.message = Some(mid.to_owned());
+        if facts.model == "<synthetic>" || facts.model.is_empty() {
+            facts.model.clone_from(&step.model);
+        }
+        if facts.step_timing.is_none() {
+            facts.step_timing = Some(step.timing.clone());
+        }
+    }
     facts
 }
 
@@ -238,6 +261,9 @@ impl std::fmt::Display for StartError {
     }
 }
 
+#[path = "host/managed_settings.rs"]
+mod managed_settings;
+
 #[derive(Default)]
 struct State {
     busy: bool,
@@ -259,6 +285,11 @@ struct State {
     /// same status takes the wait from here. A later answer replaces it, and a turn's end
     /// clears it.
     refusal: Option<(u16, Option<f64>)>,
+    /// Whether this run has sent a main-thread model request through our gateway,
+    /// excluding Claude Code's side requests (such as token counting).
+    gateway_seen: bool,
+    /// A policy refusal must also end an unsent prompt as failed, not interrupted.
+    policy_refusal: Option<String>,
     /// The newest turn whose rows the runner holds: a whole pass over the file, begun once
     /// that turn had ended, handed the runner every row the file held ([`State::stored`]).
     /// A turn's ending is told only from then on ([`ClaudeCodeHost::turn_ending`]), so a
@@ -398,9 +429,10 @@ fn plan_tools(tools: &Value) -> std::collections::BTreeMap<String, Definition> {
 }
 
 /// Whether a request offering `offered` shows its process took the change to `tools` from
-/// `previous`: it offers every one of the change's tools as the plan defines it, and
-/// nothing but those and the ones the change replaces. Claude Code 2.1.318 keeps a tool
-/// it was told is gone in later requests, and adds a new one at the end.
+/// `previous`: it offers every one of the change's names, and nothing but those and the
+/// ones the change replaces. Claude Code 2.1.318 keeps removed tools and retained tools'
+/// saved definitions in later requests, so the gateway renders definitions from the
+/// applied plan; only membership is verified here.
 fn took(
     offered: &std::collections::BTreeMap<String, Definition>,
     tools: &Value,
@@ -408,9 +440,7 @@ fn took(
 ) -> bool {
     let tools = plan_tools(tools);
     let previous = plan_tools(previous);
-    tools
-        .iter()
-        .all(|(name, definition)| offered.get(name) == Some(definition))
+    tools.keys().all(|name| offered.contains_key(name))
         && offered
             .keys()
             .all(|name| tools.contains_key(name) || previous.contains_key(name))
@@ -516,6 +546,8 @@ struct Session {
     /// message id, as the gateway saw the response come whole: `None` for one that reported
     /// none. The newest [`REASONING_KEPT`] are kept, in memory only.
     reasoning: Mutex<std::collections::VecDeque<(String, Option<u64>)>>,
+    /// Recent gateway timings, joined to answers or API-error rows during intake.
+    observed_steps: Mutex<std::collections::VecDeque<ObservedStep>>,
     /// Where the gateway's live frames of the session's responses go: the task passing
     /// them on to the runner ([`forward_live`]), started with the first frame.
     live: Mutex<Option<tokio::sync::mpsc::UnboundedSender<super::gateway::LiveFrame>>>,
@@ -784,7 +816,20 @@ impl Session {
     }
 }
 
+fn policy_ending(why: &str) -> TurnEnding {
+    let code = super::gateway::HOST_POLICY_REFUSED;
+    TurnEnding::Failed(Box::new(
+        cortexkit_role_llm_runner::run::RunError::new("runner", why, code).with_reason(code),
+    ))
+}
+
 impl State {
+    fn process_ending(&self) -> TurnEnding {
+        match &self.policy_refusal {
+            Some(why) => policy_ending(why),
+            None => TurnEnding::Interrupted,
+        }
+    }
     /// Register a prompt written, or about to be written, to the process started
     /// `generation`-th. A prompt for a process that already exited can never be taken,
     /// so it ends at once, as the exit ended the prompts that process held. Prompts that
@@ -793,7 +838,12 @@ impl State {
         self.forget_ended(Instant::now());
         let mut prompt = Prompt::queued(generation);
         if generation != self.generation || !self.alive {
-            prompt.end(self.turns, TurnEnding::Interrupted);
+            let ending = if generation == self.generation {
+                self.process_ending()
+            } else {
+                TurnEnding::Interrupted
+            };
+            prompt.end(self.turns, ending);
         }
         self.prompts.insert(uuid, prompt);
     }
@@ -819,12 +869,13 @@ impl State {
         self.busy = false;
         self.turns += 1;
         let turn = self.turns;
+        let ending = self.process_ending();
         for prompt in self.prompts.values_mut() {
             if prompt.generation == generation
                 && matches!(prompt.progress, Progress::Queued | Progress::Started)
                 && prompt.ending.is_none()
             {
-                prompt.end(turn, TurnEnding::Interrupted);
+                prompt.end(turn, ending.clone());
             }
         }
         self.last_end = Some(TurnEnd {
@@ -875,6 +926,10 @@ fn reference_of(key: &str) -> Option<&str> {
 }
 
 pub struct ClaudeCodeHost {
+    #[cfg(test)]
+    managed_settings_path: Mutex<Option<PathBuf>>,
+    #[cfg(all(test, feature = "test-support"))]
+    direct_model_standin: AtomicBool,
     config: super::Config,
     folder: PathBuf,
     /// The sessions declared to Astrocyte, in `roots.json` in [`Self::folder`].
@@ -899,6 +954,10 @@ impl ClaudeCodeHost {
     /// A host keeping its sessions' private folders under `<root>/claude-code`.
     pub fn new(ledger: SharedLedger, config: super::Config, root: &std::path::Path) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
+            #[cfg(test)]
+            managed_settings_path: Mutex::new(None),
+            #[cfg(all(test, feature = "test-support"))]
+            direct_model_standin: AtomicBool::new(false),
             config,
             folder: root.join("claude-code"),
             billing: super::billing::Billing::new(&root.join("claude-code")),
@@ -979,6 +1038,14 @@ impl ClaudeCodeHost {
     /// The runner this host reports to.
     pub fn attach_runner(&self, runner: &Arc<Runner>) {
         let _ = self.runner.set(Arc::downgrade(runner));
+        if let Err(error) = self.billing.refresh_owner_sessions(|reference| {
+            runner
+                .session(reference)
+                .map(|record| record.map(|record| record.session))
+                .map_err(|error| error.message)
+        }) {
+            tracing::warn!(target: "claude_code", %error, "billing session names could not be refreshed");
+        }
     }
 
     /// The module's health, which reports Degraded, naming the session, while a done
@@ -1042,10 +1109,11 @@ impl ClaudeCodeHost {
         &self,
         session: &Session,
         owner: &str,
+        owner_session: &str,
         start: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
         self.billing
-            .declare(session.id, &session.reference, owner)
+            .declare(session.id, &session.reference, owner, owner_session)
             .map_err(|error| format!("the session couldn't be declared to Astrocyte: {error}"))?;
         start()
     }
@@ -1080,7 +1148,8 @@ impl ClaudeCodeHost {
                     .map_err(|refusal| refusal.message)?
                     .ok_or("the runner holds no record of the session")?;
                 let owner = super::billing::owner_principal(&record.owner.principal)?;
-                self.billing.declare(id, reference, &owner)?;
+                self.billing
+                    .declare(id, reference, &owner, &record.session)?;
                 self.billing.retire(id, now)?;
             }
             self.billing.delete_if_read(id, now)
@@ -1101,7 +1170,26 @@ impl ClaudeCodeHost {
     /// The loopback address of the module's gateway (`Gateway::base_url`), which every
     /// model request of every session goes to. No process starts before it is known.
     pub fn set_gateway(&self, url: impl Into<String>) {
+        #[cfg(all(test, feature = "test-support"))]
+        self.direct_model_standin.store(false, Ordering::SeqCst);
         *self.gateway.write().unwrap_or_else(|p| p.into_inner()) = Some(url.into());
+    }
+
+    /// Some real-CLI fixtures put the model recorder directly at the gateway address.
+    /// Only those fixtures lack a gateway that can observe their requests.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn use_direct_model_standin(&self) {
+        if !self.direct_model_standin.swap(true, Ordering::SeqCst) {
+            tracing::warn!(target: "claude_code", "test fixture bypasses gateway observation with a direct model stand-in");
+        }
+    }
+
+    fn observes_gateway(&self) -> bool {
+        #[cfg(all(test, feature = "test-support"))]
+        if self.direct_model_standin.load(Ordering::SeqCst) {
+            return false;
+        }
+        true
     }
 
     /// The module's MCP server for the sessions' plan tools. No process starts before
@@ -1386,6 +1474,35 @@ impl ClaudeCodeHost {
         Ok(())
     }
 
+    fn check_managed_settings(&self) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(path) = self
+            .managed_settings_path
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            return self.check_managed_settings_at(&path);
+        }
+        self.check_managed_settings_at(managed_settings::platform_path())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_managed_settings_path(&self, path: PathBuf) {
+        *self
+            .managed_settings_path
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(path);
+    }
+
+    fn check_managed_settings_at(&self, path: &std::path::Path) -> Result<(), String> {
+        let result = managed_settings::check(path);
+        if let Some(health) = self.health.get() {
+            health.host_for("claude-code-managed-policy", result.clone().err());
+        }
+        result.map_err(|why| format!("host_policy_refused: {why}"))
+    }
+
     /// Start `session`'s process unless one runs, answering the running process's start
     /// count. A process that exited is replaced, with `--resume` once Claude Code has
     /// written the session file, and only once the process launched before it is proven
@@ -1422,6 +1539,7 @@ impl ClaudeCodeHost {
         if !self.earlier_launch_gone(session).await {
             return Err(StartError::Held);
         }
+        self.check_managed_settings()?;
         let gateway = self
             .gateway
             .read()
@@ -1508,7 +1626,9 @@ impl ClaudeCodeHost {
             system: spec.system.clone(),
             tools: tools_offered.clone(),
         });
-        let started = match self.declare_then_start(session, &owner, || process::start(&spec)) {
+        let started = match self
+            .declare_then_start(session, &owner, &record.session, || process::start(&spec))
+        {
             Ok(started) => started,
             Err(error) => {
                 tools.server.revoke(&claude_session, &registration.token);
@@ -1528,7 +1648,13 @@ impl ClaudeCodeHost {
                 change.stale = false;
             }
         }
-        let generation = install(session, started, tools.server.clone(), registration);
+        let generation = install(
+            session,
+            started,
+            tools.server.clone(),
+            registration,
+            self.me.clone(),
+        );
         tracing::info!(target: "claude_code", session = %session.reference, id = %session.id, resume = spec.resume, generation, "started Claude Code");
         Ok(generation)
     }
@@ -1598,6 +1724,62 @@ impl ClaudeCodeHost {
             .values()
             .find(|session| session.reference == session_ref)
             .cloned()
+    }
+
+    fn policy_refused(&self, session: &Session, why: &str) {
+        session.mark(|state| {
+            state.policy_refusal.get_or_insert_with(|| why.to_owned());
+        });
+        tracing::warn!(target: "claude_code", session = %session.reference, why,
+            "host_policy_refused");
+        if let Some(health) = self.health.get() {
+            health.host_for(
+                "claude-code-managed-policy",
+                Some(format!("host_policy_refused: {why}")),
+            );
+        }
+        if let Some(runner) = self.runner() {
+            runner.refuse_step(&session.reference, super::gateway::HOST_POLICY_REFUSED);
+        }
+    }
+
+    /// Managed policy can change between session registration and a later process
+    /// launch. Fail the delivery without starting a process, rather than treating
+    /// policy as a transport outage.
+    fn refuse_delivery(
+        &self,
+        session: &Session,
+        request: &DeliveryRequest,
+        why: &str,
+    ) -> Result<Receipt, DeliverError> {
+        let receipt = {
+            let mut ledger = self
+                .ledger
+                .lock()
+                .map_err(|_| DeliverError::TransportUnavailable)?;
+            let receipt = ledger
+                .accept(request.clone(), crate::now())
+                .map_err(|_| DeliverError::TransportUnavailable)?
+                .receipt;
+            if receipt.state != ReceiptState::Accepted {
+                return Ok(receipt);
+            }
+            ledger
+                .transition(
+                    &request.delivery_id,
+                    ReceiptState::HandedToHost,
+                    crate::now(),
+                )
+                .map_err(|_| DeliverError::TransportUnavailable)?
+        };
+        session.mark(|state| state.policy_refusal = Some(why.to_owned()));
+        self.policy_refused(session, why);
+        session.mark(|state| {
+            let generation = state.generation;
+            state.exited(generation);
+            state.register(delivery_uuid(&request.delivery_id), generation);
+        });
+        Ok(receipt)
     }
 
     /// A request ending with a turn's prompt, entry id `prompt`, may be its run's first:
@@ -1728,7 +1910,7 @@ impl ClaudeCodeHost {
                 "the run's first request offers the plan change's tools; the change is in effect");
             return Ok(None);
         }
-        let previous = offered == plan_tools(&change.previous);
+        let previous = offered.keys().eq(plan_tools(&change.previous).keys());
         if !change.required && previous {
             self.put_back(session, &change);
             runner
@@ -2202,8 +2384,11 @@ impl ClaudeCodeHost {
                 (stored.len(), common)
             }
         };
-        // Claude Code rewrote a message the runner holds: after an interrupt it merges the
-        // stopped prompt with the record of the interruption into one message.
+        // Replace only when both histories continue after their `common` matching
+        // entries. A handed fast-path match rewrites nothing; if the journal is only a
+        // shorter prefix, leave the runner's extra entries for a later pass. Divergence
+        // can be changed bytes under the same id, an interrupted prompt merged with its
+        // marker, or a stored content-hash answer now named by its provider message id.
         let rewritten = common < stored && common < len;
         let held = if rewritten { common } else { stored };
         let fresh: Vec<super::journal::EntryRef> =
@@ -2226,9 +2411,12 @@ impl ClaudeCodeHost {
             let mut responses = Vec::new();
             for entry in fresh.iter().filter(|entry| entry.role == "assistant") {
                 match journal.response(&entry.mid) {
-                    Ok(Some(response)) => {
-                        responses.push(step_facts(&entry.mid, &response, &session.reasoning))
-                    }
+                    Ok(Some(response)) => responses.push(step_facts(
+                        &entry.mid,
+                        &response,
+                        &session.reasoning,
+                        &session.observed_steps,
+                    )),
                     Ok(None) => {}
                     Err(error) => return self.hold_up(&runner, session, &error.to_string()),
                 }
@@ -2519,7 +2707,6 @@ impl ClaudeCodeHost {
                 }]
             },
             refusal: None,
-            resync: None,
         };
         match rewrite {
             Some(count) => {
@@ -2588,6 +2775,7 @@ impl ClaudeCodeHost {
         // A prompt that starts a run starts its step count; a steer's turn is the same run.
         if request.class != DeliveryClass::Steer {
             *session.steps.lock().unwrap_or_else(|p| p.into_inner()) = RunSteps::default();
+            session.mark(|state| state.gateway_seen = false);
         }
         let selection = {
             let mut current = session.selection.lock().unwrap_or_else(|p| p.into_inner());
@@ -2723,12 +2911,15 @@ fn install(
     started: process::Started,
     tools: Arc<super::mcp::Server>,
     registration: Registration,
+    host: Weak<ClaudeCodeHost>,
 ) -> u64 {
     let generation = {
         let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
         state.generation += 1;
         state.alive = true;
         state.busy = false;
+        state.gateway_seen = false;
+        state.policy_refusal = None;
         state.generation
     };
     let (exited_tx, exited) = tokio::sync::watch::channel(false);
@@ -2736,9 +2927,10 @@ fn install(
         Arc::downgrade(session),
         started.stdout,
         generation,
+        host.clone(),
     ));
     tokio::spawn(wait_for_exit(
-        Arc::downgrade(session),
+        (Arc::downgrade(session), host),
         started.child,
         started.stderr,
         generation,
@@ -2756,7 +2948,12 @@ fn install(
 }
 
 /// Follow a process's stdout: turns opening and closing, and each prompt's progress.
-async fn read_events(session: Weak<Session>, stdout: tokio::process::ChildStdout, generation: u64) {
+async fn read_events(
+    session: Weak<Session>,
+    stdout: tokio::process::ChildStdout,
+    generation: u64,
+    host: Weak<ClaudeCodeHost>,
+) {
     let mut lines = tokio::io::BufReader::new(stdout).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let Some(session) = session.upgrade() else {
@@ -2765,6 +2962,26 @@ async fn read_events(session: Weak<Session>, stdout: tokio::process::ChildStdout
         let Some(event) = stream::event(&line) else {
             continue;
         };
+        let bypassed = {
+            let state = session.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.generation == generation
+                && !state.gateway_seen
+                && (matches!(event, Event::Message)
+                    && serde_json::from_str::<Value>(&line)
+                        .is_ok_and(|value| value["type"] == "assistant")
+                    || matches!(event, Event::TurnEnded(_))
+                        && serde_json::from_str::<Value>(&line)
+                            .is_ok_and(|value| value.get("local_command").is_none()))
+        };
+        if bypassed {
+            if let Some(host) = host.upgrade().filter(|host| host.observes_gateway()) {
+                host.policy_refused(
+                    &session,
+                    "Claude Code produced output without a gateway request",
+                );
+                ClaudeCodeHost::stop_process(&session).await;
+            }
+        }
         tracing::debug!(target: "claude_code", session = %session.reference, ?event, "Claude Code event");
         session.mark(|state| apply(state, generation, event));
     }
@@ -2778,6 +2995,9 @@ fn apply(state: &mut State, generation: u64, event: Event) {
     match event {
         Event::TurnStarted => state.busy = true,
         Event::TurnEnded(mut ending) => {
+            if let Some(why) = &state.policy_refusal {
+                ending = policy_ending(why);
+            }
             if let (TurnEnding::Failed(error), Some((status, Some(wait)))) =
                 (&mut ending, state.refusal)
             {
@@ -2819,7 +3039,7 @@ fn apply(state: &mut State, generation: u64, event: Event) {
 /// wrote to stderr. The turn it ran, and every prompt it held, ended without an answer
 /// ([`State::exited`]).
 async fn wait_for_exit(
-    session: Weak<Session>,
+    (session, host): (Weak<Session>, Weak<ClaudeCodeHost>),
     mut child: thalamus_harness::process_identity::OwnedAsyncChild,
     stderr: process::StderrTail,
     generation: u64,
@@ -2829,7 +3049,7 @@ async fn wait_for_exit(
 ) {
     let status = child.wait().await;
     let _ = exited.send(true);
-    let stderr = stderr.finish(STDERR_GRACE).await;
+    let (stderr, first_stderr) = stderr.finish_with_first(STDERR_GRACE).await;
     let Some(session) = session.upgrade() else {
         return;
     };
@@ -2858,6 +3078,22 @@ async fn wait_for_exit(
         tracing::info!(target: "claude_code", session = %session.reference, ?status, generation, %stderr, "Claude Code exited");
     } else {
         tracing::warn!(target: "claude_code", session = %session.reference, ?status, generation, %stderr, "Claude Code exited");
+    }
+    let unseen = {
+        let state = session.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.generation == generation && !state.gateway_seen
+    };
+    if unseen && !session.closed.load(Ordering::SeqCst) {
+        if let Some(host) = host.upgrade().filter(|host| host.observes_gateway()) {
+            host.policy_refused(
+                &session,
+                if first_stderr.is_empty() {
+                    "Claude Code exited before its first gateway request"
+                } else {
+                    &first_stderr
+                },
+            );
+        }
     }
     session.mark(|state| state.exited(generation));
 }
@@ -3305,6 +3541,16 @@ async fn send_live(runner: &Runner, session: &Session, batch: Vec<Value>) {
 /// account through the runner as the hosts' auth plugins do.
 #[async_trait]
 impl super::gateway::GatewaySessions for ClaudeCodeHost {
+    async fn gateway_credential_refused(
+        &self,
+        session_ref: &str,
+        sequence: u64,
+        refusal: crate::routing::GatewayCredentialRefused,
+    ) {
+        if let Some(runner) = self.runner() {
+            runner.gateway_credential_refused(session_ref, sequence, &refusal);
+        }
+    }
     fn session(&self, claude_session_id: &str) -> Option<super::gateway::HostedSession> {
         let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
         let session = sessions
@@ -3393,6 +3639,9 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         request: &super::gateway::MainRequest<'_>,
     ) -> super::gateway::RenderPlan {
         use super::gateway::{Note, RenderPlan, Rendering};
+        if let Some(session) = self.by_reference(session_ref) {
+            session.mark(|state| state.gateway_seen = true);
+        }
         #[cfg(test)]
         if AS_WRITTEN
             .lock()
@@ -3459,6 +3708,16 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             return unavailable("no launch of the session's process is known");
         };
         if let Some(prompt) = super::gateway::turn_prompt(request.sent) {
+            if !plan_tools(&launched.tools).is_empty()
+                && !offered_tools(request.sent)
+                    .keys()
+                    .any(|name| plan_tools(&launched.tools).contains_key(name))
+            {
+                return RenderPlan::HeldForSelection {
+                    reason: super::gateway::HOST_POLICY_REFUSED,
+                    why: "the first request offers none of the plan's tools".into(),
+                };
+            }
             match self
                 .run_start_plan(&runner, &session, request, &launched, &prompt)
                 .await
@@ -3510,7 +3769,20 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             .get(session_ref)
             .cloned()
             .unwrap_or(plan_text);
-        if let Err(refusal) = runner.observe_offered_tools(session_ref, request.sent) {
+        let definitions = surface["tools"].as_array().cloned().unwrap_or_default();
+        // Compare what the model will receive, not Claude Code's saved definitions.
+        // On routes whose thinking signatures bind to the tools, a changed definition
+        // makes the signed thinking before it unusable. The runner then moves the
+        // session's signed floor, the newest entry at or before which every request
+        // strips signed thinking.
+        let forwarded = match super::gateway::render_tool_definitions(request.body, &definitions)
+            .and_then(|body| {
+                serde_json::from_slice::<Value>(&body).map_err(|error| error.to_string())
+            }) {
+            Ok(forwarded) => forwarded,
+            Err(why) => return unavailable(&why),
+        };
+        if let Err(refusal) = runner.observe_offered_tools(session_ref, &forwarded) {
             return unavailable(&refusal.message);
         }
         RenderPlan::Render(Rendering {
@@ -3520,6 +3792,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
                 .as_str()
                 .unwrap_or_default()
                 .to_owned(),
+            tools: definitions,
             notes: notes
                 .into_iter()
                 .map(|note| Note {
@@ -3544,6 +3817,14 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         let Some(session) = self.by_reference(session_ref) else {
             return;
         };
+        if reason == super::gateway::HOST_POLICY_REFUSED {
+            self.policy_refused(
+                &session,
+                "the first request offers none of the plan's tools",
+            );
+            Self::stop_process(&session).await;
+            return;
+        }
         if ![
             super::gateway::TOOLS_MISMATCH,
             super::gateway::MAX_STEPS_REACHED,
@@ -3650,6 +3931,30 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         let mut kept = session.reasoning.lock().unwrap_or_else(|p| p.into_inner());
         kept.retain(|(seen, _)| seen != message);
         kept.push_back((message.to_owned(), usage.reasoning_tokens));
+        while kept.len() > REASONING_KEPT {
+            kept.pop_front();
+        }
+    }
+
+    fn model_step(
+        &self,
+        session_ref: &str,
+        message: Option<&str>,
+        model: &str,
+        timing: crate::bridge::shim_v4::StepTiming,
+    ) {
+        let Some(session) = self.by_reference(session_ref) else {
+            return;
+        };
+        let mut kept = session
+            .observed_steps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        kept.push_back(ObservedStep {
+            message: message.map(str::to_owned),
+            model: model.to_owned(),
+            timing,
+        });
         while kept.len() > REASONING_KEPT {
             kept.pop_front();
         }
@@ -4405,6 +4710,8 @@ impl Host for ClaudeCodeHost {
         launch: &Launch,
         _stamp: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Result<Launched, Value> {
+        self.check_managed_settings()
+            .map_err(|why| refusal("host_policy_refused", why))?;
         if let Some(problem) = self.config.plugin_problem() {
             return Err(refusal("host_configuration_invalid", problem));
         }
@@ -4455,6 +4762,7 @@ impl Host for ClaudeCodeHost {
             barrier_since: Mutex::new(None),
             tool_uses: Mutex::default(),
             reasoning: Mutex::default(),
+            observed_steps: Mutex::default(),
             live: Mutex::default(),
             launched: Mutex::default(),
             installing: Mutex::default(),
@@ -4511,8 +4819,9 @@ impl Host for ClaudeCodeHost {
     }
 
     /// Start the process if none runs, accept the delivery, record it as handed over,
-    /// then write it to stdin. A process that can't start hands nothing over, and the
-    /// runner offers the delivery again. A prompt whose process exits before taking it
+    /// then write it to stdin. Policy refusal ends the delivery immediately; other
+    /// launch failures hand nothing over, so the runner offers the delivery again.
+    /// A prompt whose process exits before taking it
     /// ends with that process ([`State::exited`]), so its run ends then.
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
         let session = self
@@ -4534,6 +4843,9 @@ impl Host for ClaudeCodeHost {
                     .map_err(|_| DeliverError::TransportUnavailable);
             }
             Err(StartError::Failed(error)) => {
+                if let Some(why) = error.strip_prefix("host_policy_refused: ") {
+                    return self.refuse_delivery(&session, &request, why);
+                }
                 tracing::warn!(target: "claude_code", session = %session.reference, %error, "Claude Code couldn't be started for a delivery; it waits");
                 return Err(DeliverError::TransportUnavailable);
             }
@@ -4651,6 +4963,7 @@ impl Host for ClaudeCodeHost {
         &self,
         key: &str,
         session_ref: &str,
+        owner_session: &str,
         session: &SessionId,
         owner: &subc_protocol::Principal,
         _head: bool,
@@ -4659,7 +4972,8 @@ impl Host for ClaudeCodeHost {
             .matching(key, session)
             .ok_or("the session isn't hosted here")?;
         let owner = super::billing::owner_principal(owner)?;
-        self.billing.declare(found.id, session_ref, &owner)
+        self.billing
+            .declare(found.id, session_ref, &owner, owner_session)
     }
 
     /// Retire the session for good: its process stops, and its roots entry becomes done.

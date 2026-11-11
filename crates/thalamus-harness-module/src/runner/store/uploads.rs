@@ -227,7 +227,9 @@ impl Tx<'_> {
 }
 
 impl super::Store {
+    #[track_caller]
     pub(crate) fn lose_open_uploads(&self) -> Result<(), Error> {
+        let _timing = super::WriterTiming::at_open();
         self.db.with_conn_fenced(|tx| {
             tx.execute(
                 "DELETE FROM harness_runner_upload_chunk WHERE EXISTS(SELECT 1 FROM harness_runner_upload u

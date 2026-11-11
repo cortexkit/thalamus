@@ -15,17 +15,15 @@ export type Clean = (text: string) => string;
 export type PiHelpers = { toMessages: ToMessages };
 // How long a request's render waited on the module, and the view it rendered from.
 export type Timing = { wait_ms?: number; view_version?: number | null };
-// The window queue's wait for its entries to reach the module.
-export type Idle = { idle(): Promise<void> };
 // The parts of a session manager the renderer reads.
 export type EntryReader = Pick<SessionManager, "getLeafId" | "getEntry">;
 
 // A model request of a session whose plan names a compaction provider, rendered from
 // the provider's view (`cortexkit-role-compaction`, whose CONTRACT.md defines views and
-// render plans). Before each request the session's finished entries reach the module,
-// the module runs the session's compaction (Setup, a ride when the request wouldn't
-// fit) and answers the request's render plan, and the request is rendered from Pi's
-// journal under that plan. A request that can't be rendered is refused: Pi sends a
+// render plans). Before each request the module reads the entries Pi wrote to the
+// session's journal since its last read, runs the session's compaction (Setup, a ride
+// when the request wouldn't fit) and answers the request's render plan, and the request
+// is rendered from Pi's own entries under that plan. A request that can't be rendered is refused: Pi sends a
 // context hook's history unmodified when the hook fails, so nothing unreduced may go
 // out in its place.
 //
@@ -41,10 +39,9 @@ export type EntryReader = Pick<SessionManager, "getLeafId" | "getEntry">;
 // byte of it, but the request waits for the module: a run whose module went away mid-run
 // sends nothing to its model until the module is back (design "Plugins wait").
 
-// How long a request waits for its entries to reach the module and for the module's
-// answer. The module may first wait on its compaction provider's Setup answer (10 s) and
-// then on a ride's answer (15 s), each bounded by the module, and maps the session's
-// transcript; the step call gets whatever is left of this. A module test keeps this
+// How long a request waits for the module's answer. The module reads the session's
+// journal, may then wait on its compaction provider's Setup answer (10 s) and on a ride's
+// answer (15 s), each bounded by the module, and maps the session's transcript. A module test keeps this
 // above the module's own bounds. While the module is away its outage's own deadline
 // replaces this one (head/connect.ts `OUTAGE_MS`).
 export const STEP_DEADLINE_MS = 30_000;
@@ -366,7 +363,7 @@ export function contextOwners(messages: readonly AgentMessage[], items: readonly
   });
 }
 
-// `queue` is the window's shared queue; `connection` the session's module connection.
+// `connection` is the session's module connection.
 // `render(event, manager, timing, model)` answers a promise of the request's messages,
 // or of undefined when the request goes out as Pi built it. `model` is the id of the
 // model the request goes to, which tells the module whether the request can carry turn
@@ -374,7 +371,6 @@ export function contextOwners(messages: readonly AgentMessage[], items: readonly
 // is reported to it, so the run ends with its reason. `onTurnNotes(notes)` gets the
 // session's live turn notes from each answer, for the routing accessor's `turn_notes()`.
 export type StepOptions = {
-  queue: Idle;
   connection: Pick<HeadConnection, "step" | "stepRefused" | "stepRendered" | "available" | "inOutage">;
   helpers: PiHelpers;
   clean?: () => Promise<Clean>;
@@ -385,13 +381,11 @@ export type StepOptions = {
 // A model request's `context` event, as far as the renderer reads it.
 export type StepEvent = { messages?: AgentMessage[] } | undefined;
 
-export function createStep({ queue, connection, helpers, clean = libraryClean, now = Date.now,
+export function createStep({ connection, helpers, clean = libraryClean, now = Date.now,
   deadlineMs = STEP_DEADLINE_MS, onTurnNotes = () => {} }: StepOptions) {
-  // The window's entries reach the module before it is asked: it maps the session from
-  // Pi's journal, and the entries it records as the session's must be there first. That
-  // wait, and the wait for the module's answer, have the step's own bound while the
-  // module answers; while it is away (the queue can't send, the connection sends the
-  // request again), its outage's deadline applies instead.
+  // The wait for the module's answer has the step's own bound while the module answers;
+  // while it is away (the connection sends the request again), its outage's deadline
+  // applies instead.
   async function bounded<T>(promise: Promise<T>, limit: { at: number }): Promise<T> {
     for (;;) {
       try {
@@ -408,12 +402,9 @@ export function createStep({ queue, connection, helpers, clean = libraryClean, n
   async function step(event: StepEvent, manager: EntryReader, timing: Timing, model: string | undefined) {
     try {
       // Checked before anything else waits: while the module is away the request waits
-      // for it here, and fails `thalamus_unavailable` at the outage's deadline. Behind it,
-      // the queue's wait for the entries can't refuse the request on the step's own bound
-      // while the module is still expected back.
+      // for it here, and fails `thalamus_unavailable` at the outage's deadline.
       await connection.available();
       const limit = { at: now() + deadlineMs };
-      await bounded(queue.idle(), limit);
       const asked = now();
       const request: { at_ms: number; model?: string } = { at_ms: now() };
       if (typeof model === "string" && model) request.model = model;

@@ -104,6 +104,8 @@ impl EntryCodec for Pi {
                     .collect()
             }),
             run_facts: EntryFacts {
+                host_request_id: None,
+                host_message_id: None,
                 assistant,
                 errored,
                 // Pi's own reason, as written; `finish::normalize("pi-ai", …)` reads it.
@@ -114,11 +116,11 @@ impl EntryCodec for Pi {
                 model: message["model"].as_str().unwrap_or_default().to_owned(),
                 variant: None,
                 usage: step_usage(usage, message),
+                step_timing: None,
             },
             created: created.unwrap_or(0),
             // Pi writes an entry once, whole: a reply when its step has ended.
             finished_at: created.filter(|_| settled),
-            settled,
             turn: true,
         }
     }

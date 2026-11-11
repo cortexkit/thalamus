@@ -49,14 +49,15 @@ pub const PI_ROUTING: &str = "/pi/routing";
 /// The extension's report queue for a session: the step refusals and render reports it
 /// couldn't send, applied once each ([`crate::runner::outbox`]).
 pub const PI_OUTBOX: &str = "/pi/outbox";
+/// Pi wrote entries to the session's journal (a turn ended): the module reads them from
+/// the journal itself. The request carries no entry.
+pub const PI_WROTE: &str = "/pi/wrote";
 pub fn pi_route(path: &str) -> bool {
     matches!(
         path,
         PI_OPEN
             // The window's current state for a step that waits on a promised view.
             | OPEN
-            | BATCH
-            | CHUNK
             | WATCH
             | RIDE
             | EVENTS
@@ -75,6 +76,7 @@ pub fn pi_route(path: &str) -> bool {
             | PI_MARKER
             | PI_ROUTING
             | PI_OUTBOX
+            | PI_WROTE
     )
 }
 pub const BATCH: &str = "/bridge/v4/shim/batch";
@@ -325,6 +327,12 @@ pub struct Step {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct StepFacts {
     pub mid: String,
+    /// The host's request id for this reply, kept beside its model-visible body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_request_id: Option<String>,
+    /// The host's message id for this reply, not a substitute for the served `mid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_message_id: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub provider: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -342,6 +350,8 @@ pub struct StepFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_timing: Option<StepTiming>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub row_kind: Option<RowKind>,
@@ -356,6 +366,23 @@ pub enum RowKind {
     Normal,
     Synthetic,
     ApiError,
+}
+
+/// A model request's recorded timing, kept beside the message rather than in
+/// its model-visible body. A failed request can have an API-error row instead of an answer.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct StepTiming {
+    pub started_at_ms: u64,
+    pub finished_at_ms: u64,
+    pub ending: StepEnding,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepEnding {
+    Completed,
+    Failed,
+    Interrupted,
 }
 
 /// Row facts for one call: starts accompany the call, finishes accompany its result.
@@ -397,8 +424,6 @@ pub struct Batch {
     /// Ingest records its run ending in the same transaction as that confirmation.
     #[serde(default)]
     pub refusal: Option<Refusal>,
-    #[serde(default)]
-    pub resync: Option<Value>,
 }
 
 /// Committed session settings returned when a plugin opens the connection.
@@ -554,17 +579,6 @@ impl Transport {
     ) -> Result<(), &'static str> {
         self.ingest()?
             .record_call_dispatch(session, key, module, pin)
-    }
-    /// The message a complete upload of `session` holds, which a batch names by
-    /// `upload_id` in place of the message; `None` for any other upload or one that
-    /// can't be read.
-    pub(crate) fn uploaded_message(&self, session: &str, id: &str) -> Option<Value> {
-        let mut uploads = self.uploads.lock().ok()?;
-        let upload = uploads
-            .get_mut(id)
-            .filter(|upload| upload.session == session && upload.complete)?;
-        upload.file.seek(SeekFrom::Start(0)).ok()?;
-        serde_json::from_reader(std::io::BufReader::new(&mut upload.file)).ok()
     }
     fn chunk(&self, session: &str, value: &Value, gate: &WaitGate) -> Result<(), &'static str> {
         let id = value["upload_id"]

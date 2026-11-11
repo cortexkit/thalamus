@@ -1,8 +1,8 @@
 //! The account a request is sent with, and the token read for it.
 //!
-//! Claude Code holds only a placeholder key; the gateway sends every request with a
-//! Claude subscription (an Anthropic OAuth login) read from the vault. Never an API key:
-//! a roster row that isn't a subscription is never offered, whichever way it was chosen.
+//! Claude Code holds only a placeholder key. Production reads only Claude subscriptions
+//! from the vault; the upstream source is the typed integration point for future company
+//! gateway records. Direct Anthropic API keys never qualify for this host.
 //!
 //! Routing picks the account, as it does for the other hosts' auth plugins: the gateway
 //! asks the module (`account_for`) for the run the request belongs to, and reports back
@@ -15,7 +15,7 @@
 //! answer, the request is refused: an account the gateway picked itself would bypass
 //! routing, which would never hear of it.
 
-use super::{GatewaySessions, Refusal};
+use super::{GatewaySessions, Refusal, Upstream};
 use crate::routing::{Admission, Choice, RateLimited, ResetSource};
 use cortexkit_claustrum_client::{
     CredentialErrorClass, CredentialResolver, CredentialResolverError, ListedCredential,
@@ -89,7 +89,37 @@ pub(super) struct Lease {
     pub account: Account,
     pub record_version: u64,
     pub token: Token,
+    pub upstream: Upstream,
     expires_at_ms: Option<i64>,
+}
+
+/// Supplies endpoint and authentication metadata for the credential routing chose.
+/// The production source accepts subscriptions only until the vault publishes gateway
+/// records; the secret still comes from the same scoped credential read.
+pub trait UpstreamSource: Send + Sync {
+    fn for_credential(&self, credential_id: &str) -> Result<Upstream, String>;
+}
+
+struct Subscriptions;
+
+impl UpstreamSource for Subscriptions {
+    fn for_credential(&self, _credential_id: &str) -> Result<Upstream, String> {
+        Ok(Upstream::Subscription)
+    }
+}
+
+/// A test build's endpoint metadata, keyed by credential id, never read from a vault.
+#[cfg(feature = "test-support")]
+pub struct TestUpstreams(pub HashMap<String, Upstream>);
+
+#[cfg(feature = "test-support")]
+impl UpstreamSource for TestUpstreams {
+    fn for_credential(&self, credential_id: &str) -> Result<Upstream, String> {
+        self.0
+            .get(credential_id)
+            .cloned()
+            .ok_or_else(|| "gateway_credential_not_in_test_source".into())
+    }
 }
 
 /// The subscriptions and tokens the gateway reads from the vault (Claustrum).
@@ -99,6 +129,7 @@ pub struct Vault {
     leases: Mutex<HashMap<String, (Instant, Lease)>>,
     /// The account each session last used when routing gave no choice.
     own: Mutex<HashMap<String, String>>,
+    upstreams: Arc<dyn UpstreamSource>,
 }
 
 impl Vault {
@@ -108,7 +139,16 @@ impl Vault {
             roster: Mutex::new(None),
             leases: Mutex::new(HashMap::new()),
             own: Mutex::new(HashMap::new()),
+            upstreams: Arc::new(Subscriptions),
         }
+    }
+
+    /// Install synthetic per-credential upstreams without enabling gateway vault reads
+    /// or declaring a new routing auth method in a shipped build.
+    #[cfg(feature = "test-support")]
+    pub fn with_test_upstreams(mut self, source: TestUpstreams) -> Self {
+        self.upstreams = Arc::new(source);
+        self
     }
 
     /// The vault reached through the daemon whose connection file is `connection_file`,
@@ -205,6 +245,10 @@ impl Vault {
             account: account.clone(),
             record_version,
             token: Token(token.into()),
+            upstream: self
+                .upstreams
+                .for_credential(&account.credential_id)
+                .map_err(|why| Refusal::credential(&why))?,
             expires_at_ms: read.expires_at_ms,
         };
         self.leases
@@ -493,6 +537,39 @@ pub(super) fn rate_limited(account: &Account, headers: &HeaderMap, now: SystemTi
         resets_at,
         headers: kept,
     }
+}
+
+/// Gateway limits use the retry time the gateway gives, including an HTTP-date.
+/// Subscription quota classification is left unchanged.
+pub(super) fn gateway_rate_limited(
+    account: &Account,
+    headers: &HeaderMap,
+    now: SystemTime,
+) -> RateLimited {
+    let mut limit = rate_limited(account, headers, now);
+    if limit.resets_at.is_none() {
+        limit.resets_at = gateway_retry_wait_secs(429, headers, now).map(|seconds| {
+            (
+                millis(now).saturating_add((seconds * 1000.0) as u64),
+                ResetSource::RetryAfter,
+            )
+        });
+    }
+    limit
+}
+
+pub(super) fn gateway_retry_wait_secs(
+    status: u16,
+    headers: &HeaderMap,
+    now: SystemTime,
+) -> Option<f64> {
+    retry_wait_secs(status, headers, now).or_else(|| {
+        let date = headers.get("retry-after")?.to_str().ok()?;
+        let date = jiff::civil::DateTime::strptime("%a, %d %b %Y %H:%M:%S GMT", date).ok()?;
+        let timestamp = date.to_zoned(jiff::tz::TimeZone::UTC).ok()?.timestamp();
+        let at = u64::try_from(timestamp.as_millisecond()).ok()?;
+        Some(at.saturating_sub(millis(now)) as f64 / 1000.0)
+    })
 }
 
 /// How long the provider asked to wait before the next try, in seconds: its

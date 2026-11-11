@@ -46,7 +46,12 @@ impl Rig {
     fn declare(&self) {
         self.host
             .billing()
-            .declare(self.claude_session(), &self.reference(), "prefrontal-core")
+            .declare(
+                self.claude_session(),
+                &self.reference(),
+                "prefrontal-core",
+                &self.binding.identity.session,
+            )
             .unwrap();
     }
 

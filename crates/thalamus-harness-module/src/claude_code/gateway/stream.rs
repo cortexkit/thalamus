@@ -82,6 +82,8 @@ impl Usage {
 /// How one model response ended, as the session sees it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResponseOutcome {
+    /// A stream's provider message id, even when the response was stopped partway.
+    pub message_id: Option<String>,
     /// The provider's HTTP status.
     pub status: u16,
     pub usage: Usage,
@@ -443,6 +445,7 @@ impl<B> Tee<B> {
 
     fn finish(&mut self) {
         if let Some(finish) = self.finish.take() {
+            self.outcome.message_id.clone_from(&self.message_id);
             if let Some(message) = self.message_id.clone() {
                 self.tell(LiveFrame::Ended {
                     message,
@@ -629,6 +632,7 @@ mod tests {
             expected_stream().as_bytes()[..cut + "mcp__thalamus__".len()]
         );
         assert!(!outcome.complete);
+        assert_eq!(outcome.message_id.as_deref(), Some("msg_1"));
     }
 
     #[tokio::test]

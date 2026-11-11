@@ -8,6 +8,8 @@ use hyper::{body::Incoming, Request, Response, StatusCode};
 use rand::RngCore;
 use std::path::{Path, PathBuf};
 
+mod intake;
+
 pub(crate) const PROTOCOL_VERSION: u64 = 4;
 
 pub(crate) fn plugin_protocol() -> String {
@@ -26,6 +28,9 @@ pub(crate) const SUPPORTED_PI_VERSIONS: &[&str] = &["1.5.0"];
 /// pi-extension/thalamus/head/bootstrap.ts), so an extension and a module that split
 /// the work differently never run one head together.
 pub(crate) const RUN_CONTROL: &str = "rpc";
+/// How long after Pi's run state changed the module reads the session's journal for a
+/// turn-end call the extension didn't get through ([`Endpoint::take_in`]).
+const SETTLED_READ_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub trait Liveness: Send + Sync {
     fn attached(&self, session: &str);
@@ -96,6 +101,10 @@ pub struct Endpoint {
     liveness: Arc<dyn Liveness>,
     /// Set by [`Endpoint::close`] when the module stops: every route is refused from then on.
     closed: std::sync::atomic::AtomicBool,
+    /// Each attached session's place in its Pi's journal ([`intake`]).
+    intake: intake::Intake,
+    /// This endpoint, for the reads of a journal that run on their own task.
+    this: std::sync::Weak<Self>,
 }
 impl Endpoint {
     pub fn new(
@@ -110,36 +119,50 @@ impl Endpoint {
         // A change of Pi's run state makes the runner look again, as a stored entry does:
         // runs start, end and are cancelled from what it sees.
         let weak = Arc::downgrade(&runner);
-        let weak_host = Arc::downgrade(&host);
-        host.set_state_listener(Arc::new(move |reference: &str| {
-            let (Some(runner), Some(host)) = (weak.upgrade(), weak_host.upgrade()) else {
-                return;
-            };
-            let reference = reference.to_owned();
-            tokio::spawn(async move {
-                if let Err(error) = runner.recover_pi_handoffs(&host, &reference).await {
-                    tracing::warn!(target: "pi_head", session = %reference, %error,
-                        "the adopted Pi's handoffs are still awaiting journal evidence");
-                }
-                runner.host_reported(&reference).await;
-            });
-        }));
         let tools = crate::head_tools::HeadTools::new(
             runner.clone(),
             transport.clone(),
             host.ledger(),
             Some(host.clone() as Arc<dyn crate::runner::host::Host>),
         );
-        Arc::new(Self {
-            runner,
-            host,
-            source,
-            transport,
-            boot: secret(),
-            sessions: Mutex::new(BTreeMap::new()),
-            tools,
-            liveness,
-            closed: std::sync::atomic::AtomicBool::new(false),
+        Arc::new_cyclic(|this: &std::sync::Weak<Self>| {
+            let endpoint = this.clone();
+            let weak_host = Arc::downgrade(&host);
+            host.set_state_listener(Arc::new(move |reference: &str| {
+                let (Some(runner), Some(host)) = (weak.upgrade(), weak_host.upgrade()) else {
+                    return;
+                };
+                let endpoint = endpoint.upgrade();
+                let reference = reference.to_owned();
+                tokio::spawn(async move {
+                    if let Err(error) = runner.recover_pi_handoffs(&host, &reference).await {
+                        tracing::warn!(target: "pi_head", session = %reference, %error,
+                            "the adopted Pi's handoffs are still awaiting journal evidence");
+                    }
+                    runner.host_reported(&reference).await;
+                    // Pi wrote entries before its run state changed (a run's prompt
+                    // before it started, its last reply before it settled). The
+                    // extension says so itself at each turn's end, after the turn's live
+                    // text went out; this read is for a call of its that was lost.
+                    if let Some(endpoint) = endpoint {
+                        tokio::time::sleep(SETTLED_READ_AFTER).await;
+                        let _ = endpoint.take_in(&reference, false).await;
+                    }
+                });
+            }));
+            Self {
+                runner,
+                host,
+                source,
+                transport,
+                boot: secret(),
+                sessions: Mutex::new(BTreeMap::new()),
+                tools,
+                liveness,
+                closed: std::sync::atomic::AtomicBool::new(false),
+                intake: intake::Intake::default(),
+                this: this.clone(),
+            }
         })
     }
 
@@ -150,6 +173,20 @@ impl Endpoint {
     /// already inside the endpoint finishes as it would have.
     pub fn close(&self) {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Take in the session's journal on a task of its own ([`Self::take_in`]): after an
+    /// attach, so a module that was down catches up without holding the attach, which Pi
+    /// waits on.
+    fn take_in_later(&self, reference: &str) {
+        let Some(this) = self.this.upgrade() else {
+            return;
+        };
+        let reference = reference.to_owned();
+        tokio::spawn(async move {
+            // A failure is logged where it happens; the next read tries again.
+            let _ = this.take_in(&reference, false).await;
+        });
     }
 
     /// The extension's report on installing an offered plan change. A verified install
@@ -484,54 +521,23 @@ impl Endpoint {
             // Pi is writing a compaction marker: its text and checkpoint, when the runner
             // asked for one; otherwise an empty answer, and the extension writes none.
             shim_v4::PI_MARKER => {
+                // The marker's cut is checked against the entries the runner holds, so
+                // what Pi wrote this turn is taken in first.
+                self.take_in(reference, false).await?;
                 return Ok(self
                     .runner
                     .compaction_marker(reference)
                     .map_err(|_| "shim_unavailable")?
-                    .unwrap_or_else(|| json!({})))
+                    .unwrap_or_else(|| json!({})));
             }
             shim_v4::WATCH => {}
-            // Pi's run state comes from Pi's own RPC events, but a stored entry can start
-            // or end a run too, so each batch of stored entries makes the runner look
-            // again: a prompt's entry starts its run, a final answer's entry ends it.
-            shim_v4::BATCH => {
-                self.runner
-                    .recover_pi_handoffs(&self.host, reference)
-                    .await
-                    .map_err(|error| {
-                        tracing::warn!(target: "pi_head", session = %reference, %error,
-                            "the adopted Pi's handoffs could not be reconciled before intake");
-                        "recovering"
-                    })?;
-                // The user messages the batch brings that the runner doesn't hold yet are
-                // the deliveries Pi stored since, which land under their entries' ids.
-                // Pi wrote every entry to its journal before the extension could hand it
-                // over, so a delivery among them lands before the runner stores them, and
-                // the runner attributes its entry to the delivery's run at once.
-                let fresh = self.fresh_user_entries(reference, &value);
-                let landed = self.land(reference, session, &fresh)?;
-                // Step confirmations can change what a notice reports without storing
-                // an entry; resyncs and refusals can do the same.
-                let reports_state = value["steps"]
-                    .as_array()
-                    .is_some_and(|steps| !steps.is_empty())
-                    || ["resync", "refusal"]
-                        .iter()
-                        .any(|key| value.get(key).is_some_and(|value| !value.is_null()));
-                let stored = self.transport.request(reference, path, value).await?;
-                self.stored_by_pi(reference, landed).await;
-                // The provider hears of stored entries; the runner also checks whether
-                // Pi must write a marker for history omitted by the applied view. Empty
-                // bookkeeping batches carry neither entries nor new conditions and owe
-                // no notice.
-                if reports_state
-                    || stored["assigned"]
-                        .as_array()
-                        .is_some_and(|assigned| !assigned.is_empty())
-                {
-                    self.runner.compaction_wrote(reference);
-                }
-                return Ok(stored);
+            // A turn ended: Pi wrote its entries to the journal, and the module reads them
+            // there ([`intake`]). Pi's run state comes from Pi's own RPC events, but a
+            // stored entry can start or end a run too: a prompt's entry starts its run, a
+            // final answer's entry ends it.
+            shim_v4::PI_WROTE => {
+                self.take_in(reference, false).await?;
+                return Ok(json!({}));
             }
             _ => return self.transport.request(reference, path, value).await,
         }
@@ -579,9 +585,19 @@ impl Endpoint {
         value: &Value,
     ) -> Result<Value, &'static str> {
         // Each phase of the answer is timed and logged once, however it returns, under
-        // Pi's own session id as the render line is. Pi hands its new entries over
-        // before it asks, so there is no bring-in phase here.
+        // Pi's own session id as the render line is.
         let mut phases = crate::logging::StepPhases::new(session, true);
+        // Pi wrote the request's entries to its journal before it asked: they are taken
+        // in first, so the request renders from a history that holds them. A journal
+        // that can't be taken in refuses the request, which never goes out without it.
+        // While an adopted Pi's handoffs are still being settled the request waits instead
+        // (`503 recovering`), as every other request of that Pi does.
+        match self.take_in(reference, true).await {
+            Ok(()) => {}
+            Err(crate::pi_head::RECOVERING) => return Err(crate::pi_head::RECOVERING),
+            Err(reason) => return Ok(json!({"refused": reason})),
+        }
+        phases.mark("journal");
         // A landing that can't be recorded refuses the request, which never goes out
         // without it. Sends going out as turn notes land here too, on a model the auth
         // plugin said takes them.
@@ -592,7 +608,9 @@ impl Endpoint {
             return Ok(json!({"refused": "tool_result_unrecorded"}));
         }
         phases.mark("rides");
-        let mut answer = match self.compaction_step(reference, value).await? {
+        let planned = self.compaction_step(reference, value).await;
+        phases.provider(self.runner.take_step_waits(reference));
+        let mut answer = match planned? {
             Ok(answer) => answer,
             Err(refused) => return Ok(refused),
         };
@@ -749,33 +767,6 @@ impl Endpoint {
         }
     }
 
-    /// The user-message entries in a batch the extension hands over that the runner
-    /// doesn't hold yet, in the batch's order. A message too large for one request comes
-    /// as an upload the batch names, read from there. A batch sent again, or one that
-    /// resends the whole path, carries entries the runner already holds; none of those is
-    /// a delivery landing now. An entry the store can't be asked about counts as held, so
-    /// nothing lands on a guess; its delivery lands when a later batch brings it.
-    pub(crate) fn fresh_user_entries(&self, reference: &str, batch: &Value) -> Vec<Value> {
-        batch["messages"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|envelope| {
-                envelope["mid"].as_str().is_some_and(|mid| {
-                    self.runner
-                        .holds_message(reference, mid)
-                        .is_ok_and(|held| !held)
-                })
-            })
-            .filter_map(|envelope| match envelope["upload_id"].as_str() {
-                // The transport keeps uploads under the runner's session reference.
-                Some(upload) => self.transport.uploaded_message(reference, upload),
-                None => Some(envelope["message"].clone()),
-            })
-            .filter(|entry| entry["type"] == "message" && entry["message"]["role"] == "user")
-            .collect()
-    }
-
     /// An attach is taken only from a Pi the module started and controls over RPC: it
     /// names the launch token that Pi was given, on the session file it was started on,
     /// compared by the token's hash. Every refusal of such an attach is passed to the Pi's
@@ -886,6 +877,10 @@ impl Endpoint {
         reply["store_epoch"] = json!(self.runner.store_epoch_token());
         self.runner.declare_outbox(&reference, outbox);
         self.liveness.attached(&request.session_id);
+        // This Pi's journal is read from the line's newest entries on, whatever a reader
+        // for an earlier attach had reached.
+        self.intake.forget(&reference);
+        self.take_in_later(&reference);
         Ok(reply)
     }
 

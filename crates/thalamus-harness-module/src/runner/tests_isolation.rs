@@ -1,0 +1,418 @@
+use super::*;
+use crate::logging::tests::Lines;
+use std::collections::HashMap;
+use std::time::Duration;
+
+struct MemoryReader(Vec<Value>);
+
+impl store::harness_content::HarnessContent for MemoryReader {
+    fn profile(&self) -> &'static str {
+        crate::compaction::OPENCODE2_SERIALIZER_PROFILE
+    }
+    fn messages(&self, mids: &[&str]) -> Result<HashMap<String, Value>, String> {
+        Ok(self
+            .0
+            .iter()
+            .filter(|row| mids.contains(&row["id"].as_str().unwrap()))
+            .map(|row| (row["id"].as_str().unwrap().to_owned(), row.clone()))
+            .collect())
+    }
+    fn transcript(&self) -> Result<Vec<Value>, String> {
+        Ok(self.0.clone())
+    }
+}
+
+#[test]
+fn long_writer_calls_report_the_call_site_but_fast_writes_do_not() {
+    let rig = stand_in::fixture();
+    let (lines, _guard) = Lines::of(&["long writer call"]);
+    rig.runner
+        .store
+        .write("slow", |_| {
+            std::thread::sleep(Duration::from_millis(300));
+            Ok(())
+        })
+        .unwrap();
+    let logged = lines.taken();
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0].target, "store");
+    assert_eq!(logged[0].fields["session"], "slow");
+    assert!(logged[0].fields["caller"].starts_with(&format!("{}:", file!())));
+    assert!(logged[0].fields["held_ms"].parse::<u64>().unwrap() >= 300);
+    rig.runner
+        .store
+        .write("fast", |_| {
+            std::thread::sleep(Duration::from_millis(1));
+            Ok(())
+        })
+        .unwrap();
+    assert!(lines.taken().is_empty());
+}
+
+#[tokio::test]
+async fn whole_transcript_reads_report_each_explicit_reason() {
+    use super::compaction::WholeTranscriptReason::*;
+    let rig = stand_in::fixture();
+    let owner = stand_in::owner();
+    rig.call(&owner, "session.send", tests::send("hello", "first"))
+        .await
+        .unwrap();
+    let reference = owner.session_ref().unwrap();
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    rig.runner.store.install_test_reader(
+        &reference,
+        Arc::new(MemoryReader(
+            rig.host.session(|session| session.rows.clone()),
+        )),
+    );
+    let (lines, _guard) = Lines::of(&["whole transcript read"]);
+    for (reason, expected) in [
+        (NoWindow, "no window base and no cut"),
+        (
+            CutNotOnPath,
+            "the window's base or cut is no longer in the host's history or the runner's index",
+        ),
+        (
+            ViewOutsideWindow,
+            "a view names a message outside the window",
+        ),
+        (
+            StaleWindow,
+            "the step found the window no longer the session's history",
+        ),
+        (ProviderRead, "a provider read the window can't answer"),
+        (
+            MovedFirstView,
+            "a moved session's first view reaches outside its window",
+        ),
+    ] {
+        let (rows, _, _) = rig
+            .runner
+            .whole_transcript_for(&reference, &session, reason)
+            .await
+            .unwrap();
+        assert!(!rows.is_empty());
+        let logged = lines.taken();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        let fields = &logged[0].fields;
+        assert_eq!(logged[0].target, "compaction");
+        assert_eq!(fields["reason"], expected);
+        assert_eq!(fields["session"], reference);
+        assert_eq!(fields["messages"], rows.len().to_string());
+        assert!(fields["elapsed_ms"].parse::<u64>().is_ok());
+    }
+}
+
+struct BlockingReader {
+    memory: MemoryReader,
+    entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    holds: Mutex<Vec<store::HeldReads>>,
+    batches: Mutex<Vec<Vec<String>>>,
+}
+
+impl store::harness_content::HarnessContent for BlockingReader {
+    fn profile(&self) -> &'static str {
+        self.memory.profile()
+    }
+    fn messages(&self, mids: &[&str]) -> Result<HashMap<String, Value>, String> {
+        let before = store::held_body_reads();
+        store::count_held_body_read();
+        self.holds
+            .lock()
+            .unwrap()
+            .push(store::held_body_reads() - before);
+        self.batches
+            .lock()
+            .unwrap()
+            .push(mids.iter().map(|mid| (*mid).to_owned()).collect());
+        if let Some(entered) = self.entered.lock().unwrap().take() {
+            let _ = entered.send(());
+        }
+        if let Some(release) = self.release.lock().unwrap().take() {
+            release
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|error| error.to_string())?;
+        }
+        self.memory.messages(mids)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Maintenance {
+    Bodies,
+    Arguments,
+    Replies,
+}
+
+async fn maintenance_isolated(pass: Maintenance, race: bool) {
+    use store::entries::{EntryInput, SourceCheckpoint};
+    let rig = stand_in::fixture();
+    let owner = stand_in::owner();
+    rig.call(&owner, "session.send", tests::send("hello", "first"))
+        .await
+        .unwrap();
+    let reference = owner.session_ref().unwrap();
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    let codec = store::entry_codec::for_session(&session).unwrap();
+    let row = json!({"id":"maintenance", "type":"assistant", "time":{"created":1,"completed":2},
+        "content":[{"type":"text","text":"\u{a7}35\u{a7} ok"},
+            {"type":"tool","id":"call-1","name":"read","state":{"status":"completed","input":{"path":"a"}}},
+            {"type":"tool","id":"call-2","name":"read","state":{"status":"completed","input":{"path":"b"}}}]});
+    let raw = row.to_string();
+    let digest = store::harness_content::entry_digest(&row);
+    rig.runner
+        .store
+        .write(&reference, |tx| {
+            tx.append_entries_as(
+                crate::compaction::OPENCODE2_SERIALIZER_PROFILE,
+                &session.lineage,
+                &[EntryInput {
+                    mid: "maintenance",
+                    raw: &raw,
+                    written_at: 2,
+                    role: "assistant",
+                    parent_mid: None,
+                    origin: "host",
+                    host_semantic_digest: &digest,
+                    entry_digest: &digest,
+                    run_id: None,
+                    delivered_as: None,
+                    anchor_mid: None,
+                    tag_rendered: false,
+                }],
+                SourceCheckpoint::default(),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    rig.store.with_conn(|c| {
+        if !matches!(pass, Maintenance::Bodies) {
+            c.execute("UPDATE harness_runner_entry SET raw=NULL WHERE session_ref=?1", [&reference])?;
+        }
+        if matches!(pass, Maintenance::Arguments) {
+            for (slot, path) in [(0, "a"), (1, "b")] {
+                let record = json!({"args":{"path":path}}).to_string();
+                c.execute("INSERT INTO harness_runner_call(session_ref,run_id,slot,native_mid,position,tool_call_id,outcome,record)
+                    VALUES (?1,'run',?2,'maintenance',?2,?3,'succeeded',?4)",
+                    rusqlite::params![reference, slot, format!("call-{slot}"), record])?;
+            }
+        }
+        Ok(())
+    }).unwrap();
+    let mut rows = rig.host.session(|session| session.rows.clone());
+    rows.push(row.clone());
+    let (entered, reading) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let reader = Arc::new(BlockingReader {
+        memory: MemoryReader(rows),
+        entered: Mutex::new(Some(entered)),
+        release: Mutex::new(Some(released)),
+        holds: Mutex::default(),
+        batches: Mutex::default(),
+    });
+    rig.runner
+        .store
+        .install_test_reader(&reference, reader.clone());
+    let store = rig.runner.store.clone();
+    let key = reference.clone();
+    let work = tokio::spawn(async move {
+        match pass {
+            Maintenance::Bodies => store.release_held_later(&key, codec, None, 256).await,
+            Maintenance::Arguments => store.release_call_args_later(&key, codec, None, 256).await,
+            Maintenance::Replies => store.reseal_replies_later(&key, codec, None, 64).await,
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), reading)
+        .await
+        .unwrap()
+        .unwrap();
+    let store = rig.runner.store.clone();
+    let mut write = tokio::task::spawn_blocking(move || store.write("another-session", |_| Ok(())));
+    let prompt = tokio::time::timeout(Duration::from_millis(500), &mut write).await;
+    if race && prompt.is_ok() {
+        rig.store.with_conn(|c| c.execute(
+            "UPDATE harness_runner_entry SET entry_digest='changed' WHERE session_ref=?1 AND mid='maintenance'",
+            [&reference])).unwrap();
+    }
+    release.send(()).unwrap();
+    if prompt.is_err() {
+        write.await.unwrap().unwrap();
+    }
+    let batch = work.await.unwrap().unwrap();
+    assert!(
+        prompt.is_ok(),
+        "another session's write waited for the host body read"
+    );
+    assert_eq!(batch.changed, race);
+    if !race {
+        assert!(batch.released > 0, "{batch:?}");
+    }
+    let holds = reader.holds.lock().unwrap();
+    assert_eq!(holds.len(), 1);
+    assert_eq!(
+        holds[0],
+        store::HeldReads {
+            writer: 0,
+            pool: 0,
+            free: 1
+        }
+    );
+    assert_eq!(reader.batches.lock().unwrap().len(), 1);
+    if race {
+        let digest: String = rig.store.with_read(|c| c.query_row(
+            "SELECT entry_digest FROM harness_runner_entry WHERE session_ref=?1 AND mid='maintenance'",
+            [&reference], |row| row.get(0))).unwrap();
+        assert_eq!(digest, "changed");
+        return;
+    }
+    if matches!(pass, Maintenance::Arguments) {
+        assert_eq!(batch.released, 2);
+        assert_eq!(reader.batches.lock().unwrap()[0], ["maintenance"]);
+    }
+    if matches!(pass, Maintenance::Replies) {
+        let expected = store::harness_content::entry_digest(
+            &store::harness_content::served_message(
+                crate::compaction::OPENCODE2_SERIALIZER_PROFILE,
+                true,
+                &row,
+            )
+            .unwrap(),
+        );
+        let actual: String = rig.store.with_read(|c| c.query_row(
+            "SELECT entry_digest FROM harness_runner_entry WHERE session_ref=?1 AND mid='maintenance'",
+            [&reference], |row| row.get(0))).unwrap();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[tokio::test]
+async fn maintenance_held_bodies_leave_the_writer_free() {
+    maintenance_isolated(Maintenance::Bodies, false).await;
+}
+
+#[tokio::test]
+async fn maintenance_call_arguments_leave_the_writer_free() {
+    maintenance_isolated(Maintenance::Arguments, false).await;
+}
+
+#[tokio::test]
+async fn maintenance_reply_resealing_leaves_the_writer_free() {
+    maintenance_isolated(Maintenance::Replies, false).await;
+}
+
+#[tokio::test]
+async fn maintenance_held_body_changed_during_host_read_is_flagged_and_kept() {
+    maintenance_isolated(Maintenance::Bodies, true).await;
+}
+#[tokio::test]
+async fn maintenance_call_message_changed_during_host_read_is_flagged_and_kept() {
+    maintenance_isolated(Maintenance::Arguments, true).await;
+}
+#[tokio::test]
+async fn maintenance_reply_changed_during_host_read_is_flagged_and_kept() {
+    maintenance_isolated(Maintenance::Replies, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn periodic_sweep_skips_a_busy_session_and_expires_the_next_one() {
+    let rig = stand_in::fixture();
+    let owner = stand_in::owner();
+    rig.call(&owner, "session.send", tests::send("hello", "first"))
+        .await
+        .unwrap();
+    rig.runner.recover().await.unwrap();
+    let a = owner.session_ref().unwrap();
+    let b = format!("{a}-later");
+    let mut session = rig.runner.session(&a).unwrap().unwrap();
+    session.lineage = "later-line".into();
+    session.retention = Some(0);
+    rig.runner
+        .store
+        .write(&b, |tx| tx.put_session(&session, 1))
+        .unwrap();
+    let guard = rig.runner.lock(&a).await;
+    let (lines, _logs) =
+        Lines::of(&["periodic sweeps have skipped this busy session for over 30 seconds"]);
+    tokio::time::timeout(Duration::from_millis(500), rig.runner.sweep())
+        .await
+        .expect("one busy session must not hold up the periodic pass");
+    assert!(rig
+        .runner
+        .session(&b)
+        .unwrap()
+        .unwrap()
+        .expired_at
+        .is_some());
+    assert_eq!(rig.runner.sweep_skips.lock().unwrap()[&a].passes, 1);
+    assert!(lines.taken().is_empty());
+    tokio::time::advance(Duration::from_secs(31)).await;
+    rig.runner.sweep().await;
+    let logged = lines.taken();
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0].fields["session"], a);
+    assert_eq!(logged[0].fields["skipped"], "2");
+    rig.runner.sweep().await;
+    assert!(
+        lines.taken().is_empty(),
+        "warn once per continuous busy spell"
+    );
+    drop(guard);
+    rig.runner.sweep().await;
+    assert!(!rig.runner.sweep_skips.lock().unwrap().contains_key(&a));
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_sealing_still_waits_for_busy_session_locks() {
+    let rig = stand_in::fixture();
+    let owner = stand_in::owner();
+    let sent = rig
+        .call(&owner, "session.send", tests::send("hello", "first"))
+        .await
+        .unwrap();
+    let key = owner.session_ref().unwrap();
+    rig.observe(&key).await;
+    let before: RunRecord = rig
+        .runner
+        .store
+        .read(&key, |tx| tx.run(sent["run_id"].as_str().unwrap()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.state, "active");
+    let guard = rig.runner.lock(&key).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), rig.runner.shutdown())
+            .await
+            .is_err()
+    );
+    drop(guard);
+    rig.runner.shutdown().await.unwrap();
+    let run: RunRecord = rig
+        .runner
+        .store
+        .read(&key, |tx| tx.run(sent["run_id"].as_str().unwrap()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.reason.as_deref(), Some("runner_shutdown"));
+}
+
+#[test]
+fn window_landings_uses_both_send_index_terms() {
+    let rig = stand_in::fixture();
+    let plan: Vec<String> = rig
+        .store
+        .with_read(|conn| {
+            conn.prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                store::records::WINDOW_LANDINGS
+            ))?
+            .query_map(["session", "lineage"], |row| row.get(3))?
+            .collect()
+        })
+        .unwrap();
+    assert!(
+        plan.iter().any(|detail| detail
+            .contains("USING INDEX harness_runner_landing_mid (session_ref=? AND <expr>=?)")),
+        "{plan:#?}"
+    );
+}

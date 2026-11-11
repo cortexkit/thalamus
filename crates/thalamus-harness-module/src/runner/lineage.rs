@@ -1,16 +1,10 @@
-//! Exceptional window replacement uses only the array supplied by the plugin.
+//! A session's history lines and their ids. When a host removes or replaces its newest
+//! messages, the runner keeps the entries before them by cutting the current line in
+//! place, or by copying those entries to a new line when the cut cannot be made.
 use super::*;
-use crate::bridge::shim_v4::{Assigned, Batch, BatchAck};
-use store::entries::EntryError;
+use crate::bridge::shim_v4::{Batch, BatchAck};
 
 use super::window::unreadable;
-
-pub(super) struct ResyncWindow {
-    id: String,
-    lineage: String,
-    messages: Vec<Value>,
-    touched: std::time::Instant,
-}
 
 /// A session's history line id for its `generation`th line. A line is the runner's own
 /// key for the stored entries of one history version; ids never repeat for a session.
@@ -19,403 +13,6 @@ pub(super) fn lineage_id(session_ref: &str, generation: u64) -> String {
     let digest = Sha256::digest(format!("{session_ref}:lineage:{generation}"));
     let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
     format!("lin_g{generation}_{hex}")
-}
-
-/// The id `codec`, the entry codec of the session's host, reads from `row`, the row at
-/// `position` among the rows a resync stores (counted from 0). The codec is what knows where each host's
-/// rows keep their id, as it is for every batch the runner takes in.
-fn resync_row_mid<'a>(
-    codec: &dyn store::entry_codec::EntryCodec,
-    row: &'a Value,
-    position: usize,
-) -> Result<&'a str, EntryError> {
-    codec
-        .decode(row)
-        .mid
-        .filter(|mid| !mid.is_empty())
-        .ok_or(EntryError::IdUnreadable {
-            position,
-            reason: if codec.ids_from_index() {
-                "this host's rows name no id of their own, so a resync can't carry them"
-            } else {
-                "the host's entry codec reads no id from it"
-            },
-        })
-}
-
-impl Runner {
-    pub(super) async fn resync_window(
-        &self,
-        session_ref: &str,
-        mut session: SessionRecord,
-        batch: &Batch,
-        guard: &mut Option<super::session_lock::SessionGuard>,
-    ) -> Result<BatchAck, &'static str> {
-        let report = batch.resync.as_ref().ok_or("resync_missing")?;
-        let staged = report.get("messages").is_none();
-        let incoming;
-        // A resync describes the host's current state: Pi's extension walks the journal
-        // itself and stages every entry with the report, since no one else reads Pi's
-        // file.
-        let values = if let Some(values) = report["messages"].as_array() {
-            values
-        } else {
-            let id = report["id"]
-                .as_str()
-                .filter(|id| uuid::Uuid::parse_str(id).is_ok())
-                .ok_or("invalid_resync")?;
-            let offset = report["offset"]
-                .as_u64()
-                .and_then(|offset| usize::try_from(offset).ok())
-                .ok_or("invalid_resync")?;
-            let mut windows = self.resync_windows.lock().map_err(unreadable!())?;
-            windows
-                .retain(|_, window| window.touched.elapsed() < std::time::Duration::from_secs(60));
-            if windows
-                .get(session_ref)
-                .is_none_or(|window| window.id != id)
-            {
-                if offset != 0 {
-                    return Err("resync_restart");
-                }
-                if windows.len() >= 128 && !windows.contains_key(session_ref) {
-                    return Err("resync_capacity");
-                }
-                windows.insert(
-                    session_ref.into(),
-                    ResyncWindow {
-                        id: id.into(),
-                        lineage: session.lineage.clone(),
-                        messages: Vec::new(),
-                        touched: std::time::Instant::now(),
-                    },
-                );
-            }
-            let window = windows.get_mut(session_ref).ok_or("resync_restart")?;
-            if window.lineage != session.lineage || offset > window.messages.len() {
-                return Err("resync_restart");
-            }
-            for (position, message) in batch.messages.iter().enumerate() {
-                let at = offset + position;
-                if let Some(prior) = window.messages.get(at) {
-                    if prior != &message.message {
-                        return Err("resync_conflict");
-                    }
-                } else {
-                    window.messages.push(message.message.clone());
-                }
-            }
-            window.touched = std::time::Instant::now();
-            if report["final"] != true {
-                return Ok(BatchAck {
-                    staged: true,
-                    ..Default::default()
-                });
-            }
-            let window = windows.remove(session_ref).ok_or("resync_restart")?;
-            incoming = window.messages;
-            &incoming
-        };
-        let codec = store::entry_codec::for_session(&session).map_err(unreadable!())?;
-        // A row the runner can't use is refused, with the row and the reason in the module
-        // log. The host sent that row, so sending it again fails the same way.
-        let refuse = |error: EntryError| {
-            tracing::warn!(target: "runner", %error, "a resync carried a row the runner can't use");
-            "invalid_message"
-        };
-        // A resync carries only the entries the host counts (Pi's extension sends its
-        // message, extension-message and branch-summary entries, never a compaction entry),
-        // so it carries no compaction cut the host wrote itself: the replacement line has
-        // none and starts at 1.
-        // The host's own bytes, kept as they are: entries are stored and checked by them.
-        // The line ends before the first reply the host is still writing, as the codec
-        // reads it: that reply and what follows are stored once a later batch has it
-        // finished.
-        let raws: Vec<String> = values
-            .iter()
-            .take_while(|row| codec.decode(row).settled)
-            .map(Value::to_string)
-            .collect();
-        // The line always starts at ordinal 1: a resync is the session's whole history.
-        // Numbering it from a later ordinal, say after the host deleted earlier messages
-        // from its own store, would leave a line whose start is missing.
-        let first_ordinal = 1;
-        // The id of each row the resync stores, position for position with `raws`.
-        let mids: Vec<String> = raws
-            .iter()
-            .enumerate()
-            .map(|(position, raw)| {
-                let row: Value = serde_json::from_str(raw).expect("batch JSON");
-                resync_row_mid(codec, &row, position)
-                    .map(str::to_owned)
-                    .map_err(refuse)
-            })
-            .collect::<Result<_, _>>()?;
-        if let Some(first) = mids.first() {
-            let assigned = self
-                .store
-                .snapshot(session_ref, |tx| tx.message_assignment(first))
-                .map_err(unreadable!())?;
-            if assigned.is_some_and(|assigned| assigned.ordinal != first_ordinal) {
-                return Err("native_window_incomplete");
-            }
-        }
-        let old_lineage = session.lineage.clone();
-        let retired = self
-            .session_io(
-                session_ref,
-                guard,
-                self.revert_sources(session_ref, &session, &mids),
-            )
-            .await
-            .map_err(|_| "reopen")??;
-        let (mut entries, previous_cut) = self
-            .store
-            .snapshot(session_ref, |tx| {
-                Ok((
-                    tx.full_entry_index(&old_lineage)?.entries,
-                    tx.window_cut(&old_lineage)?,
-                ))
-            })
-            .map_err(unreadable!())?;
-        // A body the runner doesn't hold can't be read back from the harness here: a
-        // removal has already deleted messages from its store. A surviving message is
-        // the same one exactly when its served form in the host's current window has
-        // the digest taken at intake, so that form stands in for its body; a message
-        // that is gone or changed keeps no body and matches nothing.
-        if let Some(profile) = crate::compaction::serializer_profile(&session.harness) {
-            let current: std::collections::BTreeMap<_, _> = mids
-                .iter()
-                .zip(&raws)
-                .map(|(mid, raw)| {
-                    let row = serde_json::from_str::<Value>(raw).expect("batch JSON");
-                    (mid.as_str(), row)
-                })
-                .collect();
-            for entry in entries.iter_mut().filter(|entry| entry.raw.is_empty()) {
-                let cleans = session.cleans_replies();
-                if let Some(served) = current.get(entry.mid.as_str()).and_then(|row| {
-                    store::harness_content::served_if_unchanged(
-                        profile,
-                        cleans,
-                        row,
-                        &entry.entry_digest,
-                    )
-                    .ok()
-                    .flatten()
-                }) {
-                    entry.raw = served.to_string();
-                }
-            }
-        }
-        let prefix = entries
-            .iter()
-            .zip(&raws)
-            .take_while(|(entry, raw)| {
-                serde_json::from_str::<Value>(&entry.raw).ok()
-                    == serde_json::from_str::<Value>(raw).ok()
-            })
-            .count();
-        if prefix == entries.len()
-            && prefix == raws.len()
-            && previous_cut.is_none()
-            && retired.is_empty()
-            && report["reason"] != "removed"
-        {
-            return Ok(BatchAck {
-                assigned: entries
-                    .iter()
-                    .map(|e| Assigned {
-                        mid: e.mid.clone(),
-                        ordinal: e.ordinal,
-                    })
-                    .collect(),
-                ..Default::default()
-            });
-        }
-        session.lineage_generation = session
-            .lineage_generation
-            .max(self.store.lineage_floor())
-            .saturating_add(1);
-        session.lineage = lineage_id(session_ref, session.lineage_generation);
-        let mut owners: std::collections::BTreeMap<_, _> = entries
-            .iter()
-            .filter_map(|entry| {
-                entry
-                    .run_id
-                    .as_ref()
-                    .map(|owner| (entry.mid.clone(), owner.clone()))
-            })
-            .collect();
-        let parsed = super::read::parse_rows(
-            raws.iter()
-                .map(|raw| {
-                    serde_json::value::RawValue::from_string(raw.clone()).expect("batch JSON")
-                })
-                .collect(),
-        );
-        self.store
-            .snapshot(session_ref, |tx| {
-                for row in &parsed {
-                    let mid = if row.role == "user" {
-                        Some(row.id.as_str())
-                    } else {
-                        row.parent.as_deref()
-                    };
-                    if let Some(mid) = mid {
-                        if let Some((owner, _)) = tx.mid_owner(mid)? {
-                            owners.insert(mid.into(), owner);
-                        }
-                    }
-                }
-                Ok(())
-            })
-            .map_err(unreadable!())?;
-        let attribution = super::read::attribute(&parsed, &owners);
-        let now = self.now();
-        // Each row the resync stores, with its id.
-        let rows: Vec<(&str, Value)> = mids
-            .iter()
-            .zip(&raws)
-            .map(|(mid, raw)| (mid.as_str(), serde_json::from_str(raw).expect("batch JSON")))
-            .collect();
-        let snapshot = store::transcript::FullSnapshot {
-            cut: None,
-            // When the host wrote each row, as its codec reads it.
-            written_at: rows
-                .iter()
-                .map(|(_, row)| codec.decode(row).written_at(now))
-                .collect(),
-            history: raws,
-            // The rows name their own ids: `resync_row_mid` refused any row whose
-            // codec reads none.
-            mids: Vec::new(),
-            entries,
-            lineage: old_lineage.clone(),
-        };
-        let assigned = self
-            .store
-            .write(session_ref, |tx| {
-                let (_, previous_transport) = tx.transport()?;
-                let run_ids: std::collections::BTreeSet<_> = attribution.iter().flatten().collect();
-                let mut runs = Vec::<RunRecord>::new();
-                for id in run_ids {
-                    if let Some(run) = tx.run_state(id)? {
-                        runs.push(run);
-                    }
-                }
-                tx.retarget_lineage(&old_lineage, &session.lineage)?;
-                tx.retire_sources(&retired)?;
-                let kept: std::collections::BTreeSet<&str> =
-                    rows.iter().map(|(mid, _)| *mid).collect();
-                tx.finish_output_ref_request("")?;
-                for entry in &snapshot.entries {
-                    if entry.ordinal >= first_ordinal && !kept.contains(entry.mid.as_str()) {
-                        tx.remove_output_refs(&entry.mid)?;
-                    }
-                }
-                tx.put_transcript(&session, &snapshot, &attribution, &runs, None)?;
-                for (mid, _) in &rows {
-                    tx.clear_live_message(mid)?;
-                }
-                tx.set_window_cut(&session.lineage, None)?;
-                tx.put_session(&session, now)?;
-                let mut transport = json!({"lineage":session.lineage,"view_dirty":true});
-                let refusal = &previous_transport["refusal"];
-                let keep_refusal = match refusal["mid"].as_str() {
-                    Some(mid) if refusal["reason"] == "message_too_large" => {
-                        tx.entry_ordinal(&session.lineage, mid)?.is_some()
-                    }
-                    _ => false,
-                };
-                if keep_refusal {
-                    // Rewriting the lineage does not remove an oversized message
-                    // that is still present in the replacement transcript.
-                    transport["refusal"] = refusal.clone();
-                }
-                tx.put_transport(&transport)?;
-                // The new line's first stream event: a subscription `from: "start"`
-                // begins here, so no event of a removed message replays to it.
-                tx.event(json!({"event":"lineage_changed","lineage_id":session.lineage}));
-                rows.iter()
-                    .enumerate()
-                    .map(|(position, (mid, _))| {
-                        // The write is undone, so nothing is stored for a row the host
-                        // couldn't be told the number of.
-                        let a = tx.message_assignment(mid)?.ok_or_else(|| {
-                            store::entries::refusal(EntryError::Unnumbered {
-                                position,
-                                mid: (*mid).to_owned(),
-                            })
-                        })?;
-                        Ok(Assigned {
-                            mid: a.mid,
-                            ordinal: a.ordinal,
-                        })
-                    })
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })
-            .map_err(unreadable!())?;
-        for mid in retired {
-            self.finish_display(session_ref, &mid, &Value::Null);
-        }
-        self.store
-            .write(session_ref, |tx| tx.put_session(&session, now))
-            .map_err(unreadable!())?;
-        self.observe_locked(session_ref, guard).await;
-        self.store.window_changed(session_ref);
-        Ok(BatchAck {
-            staged,
-            reopen: staged,
-            assigned,
-            ..Default::default()
-        })
-    }
-
-    /// Unfinished sources have no ordinal. Point reads validate only those sources; the
-    /// replacement history still comes only from the rows the resync carries. `kept` are
-    /// the ids of the rows the resync stores. Answers the sources to retire: each the
-    /// replacement drops that was stored, or that the host no longer holds. A source the
-    /// host still holds unfinished stays as it is.
-    async fn revert_sources(
-        &self,
-        session_ref: &str,
-        session: &SessionRecord,
-        kept: &[String],
-    ) -> Result<Vec<String>, &'static str> {
-        let kept: std::collections::BTreeSet<&str> = kept.iter().map(String::as_str).collect();
-        let sources = self
-            .store
-            .snapshot(session_ref, |tx| {
-                tx.live_source_mids()?
-                    .into_iter()
-                    .map(|mid| Ok((tx.message_assignment(&mid)?.is_some(), mid)))
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })
-            .map_err(unreadable!())?;
-        let mut retired = Vec::new();
-        for (assigned, mid) in sources {
-            if kept.contains(mid.as_str()) {
-                continue;
-            }
-            if assigned {
-                retired.push(mid);
-                continue;
-            }
-            let host = session.host.as_ref().ok_or("host_missing")?;
-            if self
-                .host_for(session)
-                .map_err(|_| "host_missing")?
-                .message(&session.key, &host.id, &mid)
-                .await
-                .map_err(|_| "live_source_unreadable")?
-                .is_none()
-            {
-                retired.push(mid);
-            }
-        }
-        Ok(retired)
-    }
 }
 
 /// What the host's server says about an undo's candidate cut: the driver answers from the
@@ -523,15 +120,7 @@ impl Runner {
         let now = self.now();
         let outcome = self
             .store
-            .write(session_ref, |tx| {
-                let outcome = tx.truncate_line(&cut, now)?;
-                if matches!(outcome, store::truncate::CutOutcome::Cut(_)) {
-                    // The cut raised the history version and changed nothing before
-                    // `keep_end`: a history cursor anchored before it still holds.
-                    tx.note_history_rewrite(Some(cut.keep_end))?;
-                }
-                Ok(outcome)
-            })
+            .write(session_ref, |tx| tx.cut_current_line(&cut, now))
             .map_err(unreadable!())?;
         match outcome {
             store::truncate::CutOutcome::Cut(_) => {}
@@ -622,11 +211,100 @@ pub(super) struct PrefixRewrite {
     pub(super) earlier_ids: std::collections::BTreeMap<String, String>,
 }
 
+/// How a host's rewrite keeps the current line's first `count` entries. Those kept
+/// entries are the survivors; the messages after them are removed or replaced.
+///
+/// A cut is unfit when the retained window or its compaction boundary prevents it
+/// ([`store::Tx::line_cut_unfit`]). A copy is also used when the kept prefix reaches the
+/// stored line's end, or after the defensive unfit-cut retry. No current caller keeps
+/// the whole stored line through this API; its existing copy behavior is retained and
+/// warned about so a first occurrence is visible.
+pub(super) enum PrefixPlan {
+    /// Cut the current line in place without reading any kept body from the host.
+    Cut {
+        /// The line and end that must still match, and where its new end will be.
+        cut: store::truncate::LineCut,
+        /// Run, write time and delivery facts of the removed entries, by message id.
+        removed: std::collections::BTreeMap<String, RemovedEntry>,
+        /// The run of the newest entry before the cut, if that entry has a run.
+        newest_kept_run: Option<String>,
+    },
+    /// Copy the kept entries to a new line with their planned bodies ([`SurvivorMove`]).
+    Copy(Box<SurvivorMove>),
+}
+
+/// A control signal carried by the database error that aborts [`PrefixPlan::write`]:
+/// the session is missing or expired, or its current line or end no longer matches the
+/// plan. The store's write closure can fail only with a `rusqlite::Error`, so the signal
+/// travels as its parameter-name string. Intake recognises it by substring and refuses `SESSION_BUSY`,
+/// asking the host to read and submit the messages again.
+///
+/// The bridge lock excludes normal line writers, but not retirement: `Runner::sweep`
+/// and send's expiry path release the session lock before expiring under the send gate.
+/// They can invalidate the session between this plan and its write.
+pub(super) const PREFIX_MOVED: &str = "prefix_line_moved";
+/// A control signal carried the same way as [`PREFIX_MOVED`]: the planned cut is now
+/// unfit. Intake rolls back the write and retries once with a copy of the kept entries;
+/// this signal is consumed by that retry and is not handed to the host as a refusal.
+/// Writers of a live line's window boundaries take the session lock held from cut
+/// planning to write. Retirement invalidates the session as [`PREFIX_MOVED`] instead,
+/// so this signal is defensive against a future window writer outside that lock.
+pub(super) const PREFIX_UNFIT: &str = "prefix_cut_unfit";
+
+impl PrefixPlan {
+    /// The facts a removed entry gives to the same message when it is stored again.
+    pub(super) fn removed(&self, mid: &str) -> Option<&RemovedEntry> {
+        match self {
+            Self::Cut { removed, .. } => removed.get(mid),
+            Self::Copy(moving) => moving.removed(mid),
+        }
+    }
+
+    /// The run of the newest kept entry, as intake will read it after the cut or copy.
+    pub(super) fn newest_kept_run(&self) -> Option<String> {
+        match self {
+            Self::Cut {
+                newest_kept_run, ..
+            } => newest_kept_run.clone(),
+            Self::Copy(moving) => moving.newest_kept_run(),
+        }
+    }
+
+    /// Whether this write forgets `mid`'s lifetime number, resetting its numbering and
+    /// fresh-turn classification, not the removed-entry facts that intake may restore.
+    /// A cut forgets every number from its new end on. A copy also sweeps numbers for
+    /// absent messages before that end, within its retained window ([`SurvivorMove::forgets`]).
+    pub(super) fn forgets(&self, mid: &str, ordinal: u64) -> bool {
+        match self {
+            Self::Cut { cut, .. } => ordinal >= cut.keep_end,
+            Self::Copy(moving) => moving.forgets(mid, ordinal),
+        }
+    }
+
+    /// Keep the prefix in this transaction, before intake appends its replacement.
+    /// An invalidated cut plan aborts the transaction with [`PREFIX_MOVED`] or
+    /// [`PREFIX_UNFIT`]; intake maps those signals to a fresh host read or a copy retry.
+    pub(super) fn write(&self, tx: &mut store::Tx<'_>, now: u64) -> rusqlite::Result<()> {
+        match self {
+            Self::Copy(moving) => moving.write(tx),
+            Self::Cut { cut, .. } => match tx.cut_current_line(cut, now)? {
+                store::truncate::CutOutcome::Cut(_) => Ok(()),
+                store::truncate::CutOutcome::Moved => {
+                    Err(rusqlite::Error::InvalidParameterName(PREFIX_MOVED.into()))
+                }
+                store::truncate::CutOutcome::Unfit(_) => {
+                    Err(rusqlite::Error::InvalidParameterName(PREFIX_UNFIT.into()))
+                }
+            },
+        }
+    }
+}
+
 /// The steps of [`Runner::replace_after_prefix`]'s one write, after each of which a test
 /// can interrupt it ([`rewrite_step`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum RewriteStep {
-    /// The session moved to a line holding only the survivors.
+    /// The prefix is kept, by a cut in place or a move to a new line.
     Moved,
     /// Steps counted under their earlier ids were marked counted under their ids now.
     Rekeyed,
@@ -705,8 +383,8 @@ pub(super) struct SurvivorMove {
     now: u64,
 }
 
-/// What an entry a [`SurvivorMove`] removes held that the same message keeps when it is
-/// stored again after the survivors.
+/// Facts of an entry removed by a cut or a [`SurvivorMove`] that the same message keeps
+/// when it is stored again after the kept prefix.
 pub(super) struct RemovedEntry {
     /// The run it belonged to, if any.
     pub(super) run_id: Option<String>,
@@ -718,8 +396,8 @@ pub(super) struct RemovedEntry {
 
 impl SurvivorMove {
     /// Move the session to its new line: the survivors are copied there under their
-    /// numbers, every number the new line doesn't hold is forgotten, and the session
-    /// record names the new line, which raises its history version once.
+    /// numbers, absent messages' numbers within the retained window are forgotten, and
+    /// the session record names the new line, raising its history version once.
     pub(super) fn write(&self, tx: &mut store::Tx<'_>) -> rusqlite::Result<()> {
         let (session, old) = (&self.session, &self.snapshot.lineage);
         let mut runs = Vec::<RunRecord>::new();
@@ -764,14 +442,97 @@ impl SurvivorMove {
 
     /// Whether the move forgets the number `ordinal` the lifetime index holds for `mid`
     /// ([`store::Tx::forget_numbers_off_line`]): `mid` isn't a survivor, and the number
-    /// is at or above the new line's retained window. Such a message is new again once
-    /// the move is written.
+    /// is at or above the new line's retained window. Its number and fresh-turn status
+    /// start over; intake in the same rewrite can still restore its removed entry's facts.
     pub(super) fn forgets(&self, mid: &str, ordinal: u64) -> bool {
         !self.kept.contains(mid) && ordinal >= self.window_first
     }
 }
 
 impl Runner {
+    /// Plan how intake keeps `session`'s first `count` entries, without writing them.
+    /// A cut uses only the entry index and leaves `session` and `guard` unchanged.
+    /// `force_copy` skips the cut even if it would fit; intake uses it for the defensive
+    /// retry described by [`PREFIX_UNFIT`].
+    ///
+    /// A copy reads the kept bodies, releasing `guard` only for bodies the host must
+    /// serve and taking it again before checking whether the session changed. On success
+    /// it replaces `*session` with the record as the move to the new line will leave it.
+    /// `Err` is a refusal for the whole batch, including `SESSION_BUSY` when the unlocked
+    /// read went stale; no plan is written and `session` is unchanged on that error.
+    pub(super) async fn plan_prefix_rewrite(
+        &self,
+        session_ref: &str,
+        session: &mut SessionRecord,
+        count: usize,
+        force_copy: bool,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<PrefixPlan, &'static str> {
+        let plan = self
+            .store
+            .snapshot(session_ref, |tx| {
+                let catalog = tx.entry_catalog(&session.lineage)?;
+                let keep_end = catalog
+                    .first_ordinal
+                    .saturating_add(count as u64)
+                    .min(catalog.end);
+                let reason = if keep_end == catalog.end {
+                    // No caller currently keeps the entire stored line through this
+                    // API. Keep its existing copy behavior rather than silently treating
+                    // this input as an append; the warning exposes a first occurrence.
+                    Some("nothing_to_cut")
+                } else {
+                    tx.line_cut_unfit(&session.lineage, keep_end)?
+                }
+                .or(force_copy.then_some("cut_became_unfit"));
+                if let Some(reason) = reason {
+                    return Ok(Err(reason));
+                }
+                let mut removed = std::collections::BTreeMap::new();
+                for ordinal in keep_end..catalog.end {
+                    let entry = tx
+                        .entry_index_at(&session.lineage, ordinal)?
+                        .ok_or(rusqlite::Error::InvalidQuery)?;
+                    removed.insert(
+                        entry.mid,
+                        RemovedEntry {
+                            run_id: entry.run_id,
+                            written_at: entry.written_at,
+                            delivered_as: entry.delivered_as,
+                        },
+                    );
+                }
+                let newest_kept_run = if keep_end > catalog.first_ordinal {
+                    tx.entry_index_at(&session.lineage, keep_end - 1)?
+                        .and_then(|entry| entry.run_id)
+                } else {
+                    None
+                };
+                Ok(Ok(PrefixPlan::Cut {
+                    cut: store::truncate::LineCut {
+                        lineage: session.lineage.clone(),
+                        end: catalog.end,
+                        keep_end,
+                    },
+                    removed,
+                    newest_kept_run,
+                }))
+            })
+            .map_err(unreadable!())?;
+        match plan {
+            Ok(plan) => Ok(plan),
+            Err(reason) => {
+                let moving = self
+                    .plan_surviving_prefix(session_ref, session.clone(), count, guard)
+                    .await?;
+                tracing::warn!(target: "runner", session = %session_ref, reason,
+                    entries_copied = moving.kept.len(), "prefix rewrite is using a survivor copy");
+                *session = moving.session.clone();
+                Ok(PrefixPlan::Copy(Box::new(moving)))
+            }
+        }
+    }
+
     /// The host removed messages the runner held (a person undid turns), and `rows` are
     /// the session's messages that survived, oldest first: each one a message the runner
     /// already stored, ending with the newest survivor. The session moves to a new history
@@ -788,14 +549,11 @@ impl Runner {
             .await
     }
 
-    /// [`Self::keep_surviving_history`] for a host that rewrote its history after the
-    /// session's first `count` entries: those survive, the rest are gone. Claude Code
-    /// does this when it merges an interrupted prompt with the record of the interruption
-    /// into one message, and its follower takes the messages after the survivors in with
-    /// the same write ([`Self::replace_after_prefix`]); this move alone is the reference
-    /// the undo tests compare a cut in place with. The survivors are the entries the
-    /// runner holds, read back with the ids they are indexed under, so a session whose
-    /// bodies name no id keeps them.
+    /// Copy the current line's first `count` entries to a new line and discard the rest
+    /// from the session's current history. Tests use this unconditional copy as a
+    /// reference for a cut in place; unlike [`Self::replace_after_prefix`], it stores no
+    /// replacement messages. Bodies are read back with their indexed ids, so entries
+    /// whose bodies name no id keep the ids the runner stored them under.
     #[cfg(test)]
     pub(crate) async fn keep_surviving_prefix(
         &self,
@@ -806,14 +564,15 @@ impl Runner {
             .await
     }
 
-    /// [`Self::keep_surviving_prefix`] and the intake of `batch`, the messages that now
-    /// follow the survivors, in one write ([`Self::batch_locked_after_prefix`]): a reader
-    /// sees either the history as it was or the whole history the host now holds, never
-    /// the survivors alone, and an interrupted attempt changes nothing.
+    /// Keep the session's first `count` entries and store `batch` after them in one write
+    /// ([`Self::batch_locked_after_prefix`]). A cut keeps the current line in place; a
+    /// copy to a new line is used when the cut cannot be made ([`PrefixPlan`]). A reader
+    /// sees either the history as it was or the whole replacement, never the kept prefix
+    /// alone, and an interrupted write changes nothing.
     ///
-    /// `earlier_ids` maps the id of each message in `batch` that the host once named
-    /// otherwise to that earlier id: Claude Code's answers were stored under their content
-    /// hash before they were stored under their provider message id. A message stored
+    /// `earlier_ids` maps each current batch id to the id its entry was stored under:
+    /// Claude Code supplies provider message id -> earlier content-hash id for an answer
+    /// indexed under its hash. A message stored
     /// again keeps the run its removed entry had, and a model step counted under its
     /// earlier id isn't counted again. `read_at` is where the hand-outs of calls stood when
     /// the host began reading the rows ([`Self::batch_read_at`]).
@@ -968,6 +727,11 @@ impl Runner {
             .filter_map(|entry| Some((entry.mid.clone(), entry.run_id.clone()?)))
             .collect();
         let attribution = super::read::attribute(&parsed, &owners);
+        // For Survivors::Rows this set comes from the host's own listing, which omits
+        // runner-written entries. That copy fallback loses those entries even before
+        // the undo point; the intended outcome is the in-place cut's unchanged prefix.
+        // Remove this fallback limitation when the host-row copy is reworked to carry
+        // runner-written entries too. Survivors::Prefix reads the stored entries instead.
         let kept: std::collections::BTreeSet<String> =
             parsed.iter().map(|row| row.id.clone()).collect();
         let survivors = entries.iter().filter(|entry| kept.contains(&entry.mid));
@@ -1075,10 +839,7 @@ impl Runner {
     /// session's history-version floor is raised past every version it served, so a
     /// session that comes back under the same id never reuses one.
     pub(super) fn erase_compaction(&self, session_ref: &str, served: u64) -> bool {
-        self.resync_windows
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(session_ref);
+        self.forget_step_waits(session_ref);
         if let Some(compaction) = self.compaction() {
             if let Err(error) = compaction.sessions.erase(session_ref, served) {
                 tracing::warn!(target: "runner", reason = "erase_failed", error = %error, "compaction records were not erased");

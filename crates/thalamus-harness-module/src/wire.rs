@@ -48,7 +48,6 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
                 subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into(),
                 subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into(),
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into(),
-                subc_protocol::peer::OPERATOR_APP_CAPABILITY.into(),
                 cortexkit_role_compaction::COMPACTION_RUNNER_PROVIDES.into(),
             ],
             requires: vec![],
@@ -56,11 +55,6 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
         }))
         .provides(vec![ProviderRole::ManagementSurface {
             operations: vec![
-                ManagementOperation {
-                    name: crate::connectors::OPERATION.into(),
-                    kind: ManagementOperationKind::Query,
-                    description: None,
-                },
                 ManagementOperation {
                     name: "events_get".into(),
                     kind: ManagementOperationKind::Query,
@@ -70,6 +64,11 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
                 // streams in Engram (`crate::agent_streams`).
                 ManagementOperation {
                     name: crate::agent_streams::RESTORE_OPERATION.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: None,
+                },
+                ManagementOperation {
+                    name: crate::scenario_copy::OPERATION.into(),
                     kind: ManagementOperationKind::Mutate,
                     description: None,
                 },
@@ -954,13 +953,9 @@ async fn run_inner(
                     (None, None, None, None, None, None, None, None)
                 }
             };
-        let connectors = Arc::new(crate::connectors::Service {
-            host: opencode2.clone(),
-            vault: Arc::new(crate::vault_relay::Live::new(
-                connection_file_path.clone(),
-                nonce.as_ref(),
-            )),
-        });
+        if let Some(host) = &opencode2 {
+            health.opencode2(host);
+        }
         let opencode2 = match (&runner, opencode2) {
             (Some(runner), Some(host)) => Some(crate::opencode2::start(runner, host).await?),
             _ => None,
@@ -1009,7 +1004,6 @@ async fn run_inner(
             watcher,
             agent_streams,
             routing,
-            connectors,
         ))
     };
     tokio::pin!(started);
@@ -1031,7 +1025,6 @@ async fn run_inner(
         watcher,
         agent_streams,
         routing,
-        connectors,
     ) = started?;
     let mut recovery_jobs = tokio::task::JoinSet::<()>::new();
     match &runner {
@@ -1040,7 +1033,6 @@ async fn run_inner(
             recovery_jobs.spawn(runner.background_recovery());
             serving.send_replace(Serving::Ready {
                 runner: runner.clone(),
-                connectors: Some(connectors),
                 events,
                 restorer: agent_streams
                     .as_ref()
@@ -1409,7 +1401,6 @@ async fn serve_with_services_and_drain<R: AsyncRead + Unpin>(
     let serving = match runner {
         Some(runner) => Serving::Ready {
             runner,
-            connectors: None,
             events,
             restorer,
         },
@@ -1433,7 +1424,6 @@ pub(crate) enum Serving {
     Refused(String),
     Ready {
         runner: Arc<crate::runner::Runner>,
-        connectors: Option<Arc<crate::connectors::Service>>,
         events: Option<Arc<crate::session_events::Publisher>>,
         restorer: Option<Arc<crate::agent_streams::Restorer>>,
     },
@@ -1490,7 +1480,6 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
         std::collections::HashMap::<(u16, u32, u64), tokio::task::AbortHandle>::new();
     let mut runner_jobs = tokio::task::JoinSet::new();
     let mut routes = std::collections::BTreeMap::<(u16, u32), RouteBinding>::new();
-    let mut peers = std::collections::BTreeMap::new();
     // The role versions each route's consumer declared at route.bind, kept beside
     // `routes` under the same key.
     let mut role_versions =
@@ -1509,7 +1498,6 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                     let key = (frame.header.channel, frame.header.epoch);
                     routes.remove(&key);
                     role_versions.remove(&key);
-                    peers.remove(&key);
                     closing.remove(&key);
                     end_subscriptions(&mut subscriptions, key);
                 }
@@ -1539,7 +1527,6 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                                 } else {
                                     routes.remove(&key);
                                     role_versions.remove(&key);
-                                    peers.remove(&key);
                                     closing.remove(&key);
                                     end_subscriptions(&mut subscriptions, key);
                                 }
@@ -1582,12 +1569,6 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                                             routes.retain(|(bound_channel, _), _| {
                                                 *bound_channel != channel
                                             });
-                                            peers.retain(|(bound_channel, _), _| {
-                                                *bound_channel != channel
-                                            });
-                                            if let Ok((_, peer)) = &response {
-                                                peers.insert((channel, epoch), peer.clone());
-                                            }
                                             role_versions.retain(|(bound_channel, _), _| {
                                                 *bound_channel != channel
                                             });
@@ -1615,65 +1596,14 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                             }
                         }
                     }
-                    let response = response
-                        .map(|(frame, _)| frame)
-                        .or_else(|e| error(&frame, "invalid_request", &e.to_string()));
+                    let response =
+                        response.or_else(|e| error(&frame, "invalid_request", &e.to_string()));
                     send(tx, response?).await?;
                 }
                 FrameType::Request => {
                     let binding = routes
                         .get(&(frame.header.channel, frame.header.epoch))
                         .cloned();
-                    if crate::connectors::is_request(&frame.body) {
-                        while event_jobs.try_join_next().is_some() {}
-                        if event_jobs.len() >= QUEUE_CAPACITY {
-                            send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
-                            continue;
-                        }
-                        let peer = peers
-                            .get(&(frame.header.channel, frame.header.epoch))
-                            .cloned()
-                            .unwrap_or_default();
-                        let mut services = serving.clone();
-                        let egress = tx.clone();
-                        event_jobs.spawn(async move {
-                            let service = services
-                                .wait_for(|state| !matches!(state, Serving::Starting))
-                                .await
-                                .ok()
-                                .and_then(|state| match &*state {
-                                    Serving::Ready { connectors, .. } => connectors.clone(),
-                                    _ => None,
-                                });
-                            let caller = crate::connectors::Caller {
-                                principal: binding
-                                    .as_ref()
-                                    .and_then(|(principal, ..)| principal.as_ref()),
-                                scoped: binding
-                                    .as_ref()
-                                    .is_some_and(|(_, _, stamp, _)| stamp.is_some()),
-                                identity: binding
-                                    .as_ref()
-                                    .and_then(|(_, _, _, identity)| identity.as_ref()),
-                                peer: &peer,
-                            };
-                            let result =
-                                crate::connectors::serve(service.as_deref(), caller, &frame.body)
-                                    .await;
-                            let response = match result {
-                                Ok(result) => reply(
-                                    &frame,
-                                    FrameType::Response,
-                                    serde_json::json!({"result": result}),
-                                ),
-                                Err(code) => error(&frame, code, code),
-                            };
-                            if let Ok(response) = response {
-                                let _ = send(&egress, response).await;
-                            }
-                        });
-                        continue;
-                    }
                     if event_operation(&frame).is_some() {
                         while event_jobs.try_join_next().is_some() {}
                         if event_jobs.len() >= QUEUE_CAPACITY {
@@ -1745,6 +1675,48 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
+                    if frame.body.len() <= MAX_REQUEST_BYTES
+                        && crate::scenario_copy::is_copy(&frame.body)
+                    {
+                        while event_jobs.try_join_next().is_some() {}
+                        if event_jobs.len() >= QUEUE_CAPACITY {
+                            send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
+                            continue;
+                        }
+                        let principal = binding
+                            .as_ref()
+                            .and_then(|(principal, ..)| principal.clone());
+                        let scoped = binding
+                            .as_ref()
+                            .is_some_and(|(_, _, stamp, _)| stamp.is_some());
+                        let (runner, egress) = (serving.clone(), tx.clone());
+                        event_jobs.spawn(async move {
+                            // The runner once the start has one, as for the restore above.
+                            let runner = served_once_started(runner)
+                                .await
+                                .ok()
+                                .map(|(runner, _, _)| runner);
+                            let answer = crate::scenario_copy::serve(
+                                runner.as_deref(),
+                                principal.as_ref(),
+                                scoped,
+                                &frame.body,
+                            )
+                            .await;
+                            let response = match answer {
+                                Ok(result) => reply(
+                                    &frame,
+                                    FrameType::Response,
+                                    serde_json::json!({"result": result}),
+                                ),
+                                Err((code, message)) => error(&frame, code, &message),
+                            };
+                            if let Ok(response) = response {
+                                let _ = send(&egress, response).await;
+                            }
+                        });
+                        continue;
+                    }
                     if let Some(operation) = runner_operation(&frame) {
                         let (method, params) = match operation {
                             Ok(operation) => operation,
@@ -1770,6 +1742,13 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                             .as_ref()
                             .and_then(|(_, _, _, identity)| identity.clone())
                         else {
+                            // Logged for the same reason as any refused send
+                            // (`log_refused_send`): the sender's messages never arrive, and
+                            // nothing else records why.
+                            if method == cortexkit_role_llm_runner::ops::SESSION_SEND {
+                                tracing::info!(target: "runner", code = "invalid_params",
+                                    "a session.send was refused: its route has no bind identity");
+                            }
                             send(
                                 tx,
                                 error(&frame, "invalid_params", "the route has no bind identity")?,
@@ -1864,7 +1843,10 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                                     match runner.dispatch(&runner_binding, &frame.body).await {
                                         Ok(text) if bare => bare_reply(&frame, &text),
                                         Ok(text) => runner_reply(&frame, &text),
-                                        Err(refusal) => refusal_frame(&frame, &refusal),
+                                        Err(refusal) => {
+                                            log_refused_send(&method, &runner_binding, &refusal);
+                                            refusal_frame(&frame, &refusal)
+                                        }
                                     };
                                 if let Ok(frame) = response {
                                     let _ = send(&egress, frame).await;
@@ -1999,6 +1981,32 @@ pub(crate) fn runner_reply_body(text: &str) -> Result<Vec<u8>, serde_json::Error
 /// never the `result` envelope role replies carry.
 fn stream_frame(request: &Frame, event: serde_json::Value) -> Result<Frame, Error> {
     reply(request, FrameType::StreamData, event)
+}
+
+/// Log a refused `session.send`: who sent it, to which session, the refusal's code and the
+/// member it names. A refusal writes nothing to the store, so without this line a sender
+/// whose messages never arrive can't be told from one whose sends are refused. Only sends
+/// are logged: a refused read or status poll can repeat many times a second.
+fn log_refused_send(
+    method: &str,
+    binding: &crate::runner::Binding,
+    refusal: &crate::runner::Refusal,
+) {
+    if method != cortexkit_role_llm_runner::ops::SESSION_SEND {
+        return;
+    }
+    let caller = binding
+        .attested()
+        .map(|principal| format!("{principal:?}"))
+        .unwrap_or_default();
+    let field = refusal
+        .detail
+        .as_ref()
+        .and_then(|detail| detail["field"].as_str())
+        .unwrap_or("-");
+    tracing::info!(target: "runner", caller = %caller, harness = %binding.identity.harness,
+        session = %binding.identity.session, code = %refusal.code, field,
+        "a session.send was refused");
 }
 
 fn refusal_frame(request: &Frame, refusal: &crate::runner::Refusal) -> Result<Frame, Error> {
@@ -2157,10 +2165,7 @@ pub(crate) fn event_request(
     }
 }
 
-async fn control(
-    frame: &Frame,
-    health: &Health,
-) -> Result<(Frame, subc_protocol::peer::RouteBindPeer), Error> {
+async fn control(frame: &Frame, health: &Health) -> Result<Frame, Error> {
     let mut body: serde_json::Value = serde_json::from_slice(&frame.body)?;
     if body.get("op").and_then(|op| op.as_str()) == Some("route.bind") {
         // The scope field is daemon-supplied caller metadata, retained by the dispatch router.
@@ -2171,15 +2176,8 @@ async fn control(
         }
     }
     let request: ModuleControlRequest = serde_json::from_value(body)?;
-    let mut peer = subc_protocol::peer::RouteBindPeer::default();
     let response = match request {
-        ModuleControlRequest::RouteBind { .. } => {
-            // The daemon sends the route's peer facts, such as the operator-app stamp,
-            // in the same route.bind body as the control request, so they are read
-            // from that body.
-            peer = serde_json::from_slice(&frame.body)?;
-            ModuleControlResponse::RouteBindAck {}
-        }
+        ModuleControlRequest::RouteBind { .. } => ModuleControlResponse::RouteBindAck {},
         ModuleControlRequest::HealthCheck {} => {
             health.check_lease().await;
             let (status, detail, metrics) = health.report();
@@ -2191,10 +2189,7 @@ async fn control(
             }
         }
     };
-    Ok((
-        reply(frame, FrameType::Response, serde_json::to_value(response)?)?,
-        peer,
-    ))
+    reply(frame, FrameType::Response, serde_json::to_value(response)?)
 }
 
 #[cfg(test)]
@@ -2284,58 +2279,80 @@ mod runner_wire_tests {
     }
 
     #[tokio::test]
-    async fn runner_sign_in_wire_retains_operator_stamp_and_declares_query() {
+    async fn removed_runner_sign_in_is_an_unknown_management_op_for_every_caller() {
         let manifest = serde_json::to_value(manifest(None)).unwrap();
-        assert!(manifest["capabilities"]["provides"]
+        assert!(!manifest["capabilities"]["provides"]
             .as_array()
             .unwrap()
             .contains(&json!(subc_protocol::peer::OPERATOR_APP_CAPABILITY)));
-        assert!(manifest["provides"]
+        assert!(!manifest["provides"]
             .as_array()
             .unwrap()
             .iter()
             .any(|role| role["operations"].as_array().is_some_and(|ops| ops
                 .iter()
-                .any(|op| op["name"] == crate::connectors::OPERATION && op["kind"] == "query"))));
+                .any(|op| op["name"] == "connectors.runner_sign_in"))));
         let (mut client, mut server) = tokio::io::duplex(8192);
         let (tx, mut rx) = mpsc::channel(8);
         let task = tokio::spawn(async move {
             serve_with_runner(&mut server, &tx, Arc::new(Health::default()), None, None).await
         });
-        let bind = json!({"op":"route.bind","route_channel":7,"epoch":1,
-            "principal":{"kind":"unverified"},"identity":{"harness":"desktop","session":""},
-            "operator_app":{"app":"alfonso-desktop","pid":42},
-            "target":{"kind":"management_surface","module_id":crate::MODULE_ID}});
-        let frame = Frame::build(
-            FrameType::Request,
-            flags(),
-            0,
-            0,
-            1,
-            serde_json::to_vec(&bind).unwrap(),
-        )
-        .unwrap();
-        write_frame(&mut client, &frame).await.unwrap();
-        assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
-        let frame = Frame::build(
-            FrameType::Request,
-            flags(),
-            7,
-            1,
-            2,
-            br#"{"method":"connectors.runner_sign_in"}"#.to_vec(),
-        )
-        .unwrap();
-        write_frame(&mut client, &frame).await.unwrap();
-        let reply = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap()
+        for (principal, harness, operator_app) in [
+            (
+                json!({"kind":"unverified"}),
+                "desktop",
+                json!({"app":"alfonso-desktop","pid":42}),
+            ),
+            (json!({"kind":"direct"}), "desktop", json!(null)),
+            (
+                json!({"kind":"reserved","module_id":"callosum"}),
+                "fed-phone:123",
+                json!(null),
+            ),
+            (
+                json!({"kind":"reserved","module_id":"cingulate"}),
+                "desktop",
+                json!(null),
+            ),
+        ] {
+            let bind = json!({"op":"route.bind","route_channel":7,"epoch":1,
+                "principal":principal,"identity":{"harness":harness,"session":""},
+                "operator_app":operator_app,
+                "target":{"kind":"management_surface","module_id":crate::MODULE_ID}});
+            let frame = Frame::build(
+                FrameType::Request,
+                flags(),
+                0,
+                0,
+                1,
+                serde_json::to_vec(&bind).unwrap(),
+            )
             .unwrap();
-        assert_eq!(reply.header.ty, FrameType::Response);
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&reply.body).unwrap(),
-            json!({"result":[]})
-        );
+            write_frame(&mut client, &frame).await.unwrap();
+            assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
+            let mut replies = Vec::new();
+            for method in ["connectors.runner_sign_in", "unknown.management_op"] {
+                let frame = Frame::build(
+                    FrameType::Request,
+                    flags(),
+                    7,
+                    1,
+                    2,
+                    serde_json::to_vec(&json!({"method":method})).unwrap(),
+                )
+                .unwrap();
+                write_frame(&mut client, &frame).await.unwrap();
+                let reply = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(reply.header.ty, FrameType::Error);
+                replies.push(serde_json::from_slice::<serde_json::Value>(&reply.body).unwrap());
+            }
+            assert_eq!(replies[0], replies[1]);
+            assert_eq!(replies[0]["code"], "invalid_request");
+            assert_eq!(replies[0]["message"], "unknown management method");
+        }
         drop(client);
         task.await.unwrap().unwrap();
     }
@@ -2432,7 +2449,8 @@ mod runner_wire_tests {
     }
 
     /// A build without the `test-support` feature ignores the stand-in variable: with it
-    /// set to a loopback address, Claude Code's gateway still sends to Anthropic. The
+    /// set to a loopback address, Claude Code's gateway still sends with a subscription,
+    /// which goes to Anthropic (`Upstream::Subscription`). The
     /// vault comes from the same branch, `Vault::claustrum`, since this build compiles no
     /// other vault: `claude_code::gateway::stand_in` exists only with the feature.
     #[cfg(not(feature = "test-support"))]
@@ -2442,14 +2460,13 @@ mod runner_wire_tests {
         let ends = claude_code_gateway_ends(std::path::Path::new("/nonexistent/subc.json"));
         std::env::remove_var("THALAMUS_TEST_CLAUDE_CODE_UPSTREAM");
         let (upstream, _vault) = ends.expect("a shipped build's gateway ends never fail");
-        let upstream = format!("{upstream:?}");
-        assert!(upstream.contains("https://api.anthropic.com"), "{upstream}");
-        assert!(!upstream.contains("127.0.0.1"), "{upstream}");
+        assert_eq!(format!("{upstream:?}"), "Subscription");
     }
 
     /// A test build takes the stand-in its environment names. One that isn't on loopback is
     /// refused, so the gateway doesn't start and no Claude Code session runs. Without the
-    /// variable the gateway sends to Anthropic.
+    /// variable the gateway sends with a subscription, which goes to Anthropic
+    /// (`Upstream::Subscription`), as a shipped build always does.
     #[cfg(feature = "test-support")]
     #[test]
     fn a_test_build_sends_to_the_named_loopback_stand_in_only() {
@@ -2472,9 +2489,6 @@ mod runner_wire_tests {
             .to_string();
         assert!(refusal.contains("loopback"), "{refusal}");
         let (upstream, _vault) = unset.expect("without the variable the gateway is Anthropic's");
-        assert!(
-            format!("{upstream:?}").contains("https://api.anthropic.com"),
-            "{upstream:?}"
-        );
+        assert_eq!(format!("{upstream:?}"), "Subscription");
     }
 }

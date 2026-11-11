@@ -45,11 +45,15 @@ mod scan;
 #[cfg(feature = "test-support")]
 pub mod stand_in;
 mod stream;
+mod tool_definitions;
+pub(crate) use tool_definitions::render as render_tool_definitions;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub use credential::Vault;
-pub use forward::Upstream;
+#[cfg(feature = "test-support")]
+pub use credential::TestUpstreams;
+pub use credential::{UpstreamSource, Vault};
+pub use forward::{AuthScheme, GatewayAuth, GatewayUpstream, Upstream};
 #[cfg(all(test, feature = "test-support"))]
 pub(crate) use pass_through::ANSWERED;
 #[cfg(feature = "test-support")]
@@ -234,6 +238,9 @@ pub enum RenderPlan {
 /// ([`GatewaySessions::held`]).
 pub const TOOLS_MISMATCH: &str = "tools_mismatch";
 
+/// The host was prevented from using the gateway or the plan's tools by managed policy.
+pub const HOST_POLICY_REFUSED: &str = "host_policy_refused";
+
 /// The reason code a request is held with, and its run ends with, when its `model` isn't
 /// the full model id its run selected.
 pub const MODEL_MISMATCH: &str = "model_mismatch";
@@ -312,6 +319,14 @@ pub struct WrittenMarker {
 /// What the gateway asks the module about the sessions it serves.
 #[async_trait]
 pub trait GatewaySessions: Send + Sync {
+    /// A company gateway refused the credential routing chose, not a subscription token.
+    async fn gateway_credential_refused(
+        &self,
+        _session_ref: &str,
+        _sequence: u64,
+        _refusal: crate::routing::GatewayCredentialRefused,
+    ) {
+    }
     /// The hosted session Claude Code names `claude_session_id`, or `None` when the
     /// module hosts no such session (its requests are then refused).
     fn session(&self, claude_session_id: &str) -> Option<HostedSession>;
@@ -399,6 +414,17 @@ pub trait GatewaySessions: Send + Sync {
     /// The counts main-thread response `message` of the session reported, once it came
     /// whole: told just after [`Self::response_complete`].
     fn response_usage(&self, _session_ref: &str, _message: &str, _usage: &Usage) {}
+
+    /// Timing of a request as it passes, without waiting for publication. A provider
+    /// refusal has no message id; the host joins it to Claude Code's API-error row.
+    fn model_step(
+        &self,
+        _session_ref: &str,
+        _message: Option<&str>,
+        _model: &str,
+        _timing: crate::bridge::shim_v4::StepTiming,
+    ) {
+    }
 
     /// What a main-thread response of the session shows while it streams, in order
     /// ([`LiveFrame`]): its start, the text and reasoning the model writes, and its end.
@@ -651,12 +677,22 @@ async fn serve(
     } else {
         Value::Null
     };
-    request::main_thread(
+    request::main_thread(parts, &value, false).map_err(Refusal::not_served)?;
+    if request::main_thread(
         parts,
         &value,
         state.sessions.offers_tools(&hosted.session_ref),
     )
-    .map_err(Refusal::not_served)?;
+    .is_err()
+    {
+        return Err(hold(
+            state,
+            hosted,
+            HOST_POLICY_REFUSED,
+            "the first request offers no plan tools",
+        )
+        .await);
+    }
     let model = value
         .get("model")
         .and_then(Value::as_str)
@@ -826,26 +862,41 @@ async fn serve(
         .path_and_query()
         .map_or("/v1/messages", |path| path.as_str());
     let outbound = Bytes::from(sent);
+    let started_at_ms = step_now_ms();
     // A live test's gateway sends the request with Claude Code's own credential, read from
     // no vault and chosen by no routing; the checks above have run all the same.
     #[cfg(feature = "test-support")]
     if state.pass_through {
         let response = pass_through::send(state, hosted, parts, path, outbound).await?;
-        return respond(state, hosted, response, request.offered, None);
+        return respond(
+            state,
+            hosted,
+            response,
+            request.offered,
+            None,
+            model,
+            started_at_ms,
+        );
     }
     let mut chosen =
         credential::choose(&*state.sessions, &state.vault, &hosted.session_ref, model).await?;
     let mut renewed = false;
     let response = loop {
-        let headers = forward::upstream_headers(&parts.headers, &chosen.lease.token)?;
-        let response = state.sender.send(path, headers, outbound.clone()).await?;
+        let headers =
+            forward::upstream_headers(&parts.headers, &chosen.lease.token, &chosen.lease.upstream)?;
+        let response = state
+            .sender
+            .send(&chosen.lease.upstream, path, headers, outbound.clone())
+            .await?;
         let status = response.status().as_u16();
-        if matches!(status, 401 | 403) {
+        // Gateway key state (invalid_key) needs the gateway vault contract before a
+        // vault failure report is defined. Until then only routing hears its refusal.
+        if matches!(status, 401 | 403) && !chosen.lease.upstream.gateway() {
             state.vault.report_auth_failure(&chosen.lease, status).await;
         }
         // A token the provider refused may already have been replaced in the vault; the
         // request is sent once more with a newer token, never again with the same one.
-        if status == 401 && !renewed {
+        if status == 401 && !renewed && !chosen.lease.upstream.gateway() {
             renewed = true;
             if let Ok(fresh) = state.vault.lease(&chosen.lease.account, true).await {
                 if fresh.record_version > chosen.lease.record_version {
@@ -876,7 +927,11 @@ async fn serve(
         response.headers(),
     );
     let now = std::time::SystemTime::now();
-    let retry_after_secs = credential::retry_wait_secs(status.as_u16(), response.headers(), now);
+    let retry_after_secs = if chosen.lease.upstream.gateway() {
+        credential::gateway_retry_wait_secs(status.as_u16(), response.headers(), now)
+    } else {
+        credential::retry_wait_secs(status.as_u16(), response.headers(), now)
+    };
     log_answer(hosted, &chosen, status, response.headers());
     state
         .sessions
@@ -885,11 +940,35 @@ async fn serve(
         let sequence = state.sequence.fetch_add(1, Ordering::Relaxed) + 1;
         let sessions = state.sessions.clone();
         let session_ref = hosted.session_ref.clone();
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            let limit = credential::rate_limited(&chosen.lease.account, response.headers(), now);
-            tokio::spawn(async move {
+        if chosen.lease.upstream.gateway() && matches!(status.as_u16(), 401 | 403) {
+            let refusal = crate::routing::GatewayCredentialRefused {
+                account: crate::routing::Choice {
+                    account_id: chosen.lease.account.account_id.clone(),
+                    credential_id: chosen.lease.account.credential_id.clone(),
+                },
+                status: if status == StatusCode::UNAUTHORIZED {
+                    crate::routing::GatewayAuthRefusal::Unauthorized
+                } else {
+                    crate::routing::GatewayAuthRefusal::Forbidden
+                },
+            };
+            // Deliver before the response can end the run and release its admission.
+            sessions
+                .gateway_credential_refused(&session_ref, sequence, refusal)
+                .await;
+        } else if status == StatusCode::TOO_MANY_REQUESTS {
+            let limit = if chosen.lease.upstream.gateway() {
+                credential::gateway_rate_limited(&chosen.lease.account, response.headers(), now)
+            } else {
+                credential::rate_limited(&chosen.lease.account, response.headers(), now)
+            };
+            if chosen.lease.upstream.gateway() {
                 sessions.rate_limited(&session_ref, sequence, limit).await;
-            });
+            } else {
+                tokio::spawn(async move {
+                    sessions.rate_limited(&session_ref, sequence, limit).await;
+                });
+            }
         } else if let Some(report) =
             credential::report(&chosen.lease.account, status.as_u16(), response.headers())
         {
@@ -903,7 +982,15 @@ async fn serve(
             });
         }
     }
-    respond(state, hosted, response, request.offered, Some(attempt))
+    respond(
+        state,
+        hosted,
+        response,
+        request.offered,
+        Some(attempt),
+        model,
+        started_at_ms,
+    )
 }
 
 /// The provider's `response` as Claude Code gets it: streamed through with the tool calls
@@ -915,7 +1002,10 @@ fn respond(
     response: Response<Incoming>,
     offered: std::collections::BTreeSet<String>,
     attempt: Option<Arc<payer::Attempt>>,
+    model: &str,
+    started_at_ms: u64,
 ) -> Result<Response<GatewayBody>, Refusal> {
+    use crate::bridge::shim_v4::{StepEnding, StepTiming};
     let status = response.status();
     let encoded = response
         .headers()
@@ -938,6 +1028,7 @@ fn respond(
     let (calls_to, calls_of) = (state.sessions.clone(), hosted.session_ref.clone());
     let (steps_to, steps_of) = (state.sessions.clone(), hosted.session_ref.clone());
     let (live_to, live_of) = (state.sessions.clone(), hosted.session_ref.clone());
+    let (finished_model, completed_model) = (model.to_owned(), model.to_owned());
     let tee = stream::Tee::new(
         response.into_body(),
         status.as_u16(),
@@ -945,7 +1036,25 @@ fn respond(
         Arc::new(offered),
         payer::on_finish(
             attempt.clone(),
-            Box::new(move |outcome| sessions.response_finished(&session_ref, &outcome)),
+            Box::new(move |outcome| {
+                if !outcome.complete {
+                    sessions.model_step(
+                        &session_ref,
+                        outcome.message_id.as_deref(),
+                        &finished_model,
+                        StepTiming {
+                            started_at_ms,
+                            finished_at_ms: step_now_ms(),
+                            ending: if outcome.status >= 400 {
+                                StepEnding::Failed
+                            } else {
+                                StepEnding::Interrupted
+                            },
+                        },
+                    );
+                }
+                sessions.response_finished(&session_ref, &outcome);
+            }),
         ),
     )
     .with_calls(Box::new(move |message, tool_use| {
@@ -954,6 +1063,16 @@ fn respond(
     .with_completed(payer::on_completed(
         attempt.clone(),
         Box::new(move |message, blocks, usage| {
+            steps_to.model_step(
+                &steps_of,
+                Some(message),
+                &completed_model,
+                StepTiming {
+                    started_at_ms,
+                    finished_at_ms: step_now_ms(),
+                    ending: StepEnding::Completed,
+                },
+            );
             steps_to.response_complete(&steps_of, message, blocks);
             steps_to.response_usage(&steps_of, message, usage);
         }),
@@ -966,6 +1085,13 @@ fn respond(
     *answer.status_mut() = status;
     *answer.headers_mut() = headers;
     Ok(answer)
+}
+
+fn step_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 /// Hold a request that can't be rendered from the session's plan, or doesn't carry its

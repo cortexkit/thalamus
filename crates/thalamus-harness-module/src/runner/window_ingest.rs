@@ -40,10 +40,10 @@ impl Runner {
     }
 
     /// [`Self::batch_locked`] for a host that rewrote the session's history after its
-    /// first `rewrite.count` entries, `batch` holding every message after those: the move
-    /// to a line holding only the survivors ([`super::lineage::SurvivorMove`]) and the
-    /// intake of `batch` are one write, so no reader sees the survivors without what
-    /// follows them, and a write that doesn't finish changes nothing.
+    /// first `rewrite.count` entries, `batch` holding every message after those: the cut
+    /// (or a copy of the kept entries, see [`super::lineage::PrefixPlan`]) and intake are
+    /// one write, so no reader sees the kept entries without what follows them. A write
+    /// that doesn't finish changes nothing.
     pub(super) async fn batch_locked_after_prefix(
         &self,
         session_ref: &str,
@@ -65,6 +65,57 @@ impl Runner {
         rewrite: Option<super::lineage::PrefixRewrite>,
         read_at: DispatchMark,
     ) -> Result<BatchAck, &'static str> {
+        let mut force_copy = false;
+        // Only PREFIX_UNFIT reaches this retry; retirement's PREFIX_MOVED is returned
+        // as SESSION_BUSY. Live window-boundary writers use the session lock held from
+        // planning to write, so no current writer produces PREFIX_UNFIT here: it guards
+        // against a future writer outside that lock. Its failed transaction leaves no
+        // cut or batch intake, so retry once with copying forced. A copy cannot report
+        // PREFIX_UNFIT, which bounds the loop to two attempts; any other refusal ends it
+        // immediately.
+        //
+        // A retry reuses `batch.messages`; it does not read the journal again. So before
+        // a writer makes this retry reachable, every step an attempt takes before its
+        // write must be safe to run twice on the same messages. Most are today: settling
+        // a turn that had no owner commits on its own and then finds nothing left to
+        // settle, and the place an attempt reserves for these messages in the session's
+        // live event stream (`next_order`) publishes nothing when no write follows. Pi's
+        // own edit of an entry is taken off the message the first time. One step is not
+        // safe: a Pi message is stored without the mark the module puts in front of text
+        // Pi would otherwise run as a command (`pi_head::unmark_entry`), and a second
+        // pass would also remove a mark the author typed. That step would have to run
+        // once, outside the retry, or be made repeatable.
+        loop {
+            let result = self
+                .batch_locked_attempt(
+                    session_ref,
+                    &mut batch,
+                    observe,
+                    guard,
+                    rewrite.as_ref().map(|rewrite| (rewrite, force_copy)),
+                    read_at,
+                )
+                .await;
+            if matches!(result, Err(super::lineage::PREFIX_UNFIT)) && !force_copy {
+                force_copy = true;
+                continue;
+            }
+            return result;
+        }
+    }
+
+    /// Validate, plan and write one batch. `rewrite` pairs the host's prefix rewrite
+    /// with whether to skip an in-place cut and force a copy of the kept entries.
+    /// `PREFIX_UNFIT` asks the wrapper to retry; other errors are batch refusals.
+    async fn batch_locked_attempt(
+        &self,
+        session_ref: &str,
+        batch: &mut Batch,
+        observe: bool,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        rewrite: Option<(&super::lineage::PrefixRewrite, bool)>,
+        read_at: DispatchMark,
+    ) -> Result<BatchAck, &'static str> {
         let mut session = self
             .session(session_ref)
             .map_err(unreadable!())?
@@ -78,24 +129,33 @@ impl Runner {
         if session.parked {
             return Err("host_parked");
         }
-        // From here on the session is read as the move leaves it: on its new line, where
-        // the survivors keep their numbers and every message after them is new.
+        // A cut needs only the entry index, with no kept body read from the host. A copy
+        // reads the kept bodies and replaces `session` with its planned new-line record.
         let moving = match rewrite {
-            Some(rewrite) => {
-                // A turn stored earlier without an owner is settled on the line it was
-                // stored on, before the move leaves that line.
+            Some((rewrite, force_copy)) => {
+                // Settle a previously unowned turn on the line where it was stored,
+                // before the cut removes entries or the copy moves to another line.
                 self.settle_deferred_turns(session_ref, &session)
                     .map_err(unreadable!())?;
                 let moving = self
-                    .plan_surviving_prefix(session_ref, session, rewrite.count, guard)
+                    .plan_prefix_rewrite(
+                        session_ref,
+                        &mut session,
+                        rewrite.count,
+                        force_copy,
+                        guard,
+                    )
                     .await?;
-                session = moving.session.clone();
-                Some((moving, rewrite.earlier_ids))
+                Some((moving, &rewrite.earlier_ids))
             }
             None => None,
         };
-        // A message the rewrite stores again, under its id or under the id it was stored
-        // under before, keeps the run its removed entry had and the time it was stored.
+        // The plan carries a removed entry's run, write time and delivery for the same
+        // message stored again, including a new id mapped by earlier_ids. The surviving
+        // mid_owner table is consulted only for user ids and parent ids below: a reply
+        // with no parent needs the plan's run, or it would take the newest kept entry's
+        // run. Usage/step marks, recorded calls and part numbers survive the cut separately
+        // (store::truncate's module notes); they don't supply that reply's run.
         let restored = |mid: &str| -> Option<&super::lineage::RemovedEntry> {
             let (moving, earlier) = moving.as_ref()?;
             moving
@@ -106,12 +166,6 @@ impl Runner {
             for message in &mut batch.messages {
                 pi_served(message)?;
             }
-        }
-        if batch.resync.is_some() {
-            let ack = self
-                .resync_window(session_ref, session, &batch, guard)
-                .await?;
-            return Ok(ack);
         }
         // A message the host is still writing (`live`), or one the module would have to
         // read back from the host itself (`point_read`), was only ever sent by OpenCode 1's
@@ -168,7 +222,7 @@ impl Runner {
                 .store
                 .write(session_ref, |tx| {
                     let (_, mut state) = tx.transport()?;
-                    // The line the session is on (a rewrite's move isn't written here).
+                    // The line the session is on; the rewrite is not written here.
                     state["lineage"] = json!(batch.lineage);
                     state["ingest_error"] = json!("invalid_message");
                     state["refusal"] = json!({"reason":"transcript_unreadable"});
@@ -193,7 +247,7 @@ impl Runner {
             return Err("invalid_message");
         }
         // A turn stored earlier without an owner may have one by now. Settle it first, so
-        // the entries below follow its run (a rewrite settled it before planning its move).
+        // the entries below follow its run (a rewrite settled it before planning its cut or copy).
         if moving.is_none() {
             self.settle_deferred_turns(session_ref, &session)
                 .map_err(unreadable!())?;
@@ -233,7 +287,7 @@ impl Runner {
             .store
             .snapshot(session_ref, |tx| {
                 let current = match &moving {
-                    // The new line isn't written yet.
+                    // The planned cut or copy has not been written yet.
                     Some((moving, _)) => moving.newest_kept_run(),
                     None => tx.newest_entry_run(&session.lineage)?.flatten(),
                 };
@@ -264,7 +318,7 @@ impl Runner {
                     }
                     let unnumbered = match tx.message_assignment(&message.mid)? {
                         None => true,
-                        // A number the move forgets before the message is stored.
+                        // A number the rewrite forgets before the message is stored.
                         Some(assigned) => moving.as_ref().is_some_and(|(moving, _)| {
                             moving.forgets(&message.mid, assigned.ordinal)
                         }),
@@ -440,11 +494,11 @@ impl Runner {
             .store
             .write(session_ref, |tx| {
                 if let Some((moving, earlier)) = &moving {
-                    moving.write(tx)?;
+                    moving.write(tx, now)?;
                     super::lineage::rewrite_step(session_ref, super::lineage::RewriteStep::Moved)?;
                     // A step counted under the id its message had before is the same
                     // step stored again: it isn't counted twice.
-                    for (mid, earlier) in earlier {
+                    for (mid, earlier) in *earlier {
                         if mid != earlier && moving.removed(earlier).is_some() {
                             tx.count_step_as(earlier, mid)?;
                         }
@@ -676,12 +730,9 @@ impl Runner {
                     state["render_seq"] = json!(render_seq);
                     state["last_step"] = json!(step);
                 }
-                if let Some(refusal) = batch.refusal {
+                if let Some(refusal) = &batch.refusal {
                     tx.refuse_window(&refusal.reason, now)?;
                     state["refusal"] = json!(refusal);
-                }
-                if let Some(resync) = batch.resync {
-                    state["resync"] = resync;
                 }
                 let seq = tx.put_transport(&state)?;
                 if moving.is_some() {
@@ -704,6 +755,18 @@ impl Runner {
             })
             .map_err(|error| {
                 let detail = error.to_string();
+                if detail.contains(super::lineage::PREFIX_MOVED) {
+                    // Retirement can run under the send gate without this session lock
+                    // (sweep and send's expiry path), invalidating the plan. This write
+                    // rolled back; SESSION_BUSY asks the host to read and submit again.
+                    return crate::bridge::shim_v4::SESSION_BUSY;
+                }
+                if detail.contains(super::lineage::PREFIX_UNFIT) {
+                    // Defensive against a future retained-window writer outside the
+                    // session lock. Leave it unrecorded: batch_locked_inner retries once
+                    // with a copy instead of handing the signal to the host.
+                    return super::lineage::PREFIX_UNFIT;
+                }
                 // A test stopped the module mid-write: nothing after that point runs.
                 if super::lineage::rewrite_interrupted(&detail) {
                     return "rewrite_interrupted";
@@ -985,6 +1048,12 @@ pub(super) fn fill_step_facts(
     facts: &crate::bridge::shim_v4::StepFacts,
 ) {
     let bare = entry.provider.is_empty() && entry.model.is_empty();
+    if entry.host_request_id.is_none() {
+        entry.host_request_id.clone_from(&facts.host_request_id);
+    }
+    if entry.host_message_id.is_none() {
+        entry.host_message_id.clone_from(&facts.host_message_id);
+    }
     if entry.finish.is_none() {
         entry.finish.clone_from(&facts.finish_reason);
     }
@@ -1016,6 +1085,16 @@ pub(super) fn fill_step_facts(
         usage.output_tokens = facts.output_tokens;
         usage.reasoning_tokens = facts.reasoning_tokens;
     }
+    if bare {
+        if let Some(timing) = &facts.step_timing {
+            // An API-error row is not an answer, but an observed model request still
+            // finished: count it once and publish its failed or stopped ending.
+            entry.step_timing = Some(timing.clone());
+            entry.step = true;
+            entry.completed_step = timing.ending == crate::bridge::shim_v4::StepEnding::Completed;
+            entry.errored = !entry.completed_step;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1035,6 +1114,11 @@ mod step_facts_tests {
             cache_write_tokens: Some(3),
             output_tokens: Some(4),
             reasoning_tokens: Some(5),
+            step_timing: Some(crate::bridge::shim_v4::StepTiming {
+                started_at_ms: 10,
+                finished_at_ms: 20,
+                ending: crate::bridge::shim_v4::StepEnding::Failed,
+            }),
             ..Default::default()
         }
     }
@@ -1071,6 +1155,15 @@ mod step_facts_tests {
             assert_eq!(
                 summary(&filled.run_facts),
                 summary(&read.run_facts),
+                "{profile}"
+            );
+            assert_eq!(filled.run_facts.step_timing, None, "{profile}");
+            assert_eq!(
+                filled.run_facts.errored, read.run_facts.errored,
+                "{profile}"
+            );
+            assert_eq!(
+                filled.run_facts.completed_step, read.run_facts.completed_step,
                 "{profile}"
             );
         }

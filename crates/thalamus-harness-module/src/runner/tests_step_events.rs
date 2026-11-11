@@ -13,6 +13,8 @@ use std::time::Duration;
 use thalamus_harness::contract::HarnessIdentity;
 
 fn publisher(f: &Fixture) -> Arc<Publisher> {
+    f.runner.set_step_message_id(false);
+    f.runner.set_claude_code_step_key(false);
     let publisher = Publisher::open(f.store.clone(), &crate::health::Health::default()).unwrap();
     f.runner.set_step_publisher(publisher.clone());
     publisher
@@ -589,9 +591,8 @@ async fn a_step_recorded_with_its_runs_end_goes_out_before_that_end() {
 }
 
 /// A runner's `role.describe` declares `step_events` exactly when its sessions publish
-/// step hints: a declaring runner queues a hint for every step it records, and a runner
-/// that queues one declares the group, with the policy the hints follow. OpenCode 2 and
-/// Pi publish; Claude Code doesn't yet.
+/// step hints: a declaring runner builds a hint for every recorded step, and a runner
+/// that builds one declares the group, with the policy the hints follow.
 #[tokio::test]
 async fn a_runner_publishes_step_hints_exactly_when_its_describe_declares_them() {
     let f = fixture();
@@ -624,16 +625,55 @@ async fn a_runner_publishes_step_hints_exactly_when_its_describe_declares_them()
         ),
     ] {
         host_session_as(&f, &key, harness, identity);
-        let queued = store_row(&f, &publisher, &key, harness, (&run, mid, row), None).await;
+        let session = f.runner.session(&key).unwrap().unwrap();
+        let mut facts = super::super::store::entry_codec::for_harness(harness)
+            .unwrap()
+            .decode(row)
+            .run_facts;
+        if harness == crate::claude_code::HARNESS {
+            super::super::window_ingest::fill_step_facts(
+                &mut facts,
+                &crate::bridge::shim_v4::StepFacts {
+                    mid: mid.into(),
+                    host_message_id: Some(mid.into()),
+                    provider: "anthropic".into(),
+                    model: "claude-haiku-5-5".into(),
+                    step_timing: Some(crate::bridge::shim_v4::StepTiming {
+                        started_at_ms: 10,
+                        finished_at_ms: 20,
+                        ending: crate::bridge::shim_v4::StepEnding::Completed,
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        let notice = super::notice(
+            &session,
+            None,
+            &super::RecordedStep {
+                lineage: &session.lineage,
+                ordinal: 1,
+                mid,
+                run_id: &run,
+                row,
+                facts: &facts,
+            },
+            None,
+        );
         let declares = describe["capabilities"]
             .as_array()
             .unwrap()
             .iter()
             .any(|group| group == "step_events");
+        let count = if harness == crate::claude_code::HARNESS {
+            usize::from(notice.is_some())
+        } else {
+            steps(&store_row(&f, &publisher, &key, harness, (&run, mid, row), None).await).len()
+        };
         assert_eq!(
-            steps(&queued).len(),
+            count,
             usize::from(declares),
-            "{harness}: declares step_events: {declares}, queued {queued:?}"
+            "{harness}: declares step_events: {declares}"
         );
         if declares {
             assert_eq!(
@@ -642,8 +682,95 @@ async fn a_runner_publishes_step_hints_exactly_when_its_describe_declares_them()
                 "{harness}"
             );
         }
-        let expected = harness != crate::claude_code::HARNESS;
-        assert_eq!(declares, expected, "{harness} declares step_events");
+        assert!(declares, "{harness} declares step_events");
+    }
+}
+
+#[tokio::test]
+async fn claude_code_hints_keep_reported_zeros_and_observed_endings_without_cache() {
+    use crate::bridge::shim_v4::{RowKind, StepEnding, StepFacts, StepTiming};
+    let f = fixture();
+    let (key, run) = active_run(&f).await;
+    host_session_as(
+        &f,
+        &key,
+        crate::claude_code::HARNESS,
+        HarnessIdentity::ClaudeCode,
+    );
+    let session = f.runner.session(&key).unwrap().unwrap();
+    let row = json!({"role": "assistant", "content": [{"type": "text", "text": "answer"}]});
+    for (ending, status) in [
+        (StepEnding::Completed, "completed"),
+        (StepEnding::Failed, "failed"),
+        (StepEnding::Interrupted, "interrupted"),
+    ] {
+        let mut facts = super::super::store::entry_codec::for_harness(crate::claude_code::HARNESS)
+            .unwrap()
+            .decode(&row)
+            .run_facts;
+        super::super::window_ingest::fill_step_facts(
+            &mut facts,
+            &StepFacts {
+                mid: "msg_cc".into(),
+                host_message_id: Some("msg_cc".into()),
+                provider: "anthropic".into(),
+                model: "claude-haiku-5-5".into(),
+                row_kind: Some(if ending == StepEnding::Failed {
+                    RowKind::ApiError
+                } else {
+                    RowKind::Normal
+                }),
+                input_tokens: Some(0),
+                cached_input_tokens: Some(0),
+                cache_write_tokens: Some(0),
+                output_tokens: Some(7),
+                reasoning_tokens: None,
+                step_timing: Some(StepTiming {
+                    started_at_ms: 10,
+                    finished_at_ms: 20,
+                    ending,
+                }),
+                ..Default::default()
+            },
+        );
+        let notice = super::notice(
+            &session,
+            None,
+            &super::RecordedStep {
+                lineage: &session.lineage,
+                ordinal: 1,
+                mid: "msg_cc",
+                run_id: &run,
+                row: &row,
+                facts: &facts,
+            },
+            Some(cache_of(300_000)),
+        )
+        .unwrap();
+        let hint = decoded(&notice);
+        assert_eq!(hint.terminal_status, status);
+        assert_eq!((hint.started_at_ms, hint.finished_at_ms), (10, 20));
+        assert_eq!(
+            (
+                hint.input_tokens,
+                hint.cached_input_tokens,
+                hint.cache_write_tokens,
+                hint.output_tokens
+            ),
+            (Some(0), Some(0), Some(0), Some(7))
+        );
+        assert_eq!(hint.reasoning_tokens, None);
+        assert_eq!(hint.reasoning_included_in_output, None);
+        assert!(hint.cache.is_none());
+        let cancelled = super::host_step(crate::claude_code::HARNESS, &row, &facts, true).unwrap();
+        assert_eq!(
+            cancelled.terminal_status,
+            if ending == StepEnding::Interrupted {
+                "cancelled"
+            } else {
+                status
+            }
+        );
     }
 }
 
@@ -1028,4 +1155,388 @@ async fn a_report_arriving_after_the_row_leaves_the_event_without_cache_facts() 
         json!({"no_report_yet": 1, "report_without_cache": 0}),
         "the late match does not count the event again"
     );
+}
+
+/// Fixed identities keep compatibility assertions independent of generated run ids.
+async fn fixed_step(harness: &str) -> (Fixture, SessionRecord, Value, super::EntryFacts) {
+    let f = fixture();
+    let (key, _) = active_run(&f).await;
+    let mut session = f.runner.session(&key).unwrap().unwrap();
+    session.harness = harness.into();
+    session.session = "s1".into();
+    session.lineage = "lineage".into();
+    let row = match harness {
+        "opencode2" => opencode2_step("reply", 10, 20, "stop", json!({"input": 11, "output": 7})),
+        "pi" => pi_step("reply", Some("stop")),
+        "claude-code" => {
+            json!({"role": "assistant", "content": [{"type": "text", "text": "step"}]})
+        }
+        _ => unreachable!(),
+    };
+    let mut facts = super::super::store::entry_codec::for_harness(harness)
+        .unwrap()
+        .decode(&row)
+        .run_facts;
+    if harness == crate::claude_code::HARNESS {
+        super::super::window_ingest::fill_step_facts(
+            &mut facts,
+            &crate::bridge::shim_v4::StepFacts {
+                mid: "reply".into(),
+                provider: "anthropic".into(),
+                model: "claude-opus-4-5".into(),
+                input_tokens: Some(11),
+                output_tokens: Some(7),
+                step_timing: Some(crate::bridge::shim_v4::StepTiming {
+                    started_at_ms: 10,
+                    finished_at_ms: 20,
+                    ending: crate::bridge::shim_v4::StepEnding::Completed,
+                }),
+                ..Default::default()
+            },
+        );
+    }
+    (f, session, row, facts)
+}
+
+fn fixed_notice(
+    session: &SessionRecord,
+    row: &Value,
+    facts: &super::EntryFacts,
+    mid: &str,
+    message_id: bool,
+) -> Notice {
+    super::notice_with_switches(
+        session,
+        None,
+        &super::RecordedStep {
+            lineage: &session.lineage,
+            ordinal: 1,
+            mid,
+            run_id: "run-1",
+            row,
+            facts,
+        },
+        None,
+        message_id,
+        false,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn message_id_off_is_byte_identical_for_every_host() {
+    // The shipped default: this stops compiling if the switch is committed off.
+    const { assert!(super::MESSAGE_ID) };
+    let recorded = [
+        (
+            "opencode2",
+            r#"{"runner":"thalamus-harness","session_ref":"195525b9a0da4dd28bb9ce4e999404ce","log_incarnation":"lineage","seq":1,"run_id":"run-1","step_id":"reply","attempt":1,"terminal_status":"completed","harness_step_ref":"reply","harness":"opencode2","session":"s1","provider":"anthropic","model":"claude-opus-4-5","input_tokens":11,"output_tokens":7,"finish_reason":"stop","started_at_ms":10,"finished_at_ms":20}"#,
+        ),
+        (
+            "pi",
+            r#"{"runner":"thalamus-harness","session_ref":"ea0ae29bb13b0fe0b53482b22a6fd57f","log_incarnation":"lineage","seq":1,"run_id":"run-1","step_id":"reply","attempt":1,"terminal_status":"completed","harness_step_ref":"pi:message:reply:1793787341765:anthropic:claude-opus-4-5:Some(11):Some(7):Some(900):Some(0)","harness":"pi","session":"s1","provider":"anthropic","model":"claude-opus-4-5","input_tokens":11,"cached_input_tokens":900,"output_tokens":7,"finish_reason":"stop","started_at_ms":1793787339000,"finished_at_ms":1793787341765}"#,
+        ),
+        (
+            "claude-code",
+            r#"{"runner":"thalamus-harness","session_ref":"cb2c568e869581765be4eac1746afc63","log_incarnation":"lineage","seq":1,"run_id":"run-1","step_id":"reply","attempt":1,"terminal_status":"completed","harness_step_ref":"reply","harness":"claude-code","session":"s1","provider":"anthropic","model":"claude-opus-4-5","input_tokens":11,"output_tokens":7,"started_at_ms":10,"finished_at_ms":20}"#,
+        ),
+    ];
+    for (harness, expected) in recorded {
+        let (_f, session, row, facts) = fixed_step(harness).await;
+        let notice = fixed_notice(&session, &row, &facts, "reply", false);
+        println!("BEFORE_{harness} {}", notice.body);
+        assert_eq!(notice.body, expected, "{harness}");
+    }
+}
+
+#[tokio::test]
+async fn message_id_on_names_only_a_placed_reply_and_uses_contract_validation() {
+    for harness in ["opencode2", "pi", "claude-code"] {
+        let (_f, session, row, mut facts) = fixed_step(harness).await;
+        for mid in ["x".to_owned(), "~".repeat(256)] {
+            let notice = fixed_notice(&session, &row, &facts, &mid, true);
+            assert_eq!(
+                decoded(&notice).message_id.as_deref(),
+                Some(mid.as_str()),
+                "{harness}"
+            );
+        }
+        for mid in ["", " ", "bad\nid", "é", &"x".repeat(257)] {
+            let notice = fixed_notice(&session, &row, &facts, mid, true);
+            assert_eq!(decoded(&notice).message_id, None, "{harness}: {mid:?}");
+        }
+        let notice = fixed_notice(&session, &row, &facts, "reply", true);
+        println!("MESSAGE_ID_ON_{harness} {}", notice.body);
+        facts.errored = true;
+        assert_eq!(
+            decoded(&fixed_notice(
+                &session,
+                &row,
+                &facts,
+                "error-placeholder",
+                true
+            ))
+            .message_id,
+            None
+        );
+    }
+}
+
+#[tokio::test]
+async fn message_id_on_matches_opencode2_session_read() {
+    let f = fixture();
+    let publisher = Publisher::open(f.store.clone(), &crate::health::Health::default()).unwrap();
+    f.runner.set_step_publisher(publisher.clone());
+    let (key, _) = active_run(&f).await;
+    f.host.push(opencode2_step(
+        "reply",
+        10,
+        20,
+        "stop",
+        json!({"input":11,"output":7}),
+    ));
+    f.host.stop_turn(&f.host.only());
+    f.observe(&key).await;
+    let page = f
+        .call(
+            &owner(),
+            "session.read",
+            json!({"from_ordinal":1,"limit":50}),
+        )
+        .await
+        .unwrap();
+    let reply = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["mid"] == "reply")
+        .unwrap();
+    let queued = publisher.pending_for_test(3).await;
+    let hints = steps(&queued);
+    assert_eq!(hints.len(), 1);
+    assert_eq!(hints[0].message_id.as_deref(), reply["mid"].as_str());
+}
+
+fn claude_key_notice(
+    session: &SessionRecord,
+    row: &Value,
+    facts: &super::EntryFacts,
+    key_on: bool,
+) -> Option<Notice> {
+    super::notice_with_switches(
+        session,
+        None,
+        &super::RecordedStep {
+            lineage: &session.lineage,
+            ordinal: 1,
+            mid: "reply",
+            run_id: "run-1",
+            row,
+            facts,
+        },
+        None,
+        false,
+        key_on,
+    )
+}
+
+#[tokio::test]
+async fn claude_code_step_key_off_is_byte_identical() {
+    let (_f, session, row, mut facts) = fixed_step("claude-code").await;
+    facts.host_request_id = Some("req_reply".into());
+    facts.host_message_id = Some("provider_reply".into());
+    let notice = claude_key_notice(&session, &row, &facts, false).unwrap();
+    assert_eq!(
+        notice.body,
+        r#"{"runner":"thalamus-harness","session_ref":"cb2c568e869581765be4eac1746afc63","log_incarnation":"lineage","seq":1,"run_id":"run-1","step_id":"reply","attempt":1,"terminal_status":"completed","harness_step_ref":"reply","harness":"claude-code","session":"s1","provider":"anthropic","model":"claude-opus-4-5","input_tokens":11,"output_tokens":7,"started_at_ms":10,"finished_at_ms":20}"#
+    );
+}
+
+#[tokio::test]
+async fn claude_code_step_key_on_uses_request_then_message_and_never_invents_one() {
+    // The shipped default: this stops compiling if the switch is committed off.
+    const { assert!(crate::claude_code::billing::STEP_KEY_AND_OWNER_SESSION) };
+    let (_f, session, row, mut facts) = fixed_step("claude-code").await;
+    facts.host_request_id = Some("req_reply".into());
+    facts.host_message_id = Some("provider_reply".into());
+    let keyed = claude_key_notice(&session, &row, &facts, true).unwrap();
+    assert_eq!(
+        decoded(&keyed).harness_step_ref.as_deref(),
+        Some("req_reply")
+    );
+    println!("STEP_KEY_ON_claude-code {}", keyed.body);
+    facts.host_request_id = None;
+    let fallback = claude_key_notice(&session, &row, &facts, true).unwrap();
+    assert_eq!(
+        decoded(&fallback).harness_step_ref.as_deref(),
+        Some("provider_reply")
+    );
+    let logs = Logs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_ansi(false)
+        .finish();
+    facts.host_message_id = None;
+    {
+        let _logging = tracing::subscriber::set_default(subscriber);
+        assert!(claude_key_notice(&session, &row, &facts, true).is_none());
+    }
+    let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(logged.matches("WARN").count(), 1, "{logged}");
+    assert!(
+        logged.contains("session=s1") && logged.contains("mid=\"reply\""),
+        "{logged}"
+    );
+    assert!(
+        !logged.contains("content") && !logged.contains("provider_reply"),
+        "{logged}"
+    );
+    for invalid in ["", " ", "req bad", "req\nbad", "req\u{7f}"] {
+        facts.host_request_id = Some(invalid.into());
+        facts.host_message_id = Some("provider_reply".into());
+        assert!(
+            claude_key_notice(&session, &row, &facts, true).is_none(),
+            "{invalid:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn claude_code_failed_and_zero_usage_step_keys_keep_the_same_bytes() {
+    let (_f, session, row, mut facts) = fixed_step("claude-code").await;
+    for failed in [false, true] {
+        if !failed {
+            facts.usage = cortexkit_role_llm_runner::run::StepUsage::unreported();
+            facts.usage.input_tokens = Some(0);
+            facts.usage.output_tokens = Some(0);
+        } else {
+            facts.usage.input_tokens = Some(11);
+            facts.usage.output_tokens = Some(7);
+        }
+        facts.errored = failed;
+        facts.step_timing.as_mut().unwrap().ending = if failed {
+            crate::bridge::shim_v4::StepEnding::Failed
+        } else {
+            crate::bridge::shim_v4::StepEnding::Completed
+        };
+        let off = claude_key_notice(&session, &row, &facts, false).unwrap();
+        let on = claude_key_notice(&session, &row, &facts, true).unwrap();
+        assert_eq!(on.body, off.body);
+        assert_eq!(decoded(&on).harness_step_ref.as_deref(), Some("reply"));
+        if failed {
+            println!("FAILED_CLAUDE_STEP {}", on.body);
+        }
+    }
+}
+
+#[tokio::test]
+async fn step_event_switches_are_independent_on_every_host() {
+    for harness in ["opencode2", "pi", "claude-code"] {
+        let (_f, session, row, mut facts) = fixed_step(harness).await;
+        facts.host_request_id = Some("req_reply".into());
+        facts.host_message_id = Some("provider_reply".into());
+        for message_id in [false, true] {
+            for key_on in [false, true] {
+                let notice = super::notice_with_switches(
+                    &session,
+                    None,
+                    &super::RecordedStep {
+                        lineage: &session.lineage,
+                        ordinal: 1,
+                        mid: "reply",
+                        run_id: "run-1",
+                        row: &row,
+                        facts: &facts,
+                    },
+                    None,
+                    message_id,
+                    key_on,
+                )
+                .unwrap();
+                let hint = decoded(&notice);
+                assert_eq!(hint.message_id.as_deref(), message_id.then_some("reply"));
+                let legacy = super::harness_step_ref(harness, &row, "reply").unwrap();
+                assert_eq!(
+                    hint.harness_step_ref.as_deref(),
+                    Some(if harness == "claude-code" && key_on {
+                        "req_reply"
+                    } else {
+                        &legacy
+                    })
+                );
+                if message_id && key_on {
+                    println!("BOTH_ON_{harness} {}", notice.body);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn host_step_ids_never_change_stored_entries_bodies_or_digests() {
+    use super::super::store::{entry_codec, transcript::NewEntry, window::WindowInput};
+    for harness in ["opencode2", "pi", "claude-code"] {
+        let mut before = None;
+        for ids_present in [false, true] {
+            let (f, session, row, _) = fixed_step(harness).await;
+            let raw = row.to_string();
+            let codec = entry_codec::for_harness(harness).unwrap();
+            let mut entry = entry_codec::decode_with_id(codec, &row, "reply");
+            let digests = (entry.semantic_digest.clone(), entry.content_digest.clone());
+            if ids_present {
+                super::super::window_ingest::fill_step_facts(
+                    &mut entry.run_facts,
+                    &crate::bridge::shim_v4::StepFacts {
+                        host_request_id: Some("req_not_stored".into()),
+                        host_message_id: Some("msg_not_stored".into()),
+                        ..Default::default()
+                    },
+                );
+            }
+            assert_eq!(entry.value.to_string(), raw);
+            assert_eq!(
+                (entry.semantic_digest.clone(), entry.content_digest.clone()),
+                digests
+            );
+            let key = owner().session_ref().unwrap();
+            f.runner
+                .store
+                .write(&key, |tx| {
+                    tx.put_session(&session, 1_000_000)?;
+                    tx.create_lineage(&session.lineage)?;
+                    tx.ingest_decoded_window(
+                        &session,
+                        &[WindowInput {
+                            entry: NewEntry {
+                                raw: &raw,
+                                written_at: 1000,
+                                run_id: None,
+                                delivered_as: None,
+                                tag_rendered: false,
+                            },
+                            tags: &[],
+                        }],
+                        &[entry],
+                        None,
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let stored = f
+                .runner
+                .store
+                .snapshot(&key, |tx| {
+                    Ok((
+                        tx.full_entry_index(&session.lineage)?.entries,
+                        tx.entry_size(&session.lineage, 0)?,
+                    ))
+                })
+                .unwrap();
+            if let Some(before) = &before {
+                assert_eq!(&stored, before, "{harness}");
+            } else {
+                before = Some(stored);
+            }
+        }
+    }
 }

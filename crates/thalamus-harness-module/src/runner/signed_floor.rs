@@ -53,9 +53,12 @@ pub const SIGNED_FLOOR_UNAVAILABLE: &str = "signed_floor_unavailable";
 pub struct Floor {
     /// The stable id of the entry the floor goes through. Signed parts in it and in every
     /// entry before it on the active path are left out of every request; a mid the path
-    /// doesn't hold covers nothing. When an undo or a revert takes this entry out, the
-    /// same write moves the floor to the newest surviving assistant entry at or before
-    /// `through_ordinal`, or clears it when none survives ([`settle`]).
+    /// doesn't hold covers nothing, so while the line doesn't hold the floor's entry the
+    /// floor strips nothing and exempts nothing from a view's checks, and it applies again
+    /// as soon as that entry is back on the line. When an undo or a revert takes this
+    /// entry out, the same write moves the floor to the newest surviving assistant entry
+    /// at or before `through_ordinal`; with none surviving, the floor stays as it is
+    /// ([`settle`]). A floor is never deleted: it only moves forward.
     pub through_mid: String,
     /// That entry's ordinal when the floor was recorded, for [`settle`].
     pub through_ordinal: u64,
@@ -174,7 +177,12 @@ pub(crate) fn keep_digest(tx: &super::store::Tx<'_>, tools_digest: String) -> ru
 /// - When the line holds entries but not the floor's (an undo or a revert took it out in
 ///   this write), the floor moves to the newest assistant entry left at or before its
 ///   ordinal: every entry left there was covered already, so what the floor covers
-///   doesn't change. With none left, nothing signed remains to strip, and the floor goes.
+///   doesn't change.
+/// - With no assistant entry left there, the floor stays exactly as it is. A line cut
+///   short can get its entries back, and the compaction provider keeps the floor it was
+///   told about and builds views on it; a floor that went would leave the two disagreeing
+///   about what is signed once the entries returned. While its entry is off the line the
+///   floor covers nothing, and it applies again, with no write, once that entry is back.
 /// - A line that holds no entry yet is left as it is: its entries are still to come.
 pub(crate) fn settle(tx: &super::store::Tx<'_>, lineage: &str) -> rusqlite::Result<()> {
     let Some(floor) = tx.signed_floor()? else {
@@ -196,10 +204,29 @@ pub(crate) fn settle(tx: &super::store::Tx<'_>, lineage: &str) -> rusqlite::Resu
             })
         }
         None => {
-            tracing::info!(target: "runner", from = %floor.through_mid,
-                "the signed floor's entry left the history with every entry before it; the floor goes");
-            tx.clear_signed_floor()
+            tracing::info!(target: "runner", through = %floor.through_mid,
+                "the signed floor's entry left the history with every entry before it; the floor is kept and applies again when its entry returns");
+            Ok(())
         }
+    }
+}
+
+/// The floor a compaction provider is told about, in Setup and in every notice's and
+/// ride's conditions (compaction contract W3.5): `floor` while `lineage`, the session's
+/// current history line, holds its entry, else none. A floor whose entry is off the line
+/// is kept ([`settle`]) and still applies to rendering, where it covers nothing, but is
+/// reported absent until its entry is back; then it is reported again. Whether the line
+/// holds the entry comes from the runner's entry index, one lookup by id: never from the
+/// entries a step or notice happens to hold, which are often only the window after a cut,
+/// where a floor before that cut is still on the history.
+pub(crate) fn reported(
+    tx: &super::store::Tx<'_>,
+    lineage: &str,
+    floor: Option<Floor>,
+) -> rusqlite::Result<Option<Floor>> {
+    match floor {
+        Some(floor) if tx.entry_ordinal(lineage, &floor.through_mid)?.is_some() => Ok(Some(floor)),
+        _ => Ok(None),
     }
 }
 
@@ -623,6 +650,22 @@ impl super::Runner {
         Ok(())
     }
 
+    /// [`reported`] for `floor`, a floor of `session` read for a step, on the session's
+    /// current history line.
+    pub(crate) fn reported_floor(
+        &self,
+        session_ref: &str,
+        session: &super::SessionRecord,
+        floor: Option<Floor>,
+    ) -> Result<Option<Floor>, super::Refusal> {
+        if floor.is_none() {
+            return Ok(None);
+        }
+        Ok(self
+            .store
+            .snapshot(session_ref, |tx| reported(tx, &session.lineage, floor))?)
+    }
+
     /// The session's signed floor as the store holds it, for tests.
     #[cfg(test)]
     pub(crate) fn stored_floor(&self, session_ref: &str) -> Option<Floor> {
@@ -675,6 +718,15 @@ impl super::Runner {
         let entries = self.map_rows(session_ref, &session, &rows, None).await?;
         let drops = drop_edits(&entries, &key.floor.through_mid, &[]);
         let drops: FloorDropMap = std::sync::Arc::new(drop_map(&drops));
+        // A floor whose entry the history doesn't hold covers nothing now, but the entry
+        // can come back by an append that changes neither the line nor its version, and
+        // the floor must apply again then: such an answer isn't kept.
+        if !entries
+            .iter()
+            .any(|entry| entry.mid == key.floor.through_mid)
+        {
+            return Ok(drops);
+        }
         self.floor_drops
             .drops
             .lock()

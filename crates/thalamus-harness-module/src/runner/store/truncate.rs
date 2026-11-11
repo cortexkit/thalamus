@@ -2,13 +2,31 @@
 //! and the runner drops the same entries from the end of the session's current history
 //! line, with everything stored only about them, in one write. The line keeps its id;
 //! the session's history version rises in place.
+//! The same cut serves a host replacing messages after a kept prefix (`PrefixPlan`),
+//! with the replacement entries stored before that transaction commits.
 //!
 //! The catalog row of a line is both the line's read bound and the next ordinal to hand
 //! out, a full read of the line expects its rows to run contiguously up to that end, and
 //! the store's open check compares the catalog with the rows it counts. So the removed
 //! rows are deleted, never kept behind a lowered end, and the catalog is moved back to
-//! describe the rows that remain. A build that predates this sees an ordinary shorter
-//! line and needs nothing to roll back.
+//! describe the rows that remain. Readers see an ordinary shorter line with contiguous
+//! rows up to its catalog end.
+//! No stored shape changes: a build from before in-place prefix rewrites reads the cut
+//! and appended line as an ordinary line and needs no conversion or repair on rollback.
+//!
+//! Lifetime message assignments from `keep_end` on are all forgotten, including any
+//! assignment with no entry on the line. Assignments before the cut are not inspected:
+//! unlike `Tx::forget_numbers_off_line` after a copy, a cut does not sweep an off-line
+//! assignment inside the kept prefix.
+//!
+//! A retained window is clean when every lifetime assignment at or above its first
+//! ordinal names a message with an entry on the current line. Ordinary intake inserts
+//! each entry with its assignment in one transaction; deleting suffix entries and all
+//! suffix assignments preserves this invariant. A legacy assignment for an absent
+//! message before `keep_end` is left untouched by a cut: a resent message still looks
+//! numbered to intake's fresh-turn classification. A copy's off-line-number sweep
+//! removes that assignment; this suffix-only operation does not repair a dirty prefix.
+//! Historical shown part numbers (`runner_part_number`) are a separate table and stay.
 //!
 //! The work is proportional to what is removed: each statement reads or deletes rows by
 //! a key that starts at the removed entries (their ordinals, or their message ids), never
@@ -26,10 +44,10 @@
 //!   again would undo that.
 //! - session usage, and the per-message marks that keep a step from being counted twice:
 //!   usage is spend, which never decreases on a revert (llm-runner §4.3).
-//! - which run each message belongs to (`harness_runner_mid_owner`), recorded from send
-//!   receipts as well as from entries: it is read only when a message is stored, so it
-//!   matters only if the host brings a removed message back, and then that message is
-//!   stored under its own run again.
+//! - run owners recorded from receipts and entries (`harness_runner_mid_owner`): intake
+//!   consults them for user ids and parent ids when messages return. It does not look up
+//!   an unparented reply's own id there, so prefix rewrites also carry each removed
+//!   entry's run in their plan for replies stored again.
 //! - person-only command invocations: their own retention ends them.
 //! - the compaction service's own state (its views, window base, part numbers and reply
 //!   views, kept by `crate::neutral`): a compaction step finds a base or view edit that
@@ -39,7 +57,8 @@
 use super::*;
 use crate::runner::SessionRecord;
 
-/// Where an undo cuts a history line, as planned from a read of it.
+/// A planned removal of a history line's newest entries, used by undo, prefix
+/// replacement and host-journal intake.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LineCut {
     pub lineage: String,
@@ -108,6 +127,23 @@ fn count(read: usize, written: usize, statement: &rusqlite::Statement<'_>) {
 }
 
 impl Tx<'_> {
+    /// [`Self::truncate_line`], and on `Cut` also record in the same transaction that
+    /// the raised history version changed nothing before `cut.keep_end`, so a history
+    /// cursor anchored before it stays valid. `Moved` (the line no longer matches the
+    /// plan) and `Unfit` (the suffix cannot be cut in place) write nothing. The caller may store
+    /// replacement entries after the cut before committing.
+    pub(crate) fn cut_current_line(
+        &mut self,
+        cut: &LineCut,
+        now: u64,
+    ) -> rusqlite::Result<CutOutcome> {
+        let outcome = self.truncate_line(cut, now)?;
+        if matches!(outcome, CutOutcome::Cut(_)) {
+            self.note_history_rewrite(Some(cut.keep_end))?;
+        }
+        Ok(outcome)
+    }
+
     /// Run one statement of the cut, counting its work for the tests.
     fn cut_execute(&self, sql: &str, params: impl rusqlite::Params) -> rusqlite::Result<usize> {
         let mut statement = self.tx.prepare(sql)?;
@@ -139,6 +175,37 @@ impl Tx<'_> {
             .cut_query(
                 "SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3",
                 params![self.session_ref, lineage, mid],
+                |r| r.get(0),
+            )?
+            .pop())
+    }
+
+    /// The ordinal of message `mid` on `lineage` and the digest it is stored under, if
+    /// the line holds it.
+    pub(crate) fn line_digest(
+        &self,
+        lineage: &str,
+        mid: &str,
+    ) -> rusqlite::Result<Option<(u64, String)>> {
+        Ok(self
+            .cut_query(
+                "SELECT ordinal, entry_digest FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3",
+                params![self.session_ref, lineage, mid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+            .pop())
+    }
+
+    /// The id of the entry at `ordinal` on `lineage`, if the line holds one there.
+    pub(crate) fn line_mid_at(
+        &self,
+        lineage: &str,
+        ordinal: u64,
+    ) -> rusqlite::Result<Option<String>> {
+        Ok(self
+            .cut_query(
+                "SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
+                params![self.session_ref, lineage, ordinal],
                 |r| r.get(0),
             )?
             .pop())
@@ -197,11 +264,14 @@ impl Tx<'_> {
         )
     }
 
-    /// Why `lineage` can't keep only its entries before `keep_end` in place, if it can't:
-    /// a compaction cut whose first kept entry, or whose head, would be removed (its
-    /// pruned prefix can't be rebuilt in place), or an entry the runner wrote itself
-    /// before the cut, which only a copy of the survivors treats the way the runner always
-    /// has.
+    /// Why `lineage` cannot keep only entries before `keep_end` by suffix deletion:
+    /// - `cut_below_window`: the new end would precede the first retained ordinal;
+    ///   deleting a suffix cannot move the window's start or rebuild its missing prefix.
+    /// - `compaction_cut_removed`: the recorded compaction boundary's first entry would
+    ///   be removed, leaving that boundary without the entry it requires.
+    /// - `compaction_head_removed`: the recorded head's through-ordinal would be removed.
+    ///
+    /// The copy fallback rebuilds the line and its boundary; this operation does not.
     pub(crate) fn line_cut_unfit(
         &self,
         lineage: &str,
@@ -222,13 +292,11 @@ impl Tx<'_> {
                 return Ok(Some("compaction_head_removed"));
             }
         }
-        let runner_written = self.cut_query(
-            "SELECT 1 FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2
-             AND origin='runner' AND ordinal<?3 LIMIT 1",
-            params![self.session_ref, lineage, keep_end],
-            |_| Ok(()),
-        )?;
-        Ok((!runner_written.is_empty()).then_some("runner_written_entries"))
+        // Keep entries before keep_end exactly as shown to the model, including ones
+        // the runner wrote (origin='runner'); the suffix is deleted regardless of origin.
+        // The host-listing copy fallback loses runner-written entries the host doesn't
+        // hold. That is a fallback limitation, not the intended prefix-preservation rule.
+        Ok(None)
     }
 
     /// Cut the session's current line back to `cut.keep_end`, if the line is still as
@@ -274,18 +342,20 @@ impl Tx<'_> {
                 base,
             )?;
         }
-        // What is keyed by the removed messages' ids. The lifetime message index loses
-        // their numbers: a removed entry's number is unknown until a new entry takes it,
-        // which the raised history version allows (llm-runner §4.2, §4.5).
+        // No lifetime message number from the cut on can name an entry left on the line.
+        // Delete that whole indexed range, including numbers a different line left behind.
+        // Assigning a number with its entry, then removing the suffix's numbers together,
+        // keeps a clean retained window free of assignments for messages it doesn't hold.
+        self.cut_execute(
+            "DELETE FROM harness_runner_message_index WHERE session_ref=?1 AND ordinal>=?2",
+            params![self.session_ref, keep_end],
+        )?;
+        // What is keyed by the removed messages' ids.
         for entry in &removed {
             let mid = entry.mid.as_str();
             let at_mid = params![self.session_ref, lineage, mid];
             self.cut_execute("DELETE FROM harness_runner_entry_part WHERE session_ref=?1 AND lineage=?2 AND mid=?3", at_mid)?;
             self.cut_execute("DELETE FROM harness_runner_window_tag WHERE session_ref=?1 AND lineage=?2 AND mid=?3", at_mid)?;
-            self.cut_execute(
-                "DELETE FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?2 AND ordinal=?3",
-                params![self.session_ref, mid, entry.ordinal],
-            )?;
             let of_mid = params![self.session_ref, mid];
             for sql in [
                 "DELETE FROM harness_runner_crash_edit WHERE session_ref=?1 AND native_mid=?2",

@@ -337,12 +337,46 @@ async fn served_maps_both_observations_preserves_headers_and_repeat_event_ids() 
     assert_eq!(observations[0]["admission_id"], calls[0].2["admission_id"]);
 }
 
+/// A limit report with no reset time, from a provider whose limits always state one, is the
+/// auth plugin's guess: nothing reaches routing for it. The same report with a reset time
+/// does, and so does one with none from a provider whose limits may come without.
 #[tokio::test]
-async fn exhausted_maps_all_windows_and_optional_reset() {
+async fn an_exhausted_report_with_no_reset_is_dropped_where_limits_always_state_one() {
     let fake = Fake::new();
     let relay = Relay::new(fake.clone());
     relay
         .account_for("s", "r", "anthropic", "opus", None, || 100)
+        .await;
+    relay
+        .account_for("other", "r", "openai", "gpt", None, || 100)
+        .await;
+    let guessed = json!({"account_id":"a","outcome":"exhausted","window":"7d"});
+    relay.report("s", 1, &guessed);
+    relay.report(
+        "s",
+        2,
+        &json!({"account_id":"a","outcome":"exhausted","window":"7d","resets_at":9000}),
+    );
+    relay.report("other", 3, &guessed);
+    let o = fake.observations(2).await;
+    // Reports reach routing in the order they were made, so a forwarded guess would be
+    // the first of three.
+    assert_eq!(o.len(), 2, "{o:?}");
+    assert_eq!(o[0]["kind"], "account_limit_exhausted");
+    assert_eq!(o[0]["limit_window"], "seven_day");
+    assert_eq!(o[0]["resets_at_ms"], 9000);
+    assert_eq!(o[1]["kind"], "account_limit_exhausted");
+    assert!(o[1].get("resets_at_ms").is_none(), "{o:?}");
+}
+
+#[tokio::test]
+async fn exhausted_maps_all_windows_and_optional_reset() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    // A provider whose limits may come without a reset time, so the report with none
+    // below is forwarded.
+    relay
+        .account_for("s", "r", "openai", "gpt", None, || 100)
         .await;
     for (seq, (window, pool)) in [("5h", None), ("7d", None), ("5h", Some("non-gemini"))]
         .into_iter()
@@ -677,7 +711,7 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
         assert_eq!(fields["outcome"], outcome, "{fields:?}");
     }
 
-    let exhausted = json!({"account_id":"a","outcome":"exhausted","window":"5h"});
+    let exhausted = json!({"account_id":"a","outcome":"exhausted","window":"5h","resets_at":9000});
     relay.report("other", 1, &json!({"outcome":"auth_failed"}));
     relay.report("other", 2, &exhausted);
     relay.report("s", 3, &json!({"account_id":"wrong","outcome":"served"}));
@@ -849,7 +883,7 @@ fn stored(store: &cortexkit_store::SqliteStore) -> Vec<(String, Option<String>)>
 }
 
 fn exhausted() -> Value {
-    json!({"account_id":"a","outcome":"exhausted","window":"5h"})
+    json!({"account_id":"a","outcome":"exhausted","window":"5h","resets_at":9000})
 }
 
 /// A relay on `store` asking `fake`, with an admission for session `s` and run `r`, and
@@ -867,6 +901,63 @@ async fn admitted(
     (relay, move |sequence: u64| {
         format!("{admission}:{sequence}:account_limit_exhausted")
     })
+}
+
+#[tokio::test]
+async fn an_ending_run_waiting_on_the_writer_does_not_block_another_selection() {
+    let fake = Fake::new();
+    let store = scratch_store("release-writer-isolation");
+    let (relay, _) = admitted(&fake, &store, None).await;
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        store
+            .with_conn(|_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+            .unwrap();
+    });
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let ending = {
+        let relay = relay.clone();
+        std::thread::spawn(move || relay.run_finished("s", "r"))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while relay.counters.observations.total.load(Ordering::Relaxed) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "release never reached its observation"
+        );
+        std::thread::yield_now();
+    }
+    let (selected_tx, selected_rx) = std::sync::mpsc::channel();
+    let selecting = {
+        let relay = relay.clone();
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::spawn(move || {
+            let selected = runtime.block_on(relay.select(
+                "other",
+                "r2",
+                "anthropic",
+                "opus",
+                None,
+                None,
+                || 100,
+            ));
+            selected_tx.send(selected.admission.choice()).unwrap();
+        })
+    };
+    let result = selected_rx.recv_timeout(Duration::from_millis(100));
+    release_tx.send(()).unwrap();
+    writer.join().unwrap();
+    ending.join().unwrap();
+    selecting.join().unwrap();
+    assert_eq!(
+        result.expect("another session's selection waited for the writer"),
+        json!({"account_id":"a","credential_id":"c"})
+    );
 }
 
 /// A health stand-in for the outbox's parked rows: everything it was told, in order.
@@ -1831,4 +1922,46 @@ fn only_a_structured_auth_refusal_ending_the_run_refuses_the_credential() {
         "provider_code": "authentication_failed", "status": 401});
     assert!(!ended("cancelled", claude).credential_refused());
     assert!(!RunEnd::default().credential_refused());
+}
+
+#[tokio::test]
+async fn typed_gateway_credential_refusal_requires_the_matching_live_gateway_admission() {
+    for method in ["oauth", "apikey", "gateway"] {
+        let fake = Fake::new();
+        *fake.answer.lock().unwrap() =
+            Ok(json!({"account":{"account_id":"a","credential_id":"c","method":method}}));
+        let relay = Relay::new(fake.clone());
+        relay
+            .account_for("s", "r", "anthropic", "opus", None, || 100)
+            .await;
+        let refused = GatewayCredentialRefused {
+            account: Choice {
+                account_id: "a".into(),
+                credential_id: "c".into(),
+            },
+            status: GatewayAuthRefusal::Unauthorized,
+        };
+        relay.gateway_credential_refused("missing", 1, &refused);
+        let mut other = refused.clone();
+        other.account.credential_id = "other".into();
+        relay.gateway_credential_refused("s", 2, &other);
+        relay.gateway_credential_refused("s", 3, &refused);
+        relay.run_finished("s", "r");
+        relay.gateway_credential_refused("s", 4, &refused);
+        let expected_count = if method == "gateway" { 2 } else { 1 };
+        let observations = fake.observations(expected_count).await;
+        assert_eq!(
+            observations.len(),
+            expected_count,
+            "{method}: {observations:?}"
+        );
+        if method == "gateway" {
+            let admission = observations[0]["admission_id"].as_str().unwrap();
+            assert_eq!(
+                observations[0],
+                json!({"kind":"credential_refused", "admission_id":admission, "event_id":format!("{admission}:3:credential_refused")})
+            );
+        }
+        assert_eq!(observations.last().unwrap()["kind"], "run_finished");
+    }
 }

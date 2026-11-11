@@ -55,9 +55,10 @@ struct LastRequest {
     counted: Option<[u8; 32]>,
 }
 
-/// The previous model request of each session.
+/// The previous model request of each session, and what each session's step in flight
+/// has waited on its provider so far ([`waits::StepWaitSlots`]).
 #[derive(Default)]
-pub(crate) struct LastRequests(Mutex<HashMap<String, LastRequest>>);
+pub(crate) struct LastRequests(Mutex<HashMap<String, LastRequest>>, waits::StepWaitSlots);
 
 /// The sessions whose notice is being prepared or sent, each with whether its
 /// transcript changed again since that notice began. A session has one notice at a time:
@@ -119,11 +120,18 @@ impl Runner {
                     .and_then(|run| run.model))
             })
             .map_err(|error| unavailable(format!("the session's runs are unreadable: {error}")))?;
-        // The floor the session's views are checked under and Setup names; a step reads it
-        // again with its catch-up ([`Runner::render_floor`]).
-        let signed_floor = self
+        // The floor the session's views are checked under, and the one Setup names, which
+        // is that floor only while the history holds its entry
+        // ([`super::signed_floor::reported`]); a step reads both again with its catch-up
+        // ([`Runner::render_floor`]).
+        let lineage = session.lineage.clone();
+        let (signed_floor, reported_floor) = self
             .store
-            .read(&reference, |tx| tx.signed_floor())
+            .read(&reference, |tx| {
+                let floor = tx.signed_floor()?;
+                let reported = super::signed_floor::reported(tx, &lineage, floor.clone())?;
+                Ok((floor, reported))
+            })
             .map_err(|error| {
                 unavailable(format!("the session's signed floor is unreadable: {error}"))
             })?;
@@ -165,6 +173,7 @@ impl Runner {
             detects_cache_expiry,
             child_harness: child_harness(&session.harness).map(str::to_owned),
             signed_floor,
+            reported_floor,
         }))
     }
 
@@ -253,7 +262,13 @@ impl Runner {
             sizes: None,
         };
         let Read::Window(cut) = read else {
-            return self.whole_transcript(session_ref, session).await.map(whole);
+            let Read::Whole(reason) = read else {
+                unreachable!()
+            };
+            return self
+                .whole_transcript_for(session_ref, session, reason)
+                .await
+                .map(whole);
         };
         let reading = span("window_state");
         let state = match self.compaction() {
@@ -264,7 +279,13 @@ impl Runner {
             None => Default::default(),
         };
         drop(reading);
-        let base = match (state.base, cut.map(str::to_owned).or(state.cut)) {
+        let cut = cut.map(str::to_owned).or(state.cut);
+        let mut reason = if state.base.is_none() && cut.is_none() {
+            WholeTranscriptReason::NoWindow
+        } else {
+            WholeTranscriptReason::CutNotOnPath
+        };
+        let base = match (state.base, cut) {
             (Some(base), _) => Some((base, None)),
             (None, Some(cut)) => self
                 .derived_window(session_ref, session, &cut)
@@ -309,9 +330,12 @@ impl Runner {
                         sizes,
                     });
                 }
+                reason = WholeTranscriptReason::ViewOutsideWindow;
             }
         }
-        self.whole_transcript(session_ref, session).await.map(whole)
+        self.whole_transcript_for(session_ref, session, reason)
+            .await
+            .map(whole)
     }
 
     /// The window after a moved session's first cut, numbered from its provider's
@@ -381,19 +405,37 @@ impl Runner {
             .any(|((_, mapped), stored)| stored.is_some_and(|stored| stored != *mapped)))
     }
 
-    /// Every message of the session, mapped and numbered from its first: what a read the
-    /// window can't answer, and that can't be answered from the entries it needs before
-    /// the window ([`before`]), is answered from.
+    /// Test shorthand for [`Self::whole_transcript_for`].
+    #[cfg(test)]
     pub(super) async fn whole_transcript(
         &self,
         session_ref: &str,
         session: &SessionRecord,
     ) -> Result<(Vec<Row>, Vec<Entry>, Option<WindowBase>), Refusal> {
+        self.whole_transcript_for(session_ref, session, WholeTranscriptReason::ProviderRead)
+            .await
+    }
+
+    /// Every message of the session, mapped and numbered from its first: what a read the
+    /// window can't answer, and that can't be answered from the entries it needs before
+    /// the window ([`before`]), is answered from. Its cost follows the whole history, so
+    /// each read logs one "whole transcript read" line with `reason`, the message count
+    /// and the time it took.
+    pub(super) async fn whole_transcript_for(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        reason: WholeTranscriptReason,
+    ) -> Result<(Vec<Row>, Vec<Entry>, Option<WindowBase>), Refusal> {
+        let started = std::time::Instant::now();
         let rows = self
             .host_rows(session_ref, session, None)
             .await?
             .unwrap_or_default();
         let entries = self.map_rows(session_ref, session, &rows, None).await?;
+        tracing::info!(target: "compaction", session = session_ref, messages = rows.len(),
+            elapsed_ms = crate::logging::elapsed_ms(started), reason = reason.as_str(),
+            "whole transcript read");
         Ok((rows, entries, None))
     }
 
@@ -1183,6 +1225,8 @@ impl Runner {
         offered: Option<u64>,
     ) -> Result<Option<StepPlan>, Refusal> {
         let preview = self.take_plan_note_preview(session_ref);
+        // Whatever an earlier step left in the session's slot isn't this step's.
+        self.forget_step_waits(session_ref);
         let _total = span("total");
         let loading = span("session");
         let mut session = self
@@ -1207,6 +1251,8 @@ impl Runner {
         // A run's first request offered a change that moves the floor renders under the
         // floor that change records once the host confirms it.
         facts.signed_floor = self.render_floor(session_ref, &session, offered)?;
+        facts.reported_floor =
+            self.reported_floor(session_ref, &session, facts.signed_floor.clone())?;
         let refuse = |runner: &Runner, refusal: Refusal| {
             runner.refuse_step(session_ref, super::steps::COMPACTION_UNAVAILABLE);
             refusal
@@ -1214,7 +1260,7 @@ impl Runner {
         if !self.implements_compaction_for(&session.harness) {
             return Err(refuse(self, unavailable("this host can't render a view")));
         }
-        let route = self.compaction_route(&session, &facts)?;
+        let route = self.timed_route(session_ref, self.compaction_route(&session, &facts)?);
         // A session moved here from another host has its provider's first view waiting
         // to be installed before its first step; a step never runs without it.
         let installing = span("moved_view");
@@ -1290,7 +1336,11 @@ impl Runner {
             && matches!(&step, Err(error) if error == crate::neutral::session::STALE_WINDOW)
         {
             let (rows, whole, _) = match self
-                .compaction_transcript_as(session_ref, &session, Read::Whole)
+                .compaction_transcript_as(
+                    session_ref,
+                    &session,
+                    Read::Whole(WholeTranscriptReason::StaleWindow),
+                )
                 .await
             {
                 Ok(read) => read,
@@ -1459,7 +1509,11 @@ impl Runner {
                 Err(crate::neutral::views::InstallRefusal::Outside(_))
             ) {
                 let (entries, _) = self
-                    .compaction_entries_as(session_ref, session, Read::Whole)
+                    .compaction_entries_as(
+                        session_ref,
+                        session,
+                        Read::Whole(WholeTranscriptReason::MovedFirstView),
+                    )
                     .await?;
                 installed = compaction
                     .sessions
@@ -1527,12 +1581,21 @@ impl Runner {
         params: Value,
     ) -> Result<Value, Refusal> {
         let started = std::time::Instant::now();
+        // What the read asked for, taken before the request is handed on: its kind, how
+        // many messages or part numbers it names, and an `after` read's own entry limit.
+        // The provider chooses all three, so the line shows what it asks of the runner.
+        let asked = (method == cortexkit_role_compaction::ops::SESSION_ENTRIES)
+            .then(|| crate::neutral::serve::selection(method, &params));
         let answer = self.compaction_answer(binding, method, params).await?;
-        if method == cortexkit_role_compaction::ops::SESSION_ENTRIES {
+        if let Some(asked) = asked {
             let session = binding.session_ref().unwrap_or_default();
             let entries = answer["entries"].as_array().map_or(0, Vec::len);
+            let count = |n: Option<u64>| n.map_or_else(|| "-".to_owned(), |n| n.to_string());
             tracing::info!(target: "compaction", session = %session,
                 elapsed_ms = crate::logging::elapsed_ms(started), entries,
+                select = asked.kind,
+                named = %count(asked.named.map(|n| n as u64)),
+                limit = %count(asked.limit),
                 "session.entries page served");
         }
         Ok(answer)
@@ -1668,14 +1731,14 @@ impl Runner {
         }
         // Otherwise the whole transcript is read from the host: by far the slowest way to
         // answer, so each one is logged with what it cost, what the call selected and why
-        // reading only that couldn't answer it.
+        // reading only that couldn't answer it. `whole_transcript_for` logs its own line
+        // first, whose `reason` is only "a provider read"; this line's `reason` is the
+        // specific one.
         drop(window_rows);
         let whole_started = std::time::Instant::now();
-        let rows = self
-            .host_rows(&session_ref, &session, None)
-            .await?
-            .unwrap_or_default();
-        let entries = self.map_rows(&session_ref, &session, &rows, None).await?;
+        let (rows, entries, _) = self
+            .whole_transcript_for(&session_ref, &session, WholeTranscriptReason::ProviderRead)
+            .await?;
         tracing::info!(target: "compaction", session = %session_ref, method,
             select = selection.kind, named = selection.named,
             after_ordinal = selection.after_ordinal, limit = selection.limit,
@@ -1894,6 +1957,9 @@ pub(super) mod rig;
 mod speaks_for_tests;
 #[cfg(test)]
 mod undo_tests;
+mod waits;
+#[cfg(test)]
+mod waits_tests;
 #[cfg(test)]
 mod wire_tests;
 
@@ -2113,7 +2179,32 @@ enum Read<'a> {
     /// pending view's.
     Window(Option<&'a str>),
     /// Every message, from the first.
-    Whole,
+    Whole(WholeTranscriptReason),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum WholeTranscriptReason {
+    NoWindow,
+    CutNotOnPath,
+    ViewOutsideWindow,
+    StaleWindow,
+    ProviderRead,
+    MovedFirstView,
+}
+
+impl WholeTranscriptReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NoWindow => "no window base and no cut",
+            Self::CutNotOnPath => {
+                "the window's base or cut is no longer in the host's history or the runner's index"
+            }
+            Self::ViewOutsideWindow => "a view names a message outside the window",
+            Self::StaleWindow => "the step found the window no longer the session's history",
+            Self::ProviderRead => "a provider read the window can't answer",
+            Self::MovedFirstView => "a moved session's first view reaches outside its window",
+        }
+    }
 }
 
 /// What [`Runner::compaction_read`] read: the host's messages, their numbered entries,

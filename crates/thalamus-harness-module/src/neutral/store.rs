@@ -28,7 +28,8 @@
 //! runner again under the same id (a session move re-imports it from its harness's own
 //! store), or apps holding its old pages would keep stale message numbers.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use cortexkit_role_compaction::view::AppliedView;
 use cortexkit_store::{Migration, SqliteStore};
@@ -106,7 +107,7 @@ CREATE TABLE runner_history_floor (
 /// A session's compaction state as stored.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Stored {
-    pub views: Views,
+    pub views: Arc<Views>,
     /// The session's latest model requests, oldest first: when each was rendered and
     /// under which view. The host stamps a request's reply only after the request is
     /// rendered, so a reply belongs to the latest request rendered before it.
@@ -121,7 +122,7 @@ pub struct Stored {
 pub struct Loaded {
     stored: Stored,
     /// The views the store holds; the empty views when it holds none.
-    saved_views: Views,
+    saved_views: Arc<Views>,
     /// What `runner_compaction_progress` holds of the session; `None` while only an older
     /// build's row holds its outbox and Setup status, which the next save moves there.
     saved_state: Option<State>,
@@ -195,9 +196,82 @@ pub struct SetupState {
     pub notes_tokens: bool,
 }
 
-pub struct CompactionStore(Arc<SqliteStore>);
+struct CachedViews {
+    views: Arc<Views>,
+    legacy_requests: Vec<Rendered>,
+}
+
+/// One session's cached views. `retired` is set by [`CompactionStore::erase`], which
+/// also unlinks the slot from the map; a retired slot is never used again.
+#[derive(Default)]
+struct ViewsSlot {
+    cached: Option<CachedViews>,
+    retired: bool,
+}
+
+pub struct CompactionStore {
+    store: Arc<SqliteStore>,
+    // The module's single-writer lease makes this the only live writer of views.
+    // Store restores restart the module; move-sessions runs offline under the same
+    // lease. Both therefore start with an empty cache.
+    //
+    // Each session has its own slot, locked through that session's read or commit, so a
+    // concurrent fetch cannot cache views older than a commit. Slots are per session
+    // because a commit holds its slot while it waits for the store's single writer: one
+    // lock for all sessions would make every other session's fetch wait too. A caller
+    // that locks a retired slot drops it and looks the session up again, so it ends up
+    // on the one live slot. The map's lock is only taken with no slot lock held, so the
+    // two can't deadlock.
+    views: Mutex<HashMap<String, Arc<Mutex<ViewsSlot>>>>,
+    #[cfg(test)]
+    parses: std::sync::atomic::AtomicUsize,
+}
 
 impl CompactionStore {
+    fn slot(&self, session_ref: &str) -> Arc<Mutex<ViewsSlot>> {
+        self.views
+            .lock()
+            .expect("compaction views cache")
+            .entry(session_ref.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    fn remove_slot(&self, session_ref: &str, slot: &Arc<Mutex<ViewsSlot>>) {
+        let mut slots = self.views.lock().expect("compaction views cache");
+        if slots
+            .get(session_ref)
+            .is_some_and(|current| Arc::ptr_eq(current, slot))
+        {
+            slots.remove(session_ref);
+        }
+    }
+
+    fn with_slot<R>(
+        &self,
+        session_ref: &str,
+        operation: impl FnOnce(&mut ViewsSlot, &Arc<Mutex<ViewsSlot>>) -> R,
+    ) -> R {
+        self.with_slot_from(session_ref, self.slot(session_ref), operation)
+    }
+
+    fn with_slot_from<R>(
+        &self,
+        session_ref: &str,
+        mut slot: Arc<Mutex<ViewsSlot>>,
+        operation: impl FnOnce(&mut ViewsSlot, &Arc<Mutex<ViewsSlot>>) -> R,
+    ) -> R {
+        loop {
+            let mut state = slot.lock().expect("session compaction views cache");
+            if !state.retired {
+                return operation(&mut state, &slot);
+            }
+            drop(state);
+            self.remove_slot(session_ref, &slot);
+            slot = self.slot(session_ref);
+        }
+    }
+
     pub fn open(store: Arc<SqliteStore>) -> Result<Self, crate::Error> {
         if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
             return Err("runner_compaction_session_schema_ahead".into());
@@ -226,7 +300,17 @@ impl CompactionStore {
         {
             return Err("runner_compaction_progress_schema_ahead".into());
         }
-        Ok(Self(store))
+        Ok(Self {
+            store,
+            views: Mutex::default(),
+            #[cfg(test)]
+            parses: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn parse_count(&self) -> usize {
+        self.parses.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The session's stored state, or the empty state when it has none.
@@ -248,15 +332,26 @@ impl CompactionStore {
     /// The session's state, and whether `runner_compaction_progress` describes it: false
     /// while an older build's row still holds its outbox and Setup status.
     fn fetch(&self, session_ref: &str) -> Result<(Stored, bool), crate::Error> {
+        self.with_slot(session_ref, |slot, _| {
+            self.fetch_cached(session_ref, &mut slot.cached)
+        })
+    }
+
+    fn fetch_cached(
+        &self,
+        session_ref: &str,
+        cache: &mut Option<CachedViews>,
+    ) -> Result<(Stored, bool), crate::Error> {
+        let cached = cache.is_some();
         type Columns = [Option<String>; 6];
         // One statement, so both rows are read as one write left them.
-        let columns: Columns = self.0.with_read(|conn| {
+        let columns: Columns = self.store.with_read(|conn| {
             conn.query_row(
-                "SELECT v.views, v.outbox, v.setup, s.outbox, s.setup, s.requests \
+                "SELECT CASE WHEN ?2 THEN NULL ELSE v.views END, v.outbox, v.setup, s.outbox, s.setup, s.requests \
                  FROM (SELECT ?1 AS session_ref) AS k \
                  LEFT JOIN runner_compaction_session v ON v.session_ref=k.session_ref \
                  LEFT JOIN runner_compaction_progress s ON s.session_ref=k.session_ref",
-                params![session_ref],
+                params![session_ref, cached],
                 |row| {
                     Ok([
                         row.get(0)?,
@@ -270,11 +365,24 @@ impl CompactionStore {
             )
         })?;
         let [views, old_outbox, old_setup, outbox, setup, requests] = columns;
-        let mut views: Views = match views {
-            Some(views) => serde_json::from_str(&views)?,
-            None => Views::default(),
-        };
-        let old_requests = std::mem::take(&mut views.legacy_requests);
+        if !cached {
+            let mut views: Views = match views {
+                Some(views) => {
+                    #[cfg(test)]
+                    self.parses
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    serde_json::from_str(&views)?
+                }
+                None => Views::default(),
+            };
+            let legacy_requests = std::mem::take(&mut views.legacy_requests);
+            *cache = Some(CachedViews {
+                views: Arc::new(views),
+                legacy_requests,
+            });
+        }
+        let cached = cache.as_ref().expect("cached views");
+        let views = cached.views.clone();
         if let (Some(outbox), Some(setup), Some(requests)) = (outbox, setup, requests) {
             let stored = Stored {
                 views,
@@ -288,14 +396,20 @@ impl CompactionStore {
             (Some(outbox), Some(setup)) => {
                 let stored = Stored {
                     views,
-                    requests: old_requests,
+                    requests: cached.legacy_requests.clone(),
                     outbox: serde_json::from_str(&outbox)?,
                     setup: serde_json::from_str(&setup)?,
                 };
                 Ok((stored, false))
             }
             // A session with no state at all: its empty state is what the store holds.
-            _ => Ok((Stored::default(), true)),
+            _ => Ok((
+                Stored {
+                    views,
+                    ..Stored::default()
+                },
+                true,
+            )),
         }
     }
 
@@ -317,7 +431,7 @@ impl CompactionStore {
         at_ms: u64,
         numbers: &[(u64, String, String)],
     ) -> Result<(), crate::Error> {
-        let views_changed = loaded.stored.views != loaded.saved_views;
+        let views_changed = !Arc::ptr_eq(&loaded.stored.views, &loaded.saved_views);
         let state_changed = loaded
             .saved_state
             .as_ref()
@@ -354,12 +468,14 @@ impl CompactionStore {
     fn write(
         &self,
         session_ref: &str,
-        views: Option<&Views>,
+        views: Option<&Arc<Views>>,
         state: Option<&Stored>,
         at_ms: u64,
         numbers: &[(u64, String, String)],
     ) -> Result<(), crate::Error> {
-        let views = views.map(serde_json::to_string).transpose()?;
+        let encoded_views = views
+            .map(|views| serde_json::to_string(views.as_ref()))
+            .transpose()?;
         let state = state
             .map(|stored| {
                 Ok::<_, serde_json::Error>((
@@ -381,10 +497,11 @@ impl CompactionStore {
         // finish a notice or a step after its replacement took the store over, and must
         // not put back an outbox, a Setup status or views the new process already moved
         // past. Its write is refused instead.
-        self.0.with_conn_fenced(|tx| {
+        self.with_slot(session_ref, |slot, _| {
+        self.store.with_conn_fenced(|tx| {
             drop(waiting);
             insert_numbers(tx, session_ref, at_ms, numbers)?;
-            if let Some(views) = &views {
+            if let Some(views) = &encoded_views {
                 tx.execute(
                     "INSERT INTO runner_compaction_session(session_ref,views,outbox,setup) VALUES(?1,?2,?3,?4) \
                      ON CONFLICT(session_ref) DO UPDATE SET views=excluded.views",
@@ -402,7 +519,14 @@ impl CompactionStore {
             committing.set(Some(span("store/commit")));
             Ok(())
         })?;
+        if let Some(views) = views {
+            slot.cached = Some(CachedViews {
+                    views: views.clone(),
+                    legacy_requests: Vec::new(),
+                });
+        }
         Ok(())
+        })
     }
 
     /// Discard the session's compaction state, its part numbers and its replies' views.
@@ -412,20 +536,26 @@ impl CompactionStore {
         // One transaction: a progress row left without its views' row would come back as
         // the state of a session moved here again under the same id. Fenced as
         // [`Self::write`] is.
-        self.0.with_conn_fenced(|tx| {
-            for table in [
-                "runner_compaction_session",
-                "runner_compaction_progress",
-                "runner_part_number",
-                "runner_reply_view",
-            ] {
-                tx.execute(
-                    &format!("DELETE FROM {table} WHERE session_ref=?1"),
-                    params![session_ref],
-                )?;
-            }
-            Ok(())
+        let slot = self.with_slot(session_ref, |state, slot| {
+            self.store.with_conn_fenced(|tx| {
+                for table in [
+                    "runner_compaction_session",
+                    "runner_compaction_progress",
+                    "runner_part_number",
+                    "runner_reply_view",
+                ] {
+                    tx.execute(
+                        &format!("DELETE FROM {table} WHERE session_ref=?1"),
+                        params![session_ref],
+                    )?;
+                }
+                Ok(())
+            })?;
+            state.cached = None;
+            state.retired = true;
+            Ok::<_, crate::Error>(slot.clone())
         })?;
+        self.remove_slot(session_ref, &slot);
         Ok(())
     }
 
@@ -435,7 +565,7 @@ impl CompactionStore {
         session_ref: &str,
         mids: &[&str],
     ) -> Result<std::collections::HashMap<String, AppliedView>, crate::Error> {
-        let found: Vec<(String, String)> = self.0.with_read(|conn| {
+        let found: Vec<(String, String)> = self.store.with_read(|conn| {
             let mut statement = conn.prepare_cached(
                 "SELECT mid,view FROM runner_reply_view WHERE session_ref=?1 AND mid=?2",
             )?;
@@ -473,7 +603,7 @@ impl CompactionStore {
             .map(|(mid, view)| Ok((mid.as_str(), serde_json::to_string(view)?)))
             .collect::<Result<_, serde_json::Error>>()?;
         // Fenced as [`Self::write`] is.
-        self.0.with_conn_fenced(|tx| {
+        self.store.with_conn_fenced(|tx| {
             let mut insert = tx.prepare_cached(
                 "INSERT OR IGNORE INTO runner_reply_view(session_ref,mid,view) VALUES(?1,?2,?3)",
             )?;
@@ -491,7 +621,7 @@ impl CompactionStore {
         session_ref: &str,
         mid: &str,
     ) -> Result<Option<(u64, u64)>, crate::Error> {
-        let range: (Option<i64>, Option<i64>) = self.0.with_read(|conn| {
+        let range: (Option<i64>, Option<i64>) = self.store.with_read(|conn| {
             conn.query_row(
                 "SELECT min(number), max(number) FROM runner_part_number \
                  WHERE session_ref=?1 AND mid=?2",
@@ -512,7 +642,7 @@ impl CompactionStore {
     /// numbers recorded for messages an undo has since removed. One lookup at the end of
     /// the session's primary-key range, never a scan of other sessions' numbers.
     pub fn highest_number(&self, session_ref: &str) -> Result<Option<u64>, crate::Error> {
-        let highest: Option<i64> = self.0.with_read(|conn| {
+        let highest: Option<i64> = self.store.with_read(|conn| {
             conn.query_row(
                 "SELECT max(number) FROM runner_part_number WHERE session_ref=?1",
                 params![session_ref],
@@ -525,7 +655,7 @@ impl CompactionStore {
     /// How many of `mids`, taken in order, have no part number recorded, up to the first
     /// that has: one read transaction for the whole walk, however long it is.
     pub fn unrecorded_run(&self, session_ref: &str, mids: &[&str]) -> Result<usize, crate::Error> {
-        Ok(self.0.with_read(|conn| {
+        Ok(self.store.with_read(|conn| {
             let mut recorded = conn.prepare_cached(
                 "SELECT 1 FROM runner_part_number WHERE session_ref=?1 AND mid=?2 LIMIT 1",
             )?;
@@ -560,7 +690,7 @@ impl CompactionStore {
         session_ref: &str,
         mid: &str,
     ) -> Result<Option<u64>, crate::Error> {
-        let first: Option<i64> = self.0.with_read(|conn| {
+        let first: Option<i64> = self.store.with_read(|conn| {
             conn.query_row(
                 "SELECT min(since_ms) FROM runner_part_number WHERE session_ref=?1 AND mid=?2",
                 params![session_ref, mid],
@@ -580,7 +710,7 @@ impl CompactionStore {
     ) -> Result<Option<(String, String)>, crate::Error> {
         let number = i64::try_from(number).unwrap_or(i64::MAX);
         let at_ms = i64::try_from(at_ms).unwrap_or(i64::MAX);
-        Ok(self.0.with_read(|conn| {
+        Ok(self.store.with_read(|conn| {
             conn.query_row(
                 "SELECT mid,part FROM runner_part_number \
                  WHERE session_ref=?1 AND number=?2 AND since_ms<=?3 \
@@ -594,7 +724,7 @@ impl CompactionStore {
 
     /// The highest history version the session ever served, 0 when none.
     pub fn history_floor(&self, session_ref: &str) -> Result<u64, crate::Error> {
-        let floor = self.0.with_read(|conn| {
+        let floor = self.store.with_read(|conn| {
             conn.query_row(
                 "SELECT history_version FROM runner_history_floor WHERE session_ref=?1",
                 params![session_ref],
@@ -609,7 +739,7 @@ impl CompactionStore {
     pub fn raise_history_floor(&self, session_ref: &str, version: u64) -> Result<(), crate::Error> {
         let version = i64::try_from(version).map_err(|_| "history_version_too_large")?;
         // Fenced as [`Self::write`] is.
-        self.0.with_conn_fenced(|conn| {
+        self.store.with_conn_fenced(|conn| {
             conn.execute(
                 "INSERT INTO runner_history_floor(session_ref,history_version) VALUES(?1,?2) \
                  ON CONFLICT(session_ref) DO UPDATE SET history_version=MAX(history_version,excluded.history_version)",

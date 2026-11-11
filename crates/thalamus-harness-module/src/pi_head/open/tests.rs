@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 mod adopted_handoffs;
 mod agent_streams;
 mod export;
+mod intake;
 mod moved;
 
 struct Source {
@@ -2003,9 +2004,9 @@ async fn a_reattach_records_pis_model_and_keeps_the_selection() {
 
 #[tokio::test]
 async fn a_delivered_user_message_starts_once_its_landing_names_the_sender() {
-    use crate::bridge::shim_v4::{Batch, EventBatch, Message, WindowIngest};
+    use crate::bridge::shim_v4::{EventBatch, WindowIngest};
     let f = fixture();
-    open(&f, "pi-one").await;
+    open_on_journal(&f, "pi-one").await;
     let key = reference("pi-one");
     let core = crate::runner::Binding {
         identity: subc_protocol::BindIdentity::new("pi", "pi-one"),
@@ -2084,51 +2085,18 @@ async fn a_delivered_user_message_starts_once_its_landing_names_the_sender() {
         "the message started before its delivery named its sender: {before:?}"
     );
 
-    // Pi's batch brings the stored message, which the delivery lands as; the start goes
-    // out now.
+    // Pi stores the message, which the delivery lands as when the module reads the
+    // journal; the start goes out now.
     let entry = json!({"type":"message","id":"entry-user","parentId":null,
         "timestamp":"2026-11-01T12:00:00.000Z",
         "message":{"role":"user","content":[{"type":"text","text":"hello"}],"timestamp":1793530800000u64}});
-    let fresh = f.endpoint.fresh_user_entries(
-        &key,
-        &json!({"messages": [{"mid": "entry-user", "message": entry}]}),
-    );
-    let landed = f.endpoint.land(&key, "pi-one", &fresh).unwrap();
-    assert!(landed, "the stored message didn't land the delivery");
-    let lineage = f.endpoint.runner.session(&key).unwrap().unwrap().lineage;
-    f.endpoint
-        .runner
-        .batch(
-            &key,
-            Batch {
-                lineage,
-                base: None,
-                steps: vec![],
-                refusal: None,
-                resync: None,
-                messages: vec![Message {
-                    mid: "entry-user".into(),
-                    digest: crate::runner::store::transcript::digest(&entry),
-                    edit: None,
-                    message: entry,
-                    tags: vec![],
-                    live: false,
-                    point_read: false,
-                    tag_rendered: Some(false),
-                }],
-            },
-        )
-        .await
-        .unwrap();
-    f.endpoint.stored_by_pi(&key, landed).await;
+    store_entries(&f, &key, &[entry]).await;
     let after = f.endpoint.runner.poll(&mut live).unwrap();
     assert_eq!(
         lifecycle(&after),
         ["message_started", "message_finished"],
         "{after:?}"
     );
-    // This fixture has no Pi journal to read the row from; the real-Pi test reads core's
-    // prompt row at its message_started and finds its sender there.
 }
 
 /// A Pi head on `f` whose core send `core-send` (prompt `hello`) the module has given
@@ -2279,12 +2247,10 @@ fn pi_aborted(id: &str, after_ms: u64) -> Value {
     )
 }
 
-/// The extension's batch of the journal `entries` Pi stored. Pi writes an entry to the
-/// session's journal before the extension can hand it over, so each is appended there
-/// first, as the child of the journal's newest entry. A delivery among them lands, as
-/// the module's batch route lands it, before the runner stores them.
+/// Pi stores the journal `entries`, each as the child of the journal's newest entry,
+/// and the module takes them in from the journal, as it does when a turn ends. A
+/// delivery among them lands before the runner stores them.
 async fn store_entries(f: &Fixture, key: &str, entries: &[Value]) {
-    use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
     use crate::runner::store::harness_content::ContentLocator;
     let record = f.endpoint.runner.session(key).unwrap().unwrap();
     let Some(ContentLocator::Pi { file, .. }) = record.content.clone() else {
@@ -2297,52 +2263,14 @@ async fn store_entries(f: &Fixture, key: &str, entries: &[Value]) {
         .map(|line| serde_json::from_str::<Value>(line).unwrap()["id"].clone())
         .unwrap_or(Value::Null);
     let mut lines = String::new();
-    let entries: Vec<Value> = entries
-        .iter()
-        .map(|entry| {
-            let mut entry = entry.clone();
-            entry["parentId"] = parent.clone();
-            parent = entry["id"].clone();
-            lines.push_str(&format!("{entry}\n"));
-            entry
-        })
-        .collect();
+    for entry in entries {
+        let mut entry = entry.clone();
+        entry["parentId"] = parent.clone();
+        parent = entry["id"].clone();
+        lines.push_str(&format!("{entry}\n"));
+    }
     std::fs::write(&file, journal + &lines).unwrap();
-    let session = record.host.as_ref().unwrap().id.0.clone();
-    let batch = json!({"messages": entries.iter()
-        .map(|entry| json!({"mid": entry["id"], "message": entry}))
-        .collect::<Vec<_>>()});
-    let fresh = f.endpoint.fresh_user_entries(key, &batch);
-    let landed = f.endpoint.land(key, &session, &fresh).unwrap();
-    let lineage = record.lineage;
-    f.endpoint
-        .runner
-        .batch(
-            key,
-            Batch {
-                lineage,
-                base: None,
-                steps: vec![],
-                refusal: None,
-                resync: None,
-                messages: entries
-                    .iter()
-                    .map(|entry| Message {
-                        mid: entry["id"].as_str().unwrap().into(),
-                        digest: crate::runner::store::transcript::digest(entry),
-                        edit: None,
-                        message: entry.clone(),
-                        tags: vec![],
-                        live: false,
-                        point_read: false,
-                        tag_rendered: Some(false),
-                    })
-                    .collect(),
-            },
-        )
-        .await
-        .unwrap();
-    f.endpoint.stored_by_pi(key, landed).await;
+    f.endpoint.take_in(key, false).await.unwrap();
 }
 
 /// The run each of `mids` belongs to on `key`'s history.
@@ -5144,6 +5072,7 @@ async fn core_turn(
 async fn real_pi_head_a_two_step_turn_publishes_a_step_hint_per_step() {
     use crate::session_events::STEP_FINISHED;
     let f = fixture();
+    f.endpoint.runner.set_step_message_id(true);
     let publisher =
         crate::session_events::Publisher::open(f.store.clone(), &crate::health::Health::default())
             .unwrap();
@@ -5223,12 +5152,27 @@ async fn real_pi_head_a_two_step_turn_publishes_a_step_hint_per_step() {
             .unwrap()
         })
         .collect();
+    let read = call_as(
+        &runner,
+        &core,
+        "session.read",
+        json!({"from_ordinal": 1, "limit": 50}),
+    )
+    .await
+    .unwrap();
     let journal: Vec<Value> = std::fs::read_to_string(session_file(pi.root.path()))
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     for hint in &hints {
+        let reply = read["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["mid"] == hint.step_id)
+            .unwrap();
+        assert_eq!(hint.message_id.as_deref(), reply["mid"].as_str());
         assert_eq!(hint.run_id, sent["run_id"].as_str().unwrap(), "{hint:?}");
         assert_eq!(hint.session_ref, core.session_ref().unwrap(), "{hint:?}");
         assert_eq!(
@@ -6161,36 +6105,39 @@ async fn wait_for_notices(runner: &Arc<crate::runner::Runner>, session_ref: &str
     panic!("the notice for {session_ref} didn't finish");
 }
 
-/// Hand the module journal rows the way Pi's extension does once Pi has written them:
-/// in batches on the batch route, each with its id and a checksum the module doesn't
-/// check. This is what fills the runner's index of the session's entries.
+/// Pi has written the journal `rows` to `session`'s file (any the file doesn't hold yet
+/// are appended, as Pi wrote them): the module takes them in from there, which fills the
+/// runner's index of the session's entries.
 async fn hand_over_entries(
     endpoint: &Arc<Endpoint>,
-    token: &str,
+    _token: &str,
     session: &str,
-    lineage: &str,
+    _lineage: &str,
     rows: &[Value],
 ) {
-    use sha2::{Digest, Sha256};
-    for chunk in rows.chunks(500) {
-        let messages: Vec<Value> = chunk
-            .iter()
-            .map(|row| {
-                json!({"mid": row["id"], "tags": [], "tag_rendered": false, "message": row,
-                    "digest": format!("{:x}", Sha256::digest(row.to_string().as_bytes()))})
-            })
-            .collect();
-        let (_, reply) = endpoint
-            .exchange(
-                token,
-                shim_v4::BATCH,
-                json!({"protocol_version": 4,
-                "request_id": uuid::Uuid::new_v4(), "session_id": session, "lineage": lineage,
-                "base": null, "steps": [], "messages": messages}),
-            )
-            .await;
-        assert_eq!(reply["accepted"], true, "{reply}");
+    use crate::runner::store::harness_content::ContentLocator;
+    let key = reference(session);
+    let record = endpoint.runner.session(&key).unwrap().unwrap();
+    let Some(ContentLocator::Pi { file, .. }) = record.content else {
+        panic!("{session} has no journal");
+    };
+    let mut journal = std::fs::read_to_string(&file).unwrap();
+    let held: std::collections::BTreeSet<String> = journal
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
+        .collect();
+    let mut appended = false;
+    for row in rows {
+        if !row["id"].as_str().is_some_and(|id| held.contains(id)) {
+            journal.push_str(&format!("{row}\n"));
+            appended = true;
+        }
     }
+    if appended {
+        std::fs::write(&file, journal).unwrap();
+    }
+    endpoint.take_in(&key, false).await.unwrap();
 }
 
 /// Appends `count` journal entries to `lines` in Pi 1.4.0's shape, in turns of four: a
@@ -6844,6 +6791,29 @@ async fn an_entries_page_and_a_render_report_each_log_one_line() {
         served[0].fields["entries"],
         page["entries"].as_array().unwrap().len().to_string()
     );
+    // The line also says what the read asked for: this one named nothing and set no
+    // limit of its own.
+    assert_eq!(served[0].fields["select"], "after");
+    assert_eq!(served[0].fields["named"], "-");
+    assert_eq!(served[0].fields["limit"], "-");
+    // A read that names messages says how many, never which.
+    let first = page["entries"][0]["mid"].as_str().unwrap().to_owned();
+    call_as(
+        &runner,
+        &provider,
+        "session.entries",
+        json!({"select": {"by": "mids", "mids": [first.clone()]}, "detail": "full"}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("a named read refused: {refusal:?}"));
+    let named = logged.taken();
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert_eq!(named[0].fields["select"], "mids");
+    assert_eq!(named[0].fields["named"], "1");
+    assert!(
+        !format!("{:?}", named[0].fields).contains(&first),
+        "{named:?}"
+    );
 
     let (_, answer) = f
         .endpoint
@@ -7173,7 +7143,7 @@ async fn history_a_head_arrives_with_starts_no_run() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn empty_pi_batches_do_not_read_the_transcript_or_owe_compaction_notices() {
+async fn turn_ends_that_wrote_nothing_do_not_read_the_transcript_or_owe_compaction_notices() {
     use crate::runner::test_providers::{attach_to_runner, Mc};
     let f = fixture();
     f.source.compaction.store(true, Ordering::SeqCst);
@@ -7222,20 +7192,18 @@ async fn empty_pi_batches_do_not_read_the_transcript_or_owe_compaction_notices()
             .endpoint
             .exchange(
                 token,
-                shim_v4::BATCH,
+                shim_v4::PI_WROTE,
                 json!({"protocol_version": 4, "request_id": uuid::Uuid::new_v4(),
-                    "session_id": session, "lineage": lineage,
-                    "base": null, "steps": [], "messages": []}),
+                    "session_id": session}),
             )
             .await;
-        assert_eq!(reply["accepted"], true, "{reply}");
-        assert_eq!(reply["assigned"], json!([]));
+        assert_ne!(reply["accepted"], false, "{reply}");
         wait_for_notices(runner, &reference).await;
     }
     assert_eq!(
         runner.transcript_reads.load(Ordering::Relaxed) - before,
         0,
-        "empty batches must not trigger a compaction transcript read"
+        "a turn end at which Pi wrote nothing must not trigger a compaction transcript read"
     );
     assert_eq!(mc.calls_to("compaction.notice").len(), 1);
 
@@ -7400,8 +7368,7 @@ async fn a_runs_steps_are_sized_by_the_model_it_runs_on() {
 async fn a_pi_entry_is_indexed_without_its_body_and_read_back_from_the_journal() {
     let f = fixture();
     let session = "no-copies".to_owned();
-    let opened = open_on_journal(&f, &session).await;
-    let token = opened["session_token"].as_str().unwrap().to_owned();
+    open_on_journal(&f, &session).await;
     let core = head_binding(&session, "prefrontal-core");
     let plan = head_plan(false, false, false);
     let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
@@ -7420,26 +7387,7 @@ async fn a_pi_entry_is_indexed_without_its_body_and_read_back_from_the_journal()
     let header = std::fs::read_to_string(&file).unwrap();
     std::fs::write(&file, format!("{header}{user}\n{reply}\n")).unwrap();
     let key = reference(&session);
-    let lineage = f.endpoint.runner.session(&key).unwrap().unwrap().lineage;
-    let messages: Vec<Value> = [user, reply]
-        .iter()
-        .map(|line| {
-            let entry: Value = serde_json::from_str(line).unwrap();
-            json!({"mid": entry["id"], "tags": [], "tag_rendered": false,
-                "digest": crate::runner::store::transcript::digest(&entry), "message": entry})
-        })
-        .collect();
-    let (_, handed) = f
-        .endpoint
-        .exchange(
-            &token,
-            shim_v4::BATCH,
-            json!({"protocol_version": 4, "request_id": uuid::Uuid::new_v4(),
-                "session_id": session, "lineage": lineage, "base": null, "steps": [],
-                "messages": messages}),
-        )
-        .await;
-    assert_eq!(handed["accepted"], true, "{handed}");
+    f.endpoint.take_in(&key, false).await.unwrap();
     let store = || {
         rusqlite::Connection::open_with_flags(
             f._dir.path().join("store.db"),

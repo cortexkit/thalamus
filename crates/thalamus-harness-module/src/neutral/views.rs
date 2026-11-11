@@ -32,6 +32,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use cortexkit_compaction_view::render::{check_carried, plan_view};
 use cortexkit_compaction_view::rules::Floor;
@@ -315,6 +316,37 @@ impl Views {
         Ok(())
     }
 
+    /// Validate before taking a private copy: a refused view changes no stored views.
+    pub fn accept_shared(
+        current: &mut Arc<Self>,
+        by: Option<&str>,
+        view: View,
+        entries: &[Entry],
+        window: Option<&WindowBase>,
+        rules: &ProviderRules,
+        floor: Floor<'_>,
+    ) -> Result<(), Fit> {
+        current.admissible(&view)?;
+        fits(&view, entries, window, rules, floor)?;
+        current.reaches_the_move(&view, entries, window)?;
+        let current = Arc::make_mut(current);
+        current.pending = Some(view);
+        current.pending_by = by.map(str::to_owned);
+        Ok(())
+    }
+
+    pub fn accept_unchecked_shared(
+        current: &mut Arc<Self>,
+        by: Option<&str>,
+        view: View,
+    ) -> Result<(), ViewRefusal> {
+        current.admissible(&view)?;
+        let current = Arc::make_mut(current);
+        current.pending = Some(view);
+        current.pending_by = by.map(str::to_owned);
+        Ok(())
+    }
+
     /// Keep `view`, handed over by module `by`, for the next step boundary after only the
     /// checks that don't read the transcript (checksum, version, a moved session's cut,
     /// carried edits): it is checked over the whole transcript at that boundary, as every
@@ -404,34 +436,39 @@ impl Views {
     /// longer in `entries` (a revert removed it, or it lies before the window), reads
     /// the whole transcript next time, which finds it if it is there.
     pub fn rebase(&mut self, entries: &[Entry], window: Option<&WindowBase>) {
-        let Some(through) = self.applied.as_ref().and_then(cut_through).cloned() else {
-            self.base = None;
-            return;
-        };
+        self.base = self.rebased(entries, window);
+    }
+
+    /// Keep the shared views when rebasing would leave the window unchanged.
+    pub fn rebase_shared(current: &mut Arc<Self>, entries: &[Entry], window: Option<&WindowBase>) {
+        let base = current.rebased(entries, window);
+        if base != current.base {
+            Arc::make_mut(current).base = base;
+        }
+    }
+
+    fn rebased(&self, entries: &[Entry], window: Option<&WindowBase>) -> Option<WindowBase> {
+        let through = self.applied.as_ref().and_then(cut_through).cloned()?;
         if self
             .base
             .as_ref()
             .is_some_and(|base| base.through == through)
         {
-            return;
+            return self.base.clone();
         }
         // A window read after the applied view's own cut is that cut's window.
         if let Some(window) = window.filter(|window| window.through == through) {
-            self.base = Some(window.clone());
-            return;
+            return Some(window.clone());
         }
-        let Some(entry) = entries.iter().find(|entry| entry.mid == through) else {
-            self.base = None;
-            return;
-        };
+        let entry = entries.iter().find(|entry| entry.mid == through)?;
         let ordinal = entry.ordinal;
         let checkpoint =
             checkpoint_through(entries, &through, window, self.moved.as_ref()).unwrap_or(0);
-        self.base = Some(WindowBase {
+        Some(WindowBase {
             through,
             ordinal,
             checkpoint,
-        });
+        })
     }
 
     /// Install `view`, the first view of a session moved here from another host, before
@@ -501,6 +538,33 @@ impl Views {
         let pending = self.pending.take()?;
         let fit = fits(&pending, entries, window, rules, floor)
             .and_then(|()| self.reaches_the_move(&pending, entries, window));
+        self.finish_boundary(pending, fit)
+    }
+
+    /// An absent pending view, or one waiting for a wider window, changes nothing.
+    pub fn at_step_boundary_shared(
+        current: &mut Arc<Self>,
+        entries: &[Entry],
+        window: Option<&WindowBase>,
+        rules: &ProviderRules,
+        floor: Floor<'_>,
+    ) -> Option<(u64, ViewRefusal)> {
+        let pending = current.pending.as_ref()?;
+        let fit = fits(pending, entries, window, rules, floor)
+            .and_then(|()| current.reaches_the_move(pending, entries, window));
+        if matches!(fit, Err(Fit::Outside(_))) {
+            return None;
+        }
+        let current = Arc::make_mut(current);
+        let pending = current.pending.take().expect("checked pending view");
+        current.finish_boundary(pending, fit)
+    }
+
+    fn finish_boundary(
+        &mut self,
+        pending: View,
+        fit: Result<(), Fit>,
+    ) -> Option<(u64, ViewRefusal)> {
         match fit {
             Ok(()) => {
                 self.applied = Some(pending);

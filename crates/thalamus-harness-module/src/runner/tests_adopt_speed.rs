@@ -536,7 +536,6 @@ impl host::Host for IntakeHost {
                         messages: fresh,
                         steps: Vec::new(),
                         refusal: None,
-                        resync: None,
                     },
                 )
                 .await?;

@@ -108,6 +108,8 @@ struct Request {
     /// How many compaction boundaries came before it in the file: the stretch of the
     /// session's history its messages belong to.
     segment: usize,
+    started_at_ms: Option<u64>,
+    model: String,
 }
 
 /// A message of the session's history before its newest compaction boundary, as the
@@ -1007,6 +1009,11 @@ impl Journal {
             tail: tail.clone().unwrap_or_default(),
             line,
             segment: self.boundaries.len(),
+            started_at_ms: timestamp_ms(entry),
+            model: entry["params"]["model"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
         };
         if let Some(at) = timestamp_ms(entry) {
             for hash in &request.tail {
@@ -1202,11 +1209,30 @@ impl Journal {
                     self.name_assistant(hash, mid);
                 }
             }
-            if let Some(request) = entry["requestRef"].as_str() {
-                self.replies.insert(request.to_owned(), hash);
-                if !self.by_id.contains_key(request) {
+            // Claude Code 2.1.318 omits requestRef on a main-thread API error. Its
+            // synthetic row ends the newest unanswered request in this file, not a
+            // provider answer or a request from before a compaction boundary.
+            let request = entry["requestRef"].as_str().map(str::to_owned).or_else(|| {
+                (entry["isApiErrorMessage"] == true
+                    && message["model"] == "<synthetic>"
+                    && entry["isSidechain"] == false
+                    && self.segment_open)
+                    .then(|| {
+                        self.requests
+                            .last()
+                            .filter(|request| {
+                                request.segment == self.boundaries.len()
+                                    && !self.replies.contains_key(&request.id)
+                            })
+                            .map(|request| request.id.clone())
+                    })
+                    .flatten()
+            });
+            if let Some(request) = request {
+                self.replies.insert(request.clone(), hash);
+                if !self.by_id.contains_key(&request) {
                     self.unjournalled
-                        .entry(request.to_owned())
+                        .entry(request)
                         .or_insert_with(Instant::now);
                 }
             }
@@ -2229,10 +2255,53 @@ impl Journal {
                 last.offset
             )));
         }
+        let mut facts = self.row_facts(mid, spans)?;
+        let request = line["requestRef"]
+            .as_str()
+            .and_then(|id| self.by_id.get(id))
+            .and_then(|at| self.requests.get(*at))
+            .or_else(|| {
+                let hash = self.hash_for_mid(mid)?;
+                self.requests
+                    .iter()
+                    .rev()
+                    .find(|request| self.replies.get(&request.id) == Some(&hash))
+            });
+        // Request and response rows survive a module restart, unlike the gateway's
+        // observations. Only a finished normal answer or an API error is a step;
+        // a partial answer still needs the gateway to tell how it was stopped.
+        use crate::bridge::shim_v4::{RowKind, StepEnding, StepTiming};
+        let ending = match facts.row_kind {
+            Some(RowKind::Normal) if facts.finish_reason.is_some() => Some(StepEnding::Completed),
+            Some(RowKind::ApiError) => Some(StepEnding::Failed),
+            _ => None,
+        };
+        if let (Some(started_at_ms), Some(finished_at_ms), Some(ending)) = (
+            request.and_then(|request| request.started_at_ms),
+            facts.completed_at_ms,
+            ending,
+        ) {
+            if started_at_ms <= finished_at_ms {
+                facts.step_timing = Some(StepTiming {
+                    started_at_ms,
+                    finished_at_ms,
+                    ending,
+                });
+            }
+        }
+        let model = message["model"]
+            .as_str()
+            .filter(|model| !model.is_empty() && *model != "<synthetic>")
+            .or_else(|| {
+                request
+                    .map(|request| request.model.as_str())
+                    .filter(|model| !model.is_empty())
+            })
+            .unwrap_or_else(|| message["model"].as_str().unwrap_or_default());
         Ok(Some(Response {
-            model: message["model"].as_str().unwrap_or_default().to_owned(),
+            model: model.to_owned(),
             usage: message["usage"].clone(),
-            facts: self.row_facts(mid, spans)?,
+            facts,
         }))
     }
 
@@ -2297,6 +2366,8 @@ impl Journal {
                 .and_then(|stamp| async_nats::datetime::parse_rfc3339(stamp).ok())
                 .and_then(|time| u64::try_from(time.unix_timestamp_nanos() / 1_000_000).ok());
             if message["role"] == "assistant" {
+                facts.host_request_id = row["requestId"].as_str().map(str::to_owned);
+                facts.host_message_id = message["id"].as_str().map(str::to_owned);
                 facts.completed_at_ms = at;
                 facts.finish_reason = message["stop_reason"].as_str().map(str::to_owned);
                 facts.row_kind = Some(if row["isApiErrorMessage"] == true {

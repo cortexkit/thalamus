@@ -7,7 +7,6 @@ import type { PiHelpers } from "../head/step.ts";
 import type { SessionEntry } from "../host.ts";
 import type { ToolExecuteBody } from "../wire.ts";
 import { agentPi, message } from "./fake-pi.ts";
-import { digest } from "../shim/digest.ts";
 import { fake } from "./fakes.ts";
 import type { Observed } from "./fakes.ts";
 
@@ -20,9 +19,10 @@ function connector({ opened = {}, toolReply, eventsDelayMs = 0 }: {
   toolReply?: (payload: ToolExecuteBody) => unknown;
   eventsDelayMs?: number;
 } = {}) {
-  // What the extension sent on each route, and the order entries and controls arrived in.
-  const calls: { batch: Observed[]; state: Observed[]; tool: Observed[]; events: Observed[]; preUser: Observed[]; order: string[] } =
-    { batch: [], state: [], tool: [], events: [], preUser: [], order: [] };
+  // What the extension sent on each route, and the order its turn-end calls and controls
+  // arrived in. `wrote` counts the turn ends it told the module of.
+  const calls: { wrote: number; state: Observed[]; tool: Observed[]; events: Observed[]; preUser: Observed[]; order: string[] } =
+    { wrote: 0, state: [], tool: [], events: [], preUser: [], order: [] };
   const waiters: ((reply: unknown) => void)[] = [];
   const replies: unknown[] = [];
   let closed = false;
@@ -40,12 +40,13 @@ function connector({ opened = {}, toolReply, eventsDelayMs = 0 }: {
       open: async () => ({ lineage: "line", first_ordinal: 0, seq: 0, run_control: "rpc", ...opened }),
       tool: async (payload: ToolExecuteBody, deadline: number) => { calls.tool.push({ payload, deadline }); return toolReply!(payload); },
       cancelTool: async () => ({}),
-      batch: async (request: Observed) => {
-        calls.batch.push(request);
-        for (const envelope of request.messages) calls.order.push(`entry ${envelope.message.id}`);
-        return { accepted: true, assigned: request.messages.map((envelope: Observed, index: number) => ({ mid: envelope.message.id, ordinal: calls.batch.flatMap((batch) => batch.messages).length - request.messages.length + index })) };
+      // A turn ended: the module reads Pi's journal itself, so the call names no entry.
+      wrote: async (...sent: unknown[]) => {
+        assert.deepEqual(sent, [], "a turn end hands the module no entry");
+        calls.wrote++;
+        calls.order.push("wrote");
+        return {};
       },
-      chunk: async () => ({ accepted: true }),
       // A session whose plan names no compaction provider: no plan to render.
       step: async () => ({}),
       stepRefused: async () => ({}),
@@ -122,14 +123,13 @@ async function managedPi(t: TestContext, { module = connector(), loadHelpers = a
     get activations() { return activations; }, get shutdowns() { return shutdowns; } };
 }
 
-test("a turn's entries reach the module, and its run state is left to Pi's RPC pipe", async (t) => {
+test("a turn's end tells the module Pi wrote, and its run state is left to Pi's RPC pipe", async (t) => {
   const pi = await managedPi(t);
   pi.start("hello");
   await pi.idle();
-  await until(() => pi.module.calls.batch.flatMap((batch) => batch.messages).length >= 2, "both entries batched");
-  const reported = pi.module.calls.batch.flatMap((batch) => batch.messages).map((envelope) => envelope.message.id);
-  assert.deepEqual(reported, ["entry-1", "entry-2"]);
+  await until(() => pi.module.calls.wrote >= 1, "the turn's end told");
   await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(pi.module.calls.wrote, 1, "once for the turn");
   assert.deepEqual(pi.module.calls.state, [], "the extension reported Pi's loop state");
   assert.deepEqual(pi.errors, []);
 });
@@ -150,16 +150,16 @@ test("a turn's lifecycle reaches the module named by the entries Pi stored", asy
   assert.deepEqual(pi.errors, []);
 });
 
-test("a turn's lifecycle reaches the module before the entries that store it", async (t) => {
-  // A slow events post: without the flush the window's batch would overtake it, and
-  // the runner would end the run before readers saw the reply's lifecycle.
+test("a turn's lifecycle reaches the module before it is told to read the entries that store it", async (t) => {
+  // A slow events post: without the flush the turn-end call would overtake it, and the
+  // runner would end the run before readers saw the reply's lifecycle.
   const pi = await managedPi(t, { module: connector({ eventsDelayMs: 40 }) });
   pi.start("hello");
   await pi.idle();
-  await until(() => pi.module.calls.order.includes("entry entry-2")
-    && pi.module.calls.order.includes("message_finished entry-2"), "the reply's entry and lifecycle");
+  await until(() => pi.module.calls.order.includes("wrote")
+    && pi.module.calls.order.includes("message_finished entry-2"), "the turn-end call and the reply's lifecycle");
   const order = pi.module.calls.order;
-  assert.ok(order.indexOf("message_finished entry-2") < order.indexOf("entry entry-2"), JSON.stringify(order));
+  assert.ok(order.indexOf("message_finished entry-2") < order.indexOf("wrote"), JSON.stringify(order));
   assert.deepEqual(pi.errors, []);
 });
 
@@ -228,7 +228,7 @@ test("a session whose Pi helpers can't load hands nothing over, and Pi is asked 
   pi.start("hello");
   await pi.idle();
   await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.deepEqual(pi.module.calls.batch, []);
+  assert.equal(pi.module.calls.wrote, 0);
   assert.deepEqual(pi.module.calls.state, []);
 });
 
@@ -258,7 +258,7 @@ test("an attached managed head runs its agent and tools as usual", async (t) => 
   assert.equal(aborts, 0);
   pi.start("hello");
   await pi.idle();
-  await until(() => pi.module.calls.batch.flatMap((batch) => batch.messages).length >= 2, "both entries batched");
+  await until(() => pi.module.calls.wrote >= 1, "the turn's end told to the module");
 });
 
 // An open the module answers only when the test says: `answer()` attaches the session with
@@ -380,61 +380,19 @@ test("until it attaches, a managed head's run waits, its tool calls are blocked 
   }
 });
 
-// A surviving host's old turn must end from the journal, not an idle timer or a new
-// request. Attach sends only the unacknowledged tail and the first render waits for its
-// acknowledgement. With no cursor, the same handoff is the ordinary first intake.
-test("attach hands over the journal tail without a model request and rendering waits for intake", async (t) => {
-  for (const indexed of [true, false]) {
-    const module = connector();
-    const anchor = message("indexed-user", indexed ? "historical-prefix" : null);
-    const reply = message("unacknowledged-reply", anchor.id, "assistant");
-    const open = heldOpen(module, { ...PLAN, ...(indexed ? {
-      acked: { mid: anchor.id, digest: digest(anchor) },
-      ordinals: [{ from: 1, mids: [anchor.id] }],
-    } : {}) });
-    const originalBatch = module.connection.batch;
-    let intakeStarted = false;
-    let release!: () => void;
-    const held = new Promise<void>((resolve) => { release = resolve; });
-    t.after(() => release());
-    let steps = 0;
-    Object.assign(module.connection, {
-      batch: async (payload: Record<string, unknown>) => {
-        intakeStarted = true;
-        await held;
-        return originalBatch(payload);
-      },
-      step: async () => { steps++; return {}; },
-    });
-    const pi = await managedPi(t, { module, settle: false });
-    if (indexed) {
-      // Entries before the acknowledged cursor may be arbitrarily old and large. The
-      // attach must neither walk them nor request a full snapshot from Pi.
-      const before = message("historical-prefix");
-      pi.manager.append(before);
-    }
-    pi.manager.append(anchor);
-    pi.manager.append(reply);
-    const getEntry = pi.manager.getEntry.bind(pi.manager);
-    pi.manager.getEntry = (id) => {
-      assert.notEqual(id, "historical-prefix", "attach read before the acknowledged cursor");
-      return getEntry(id);
-    };
-    open.answer();
-    await pi.head.started(SESSION);
-    await until(() => intakeStarted, "journal intake without a model request");
-    assert.equal(steps, 0);
-    assert.equal(pi.manager.calls.getEntries, 0);
-    assert.equal(pi.manager.calls.getBranch, 0);
-    const rendered = pi.pi.emit("context", { messages: [] }, pi.ctx);
-    assert.equal(await stillPending(rendered), true, "context rendered before journal intake settled");
-    assert.equal(steps, 0, "the module was asked to render before its entry index caught up");
-    release();
-    await rendered;
-    assert.equal(steps, 1);
-    const handed = module.calls.batch.flatMap((batch) => batch.messages).map((entry) => entry.mid);
-    assert.deepEqual(handed, indexed ? [reply.id] : [anchor.id, reply.id]);
-    assert.deepEqual(pi.sends, [], "attach started a model turn to obtain journal evidence");
-    assert.deepEqual(pi.errors, []);
-  }
+// A turn-end call the module didn't answer is tried again: the entries are in Pi's
+// journal either way, and the module also reads it when Pi's run state changes.
+test("a turn-end call that fails is tried again", async (t) => {
+  const module = connector();
+  let failures = 2;
+  const wrote = module.connection.wrote;
+  module.connection.wrote = async () => {
+    if (failures-- > 0) throw new Error("unreachable");
+    return wrote();
+  };
+  const pi = await managedPi(t, { module });
+  pi.start("hello");
+  await pi.idle();
+  await until(() => pi.module.calls.wrote >= 1, "the turn-end call got through");
+  assert.deepEqual(pi.errors, []);
 });

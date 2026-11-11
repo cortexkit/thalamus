@@ -1,5 +1,5 @@
 //! A Pi head on the module. Pi journal rows read through Pi's entry codec when its
-//! batches and resyncs are stored: when each row was written, whether a reply is
+//! batches are stored: when each row was written, whether a reply is
 //! finished, and when a reply ended the model's loop. A send that waits for a tool
 //! result, taken back or replaced while it waits and once a model request carried it
 //! with that result. And the reads from the harness that an observation pass, a model
@@ -16,6 +16,7 @@ const NOW: u64 = 1_000_000;
 
 struct Rig {
     _dir: tempfile::TempDir,
+    store: Arc<cortexkit_store::SqliteStore>,
     runner: Arc<Runner>,
     binding: Binding,
     reference: String,
@@ -24,6 +25,12 @@ struct Rig {
 impl Rig {
     /// A Pi head with an empty line, on a runner whose clock reads [`NOW`].
     async fn new() -> Self {
+        Self::named("pi-rows").await
+    }
+
+    /// [`Self::new`], with its own session id, for a test whose session must not be
+    /// shared with the other tests in this file running at the same time.
+    async fn named(session: &str) -> Self {
         // A session admitted by a send, moved onto a Pi head in its own store.
         let template = stand_in::fixture();
         template
@@ -41,10 +48,10 @@ impl Rig {
             .unwrap();
         let mut binding = stand_in::owner();
         binding.identity.harness = "pi".into();
-        binding.identity.session = "pi-rows".into();
+        binding.identity.session = session.into();
         let reference = binding.session_ref().unwrap();
         record.harness = "pi".into();
-        record.session = "pi-rows".into();
+        record.session = session.into();
         record.key = "pi-rows-head".into();
         record.launch.session_ref = reference.clone();
         let handle = record.host.as_mut().unwrap();
@@ -87,15 +94,15 @@ impl Rig {
         .unwrap();
         Self {
             _dir: dir,
+            store,
             runner,
             binding,
             reference,
         }
     }
 
-    /// Send `rows` as one batch, or as one final resync when `resync` is set, and return
-    /// the ids the runner stored, in order.
-    async fn send(&self, rows: &[Value], resync: bool) -> Vec<String> {
+    /// Send `rows` as one batch, and return the ids the runner stored, in order.
+    async fn send(&self, rows: &[Value]) -> Vec<String> {
         let lineage = self
             .runner
             .session(&self.reference)
@@ -111,11 +118,6 @@ impl Rig {
                     base: None,
                     steps: vec![],
                     refusal: None,
-                    resync: resync.then(|| {
-                        json!({"id": uuid::Uuid::new_v4().to_string(),
-                            "reason": "cursor_not_found", "offset": 0, "final": true,
-                            "native": true})
-                    }),
                     messages: rows
                         .iter()
                         .map(|row| Message {
@@ -169,12 +171,58 @@ fn row(id: &str, role: &str, second: u32, stop: Option<&str>) -> Value {
         "timestamp": format!("2026-10-31T10:00:{second:02}.000Z"), "message": message})
 }
 
+#[tokio::test]
+async fn step_message_id_matches_the_pi_reply_served_by_session_read() {
+    let rig = Rig::new().await;
+    let mut reply = row("pi-reply", "assistant", 2, Some("stop"));
+    reply["message"]["provider"] = json!("probe");
+    reply["message"]["model"] = json!("probe");
+    reply["message"]["timestamp"] = json!(TEN_O_CLOCK + 1_000);
+    reply["message"]["usage"] = json!({"input": 11, "output": 7});
+    rig.send(&[reply.clone()]).await;
+    let page = rig
+        .call("session.read", json!({"from_ordinal": 0, "limit": 50}))
+        .await
+        .unwrap();
+    let served = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["mid"] == "pi-reply")
+        .unwrap();
+    let session = rig.runner.session(&rig.reference).unwrap().unwrap();
+    let facts = store::entry_codec::for_harness("pi")
+        .unwrap()
+        .decode(&reply)
+        .run_facts;
+    let notice = crate::runner::step_events::notice(
+        &session,
+        None,
+        &crate::runner::step_events::RecordedStep {
+            lineage: &session.lineage,
+            ordinal: 0,
+            mid: "pi-reply",
+            run_id: "run",
+            row: &reply,
+            facts: &facts,
+        },
+        None,
+    )
+    .unwrap();
+    let hint = cortexkit_role_llm_runner::step_events::decode_step_finished(
+        &notice.subject_for("acme", crate::MODULE_ID).unwrap(),
+        notice.body.as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(hint.message_id.as_deref(), served["mid"].as_str());
+}
+
 /// A Pi row is stored as written when Pi wrote it, the time its own `timestamp` names,
 /// not when the runner received it.
 #[tokio::test]
 async fn a_pi_row_is_stored_at_the_time_pi_wrote_it() {
     let rig = Rig::new().await;
-    assert_eq!(rig.send(&[row("u1", "user", 1, None)], false).await, ["u1"]);
+    assert_eq!(rig.send(&[row("u1", "user", 1, None)]).await, ["u1"]);
     assert_eq!(rig.entry("u1").written_at, TEN_O_CLOCK + 1000);
 }
 
@@ -188,54 +236,10 @@ async fn a_turn_typed_after_a_pi_reply_ended_the_loop_starts_a_new_run() {
         row("a1", "assistant", 2, Some("stop")),
         row("u2", "user", 3, None),
     ];
-    assert_eq!(rig.send(&rows, false).await, ["u1", "a1", "u2"]);
+    assert_eq!(rig.send(&rows).await, ["u1", "a1", "u2"]);
     let first = rig.entry("u1").run_id.expect("u1 started a run");
     let second = rig.entry("u2").run_id.expect("u2 has a run");
     assert_ne!(first, second, "the second turn joined the first turn's run");
-}
-
-/// A Pi resync stores the rows up to the first reply Pi is still writing. That reply
-/// waits for a batch that has it finished.
-#[tokio::test]
-async fn a_pi_resync_stops_before_an_unfinished_reply() {
-    let rig = Rig::new().await;
-    rig.send(&[row("u1", "user", 1, None)], false).await;
-    let rows = [
-        row("u1", "user", 1, None),
-        row("a1", "assistant", 2, Some("stop")),
-        row("u2", "user", 3, None),
-        row("a2", "assistant", 4, None),
-    ];
-    assert_eq!(rig.send(&rows, true).await, ["u1", "a1", "u2"]);
-    let unfinished = rig
-        .runner
-        .store
-        .snapshot(&rig.reference, |tx| tx.message_assignment("a2"))
-        .unwrap();
-    assert!(
-        unfinished.is_none(),
-        "the reply Pi is still writing was stored"
-    );
-}
-
-/// A Pi resync stores each row at the time Pi wrote it, as a batch does.
-#[tokio::test]
-async fn a_pi_resync_stores_each_row_at_the_time_pi_wrote_it() {
-    let rig = Rig::new().await;
-    rig.send(&[row("u1", "user", 1, None)], false).await;
-    let rows = [
-        row("u1", "user", 1, None),
-        row("a1", "assistant", 2, Some("stop")),
-        row("u2", "user", 3, None),
-    ];
-    assert_eq!(rig.send(&rows, true).await, ["u1", "a1", "u2"]);
-    for (mid, second) in [("u1", 1), ("a1", 2), ("u2", 3)] {
-        assert_eq!(
-            rig.entry(mid).written_at,
-            TEN_O_CLOCK + second * 1000,
-            "{mid}"
-        );
-    }
 }
 
 /// A send that waits for the run's next tool result, under dedupe key `k`, with the
@@ -285,8 +289,7 @@ async fn running_with_a_result(rig: &Rig) {
         "timestamp": "2026-10-31T10:00:03.000Z",
         "message": {"role": "toolResult", "toolCallId": "call_1", "toolName": "read",
             "content": [{"type": "text", "text": "read"}], "isError": false}});
-    rig.send(&[row("u1", "user", 1, None), asked, result], false)
-        .await;
+    rig.send(&[row("u1", "user", 1, None), asked, result]).await;
 }
 
 /// A send waiting for a tool result is taken back at once: no host acknowledges a
@@ -348,6 +351,7 @@ async fn a_send_that_rode_a_tool_result_stays_delivered() {
 /// that is slow to answer, or an OpenCode 2 server that doesn't answer, would make it wait.
 struct SlowJournal {
     rows: std::sync::Mutex<std::collections::HashMap<String, Value>>,
+    reads: std::sync::atomic::AtomicU64,
     blocking: std::sync::atomic::AtomicBool,
     /// Signalled when a read starts waiting.
     entered: Arc<tokio::sync::Notify>,
@@ -359,6 +363,7 @@ impl SlowJournal {
     fn new() -> Self {
         Self {
             rows: Default::default(),
+            reads: Default::default(),
             blocking: Default::default(),
             entered: Default::default(),
             released: Arc::new(tokio::sync::Semaphore::new(0)),
@@ -375,6 +380,7 @@ impl SlowJournal {
     }
 
     fn served(&self, mids: &[&str]) -> std::collections::HashMap<String, Value> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let rows = self.rows.lock().unwrap();
         mids.iter()
             .filter_map(|mid| Some(((*mid).to_owned(), rows.get(*mid)?.clone())))
@@ -443,7 +449,7 @@ async fn running_on_a_journal(rig: &Rig) -> Arc<SlowJournal> {
         rows.iter()
             .map(|row| (row["id"].as_str().unwrap().to_owned(), row.clone())),
     );
-    rig.send(&rows, false).await;
+    rig.send(&rows).await;
     assert!(
         rig.entry("a1").raw.is_empty(),
         "the runner kept the reply's body, so no read of it reaches the journal"
@@ -578,9 +584,10 @@ fn listing(
     }
 }
 
-/// The host rewriting its history after the first entry: `u1` survives and a new reply
-/// `a2`, which `journal` holds too, follows it, taken in by the same write.
-fn rewrite_after_the_first(
+/// The host's rewrite after the first entry, with copying forced: `u1` survives and a
+/// new reply `a2`, which `journal` holds too, follows it in the same write. A cut in place
+/// reads no kept bodies, so only a copy exercises the body read with the lock released.
+fn copy_after_the_first(
     rig: &Rig,
     journal: &SlowJournal,
 ) -> impl std::future::Future<Output = Result<crate::bridge::shim_v4::BatchAck, &'static str>>
@@ -596,17 +603,28 @@ fn rewrite_after_the_first(
     let reference = rig.reference.clone();
     let lineage = runner.session(&reference).unwrap().unwrap().lineage;
     async move {
-        let batch = Batch {
+        let mut batch = Batch {
             lineage,
             base: None,
             steps: vec![],
             refusal: None,
-            resync: None,
             messages: vec![message(&rewritten)],
         };
         let read_at = runner.dispatch_mark();
+        let mut guard = Some(runner.bridge_lock(&reference).await?);
+        let rewrite = super::super::lineage::PrefixRewrite {
+            count: 1,
+            earlier_ids: Default::default(),
+        };
         runner
-            .replace_after_prefix(&reference, 1, batch, Default::default(), read_at)
+            .batch_locked_attempt(
+                &reference,
+                &mut batch,
+                true,
+                &mut guard,
+                Some((&rewrite, true)),
+                read_at,
+            )
             .await
     }
 }
@@ -687,14 +705,13 @@ async fn run_tool_calls_that_find_the_session_changed_read_again() {
     assert!(page.to_string().contains("call_1"), "{page}");
 }
 
-/// A rewrite of the history after its first entries reads those survivors back from the
-/// harness with the session's lock released.
+/// A forced copy reads the entries it keeps from the host with the session lock released.
 #[tokio::test]
-async fn a_rewrite_reads_its_survivors_from_the_harness_without_the_sessions_lock() {
+async fn a_survivor_copy_reads_survivors_without_the_sessions_lock() {
     let rig = Rig::new().await;
     let journal = running_on_a_journal(&rig).await;
     journal.block();
-    let rewrite = rewrite_after_the_first(&rig, &journal);
+    let rewrite = copy_after_the_first(&rig, &journal);
     let (free, ack) = while_the_harness_reads(&rig, &journal, rewrite, |_| {}).await;
     assert!(
         free,
@@ -705,16 +722,16 @@ async fn a_rewrite_reads_its_survivors_from_the_harness_without_the_sessions_loc
     assert_eq!(stored, ["a2"]);
 }
 
-/// A rewrite moves the session in one write with what it read, so one whose session
+/// A survivor copy moves the session in one write with what it read, so one whose session
 /// changed while the harness answered is refused as busy, with nothing written, and the
 /// host hands the messages over again.
 #[tokio::test]
-async fn a_rewrite_that_finds_the_session_changed_is_refused_busy() {
+async fn a_survivor_copy_that_finds_the_session_changed_is_refused_busy() {
     let rig = Rig::new().await;
     let journal = running_on_a_journal(&rig).await;
     let lineage = rig.runner.session(&rig.reference).unwrap().unwrap().lineage;
     journal.block();
-    let rewrite = rewrite_after_the_first(&rig, &journal);
+    let rewrite = copy_after_the_first(&rig, &journal);
     let (_, ack) = while_the_harness_reads(&rig, &journal, rewrite, written_elsewhere).await;
     assert_eq!(ack.map(|_| ()), Err(crate::bridge::shim_v4::SESSION_BUSY));
     let session = rig.runner.session(&rig.reference).unwrap().unwrap();
@@ -728,4 +745,473 @@ async fn a_rewrite_that_finds_the_session_changed_is_refused_busy() {
         .snapshot(&rig.reference, |tx| tx.message_assignment("a2"))
         .unwrap();
     assert!(stored.is_none(), "the rewrite stored the new reply");
+}
+
+async fn numbered_history(name: &str, count: usize) -> Rig {
+    let rig = Rig::named(name).await;
+    let mut session = rig.runner.session(&rig.reference).unwrap().unwrap();
+    session.head = false;
+    rig.runner
+        .store
+        .write(&rig.reference, |tx| tx.put_session(&session, NOW))
+        .unwrap();
+    let rows: Vec<_> = (0..count)
+        .map(|i| row(&format!("number-{i}"), "user", 1, None))
+        .collect();
+    rig.send(&rows).await;
+    rig
+}
+
+fn leave_numbers(rig: &Rig, keep_end: u64) {
+    rig.store.with_conn(|conn| {
+        for (mid, ordinal) in [
+            ("before-window", 0),
+            ("before-cut", 2),
+            ("from-cut-a", keep_end),
+            ("from-cut-b", keep_end),
+            ("beyond-end", keep_end + 9),
+        ] {
+            conn.execute("INSERT INTO harness_runner_message_index(session_ref,mid,ordinal,written_at) VALUES (?1,?2,?3,1)", rusqlite::params![rig.reference, mid, ordinal])?;
+        }
+        Ok(())
+    }).unwrap();
+}
+
+fn assigned_number(rig: &Rig, mid: &str) -> Option<u64> {
+    rig.runner
+        .store
+        .snapshot(&rig.reference, |tx| {
+            Ok(tx.message_assignment(mid)?.map(|a| a.ordinal))
+        })
+        .unwrap()
+}
+
+fn cut_numbered_line(rig: &Rig, keep_end: u64) -> store::truncate::CutCost {
+    let session = rig.runner.session(&rig.reference).unwrap().unwrap();
+    let end = rig
+        .runner
+        .store
+        .snapshot(&rig.reference, |tx| {
+            Ok(tx.entry_catalog(&session.lineage)?.end)
+        })
+        .unwrap();
+    store::truncate::take_cut_cost();
+    let outcome = rig
+        .runner
+        .store
+        .write(&rig.reference, |tx| {
+            tx.cut_current_line(
+                &store::truncate::LineCut {
+                    lineage: session.lineage.clone(),
+                    end,
+                    keep_end,
+                },
+                NOW,
+            )
+        })
+        .unwrap();
+    assert!(matches!(outcome, store::truncate::CutOutcome::Cut(_)));
+    store::truncate::take_cut_cost()
+}
+
+/// Lifetime message numbers from the cut on are forgotten even when no entry holds them,
+/// including two messages assigned the same number. Historical shown part numbers stay.
+#[tokio::test]
+async fn a_cut_forgets_every_lifetime_number_from_its_end_but_keeps_shown_part_numbers() {
+    let rig = numbered_history("cut-number-range", 5).await;
+    leave_numbers(&rig, 4);
+    crate::neutral::store::CompactionStore::open(rig.store.clone())
+        .unwrap()
+        .record_numbers(
+            &rig.reference,
+            NOW,
+            &[
+                (77, "number-4".into(), "0".into()),
+                (78, "from-cut-a".into(), "0".into()),
+            ],
+        )
+        .unwrap();
+    let shown = session_rows(&rig)["runner_part_number"].clone();
+    let before = rig.runner.session(&rig.reference).unwrap().unwrap();
+    cut_numbered_line(&rig, 4);
+    for mid in [
+        "number-3",
+        "number-4",
+        "from-cut-a",
+        "from-cut-b",
+        "beyond-end",
+    ] {
+        assert_eq!(
+            assigned_number(&rig, mid),
+            None,
+            "{mid} kept a number from the cut on"
+        );
+    }
+    assert_eq!(assigned_number(&rig, "number-2"), Some(3));
+    assert_eq!(session_rows(&rig)["runner_part_number"], shown);
+    let after = rig.runner.session(&rig.reference).unwrap().unwrap();
+    assert_eq!(after.lineage, before.lineage);
+    assert_eq!(after.history_version, before.history_version + 1);
+}
+
+/// A cut does not scan its kept prefix, so an absent message's assignment there survives
+/// while a copy sweeps it. The injected number violates the clean-window invariant
+/// defined in `store::truncate`, which ordinary entry/index writes preserve.
+#[tokio::test]
+async fn a_cut_keeps_a_left_behind_number_before_it_while_a_copy_sweeps_it() {
+    let cut = numbered_history("number-difference-cut", 5).await;
+    let copy = numbered_history("number-difference-copy", 5).await;
+    for rig in [&cut, &copy] {
+        leave_numbers(rig, 4);
+    }
+    cut_numbered_line(&cut, 4);
+    copy.runner
+        .keep_surviving_prefix(&copy.reference, 3)
+        .await
+        .unwrap();
+    assert_eq!(assigned_number(&cut, "before-cut"), Some(2));
+    assert_eq!(assigned_number(&copy, "before-cut"), None);
+    for rig in [&cut, &copy] {
+        assert_eq!(assigned_number(rig, "before-window"), Some(0));
+        for mid in ["from-cut-a", "from-cut-b", "beyond-end"] {
+            assert_eq!(assigned_number(rig, mid), None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn forgetting_a_cuts_lifetime_numbers_costs_the_suffix_not_the_kept_prefix() {
+    let mut costs = Vec::new();
+    for count in [64, 4096] {
+        let rig = numbered_history(&format!("number-cost-{count}"), count).await;
+        let keep_end = count as u64 - 1;
+        leave_numbers(&rig, keep_end);
+        let cost = cut_numbered_line(&rig, keep_end);
+        assert_eq!(assigned_number(&rig, "from-cut-a"), None);
+        assert_eq!(assigned_number(&rig, "from-cut-b"), None);
+        costs.push(cost);
+    }
+    assert_eq!(costs[0], costs[1], "the cut walked the kept prefix");
+}
+
+/// The host's listing after undo leaves out entries the runner wrote itself
+/// (`RUNNER_ENTRY_KEY`). A cut keeps entries before the undo point exactly as the model
+/// saw them, whoever wrote them, and removes one after it with the rest. The copy fallback
+/// instead loses runner-written entries because it rebuilds from the host's own listing;
+/// that is a known fallback limitation, not the intended prefix-preservation rule.
+#[tokio::test]
+async fn an_undo_keeps_runner_written_entries_before_the_cut_in_place() {
+    struct Witness;
+    #[async_trait::async_trait]
+    impl super::super::lineage::UndoWitness for Witness {
+        async fn holds(&self, mid: &str) -> Result<bool, String> {
+            Ok(matches!(mid, "u1" | "u2"))
+        }
+        async fn listed_older(&self) -> Result<(Vec<String>, bool), String> {
+            Ok((vec!["u1".into()], true))
+        }
+    }
+    let rig = Rig::named("undo-runner-entry").await;
+    let mut kept_runner = row("runner-kept", "user", 2, None);
+    kept_runner[super::super::request_rides::RUNNER_ENTRY_KEY] = json!(true);
+    let mut removed_runner = row("runner-removed", "user", 4, None);
+    removed_runner[super::super::request_rides::RUNNER_ENTRY_KEY] = json!(true);
+    rig.send(&[
+        row("u1", "user", 1, None),
+        kept_runner,
+        row("u2", "user", 3, None),
+        removed_runner,
+        row("a2", "assistant", 5, Some("stop")),
+    ])
+    .await;
+    let before = rig.runner.session(&rig.reference).unwrap().unwrap();
+    let runner_entry = rig.entry("runner-kept");
+    assert_eq!(runner_entry.ordinal, 2);
+    assert_eq!(runner_entry.origin, "runner");
+    let undone = rig
+        .runner
+        .undo_in_place(&rig.reference, Some("u2"), &Witness)
+        .await
+        .unwrap();
+    assert_eq!(undone, super::super::lineage::Undo::Cut);
+    let after = rig.runner.session(&rig.reference).unwrap().unwrap();
+    assert_eq!(after.lineage, before.lineage);
+    assert_eq!(after.history_version, before.history_version + 1);
+    assert_eq!(rig.entry("runner-kept"), runner_entry);
+    let line = rig
+        .runner
+        .store
+        .snapshot(&rig.reference, |tx| tx.full_entry_index(&after.lineage))
+        .unwrap();
+    assert_eq!(
+        line.entries
+            .iter()
+            .map(|entry| entry.mid.as_str())
+            .collect::<Vec<_>>(),
+        ["u1", "runner-kept", "u2"]
+    );
+    let page = rig
+        .call("session.read", json!({"from_ordinal":1, "limit":10}))
+        .await
+        .unwrap();
+    assert_eq!(page["messages"].as_array().unwrap().len(), 3, "{page}");
+    assert_eq!(page["messages"][1]["mid"], "runner-kept");
+}
+
+/// The host keeps only `u1` and hands back reply `a2` as `renamed-a2`, without its user
+/// turn `u2`. The reply stored again takes the run, write time and delivery of its removed
+/// entry `a2`, not the run of the newest kept entry; its step is marked under both ids,
+/// so session usage does not change. Its stored write time differs from its body's
+/// timestamp, and its recorded delivery is absent from the body, so both need restoring.
+#[tokio::test]
+async fn a_prefix_rewrite_keeps_a_renamed_replys_run_and_counts_its_step_once() {
+    let rig = Rig::named("prefix-alias").await;
+    let mut answer = row("a2", "assistant", 4, Some("stop"));
+    answer["message"]["usage"] = json!({"input":17, "output":3, "cacheRead":0, "cacheWrite":0});
+    rig.send(&[
+        row("u1", "user", 1, None),
+        row("a1", "assistant", 2, Some("stop")),
+        row("u2", "user", 3, None),
+        answer.clone(),
+    ])
+    .await;
+    assert_eq!(rig.entry("a2").written_at, TEN_O_CLOCK + 4_000);
+    let stored_time = NOW + 123_456;
+    assert_ne!(stored_time, TEN_O_CLOCK + 4_000);
+    let delivery = json!({"mode": "idle_start"}).to_string();
+    let updated = rig.store.with_conn(|conn| conn.execute(
+        "UPDATE harness_runner_entry SET written_at=?3,delivered_as=?4 WHERE session_ref=?1 AND mid=?2",
+        rusqlite::params![rig.reference, "a2", stored_time, delivery],
+    )).unwrap();
+    assert_eq!(updated, 1);
+    let old = rig.entry("a2");
+    assert_ne!(old.run_id, rig.entry("u1").run_id);
+    assert!(old.run_id.is_some());
+    assert_eq!(old.written_at, stored_time);
+    assert_eq!(old.delivered_as.as_deref(), Some(delivery.as_str()));
+    let usage = || {
+        rig.runner
+            .store
+            .snapshot(&rig.reference, |tx| {
+                Ok(serde_json::to_value(tx.session_usage()?).unwrap())
+            })
+            .unwrap()
+    };
+    let spent = usage();
+    let before = rig.runner.session(&rig.reference).unwrap().unwrap();
+    answer["id"] = json!("renamed-a2");
+    rig.runner
+        .replace_after_prefix(
+            &rig.reference,
+            1,
+            Batch {
+                lineage: before.lineage.clone(),
+                base: None,
+                messages: vec![message(&answer)],
+                steps: vec![],
+                refusal: None,
+            },
+            std::collections::BTreeMap::from([("renamed-a2".into(), "a2".into())]),
+            rig.runner.dispatch_mark(),
+        )
+        .await
+        .unwrap();
+    let restored = rig.entry("renamed-a2");
+    assert_eq!(
+        (restored.run_id, restored.written_at, restored.delivered_as),
+        (old.run_id, stored_time, Some(delivery)),
+        "the re-stored reply lost its removed entry's run, write time or delivery"
+    );
+    assert_eq!(usage(), spent, "the same model step was counted twice");
+    let marked: u64 = rig.store.with_conn(|conn| conn.query_row(
+        "SELECT COUNT(*) FROM harness_runner_usage_step WHERE session_ref=?1 AND mid IN ('a2','renamed-a2')",
+        [&rig.reference], |r| r.get(0),
+    )).unwrap();
+    assert_eq!(marked, 2);
+    assert_eq!(
+        rig.runner.session(&rig.reference).unwrap().unwrap().lineage,
+        before.lineage
+    );
+}
+
+/// The stored bytes of every session-keyed table, not just rows exposed by history
+/// reads. A failed rewrite must roll back metadata as well as transcript rows.
+fn session_rows(rig: &Rig) -> std::collections::BTreeMap<String, Vec<Vec<String>>> {
+    rig.store
+        .with_conn(|conn| {
+            let mut tables =
+                conn.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")?;
+            let tables = tables
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut all = std::collections::BTreeMap::new();
+            for table in tables {
+                let session_key: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name='session_ref')",
+                    [&table],
+                    |r| r.get(0),
+                )?;
+                if !session_key {
+                    continue;
+                }
+                let mut query =
+                    conn.prepare(&format!("SELECT * FROM \"{table}\" WHERE session_ref=?1"))?;
+                let columns = query.column_count();
+                let mut rows = query
+                    .query_map([&rig.reference], |row| {
+                        (0..columns)
+                            .map(|i| row.get_ref(i).map(|value| format!("{value:?}")))
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows.sort();
+                all.insert(table, rows);
+            }
+            Ok(all)
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_prefix_rewrite_cuts_a_long_line_without_reading_kept_bodies() {
+    let rig = Rig::named("prefix-long").await;
+    // Mark this session as not a person-driven head. Observing a head's person's run
+    // can fetch that run's latest reply, a body read unrelated to the prefix rewrite.
+    let mut idle = rig.runner.session(&rig.reference).unwrap().unwrap();
+    idle.head = false;
+    rig.runner
+        .store
+        .write(&rig.reference, |tx| tx.put_session(&idle, NOW))
+        .unwrap();
+    let journal = running_on_a_journal(&rig).await;
+    let extra: Vec<_> = (0..4096)
+        .map(|i| row(&format!("long-{i}"), "user", 4, None))
+        .collect();
+    journal.rows.lock().unwrap().extend(
+        extra
+            .iter()
+            .map(|r| (r["id"].as_str().unwrap().into(), r.clone())),
+    );
+    rig.send(&extra).await;
+    rig.runner.forget_cached_bodies(&rig.reference);
+    rig.runner
+        .store
+        .install_test_reader(&rig.reference, journal.clone());
+    let before = rig.runner.session(&rig.reference).unwrap().unwrap();
+    let entries = rig
+        .runner
+        .store
+        .snapshot(&rig.reference, |tx| {
+            Ok(tx.full_entry_index(&before.lineage)?.entries)
+        })
+        .unwrap();
+    let kept = entries.len() - 2;
+    let rows_before = session_rows(&rig)["harness_runner_entry"].clone();
+    let reads = journal.reads.load(std::sync::atomic::Ordering::SeqCst);
+    let appended = row("replacement", "user", 5, None);
+    let ack = rig
+        .runner
+        .replace_after_prefix(
+            &rig.reference,
+            kept,
+            Batch {
+                lineage: before.lineage.clone(),
+                base: None,
+                messages: vec![message(&appended)],
+                steps: vec![],
+                refusal: None,
+            },
+            Default::default(),
+            rig.runner.dispatch_mark(),
+        )
+        .await
+        .unwrap();
+    let after = rig.runner.session(&rig.reference).unwrap().unwrap();
+    assert_eq!(after.lineage, before.lineage);
+    assert_eq!(after.history_version, before.history_version + 1);
+    assert_eq!(
+        journal.reads.load(std::sync::atomic::Ordering::SeqCst),
+        reads,
+        "a prefix rewrite read host bodies"
+    );
+    let rows_after = session_rows(&rig)["harness_runner_entry"].clone();
+    for entry in &entries[..kept] {
+        let marker = format!(
+            "{:?}",
+            rusqlite::types::ValueRef::Text(entry.mid.as_bytes())
+        );
+        let old = rows_before
+            .iter()
+            .find(|row| row.contains(&marker))
+            .unwrap();
+        let new = rows_after.iter().find(|row| row.contains(&marker)).unwrap();
+        assert_eq!(new, old, "kept entry {} changed", entry.mid);
+    }
+    let keep_end = entries[kept].ordinal;
+    assert_eq!(ack.assigned.len(), 1);
+    assert_eq!(ack.assigned[0].ordinal, keep_end);
+    assert_eq!(
+        rig.entry("replacement").host_semantic_digest,
+        store::entry_codec::for_session(&before)
+            .unwrap()
+            .decode(&appended)
+            .semantic_digest
+    );
+    let current = rig
+        .runner
+        .store
+        .snapshot(&rig.reference, |tx| {
+            Ok(tx.full_entry_index(&after.lineage)?.entries)
+        })
+        .unwrap();
+    assert_eq!(current.len(), kept + 1);
+    assert_eq!(current.last().unwrap().mid, "replacement");
+    assert!(rig
+        .runner
+        .store
+        .snapshot(&rig.reference, |tx| tx.history_kept_through(
+            before.history_version,
+            after.history_version,
+            keep_end - 1
+        ))
+        .unwrap());
+}
+
+#[tokio::test]
+async fn a_prefix_rewrite_failure_after_intake_rolls_back_the_whole_session() {
+    use super::super::lineage::{RewriteStep, INTERRUPT_REWRITE};
+    let rig = Rig::named("prefix-rollback").await;
+    let _journal = running_on_a_journal(&rig).await;
+    let before = session_rows(&rig);
+    let session = rig.runner.session(&rig.reference).unwrap().unwrap();
+    INTERRUPT_REWRITE
+        .lock()
+        .unwrap()
+        .insert((rig.reference.clone(), RewriteStep::Stored));
+    let result = rig
+        .runner
+        .replace_after_prefix(
+            &rig.reference,
+            1,
+            Batch {
+                lineage: session.lineage,
+                base: None,
+                messages: vec![message(&row("a2", "assistant", 4, Some("stop")))],
+                steps: vec![],
+                refusal: None,
+            },
+            Default::default(),
+            rig.runner.dispatch_mark(),
+        )
+        .await;
+    INTERRUPT_REWRITE
+        .lock()
+        .unwrap()
+        .remove(&(rig.reference.clone(), RewriteStep::Stored));
+    assert_eq!(result.map(|_| ()), Err("rewrite_interrupted"));
+    assert_eq!(
+        session_rows(&rig),
+        before,
+        "the failed write changed the session"
+    );
 }

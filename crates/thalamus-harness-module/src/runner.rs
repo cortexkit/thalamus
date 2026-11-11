@@ -36,6 +36,7 @@ mod head_selection;
 pub(crate) mod held_ends;
 mod history;
 pub mod host;
+pub(crate) mod host_journal;
 mod host_parts;
 mod io_phase;
 mod lifecycle;
@@ -56,6 +57,7 @@ mod retention;
 mod rich_ui;
 mod routing;
 mod run_params;
+mod scenario_copy;
 mod send;
 mod session_change;
 mod session_lock;
@@ -76,6 +78,8 @@ pub(crate) mod subscribe;
 pub(crate) mod test_providers;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_isolation;
 mod turn_events;
 #[cfg(test)]
 pub(crate) use tests::fakes as test_fakes;
@@ -741,6 +745,7 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // times on opt-in display facts, and each step's model and usage, counted once per
     // provider message id for the run and the session.
     groups::FINISH_REASON,
+    groups::STEP_EVENTS,
     groups::READ_DISPLAY_FACTS,
     groups::RUN_USAGE,
     groups::SESSION_USAGE,
@@ -1002,6 +1007,7 @@ fn describe_claude_code_contract() -> cortexkit_role_llm_runner::describe::RoleD
     )
     .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
     .with_extensions(vec![HOST_START_EXTENSION.to_owned()])
+    .with_step_events(step_events::policy())
 }
 
 /// The description send admission checks a delivery list against for a session on
@@ -1617,6 +1623,7 @@ pub struct Runner {
     plans: Option<Arc<dyn Provider>>,
     billing: std::sync::RwLock<Option<Arc<billing::Billing>>>,
     locks: Mutex<BTreeMap<String, Arc<session_lock::SessionMutex>>>,
+    sweep_skips: Mutex<BTreeMap<String, SweepSkip>>,
     send_gates: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     observation_errors: Mutex<BTreeMap<String, String>>,
     /// Per session on a host its holder keeps, the open runs that host has gone quiet on
@@ -1627,7 +1634,6 @@ pub struct Runner {
     /// Sessions of a restored store whose repair waits until their host's history can be
     /// read ([`Runner::restore_lost`]); recovery repairs each ([`restored`]).
     restore_pending: Mutex<BTreeMap<String, restored::Pending>>,
-    resync_windows: Mutex<BTreeMap<String, lineage::ResyncWindow>>,
     wake: Arc<tokio::sync::Notify>,
     clock: Clock,
     compaction: std::sync::RwLock<Option<Arc<Compacting>>>,
@@ -1725,6 +1731,12 @@ pub(crate) struct Compacting {
     /// Where a moved session's first view waits to be installed before its first step
     /// (`install-moved-view`), or `None` when this module takes no moved sessions.
     pub(crate) moved_views: Option<std::path::PathBuf>,
+}
+
+struct SweepSkip {
+    since: tokio::time::Instant,
+    passes: u64,
+    warned: bool,
 }
 
 /// How far a session's reseal pass got, and when it may run again after a failure.
@@ -1928,6 +1940,7 @@ impl Runner {
             plans,
             billing: std::sync::RwLock::new(None),
             locks: Mutex::new(BTreeMap::new()),
+            sweep_skips: Default::default(),
             send_gates: Mutex::new(BTreeMap::new()),
             observation_errors: Mutex::new(BTreeMap::new()),
             held_stalls: Mutex::new(BTreeMap::new()),
@@ -1936,7 +1949,6 @@ impl Runner {
             model_limits: Mutex::new(BTreeMap::new()),
             step_refusals: Mutex::new(BTreeMap::new()),
             intakes: Mutex::new(BTreeMap::new()),
-            resync_windows: Mutex::new(BTreeMap::new()),
             wake,
             clock,
             compaction: std::sync::RwLock::new(None),
@@ -2275,6 +2287,17 @@ impl Runner {
     #[cfg(test)]
     pub(crate) fn forget_cached_bodies(&self, session_ref: &str) {
         self.store.content.forget(session_ref);
+    }
+
+    #[track_caller]
+    fn try_lock_quiet(&self, session_ref: &str) -> Option<session_lock::SessionGuard> {
+        self.locks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(session_ref.to_owned())
+            .or_insert_with(|| Arc::new(session_lock::SessionMutex::new(session_ref)))
+            .clone()
+            .try_lock_quiet(std::panic::Location::caller())
     }
 
     #[cfg(test)]

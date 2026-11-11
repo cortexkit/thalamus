@@ -58,6 +58,7 @@ pub struct Health {
     /// keeps the store, and with it the writer lease, alive.
     lease_store: RwLock<Weak<SqliteStore>>,
     runner: RwLock<Weak<crate::runner::Runner>>,
+    opencode2: RwLock<Weak<crate::opencode2::Opencode2Host>>,
 }
 
 impl Default for Health {
@@ -87,11 +88,16 @@ impl Default for Health {
             }),
             lease_store: RwLock::new(Weak::new()),
             runner: RwLock::new(Weak::new()),
+            opencode2: RwLock::new(Weak::new()),
         }
     }
 }
 
 impl Health {
+    pub(crate) fn opencode2(&self, host: &Arc<crate::opencode2::Opencode2Host>) {
+        *self.opencode2.write().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(host);
+    }
+
     pub(crate) fn runner(&self, runner: &Arc<crate::runner::Runner>) {
         *self.runner.write().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(runner);
     }
@@ -303,6 +309,12 @@ impl Health {
             .unwrap_or_else(|p| p.into_inner())
             .upgrade()
             .and_then(|runner| runner.restore_unreadable_reason());
+        let sign_in = self
+            .opencode2
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .upgrade()
+            .and_then(|host| host.sign_in_health_reason());
         let detail = [
             &r.preflight,
             &r.store,
@@ -315,6 +327,7 @@ impl Health {
             &billing,
             &held_runs,
             &restored,
+            &sign_in,
             &r.routing_outbox,
             &r.agent_streams,
         ]
@@ -341,6 +354,7 @@ impl Health {
             "agent_streams":component(&r.agent_streams),
             "opencode_billing":component(&billing),
             "held_runs":component(&held_runs),
+            "opencode_sign_in":component(&sign_in),
         },"sessions":r.sessions,"observations":self.observed.load(Ordering::Relaxed)});
         if r.native_tools_configured {
             metrics["components"]["native_tools"] = json!({"configured":true,"offered":r.native_sessions.values().any(|s| s["offered"] == true),"sessions":r.native_sessions});

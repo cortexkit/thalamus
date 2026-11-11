@@ -3,6 +3,48 @@
 //! request sends merged with the prompt, and a person's prompt of the same text follows.
 use super::*;
 
+/// Count body reads made by the runner, not the host's own journal follower. Delegating
+/// facts unchanged keeps tool-result and host-part reads faithful to the real file.
+struct BodyReads {
+    inner: Arc<dyn super::super::store::harness_content::HarnessContent>,
+    mids: std::sync::Mutex<Vec<String>>,
+}
+
+impl super::super::store::harness_content::HarnessContent for BodyReads {
+    fn profile(&self) -> &'static str {
+        self.inner.profile()
+    }
+    fn messages(&self, mids: &[&str]) -> Result<std::collections::HashMap<String, Value>, String> {
+        self.mids
+            .lock()
+            .unwrap()
+            .extend(mids.iter().map(|mid| (*mid).to_owned()));
+        self.inner.messages(mids)
+    }
+    fn entry_facts(
+        &self,
+        mids: &[&str],
+    ) -> Result<std::collections::HashMap<String, crate::bridge::shim_v4::StepFacts>, String> {
+        self.inner.entry_facts(mids)
+    }
+    fn call_results(
+        &self,
+        mid: &str,
+        calls: &[&str],
+    ) -> Result<std::collections::HashMap<String, Value>, String> {
+        self.inner.call_results(mid, calls)
+    }
+    fn host_parts(
+        &self,
+        mids: &[&str],
+    ) -> Result<
+        std::collections::HashMap<String, Vec<cortexkit_role_llm_runner::read::HostPart>>,
+        String,
+    > {
+        self.inner.host_parts(mids)
+    }
+}
+
 /// `(message id, part, host_code)` for each opted-in read entry's `host_parts` fact, or
 /// each display row part marked `host`.
 fn facts(page: &Value, display: bool) -> Vec<(String, String, Option<String>)> {
@@ -67,11 +109,22 @@ async fn reads(rig: &Rig, binding: &super::super::Binding) -> (Value, Value, Val
 /// rows mark exactly that block, with code `interrupted`, and nothing in the person's
 /// later prompt of the marker's own text; raw history carries no facts. With the switch
 /// off (as shipped), nothing is marked and every reply is as before.
+///
+/// The turn before the stop gives the session entries that the merge keeps. The next
+/// request merges the stopped prompt with its interruption marker; the cut happens
+/// during that next turn and removes the stopped history, not the new tool turn.
+/// Restarting makes the next turn use a new CLI process with `--resume`. Choosing a
+/// tool turn also exercises its call/result request cycle, rather than only a text
+/// answer; neither step is needed merely to trigger the interruption merge. The runner
+/// keeps the earlier entries on the same line without reading their bodies from the host.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
-async fn real_claude_code_marks_the_interrupt_marker_only_with_the_switch_on() {
-    let rig = Rig::start("real-claude-code-host-parts").await;
+async fn real_claude_code_marks_interrupt_parts_and_rewrites_history_in_place_during_a_resumed_tool_turn_without_kept_body_reads(
+) {
+    let mut rig = Rig::start("real-claude-code-host-parts").await;
     let binding = rig.binding("cc-host-parts");
+    let first = rig.turn(&binding, json!({"prompt":"[[script:plain]] before the stop", "send_id":"cc-before", "model":model(), "plan":plan()})).await;
+    assert_eq!(first["state"], "completed", "{first}");
     let run = rig
         .start_run(
             &binding,
@@ -87,13 +140,88 @@ async fn real_claude_code_marks_the_interrupt_marker_only_with_the_switch_on() {
     let status = settle(&rig.runner, &binding, &run, 120).await;
     rig.release("release-hold");
     assert_eq!(status["state"], "cancelled", "{status}");
+    let reference = binding.session_ref().unwrap();
+    rig.restart().await;
+    follow_again(&rig, &reference).await;
+    let before_merge = rig.runner.session(&reference).unwrap().unwrap();
+    let prefix_before = rig
+        .runner
+        .store
+        .snapshot(&reference, |tx| {
+            Ok(tx.full_entry_index(&before_merge.lineage)?.entries)
+        })
+        .unwrap();
+    let cuts_before = super::super::lineage::REWRITE_STEPS
+        .lock()
+        .unwrap()
+        .get(&(reference.clone(), super::super::lineage::RewriteStep::Moved))
+        .copied()
+        .unwrap_or(0);
+    rig.runner.forget_cached_bodies(&reference);
+    let body_reads = Arc::new(BodyReads {
+        inner: rig
+            .runner
+            .store
+            .snapshot(&reference, |tx| tx.content_reader())
+            .unwrap(),
+        mids: Default::default(),
+    });
+    rig.runner
+        .store
+        .install_test_reader(&reference, body_reads.clone());
     let next = rig
         .turn(
             &binding,
-            json!({"prompt": "[[script:plain]] after the stop", "send_id": "cc-2", "model": model()}),
+            json!({"prompt": "[[script:cc-echo]] after the stop", "send_id": "cc-2", "model": model()}),
         )
         .await;
     assert_eq!(next["state"], "completed", "{next}");
+    let after_merge = rig.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(after_merge.lineage, before_merge.lineage);
+    assert!(after_merge.history_version > before_merge.history_version);
+    let cuts = super::super::lineage::REWRITE_STEPS
+        .lock()
+        .unwrap()
+        .get(&(reference.clone(), super::super::lineage::RewriteStep::Moved))
+        .copied()
+        .unwrap_or(0)
+        - cuts_before;
+    assert_eq!(
+        cuts,
+        after_merge.history_version - before_merge.history_version
+    );
+    let keep_end: u64 = rig.store.with_conn(|conn| conn.query_row(
+        "SELECT MIN(changed_from) FROM harness_runner_history_rewrite WHERE session_ref=?1 AND history_version>?2",
+        rusqlite::params![reference, before_merge.history_version], |r| r.get(0),
+    )).unwrap();
+    let kept: Vec<_> = prefix_before
+        .iter()
+        .filter(|entry| entry.ordinal < keep_end)
+        .collect();
+    assert!(!kept.is_empty(), "the merge must leave a nonempty prefix");
+    let prefix_after = rig
+        .runner
+        .store
+        .snapshot(&reference, |tx| {
+            Ok(tx.full_entry_index(&after_merge.lineage)?.entries)
+        })
+        .unwrap();
+    assert_eq!(
+        kept,
+        prefix_after
+            .iter()
+            .filter(|entry| entry.ordinal < keep_end)
+            .collect::<Vec<_>>()
+    );
+    let read_mids = body_reads.mids.lock().unwrap().clone();
+    assert!(
+        kept.iter().all(|entry| !read_mids.contains(&entry.mid)),
+        "kept bodies read: {read_mids:?}"
+    );
+    eprintln!("resumed tool turn after an interrupt: cuts={cuts}, keep_end={keep_end}; the stopped prompt's interruption marker is merged into its body");
+    rig.runner
+        .store
+        .install_test_reader(&reference, body_reads.inner.clone());
     let typed = rig
         .turn(
             &binding,

@@ -49,6 +49,7 @@ pub mod removals;
 pub mod restore_install;
 mod routing;
 pub mod runner;
+pub(crate) mod scenario_copy;
 pub mod session_events;
 pub mod session_rows;
 pub mod staging;
@@ -82,4 +83,3 @@ pub(crate) mod step_cost;
 #[cfg(test)]
 mod tests;
 pub use thalamus_harness::process_identity;
-pub(crate) mod connectors;

@@ -1694,6 +1694,7 @@ impl Runner {
                     .session_recorded(
                         &session.key,
                         session_ref,
+                        &session.session,
                         &handle.id,
                         &session.owner.principal,
                         true,
@@ -2586,7 +2587,10 @@ impl Runner {
             .read(&session_ref, |tx| tx.adopt(&request.send_id))?;
         if let Some(earlier) = earlier {
             return match request.reused_field(&earlier.request) {
-                None => Ok(serde_json::to_value(earlier.reply).expect("adopt reply is JSON")),
+                None => {
+                    self.publish_billing(None)?;
+                    Ok(serde_json::to_value(earlier.reply).expect("adopt reply is JSON"))
+                }
                 Some(field) => Err(Refusal::new(
                     errors::SEND_ID_REUSE,
                     "send_id was used to adopt another plan",
@@ -2634,6 +2638,7 @@ impl Runner {
             tx.event(json!({"event": "adopted", "send_id": adoption.request.send_id}));
             Ok(())
         })?;
+        self.publish_billing(None)?;
         Ok(serde_json::to_value(adoption.reply).expect("adopt reply is JSON"))
     }
 

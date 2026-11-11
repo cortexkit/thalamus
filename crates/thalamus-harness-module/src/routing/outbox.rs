@@ -109,6 +109,11 @@ pub(super) struct Outbox {
     /// How many rows the store holds, parked ones included. Read without the lock above,
     /// so a health report never waits on a write.
     held: AtomicU64,
+    /// How many stored rows are parked, changed only after a park or a delete has
+    /// committed. It saves `report_parked` a count over the whole outbox on each call,
+    /// which a start that sends many parked rows again makes once per row. Read without
+    /// the lock above, like `held`.
+    parked: AtomicU64,
     /// Wakes the sending task when a row is stored or the outbox is closed.
     stored: tokio::sync::Notify,
     parked_sink: Option<ParkedSink>,
@@ -125,11 +130,11 @@ impl Outbox {
         if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
             return Err("routing observation outbox schema ahead".into());
         }
-        let held: i64 = store.with_read(|connection| {
+        let (held, parked): (i64, i64) = store.with_read(|connection| {
             connection.query_row(
-                "SELECT count(*) FROM harness_runner_routing_outbox",
+                "SELECT count(*), count(parked) FROM harness_runner_routing_outbox",
                 [],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
         })?;
         let held = held as u64;
@@ -148,6 +153,7 @@ impl Outbox {
                 closed: false,
             }),
             held: AtomicU64::new(held),
+            parked: AtomicU64::new(parked as u64),
             stored: tokio::sync::Notify::new(),
             parked_sink,
         };
@@ -265,16 +271,20 @@ impl Outbox {
     /// answers as a duplicate.
     pub(super) fn remove(&self, row: &Row) -> Result<(), Error> {
         let deleted = self.store.with_conn_fenced(|tx| {
-            tx.execute(
-                "DELETE FROM harness_runner_routing_outbox WHERE seq=?1",
+            tx.query_row(
+                "DELETE FROM harness_runner_routing_outbox WHERE seq=?1 RETURNING parked IS NOT NULL",
                 [row.seq],
-            )
+                |row| row.get::<_, bool>(0),
+            ).optional()
         });
         self.pop(row);
-        if matches!(deleted, Ok(1)) {
+        if let Ok(Some(parked)) = deleted {
             self.held.fetch_sub(1, Ordering::Relaxed);
+            if parked {
+                self.parked.fetch_sub(1, Ordering::Relaxed);
+            }
         }
-        if row.parked.is_some() {
+        if row.parked.is_some() || matches!(deleted, Ok(Some(true))) {
             self.report_parked();
         }
         deleted?;
@@ -285,11 +295,22 @@ impl Outbox {
     /// `reason`, and sending moves on to the row after it. The next start sends it again.
     pub(super) fn park(&self, row: &Row, reason: &str) -> Result<(), Error> {
         let marked = self.store.with_conn_fenced(|tx| {
+            let was_parked = tx
+                .query_row(
+                    "SELECT parked IS NOT NULL FROM harness_runner_routing_outbox WHERE seq=?1",
+                    [row.seq],
+                    |row| row.get::<_, bool>(0),
+                )
+                .optional()?;
             tx.execute(
                 "UPDATE harness_runner_routing_outbox SET parked=?2 WHERE seq=?1",
                 params![row.seq, reason],
-            )
+            )?;
+            Ok(was_parked == Some(false))
         });
+        if matches!(marked, Ok(true)) {
+            self.parked.fetch_add(1, Ordering::Relaxed);
+        }
         self.pop(row);
         self.report_parked();
         marked?;
@@ -336,12 +357,12 @@ impl Outbox {
         let Some(sink) = &self.parked_sink else {
             return;
         };
+        let count = self.parked.load(Ordering::Relaxed);
+        if count == 0 {
+            sink(None);
+            return;
+        }
         let parked = self.store.with_read(|connection| {
-            let count: i64 = connection.query_row(
-                "SELECT count(*) FROM harness_runner_routing_outbox WHERE parked IS NOT NULL",
-                [],
-                |row| row.get(0),
-            )?;
             let oldest = connection
                 .query_row(
                     "SELECT event_id, parked FROM harness_runner_routing_outbox \
@@ -353,7 +374,6 @@ impl Outbox {
             Ok((count, oldest))
         });
         match parked {
-            Ok((0, _)) => sink(None),
             Ok((count, oldest)) => {
                 let (event_id, reason) = oldest.unwrap_or_default();
                 sink(Some(format!(
@@ -376,4 +396,71 @@ fn text(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Option<String
         ValueRef::Text(bytes) => std::str::from_utf8(bytes).ok().map(str::to_owned),
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parked_counts_follow_only_committed_changes_and_survive_reopen() {
+        let store = crate::routing::tests::scratch_store("parked-count-cache");
+        let heard = Arc::new(Mutex::new(None));
+        let sink: ParkedSink = {
+            let heard = heard.clone();
+            Arc::new(move |reason| *heard.lock().unwrap() = reason)
+        };
+        let outbox = Outbox::open(store.clone(), Some(sink.clone())).unwrap();
+        let mut rows = Vec::new();
+        for id in ["first", "second", "failed"] {
+            outbox
+                .push(
+                    &Queued {
+                        event_id: id.into(),
+                        module: "router".into(),
+                        kind: "run_finished".into(),
+                        params: serde_json::json!({}),
+                    },
+                    100,
+                )
+                .unwrap();
+            let Next::Send(row) = outbox.next().unwrap() else {
+                panic!("missing queued row")
+            };
+            outbox.park(&row, "unreadable").unwrap();
+            outbox.park(&row, "unreadable").unwrap();
+            rows.push(row);
+        }
+        assert_eq!(outbox.parked.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            heard.lock().unwrap().as_deref(),
+            Some("3 routing observations parked; first first (unreadable)")
+        );
+        store
+            .with_conn(|conn| {
+                conn.execute_batch(
+            "CREATE TRIGGER refuse_outbox_delete BEFORE DELETE ON harness_runner_routing_outbox
+             BEGIN SELECT RAISE(ABORT, 'injected delete failure'); END;"
+        )
+            })
+            .unwrap();
+        assert!(outbox.remove(&rows[0]).is_err());
+        assert_eq!(outbox.parked.load(Ordering::Relaxed), 3);
+        store
+            .with_conn(|conn| conn.execute_batch("DROP TRIGGER refuse_outbox_delete"))
+            .unwrap();
+        outbox.remove(&rows[0]).unwrap();
+        assert_eq!(
+            heard.lock().unwrap().as_deref(),
+            Some("2 routing observations parked; first second (unreadable)")
+        );
+        drop(outbox);
+        let reopened = Outbox::open(store, Some(sink)).unwrap();
+        assert_eq!(reopened.parked.load(Ordering::Relaxed), 2);
+        for row in &rows[1..] {
+            reopened.remove(row).unwrap();
+        }
+        assert_eq!(reopened.parked.load(Ordering::Relaxed), 0);
+        assert!(heard.lock().unwrap().is_none());
+    }
 }

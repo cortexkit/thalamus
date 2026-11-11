@@ -242,15 +242,27 @@ test("failed_safety_reads_and_missing_session_metadata_show_one_notice", async (
   await refused(inventory, /Could not verify/);
 });
 
-test("module_failure_leaves_pi_unattached_with_one_notice_and_no_token_leak", async () => {
+// The module binds a Pi for deliveries while it answers the attach. An attach whose
+// answer is lost may therefore have completed there: a Pi left running would take the
+// module's turns with its own tools and system prompt.
+test("a_failed_attach_shuts_pi_down_with_one_notice_and_no_token_leak", async () => {
   const f = fixture({ connectError: new Error(`failed Bearer ${TOKEN}`) });
   await f.start();
   await f.start();
   assert.equal(f.head.session("head-session"), undefined);
   assert.equal(f.closes(), 1);
   assert.equal(f.notices.length, 1);
+  assert.equal(f.notices[0].level, "error");
   assert(!f.notices[0].message.includes(TOKEN));
+  assert.equal(f.shutdowns(), 1, "a Pi whose attach failed kept running");
   assert.equal(f.aborts(), 0);
+});
+
+test("a_pi_refused_before_the_module_was_asked_keeps_running_unattached", async () => {
+  const f = fixture({ readError: new Error("no version metadata") });
+  await f.start();
+  assert.equal(f.connections(), 0);
+  assert.equal(f.shutdowns(), 0);
 });
 
 test("shutdown_during_open_cannot_publish_an_attached_session", async () => {

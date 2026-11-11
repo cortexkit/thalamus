@@ -7,7 +7,9 @@
 //! routing's answers through. The runner writes it to the payer store from its own store,
 //! so a restart loses none. Its `provider_request_id` is Anthropic's `request-id`
 //! response header, which Claude Code stores on the reply's entry as `requestId`: the
-//! row's `step_ref` exactly, with no matching needed. Everything here runs after the
+//! row's `step_ref` exactly, with no matching needed. An upstream that sends no
+//! `request-id` leaves that member out, and the runner then names the row by the
+//! reply's message id (`provider_response_id`). Everything here runs after the
 //! response, on its own task; it never delays or fails the request it reports.
 use super::{
     credential::Chosen,
@@ -68,6 +70,10 @@ pub(super) fn answered(
     // credential's category alone cannot: an OAuth login may be a metered Console one.
     if chosen.lease.account.plan_tier.is_some() {
         report[names::CHARGE_BASIS] = "subscription_included".into();
+    } else if chosen.lease.upstream.gateway() {
+        // Pricing uses the catalog provider/model, not the company's gateway id.
+        // The chosen credential_id becomes the payer row's auth_selection.
+        report[names::CHARGE_BASIS] = "metered_api".into();
     }
     Arc::new(Attempt {
         sessions: sessions.clone(),

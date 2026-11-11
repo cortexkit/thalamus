@@ -137,6 +137,14 @@ fn step_row(rows: &[Value], before: usize) -> usize {
 /// module's notice, its replies written under the first view, and a send delivered with
 /// one of its tool results. Answers the rig and that turn's prompt and carrying step.
 async fn session(shape: Shape) -> (Rig, usize, usize) {
+    session_with(shape, &[]).await
+}
+
+/// [`session`]. The runner's index also holds an entry of origin `extra[i]`, which the
+/// host's transcript doesn't, after the i-th of these rows, while `extra` names one: that
+/// turn's prompt, its carrying step (on Pi, between the call and the message holding its
+/// result), the row just before the window's cut, and a row inside the window.
+async fn session_with(shape: Shape, extra: &[&'static str]) -> (Rig, usize, usize) {
     let (system, tools) = surface();
     let rows = shape.turns(0, 6, 3, 1_000);
     let mut rig = Rig::new(shape, rows).await;
@@ -164,7 +172,13 @@ async fn session(shape: Shape) -> (Rig, usize, usize) {
         rig.reply();
         rig.step(&system, &tools).await;
     }
-    rig.index();
+    // The window's cut is the row before its newest 5.
+    let rows = rig.next();
+    let extra: Vec<(usize, &str)> = [prompt, carrier, rows - 7, rows - 3]
+        .into_iter()
+        .zip(extra.iter().copied())
+        .collect();
+    rig.index_with(&extra);
     rig.hand_over(5).await;
     rig.step(&system, &tools).await;
     (rig, prompt, carrier)
@@ -172,13 +186,19 @@ async fn session(shape: Shape) -> (Rig, usize, usize) {
 
 async fn reads_before_the_window_answer_as_the_whole_transcript(shape: Shape) {
     let (rig, prompt, carrier) = session(shape).await;
+    answers_as_the_whole_transcript(&rig, prompt, carrier).await;
+}
+
+/// Every read [`session`]'s provider can make before its window is answered without
+/// reading the whole transcript, as the whole transcript answers it.
+async fn answers_as_the_whole_transcript(rig: &Rig, prompt: usize, carrier: usize) {
     let base = rig
         .compaction()
         .sessions
         .window_base(&rig.key)
         .unwrap()
         .expect("the second view's cut starts a window");
-    let all = entries(&rig).await;
+    let all = entries(rig).await;
     let before: Vec<&Entry> = all.iter().filter(|e| e.ordinal <= base.ordinal).collect();
     let window: Vec<&Entry> = all.iter().filter(|e| e.ordinal > base.ordinal).collect();
     assert!(
@@ -267,8 +287,8 @@ async fn reads_before_the_window_answer_as_the_whole_transcript(shape: Shape) {
         ),
     ];
     for (label, params) in calls {
-        let (answer, messages) = served(&rig, &params).await;
-        let expected = whole(&rig, &params).await;
+        let (answer, messages) = served(rig, &params).await;
+        let expected = whole(rig, &params).await;
         assert!(messages > 0, "{label}: read nothing before the window");
         assert_eq!(
             serde_json::to_string(&answer).unwrap(),
@@ -299,6 +319,136 @@ async fn pi_reads_before_the_window_answer_as_the_whole_transcript() {
 #[tokio::test]
 async fn claude_code_reads_before_the_window_answer_as_the_whole_transcript() {
     reads_before_the_window_answer_as_the_whole_transcript(Shape::ClaudeCode).await;
+}
+
+/// The session's window base, and the index ordinals of its cut and of every entry the
+/// runner wrote itself on the session's line.
+fn indexed_cut(rig: &Rig) -> (crate::neutral::views::WindowBase, u64, Vec<u64>) {
+    let base = rig
+        .compaction()
+        .sessions
+        .window_base(&rig.key)
+        .unwrap()
+        .expect("the second view's cut starts a window");
+    let lineage = rig.runner.session(&rig.key).unwrap().unwrap().lineage;
+    let (cut, written) = rig
+        .runner
+        .store
+        .read(&rig.key, |tx| {
+            let cut = tx.entry_ordinal(&lineage, &base.through)?;
+            Ok((cut, tx.runner_written_through(&lineage, u64::MAX)?))
+        })
+        .unwrap();
+    (base, cut.expect("the index holds the cut"), written)
+}
+
+/// The runner's index holds entries the runner wrote itself, which the host's transcript
+/// doesn't: before the window's cut, between the entries a read takes, and inside the
+/// window. The index numbers each message after the first of them above the ordinal the
+/// whole transcript gives it, so every read before the window looks each message up at
+/// the index's ordinal for it, serves none of those entries, and gives the whole
+/// transcript's bytes. The two reads a provider makes as it sets a session up, the cut's
+/// message and a page from just before it on, read a message or two beside the window.
+async fn runner_written_entries_answer_as_the_whole_transcript(shape: Shape) {
+    let runner = ["runner"; 4];
+    let (rig, prompt, carrier) = session_with(shape, &runner).await;
+    let (base, cut, written) = indexed_cut(&rig);
+    let before_cut = written.iter().filter(|at| **at < cut).count() as u64;
+    assert!(
+        before_cut >= 2 && written.len() as u64 > before_cut,
+        "runner-written entries at {written:?}, the cut at {cut}"
+    );
+    assert_eq!(
+        cut,
+        base.ordinal + before_cut,
+        "the index numbers the cut past the runner's own entries"
+    );
+
+    let setup = [
+        (
+            "the cut message",
+            params(mids(&[&base.through]), true, None),
+        ),
+        (
+            "a page from just before the cut on",
+            params(after(Some(base.ordinal - 1), None), true, Some(512 << 10)),
+        ),
+    ];
+    for (label, params) in setup {
+        let (answer, messages) = served(&rig, &params).await;
+        assert!(
+            (1..=3).contains(&messages),
+            "{label}: {messages} message reads"
+        );
+        let entries = answer["entries"].as_array().unwrap();
+        assert_eq!(
+            entries[0]["mid"],
+            base.through.as_str(),
+            "{label}: {answer}"
+        );
+        assert_eq!(entries[0]["ordinal"], base.ordinal, "{label}: {answer}");
+        assert!(
+            !answer.to_string().contains("thalamus-send-"),
+            "{label} served an entry the runner wrote: {answer}"
+        );
+        same_bytes(label, &answer, &whole(&rig, &params).await);
+    }
+    answers_as_the_whole_transcript(&rig, prompt, carrier).await;
+}
+
+#[tokio::test]
+async fn opencode2_runner_written_entries_answer_as_the_whole_transcript() {
+    runner_written_entries_answer_as_the_whole_transcript(Shape::Opencode2).await;
+}
+
+#[tokio::test]
+async fn pi_runner_written_entries_answer_as_the_whole_transcript() {
+    runner_written_entries_answer_as_the_whole_transcript(Shape::Pi).await;
+}
+
+#[tokio::test]
+async fn claude_code_runner_written_entries_answer_as_the_whole_transcript() {
+    runner_written_entries_answer_as_the_whole_transcript(Shape::ClaudeCode).await;
+}
+
+/// Beside the runner's own entries, the index holds a host message the host's transcript
+/// doesn't, before the window's cut. Leaving the runner's entries out still numbers the
+/// cut one above the window's base, so a read before the window is refused for that, and
+/// the call reads the whole transcript.
+async fn an_index_still_numbering_the_cut_apart_reads_the_whole_transcript(shape: Shape) {
+    let (rig, _, _) = session_with(shape, &["runner", "runner", "host", "runner"]).await;
+    let (base, cut, written) = indexed_cut(&rig);
+    let before_cut = written.iter().filter(|at| **at < cut).count() as u64;
+    assert!(before_cut >= 1, "runner-written entries at {written:?}");
+    assert_eq!(cut, base.ordinal + before_cut + 1);
+
+    let read = params(mids(&[&base.through]), true, None);
+    assert_eq!(
+        why_whole(&rig, &read).await,
+        Some("the runner's index doesn't number the cut as the window does")
+    );
+    let (whole_before, ..) = rig.host.reads();
+    let answer = rig
+        .runner
+        .compaction_serve(&rig.provider, "session.entries", read.clone())
+        .await
+        .unwrap_or_else(|refusal| panic!("refused: {refusal:?}"));
+    assert_eq!(
+        rig.host.reads().0,
+        whole_before + 1,
+        "the read wasn't answered from the whole transcript"
+    );
+    same_bytes("the cut message", &answer, &whole(&rig, &read).await);
+}
+
+#[tokio::test]
+async fn opencode2_an_index_still_numbering_the_cut_apart_reads_the_whole_transcript() {
+    an_index_still_numbering_the_cut_apart_reads_the_whole_transcript(Shape::Opencode2).await;
+}
+
+#[tokio::test]
+async fn pi_an_index_still_numbering_the_cut_apart_reads_the_whole_transcript() {
+    an_index_still_numbering_the_cut_apart_reads_the_whole_transcript(Shape::Pi).await;
 }
 
 /// Hand over a view whose cut is the newest model step's own row before row `before`:
@@ -1016,6 +1166,84 @@ async fn reads_before_the_window_on_a_6000_message_session() {
             assert!(cost.messages <= 4, "{label}");
         }
     }
+}
+
+/// Pi answers a call no result row will answer with `No result provided`, as an error,
+/// once a user message follows it (`crate::neutral::pi::results_in_runs`). A read of
+/// such a call's message before the window reads the message after it, finds the call
+/// closed there, and answers as the whole transcript does.
+#[tokio::test]
+async fn pi_a_call_closed_without_a_result_before_the_window_reads_as_the_whole_transcript() {
+    let (system, tools) = surface();
+    let mut rows = Shape::Pi.turns(0, 6, 3, 1_000);
+    let call = step_row(&rows, rows.len() / 2);
+    // The call's result row never written: a prompt follows the call instead.
+    rows[call + 1] = Shape::Pi
+        .prompt(call + 1, 1_000 + call as u64 + 1)
+        .remove(0);
+    let mut rig = Rig::new(Shape::Pi, rows).await;
+    rig.index();
+    rig.step(&system, &tools).await;
+    rig.hand_over(6).await;
+    rig.step(&system, &tools).await;
+    let base = window_of(&rig, rig.next() - 7);
+
+    let whole_entry = entries(&rig)
+        .await
+        .into_iter()
+        .find(|entry| entry.mid == mid(call))
+        .unwrap();
+    assert!(whole_entry.ordinal < base.ordinal, "{base:?}");
+    let closed = whole_entry
+        .parts
+        .iter()
+        .find_map(|part| match &part.body {
+            cortexkit_role_compaction::part::PartBody::Tool(tool) => Some(tool),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        closed.status,
+        cortexkit_role_compaction::part::ToolStatus::Error
+    );
+    assert_eq!(closed.output.as_deref(), Some("No result provided"));
+
+    let read = params(mids(&[&mid(call)]), false, None);
+    let (answer, messages) = served(&rig, &read).await;
+    assert_eq!(messages, 2, "the call's message and the prompt after it");
+    assert_eq!(answer["entries"].as_array().unwrap().len(), 1, "{answer}");
+    assert!(
+        answer.to_string().contains("No result provided"),
+        "{answer}"
+    );
+    same_bytes(
+        "a call closed without a result",
+        &answer,
+        &whole(&rig, &read).await,
+    );
+}
+
+/// A call whose message is the newest the session holds may still get its result, so a
+/// read of it before the window has nothing to settle it with and reads the whole
+/// transcript.
+#[tokio::test]
+async fn pi_a_call_nothing_follows_is_not_read_before_the_window() {
+    let (system, tools) = surface();
+    let mut rows = Shape::Pi.turns(0, 4, 3, 1_000);
+    // The newest step's result row isn't written yet.
+    rows.pop();
+    let call = rows.len() - 1;
+    let mut rig = Rig::new(Shape::Pi, rows).await;
+    rig.index();
+    rig.step(&system, &tools).await;
+    rig.hand_over(0).await;
+    rig.step(&system, &tools).await;
+    window_of(&rig, call);
+    let read = params(mids(&[&mid(call)]), false, None);
+    assert_eq!(
+        why_whole(&rig, &read).await,
+        Some("a tool call's result isn't in the messages after it")
+    );
 }
 
 /// A host whose models differ in size: `small` has a small window, every other model a

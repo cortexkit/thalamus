@@ -82,6 +82,8 @@ impl EntryCodec for Anthropic {
             // sends an answer back only once it ended. How it ended (and what it cost)
             // isn't in the body, so no finish reason and no usage are claimed.
             run_facts: EntryFacts {
+                host_request_id: None,
+                host_message_id: None,
                 assistant,
                 errored: false,
                 finish: None,
@@ -91,6 +93,7 @@ impl EntryCodec for Anthropic {
                 model: String::new(),
                 variant: None,
                 usage: StepUsage::unreported(),
+                step_timing: None,
             },
             // No time in the body. Zero also keeps a head's rule for typed turns (only
             // messages created after the head was hosted count) from taking one of
@@ -98,7 +101,6 @@ impl EntryCodec for Anthropic {
             created: 0,
             finished_at: None,
             native: true,
-            settled: true,
             turn: is_turn(value),
         }
     }

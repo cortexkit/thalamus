@@ -1,5 +1,5 @@
 //! Content-free step hints (`step.finished.v1`, llm-runner contract §14.3): one per
-//! finished model step of an OpenCode 2 session or a Pi head, published on
+//! finished model step of an OpenCode 2, Pi or Claude Code session, published on
 //! `ck.{acct}.live.thalamus-harness.step.finished.v1`.
 //!
 //! A step's hint is built in the store write that first counts the step under its run
@@ -26,6 +26,23 @@ use serde_json::Value;
 use std::sync::Arc;
 use thalamus_harness::session_events::SessionBinding;
 
+/// Whether a step event names the reply it is about (`message_id`, llm-runner 0.8.37).
+/// Set this to `false` to roll back while a step-event reader still runs an earlier
+/// contract: such a reader refuses a body with a member it doesn't know, and would drop
+/// the whole event.
+pub(super) const MESSAGE_ID: bool = true;
+
+/// The step events one store transaction has built and not yet published, with the two
+/// rollback switches as they stood when the transaction began, so every event of one
+/// transaction has the same shape.
+pub(super) struct HintQueue {
+    pub pending: std::cell::RefCell<Vec<StagedHint>>,
+    /// [`MESSAGE_ID`].
+    pub message_id: bool,
+    /// [`crate::claude_code::billing::STEP_KEY_AND_OWNER_SESSION`].
+    pub claude_code_step_key: bool,
+}
+
 impl Runner {
     pub(crate) fn set_step_publisher(&self, publisher: Arc<Publisher>) {
         *self
@@ -33,6 +50,20 @@ impl Runner {
             .step_publisher
             .write()
             .unwrap_or_else(|p| p.into_inner()) = Some(publisher);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_step_message_id(&self, on: bool) {
+        self.store
+            .step_message_id
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_claude_code_step_key(&self, on: bool) {
+        self.store
+            .claude_code_step_key
+            .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -77,11 +108,30 @@ pub(super) struct StagedHint {
 /// `step_events`, the message isn't a finished step, or its row lacks a fact the hint
 /// requires. `run` is the step's run record, when the store holds it. `cache` is the
 /// cache facts of the billing report matched to the row before this hint was built.
+#[cfg(test)]
 pub(super) fn notice(
     session: &SessionRecord,
     run: Option<&RunRecord>,
     step: &RecordedStep<'_>,
     cache: Option<cortexkit_role_llm_runner::cache::Report>,
+) -> Option<Notice> {
+    notice_with_switches(
+        session,
+        run,
+        step,
+        cache,
+        MESSAGE_ID,
+        crate::claude_code::billing::STEP_KEY_AND_OWNER_SESSION,
+    )
+}
+
+pub(super) fn notice_with_switches(
+    session: &SessionRecord,
+    run: Option<&RunRecord>,
+    step: &RecordedStep<'_>,
+    cache: Option<cortexkit_role_llm_runner::cache::Report>,
+    message_id: bool,
+    claude_code_step_key: bool,
 ) -> Option<Notice> {
     if !step.facts.step || !publishes(&session.harness) {
         return None;
@@ -97,10 +147,10 @@ pub(super) fn notice(
         tracing::warn!(target: "session_events", reason = "step_hint_model_unknown", "step hint unavailable");
         return None;
     }
-    let harness_step_ref = match harness_step_ref(&session.harness, step.row, step.mid) {
+    let harness_step_ref = match step_key(session, step, claude_code_step_key) {
         Ok(key) => key,
         Err(missing) => {
-            tracing::warn!(target: "session_events", reason = "step_hint_ref_unknown", missing, "step hint unavailable");
+            tracing::warn!(target: "session_events", reason = "step_hint_ref_unknown", session = %session.session, mid = step.mid, missing, "step hint unavailable");
             return None;
         }
     };
@@ -126,6 +176,15 @@ pub(super) fn notice(
     )
     .with_harness_step_ref(harness_step_ref)
     .with_usage(host_counts(&session.harness, step.row, step.facts.usage));
+    // An error placeholder is a recorded step, not the reply placed for a caller.
+    // Use `step.mid`, the id session.read serves, never the usage-feed key (Pi's differs).
+    if message_id
+        && step.facts.assistant
+        && !step.facts.errored
+        && cortexkit_role_llm_runner::step_events::valid_message_id(step.mid)
+    {
+        hint = hint.with_message_id(step.mid);
+    }
     // The runner's output count includes reasoning (`runner::usage`, llm-runner §6.4).
     if hint.reasoning_tokens.is_some() {
         hint = hint.with_reasoning_included_in_output(true);
@@ -141,9 +200,10 @@ pub(super) fn notice(
     if let Some(decision) = run.and_then(|run| run.route_decision_id.as_deref()) {
         hint = hint.with_route_decision_id(decision);
     }
-    // llm-runner 0.8.36 has no cache setter; these facts already passed Report::check().
-    if let Some(facts) = cache {
-        hint.cache = Some(facts);
+    // Claude Code has no cache policy; omitting cache means unknown, not a failure.
+    // Other hosts' facts already passed Report::check(); StepFinished has no cache setter.
+    if session.harness != crate::claude_code::HARNESS {
+        hint.cache = cache;
     }
     let events_ref = events_session_ref(session).unwrap_or_else(|| hint.session_ref.clone());
     match Notice::step_finished(
@@ -158,6 +218,48 @@ pub(super) fn notice(
             None
         }
     }
+}
+
+/// The key a step event names its host record by. A Claude Code reply that used tokens is
+/// keyed by the request id Claude Code wrote beside it, or by the provider's message id
+/// when the upstream sent no request id, both through the usage feed's own function, so
+/// the live row joins the row the feed records from the session file. Every other step
+/// keeps [`harness_step_ref`]'s key.
+fn step_key(
+    session: &SessionRecord,
+    step: &RecordedStep<'_>,
+    claude_code_step_key: bool,
+) -> Result<String, &'static str> {
+    let usage = step.facts.usage;
+    let has_usage = [
+        usage.input_tokens,
+        usage.cached_input_tokens,
+        usage.cache_write_tokens,
+        usage.output_tokens,
+        usage.reasoning_tokens,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|count| count > 0);
+    if claude_code_step_key
+        && session.harness == crate::claude_code::HARNESS
+        && !step.facts.errored
+        && has_usage
+    {
+        // An upstream may send neither id. There is then no host key and no durable
+        // provider-attempt identity to use instead; guessing one would create a row
+        // the transcript feed cannot replace. Failed and zero-usage steps keep their
+        // existing key, since they are not transcript usage rows.
+        let id = step
+            .facts
+            .host_request_id
+            .as_deref()
+            .or(step.facts.host_message_id.as_deref());
+        return id
+            .and_then(cortexkit_usage_steps::claude_code_step_ref)
+            .ok_or("host_step_id");
+    }
+    harness_step_ref(&session.harness, step.row, step.mid)
 }
 
 /// The key the usage feed records `row`'s step under, which the hint names its host record
@@ -251,9 +353,19 @@ fn host_step(harness: &str, row: &Value, facts: &EntryFacts, cancelled: bool) ->
             finished_at_ms: super::read::pi_entry_time(row)?,
             terminal_status: ending(row["message"]["stopReason"] == "aborted"),
         }),
-        // Claude Code sessions don't declare `step_events` yet, so `notice` never gets
-        // here for them. Their hints hook in at this match, reading the step times and
-        // ending Claude Code records, once their describe declares the group.
+        crate::claude_code::HARNESS => {
+            use crate::bridge::shim_v4::StepEnding;
+            let timing = facts.step_timing.as_ref()?;
+            Some(HostStep {
+                started_at_ms: timing.started_at_ms,
+                finished_at_ms: timing.finished_at_ms,
+                terminal_status: match timing.ending {
+                    StepEnding::Completed => "completed",
+                    StepEnding::Failed => "failed",
+                    StepEnding::Interrupted => stopped,
+                },
+            })
+        }
         _ => None,
     }
 }
@@ -277,6 +389,11 @@ fn host_counts(
     row: &Value,
     usage: cortexkit_role_llm_runner::run::StepUsage,
 ) -> cortexkit_role_llm_runner::run::StepUsage {
+    // Claude Code's reader keeps the provider's reported zeros distinct from absent
+    // counts; unlike Pi, it does not fill unreported counts with zeros.
+    if harness == crate::claude_code::HARNESS {
+        return usage;
+    }
     if harness != crate::opencode2::HARNESS {
         let reading = |count: Option<u64>| count.filter(|count| *count > 0);
         let mut kept = cortexkit_role_llm_runner::run::StepUsage::unreported();
@@ -322,6 +439,11 @@ fn host_counts(
 /// The step's finish reason, normalized as `run.result`'s is (llm-runner §6.6), so no
 /// host string reaches the hint as written.
 fn finish_reason(harness: &str, facts: &EntryFacts) -> Option<String> {
+    // Claude Code's synthetic error row has a stop_reason of its own, not one the
+    // provider reported. A failed or stopped request has no known finish reason.
+    if harness == crate::claude_code::HARNESS && facts.errored {
+        return None;
+    }
     let source = super::store::entry_codec::for_harness(harness)
         .ok()?
         .finish_source()?;

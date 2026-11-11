@@ -10,7 +10,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 pub(crate) use store::session_agent;
@@ -177,14 +180,24 @@ struct Buffer {
     spills: u64,
     // Most recently published incarnations, oldest first; bounded like the queue.
     step_positions: VecDeque<cortexkit_role_llm_runner::step_events::StepRef>,
-    dropped: u64,
-    published: u64,
-    reason: Option<&'static str>,
+}
+
+/// The figures [`Publisher::snapshot`] reports, kept outside `buffer`: `enqueue` holds
+/// `buffer` while it writes a notice's body to the store, and a health report must not
+/// wait behind that write. Code that changes `buffer.notices` stores its new length in
+/// `queued`.
+#[derive(Default)]
+struct Snapshot {
+    queued: AtomicUsize,
+    dropped: AtomicU64,
+    published: AtomicU64,
+    reason: Mutex<Option<&'static str>>,
 }
 
 pub struct Publisher {
     bodies: Arc<Bodies>,
     buffer: Mutex<Buffer>,
+    snapshot: Snapshot,
     notify: tokio::sync::Notify,
     capacity: usize,
     failure_reporter: Arc<dyn FailureReporter>,
@@ -238,6 +251,10 @@ impl Publisher {
         };
         let publisher = Arc::new(Self {
             bodies,
+            snapshot: Snapshot {
+                queued: AtomicUsize::new(notices.len()),
+                ..Snapshot::default()
+            },
             buffer: Mutex::new(Buffer {
                 spilled: notices.len() == BUFFER_CAPACITY,
                 notices,
@@ -266,16 +283,20 @@ impl Publisher {
                     .await
                     .unwrap_or(Err("connect_timeout"));
                 if let Err(reason) = connection {
-                    publisher
-                        .buffer
+                    *publisher
+                        .snapshot
+                        .reason
                         .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .reason = Some(reason);
+                        .unwrap_or_else(|p| p.into_inner()) = Some(reason);
                     publisher.failure_reporter.report(reason);
                 } else {
-                    let mut buffer = publisher.buffer.lock().unwrap_or_else(|p| p.into_inner());
+                    let buffer = publisher.buffer.lock().unwrap_or_else(|p| p.into_inner());
                     if buffer.notices.is_empty() && !buffer.spilled {
-                        buffer.reason = None;
+                        *publisher
+                            .snapshot
+                            .reason
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = None;
                     }
                 }
                 publisher.flush_one(bus.as_ref()).await;
@@ -321,11 +342,14 @@ impl Publisher {
         } else {
             if buffer.notices.len() == self.capacity {
                 buffer.notices.pop_front();
-                buffer.dropped += 1;
+                self.snapshot.dropped.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(target: "session_events", reason = "buffer_drop_oldest", "session event unavailable");
             }
             buffer.notices.push_back(notice);
         }
+        self.snapshot
+            .queued
+            .store(buffer.notices.len(), Ordering::Relaxed);
         drop(buffer);
         if !stored {
             self.failure_reporter.report("body_store_failed");
@@ -356,6 +380,9 @@ impl Publisher {
         // not go out ahead of it.
         buffer.spilled = stored.len() == capacity || buffer.spills != seen;
         buffer.notices.extend(stored);
+        self.snapshot
+            .queued
+            .store(buffer.notices.len(), Ordering::Relaxed);
         true
     }
     pub(crate) async fn flush_one(&self, bus: &dyn Bus) {
@@ -395,6 +422,7 @@ impl Publisher {
                 .is_some_and(|front| front.event_key == notice.event_key)
             {
                 buffer.notices.pop_front();
+                self.snapshot.queued.store(buffer.notices.len(), Ordering::Relaxed);
             }
             tracing::debug!(target: "session_events", reason = "step_seq_not_increasing", "step hint dropped");
             if !buffer.notices.is_empty() || buffer.spilled {
@@ -455,22 +483,37 @@ impl Publisher {
                 {
                     buffer.notices.pop_front();
                 }
-                buffer.published += 1;
-                buffer.reason = None;
+                self.snapshot
+                    .queued
+                    .store(buffer.notices.len(), Ordering::Relaxed);
+                self.snapshot.published.fetch_add(1, Ordering::Relaxed);
+                *self
+                    .snapshot
+                    .reason
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = None;
                 if !buffer.notices.is_empty() || buffer.spilled {
                     self.notify.notify_one();
                 }
             }
             Err(reason) => {
-                buffer.reason = Some(reason);
+                *self
+                    .snapshot
+                    .reason
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some(reason);
                 // Keep bodies and credentials out of the logger's input.
                 self.failure_reporter.report(reason);
             }
         }
     }
     pub fn snapshot(&self) -> Value {
-        let buffer = self.buffer.lock().unwrap_or_else(|p| p.into_inner());
-        json!({"configured":true,"queued":buffer.notices.len(),"dropped_oldest":buffer.dropped,"published":buffer.published,"reason":buffer.reason})
+        let reason = *self
+            .snapshot
+            .reason
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        json!({"configured":true,"queued":self.snapshot.queued.load(Ordering::Relaxed),"dropped_oldest":self.snapshot.dropped.load(Ordering::Relaxed),"published":self.snapshot.published.load(Ordering::Relaxed),"reason":reason})
     }
     pub fn get(&self, request: &Get, caller: Viewer<'_>) -> Result<Value, Refusal> {
         self.bodies.get(request, caller, crate::now().0)

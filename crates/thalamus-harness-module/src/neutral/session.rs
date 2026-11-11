@@ -31,7 +31,7 @@ use super::provider::{self, Route, SetupOutcome};
 use super::rides::Before;
 use super::setup::Session;
 use super::store::{CompactionStore, Loaded, Stored};
-use super::views::{Marker, Rendered};
+use super::views::{Marker, Rendered, Views};
 use cortexkit_role_compaction::view::AppliedView;
 
 /// How many of a session's latest model requests are kept to attribute replies by. A
@@ -108,9 +108,18 @@ pub struct Facts {
     pub child_harness: Option<String>,
     /// The session's signed floor its requests render under
     /// ([`crate::runner::signed_floor`]): every plan leaves out the signed parts at or
-    /// before it on a route that binds them, and Setup and conditions name it to a
-    /// provider that declared `compaction-signed-floor/v1`.
+    /// before it on a route that binds them, and every view is checked under it. It
+    /// applies whether or not the history holds its entry: a floor whose entry is off the
+    /// history covers nothing, and it applies again the moment that entry is back.
     pub signed_floor: Option<crate::runner::signed_floor::Floor>,
+    /// The signed floor Setup and conditions name to a provider that declared
+    /// `compaction-signed-floor/v1`: [`Self::signed_floor`] while the session's history
+    /// line holds its entry, none while it doesn't (compaction contract W3.5,
+    /// [`crate::runner::signed_floor::reported`]). The two differ on purpose and must not
+    /// be merged: the provider takes what it is told literally, so it must never be told of
+    /// a floor through an entry the history lacks, while rendering keeps the floor so it
+    /// applies again, with no write, when the entry returns.
+    pub reported_floor: Option<crate::runner::signed_floor::Floor>,
 }
 
 /// The token counts of a request's system text and tool definitions.
@@ -176,7 +185,7 @@ impl Facts {
             self.output_reserve,
             self.rules(),
         );
-        if let Some(floor) = &self.signed_floor {
+        if let Some(floor) = &self.reported_floor {
             conditions = conditions.with_signed_floor(floor.contract(), floor_declared);
         }
         let own = moved
@@ -247,7 +256,7 @@ impl Facts {
             detects_cache_expiry: self.detects_cache_expiry,
             child_harness: self.child_harness.as_deref(),
             signed_floor: self
-                .signed_floor
+                .reported_floor
                 .as_ref()
                 .filter(|_| floor_declared)
                 .map(crate::runner::signed_floor::Floor::contract),
@@ -375,6 +384,11 @@ impl Compaction {
             .store
             .load_to_change(session_ref)
             .map_err(|e| e.to_string())?;
+        self.recover(session_ref, &mut stored)?;
+        Ok(stored)
+    }
+
+    fn recover(&self, session_ref: &str, stored: &mut Loaded) -> Result<(), String> {
         let first = !self
             .recovered
             .lock()
@@ -385,14 +399,14 @@ impl Compaction {
                 stored.outbox.answered(None);
                 // Saved at once: an operation that changes nothing else saves nothing,
                 // and a notice left in flight would hold back every later one.
-                self.save(session_ref, &mut stored)?;
+                self.save(session_ref, stored)?;
             }
             self.recovered
                 .lock()
                 .expect("recovered set")
                 .insert(session_ref.to_owned());
         }
-        Ok(stored)
+        Ok(())
     }
 
     /// The session's state, only to be read.
@@ -414,6 +428,11 @@ impl Compaction {
         self.store.put(session_ref, &Stored::default()).unwrap();
     }
 
+    #[cfg(test)]
+    pub(crate) fn store_for_test(&self) -> &CompactionStore {
+        &self.store
+    }
+
     /// Stop rendering with the session's applied view, as a step does when the view stops
     /// fitting the transcript (an undo removed what it names), for tests that need it to
     /// happen at a moment no step can: while a turn holds a tool call, say.
@@ -421,8 +440,7 @@ impl Compaction {
     pub async fn drop_applied_view_for_test(&self, session_ref: &str) {
         let _guard = self.lock(session_ref).lock_owned().await;
         let mut stored = self.load(session_ref).unwrap();
-        stored
-            .views
+        Arc::make_mut(&mut stored.views)
             .take_applied()
             .expect("the session has an applied view");
         self.save(session_ref, &mut stored).unwrap();
@@ -585,7 +603,8 @@ impl Compaction {
     ) -> Result<Option<Marker>, String> {
         let _guard = self.lock(session_ref).lock_owned().await;
         let mut stored = self.load(session_ref)?;
-        if let Some(marker) = stored.views.marker.as_mut() {
+        let mut marker = stored.views.marker.clone();
+        if let Some(marker) = marker.as_mut() {
             if !marker.written && markers.contains(&marker.id) {
                 marker.written = true;
                 let version = marker.version;
@@ -612,24 +631,24 @@ impl Compaction {
         });
         let due = match cut {
             None => None,
-            Some((version, through, checkpoint)) => match stored.views.marker.take() {
-                Some(marker) if marker.written && marker.through == through => {
-                    stored.views.marker = Some(marker);
+            Some((version, through, checkpoint)) => match marker.take() {
+                Some(written) if written.written && written.through == through => {
+                    marker = Some(written);
                     None
                 }
-                Some(mut marker) if !marker.written => {
-                    marker.version = version;
-                    marker.through = through;
-                    marker.checkpoint = checkpoint;
-                    let retry = marker.asked_at_ms + MARKER_RETRY_MS <= now_ms;
+                Some(mut pending) if !pending.written => {
+                    pending.version = version;
+                    pending.through = through;
+                    pending.checkpoint = checkpoint;
+                    let retry = pending.asked_at_ms + MARKER_RETRY_MS <= now_ms;
                     if retry {
-                        marker.asked_at_ms = now_ms;
+                        pending.asked_at_ms = now_ms;
                     }
-                    stored.views.marker = Some(marker.clone());
-                    retry.then_some(marker)
+                    marker = Some(pending.clone());
+                    retry.then_some(pending)
                 }
                 _ => {
-                    let marker = Marker {
+                    let next = Marker {
                         version,
                         through,
                         id: new_id(),
@@ -637,11 +656,14 @@ impl Compaction {
                         asked_at_ms: now_ms,
                         written: false,
                     };
-                    stored.views.marker = Some(marker.clone());
-                    Some(marker)
+                    marker = Some(next.clone());
+                    Some(next)
                 }
             },
         };
+        if stored.views.marker != marker {
+            Arc::make_mut(&mut stored.views).marker = marker;
+        }
         self.save(session_ref, &mut stored)?;
         Ok(due)
     }
@@ -698,13 +720,16 @@ impl Compaction {
         replies: &[(String, u64)],
     ) -> Result<HashMap<String, AppliedView>, String> {
         let _guard = self.lock(session_ref).lock_owned().await;
-        let stored = self.read(session_ref)?;
+        let mut stored = self
+            .store
+            .load_to_change(session_ref)
+            .map_err(|e| e.to_string())?;
         // Attributions recorded by builds that kept them in the session's state move to
         // their own table once.
         if !stored.views.generated_under.is_empty() {
-            let mut stored = self.load(session_ref)?;
+            self.recover(session_ref, &mut stored)?;
             let legacy: Vec<(String, AppliedView)> =
-                std::mem::take(&mut stored.views.generated_under)
+                std::mem::take(&mut Arc::make_mut(&mut stored.views).generated_under)
                     .into_iter()
                     .collect();
             self.store
@@ -832,6 +857,7 @@ impl Compaction {
             .read(session_ref)?
             .views
             .marker
+            .clone()
             .filter(|marker| !marker.written))
     }
 
@@ -843,7 +869,7 @@ impl Compaction {
     /// and its host writes none.
     pub fn marker_to_write(&self, session_ref: &str) -> Result<MarkerWrite, String> {
         let views = self.read(session_ref)?.views;
-        let Some(marker) = views.marker.filter(|marker| !marker.written) else {
+        let Some(marker) = views.marker.clone().filter(|marker| !marker.written) else {
             return Ok(MarkerWrite::None);
         };
         if views.applied.as_ref().and_then(cut_through) == Some(&marker.through) {
@@ -865,7 +891,7 @@ impl Compaction {
             .as_ref()
             .is_some_and(|marker| marker.id == id && !marker.written)
         {
-            stored.views.marker = None;
+            Arc::make_mut(&mut stored.views).marker = None;
             self.save(session_ref, &mut stored)?;
         }
         Ok(())
@@ -1115,15 +1141,17 @@ impl Compaction {
             let _guard = self.lock(session_ref).lock_owned().await;
             let _span = span("step_state");
             let mut stored = self.load(session_ref)?;
-            if let Some((version, refusal)) =
-                stored
-                    .views
-                    .at_step_boundary(entries, window, &rules, facts.check_floor())
-            {
+            if let Some((version, refusal)) = Views::at_step_boundary_shared(
+                &mut stored.views,
+                entries,
+                window,
+                &rules,
+                facts.check_floor(),
+            ) {
                 log_refused(session_ref, version, &refusal, "step boundary");
                 stored.outbox.event(Event::ViewRefused { version, refusal });
             }
-            stored.views.rebase(entries, window);
+            Views::rebase_shared(&mut stored.views, entries, window);
             self.save(session_ref, &mut stored)?;
             (
                 stored.setup.ready,
@@ -1254,7 +1282,8 @@ impl Compaction {
                 // The ride went to the session's provider, the one module the runner asks
                 // for its views, so that module handed this view over.
                 let by = Some(facts.provider.as_str());
-                let refused = match stored.views.accept_from(
+                let refused = match Views::accept_shared(
+                    &mut stored.views,
                     by,
                     view.clone(),
                     entries,
@@ -1266,7 +1295,9 @@ impl Compaction {
                     Err(Fit::Refused(refusal)) => Some(refusal),
                     // It names a message before the window: checked over the whole
                     // transcript at the next step, which reads it for this pending view.
-                    Err(Fit::Outside(_)) => stored.views.accept_unchecked_from(by, view).err(),
+                    Err(Fit::Outside(_)) => {
+                        Views::accept_unchecked_shared(&mut stored.views, by, view).err()
+                    }
                 };
                 if let Some(refusal) = refused {
                     log_refused(session_ref, version, &refusal, "ride answer");
@@ -1274,15 +1305,17 @@ impl Compaction {
                 }
             }
         }
-        if let Some((version, refusal)) =
-            stored
-                .views
-                .at_step_boundary(entries, window, &rules, facts.check_floor())
-        {
+        if let Some((version, refusal)) = Views::at_step_boundary_shared(
+            &mut stored.views,
+            entries,
+            window,
+            &rules,
+            facts.check_floor(),
+        ) {
             log_refused(session_ref, version, &refusal, "step boundary");
             stored.outbox.event(Event::ViewRefused { version, refusal });
         }
-        stored.views.rebase(entries, window);
+        Views::rebase_shared(&mut stored.views, entries, window);
         // A window holds only what follows the applied view's cut. Without an applied
         // view whose cut it holds (a pending first view that didn't apply, a cut before
         // the window), it isn't the history the step renders.
@@ -1314,12 +1347,15 @@ impl Compaction {
             Err(refusal) => {
                 // The applied view no longer fits (a revert removed what it names): the
                 // step renders without it, and the provider is told.
-                if let Some(applied) = stored.views.take_applied() {
-                    log_refused(session_ref, applied.version, &refusal, "applied view");
-                    stored.outbox.event(Event::ViewRefused {
-                        version: applied.version,
-                        refusal,
-                    });
+                if stored.views.applied.is_some() || stored.views.applied_by.is_some() {
+                    let applied = Arc::make_mut(&mut stored.views).take_applied();
+                    if let Some(applied) = applied {
+                        log_refused(session_ref, applied.version, &refusal, "applied view");
+                        stored.outbox.event(Event::ViewRefused {
+                            version: applied.version,
+                            refusal,
+                        });
+                    }
                 }
                 // Without the view, the whole transcript renders, not just the window.
                 if window.is_some() {
@@ -1445,7 +1481,7 @@ impl Compaction {
         let mut views = self.read(session_ref)?.views;
         let rules = facts.rules();
         let floor = facts.signed_floor.as_ref();
-        views.at_step_boundary(entries, window, &rules, facts.check_floor());
+        Views::at_step_boundary_shared(&mut views, entries, window, &rules, facts.check_floor());
         let version = views.applied_plan_version();
         let mut plan = super::plan::host_plan(
             entries,
@@ -1465,13 +1501,13 @@ impl Compaction {
 
     /// How the session's parts are numbered when it moved here from another host.
     pub fn moved(&self, session_ref: &str) -> Result<Option<Moved>, String> {
-        Ok(self.read(session_ref)?.views.moved)
+        Ok(self.read(session_ref)?.views.moved.clone())
     }
 
     /// Where the session's window starts: a step reads only the entries after it.
     /// `None` reads the whole transcript.
     pub fn window_base(&self, session_ref: &str) -> Result<Option<WindowBase>, String> {
-        Ok(self.read(session_ref)?.views.base)
+        Ok(self.read(session_ref)?.views.base.clone())
     }
 
     /// [`Self::window_base`], [`Self::view_cut`] and the applied view's name, from one
@@ -1486,7 +1522,7 @@ impl Compaction {
                 .or_else(|| views.pending.as_ref().and_then(super::views::cut_through))
                 .cloned(),
             view: views.applied_name(),
-            base: views.base,
+            base: views.base.clone(),
         })
     }
 
@@ -1552,7 +1588,7 @@ impl Compaction {
     ) -> Result<(), InstallRefusal> {
         let _guard = self.lock(session_ref).lock_owned().await;
         let mut stored = self.load(session_ref).map_err(InstallRefusal::Store)?;
-        stored.views.install_moved(
+        Arc::make_mut(&mut stored.views).install_moved(
             view,
             checkpoint,
             entries,

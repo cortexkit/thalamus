@@ -108,7 +108,7 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `holders/` | Owner-only, one set per held host (`<host id>` is `opencode2` for the shared server and `pi-<name>` for a hosted Pi head): `<host id>.json`, the holder record (the holder, keeper and host identities, the holder's control endpoint, the generation it was last attached at, and how the host ended); `<host id>.secret`, which a module instance proves itself with; `<host id>.stop-report`, the host's direct children before each signal of a stop; `<host id>.holder.log` and `<host id>.host.log`. |
 | `opencode-sessions/roots.json` | The sessions Astrocyte reads for billing. |
 | `vault-relay/` | Owner-only, while the vault relay is on: `relay.sock`, the relay's socket, at the same path on every start; `token`, the token a host's plugins name to it. A start keeps the token while any holder record is not proven Gone (by pid and start time), since that holder's host carries it, and makes a new one when every record is Gone or there are none. |
-
+| `claude-code/roots.json` | Claude Code billing roots, including the runner's `owner_session` name from the build that sends request-id step keys; see [Claude Code notes](harness-llm-runner.md#claude-code-notes). |
 | `payer/payer.db`, `payer/store.high-water` | The payer store Astrocyte reads who paid for each request from, and its restore detection; see [data model](data-model.md#6-the-payer-store). |
 | `moved-views/` | First views placed by `install-moved-view`. |
 | `pi-heads.json` | The Pi attach endpoint's discovery file (§3.1). |
@@ -244,40 +244,41 @@ a session is one it doesn't know how to move. It prints a JSON report: per sessi
 old and new reference, the boundary entry and the rows copied from each table.
 ## 4. Management operations
 
-The module declares three management operations: `events_get` (query), described in
+The module declares four management operations: `events_get` (query), described in
 [session events](harness-session-events.md#events_get), and `agent_streams.restore`
 (mutate), which `restore-agents` calls. `agent_streams.restore` answers only an unscoped
 direct caller, the operator, as `ck` reaches the module; every module is refused
 `caller_forbidden`, and while agent streams are off it is refused `unavailable`. Its
 params are `{dry_run?, sessions?}`; it answers each streamed session with `action`
-(`present`, `rebuild` on a dry run, `rebuilt`) or `refused {code, message}`. The
-`llm-runner/v1` ops are
-served on session-bound routes beside it (see
+(`present`, `rebuild` on a dry run, `rebuilt`) or `refused {code, message}`.
+
+`scenario.copy` (mutate) takes `{session}`, the native id of an idle session on the
+shared OpenCode 2 server. It admits the same unscoped operator as
+`agent_streams.restore`, and starts the server if necessary. OpenCode's native fork
+copies the whole settled history to a fresh session without writing the source;
+unfinished rows are not copied. It replies `{session_id, messages}`, counting the
+rows actually copied. Before replying, the module durably records the copy and
+atomically publishes its billing item with `imported_through_seq`, the copied
+session's maximum message sequence. Astrocyte skips those frozen rows but bills
+later turns normally. Bring the copy into the runner with `harness.host_start`,
+then `session.adopt`; until adoption its billing owner is the operator's module,
+and afterwards it is the adopter. The operator must wait until Astrocyte can use
+`imported_through_seq` to skip copied rows before using this operation on the live
+server. Scenario copies cannot be moved with `move-sessions`, so their billing
+boundary cannot be lost during a move.
+
+The `llm-runner/v1` ops are served on session-bound routes beside it (see
 [the llm-runner surface](harness-llm-runner.md)), and the `compaction-runner/v1` ops on
 the routes a session's compaction provider opens. Any other method is refused as
 `invalid_request`.
 
-`connectors.runner_sign_in` (query) returns a list of
-`{account, plugin, version?, signedIn, reason?, checkedAt, incarnation?, exitStatus?}`.
-It joins the current shared OpenCode 2 server's completed logins to vault
-`credential.list_scoped` rows using the relay's share rules. `plugin` is the relay id
-(for example `anthropic-auth`); `version` comes from its configured package.json.
-Each login may name its relay id in an optional `plugin` field; untagged logins
-produce no entries. All logins naming a plugin must have outcomes. If any of those logins failed,
-the returned sign-in status is failing, with a code only; `checkedAt` is the
-latest finish (epoch ms).
-No started server or no outcome means no entry, not success. The read never starts
-a server or prompts. It admits the `alfonso-desktop` operator-app stamp, a logged
-plain-direct development admission for this op only, unscoped `reserved:callosum`
-with a `fed-phone:` bind harness (never `fed-sim:`), and `reserved:cingulate`;
-others receive `caller_forbidden`. Pi and the Claude Code gateway are not included.
 
 ## 5. Health
 
 `health.check` answers `Ok` or `Degraded`, never `Failing`, while the process can
 answer. The detail is the first component that is not ready, in this order: `store`,
 `lease`, `migration`, `control`, `host_readiness`, `bridge_handshake`,
-`observation_quality`, `opencode_billing`, `routing_outbox`, `agent_streams`. The
+`observation_quality`, `opencode_billing`, `opencode_sign_in`, `routing_outbox`, `agent_streams`. The
 metrics report each as
 `{ready, reason}`, together with `engram_catalog`, `scan_cache`, `high_water`,
 `session_events`, `native_tools` when configured, the sessions, recovery and the
@@ -285,6 +286,16 @@ routing relay. Proven by `health::tests::health_separates_components_and_never_f
 A stopped agent stream degrades the module with the detail `agent stream stopped:
 <session_ref>: <code>`, proven by
 `health::tests::a_stopped_agent_stream_degrades_naming_its_session_and_code`.
+
+`opencode_sign_in` degrades when a configured sign-in failed at the shared OpenCode 2
+server's last start. Its reason lists every failure, naming the sign-in's optional
+`plugin` config field (or `(unspecified)`), provider and method, for example
+`auth plugin antigravity-auth failed to sign in (google, antigravity-vault) on the OpenCode 2 server`.
+A later start with no failed sign-ins clears the reason. Reading health never starts
+a server or signs in. Pi loads its auth plugins in-process and has no separate sign-in
+step, so it is not included. Proven by
+`opencode2::tests::failed_sign_ins_degrade_health_until_an_all_good_start` and
+`vault_relay::real_tests::real_opencode2_a_login_reaches_the_vault_through_the_accessor_plugin`.
 
 When the payer store is open, `payer.steps_without_cache` counts live
 `step.finished.v1` hints queued for publication since module start on the harnesses

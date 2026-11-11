@@ -120,6 +120,7 @@ fn session(host: &ClaudeCodeHost, dir: &std::path::Path) -> Arc<Session> {
         barrier_since: Mutex::new(None),
         tool_uses: Mutex::default(),
         reasoning: Mutex::default(),
+        observed_steps: Mutex::default(),
         live: Mutex::default(),
         launched: Mutex::default(),
         installing: Mutex::default(),
@@ -596,7 +597,7 @@ async fn a_write_blocked_on_a_process_that_stopped_reading_never_holds_up_its_st
     let started = start_script(&script_spec(dir.path(), executable)).await;
     let server = crate::claude_code::mcp::Server::new();
     let registration = registered(&session, &server);
-    install(&session, started, server, registration);
+    install(&session, started, server, registration, Weak::new());
     // More than a pipe holds: the write waits for a reader that never comes.
     let line = "x".repeat(4 << 20);
     let writer = {
@@ -666,7 +667,7 @@ async fn an_exited_process_withdraws_only_its_own_launchs_registration() {
     let old = registered(&session, &server);
     let old_token = old.token.clone();
     let started = start_script(&script_spec(dir.path(), executable.clone())).await;
-    let old_generation = install(&session, started, server.clone(), old);
+    let old_generation = install(&session, started, server.clone(), old, Weak::new());
 
     // The relaunch stops the old process: the stop returns once the exit is published,
     // with the old process's teardown still to come.
@@ -696,7 +697,7 @@ async fn an_exited_process_withdraws_only_its_own_launchs_registration() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let started = start_script(&script_spec(dir.path(), executable)).await;
-    let new_generation = install(&session, started, server.clone(), new);
+    let new_generation = install(&session, started, server.clone(), new, Weak::new());
     assert_eq!(new_generation, old_generation + 1);
     HELD_TEARDOWNS.lock().unwrap().remove(&session.id);
 
@@ -730,7 +731,7 @@ async fn a_prompt_the_process_never_took_ends_when_it_exits() {
     let started = start_script(&script_spec(dir.path(), executable)).await;
     let server = crate::claude_code::mcp::Server::new();
     let registration = registered(&session, &server);
-    let generation = install(&session, started, server, registration);
+    let generation = install(&session, started, server, registration, Weak::new());
     let running = DeliveryId("llmr:running".into());
     let waiting = DeliveryId("llmr:waiting".into());
     session.mark(|state| {
@@ -826,7 +827,12 @@ fn an_answers_step_facts_are_its_responses_counts() {
         )
     };
     assert_eq!(
-        step_facts("m", &response, &seen(&[("other", Some(1)), ("m", Some(4))])),
+        step_facts(
+            "m",
+            &response,
+            &seen(&[("other", Some(1)), ("m", Some(4))]),
+            &Mutex::default()
+        ),
         crate::bridge::shim_v4::StepFacts {
             mid: "m".into(),
             provider: "anthropic".into(),
@@ -840,7 +846,10 @@ fn an_answers_step_facts_are_its_responses_counts() {
         }
     );
     for unseen in [seen(&[("m", None)]), seen(&[("other", Some(4))])] {
-        assert_eq!(step_facts("m", &response, &unseen).reasoning_tokens, None);
+        assert_eq!(
+            step_facts("m", &response, &unseen, &Mutex::default()).reasoning_tokens,
+            None
+        );
     }
     let made_up = super::super::journal::Response {
         facts: Default::default(),
@@ -848,7 +857,7 @@ fn an_answers_step_facts_are_its_responses_counts() {
         usage: json!({"input_tokens": 0, "cache_read_input_tokens": 0,
             "cache_creation_input_tokens": 0, "output_tokens": 0}),
     };
-    let facts = step_facts("m", &made_up, &seen(&[("m", Some(3))]));
+    let facts = step_facts("m", &made_up, &seen(&[("m", Some(3))]), &Mutex::default());
     assert_eq!(
         (
             facts.input_tokens,
@@ -858,6 +867,78 @@ fn an_answers_step_facts_are_its_responses_counts() {
             facts.reasoning_tokens
         ),
         (None, None, None, None, None)
+    );
+}
+
+#[test]
+fn gateway_timing_joins_answers_by_id_and_api_errors_without_inventing_usage() {
+    use crate::bridge::shim_v4::{RowKind, StepEnding, StepTiming};
+    let timing = StepTiming {
+        started_at_ms: 10,
+        finished_at_ms: 20,
+        ending: StepEnding::Failed,
+    };
+    let observed = Mutex::new(std::collections::VecDeque::from([ObservedStep {
+        message: None,
+        model: "claude-haiku-5-5".into(),
+        timing: timing.clone(),
+    }]));
+    let error = super::super::journal::Response {
+        model: "<synthetic>".into(),
+        usage: json!({"input_tokens": 0, "output_tokens": 0}),
+        facts: crate::bridge::shim_v4::StepFacts {
+            row_kind: Some(RowKind::ApiError),
+            ..Default::default()
+        },
+    };
+    let facts = step_facts("error-row", &error, &Mutex::default(), &observed);
+    assert_eq!(facts.model, "claude-haiku-5-5");
+    assert_eq!(facts.step_timing, Some(timing.clone()));
+    assert_eq!((facts.input_tokens, facts.output_tokens), (None, None));
+    assert_eq!(facts.row_kind, Some(RowKind::ApiError));
+    // Re-reading the same row finds its timing, but a different API-error row cannot
+    // borrow that request after it has been assigned.
+    assert_eq!(
+        step_facts("error-row", &error, &Mutex::default(), &observed),
+        facts
+    );
+    assert_eq!(
+        step_facts("other-error", &error, &Mutex::default(), &observed).step_timing,
+        None
+    );
+    let answer = super::super::journal::Response {
+        model: "claude-haiku-5-5".into(),
+        usage: json!({"input_tokens": 0, "output_tokens": 7}),
+        facts: Default::default(),
+    };
+    let observed = Mutex::new(std::collections::VecDeque::from([ObservedStep {
+        message: Some("answer".into()),
+        model: "claude-haiku-5-5".into(),
+        timing: StepTiming {
+            ending: StepEnding::Completed,
+            ..timing
+        },
+    }]));
+    let facts = step_facts("answer", &answer, &Mutex::default(), &observed);
+    assert_eq!(facts.input_tokens, Some(0));
+    assert_eq!(
+        facts.step_timing.as_ref().unwrap().ending,
+        StepEnding::Completed
+    );
+    assert_eq!(
+        step_facts("unseen", &answer, &Mutex::default(), &observed).step_timing,
+        None
+    );
+    let mut journalled = answer.clone();
+    journalled.facts.step_timing = Some(StepTiming {
+        started_at_ms: 1,
+        finished_at_ms: 9,
+        ending: StepEnding::Completed,
+    });
+    assert_eq!(
+        step_facts("answer", &journalled, &Mutex::default(), &observed).step_timing,
+        journalled.facts.step_timing,
+        "the journal survives a restart; gateway timing is only a fallback"
     );
 }
 
@@ -886,6 +967,7 @@ fn hosted_session(host: &ClaudeCodeHost, root: &std::path::Path, id: uuid::Uuid)
         barrier_since: Mutex::new(None),
         tool_uses: Mutex::default(),
         reasoning: Mutex::default(),
+        observed_steps: Mutex::default(),
         live: Mutex::default(),
         launched: Mutex::default(),
         installing: Mutex::default(),
@@ -929,11 +1011,12 @@ fn declared(root: &std::path::Path, id: uuid::Uuid) -> Option<Value> {
 fn the_entry_is_on_disk_before_the_process_starts() {
     let (_dir, root) = data_home();
     let host = host_with(&root, Some(repo_plugin()));
+    host.billing.set_owner_session(false);
     let id = uuid::Uuid::new_v4();
     let session = hosted_session(&host, &root, id);
     let roots_file = root.join("claude-code/roots.json");
     let at_start = host
-        .declare_then_start(&session, "prefrontal-core", || {
+        .declare_then_start(&session, "prefrontal-core", "runner-session", || {
             Ok(std::fs::read(&roots_file).ok())
         })
         .unwrap()
@@ -960,10 +1043,11 @@ fn the_entry_is_on_disk_before_the_process_starts() {
     let undeclarable = hosted_session(&host, &root, uuid::Uuid::new_v4());
     std::fs::remove_dir_all(undeclarable.folder.join("config")).unwrap();
     let mut started = false;
-    let refused = host.declare_then_start(&undeclarable, "prefrontal-core", || {
-        started = true;
-        Ok(())
-    });
+    let refused =
+        host.declare_then_start(&undeclarable, "prefrontal-core", "runner-session", || {
+            started = true;
+            Ok(())
+        });
     assert!(refused.is_err(), "{refused:?}");
     assert!(
         !started,
@@ -978,6 +1062,7 @@ fn the_entry_is_on_disk_before_the_process_starts() {
 async fn an_idle_head_is_declared_when_the_runner_records_it() {
     let (_dir, root) = data_home();
     let host = host_with(&root, Some(repo_plugin()));
+    host.billing.set_owner_session(false);
     let id = session_uuid("cctest-head-billing");
     // A session the host ran before: launching it asks nothing of the executable.
     std::fs::create_dir_all(root.join("claude-code/sessions").join(id.to_string())).unwrap();
@@ -989,8 +1074,15 @@ async fn an_idle_head_is_declared_when_the_runner_records_it() {
     let owner = subc_protocol::Principal::Reserved {
         module_id: "prefrontal-core".into(),
     };
-    host.session_recorded("key", "ref", &launched.session.id, &owner, true)
-        .unwrap();
+    host.session_recorded(
+        "key",
+        "ref",
+        "runner-session",
+        &launched.session.id,
+        &owner,
+        true,
+    )
+    .unwrap();
     let config = root
         .canonicalize()
         .unwrap()
@@ -1012,6 +1104,7 @@ async fn an_idle_head_is_declared_when_the_runner_records_it() {
         .session_recorded(
             "key",
             "ref",
+            "runner-session",
             &launched.session.id,
             &subc_protocol::Principal::Unverified,
             true
@@ -1040,8 +1133,15 @@ async fn deleting_a_session_waits_for_astrocytes_acknowledgement_and_an_hour() {
     let owner = subc_protocol::Principal::Reserved {
         module_id: "prefrontal-core".into(),
     };
-    host.session_recorded("key", "ref", &launched.session.id, &owner, false)
-        .unwrap();
+    host.session_recorded(
+        "key",
+        "ref",
+        "runner-session",
+        &launched.session.id,
+        &owner,
+        false,
+    )
+    .unwrap();
     let folder = root.join("claude-code/sessions").join(id.to_string());
     let at = |now: u64| *host.clock.lock().unwrap() = Some(now);
     let acknowledge = |listed: bool| {
@@ -1298,7 +1398,7 @@ fn a_normal_zero_usage_step_is_reported_not_synthetic() {
         usage: json!({"input_tokens":0,"output_tokens":0}),
         facts: Default::default(),
     };
-    let facts = super::step_facts("msg_zero", &response, &Mutex::default());
+    let facts = super::step_facts("msg_zero", &response, &Mutex::default(), &Mutex::default());
     assert_eq!(facts.input_tokens, Some(0));
     assert_eq!(facts.output_tokens, Some(0));
 }
@@ -1764,6 +1864,7 @@ async fn abandoning_a_refused_launch_removes_only_the_folder_it_made() {
     host.session_recorded(
         "declared",
         "ref",
+        "runner-session",
         &declared.session.id,
         &subc_protocol::Principal::Reserved {
             module_id: "prefrontal-core".into(),
@@ -1970,4 +2071,141 @@ fn a_markers_line_is_the_unescaped_compact_command() {
     let person: Value =
         serde_json::from_str(&stream::prompt_line("u", &format!("/compact {text}"), &[])).unwrap();
     assert_ne!(person["message"]["content"], line["message"]["content"]);
+}
+
+#[test]
+fn managed_settings_health_names_the_setting_and_clears_on_a_later_launch_check() {
+    let (dir, host) = host();
+    let health = Arc::new(crate::health::Health::default());
+    host.set_health(health.clone());
+    let path = dir.path().join("managed-settings.json");
+    std::fs::write(&path, r#"{"disableAllHooks":true}"#).unwrap();
+    let refused = host.check_managed_settings_at(&path).unwrap_err();
+    assert!(refused.contains("host_policy_refused"));
+    assert!(refused.contains("disableAllHooks"));
+    assert_eq!(
+        health.report().2["components"]["host_readiness"]["ready"],
+        false
+    );
+    assert!(health.report().2["components"]["host_readiness"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("disableAllHooks"));
+    std::fs::write(&path, "{}").unwrap();
+    host.check_managed_settings_at(&path).unwrap();
+    assert_eq!(
+        health.report().2["components"]["host_readiness"]["ready"],
+        true
+    );
+}
+
+#[test]
+fn managed_settings_folder_health_names_setting_and_document_and_clears() {
+    let (dir, host) = host();
+    let health = Arc::new(crate::health::Health::default());
+    host.set_health(health.clone());
+    let path = dir.path().join("managed-settings.json");
+    let folder = dir.path().join("managed-settings.d");
+    std::fs::create_dir(&folder).unwrap();
+    let document = folder.join("hooks.json");
+    std::fs::write(&document, r#"{"allowManagedHooksOnly":true}"#).unwrap();
+    let refused = host.check_managed_settings_at(&path).unwrap_err();
+    assert!(refused.contains("host_policy_refused"));
+    assert!(refused.contains("allowManagedHooksOnly"));
+    let report = health.report().2;
+    assert_eq!(report["components"]["host_readiness"]["ready"], false);
+    let reason = report["components"]["host_readiness"]["reason"]
+        .as_str()
+        .unwrap();
+    assert!(reason.contains("allowManagedHooksOnly"), "{reason}");
+    assert!(reason.contains(&document.display().to_string()), "{reason}");
+    std::fs::write(&document, r#"{"allowManagedHooksOnly":false}"#).unwrap();
+    host.check_managed_settings_at(&path).unwrap();
+    assert_eq!(
+        health.report().2["components"]["host_readiness"]["ready"],
+        true
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_policy_output_without_a_gateway_request_stops_the_process() {
+    use crate::claude_code::process::tests::{script, script_spec, start_script};
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let health = Arc::new(crate::health::Health::default());
+    host.set_health(health.clone());
+    let executable = script(
+        dir.path(),
+        "claude",
+        "read line\necho '{\"type\":\"result\",\"subtype\":\"success\"}'\nexec sleep 600",
+    );
+    let started = start_script(&script_spec(dir.path(), executable)).await;
+    let server = crate::claude_code::mcp::Server::new();
+    let registration = registered(&session, &server);
+    install(
+        &session,
+        started,
+        server,
+        registration,
+        Arc::downgrade(&host),
+    );
+    host.write(&session, "{}").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while session.state.lock().unwrap().alive {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let metrics = health.report().2;
+    assert!(metrics["components"]["host_readiness"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("host_policy_refused"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_policy_exit_before_request_keeps_first_stderr_line() {
+    use crate::claude_code::process::tests::{script, script_spec, start_script};
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let health = Arc::new(crate::health::Health::default());
+    host.set_health(health.clone());
+    let executable = script(dir.path(), "claude", "read line\necho 'forceLoginMethod requires sign-in' >&2\nhead -c 40000 /dev/zero | tr '\\0' x >&2\nexit 1");
+    let started = start_script(&script_spec(dir.path(), executable)).await;
+    let server = crate::claude_code::mcp::Server::new();
+    let registration = registered(&session, &server);
+    install(
+        &session,
+        started,
+        server,
+        registration,
+        Arc::downgrade(&host),
+    );
+    host.write(&session, "{}").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while session.state.lock().unwrap().alive {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let metrics = health.report().2;
+    assert_eq!(
+        metrics["components"]["host_readiness"]["reason"],
+        "host_policy_refused: forceLoginMethod requires sign-in"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_real_gateway_clears_the_direct_model_standin_observation_bypass() {
+    let (_dir, host) = host();
+    assert!(host.observes_gateway());
+    host.use_direct_model_standin();
+    assert!(!host.observes_gateway());
+    host.set_gateway("http://127.0.0.1:1");
+    assert!(host.observes_gateway());
 }

@@ -8,8 +8,8 @@
 // Every answer arrives over the network, so the extension still checks each field it
 // relies on before using it: these types say what the module sends, not what has been
 // verified.
-import type { OrdinalRange } from "./shim/persist.ts";
-import type { Cursor, QueueReply } from "./shim/queue.ts";
+// The envelope of a module answer: accepted, or refused with a reason.
+export type Reply = { [field: string]: unknown; accepted?: boolean; reason?: string };
 
 // Every head request and answer carries the head protocol's version and the request's
 // id, which the answer echoes (head/connect.ts `post`). A request sent again after an
@@ -108,12 +108,9 @@ export type OpenBody = {
 // The window state the module answers an open with and on each watch: the window's
 // lineage and acknowledged position, its ordinals, and the marker the module waits for.
 // An open's answer also carries the plan's surface.
-export type WindowState = Partial<QueueReply> & {
+export type WindowState = Reply & {
   lineage?: string;
   seq?: number;
-  acked?: Cursor | null;
-  bounds?: Record<string, number>;
-  ordinals?: OrdinalRange[];
   // The compaction marker the module waits for Pi to write, or null for none.
   marker?: string | null;
   refusal?: { reason?: string } | null;

@@ -592,10 +592,11 @@ impl Endpoint {
                         return Ok(json!({"managed": true, "refused": "tool_result_unrecorded"}));
                     }
                     phases.mark("rides");
-                    let mut plan = match self
+                    let planned = self
                         .step_plan(reference, session, &mut surface, &value)
-                        .await?
-                    {
+                        .await;
+                    phases.provider(self.runner.take_step_waits(reference));
+                    let mut plan = match planned? {
                         Ok(plan) => plan,
                         Err(refused) => return Ok(refused),
                     };
@@ -621,10 +622,11 @@ impl Endpoint {
                                 .await
                                 .map_err(|_| "shim_unavailable")?;
                             surface["managed"] = json!(true);
-                            plan = match self
+                            let planned = self
                                 .step_plan(reference, session, &mut surface, &value)
-                                .await?
-                            {
+                                .await;
+                            phases.provider(self.runner.take_step_waits(reference));
+                            plan = match planned? {
                                 Ok(plan) => plan,
                                 Err(refused) => return Ok(refused),
                             };

@@ -21,6 +21,66 @@ use std::{
 };
 use tokio::sync::watch;
 
+// A healthy store call that takes the shared writer finishes in under a millisecond, so
+// one that spends more than a quarter second is logged with its call site. The time is
+// the whole call's: waiting for the writer, holding it, and whatever the call reads or
+// syncs before it writes. While sessions are served that is a warning; the start-up
+// passes report at info (see `WriterTiming::at_open`).
+const LONG_WRITER_CALL: std::time::Duration = std::time::Duration::from_millis(250);
+
+struct WriterTiming<'a> {
+    session: &'a str,
+    caller: &'static std::panic::Location<'static>,
+    started: std::time::Instant,
+    /// Work that runs once while the runner starts, before it serves any request.
+    at_open: bool,
+}
+
+impl<'a> WriterTiming<'a> {
+    #[track_caller]
+    fn new(session: &'a str) -> Self {
+        Self {
+            session,
+            caller: std::panic::Location::caller(),
+            started: std::time::Instant::now(),
+            at_open: false,
+        }
+    }
+
+    /// For work that runs once while the runner starts, before it serves any request:
+    /// `Store::open` and the passes `Runner::new` runs right after it. Such work covers
+    /// the whole store and delays only the start, so a long one is logged at info as the
+    /// start's cost; a warning on every start would teach its reader to skip warnings.
+    /// `Store::open`'s own line includes the time of the passes it calls. Never use it
+    /// for a call that can also run while sessions are served.
+    #[track_caller]
+    fn at_open() -> WriterTiming<'static> {
+        WriterTiming {
+            session: "",
+            caller: std::panic::Location::caller(),
+            started: std::time::Instant::now(),
+            at_open: true,
+        }
+    }
+}
+
+impl Drop for WriterTiming<'_> {
+    fn drop(&mut self) {
+        let elapsed = self.started.elapsed();
+        if elapsed <= LONG_WRITER_CALL {
+            return;
+        }
+        let held_ms = elapsed.as_millis() as u64;
+        let caller = format_args!("{}:{}", self.caller.file(), self.caller.line()).to_string();
+        if self.at_open {
+            tracing::info!(target: "store", held_ms, %caller, "store open pass");
+        } else {
+            tracing::warn!(target: "store", session = self.session, held_ms, %caller,
+                "long writer call");
+        }
+    }
+}
+
 mod retention;
 pub(crate) mod retention_fence;
 // Entry storage is installed but does not replace the legacy session record yet.
@@ -42,6 +102,7 @@ pub(crate) mod payer_queue;
 pub(crate) mod projections;
 pub(crate) mod provider_notice_keys;
 pub(crate) mod records;
+pub(crate) mod scenario_copies;
 
 /// A message a send delivered: `(message id, the send's sender, its template, whether the
 /// send kept its notice, whether its notice mark counts)`. The keep mark is llm-runner
@@ -273,6 +334,8 @@ pub(crate) struct Store {
     pub(crate) payer: Arc<std::sync::RwLock<Option<Arc<crate::payer::Payer>>>>,
     pub(super) step_publisher:
         Arc<std::sync::RwLock<Option<Arc<crate::session_events::Publisher>>>>,
+    pub(super) step_message_id: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) claude_code_step_key: Arc<std::sync::atomic::AtomicBool>,
     high_water: Option<Arc<thalamus_high_water::HighWater>>,
     /// Readers of each session's harness store, from which host messages are read back.
     pub(crate) content: Arc<harness_content::ContentSources>,
@@ -293,7 +356,7 @@ pub(crate) struct Tx<'a> {
     tx: &'a Transaction<'a>,
     session_ref: &'a str,
     events: Vec<Value>,
-    step_hints: Option<std::cell::RefCell<Vec<super::step_events::StagedHint>>>,
+    step_hints: Option<super::step_events::HintQueue>,
     /// Runs this transaction wrote in a terminal state, with how each ended: routing
     /// hears of them once the transaction commits.
     finished_runs: std::cell::RefCell<std::collections::BTreeMap<String, crate::routing::RunEnd>>,
@@ -880,6 +943,18 @@ impl Tx<'_> {
             "UPDATE harness_runner_tombstone SET deleted=1 WHERE session_ref=?1 AND lineage=?2",
             params![self.session_ref, lineage],
         )?;
+        // Keep the copied-usage boundary until the host's rows are gone, not merely retired.
+        // Journal replay can precede the migration that installs the copy table.
+        let copies_exist: bool = self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_runner_scenario_copy')",
+            [], |row| row.get(0),
+        )?;
+        if copies_exist {
+            self.tx.execute(
+                "DELETE FROM harness_runner_scenario_copy WHERE session_ref=?1 AND EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=?1 AND lineage=?2 AND deleted<>0)",
+                params![self.session_ref, lineage],
+            )?;
+        }
         Ok(())
     }
     /// Erase the session-owned tables, including event/error and adoption payloads.
@@ -945,7 +1020,9 @@ impl Tx<'_> {
 }
 
 impl Store {
+    #[track_caller]
     pub fn open(store: Arc<SqliteStore>) -> Result<Self, Error> {
+        let _timing = WriterTiming::at_open();
         thalamus_harness::ledger::llm_runner::enable(&store)?;
         thalamus_harness::ledger::llm_runner::enable_window(&store)?;
         if store
@@ -1035,6 +1112,7 @@ impl Store {
         deferred_interrupts::enable(&store)?;
         restore_calls::enable(&store)?;
         forks::enable(&store)?;
+        scenario_copies::enable(&store)?;
         payer_queue::enable(&store)?;
         signed_floor::enable(&store)?;
         let opened = Self {
@@ -1045,6 +1123,12 @@ impl Store {
             routing: Arc::default(),
             payer: Arc::default(),
             step_publisher: Arc::default(),
+            step_message_id: Arc::new(std::sync::atomic::AtomicBool::new(
+                super::step_events::MESSAGE_ID,
+            )),
+            claude_code_step_key: Arc::new(std::sync::atomic::AtomicBool::new(
+                crate::claude_code::billing::STEP_KEY_AND_OWNER_SESSION,
+            )),
             event_reads: Arc::default(),
             #[cfg(test)]
             write_transactions: Arc::default(),
@@ -1147,6 +1231,7 @@ impl Store {
         }
         self.transact(session_ref, f)
     }
+    #[track_caller]
     fn transact<T>(
         &self,
         session_ref: &str,
@@ -1164,7 +1249,8 @@ impl Store {
             .clone();
         let payer = self.payer.read().unwrap_or_else(|p| p.into_inner()).clone();
         let changed = std::cell::RefCell::new(None);
-        let (value, appended, finished, hints, turns) = self
+        let timing = WriterTiming::new(session_ref);
+        let result = self
             .db
             .with_conn_fenced(|tx| {
                 #[cfg(test)]
@@ -1173,7 +1259,11 @@ impl Store {
                     tx,
                     session_ref,
                     events: Vec::new(),
-                    step_hints: publisher.as_ref().map(|_| Default::default()),
+                    step_hints: publisher.as_ref().map(|_| super::step_events::HintQueue {
+                        pending: Default::default(),
+                        message_id: self.step_message_id.load(Ordering::Relaxed),
+                        claude_code_step_key: self.claude_code_step_key.load(Ordering::Relaxed),
+                    }),
                     finished_runs: Default::default(),
                     high_water: self.high_water.as_deref(),
                     lifetime_changed: Default::default(),
@@ -1184,7 +1274,7 @@ impl Store {
                 let value = served_change(&changed, f(&mut handle))?;
                 let lifetime = handle.lifetime_changed.get();
                 let finished = handle.finished_runs.take();
-                let hints = handle.step_hints.as_ref().map(|hints| hints.take());
+                let hints = handle.step_hints.as_ref().map(|hints| hints.pending.take());
                 let turns = match &hints {
                     Some(_) => handle.turn_notices()?,
                     None => Vec::new(),
@@ -1192,7 +1282,9 @@ impl Store {
                 let appended = handle.flush()?;
                 Ok((value, appended || lifetime, finished, hints, turns))
             })
-            .map_err(|error| typed_store_error(changed.into_inner(), error))?;
+            .map_err(|error| typed_store_error(changed.into_inner(), error));
+        drop(timing);
+        let (value, appended, finished, hints, turns) = result?;
         // The transaction has committed. Queueing never waits on the bus.
         if let (Some(publisher), Some(hints)) = (publisher, hints) {
             let (hints, missing): (Vec<_>, Vec<_>) = hints
@@ -1224,6 +1316,7 @@ impl Store {
     /// store's removals journal (`kind`, `ids`) and synced first, then `f` runs in the
     /// transaction that records it as applied. The write is fenced like [`Store::write`],
     /// and the events `f` queues are appended before the commit.
+    #[track_caller]
     pub fn remove<T>(
         &self,
         session_ref: &str,
@@ -1245,7 +1338,9 @@ impl Store {
         // 0.4.0 `remove` appended first and did not fence the erase.
         let mut out = None;
         let payer = self.payer.read().unwrap_or_else(|p| p.into_inner()).clone();
-        self.db
+        let timing = WriterTiming::new(session_ref);
+        let result = self
+            .db
             .remove(kind, ids, |tx, _| {
                 #[cfg(test)]
                 let _holding = Holding::writer();
@@ -1267,7 +1362,9 @@ impl Store {
                 out = Some((value, handle.flush()? || lifetime, finished));
                 Ok(())
             })
-            .map_err(|error| crate::removals::describe(&error))?;
+            .map_err(|error| crate::removals::describe(&error));
+        drop(timing);
+        result?;
         let (value, appended, finished) = out.expect("a removal that committed ran its erase");
         self.finish_routing(session_ref, finished);
         if let Some(payer) = &payer {
@@ -1279,6 +1376,69 @@ impl Store {
         }
         Ok(value)
     }
+    /// One batch of the pass that drops message bodies the runner still holds
+    /// (`Tx::release_held`), in three steps so that no store connection is held while
+    /// the harness answers: pick rows on a read snapshot, read their messages from the
+    /// harness on a blocking thread, then apply in one write that skips any row changed
+    /// since the pick. A batch that comes back with `changed` set may be partly applied:
+    /// the caller must not record the pass as done and must run it again.
+    pub(crate) async fn release_held_later(
+        &self,
+        session_ref: &str,
+        codec: &'static dyn entry_codec::EntryCodec,
+        after: Option<(String, u64)>,
+        limit: usize,
+    ) -> Result<entries::Released, Error> {
+        let batch = self.snapshot(session_ref, |tx| tx.pick_held(codec, after, limit))?;
+        let store = self.clone();
+        let session_ref = session_ref.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let batch = batch.read(true)?;
+            store.write(&session_ref, |tx| tx.release_held(batch))
+        })
+        .await?
+    }
+
+    /// One batch of the pass that moves replies to their cleaned digest
+    /// (`Tx::reseal_replies`), in the three steps of [`Self::release_held_later`] and
+    /// with the same rule for a batch that comes back `changed`.
+    pub(crate) async fn reseal_replies_later(
+        &self,
+        session_ref: &str,
+        codec: &'static dyn entry_codec::EntryCodec,
+        after: Option<(String, u64)>,
+        limit: usize,
+    ) -> Result<entries::Released, Error> {
+        let batch = self.snapshot(session_ref, |tx| tx.pick_replies(after, limit))?;
+        let store = self.clone();
+        let session_ref = session_ref.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let batch = batch.read(false)?;
+            store.write(&session_ref, |tx| tx.reseal_replies(codec, batch))
+        })
+        .await?
+    }
+
+    /// One batch of the pass that drops the arguments call records still hold
+    /// (`Tx::release_call_args`), in the three steps of [`Self::release_held_later`] and
+    /// with the same rule for a batch that comes back `changed`.
+    pub(crate) async fn release_call_args_later(
+        &self,
+        session_ref: &str,
+        codec: &'static dyn entry_codec::EntryCodec,
+        after: Option<(String, u64)>,
+        limit: usize,
+    ) -> Result<entries::Released, Error> {
+        let batch = self.snapshot(session_ref, |tx| tx.pick_call_args(after, limit))?;
+        let store = self.clone();
+        let session_ref = session_ref.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let batch = batch.read()?;
+            store.write(&session_ref, |tx| tx.release_call_args(codec, batch))
+        })
+        .await?
+    }
+
     /// Whether the store's single writer becomes free within `wait`. The check runs on a
     /// blocking thread because the writer is a synchronous mutex; a check that outlives
     /// `wait` finishes later on that thread, taking and releasing the writer without

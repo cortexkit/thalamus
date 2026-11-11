@@ -73,12 +73,14 @@ pub(super) fn enable(db: &SqliteStore) -> Result<(), Error> {
 }
 
 impl Store {
+    #[track_caller]
     pub(crate) fn publish_billing(
         &self,
         billing: &super::super::billing::Billing,
         done: Option<&str>,
         clock: &dyn Fn() -> u64,
     ) -> Result<Option<u64>, Error> {
+        let _timing = super::WriterTiming::new("");
         // Serialize the file writer with the same fenced writer used by sessions.
         // A superseded module cannot replace a newer module's declaration.
         Ok(self.db.with_conn_fenced(|tx| {
@@ -101,13 +103,16 @@ impl Store {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             // Fork children are declared from their own records (`runner::fork`).
             let forks = super::forks::billing_forks(tx)?;
+            let copies = super::scenario_copies::all(tx)?;
             billing
-                .publish(sessions, forks, done, clock)
+                .publish(sessions, forks, copies, done, clock)
                 .map_err(rusqlite::Error::ToSqlConversionFailure)
         })?)
     }
 
+    #[track_caller]
     pub fn erase_shim(&self, native: Option<&str>) -> Result<(), Error> {
+        let _timing = super::WriterTiming::new(native.unwrap_or_default());
         if let Some(native) = native {
             self.db.with_conn_fenced(|tx| {
                 tx.execute(

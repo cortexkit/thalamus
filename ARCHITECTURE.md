@@ -149,16 +149,29 @@ A Pi head runs the same runner with a different host:
   (`get_state`), stops a turn (`clear_queue`, then `abort`), and sets a run's model
   (`set_model`, `set_thinking_level`). A Pi this instance started whose attach doesn't
   arrive within 30 s is stopped through its holder (stdin closed first) and started again;
-  a refused attach is logged and never stops a Pi. An attach names the Pi's launch token,
-  checked by its hash, which the holder's record keeps; before the module has adopted the
-  holder it is answered `503 recovering`.
-- **Model request.** The extension's `context` hook sends Pi's new session entries,
-  then asks for the request's plan (`POST /pi/step`), renders the messages from Pi's
-  own journal with it, and returns them to Pi.
-- **Tools and storage.** Plan tools run in the module (`/pi/tools/execute`). Pi is the
-  only writer of its session journal; the module indexes its entries and reads bodies
-  back from the file, read-only. When Pi reports a message before its journal holds it,
-  the module keeps that body only until Pi has written the same message.
+  a refused attach is logged and never makes the module stop a Pi. An attach names the
+  Pi's launch token, checked by its hash, which the holder's record keeps; before the
+  module has adopted the holder it is answered `503 recovering`. The extension attaches in
+  the background, each attempt bounded at 25 s, and waits out an outage on its holder's
+  link for up to 5 minutes; an attach that fails for good (refused, or still unanswered
+  then) shuts its Pi down, since the module may have bound it.
+- **Model request.** The extension's `context` hook asks for the request's plan
+  (`POST /pi/step`), renders the messages from Pi's own entries with it, and returns
+  them to Pi. The module reads the session's journal before it answers, so the plan
+  covers everything Pi wrote before the request.
+- **History.** Pi is the only writer of its session journal, and writes each entry
+  there as it appends it. The module reads the journal itself, read-only, as it follows
+  OpenCode's store: before each model request, when the extension says a turn ended
+  (`POST /pi/wrote`, which names no entry), when Pi's run state changes, and at attach.
+  Each read takes the entries after the newest one taken before, in bounded store
+  writes, so its cost follows what is new. When the journal changes an entry the
+  module already holds (Pi's `context_edit`, written to hide a reply whose stream
+  failed, say) or its active path moves to another branch, the stored history is cut
+  back in place to the last entry both agree on and the journal's entries after it are
+  stored again. A journal that shares no entry with the stored history is refused,
+  never used to replace it. The extension sends no entry.
+- **Tools and bodies.** Plan tools run in the module (`/pi/tools/execute`). The module
+  keeps each entry's id, number and digest, and reads its body back from the journal.
 
 ## A Claude Code session
 

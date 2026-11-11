@@ -231,6 +231,32 @@ impl Journal {
         }
     }
 
+    /// The ids of the newest entries on the active path, newest first: at least `limit`
+    /// of them when the path is that long, and whether they reach the path's first entry.
+    /// A journal that doesn't exist yet has none. A reader that lost its place on the path
+    /// (the path moved to another branch) asks for these to find the newest entry it
+    /// still knows, at the cost of the entries it looks through, not the journal.
+    pub fn newest_ids(&mut self, limit: usize) -> Result<(Vec<String>, bool), Error> {
+        let mut file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Vec::new(), true))
+            }
+            Err(error) => return Err(error.into()),
+        };
+        self.cache.clear();
+        self.refresh(&mut file)?;
+        self.walk(&mut file, &|index| index.order.len() >= limit)?;
+        let ids = self
+            .index
+            .order
+            .iter()
+            .rev()
+            .map(|(_, id)| id.to_string())
+            .collect();
+        Ok((ids, self.index.frontier.is_none()))
+    }
+
     fn read_after(
         &mut self,
         after: Option<&str>,

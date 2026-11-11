@@ -1378,7 +1378,7 @@ async fn real_opencode2_session_renders_its_compaction_view() {
     };
     let before = blocks_digest().await;
     assert_ne!(before.0, "uncleaned", "a read served the uncleaned record");
-    rig.runner.reseal_replies(&reference, &session);
+    rig.runner.reseal_replies(&reference, &session).await;
     assert_eq!(digest_of(), cleaned, "the reseal pass moved the reply");
     assert_eq!(
         blocks_digest().await,
@@ -2000,6 +2000,186 @@ fn highest_tag(entry: &Value) -> u64 {
         .filter_map(|part| part["tag"].as_u64())
         .max()
         .unwrap_or_else(|| panic!("no numbered part: {entry}"))
+}
+
+/// Native scenario forks preserve frozen numbering and exclude copied usage before
+/// the operator receives their ids; adopting and sending to one leaves its siblings alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_scenario_copies_keep_numbering_and_isolate_turns() {
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_with("real-opencode2-scenario-copies", Some(mc)).await;
+    rig.runner.enable_billing(&rig.root, None).unwrap();
+    let original = rig.binding("ses_scenario_original");
+    let mut managed = plan(&["prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider":"magic-context", "preset":"head"});
+    for (send_id, prompt) in [
+        ("frozen-1", "TOOL_TURN then reply."),
+        ("frozen-2", "Another frozen turn."),
+    ] {
+        let status = rig
+            .turn(
+                &original,
+                json!({"send_id": send_id, "prompt": prompt,
+            "model": model(), "plan": managed}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{status}");
+    }
+    let native = rig
+        .runner
+        .session(&original.session_ref().unwrap())
+        .unwrap()
+        .unwrap()
+        .host
+        .unwrap()
+        .native_id
+        .0;
+    let rows = |id: &str| {
+        server_api(
+            &rig,
+            "GET",
+            &format!("/api/session/{id}/message?order=asc&limit=100"),
+            None,
+        )["data"]
+            .clone()
+    };
+    let frozen = rows(&native);
+    assert!(
+        frozen.as_array().unwrap().iter().any(|row| row["content"]
+            .as_array()
+            .is_some_and(|content| content.iter().any(|part| part["type"] == "tool"))),
+        "no tool call: {frozen}"
+    );
+    let roots = || -> Value {
+        serde_json::from_slice(
+            &std::fs::read(rig.root.join("opencode-sessions/roots.json")).unwrap(),
+        )
+        .unwrap()
+    };
+    let item = |id: &str| -> Value {
+        roots()["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|root| root["sessions"].as_array().into_iter().flatten())
+            .find(|item| item["session"] == id)
+            .unwrap_or_else(|| panic!("no billing item for {id}"))
+            .clone()
+    };
+    let mut copies = Vec::new();
+    let mut boundaries = Vec::new();
+    for _ in 0..2 {
+        let body = json!({"method":"scenario.copy", "params":{"session": native}}).to_string();
+        let reply = crate::scenario_copy::serve(
+            Some(&rig.runner),
+            Some(&subc_protocol::Principal::Direct),
+            false,
+            body.as_bytes(),
+        )
+        .await
+        .unwrap();
+        let id = reply["session_id"].as_str().unwrap().to_owned();
+        assert_ne!(id, native);
+        assert!(!copies.contains(&id));
+        let database = rig.root.join("opencode2-server/data/opencode/opencode.db");
+        let (count, through) = crate::scenario_copy::copied_rows(&database, &id).unwrap();
+        assert_eq!(reply["messages"], json!(count));
+        assert_eq!(count as usize, frozen.as_array().unwrap().len());
+        let published = item(&id);
+        assert_eq!(
+            published["imported_through_seq"],
+            json!(through),
+            "reply preceded billing: {published}"
+        );
+        assert_eq!(published["owner_principal"], crate::MODULE_ID);
+        boundaries.push(through);
+        copies.push(id);
+    }
+    rig.runner.publish_billing(None).unwrap();
+    let signature = |rows: &Value| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|row| json!([row["type"], row["text"], row["content"]]))
+            .collect::<Vec<_>>()
+    };
+    let mut bindings = Vec::new();
+    let mut numbered = Vec::new();
+    for (index, id) in copies.iter().enumerate() {
+        assert_eq!(signature(&rows(id)), signature(&frozen));
+        assert_eq!(item(id)["imported_through_seq"], json!(boundaries[index]));
+        let binding = rig.binding(id);
+        let started = rig
+            .call(
+                &binding,
+                "harness.host_start",
+                json!({"send_id":"copy-start", "plan":managed, "model":model()}),
+            )
+            .await;
+        assert_eq!(started["started"], true, "{started}");
+        rig.call(
+            &binding,
+            "session.adopt",
+            json!({"send_id":"copy-adopt", "plan":managed}),
+        )
+        .await;
+        assert_eq!(item(id)["owner_principal"], "prefrontal-core");
+        assert_eq!(item(id)["imported_through_seq"], json!(boundaries[index]));
+        let mut provider = binding.clone();
+        provider.principal = Some(subc_protocol::Principal::Reserved {
+            module_id: "magic-context".into(),
+        });
+        provider.role_versions = Some(std::collections::BTreeMap::from([(
+            "compaction-runner".into(),
+            "v1".into(),
+        )]));
+        let mut after = 0;
+        let mut parts = Vec::new();
+        loop {
+            let page = rig.call(&provider, "session.entries", json!({"select":{"by":"after", "after_ordinal":after,"limit":2}, "detail":"full"})).await;
+            let entries = page["entries"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{page}"));
+            if entries.is_empty() {
+                break;
+            }
+            for entry in entries {
+                after = entry["ordinal"].as_u64().unwrap();
+                for part in entry["parts"].as_array().into_iter().flatten() {
+                    if part["tag"].is_number() {
+                        parts.push(json!([part["tag"], part["kind"], part["text"]]));
+                    }
+                }
+            }
+        }
+        assert!(!parts.is_empty(), "no numbered history");
+        numbered.push(parts);
+        bindings.push(binding);
+    }
+    assert_eq!(numbered[0], numbered[1]);
+    let untouched = rows(&copies[1]);
+    let status = rig
+        .turn(
+            &bindings[0],
+            json!({"send_id":"copy-next", "prompt":"Only this copy advances."}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(rows(&native), frozen, "the source changed");
+    assert_eq!(rows(&copies[1]), untouched, "the sibling changed");
+    let (count, through) = crate::scenario_copy::copied_rows(
+        &rig.root.join("opencode2-server/data/opencode/opencode.db"),
+        &copies[0],
+    )
+    .unwrap();
+    assert!(count as usize > frozen.as_array().unwrap().len());
+    assert!(through > boundaries[0]);
+    assert_eq!(
+        item(&copies[0])["imported_through_seq"],
+        json!(boundaries[0])
+    );
+    rig.running.shutdown().await;
 }
 
 /// The answer `provider`'s read `params` gets: from one read of its session's window
@@ -4262,6 +4442,7 @@ async fn real_opencode2_a_completion_after_a_restart_wakes_an_idle_session() {
 async fn real_opencode2_a_two_step_turn_publishes_a_step_hint_per_step() {
     use crate::session_events::STEP_FINISHED;
     let rig = Rig::start("real-opencode2-step-hints").await;
+    rig.runner.set_step_message_id(true);
     let publisher = crate::session_events::Publisher::open(
         rig.store.clone(),
         &crate::health::Health::default(),
@@ -4323,7 +4504,21 @@ async fn real_opencode2_a_two_step_turn_publishes_a_step_hint_per_step() {
             .unwrap()
         })
         .collect();
+    let read = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50}),
+        )
+        .await;
     for hint in &hints {
+        let reply = read["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["mid"] == hint.step_id)
+            .unwrap();
+        assert_eq!(hint.message_id.as_deref(), reply["mid"].as_str());
         assert_eq!(hint.run_id, run_id.as_str().unwrap(), "{hint:?}");
         assert_eq!(hint.session_ref, binding.session_ref().unwrap(), "{hint:?}");
         assert_eq!(hint.harness, "opencode2", "{hint:?}");
@@ -11697,7 +11892,6 @@ async fn store_contention_never_ends_a_running_turn() {
         messages: vec![],
         steps: vec![],
         refusal: None,
-        resync: None,
     };
     let (refused, _) = with_store_wait_for_test(
         std::time::Duration::from_millis(25),

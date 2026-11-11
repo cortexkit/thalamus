@@ -434,6 +434,16 @@ async fn a_refused_move_changes_nothing() {
         },
         "display rules",
     );
+    // Scenario copies must retain their billing boundary on this shared server.
+    refused(
+        &|stores| {
+            Connection::open(&stores.from).unwrap().execute(
+                "INSERT INTO harness_runner_scenario_copy(native,session_ref,imported_through_seq,copied_at_ms,caller_principal) VALUES ('ses_copy',?1,47,1,?2)",
+                rusqlite::params![stores.from_ref, serde_json::to_string(&subc_protocol::Principal::Direct).unwrap()],
+            ).unwrap();
+        },
+        "a scenario copy whose billing boundary belongs to this shared OpenCode 2 server",
+    );
     // A table the command doesn't know, holding a row for the session.
     refused(
         &|stores| {

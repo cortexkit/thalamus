@@ -402,6 +402,8 @@ fn ids_from_the_settled_counts_are_the_whole_historys_on_generated_paths() {
                     tail: messages.clone(),
                     line: round as u64,
                     segment: journal.boundaries.len(),
+                    started_at_ms: None,
+                    model: String::new(),
                 });
                 if let Some(reply) = reply {
                     journal.replies.insert(request.clone(), reply);

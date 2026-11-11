@@ -135,6 +135,71 @@ fn entries_are_the_newest_request_with_its_answer_once_asked() {
 }
 
 #[test]
+fn an_unreferenced_main_thread_api_error_ends_only_the_latest_unanswered_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = json!({"role": "user", "content": [{"type": "text", "text": "first"}]});
+    let second = json!({"role": "user", "content": [{"type": "text", "text": "second"}]});
+    let prefix = [
+        blob(&first),
+        request("r1", None, 0, &[&first]),
+        blob(&second),
+        request("r2", Some("r1"), 1, &[&second]),
+    ]
+    .join("\n")
+        + "\n";
+    // The shape emitted by Claude Code 2.1.318 for an HTTP 500: no requestRef,
+    // a synthetic message id and zero placeholders rather than provider usage.
+    let error = json!({"type": "assistant", "isSidechain": false, "isApiErrorMessage": true,
+        "apiErrorStatus": 500, "error": "server_error", "failedResponseHadNoToolCall": true,
+        "timestamp": "2026-01-01T00:00:01.000Z", "uuid": "error-row",
+        "message": {"id": "synthetic-error-id", "role": "assistant", "model": "<synthetic>",
+            "content": [{"type": "text", "text": "API Error: 500 stand-in api_error"}],
+            "stop_reason": "stop_sequence", "usage": {"input_tokens": 0, "output_tokens": 0}}});
+    let journal = whole(&dir, &format!("{prefix}{error}\n"));
+    assert!(journal.latest_answered());
+    assert!(!journal.replies.contains_key("r1"));
+    let entries = journal.entries(true).unwrap();
+    assert_eq!(entries.len(), 3);
+    let error_body = json!({"role": "assistant", "content": [{"type": "text", "text": "API Error: 500 stand-in api_error"}]});
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.body_hash.clone())
+            .collect::<Vec<_>>(),
+        [&first, &second, &error_body].map(message_hash)
+    );
+    let last = entries.last().unwrap();
+    let response = journal.response(&last.mid).unwrap().unwrap();
+    assert_eq!(
+        response.facts.row_kind,
+        Some(crate::bridge::shim_v4::RowKind::ApiError)
+    );
+    assert_eq!(response.step_facts(&last.mid).input_tokens, None);
+    assert_eq!(journal.bodies(&[&last.mid]).unwrap()[&last.mid], error_body);
+
+    let mut sidechain = error.clone();
+    sidechain["isSidechain"] = json!(true);
+    let mut synthetic = error.clone();
+    synthetic["isApiErrorMessage"] = json!(false);
+    for row in [sidechain, synthetic] {
+        let journal = whole(&dir, &format!("{prefix}{row}\n"));
+        assert!(!journal.latest_answered());
+        assert_eq!(journal.entries(true).unwrap().len(), 2);
+    }
+    let journal = whole(&dir, &format!("{error}\n"));
+    assert!(
+        journal.entries(true).unwrap().is_empty(),
+        "no request to own the error"
+    );
+    let boundary = json!({"type": "system", "subtype": "compact_boundary", "uuid": "boundary"});
+    let journal = whole(&dir, &format!("{prefix}{boundary}\n{error}\n"));
+    assert!(
+        !journal.replies.contains_key("r2"),
+        "no request after the boundary"
+    );
+}
+
+#[test]
 fn bodies_are_served_as_the_wire_sends_a_message_it_does_not_mark() {
     let dir = tempfile::tempdir().unwrap();
     let journal = whole(&dir, SESSION);
@@ -873,4 +938,41 @@ fn a_calls_holders_and_its_stored_result_are_read_from_the_file() {
             ("msg_a".to_owned(), "toolu_ok".to_owned())
         ]
     );
+}
+
+#[test]
+fn response_ids_come_from_the_transcript_without_entering_the_served_body() {
+    let user = json!({"role":"user", "content":[{"type":"text", "text":"question"}]});
+    for (request_id, message_id) in [
+        (Some("req_native"), Some("msg_native")),
+        (None, Some("msg_native")),
+        (None, None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut answer = json!({"type":"assistant", "timestamp":"2026-01-01T00:00:02Z", "requestRef":"r1",
+            "message":{"role":"assistant", "model":"claude-haiku-5-5", "content":[{"type":"text", "text":"answer"}],
+                "stop_reason":"end_turn", "usage":{"input_tokens":11,"output_tokens":7}}});
+        if let Some(id) = request_id {
+            answer["requestId"] = json!(id);
+        }
+        if let Some(id) = message_id {
+            answer["message"]["id"] = json!(id);
+        }
+        let text = format!(
+            "{}\n{}\n{answer}\n",
+            blob(&user),
+            request("r1", None, 0, &[&user])
+        );
+        let journal = whole(&dir, &text);
+        let entries = journal.entries(true).unwrap();
+        let mid = &entries.last().unwrap().mid;
+        let response = journal.response(mid).unwrap().unwrap();
+        let facts = response.step_facts(mid);
+        assert_eq!(facts.host_request_id.as_deref(), request_id);
+        assert_eq!(facts.host_message_id.as_deref(), message_id);
+        assert_eq!(
+            journal.bodies(&[mid.as_str()]).unwrap()[mid],
+            json!({"role":"assistant", "content":[{"type":"text", "text":"answer"}]})
+        );
+    }
 }

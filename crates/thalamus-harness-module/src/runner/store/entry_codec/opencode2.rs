@@ -63,7 +63,6 @@ impl EntryCodec for OpenCode2 {
         >(delivery.clone())
         .ok()
         .and_then(|delivered| serde_json::to_string(&delivered).ok());
-        let settled = !assistant || completed;
         DecodedEntry {
             codec: &OpenCode2,
             value,
@@ -95,6 +94,8 @@ impl EntryCodec for OpenCode2 {
                     .collect(),
             ),
             run_facts: EntryFacts {
+                host_request_id: None,
+                host_message_id: None,
                 assistant,
                 errored: error,
                 finish: finish.map(str::to_owned),
@@ -107,6 +108,7 @@ impl EntryCodec for OpenCode2 {
                 model: value["model"]["id"].as_str().unwrap_or_default().to_owned(),
                 variant: value["model"]["variant"].as_str().map(str::to_owned),
                 usage: crate::runner::usage::step(value),
+                step_timing: None,
             },
             created: created.unwrap_or(0),
             finished_at: if assistant {
@@ -115,7 +117,6 @@ impl EntryCodec for OpenCode2 {
                 created
             },
             native: delivery["mode"] != "tool_result",
-            settled,
             // OpenCode writes a model or folder switch as its own row the model sees as a
             // user turn; nobody took a turn with it.
             turn: !matches!(

@@ -115,9 +115,9 @@ pub struct Login {
 pub struct LoginOutcome {
     pub provider: String,
     pub method: String,
+    pub plugin: Option<String>,
     pub signed_in: bool,
     pub reason: Option<&'static str>,
-    pub checked_at: u64,
     pub exit_status: Option<i32>,
 }
 
@@ -286,7 +286,7 @@ pub struct HostHandle {
     endpoint: ServerEndpoint,
     version: String,
     process: Option<OwnedProcess>,
-    login_outcomes: Vec<LoginOutcome>,
+    login_outcomes: std::sync::Arc<[LoginOutcome]>,
 }
 
 /// A server paused by [`HostHandle::pause`]; it runs again when this drops.
@@ -314,8 +314,8 @@ struct OwnedProcess {
 }
 
 impl HostHandle {
-    pub fn login_outcomes(&self) -> &[LoginOutcome] {
-        &self.login_outcomes
+    pub fn login_outcomes(&self) -> std::sync::Arc<[LoginOutcome]> {
+        self.login_outcomes.clone()
     }
     pub fn endpoint(&self) -> &ServerEndpoint {
         &self.endpoint
@@ -900,7 +900,6 @@ where
 /// `[provider, method]` pairs, so a login added to the configuration later still runs
 /// when the host resumes, and one that ran is not run again.
 const LOGINS_DONE: &str = "logins-done.json";
-const LOGIN_TIMES: &str = "logins-done.times.json";
 
 /// Run the `config.logins` that haven't succeeded in this host's folder yet, with
 /// OpenCode's `auth login` under the host's private roots. The command loads only the
@@ -925,47 +924,19 @@ fn login(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error.into()),
     };
-    let times_file = state_dir.join(LOGIN_TIMES);
-    // Display timestamps must never stop the shared server from starting. The done
-    // record, not this optional sidecar, decides whether a login must run.
-    let read_times = fs::read(&times_file).and_then(|bytes| {
-        serde_json::from_slice(&bytes).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
-    });
-    let mut times: std::collections::BTreeMap<String, u64> = match read_times {
-        Ok(times) => times,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Default::default(),
-        Err(error) => {
-            tracing::warn!(target: "opencode-host", file = LOGIN_TIMES, error_kind = ?error.kind(),
-                "login timestamps could not be read; using the done record's modification time");
-            Default::default()
-        }
-    };
-    // Old builds recorded no times. The successful record existed by its modification
-    // time, so reporting working since that time claims nothing earlier.
-    let legacy_time = fs::metadata(&done_file)
-        .and_then(|metadata| metadata.modified())
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_millis() as u64);
     for each in &config.logins {
         if done
             .iter()
             .any(|(provider, method)| provider == &each.provider && method == &each.method)
         {
-            if let Some(checked_at) = times
-                .get(&format!("{}/{}", each.provider, each.method))
-                .copied()
-                .or(legacy_time)
-            {
-                outcomes.push(LoginOutcome {
-                    provider: each.provider.clone(),
-                    method: each.method.clone(),
-                    signed_in: true,
-                    reason: None,
-                    checked_at,
-                    exit_status: None,
-                });
-            }
+            outcomes.push(LoginOutcome {
+                provider: each.provider.clone(),
+                method: each.method.clone(),
+                plugin: each.plugin.clone(),
+                signed_in: true,
+                reason: None,
+                exit_status: None,
+            });
         }
     }
     let pending: Vec<&Login> = config
@@ -1043,25 +1014,24 @@ fn login(
         };
         let said = login_output(&output_file);
         let _ = fs::remove_file(&output_file);
-        let checked_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
         outcomes.push(LoginOutcome {
             provider: each.provider.clone(),
             method: each.method.clone(),
+            plugin: each.plugin.clone(),
             signed_in: status.is_some_and(|status| status.success()),
             reason: match status {
                 Some(status) if status.success() => None,
                 Some(_) => Some("login_exited"),
                 None => Some("login_timed_out"),
             },
-            checked_at,
             exit_status: status.and_then(|status| status.code()),
         });
         match status {
             Some(status) if status.success() => {}
             Some(status) => {
+                tracing::warn!(target: "opencode-host", plugin = ?each.plugin,
+                    provider = %each.provider, method = %each.method, %status, output = %said,
+                    "auth plugin failed to sign in on the OpenCode 2 server");
                 failed.push(format!(
                     "login for {} with {} failed: {status}: {said}",
                     each.provider, each.method
@@ -1069,6 +1039,9 @@ fn login(
                 continue;
             }
             None => {
+                tracing::warn!(target: "opencode-host", plugin = ?each.plugin,
+                    provider = %each.provider, method = %each.method, output = %said,
+                    "auth plugin sign-in timed out on the OpenCode 2 server");
                 failed.push(format!(
                     "login for {} with {} did not finish: {said}",
                     each.provider, each.method
@@ -1084,21 +1057,6 @@ fn login(
         file.sync_all()?;
         drop(file);
         fs::rename(&staged, &done_file)?;
-        times.insert(format!("{}/{}", each.provider, each.method), checked_at);
-        let staged = state_dir.join(format!("{LOGIN_TIMES}.new"));
-        let _ = fs::remove_file(&staged);
-        let written = (|| -> io::Result<()> {
-            let mut file = private_file(&staged)?;
-            serde_json::to_writer(&mut file, &times).map_err(io::Error::from)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&staged, &times_file)
-        })();
-        if let Err(error) = written {
-            tracing::warn!(target: "opencode-host", file = LOGIN_TIMES, error_kind = ?error.kind(),
-                "login timestamps could not be written; keeping the in-memory outcome");
-            let _ = fs::remove_file(&staged);
-        }
     }
     fs::remove_file(&login_config)?;
     Ok(failed)
@@ -1107,34 +1065,20 @@ fn login(
 /// Successful logins from an earlier start, without running a login command. An adopted
 /// server already used these credentials; unsuccessful attempts are deliberately not cached.
 pub fn recorded_login_outcomes(state_dir: &Path) -> Vec<LoginOutcome> {
-    let done_file = state_dir.join(LOGINS_DONE);
-    let done: Vec<(String, String)> = fs::read(&done_file)
+    let done: Vec<(String, String)> = fs::read(state_dir.join(LOGINS_DONE))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
-    let times: std::collections::BTreeMap<String, u64> = fs::read(state_dir.join(LOGIN_TIMES))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
-    let legacy_time = fs::metadata(done_file)
-        .and_then(|metadata| metadata.modified())
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_millis() as u64);
+    // The done record names each login by its provider and method only, so the plugin
+    // that signed in isn't known here; every login it lists succeeded.
     done.into_iter()
-        .filter_map(|(provider, method)| {
-            let checked_at = times
-                .get(&format!("{provider}/{method}"))
-                .copied()
-                .or(legacy_time)?;
-            Some(LoginOutcome {
-                provider,
-                method,
-                signed_in: true,
-                reason: None,
-                checked_at,
-                exit_status: None,
-            })
+        .map(|(provider, method)| LoginOutcome {
+            provider,
+            method,
+            plugin: None,
+            signed_in: true,
+            reason: None,
+            exit_status: None,
         })
         .collect()
 }
@@ -1808,10 +1752,7 @@ fn prepare_spawn_mode(
         // a resume for any login added since that hasn't run in this folder yet.
         let mut login_outcomes = Vec::new();
         if !config.logins.is_empty() {
-            for failure in login(&executable, &state_dir, &config, &mut login_outcomes)? {
-                tracing::warn!(target: "opencode-host", %failure,
-                    "a provider login failed; that provider is unusable until a later start's login succeeds");
-            }
+            login(&executable, &state_dir, &config, &mut login_outcomes)?;
         }
         let inherited_fds: Vec<_> = token_fd.iter().map(AsRawFd::as_raw_fd).collect();
         let spawned = identity::OwnedChild::spawn_watched_with(
@@ -1870,7 +1811,7 @@ fn prepare_spawn_mode(
                 password,
             },
             version,
-            login_outcomes,
+            login_outcomes: login_outcomes.into(),
             process: Some(OwnedProcess {
                 child,
                 record,

@@ -11,6 +11,89 @@ use serde_json::{json, Value};
 /// events kept, say).
 const STEP_START_SCAN: i64 = 10_000;
 
+// The unary `+` in `=+e.mid` strips the column's TEXT affinity. Without it SQLite applies
+// that affinity to the `json_extract` side, and can then use the
+// `(session_ref, json_extract(...))` index on `session_ref` only, which scans every
+// landing of the session.
+pub(crate) const WINDOW_LANDINGS: &str = "SELECT s.record FROM harness_runner_entry e CROSS JOIN harness_runner_send s INDEXED BY harness_runner_landing_mid WHERE e.session_ref=?1 AND e.lineage=?2 AND e.origin='host' AND s.session_ref=e.session_ref AND json_extract(s.record,'$.ordered.tool_result.mid')=+e.mid AND json_extract(s.record,'$.ordered.tool_result') IS NOT NULL ORDER BY s.seq";
+
+type CallArgsRow = (
+    String,
+    u64,
+    String,
+    u32,
+    String,
+    Option<(String, super::entries::Entry)>,
+);
+
+/// Call records picked by `Tx::pick_call_args`, with each one's message entry and the
+/// reader needed to check it, detached from the snapshot that picked them. Host I/O must
+/// finish before a writer is taken to apply the batch.
+pub(crate) struct CallArgsBatch {
+    rows: Vec<CallArgsRow>,
+    next: Option<(String, u64)>,
+    reader: std::sync::Arc<dyn super::harness_content::HarnessContent>,
+    cleans: bool,
+    found: std::collections::HashMap<String, Value>,
+}
+
+impl CallArgsBatch {
+    /// Collect each picked call's message: the body the runner holds, or the harness's
+    /// copy when its served form still has the entry's digest. The caller runs this after
+    /// dropping the read snapshot.
+    pub(crate) fn read(mut self) -> rusqlite::Result<Self> {
+        let mids: std::collections::BTreeSet<_> = self
+            .rows
+            .iter()
+            .filter_map(|row| {
+                row.5
+                    .as_ref()
+                    .filter(|(_, entry)| entry.raw.is_empty())
+                    .map(|(_, entry)| entry.mid.as_str())
+            })
+            .collect();
+        let live = if mids.is_empty() {
+            Default::default()
+        } else {
+            #[cfg(test)]
+            super::count_held_body_read();
+            self.reader
+                .messages(&mids.into_iter().collect::<Vec<_>>())
+                .map_err(|error| {
+                    super::entries::refusal(super::entries::EntryError::ContentUnreadable(error))
+                })?
+        };
+        for (_, _, mid, _, _, entry) in &self.rows {
+            let Some((_, entry)) = entry else { continue };
+            let body =
+                if entry.raw.is_empty() {
+                    match live.get(mid) {
+                        Some(body) => super::harness_content::served_if_unchanged(
+                            self.reader.profile(),
+                            self.cleans,
+                            body,
+                            &entry.entry_digest,
+                        )
+                        .map_err(|error| {
+                            super::entries::refusal(super::entries::EntryError::ContentUnreadable(
+                                error,
+                            ))
+                        })?,
+                        None => None,
+                    }
+                } else {
+                    Some(serde_json::from_str(&entry.raw).map_err(|error| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                    })?)
+                };
+            if let Some(body) = body {
+                self.found.insert(mid.clone(), body);
+            }
+        }
+        Ok(self)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
     Send = 0,
@@ -355,10 +438,6 @@ impl Tx<'_> {
         Ok(())
     }
 
-    pub(crate) fn live_source_mids(&self) -> rusqlite::Result<Vec<String>> {
-        self.tx.prepare("SELECT DISTINCT native_mid FROM harness_runner_live_call WHERE session_ref=?1 ORDER BY native_mid")?.query_map([self.session_ref], |row|row.get(0))?.collect()
-    }
-
     /// Whether any source is still in flight for a run boundary: a live tool call.
     pub(crate) fn sources_in_flight(&self) -> rusqlite::Result<bool> {
         self.tx.query_row(
@@ -370,22 +449,6 @@ impl Tx<'_> {
 
     pub(crate) fn source_retired(&self, mid: &str) -> rusqlite::Result<bool> {
         self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_retired_source WHERE session_ref=?1 AND mid=?2)",params![self.session_ref,mid],|row|row.get(0))
-    }
-
-    pub(crate) fn retire_sources(&self, mids: &[String]) -> rusqlite::Result<()> {
-        if mids.is_empty() {
-            return Ok(());
-        }
-        for mid in mids {
-            self.clear_live_message(mid)?;
-            // Native IDs are never reused. Keep only an ID fence so a delayed
-            // plugin update cannot recreate a source that cleanup removed.
-            self.tx.execute(
-                "INSERT OR IGNORE INTO harness_runner_retired_source VALUES (?1,?2)",
-                params![self.session_ref, mid],
-            )?;
-        }
-        Ok(())
     }
 
     pub(crate) fn live_tool_ids(&self, run: &str) -> rusqlite::Result<Vec<(String, String)>> {
@@ -485,16 +548,13 @@ impl Tx<'_> {
             .collect()
     }
 
-    /// One page of call records that still hold their arguments, in (run, slot) order.
-    /// A record whose numbered message the harness holds, digest-checked, with the
-    /// same arguments at the call's position drops them; the rest keep them. Records
-    /// written before calls stopped keeping arguments are released this way.
-    pub(crate) fn release_call_args(
+    /// Pick one page of call records that still hold their arguments, in (run, slot)
+    /// order, for [`Self::release_call_args`].
+    pub(crate) fn pick_call_args(
         &self,
-        codec: &dyn super::entry_codec::EntryCodec,
         after: Option<(String, u64)>,
         limit: usize,
-    ) -> rusqlite::Result<super::entries::Released> {
+    ) -> rusqlite::Result<CallArgsBatch> {
         let (run, slot) = after.unwrap_or_default();
         let rows: Vec<(String, u64, String, u32, String)> = self
             .tx
@@ -517,7 +577,7 @@ impl Tx<'_> {
         let next = (rows.len() == limit)
             .then(|| rows.last().map(|row| (row.0.clone(), row.1)))
             .flatten();
-        let (mut released, mut kept) = (0, 0);
+        let mut picked = Vec::new();
         for (run_id, slot, mid, position, raw) in rows {
             let lineage: Option<String> = self
                 .tx
@@ -527,16 +587,55 @@ impl Tx<'_> {
                     |row| row.get(0),
                 )
                 .optional()?;
-            let held = match lineage {
-                Some(lineage) => self
-                    .call_messages(&lineage, &[mid.as_str()])?
-                    .remove(&mid)
-                    .flatten(),
+            let entry = match lineage {
+                Some(lineage) => self.tx.query_row(
+                    &format!("SELECT {} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3", super::entries::COLUMNS),
+                    params![self.session_ref, lineage, mid], super::entries::extract)
+                    .optional()?.map(|entry| (lineage, entry)),
                 None => None,
             };
+            picked.push((run_id, slot, mid, position, raw, entry));
+        }
+        Ok(CallArgsBatch {
+            rows: picked,
+            next,
+            reader: self.content_reader()?,
+            cleans: self.cleans_replies()?,
+            found: Default::default(),
+        })
+    }
+
+    /// Drop the arguments of each picked call whose record and entry are unchanged since
+    /// the pick and whose numbered message, digest-checked, has the same arguments at the
+    /// call's position; the rest keep them. Records written before calls stopped keeping
+    /// arguments are released this way. A row that changed since the pick is skipped and
+    /// sets `changed`.
+    pub(crate) fn release_call_args(
+        &self,
+        codec: &dyn super::entry_codec::EntryCodec,
+        batch: CallArgsBatch,
+    ) -> rusqlite::Result<super::entries::Released> {
+        let CallArgsBatch {
+            rows, next, found, ..
+        } = batch;
+        let (mut released, mut kept, mut changed) = (0, 0, false);
+        for (run_id, slot, mid, position, raw, entry) in rows {
+            let same_record: bool = self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_call
+                WHERE session_ref=?1 AND run_id=?2 AND slot=?3 AND record=?4 AND native_mid=?5 AND position=?6)",
+                params![self.session_ref, run_id, slot, raw, mid, position], |r| r.get(0))?;
+            let same_entry = match &entry {
+                Some((lineage, entry)) => self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_entry
+                    WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3 AND mid=?4 AND entry_digest=?5 AND COALESCE(raw,'')=?6)",
+                    params![self.session_ref, lineage, entry.ordinal, mid, entry.entry_digest, entry.raw], |r| r.get(0))?,
+                None => true,
+            };
+            if !same_record || !same_entry {
+                changed = true;
+                continue;
+            }
             let mut record: Value = parse(&raw, Kind::Call)?;
-            let same = held
-                .as_ref()
+            let same = found
+                .get(&mid)
                 .and_then(|message| codec.tool_call_at(message, position as usize))
                 .is_some_and(|call| call.input == record["args"]);
             if !same {
@@ -555,6 +654,7 @@ impl Tx<'_> {
             next,
             released,
             kept,
+            changed,
         })
     }
 
@@ -840,7 +940,7 @@ impl Tx<'_> {
         &self,
         lineage: &str,
     ) -> rusqlite::Result<Vec<crate::runner::SendRecord>> {
-        let mut query=self.tx.prepare("SELECT s.record FROM harness_runner_entry e CROSS JOIN harness_runner_send s INDEXED BY harness_runner_landing_mid WHERE e.session_ref=?1 AND e.lineage=?2 AND e.origin='host' AND s.session_ref=e.session_ref AND json_extract(s.record,'$.ordered.tool_result.mid')=e.mid AND json_extract(s.record,'$.ordered.tool_result') IS NOT NULL ORDER BY s.seq")?;
+        let mut query = self.tx.prepare(WINDOW_LANDINGS)?;
         let records = query
             .query_map(params![self.session_ref, lineage], |row| {
                 row.get::<_, String>(0)
