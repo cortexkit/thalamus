@@ -2240,8 +2240,8 @@ impl ClaudeCodeHost {
                 (stored.len(), common)
             }
         };
-        // Claude Code rewrote a message the runner holds: after an interrupt it merges the
-        // stopped prompt with the record of the interruption into one message.
+        // Claude Code can change a kept message's bytes without changing its provider id,
+        // or merge a stopped prompt with the interruption marker. Both rewrite the suffix.
         let rewritten = common < stored && common < len;
         let held = if rewritten { common } else { stored };
         let fresh: Vec<super::journal::EntryRef> =

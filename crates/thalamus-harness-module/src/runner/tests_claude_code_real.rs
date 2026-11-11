@@ -620,6 +620,7 @@ async fn real_claude_code_stops_a_running_turn() {
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_resumes_after_a_module_restart() {
     let mut rig = Rig::start("real-claude-code-restart").await;
+    let gateway = rig.through_gateway().await;
     let binding = rig.binding("cc-restart");
     let first = rig
         .turn(
@@ -639,7 +640,20 @@ async fn real_claude_code_resumes_after_a_module_restart() {
     .iter()
     .map(|entry| entry["mid"].clone())
     .collect();
+    drop(gateway);
     rig.restart().await;
+    let _gateway = rig.through_gateway().await;
+    let reference = binding.session_ref().unwrap();
+    let before_resume = rig.runner.session(&reference).unwrap().unwrap();
+    let cuts = || {
+        super::lineage::REWRITE_STEPS
+            .lock()
+            .unwrap()
+            .get(&(reference.clone(), super::lineage::RewriteStep::Moved))
+            .copied()
+            .unwrap_or(0)
+    };
+    let cuts_before = cuts();
     let second = rig
         .turn(
             &binding,
@@ -647,6 +661,21 @@ async fn real_claude_code_resumes_after_a_module_restart() {
         )
         .await;
     assert_eq!(second["state"], "completed", "{second}");
+    let after_resume = rig.runner.session(&reference).unwrap().unwrap();
+    let cuts_during_turn = cuts() - cuts_before;
+    eprintln!(
+        "ordinary resumed turn: cuts={cuts_during_turn}, history_version={} -> {}",
+        before_resume.history_version, after_resume.history_version
+    );
+    assert_eq!(after_resume.lineage, before_resume.lineage);
+    assert_eq!(
+        after_resume.history_version - before_resume.history_version,
+        cuts_during_turn
+    );
+    assert_eq!(
+        cuts_during_turn, 0,
+        "a plain resume did not rewrite history"
+    );
     let sent = rig.requests();
     let resumed = sent.last().unwrap()["messages"].to_string();
     assert!(

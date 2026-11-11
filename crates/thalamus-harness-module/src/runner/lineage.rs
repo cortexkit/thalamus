@@ -120,15 +120,7 @@ impl Runner {
         let now = self.now();
         let outcome = self
             .store
-            .write(session_ref, |tx| {
-                let outcome = tx.truncate_line(&cut, now)?;
-                if matches!(outcome, store::truncate::CutOutcome::Cut(_)) {
-                    // The cut raised the history version and changed nothing before
-                    // `keep_end`: a history cursor anchored before it still holds.
-                    tx.note_history_rewrite(Some(cut.keep_end))?;
-                }
-                Ok(outcome)
-            })
+            .write(session_ref, |tx| tx.cut_current_line(&cut, now))
             .map_err(unreadable!())?;
         match outcome {
             store::truncate::CutOutcome::Cut(_) => {}
@@ -219,11 +211,65 @@ pub(super) struct PrefixRewrite {
     pub(super) earlier_ids: std::collections::BTreeMap<String, String>,
 }
 
+/// A prefix rewrite needs only the removed envelopes when the line can be cut. The
+/// survivor copy remains available for windows whose pruned prefix cannot be cut.
+pub(super) enum PrefixPlan {
+    Cut {
+        cut: store::truncate::LineCut,
+        removed: std::collections::BTreeMap<String, RemovedEntry>,
+        newest_kept_run: Option<String>,
+    },
+    Copy(Box<SurvivorMove>),
+}
+
+pub(super) const PREFIX_MOVED: &str = "prefix_line_moved";
+pub(super) const PREFIX_UNFIT: &str = "prefix_cut_unfit";
+
+impl PrefixPlan {
+    pub(super) fn removed(&self, mid: &str) -> Option<&RemovedEntry> {
+        match self {
+            Self::Cut { removed, .. } => removed.get(mid),
+            Self::Copy(moving) => moving.removed(mid),
+        }
+    }
+
+    pub(super) fn newest_kept_run(&self) -> Option<String> {
+        match self {
+            Self::Cut {
+                newest_kept_run, ..
+            } => newest_kept_run.clone(),
+            Self::Copy(moving) => moving.newest_kept_run(),
+        }
+    }
+
+    pub(super) fn forgets(&self, mid: &str, ordinal: u64) -> bool {
+        match self {
+            Self::Cut { cut, removed, .. } => ordinal >= cut.keep_end && removed.contains_key(mid),
+            Self::Copy(moving) => moving.forgets(mid, ordinal),
+        }
+    }
+
+    pub(super) fn write(&self, tx: &mut store::Tx<'_>, now: u64) -> rusqlite::Result<()> {
+        match self {
+            Self::Copy(moving) => moving.write(tx),
+            Self::Cut { cut, .. } => match tx.cut_current_line(cut, now)? {
+                store::truncate::CutOutcome::Cut(_) => Ok(()),
+                store::truncate::CutOutcome::Moved => {
+                    Err(rusqlite::Error::InvalidParameterName(PREFIX_MOVED.into()))
+                }
+                store::truncate::CutOutcome::Unfit(_) => {
+                    Err(rusqlite::Error::InvalidParameterName(PREFIX_UNFIT.into()))
+                }
+            },
+        }
+    }
+}
+
 /// The steps of [`Runner::replace_after_prefix`]'s one write, after each of which a test
 /// can interrupt it ([`rewrite_step`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum RewriteStep {
-    /// The session moved to a line holding only the survivors.
+    /// The prefix is kept, by a cut in place or a move to a new line.
     Moved,
     /// Steps counted under their earlier ids were marked counted under their ids now.
     Rekeyed,
@@ -369,6 +415,76 @@ impl SurvivorMove {
 }
 
 impl Runner {
+    pub(super) async fn plan_prefix_rewrite(
+        &self,
+        session_ref: &str,
+        session: &mut SessionRecord,
+        count: usize,
+        force_copy: bool,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<PrefixPlan, &'static str> {
+        let plan = self
+            .store
+            .snapshot(session_ref, |tx| {
+                let catalog = tx.entry_catalog(&session.lineage)?;
+                let keep_end = catalog
+                    .first_ordinal
+                    .saturating_add(count as u64)
+                    .min(catalog.end);
+                let reason = if keep_end == catalog.end {
+                    Some("nothing_to_cut")
+                } else {
+                    tx.line_cut_unfit(&session.lineage, keep_end)?
+                }
+                .or(force_copy.then_some("cut_became_unfit"));
+                if let Some(reason) = reason {
+                    return Ok(Err(reason));
+                }
+                let mut removed = std::collections::BTreeMap::new();
+                for ordinal in keep_end..catalog.end {
+                    let entry = tx
+                        .entry_index_at(&session.lineage, ordinal)?
+                        .ok_or(rusqlite::Error::InvalidQuery)?;
+                    removed.insert(
+                        entry.mid,
+                        RemovedEntry {
+                            run_id: entry.run_id,
+                            written_at: entry.written_at,
+                            delivered_as: entry.delivered_as,
+                        },
+                    );
+                }
+                let newest_kept_run = if keep_end > catalog.first_ordinal {
+                    tx.entry_index_at(&session.lineage, keep_end - 1)?
+                        .and_then(|entry| entry.run_id)
+                } else {
+                    None
+                };
+                Ok(Ok(PrefixPlan::Cut {
+                    cut: store::truncate::LineCut {
+                        lineage: session.lineage.clone(),
+                        end: catalog.end,
+                        keep_end,
+                    },
+                    removed,
+                    newest_kept_run,
+                }))
+            })
+            .map_err(unreadable!())?;
+        match plan {
+            Ok(plan) => Ok(plan),
+            Err(reason) => {
+                let moving = self
+                    .plan_surviving_prefix(session_ref, session.clone(), count, guard)
+                    .await?;
+                tracing::warn!(target: "runner", session = %session_ref, reason,
+                    entries_copied = moving.kept.len(), "prefix rewrite requires a survivor copy");
+                *session = moving.session.clone();
+                Ok(PrefixPlan::Copy(Box::new(moving)))
+            }
+        }
+    }
+
     /// The host removed messages the runner held (a person undid turns), and `rows` are
     /// the session's messages that survived, oldest first: each one a message the runner
     /// already stored, ending with the newest survivor. The session moves to a new history

@@ -108,6 +108,20 @@ fn count(read: usize, written: usize, statement: &rusqlite::Statement<'_>) {
 }
 
 impl Tx<'_> {
+    /// Cut the current line and record the unchanged prefix for history cursors in the
+    /// same transaction. Callers may append the replacement suffix before committing.
+    pub(crate) fn cut_current_line(
+        &mut self,
+        cut: &LineCut,
+        now: u64,
+    ) -> rusqlite::Result<CutOutcome> {
+        let outcome = self.truncate_line(cut, now)?;
+        if matches!(outcome, CutOutcome::Cut(_)) {
+            self.note_history_rewrite(Some(cut.keep_end))?;
+        }
+        Ok(outcome)
+    }
+
     /// Run one statement of the cut, counting its work for the tests.
     fn cut_execute(&self, sql: &str, params: impl rusqlite::Params) -> rusqlite::Result<usize> {
         let mut statement = self.tx.prepare(sql)?;

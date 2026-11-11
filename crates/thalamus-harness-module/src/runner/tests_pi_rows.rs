@@ -16,6 +16,7 @@ const NOW: u64 = 1_000_000;
 
 struct Rig {
     _dir: tempfile::TempDir,
+    store: Arc<cortexkit_store::SqliteStore>,
     runner: Arc<Runner>,
     binding: Binding,
     reference: String,
@@ -93,6 +94,7 @@ impl Rig {
         .unwrap();
         Self {
             _dir: dir,
+            store,
             runner,
             binding,
             reference,
@@ -303,6 +305,7 @@ async fn a_send_that_rode_a_tool_result_stays_delivered() {
 /// that is slow to answer, or an OpenCode 2 server that doesn't answer, would make it wait.
 struct SlowJournal {
     rows: std::sync::Mutex<std::collections::HashMap<String, Value>>,
+    reads: std::sync::atomic::AtomicU64,
     blocking: std::sync::atomic::AtomicBool,
     /// Signalled when a read starts waiting.
     entered: Arc<tokio::sync::Notify>,
@@ -314,6 +317,7 @@ impl SlowJournal {
     fn new() -> Self {
         Self {
             rows: Default::default(),
+            reads: Default::default(),
             blocking: Default::default(),
             entered: Default::default(),
             released: Arc::new(tokio::sync::Semaphore::new(0)),
@@ -330,6 +334,7 @@ impl SlowJournal {
     }
 
     fn served(&self, mids: &[&str]) -> std::collections::HashMap<String, Value> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let rows = self.rows.lock().unwrap();
         mids.iter()
             .filter_map(|mid| Some(((*mid).to_owned(), rows.get(*mid)?.clone())))
@@ -533,9 +538,9 @@ fn listing(
     }
 }
 
-/// The host rewriting its history after the first entry: `u1` survives and a new reply
-/// `a2`, which `journal` holds too, follows it, taken in by the same write.
-fn rewrite_after_the_first(
+/// Exercise the survivor-copy fallback explicitly: fitting prefix rewrites no longer
+/// read the journal at all, but an unfit cut must still release its lock for body reads.
+fn copy_after_the_first(
     rig: &Rig,
     journal: &SlowJournal,
 ) -> impl std::future::Future<Output = Result<crate::bridge::shim_v4::BatchAck, &'static str>>
@@ -551,7 +556,7 @@ fn rewrite_after_the_first(
     let reference = rig.reference.clone();
     let lineage = runner.session(&reference).unwrap().unwrap().lineage;
     async move {
-        let batch = Batch {
+        let mut batch = Batch {
             lineage,
             base: None,
             steps: vec![],
@@ -559,8 +564,20 @@ fn rewrite_after_the_first(
             messages: vec![message(&rewritten)],
         };
         let read_at = runner.dispatch_mark();
+        let mut guard = Some(runner.bridge_lock(&reference).await?);
+        let rewrite = super::super::lineage::PrefixRewrite {
+            count: 1,
+            earlier_ids: Default::default(),
+        };
         runner
-            .replace_after_prefix(&reference, 1, batch, Default::default(), read_at)
+            .batch_locked_attempt(
+                &reference,
+                &mut batch,
+                true,
+                &mut guard,
+                Some((&rewrite, true)),
+                read_at,
+            )
             .await
     }
 }
@@ -641,14 +658,14 @@ async fn run_tool_calls_that_find_the_session_changed_read_again() {
     assert!(page.to_string().contains("call_1"), "{page}");
 }
 
-/// A rewrite of the history after its first entries reads those survivors back from the
-/// harness with the session's lock released.
+/// The copy fallback for an unfit prefix cut reads survivors back from the harness with
+/// the session's lock released.
 #[tokio::test]
-async fn a_rewrite_reads_its_survivors_from_the_harness_without_the_sessions_lock() {
+async fn an_unfit_prefix_rewrite_reads_survivors_without_the_sessions_lock() {
     let rig = Rig::new().await;
     let journal = running_on_a_journal(&rig).await;
     journal.block();
-    let rewrite = rewrite_after_the_first(&rig, &journal);
+    let rewrite = copy_after_the_first(&rig, &journal);
     let (free, ack) = while_the_harness_reads(&rig, &journal, rewrite, |_| {}).await;
     assert!(
         free,
@@ -659,16 +676,16 @@ async fn a_rewrite_reads_its_survivors_from_the_harness_without_the_sessions_loc
     assert_eq!(stored, ["a2"]);
 }
 
-/// A rewrite moves the session in one write with what it read, so one whose session
+/// A survivor copy moves the session in one write with what it read, so one whose session
 /// changed while the harness answered is refused as busy, with nothing written, and the
 /// host hands the messages over again.
 #[tokio::test]
-async fn a_rewrite_that_finds_the_session_changed_is_refused_busy() {
+async fn an_unfit_prefix_rewrite_that_finds_the_session_changed_is_refused_busy() {
     let rig = Rig::new().await;
     let journal = running_on_a_journal(&rig).await;
     let lineage = rig.runner.session(&rig.reference).unwrap().unwrap().lineage;
     journal.block();
-    let rewrite = rewrite_after_the_first(&rig, &journal);
+    let rewrite = copy_after_the_first(&rig, &journal);
     let (_, ack) = while_the_harness_reads(&rig, &journal, rewrite, written_elsewhere).await;
     assert_eq!(ack.map(|_| ()), Err(crate::bridge::shim_v4::SESSION_BUSY));
     let session = rig.runner.session(&rig.reference).unwrap().unwrap();
@@ -682,4 +699,246 @@ async fn a_rewrite_that_finds_the_session_changed_is_refused_busy() {
         .snapshot(&rig.reference, |tx| tx.message_assignment("a2"))
         .unwrap();
     assert!(stored.is_none(), "the rewrite stored the new reply");
+}
+
+/// A renamed reply can be restored without its user turn. Its run comes from the removed
+/// envelope, not the newest kept entry, and its usage mark follows the earlier id.
+#[tokio::test]
+async fn a_prefix_rewrite_alias_keeps_its_removed_run_and_counts_its_step_once() {
+    let rig = Rig::named("prefix-alias").await;
+    let mut answer = row("a2", "assistant", 4, Some("stop"));
+    answer["message"]["usage"] = json!({"input":17, "output":3, "cacheRead":0, "cacheWrite":0});
+    rig.send(&[
+        row("u1", "user", 1, None),
+        row("a1", "assistant", 2, Some("stop")),
+        row("u2", "user", 3, None),
+        answer.clone(),
+    ])
+    .await;
+    let old = rig.entry("a2");
+    assert_ne!(old.run_id, rig.entry("u1").run_id);
+    assert!(old.run_id.is_some());
+    let usage = || {
+        rig.runner
+            .store
+            .snapshot(&rig.reference, |tx| {
+                Ok(serde_json::to_value(tx.session_usage()?).unwrap())
+            })
+            .unwrap()
+    };
+    let spent = usage();
+    let before = rig.runner.session(&rig.reference).unwrap().unwrap();
+    answer["id"] = json!("renamed-a2");
+    rig.runner
+        .replace_after_prefix(
+            &rig.reference,
+            1,
+            Batch {
+                lineage: before.lineage.clone(),
+                base: None,
+                messages: vec![message(&answer)],
+                steps: vec![],
+                refusal: None,
+            },
+            std::collections::BTreeMap::from([("renamed-a2".into(), "a2".into())]),
+            rig.runner.dispatch_mark(),
+        )
+        .await
+        .unwrap();
+    let restored = rig.entry("renamed-a2");
+    assert_eq!(restored.run_id, old.run_id);
+    assert_eq!(restored.written_at, old.written_at);
+    assert_eq!(restored.delivered_as, old.delivered_as);
+    assert_eq!(usage(), spent, "the same model step was counted twice");
+    let marked: u64 = rig.store.with_conn(|conn| conn.query_row(
+        "SELECT COUNT(*) FROM harness_runner_usage_step WHERE session_ref=?1 AND mid IN ('a2','renamed-a2')",
+        [&rig.reference], |r| r.get(0),
+    )).unwrap();
+    assert_eq!(marked, 2);
+    assert_eq!(
+        rig.runner.session(&rig.reference).unwrap().unwrap().lineage,
+        before.lineage
+    );
+}
+
+/// The stored bytes of every session-keyed table, not just rows exposed by history
+/// reads. A failed rewrite must roll back metadata as well as transcript rows.
+fn session_rows(rig: &Rig) -> std::collections::BTreeMap<String, Vec<Vec<String>>> {
+    rig.store
+        .with_conn(|conn| {
+            let mut tables =
+                conn.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")?;
+            let tables = tables
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut all = std::collections::BTreeMap::new();
+            for table in tables {
+                let session_key: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name='session_ref')",
+                    [&table],
+                    |r| r.get(0),
+                )?;
+                if !session_key {
+                    continue;
+                }
+                let mut query =
+                    conn.prepare(&format!("SELECT * FROM \"{table}\" WHERE session_ref=?1"))?;
+                let columns = query.column_count();
+                let mut rows = query
+                    .query_map([&rig.reference], |row| {
+                        (0..columns)
+                            .map(|i| row.get_ref(i).map(|value| format!("{value:?}")))
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows.sort();
+                all.insert(table, rows);
+            }
+            Ok(all)
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_prefix_rewrite_cuts_a_long_line_without_reading_kept_bodies() {
+    let rig = Rig::named("prefix-long").await;
+    // Keep the host idle: observing an active person's run may legitimately fetch its
+    // latest reply, independently of the prefix rewrite's kept-body cost.
+    let mut idle = rig.runner.session(&rig.reference).unwrap().unwrap();
+    idle.head = false;
+    rig.runner
+        .store
+        .write(&rig.reference, |tx| tx.put_session(&idle, NOW))
+        .unwrap();
+    let journal = running_on_a_journal(&rig).await;
+    let extra: Vec<_> = (0..4096)
+        .map(|i| row(&format!("long-{i}"), "user", 4, None))
+        .collect();
+    journal.rows.lock().unwrap().extend(
+        extra
+            .iter()
+            .map(|r| (r["id"].as_str().unwrap().into(), r.clone())),
+    );
+    rig.send(&extra).await;
+    rig.runner.forget_cached_bodies(&rig.reference);
+    rig.runner
+        .store
+        .install_test_reader(&rig.reference, journal.clone());
+    let before = rig.runner.session(&rig.reference).unwrap().unwrap();
+    let entries = rig
+        .runner
+        .store
+        .snapshot(&rig.reference, |tx| {
+            Ok(tx.full_entry_index(&before.lineage)?.entries)
+        })
+        .unwrap();
+    let kept = entries.len() - 2;
+    let rows_before = session_rows(&rig)["harness_runner_entry"].clone();
+    let reads = journal.reads.load(std::sync::atomic::Ordering::SeqCst);
+    let appended = row("replacement", "user", 5, None);
+    let ack = rig
+        .runner
+        .replace_after_prefix(
+            &rig.reference,
+            kept,
+            Batch {
+                lineage: before.lineage.clone(),
+                base: None,
+                messages: vec![message(&appended)],
+                steps: vec![],
+                refusal: None,
+            },
+            Default::default(),
+            rig.runner.dispatch_mark(),
+        )
+        .await
+        .unwrap();
+    let after = rig.runner.session(&rig.reference).unwrap().unwrap();
+    assert_eq!(after.lineage, before.lineage);
+    assert_eq!(after.history_version, before.history_version + 1);
+    assert_eq!(
+        journal.reads.load(std::sync::atomic::Ordering::SeqCst),
+        reads,
+        "a prefix rewrite read host bodies"
+    );
+    let rows_after = session_rows(&rig)["harness_runner_entry"].clone();
+    for entry in &entries[..kept] {
+        let marker = format!(
+            "{:?}",
+            rusqlite::types::ValueRef::Text(entry.mid.as_bytes())
+        );
+        let old = rows_before
+            .iter()
+            .find(|row| row.contains(&marker))
+            .unwrap();
+        let new = rows_after.iter().find(|row| row.contains(&marker)).unwrap();
+        assert_eq!(new, old, "kept entry {} changed", entry.mid);
+    }
+    let keep_end = entries[kept].ordinal;
+    assert_eq!(ack.assigned.len(), 1);
+    assert_eq!(ack.assigned[0].ordinal, keep_end);
+    assert_eq!(
+        rig.entry("replacement").host_semantic_digest,
+        store::entry_codec::for_session(&before)
+            .unwrap()
+            .decode(&appended)
+            .semantic_digest
+    );
+    let current = rig
+        .runner
+        .store
+        .snapshot(&rig.reference, |tx| {
+            Ok(tx.full_entry_index(&after.lineage)?.entries)
+        })
+        .unwrap();
+    assert_eq!(current.len(), kept + 1);
+    assert_eq!(current.last().unwrap().mid, "replacement");
+    assert!(rig
+        .runner
+        .store
+        .snapshot(&rig.reference, |tx| tx.history_kept_through(
+            before.history_version,
+            after.history_version,
+            keep_end - 1
+        ))
+        .unwrap());
+}
+
+#[tokio::test]
+async fn a_prefix_rewrite_failure_after_intake_rolls_back_the_whole_session() {
+    use super::super::lineage::{RewriteStep, INTERRUPT_REWRITE};
+    let rig = Rig::named("prefix-rollback").await;
+    let _journal = running_on_a_journal(&rig).await;
+    let before = session_rows(&rig);
+    let session = rig.runner.session(&rig.reference).unwrap().unwrap();
+    INTERRUPT_REWRITE
+        .lock()
+        .unwrap()
+        .insert((rig.reference.clone(), RewriteStep::Stored));
+    let result = rig
+        .runner
+        .replace_after_prefix(
+            &rig.reference,
+            1,
+            Batch {
+                lineage: session.lineage,
+                base: None,
+                messages: vec![message(&row("a2", "assistant", 4, Some("stop")))],
+                steps: vec![],
+                refusal: None,
+            },
+            Default::default(),
+            rig.runner.dispatch_mark(),
+        )
+        .await;
+    INTERRUPT_REWRITE
+        .lock()
+        .unwrap()
+        .remove(&(rig.reference.clone(), RewriteStep::Stored));
+    assert_eq!(result.map(|_| ()), Err("rewrite_interrupted"));
+    assert_eq!(
+        session_rows(&rig),
+        before,
+        "the failed write changed the session"
+    );
 }
