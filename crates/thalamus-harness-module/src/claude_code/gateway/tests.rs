@@ -109,6 +109,7 @@ struct Sessions {
     known: Mutex<HashMap<String, Vec<KnownMessage>>>,
     /// Every compaction step the gateway refused itself: its code and why.
     refused_steps: Mutex<Vec<(String, String)>>,
+    held_reasons: Mutex<Vec<String>>,
 }
 
 impl Sessions {
@@ -156,6 +157,9 @@ fn chosen(account_id: &str, credential_id: &str) -> Admission {
 
 #[async_trait]
 impl GatewaySessions for Sessions {
+    async fn held(&self, _session_ref: &str, reason: &str) {
+        self.held_reasons.lock().unwrap().push(reason.to_owned());
+    }
     fn session(&self, claude_session_id: &str) -> Option<HostedSession> {
         self.hosted.lock().unwrap().get(claude_session_id).cloned()
     }
@@ -814,6 +818,13 @@ async fn neither_the_secret_nor_another_key_from_claude_code_is_forwarded() {
             headers.push(("authorization".to_owned(), format!("Bearer {secret}")));
         })
         .await;
+    let company_alone = rig
+        .send_captured(captured, |headers| {
+            headers.retain(|(name, _)| name != "x-api-key");
+            headers.push(("authorization".to_owned(), format!("Bearer {own}")));
+        })
+        .await;
+    assert_eq!(company_alone.status, StatusCode::UNAUTHORIZED);
     assert_eq!(with_own.status, StatusCode::OK);
     assert_eq!(as_bearer.status, StatusCode::OK);
     for got in rig.provider.received.lock().unwrap().iter() {
@@ -887,6 +898,10 @@ async fn side_requests_are_refused_without_a_retry_and_never_reach_the_provider(
     assert_eq!(rig.received(), 0);
     assert!(rig.vault.reads.lock().unwrap().is_empty());
     assert!(rig.sessions.calls.lock().unwrap().is_empty());
+    assert_eq!(
+        *rig.sessions.held_reasons.lock().unwrap(),
+        [HOST_POLICY_REFUSED]
+    );
 }
 
 /// A session whose process was started offering the model no tool (one admitted with

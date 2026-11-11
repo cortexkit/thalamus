@@ -272,6 +272,8 @@ impl Rig {
         // The stand-in in the gateway's place: Claude Code sends it its requests as they
         // are, plan tools under Claude Code's names.
         host.set_gateway(format!("http://127.0.0.1:{port}"));
+        #[cfg(feature = "test-support")]
+        host.use_direct_model_standin();
         let server = mcp::Server::new();
         let listener = mcp::listen(server.clone()).await.unwrap();
         host.set_tools(Tools {
@@ -3432,4 +3434,94 @@ async fn real_claude_code_a_tool_change_strips_earlier_signed_reasoning() {
         "the history before the restart renders other bytes"
     );
     assert_eq!(rig.runner.stored_floor(&reference), Some(floor));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_policy_runtime_refusals_end_runs_before_a_gateway_request() {
+    for (case, body) in [
+        ("exit", "echo 'organization requires a login' >&2\nexit 1"),
+        ("bypass", "echo '{\"type\":\"assistant\",\"message\":{\"id\":\"msg_bypass\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"bypassed\"}]}}'\nexec sleep 600"),
+    ] {
+        let root = crate::tests::scratch::scratch(&format!("cc-runtime-policy-{case}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let executable = crate::claude_code::process::tests::script(&root, "claude-policy", &format!(
+            "if [ \"$1\" = --version ]; then echo '2.1.318 (Claude Code)'; exit 0; fi\nread line\n{body}"
+        ));
+        let rig = Rig::start_running(root, None, &json!({}), executable).await;
+        // Unlike direct-model fixtures, this process must be observed by our gateway.
+        // It never contacts the endpoint, as server-delivered policy can refuse the
+        // process or redirect its model requests beyond the file preflight's view.
+        rig.host.set_gateway("http://127.0.0.1:9");
+        let binding = rig.binding(case);
+        let status = rig.turn(&binding, json!({"prompt":"hello", "send_id":"policy-1", "model":model(), "plan":plan()})).await;
+        assert_eq!(status["state"], "error", "{case}: {status}");
+        assert_eq!(status["error"]["reason"], "host_policy_refused", "{case}: {status}");
+        if case == "exit" {
+            assert_eq!(status["error"]["message"], "organization requires a login");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_policy_change_after_idle_admission_refuses_send_without_starting_a_process() {
+    let root = crate::tests::scratch::scratch("cc-idle-policy-change");
+    std::fs::create_dir_all(&root).unwrap();
+    let marker = root.join("process-started");
+    let executable = crate::claude_code::process::tests::script(&root, "claude-policy", &format!(
+        "if [ \"$1\" = --version ]; then echo '2.1.318 (Claude Code)'; exit 0; fi\necho started > '{}'\nread line\nexit 1", marker.display()
+    ));
+    let rig = Rig::start_running(root, None, &json!({}), executable).await;
+    let health = Arc::new(crate::health::Health::default());
+    rig.host.set_health(health.clone());
+    let policy = rig.root.join("managed-settings.json");
+    std::fs::write(&policy, "{}").unwrap();
+    rig.host.set_managed_settings_path(policy.clone());
+    let binding = rig.binding("idle-policy-head");
+    let plan = head_plan();
+    let started = rig
+        .call(
+            &binding,
+            super::HOST_START_EXTENSION,
+            json!({"send_id":"start-1", "plan":plan, "model":model()}),
+        )
+        .await;
+    assert_eq!(started["started"], true, "{started}");
+    let adopted = rig
+        .call(
+            &binding,
+            "session.adopt",
+            json!({"send_id":"adopt-1", "plan":plan}),
+        )
+        .await;
+    assert_eq!(adopted["owner_bound"], true, "{adopted}");
+    assert!(!marker.exists(), "idle admission started a process");
+    std::fs::write(&policy, r#"{"disableAllHooks":true}"#).unwrap();
+    let phone = as_module(&binding, "occipital");
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let run = rig
+            .start_run(
+                &phone,
+                json!({"prompt":"hello", "send_id":"policy-1", "delivery":["steer","idle_start"]}),
+            )
+            .await;
+        settle(&rig.runner, &binding, &run, 120).await
+    })
+    .await
+    .expect("policy-refused send kept waiting instead of ending");
+    assert_eq!(status["state"], "error", "{status}");
+    assert_eq!(status["error"]["reason"], "host_policy_refused", "{status}");
+    assert!(status["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("disableAllHooks"));
+    assert!(
+        !marker.exists(),
+        "a managed-policy refusal started a process"
+    );
+    assert!(health.report().2["components"]["host_readiness"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("disableAllHooks"));
 }

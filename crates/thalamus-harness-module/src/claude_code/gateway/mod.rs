@@ -234,6 +234,9 @@ pub enum RenderPlan {
 /// ([`GatewaySessions::held`]).
 pub const TOOLS_MISMATCH: &str = "tools_mismatch";
 
+/// The host was prevented from using the gateway or the plan's tools by managed policy.
+pub const HOST_POLICY_REFUSED: &str = "host_policy_refused";
+
 /// The reason code a request is held with, and its run ends with, when its `model` isn't
 /// the full model id its run selected.
 pub const MODEL_MISMATCH: &str = "model_mismatch";
@@ -651,12 +654,22 @@ async fn serve(
     } else {
         Value::Null
     };
-    request::main_thread(
+    request::main_thread(parts, &value, false).map_err(Refusal::not_served)?;
+    if request::main_thread(
         parts,
         &value,
         state.sessions.offers_tools(&hosted.session_ref),
     )
-    .map_err(Refusal::not_served)?;
+    .is_err()
+    {
+        return Err(hold(
+            state,
+            hosted,
+            HOST_POLICY_REFUSED,
+            "the first request offers no plan tools",
+        )
+        .await);
+    }
     let model = value
         .get("model")
         .and_then(Value::as_str)
