@@ -553,6 +553,9 @@ impl Runner {
         self.recover_pending().await
     }
 
+    // Pending recovery still waits for its session's lock before the sweep can start.
+    // Avoiding that coupling needs per-session scheduling rather than just skipping
+    // busy sessions in the ordinary maintenance loop.
     async fn recover_pending(&self) -> Result<(), Error> {
         use futures_util::{stream::FuturesUnordered, StreamExt};
         {
@@ -2574,8 +2577,36 @@ impl Runner {
             return;
         };
         self.settle_media_backfill();
+        self.sweep_skips
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|session, _| refs.contains(session));
         for session_ref in refs {
-            let mut _guard = Some(self.lock(&session_ref).await);
+            let Some(guard) = self.try_lock_quiet(&session_ref) else {
+                let mut skips = self.sweep_skips.lock().unwrap_or_else(|p| p.into_inner());
+                let skipped =
+                    skips
+                        .entry(session_ref.clone())
+                        .or_insert_with(|| super::SweepSkip {
+                            since: tokio::time::Instant::now(),
+                            passes: 0,
+                            warned: false,
+                        });
+                skipped.passes += 1;
+                tracing::debug!(target: "runner", session = %session_ref, skipped = skipped.passes,
+                    "busy session skipped by periodic sweep");
+                if !skipped.warned && skipped.since.elapsed() > std::time::Duration::from_secs(30) {
+                    skipped.warned = true;
+                    tracing::warn!(target: "runner", session = %session_ref, skipped = skipped.passes,
+                        "session busy for more than 30 seconds of periodic sweeps");
+                }
+                continue;
+            };
+            self.sweep_skips
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&session_ref);
+            let mut _guard = Some(guard);
             let Ok(Some(session)) = self.session(&session_ref) else {
                 continue;
             };

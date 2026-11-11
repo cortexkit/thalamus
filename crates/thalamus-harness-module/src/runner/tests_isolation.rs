@@ -304,3 +304,84 @@ async fn maintenance_call_message_changes_are_retried() {
 async fn maintenance_reply_changes_are_retried() {
     maintenance_isolated(Maintenance::Replies, true).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn periodic_sweep_skips_a_busy_session_and_expires_the_next_one() {
+    let rig = stand_in::fixture();
+    let owner = stand_in::owner();
+    rig.call(&owner, "session.send", tests::send("hello", "first"))
+        .await
+        .unwrap();
+    rig.runner.recover().await.unwrap();
+    let a = owner.session_ref().unwrap();
+    let b = format!("{a}-later");
+    let mut session = rig.runner.session(&a).unwrap().unwrap();
+    session.lineage = "later-line".into();
+    session.retention = Some(0);
+    rig.runner
+        .store
+        .write(&b, |tx| tx.put_session(&session, 1))
+        .unwrap();
+    let guard = rig.runner.lock(&a).await;
+    let (lines, _logs) = Lines::of(&["session busy for more than 30 seconds of periodic sweeps"]);
+    tokio::time::timeout(Duration::from_millis(500), rig.runner.sweep())
+        .await
+        .expect("one busy session must not hold up the periodic pass");
+    assert!(rig
+        .runner
+        .session(&b)
+        .unwrap()
+        .unwrap()
+        .expired_at
+        .is_some());
+    assert_eq!(rig.runner.sweep_skips.lock().unwrap()[&a].passes, 1);
+    assert!(lines.taken().is_empty());
+    tokio::time::advance(Duration::from_secs(31)).await;
+    rig.runner.sweep().await;
+    let logged = lines.taken();
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0].fields["session"], a);
+    assert_eq!(logged[0].fields["skipped"], "2");
+    rig.runner.sweep().await;
+    assert!(
+        lines.taken().is_empty(),
+        "warn once per continuous busy spell"
+    );
+    drop(guard);
+    rig.runner.sweep().await;
+    assert!(!rig.runner.sweep_skips.lock().unwrap().contains_key(&a));
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_sealing_still_waits_for_busy_session_locks() {
+    let rig = stand_in::fixture();
+    let owner = stand_in::owner();
+    let sent = rig
+        .call(&owner, "session.send", tests::send("hello", "first"))
+        .await
+        .unwrap();
+    let key = owner.session_ref().unwrap();
+    rig.observe(&key).await;
+    let before: RunRecord = rig
+        .runner
+        .store
+        .read(&key, |tx| tx.run(sent["run_id"].as_str().unwrap()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.state, "active");
+    let guard = rig.runner.lock(&key).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), rig.runner.shutdown())
+            .await
+            .is_err()
+    );
+    drop(guard);
+    rig.runner.shutdown().await.unwrap();
+    let run: RunRecord = rig
+        .runner
+        .store
+        .read(&key, |tx| tx.run(sent["run_id"].as_str().unwrap()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.reason.as_deref(), Some("runner_shutdown"));
+}

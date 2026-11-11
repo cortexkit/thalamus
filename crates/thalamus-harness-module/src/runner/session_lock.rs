@@ -63,6 +63,19 @@ impl SessionMutex {
         }
     }
 
+    /// For frequent probes that report their own contention, unlike the diagnostic
+    /// test-only `try_lock`, which logs the current holder on every busy result.
+    pub(super) fn try_lock_quiet(
+        self: Arc<Self>,
+        caller: &'static Location<'static>,
+    ) -> Option<SessionGuard> {
+        self.inner
+            .clone()
+            .try_lock_owned()
+            .ok()
+            .map(|guard| self.acquired(guard, caller))
+    }
+
     #[cfg(test)]
     pub(super) fn try_lock(
         self: Arc<Self>,
