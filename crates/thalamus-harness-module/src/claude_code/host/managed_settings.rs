@@ -2,7 +2,8 @@
 //! Refuse settings that would bypass the gateway or disable the host's tools and hooks.
 
 use serde_json::Value;
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 pub(super) fn platform_path() -> &'static Path {
     #[cfg(target_os = "macos")]
@@ -15,39 +16,143 @@ pub(super) fn platform_path() -> &'static Path {
 }
 
 pub(super) fn check(path: &Path) -> Result<(), String> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(format!("managed-settings.json unreadable: {error}")),
+    let mut policy = Policy::default();
+    policy.read(path)?;
+    let folder = path.with_file_name("managed-settings.d");
+    let entries = match std::fs::read_dir(&folder) {
+        Ok(entries) => entries,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return policy.check();
+        }
+        Err(error) => return Err(format!("{} unreadable: {error}", folder.display())),
     };
-    let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("managed-settings.json malformed: {error}"))?;
-    let object = value
-        .as_object()
-        .ok_or("managed-settings.json malformed: expected an object")?;
-    for key in ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY"] {
-        if value.get("env").and_then(|env| env.get(key)).is_some() {
-            return Err(format!("managed setting env.{key}"));
+    let mut documents = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("{} unreadable: {error}", folder.display()))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') || !name.ends_with(".json") {
+            continue;
+        }
+        let kind = entry
+            .file_type()
+            .map_err(|error| format!("{} unreadable: {error}", entry.path().display()))?;
+        if kind.is_file() || kind.is_symlink() {
+            documents.push(entry.path());
         }
     }
-    if value.get("disableAllHooks") == Some(&Value::Bool(true)) {
-        return Err("managed setting disableAllHooks".into());
+    // JavaScript's default sort compares UTF-16 code units, not UTF-8 bytes.
+    documents.sort_by_cached_key(|path| {
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .encode_utf16()
+            .collect::<Vec<_>>()
+    });
+    for document in documents {
+        policy.read(&document)?;
     }
-    for key in ["forceLoginMethod", "forceLoginOrgUUID", "allowedProviders"] {
-        if object.contains_key(key) {
-            return Err(format!("managed setting {key}"));
+    policy.check()
+}
+
+// Keep the projection used by our refusals, with the document supplying each
+// value. Checking documents separately would reject switches a later file clears
+// and lose inherited env entries or permission denials that later files omit.
+#[derive(Default)]
+struct Policy {
+    settings: BTreeMap<&'static str, (Value, PathBuf)>,
+    denials: Vec<(String, PathBuf)>,
+}
+
+impl Policy {
+    fn read(&mut self, path: &Path) -> Result<(), String> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(format!("{} unreadable: {error}", path.display())),
+        };
+        if bytes.len() > 2_097_152 {
+            return Err(format!("{} unreadable: exceeds 2 MiB", path.display()));
         }
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+        if std::str::from_utf8(bytes).is_ok_and(|text| text.trim().is_empty()) {
+            return Ok(());
+        }
+        let value: Value = serde_json::from_slice(bytes)
+            .map_err(|error| format!("{} malformed: {error}", path.display()))?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| format!("{} malformed: expected an object", path.display()))?;
+        if let Some(env) = object.get("env").and_then(Value::as_object) {
+            for (key, setting) in [
+                ("ANTHROPIC_BASE_URL", "env.ANTHROPIC_BASE_URL"),
+                ("ANTHROPIC_API_KEY", "env.ANTHROPIC_API_KEY"),
+            ] {
+                if let Some(value) = env.get(key) {
+                    self.set(setting, value.clone(), path);
+                }
+            }
+        }
+        if let Some(value @ Value::Bool(_)) = object.get("disableAllHooks") {
+            self.set("disableAllHooks", value.clone(), path);
+        }
+        if let Some(value) = object.get("allowManagedHooksOnly").filter(|v| !v.is_null()) {
+            // The managed-policy schema coerces exactly "true"/"false" and
+            // substitutes true for any other invalid value. Null sets nothing.
+            let restricted = !matches!(value, Value::Bool(false)) && value != "false";
+            self.set("allowManagedHooksOnly", Value::Bool(restricted), path);
+        }
+        if let Some(value) = object
+            .get("forceLoginMethod")
+            .filter(|value| matches!(value.as_str(), Some("claudeai" | "console" | "gateway")))
+        {
+            self.set("forceLoginMethod", value.clone(), path);
+        }
+        for key in ["forceLoginOrgUUID", "allowedProviders"] {
+            if let Some(value) = object.get(key) {
+                self.set(key, value.clone(), path);
+            }
+        }
+        if let Some(denials) = value.pointer("/permissions/deny").and_then(Value::as_array) {
+            for denial in denials.iter().filter_map(Value::as_str) {
+                if !self.denials.iter().any(|(prior, _)| prior == denial) {
+                    self.denials.push((denial.into(), path.to_owned()));
+                }
+            }
+        }
+        Ok(())
     }
-    if let Some(denials) = value.pointer("/permissions/deny").and_then(Value::as_array) {
-        for denial in denials.iter().filter_map(Value::as_str) {
+
+    fn set(&mut self, key: &'static str, value: Value, path: &Path) {
+        self.settings.insert(key, (value, path.to_owned()));
+    }
+
+    fn check(self) -> Result<(), String> {
+        for (key, (value, document)) in self.settings {
+            if matches!(key, "disableAllHooks" | "allowManagedHooksOnly")
+                && value != Value::Bool(true)
+            {
+                continue;
+            }
+            return Err(format!("managed setting {key} in {}", document.display()));
+        }
+        for (denial, document) in self.denials {
             if matches_server(denial.as_bytes(), b"mcp__thalamus", false)
                 || matches_server(denial.as_bytes(), b"mcp__thalamus__", true)
             {
-                return Err(format!("managed setting permissions.deny: {denial}"));
+                return Err(format!(
+                    "managed setting permissions.deny: {denial} in {}",
+                    document.display()
+                ));
             }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 // For a tool prefix, any suffix is a possible plan tool. A wildcard denial that can
@@ -72,6 +177,7 @@ fn matches_server(pattern: &[u8], name: &[u8], tool_prefix: bool) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::path::PathBuf;
 
     #[test]
     fn managed_settings_refuses_each_interfering_setting() {
@@ -128,5 +234,198 @@ mod tests {
         .unwrap();
         assert!(check(&path).is_ok());
         assert!(check(dir.path()).unwrap_err().contains("unreadable"));
+    }
+
+    fn document(folder: &Path, name: &str, value: Value) -> PathBuf {
+        std::fs::create_dir_all(folder).unwrap();
+        let path = folder.join(name);
+        std::fs::write(&path, value.to_string()).unwrap();
+        path
+    }
+
+    #[test]
+    fn managed_settings_folder_only_refuses_and_names_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("managed-settings.json");
+        let document = document(
+            &dir.path().join("managed-settings.d"),
+            "company.json",
+            json!({"env":{"ANTHROPIC_BASE_URL":"https://company"}}),
+        );
+        let error = check(&path).expect_err("folder policy must refuse the launch");
+        assert!(error.contains("env.ANTHROPIC_BASE_URL"), "{error}");
+        assert!(error.contains(&document.display().to_string()), "{error}");
+    }
+
+    #[test]
+    fn managed_settings_later_documents_override_switches_in_both_directions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("managed-settings.json");
+        let folder = dir.path().join("managed-settings.d");
+        std::fs::write(&path, r#"{"disableAllHooks":true}"#).unwrap();
+        // Create in reverse order so directory enumeration cannot decide precedence.
+        let later = document(&folder, "20-later.json", json!({"disableAllHooks":false}));
+        let earlier = document(&folder, "10-earlier.json", json!({"disableAllHooks":true}));
+        assert!(check(&path).is_ok());
+        std::fs::write(&earlier, r#"{"disableAllHooks":false}"#).unwrap();
+        std::fs::write(&later, r#"{"disableAllHooks":true}"#).unwrap();
+        let error = check(&path).unwrap_err();
+        assert!(error.contains("disableAllHooks"), "{error}");
+        assert!(error.contains(&later.display().to_string()), "{error}");
+    }
+
+    #[test]
+    fn managed_settings_filename_order_uses_utf16() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("managed-settings.json");
+        let folder = dir.path().join("managed-settings.d");
+        document(&folder, "\u{e000}.json", json!({"disableAllHooks":false}));
+        document(&folder, "\u{10000}.json", json!({"disableAllHooks":true}));
+        // U+10000 begins with a UTF-16 surrogate below U+E000, even though its
+        // UTF-8 encoding sorts after U+E000. The harmless document must win.
+        assert!(check(&path).is_ok());
+    }
+
+    #[test]
+    fn managed_settings_omitted_or_skipped_fields_keep_earlier_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("managed-settings.json");
+        let folder = dir.path().join("managed-settings.d");
+        for value in [
+            json!({"env":{"ANTHROPIC_API_KEY":"company"}}),
+            json!({"disableAllHooks":true}),
+            json!({"permissions":{"deny":["mcp__thalamus__echo"]}}),
+        ] {
+            std::fs::write(&path, value.to_string()).unwrap();
+            document(
+                &folder,
+                "later.json",
+                json!({"env":{"HARMLESS":"yes"}, "disableAllHooks":"false",
+                    "permissions":{"deny":["Read"]}}),
+            );
+            let error = check(&path).unwrap_err();
+            assert!(error.contains(&path.display().to_string()), "{error}");
+            assert!(!error.contains("later.json"), "{error}");
+        }
+    }
+
+    #[test]
+    fn managed_settings_allow_managed_hooks_only_uses_policy_boolean_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("managed-settings.json");
+        for (value, restricts) in [
+            (json!(true), true),
+            (json!("true"), true),
+            (json!(false), false),
+            (json!("false"), false),
+            (json!(null), false),
+            (json!(0), true),
+            (json!(1), true),
+            (json!("TRUE"), true),
+            (json!(""), true),
+            (json!([]), true),
+            (json!({}), true),
+        ] {
+            std::fs::write(&path, json!({"allowManagedHooksOnly":value}).to_string()).unwrap();
+            let result = check(&path);
+            if restricts {
+                let error = result.unwrap_err();
+                assert!(error.contains("allowManagedHooksOnly"), "{error}");
+                assert!(error.contains(&path.display().to_string()), "{error}");
+            } else {
+                assert!(result.is_ok(), "{value}: {result:?}");
+            }
+        }
+        std::fs::write(&path, r#"{"allowManagedHooksOnly":true}"#).unwrap();
+        let later = document(
+            &dir.path().join("managed-settings.d"),
+            "later.json",
+            json!({"allowManagedHooksOnly":false}),
+        );
+        assert!(check(&path).is_ok());
+        std::fs::write(&later, r#"{"allowManagedHooksOnly":null}"#).unwrap();
+        assert!(check(&path)
+            .unwrap_err()
+            .contains(&path.display().to_string()));
+        std::fs::write(&path, r#"{"allowManagedHooksOnly":false}"#).unwrap();
+        std::fs::write(&later, r#"{"allowManagedHooksOnly":0}"#).unwrap();
+        assert!(check(&path)
+            .unwrap_err()
+            .contains(&later.display().to_string()));
+    }
+
+    #[test]
+    fn managed_settings_folder_harmless_and_ignored_entries_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("managed-settings.json");
+        let folder = dir.path().join("managed-settings.d");
+        document(&folder, "company.json", json!({"env":{"HARMLESS":"yes"}}));
+        document(
+            &folder,
+            "hooks.json",
+            json!({"allowManagedHooksOnly":false}),
+        );
+        document(&folder, ".hidden.json", json!({"disableAllHooks":true}));
+        document(&folder, "uppercase.JSON", json!({"disableAllHooks":true}));
+        document(&folder, "notes.txt", json!({"disableAllHooks":true}));
+        document(
+            &folder.join("subfolder.json"),
+            "nested.json",
+            json!({"disableAllHooks":true}),
+        );
+        assert!(check(&path).is_ok());
+        std::fs::write(folder.join("company.json"), "\u{feff}  \n").unwrap();
+        assert!(check(&path).is_ok());
+    }
+
+    #[test]
+    fn managed_settings_malformed_folder_document_names_the_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("managed-settings.json");
+        let document = document(
+            &dir.path().join("managed-settings.d"),
+            "broken.json",
+            json!({}),
+        );
+        for text in ["{", "[]", "null"] {
+            std::fs::write(&document, text).unwrap();
+            let error = check(&path).unwrap_err();
+            assert!(error.contains("malformed"), "{error}");
+            assert!(error.contains(&document.display().to_string()), "{error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_settings_symlink_document_and_unreadable_document_or_folder() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("managed-settings.json");
+        let folder = dir.path().join("managed-settings.d");
+        let target = document(dir.path(), "policy", json!({"disableAllHooks":true}));
+        std::fs::create_dir(&folder).unwrap();
+        let link = folder.join("linked.json");
+        symlink(&target, &link).unwrap();
+        let error = check(&path).unwrap_err();
+        assert!(error.contains(&link.display().to_string()), "{error}");
+        std::fs::remove_file(&link).unwrap();
+        // A link to a directory fails a read even when tests run as root; chmod
+        // would not reliably make a document unreadable in that environment.
+        symlink(dir.path(), &link).unwrap();
+        let error = check(&path).unwrap_err();
+        assert!(error.contains("unreadable"), "{error}");
+        assert!(error.contains(&link.display().to_string()), "{error}");
+        std::fs::remove_file(&link).unwrap();
+        symlink(dir.path().join("missing"), &link).unwrap();
+        assert!(check(&path).is_ok());
+        std::fs::remove_file(&link).unwrap();
+        std::fs::remove_dir(&folder).unwrap();
+        std::fs::write(&folder, "not a directory").unwrap();
+        assert!(check(&path).is_ok());
+        std::fs::remove_file(&folder).unwrap();
+        symlink(&folder, &folder).unwrap();
+        let error = check(&path).unwrap_err();
+        assert!(error.contains("unreadable"), "{error}");
+        assert!(error.contains(&folder.display().to_string()), "{error}");
     }
 }
