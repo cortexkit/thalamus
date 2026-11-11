@@ -338,6 +338,8 @@ pub struct StepFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_timing: Option<StepTiming>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub row_kind: Option<RowKind>,
@@ -352,6 +354,23 @@ pub enum RowKind {
     Normal,
     Synthetic,
     ApiError,
+}
+
+/// A model request's recorded timing, kept beside the message rather than in
+/// its model-visible body. A failed request can have an API-error row instead of an answer.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct StepTiming {
+    pub started_at_ms: u64,
+    pub finished_at_ms: u64,
+    pub ending: StepEnding,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepEnding {
+    Completed,
+    Failed,
+    Interrupted,
 }
 
 /// Row facts for one call: starts accompany the call, finishes accompany its result.

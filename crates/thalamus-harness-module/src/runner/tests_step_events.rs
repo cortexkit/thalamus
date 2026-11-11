@@ -589,9 +589,8 @@ async fn a_step_recorded_with_its_runs_end_goes_out_before_that_end() {
 }
 
 /// A runner's `role.describe` declares `step_events` exactly when its sessions publish
-/// step hints: a declaring runner queues a hint for every step it records, and a runner
-/// that queues one declares the group, with the policy the hints follow. OpenCode 2 and
-/// Pi publish; Claude Code doesn't yet.
+/// step hints: a declaring runner builds a hint for every recorded step, and a runner
+/// that builds one declares the group, with the policy the hints follow.
 #[tokio::test]
 async fn a_runner_publishes_step_hints_exactly_when_its_describe_declares_them() {
     let f = fixture();
@@ -624,16 +623,54 @@ async fn a_runner_publishes_step_hints_exactly_when_its_describe_declares_them()
         ),
     ] {
         host_session_as(&f, &key, harness, identity);
-        let queued = store_row(&f, &publisher, &key, harness, (&run, mid, row), None).await;
+        let session = f.runner.session(&key).unwrap().unwrap();
+        let mut facts = super::super::store::entry_codec::for_harness(harness)
+            .unwrap()
+            .decode(row)
+            .run_facts;
+        if harness == crate::claude_code::HARNESS {
+            super::super::window_ingest::fill_step_facts(
+                &mut facts,
+                &crate::bridge::shim_v4::StepFacts {
+                    mid: mid.into(),
+                    provider: "anthropic".into(),
+                    model: "claude-haiku-5-5".into(),
+                    step_timing: Some(crate::bridge::shim_v4::StepTiming {
+                        started_at_ms: 10,
+                        finished_at_ms: 20,
+                        ending: crate::bridge::shim_v4::StepEnding::Completed,
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        let notice = super::notice(
+            &session,
+            None,
+            &super::RecordedStep {
+                lineage: &session.lineage,
+                ordinal: 1,
+                mid,
+                run_id: &run,
+                row,
+                facts: &facts,
+            },
+            None,
+        );
         let declares = describe["capabilities"]
             .as_array()
             .unwrap()
             .iter()
             .any(|group| group == "step_events");
+        let count = if harness == crate::claude_code::HARNESS {
+            usize::from(notice.is_some())
+        } else {
+            steps(&store_row(&f, &publisher, &key, harness, (&run, mid, row), None).await).len()
+        };
         assert_eq!(
-            steps(&queued).len(),
+            count,
             usize::from(declares),
-            "{harness}: declares step_events: {declares}, queued {queued:?}"
+            "{harness}: declares step_events: {declares}"
         );
         if declares {
             assert_eq!(
@@ -642,8 +679,94 @@ async fn a_runner_publishes_step_hints_exactly_when_its_describe_declares_them()
                 "{harness}"
             );
         }
-        let expected = harness != crate::claude_code::HARNESS;
-        assert_eq!(declares, expected, "{harness} declares step_events");
+        assert!(declares, "{harness} declares step_events");
+    }
+}
+
+#[tokio::test]
+async fn claude_code_hints_keep_reported_zeros_and_observed_endings_without_cache() {
+    use crate::bridge::shim_v4::{RowKind, StepEnding, StepFacts, StepTiming};
+    let f = fixture();
+    let (key, run) = active_run(&f).await;
+    host_session_as(
+        &f,
+        &key,
+        crate::claude_code::HARNESS,
+        HarnessIdentity::ClaudeCode,
+    );
+    let session = f.runner.session(&key).unwrap().unwrap();
+    let row = json!({"role": "assistant", "content": [{"type": "text", "text": "answer"}]});
+    for (ending, status) in [
+        (StepEnding::Completed, "completed"),
+        (StepEnding::Failed, "failed"),
+        (StepEnding::Interrupted, "interrupted"),
+    ] {
+        let mut facts = super::super::store::entry_codec::for_harness(crate::claude_code::HARNESS)
+            .unwrap()
+            .decode(&row)
+            .run_facts;
+        super::super::window_ingest::fill_step_facts(
+            &mut facts,
+            &StepFacts {
+                mid: "msg_cc".into(),
+                provider: "anthropic".into(),
+                model: "claude-haiku-5-5".into(),
+                row_kind: Some(if ending == StepEnding::Failed {
+                    RowKind::ApiError
+                } else {
+                    RowKind::Normal
+                }),
+                input_tokens: Some(0),
+                cached_input_tokens: Some(0),
+                cache_write_tokens: Some(0),
+                output_tokens: Some(7),
+                reasoning_tokens: None,
+                step_timing: Some(StepTiming {
+                    started_at_ms: 10,
+                    finished_at_ms: 20,
+                    ending,
+                }),
+                ..Default::default()
+            },
+        );
+        let notice = super::notice(
+            &session,
+            None,
+            &super::RecordedStep {
+                lineage: &session.lineage,
+                ordinal: 1,
+                mid: "msg_cc",
+                run_id: &run,
+                row: &row,
+                facts: &facts,
+            },
+            Some(cache_of(300_000)),
+        )
+        .unwrap();
+        let hint = decoded(&notice);
+        assert_eq!(hint.terminal_status, status);
+        assert_eq!((hint.started_at_ms, hint.finished_at_ms), (10, 20));
+        assert_eq!(
+            (
+                hint.input_tokens,
+                hint.cached_input_tokens,
+                hint.cache_write_tokens,
+                hint.output_tokens
+            ),
+            (Some(0), Some(0), Some(0), Some(7))
+        );
+        assert_eq!(hint.reasoning_tokens, None);
+        assert_eq!(hint.reasoning_included_in_output, None);
+        assert!(hint.cache.is_none());
+        let cancelled = super::host_step(crate::claude_code::HARNESS, &row, &facts, true).unwrap();
+        assert_eq!(
+            cancelled.terminal_status,
+            if ending == StepEnding::Interrupted {
+                "cancelled"
+            } else {
+                status
+            }
+        );
     }
 }
 

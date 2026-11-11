@@ -415,6 +415,17 @@ pub trait GatewaySessions: Send + Sync {
     /// whole: told just after [`Self::response_complete`].
     fn response_usage(&self, _session_ref: &str, _message: &str, _usage: &Usage) {}
 
+    /// Timing of a request as it passes, without waiting for publication. A provider
+    /// refusal has no message id; the host joins it to Claude Code's API-error row.
+    fn model_step(
+        &self,
+        _session_ref: &str,
+        _message: Option<&str>,
+        _model: &str,
+        _timing: crate::bridge::shim_v4::StepTiming,
+    ) {
+    }
+
     /// What a main-thread response of the session shows while it streams, in order
     /// ([`LiveFrame`]): its start, the text and reasoning the model writes, and its end.
     /// Called as the bytes pass, so it must not wait.
@@ -851,12 +862,21 @@ async fn serve(
         .path_and_query()
         .map_or("/v1/messages", |path| path.as_str());
     let outbound = Bytes::from(sent);
+    let started_at_ms = step_now_ms();
     // A live test's gateway sends the request with Claude Code's own credential, read from
     // no vault and chosen by no routing; the checks above have run all the same.
     #[cfg(feature = "test-support")]
     if state.pass_through {
         let response = pass_through::send(state, hosted, parts, path, outbound).await?;
-        return respond(state, hosted, response, request.offered, None);
+        return respond(
+            state,
+            hosted,
+            response,
+            request.offered,
+            None,
+            model,
+            started_at_ms,
+        );
     }
     let mut chosen =
         credential::choose(&*state.sessions, &state.vault, &hosted.session_ref, model).await?;
@@ -962,7 +982,15 @@ async fn serve(
             });
         }
     }
-    respond(state, hosted, response, request.offered, Some(attempt))
+    respond(
+        state,
+        hosted,
+        response,
+        request.offered,
+        Some(attempt),
+        model,
+        started_at_ms,
+    )
 }
 
 /// The provider's `response` as Claude Code gets it: streamed through with the tool calls
@@ -974,7 +1002,10 @@ fn respond(
     response: Response<Incoming>,
     offered: std::collections::BTreeSet<String>,
     attempt: Option<Arc<payer::Attempt>>,
+    model: &str,
+    started_at_ms: u64,
 ) -> Result<Response<GatewayBody>, Refusal> {
+    use crate::bridge::shim_v4::{StepEnding, StepTiming};
     let status = response.status();
     let encoded = response
         .headers()
@@ -997,6 +1028,7 @@ fn respond(
     let (calls_to, calls_of) = (state.sessions.clone(), hosted.session_ref.clone());
     let (steps_to, steps_of) = (state.sessions.clone(), hosted.session_ref.clone());
     let (live_to, live_of) = (state.sessions.clone(), hosted.session_ref.clone());
+    let (finished_model, completed_model) = (model.to_owned(), model.to_owned());
     let tee = stream::Tee::new(
         response.into_body(),
         status.as_u16(),
@@ -1004,7 +1036,25 @@ fn respond(
         Arc::new(offered),
         payer::on_finish(
             attempt.clone(),
-            Box::new(move |outcome| sessions.response_finished(&session_ref, &outcome)),
+            Box::new(move |outcome| {
+                if !outcome.complete {
+                    sessions.model_step(
+                        &session_ref,
+                        outcome.message_id.as_deref(),
+                        &finished_model,
+                        StepTiming {
+                            started_at_ms,
+                            finished_at_ms: step_now_ms(),
+                            ending: if outcome.status >= 400 {
+                                StepEnding::Failed
+                            } else {
+                                StepEnding::Interrupted
+                            },
+                        },
+                    );
+                }
+                sessions.response_finished(&session_ref, &outcome);
+            }),
         ),
     )
     .with_calls(Box::new(move |message, tool_use| {
@@ -1013,6 +1063,16 @@ fn respond(
     .with_completed(payer::on_completed(
         attempt.clone(),
         Box::new(move |message, blocks, usage| {
+            steps_to.model_step(
+                &steps_of,
+                Some(message),
+                &completed_model,
+                StepTiming {
+                    started_at_ms,
+                    finished_at_ms: step_now_ms(),
+                    ending: StepEnding::Completed,
+                },
+            );
             steps_to.response_complete(&steps_of, message, blocks);
             steps_to.response_usage(&steps_of, message, usage);
         }),
@@ -1025,6 +1085,13 @@ fn respond(
     *answer.status_mut() = status;
     *answer.headers_mut() = headers;
     Ok(answer)
+}
+
+fn step_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 /// Hold a request that can't be rendered from the session's plan, or doesn't carry its

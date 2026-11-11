@@ -76,6 +76,8 @@ pub(super) struct EntryFacts {
     pub model: String,
     pub variant: Option<String>,
     pub usage: StepUsage,
+    /// Host-reported timing beside a bare message, never stored in its body.
+    pub step_timing: Option<crate::bridge::shim_v4::StepTiming>,
 }
 
 impl EntryFacts {
@@ -91,6 +93,7 @@ impl EntryFacts {
             model: String::new(),
             variant: None,
             usage: StepUsage::unreported(),
+            step_timing: None,
         }
     }
 }

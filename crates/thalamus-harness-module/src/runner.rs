@@ -736,6 +736,7 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // times on opt-in display facts, and each step's model and usage, counted once per
     // provider message id for the run and the session.
     groups::FINISH_REASON,
+    groups::STEP_EVENTS,
     groups::READ_DISPLAY_FACTS,
     groups::RUN_USAGE,
     groups::SESSION_USAGE,
@@ -997,6 +998,7 @@ fn describe_claude_code_contract() -> cortexkit_role_llm_runner::describe::RoleD
     )
     .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
     .with_extensions(vec![HOST_START_EXTENSION.to_owned()])
+    .with_step_events(step_events::policy())
 }
 
 /// The description send admission checks a delivery list against for a session on

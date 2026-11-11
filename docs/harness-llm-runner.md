@@ -699,6 +699,16 @@ Code does something of its own. The conformance kit runs against it with
 - **Reasoning tokens.** Claude Code writes `thinking_tokens: 0` beside every answer, so a
   step's reasoning count is taken from the provider's response as the gateway saw it, and
   is absent when the response reported none.
+- **Step hints.** Claude Code declares `step_events` with `{granularity:
+  "per_completed_step", history_key: "harness"}` and publishes `step.finished.v1` for
+  each completed model step, including failed or stopped steps. Each hint names the
+  runner's session id and reference, not Claude Code's native UUID, and carries the run's
+  routing decision, model, usage and start and finish times. Reported zero token counts
+  stay zero. Timing and model come from the session's request and response rows, so an
+  answer written while the module was down can publish at intake; gateway observations
+  fill only facts the journal lacks. Publication follows the durable history write without
+  changing or holding a model request. Claude Code declares no `cache_policy`, so hints
+  omit `cache`: its absence means unknown, not a cache-policy failure.
 - **An answer of reasoning alone.** Claude Code leaves it out of its next request and asks
   the model again (`[Your previous response had no visible output. …]`); the model's
   answer to that is the run's final message. The module leaves Claude Code's retry alone,

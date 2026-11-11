@@ -76,16 +76,21 @@ const PROVIDER: &str = "anthropic";
 /// report ([`Session::reasoning`]): far more than a session's file can hold unread.
 const REASONING_KEPT: usize = 1024;
 
-/// The accounting facts beside an answer: the counts Claude Code recorded from its final
-/// response row, and the reasoning tokens the response itself reported, as the gateway saw
-/// it (`reasoning`, by provider message id). Claude Code writes
-/// `output_tokens_details.thinking_tokens` beside every answer, 0 when the response
-/// reported none, so its own member can't tell a reported count from none: an answer whose
-/// response the gateway didn't see whole, or that reported none, has no reasoning count.
+#[derive(Clone)]
+struct ObservedStep {
+    message: Option<String>,
+    model: String,
+    timing: crate::bridge::shim_v4::StepTiming,
+}
+
+/// The accounting facts beside an answer: Claude Code's counts and request timing,
+/// enriched with gateway observations. Claude Code always writes thinking_tokens (even when
+/// unreported), so only the gateway can distinguish reported reasoning from unknown.
 fn step_facts(
     mid: &str,
     response: &super::journal::Response,
     reasoning: &Mutex<std::collections::VecDeque<(String, Option<u64>)>>,
+    observed: &Mutex<std::collections::VecDeque<ObservedStep>>,
 ) -> crate::bridge::shim_v4::StepFacts {
     let mut facts = response.step_facts(mid);
     let reported = reasoning
@@ -97,6 +102,24 @@ fn step_facts(
         .and_then(|(_, count)| *count);
     let counted = facts.input_tokens.is_some() || facts.output_tokens.is_some();
     facts.reasoning_tokens = reported.filter(|_| counted);
+    let mut observed = observed.lock().unwrap_or_else(|p| p.into_inner());
+    let index = observed
+        .iter()
+        .rposition(|step| step.message.as_deref() == Some(mid))
+        .or_else(|| {
+            (facts.row_kind == Some(crate::bridge::shim_v4::RowKind::ApiError))
+                .then(|| observed.iter().rposition(|step| step.message.is_none()))
+                .flatten()
+        });
+    if let Some(step) = index.and_then(|index| observed.get_mut(index)) {
+        step.message = Some(mid.to_owned());
+        if facts.model == "<synthetic>" || facts.model.is_empty() {
+            facts.model.clone_from(&step.model);
+        }
+        if facts.step_timing.is_none() {
+            facts.step_timing = Some(step.timing.clone());
+        }
+    }
     facts
 }
 
@@ -472,6 +495,8 @@ struct Session {
     /// message id, as the gateway saw the response come whole: `None` for one that reported
     /// none. The newest [`REASONING_KEPT`] are kept, in memory only.
     reasoning: Mutex<std::collections::VecDeque<(String, Option<u64>)>>,
+    /// Recent gateway timings, joined to answers or API-error rows during intake.
+    observed_steps: Mutex<std::collections::VecDeque<ObservedStep>>,
     /// Where the gateway's live frames of the session's responses go: the task passing
     /// them on to the runner ([`forward_live`]), started with the first frame.
     live: Mutex<Option<tokio::sync::mpsc::UnboundedSender<super::gateway::LiveFrame>>>,
@@ -2239,9 +2264,12 @@ impl ClaudeCodeHost {
             let mut responses = Vec::new();
             for entry in fresh.iter().filter(|entry| entry.role == "assistant") {
                 match journal.response(&entry.mid) {
-                    Ok(Some(response)) => {
-                        responses.push(step_facts(&entry.mid, &response, &session.reasoning))
-                    }
+                    Ok(Some(response)) => responses.push(step_facts(
+                        &entry.mid,
+                        &response,
+                        &session.reasoning,
+                        &session.observed_steps,
+                    )),
                     Ok(None) => {}
                     Err(error) => return self.hold_up(&runner, session, &error.to_string()),
                 }
@@ -3762,6 +3790,30 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         }
     }
 
+    fn model_step(
+        &self,
+        session_ref: &str,
+        message: Option<&str>,
+        model: &str,
+        timing: crate::bridge::shim_v4::StepTiming,
+    ) {
+        let Some(session) = self.by_reference(session_ref) else {
+            return;
+        };
+        let mut kept = session
+            .observed_steps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        kept.push_back(ObservedStep {
+            message: message.map(str::to_owned),
+            model: model.to_owned(),
+            timing,
+        });
+        while kept.len() > REASONING_KEPT {
+            kept.pop_front();
+        }
+    }
+
     /// Pass the frame on, in order, to the session's forwarder ([`forward_live`]),
     /// starting it with the session's first frame.
     fn live(&self, session_ref: &str, frame: super::gateway::LiveFrame) {
@@ -4563,6 +4615,7 @@ impl Host for ClaudeCodeHost {
             closed: AtomicBool::new(false),
             tool_uses: Mutex::default(),
             reasoning: Mutex::default(),
+            observed_steps: Mutex::default(),
             live: Mutex::default(),
             launched: Mutex::default(),
             installing: Mutex::default(),

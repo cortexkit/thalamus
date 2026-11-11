@@ -1,5 +1,5 @@
 //! Content-free step hints (`step.finished.v1`, llm-runner contract §14.3): one per
-//! finished model step of an OpenCode 2 session or a Pi head, published on
+//! finished model step of an OpenCode 2, Pi or Claude Code session, published on
 //! `ck.{acct}.live.thalamus-harness.step.finished.v1`.
 //!
 //! A step's hint is built in the store write that first counts the step under its run
@@ -141,9 +141,10 @@ pub(super) fn notice(
     if let Some(decision) = run.and_then(|run| run.route_decision_id.as_deref()) {
         hint = hint.with_route_decision_id(decision);
     }
-    // llm-runner 0.8.36 has no cache setter; these facts already passed Report::check().
-    if let Some(facts) = cache {
-        hint.cache = Some(facts);
+    // Claude Code has no cache policy; omitting cache means unknown, not a failure.
+    // Other hosts' facts already passed Report::check(); StepFinished has no cache setter.
+    if session.harness != crate::claude_code::HARNESS {
+        hint.cache = cache;
     }
     let events_ref = events_session_ref(session).unwrap_or_else(|| hint.session_ref.clone());
     match Notice::step_finished(
@@ -251,9 +252,19 @@ fn host_step(harness: &str, row: &Value, facts: &EntryFacts, cancelled: bool) ->
             finished_at_ms: super::read::pi_entry_time(row)?,
             terminal_status: ending(row["message"]["stopReason"] == "aborted"),
         }),
-        // Claude Code sessions don't declare `step_events` yet, so `notice` never gets
-        // here for them. Their hints hook in at this match, reading the step times and
-        // ending Claude Code records, once their describe declares the group.
+        crate::claude_code::HARNESS => {
+            use crate::bridge::shim_v4::StepEnding;
+            let timing = facts.step_timing.as_ref()?;
+            Some(HostStep {
+                started_at_ms: timing.started_at_ms,
+                finished_at_ms: timing.finished_at_ms,
+                terminal_status: match timing.ending {
+                    StepEnding::Completed => "completed",
+                    StepEnding::Failed => "failed",
+                    StepEnding::Interrupted => stopped,
+                },
+            })
+        }
         _ => None,
     }
 }
@@ -277,6 +288,11 @@ fn host_counts(
     row: &Value,
     usage: cortexkit_role_llm_runner::run::StepUsage,
 ) -> cortexkit_role_llm_runner::run::StepUsage {
+    // Claude Code's reader keeps the provider's reported zeros distinct from absent
+    // counts; unlike Pi, it does not fill unreported counts with zeros.
+    if harness == crate::claude_code::HARNESS {
+        return usage;
+    }
     if harness != crate::opencode2::HARNESS {
         let reading = |count: Option<u64>| count.filter(|count| *count > 0);
         let mut kept = cortexkit_role_llm_runner::run::StepUsage::unreported();
@@ -322,6 +338,11 @@ fn host_counts(
 /// The step's finish reason, normalized as `run.result`'s is (llm-runner §6.6), so no
 /// host string reaches the hint as written.
 fn finish_reason(harness: &str, facts: &EntryFacts) -> Option<String> {
+    // Claude Code's synthetic error row has a stop_reason of its own, not one the
+    // provider reported. A failed or stopped request has no known finish reason.
+    if harness == crate::claude_code::HARNESS && facts.errored {
+        return None;
+    }
     let source = super::store::entry_codec::for_harness(harness)
         .ok()?
         .finish_source()?;

@@ -73,7 +73,7 @@ impl Owned for Settled {
 
 impl Owned for Request {
     fn owned(&self) -> usize {
-        self.id.owned() + self.base.owned() + self.tail.owned()
+        self.id.owned() + self.base.owned() + self.tail.owned() + self.model.owned()
     }
 }
 

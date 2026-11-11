@@ -114,6 +114,7 @@ impl EntryCodec for Pi {
                 model: message["model"].as_str().unwrap_or_default().to_owned(),
                 variant: None,
                 usage: step_usage(usage, message),
+                step_timing: None,
             },
             created: created.unwrap_or(0),
             // Pi writes an entry once, whole: a reply when its step has ended.
