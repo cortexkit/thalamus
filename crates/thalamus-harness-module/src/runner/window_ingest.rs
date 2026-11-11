@@ -74,12 +74,17 @@ impl Runner {
         // PREFIX_UNFIT, which bounds the loop to two attempts; any other refusal ends it
         // immediately.
         //
-        // A retry reuses batch.messages; it does not reread the journal. Before making
-        // this retry reachable, keep all pre-write work repeatable on served bodies:
-        // deferred-turn settlement commits separately but removes settled work, and
-        // unused live-event orders publish nothing. Pi's edit is consumed once, but
-        // unmark_entry could strip an authored leading MARK again; normalization would
-        // need to run once outside the retry, or be made repeatable.
+        // A retry reuses `batch.messages`; it does not read the journal again. So before
+        // a writer makes this retry reachable, every step an attempt takes before its
+        // write must be safe to run twice on the same messages. Most are today: settling
+        // a turn that had no owner commits on its own and then finds nothing left to
+        // settle, and the place an attempt reserves for these messages in the session's
+        // live event stream (`next_order`) publishes nothing when no write follows. Pi's
+        // own edit of an entry is taken off the message the first time. One step is not
+        // safe: a Pi message is stored without the mark the module puts in front of text
+        // Pi would otherwise run as a command (`pi_head::unmark_entry`), and a second
+        // pass would also remove a mark the author typed. That step would have to run
+        // once, outside the retry, or be made repeatable.
         loop {
             let result = self
                 .batch_locked_attempt(
