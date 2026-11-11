@@ -6544,6 +6544,29 @@ async fn an_entries_page_and_a_render_report_each_log_one_line() {
         served[0].fields["entries"],
         page["entries"].as_array().unwrap().len().to_string()
     );
+    // The line also says what the read asked for: this one named nothing and set no
+    // limit of its own.
+    assert_eq!(served[0].fields["select"], "after");
+    assert_eq!(served[0].fields["named"], "-");
+    assert_eq!(served[0].fields["limit"], "-");
+    // A read that names messages says how many, never which.
+    let first = page["entries"][0]["mid"].as_str().unwrap().to_owned();
+    call_as(
+        &runner,
+        &provider,
+        "session.entries",
+        json!({"select": {"by": "mids", "mids": [first.clone()]}, "detail": "full"}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("a named read refused: {refusal:?}"));
+    let named = logged.taken();
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert_eq!(named[0].fields["select"], "mids");
+    assert_eq!(named[0].fields["named"], "1");
+    assert!(
+        !format!("{:?}", named[0].fields).contains(&first),
+        "{named:?}"
+    );
 
     let (_, answer) = f
         .endpoint
