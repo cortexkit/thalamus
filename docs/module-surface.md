@@ -234,6 +234,12 @@ of the check, the check's answer and the file's size before and after. The longe
 is how long the running module would hold its store's writer for one such delete. Lines
 of expired or retired sessions are left to retention.
 
+Nothing else should have the store open while the command runs. A reader that keeps it
+open (a backup in progress, say) stops the write-ahead log from being folded back: the
+log grows while the rows are deleted, and the command then prints `checkpoint: not
+finished`. The store is compacted and correct in that case, and its file shrinks at a
+later checkpoint, which the running module makes.
+
 `--dry-run` opens the store read-only, prints the same counts and writes nothing (SQLite
 may leave an empty `store.db-wal` and a `store.db-shm` beside a store that had none, as
 for any reader). Run it on a copy first.

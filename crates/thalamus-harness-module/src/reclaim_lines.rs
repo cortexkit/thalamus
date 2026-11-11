@@ -215,13 +215,26 @@ pub(crate) fn reclaim(
     drop(store);
     room_for_a_copy(&path, available)?;
     let started = Instant::now();
-    db.with_conn(|conn| {
+    let checkpoint_busy: bool = db.with_conn(|conn| {
         conn.execute_batch("VACUUM")?;
         // The compacted pages are in the `-wal` until a checkpoint writes them back;
-        // the file shrinks then.
-        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        // the file shrinks then. The pragma's first column is 1 when it could not
+        // finish because another process has the store open.
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            r.get::<_, i64>(0).map(|busy| busy != 0)
+        })
     })?;
     writeln!(out, "vacuum: {} ms", started.elapsed().as_millis())?;
+    if checkpoint_busy {
+        // The store is compacted and correct, but its file keeps its old size until a
+        // later checkpoint, which the module makes while it runs. Said plainly, so the
+        // sizes printed below aren't read as a failed compaction.
+        writeln!(
+            out,
+            "checkpoint: not finished, another process has the store open; \
+             the file shrinks at a later checkpoint"
+        )?;
+    }
     let started = Instant::now();
     let problems: Vec<String> = db.with_read(|conn| {
         let mut query = conn.prepare("PRAGMA integrity_check")?;
