@@ -449,7 +449,9 @@ impl Store {
     }
 
     /// Drop every tombstone kept longer than [`TOMBSTONE_KEPT_MS`] before `now`.
+    #[track_caller]
     pub(crate) fn prune_tool_call_tombstones(&self, now: u64) -> Result<usize, Error> {
+        let _timing = super::WriterTiming::new("");
         Ok(self.db.with_conn_fenced(|tx| {
             tx.execute(
                 "DELETE FROM harness_runner_tool_call WHERE state='tombstone' AND changed_at<?1",

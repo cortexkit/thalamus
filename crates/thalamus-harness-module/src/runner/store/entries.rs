@@ -119,6 +119,42 @@ pub(crate) struct Released {
     pub next: Option<(String, u64)>,
     pub released: usize,
     pub kept: usize,
+    /// A picked row changed while the host was being read. Retry from the previous
+    /// cursor rather than marking the pass complete or skipping the changed row.
+    pub changed: bool,
+}
+
+type MaintenanceRow = (String, u64, String, String, Option<String>, bool);
+
+/// Rows and the reader needed to check them, detached from the snapshot that picked
+/// them. Host I/O must finish before a writer is taken to apply the batch.
+pub(crate) struct ReplyBatch {
+    rows: Vec<MaintenanceRow>,
+    next: Option<(String, u64)>,
+    reader: std::sync::Arc<dyn super::harness_content::HarnessContent>,
+    found: std::collections::HashMap<String, serde_json::Value>,
+}
+
+impl ReplyBatch {
+    /// Read every picked body when releasing held copies, or only the unheld replies
+    /// when resealing. The caller runs this after dropping the read snapshot.
+    pub(crate) fn read(mut self, held: bool) -> rusqlite::Result<Self> {
+        let mids: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|row| held || row.4.is_none())
+            .map(|row| row.2.as_str())
+            .collect();
+        if !mids.is_empty() {
+            #[cfg(test)]
+            super::count_held_body_read();
+            self.found = self
+                .reader
+                .messages(&mids)
+                .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
+        }
+        Ok(self)
+    }
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Catalog {
@@ -566,7 +602,7 @@ impl Tx<'_> {
         }
     }
 
-    /// One batch of moving a session's model replies to the digest of their cleaned
+    /// Pick one batch for moving a session's model replies to the digest of their cleaned
     /// served form, for a session that serves its replies cleaned
     /// ([`Self::cleans_replies`]). A reply ingested before replies were served cleaned
     /// had its digest and descriptor record taken over the strip list's form alone;
@@ -576,15 +612,13 @@ impl Tx<'_> {
     /// record, and a body the runner holds is replaced by its cleaned form. A reply
     /// already on the cleaned digest is left alone; one the harness changed or no longer
     /// holds is kept as it is, and reads refuse it as they did.
-    pub(crate) fn reseal_replies(
+    pub(crate) fn pick_replies(
         &self,
-        codec: &dyn super::entry_codec::EntryCodec,
         after: Option<(String, u64)>,
         limit: usize,
-    ) -> rusqlite::Result<Released> {
+    ) -> rusqlite::Result<ReplyBatch> {
         let (lineage, ordinal) = after.unwrap_or_default();
-        type Row = (String, u64, String, String, Option<String>, bool);
-        let rows: Vec<Row> = self
+        let rows: Vec<MaintenanceRow> = self
             .tx
             .prepare(
                 "SELECT lineage, ordinal, mid, entry_digest, raw, tag_rendered FROM harness_runner_entry
@@ -605,30 +639,42 @@ impl Tx<'_> {
             .last()
             .filter(|_| rows.len() == limit)
             .map(|(lineage, ordinal, ..)| (lineage.clone(), *ordinal));
-        let (mut released, mut kept) = (0, 0);
-        if rows.is_empty() {
-            return Ok(Released {
-                next,
-                released,
-                kept,
-            });
-        }
-        let reader = self.content_reader()?;
+        Ok(ReplyBatch {
+            rows,
+            next,
+            reader: self.content_reader()?,
+            found: Default::default(),
+        })
+    }
+
+    /// Apply only rows whose identity, digest and held body still match the snapshot;
+    /// otherwise the next pass must read the changed row again before deciding.
+    pub(crate) fn reseal_replies(
+        &self,
+        codec: &dyn super::entry_codec::EntryCodec,
+        batch: ReplyBatch,
+    ) -> rusqlite::Result<Released> {
+        let ReplyBatch {
+            rows,
+            next,
+            reader,
+            found,
+        } = batch;
         let profile = reader.profile();
-        let unheld: Vec<&str> = rows
-            .iter()
-            .filter(|row| row.4.is_none())
-            .map(|row| row.2.as_str())
-            .collect();
-        let found = if unheld.is_empty() {
-            std::collections::HashMap::new()
-        } else {
-            reader
-                .messages(&unheld)
-                .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?
-        };
+        let (mut released, mut kept, mut changed) = (0, 0, false);
         let unreadable = |error: String| refusal(EntryError::ContentUnreadable(error));
         for (lineage, ordinal, mid, digest, raw, tag_rendered) in rows {
+            if !self.maintenance_row_unchanged(
+                &lineage,
+                ordinal,
+                &mid,
+                &digest,
+                &raw,
+                tag_rendered,
+            )? {
+                changed = true;
+                continue;
+            }
             let body = match &raw {
                 Some(raw) => serde_json::from_str::<serde_json::Value>(raw).map_err(|e| {
                     rusqlite::Error::FromSqlConversionFailure(4, Type::Text, Box::new(e))
@@ -684,7 +730,34 @@ impl Tx<'_> {
             next,
             released,
             kept,
+            changed,
         })
+    }
+
+    fn maintenance_row_unchanged(
+        &self,
+        lineage: &str,
+        ordinal: u64,
+        mid: &str,
+        digest: &str,
+        raw: &Option<String>,
+        tag_rendered: bool,
+    ) -> rusqlite::Result<bool> {
+        self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_entry
+            WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3 AND mid=?4
+            AND entry_digest=?5 AND raw IS ?6 AND tag_rendered=?7)",
+            params![
+                self.session_ref,
+                lineage,
+                ordinal,
+                mid,
+                digest,
+                raw,
+                tag_rendered
+            ],
+            |r| r.get(0),
+        )
     }
 
     /// Whether this session serves its model replies cleaned of echoed tags
@@ -780,24 +853,24 @@ impl Tx<'_> {
             .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(e)))
     }
 
-    /// Hand back to the harness up to `limit` message bodies the runner still holds,
+    /// Pick up to `limit` message bodies the runner still holds to check against the harness,
     /// after `after` (a lineage and ordinal), in key order. A body is dropped only when
     /// the harness holds the same message: its served form there, under the strip rule
     /// for that message, has the digest taken at intake. A message served with members
     /// its strip list now leaves out stays held, as do bodies the harness never stores
-    /// and bodies whose copy there differs. Returns the key
-    /// to continue after, or `None` once every held row was visited, with counts.
-    pub(crate) fn release_held(
+    /// and bodies whose copy there differs. The detached batch keeps the cursor so its
+    /// apply transaction can resume the pass after checking the picked rows again.
+    pub(crate) fn pick_held(
         &self,
         codec: &dyn super::entry_codec::EntryCodec,
         after: Option<(String, u64)>,
         limit: usize,
-    ) -> rusqlite::Result<Released> {
+    ) -> rusqlite::Result<ReplyBatch> {
         let (lineage, ordinal) = after.unwrap_or_default();
         let rows = self
             .tx
             .prepare(
-                "SELECT lineage, ordinal, mid, entry_digest, raw FROM harness_runner_entry
+                "SELECT lineage, ordinal, mid, entry_digest, raw, tag_rendered FROM harness_runner_entry
                  WHERE session_ref=?1 AND raw IS NOT NULL AND (lineage, ordinal) > (?2, ?3)
                  ORDER BY lineage, ordinal LIMIT ?4",
             )?
@@ -815,6 +888,7 @@ impl Tx<'_> {
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
                         r.get::<_, String>(4)?,
+                        r.get::<_, bool>(5)?,
                     ))
                 },
             )?
@@ -824,38 +898,52 @@ impl Tx<'_> {
             .filter(|_| rows.len() == limit)
             .map(|(lineage, ordinal, ..)| (lineage.clone(), *ordinal));
         let mut candidates = Vec::new();
-        for (lineage, ordinal, mid, digest, raw) in rows {
+        for (lineage, ordinal, mid, digest, raw, tag_rendered) in rows {
             let value: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
                 rusqlite::Error::FromSqlConversionFailure(4, Type::Text, Box::new(e))
             })?;
             if codec.decode(&value).native && super::harness_content::is_digest_of(&value, &digest)
             {
-                candidates.push((lineage, ordinal, mid, digest, value));
+                candidates.push((lineage, ordinal, mid, digest, Some(raw), tag_rendered));
             }
         }
-        let mut released = 0;
-        let mut kept = 0;
-        if candidates.is_empty() {
-            return Ok(Released {
-                next,
-                released,
-                kept,
-            });
-        }
-        let reader = self.content_reader()?;
+        Ok(ReplyBatch {
+            rows: candidates,
+            next,
+            reader: self.content_reader()?,
+            found: Default::default(),
+        })
+    }
+
+    pub(crate) fn release_held(&self, batch: ReplyBatch) -> rusqlite::Result<Released> {
+        let ReplyBatch {
+            rows,
+            next,
+            reader,
+            found,
+        } = batch;
         let cleans = self.cleans_replies()?;
-        let mids: Vec<&str> = candidates
-            .iter()
-            .map(|(_, _, mid, ..)| mid.as_str())
-            .collect();
-        let found = reader
-            .messages(&mids)
-            .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
-        for (lineage, ordinal, mid, digest, stored) in &candidates {
+        let (mut released, mut kept, mut changed) = (0, 0, false);
+        for (lineage, ordinal, mid, digest, raw, tag_rendered) in &rows {
+            if !self.maintenance_row_unchanged(
+                lineage,
+                *ordinal,
+                mid,
+                digest,
+                raw,
+                *tag_rendered,
+            )? {
+                changed = true;
+                continue;
+            }
+            let stored: serde_json::Value =
+                serde_json::from_str(raw.as_deref().unwrap()).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(4, Type::Text, Box::new(e))
+                })?;
             // A message served with a member its profile now strips keeps its body: the
             // host may still rewrite that member, and a digest only detects the change,
             // it can't restore what was served.
-            if super::harness_content::carries_stripped(reader.profile(), stored)
+            if super::harness_content::carries_stripped(reader.profile(), &stored)
                 .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?
             {
                 kept += 1;
@@ -882,6 +970,7 @@ impl Tx<'_> {
             next,
             released,
             kept,
+            changed,
         })
     }
 

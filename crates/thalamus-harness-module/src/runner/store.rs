@@ -21,6 +21,39 @@ use std::{
 };
 use tokio::sync::watch;
 
+// A step has 30 s, but a healthy write takes under a millisecond: a quarter second
+// waiting for or holding the shared writer is already a fault worth a log line.
+const LONG_WRITER_CALL: std::time::Duration = std::time::Duration::from_millis(250);
+
+struct WriterTiming<'a> {
+    session: &'a str,
+    caller: &'static std::panic::Location<'static>,
+    started: std::time::Instant,
+}
+
+impl<'a> WriterTiming<'a> {
+    #[track_caller]
+    fn new(session: &'a str) -> Self {
+        Self {
+            session,
+            caller: std::panic::Location::caller(),
+            started: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Drop for WriterTiming<'_> {
+    fn drop(&mut self) {
+        let elapsed = self.started.elapsed();
+        if elapsed > LONG_WRITER_CALL {
+            tracing::warn!(target: "store", session = self.session,
+                held_ms = elapsed.as_millis() as u64,
+                caller = %format_args!("{}:{}", self.caller.file(), self.caller.line()),
+                "long writer call");
+        }
+    }
+}
+
 mod retention;
 pub(crate) mod retention_fence;
 // Entry storage is installed but does not replace the legacy session record yet.
@@ -955,7 +988,9 @@ impl Tx<'_> {
 }
 
 impl Store {
+    #[track_caller]
     pub fn open(store: Arc<SqliteStore>) -> Result<Self, Error> {
+        let _timing = WriterTiming::new("");
         thalamus_harness::ledger::llm_runner::enable(&store)?;
         thalamus_harness::ledger::llm_runner::enable_window(&store)?;
         if store
@@ -1129,6 +1164,7 @@ impl Store {
         }
         self.transact(session_ref, f)
     }
+    #[track_caller]
     fn transact<T>(
         &self,
         session_ref: &str,
@@ -1146,7 +1182,8 @@ impl Store {
             .clone();
         let payer = self.payer.read().unwrap_or_else(|p| p.into_inner()).clone();
         let changed = std::cell::RefCell::new(None);
-        let (value, appended, finished, hints, turns) = self
+        let timing = WriterTiming::new(session_ref);
+        let result = self
             .db
             .with_conn_fenced(|tx| {
                 #[cfg(test)]
@@ -1174,7 +1211,9 @@ impl Store {
                 let appended = handle.flush()?;
                 Ok((value, appended || lifetime, finished, hints, turns))
             })
-            .map_err(|error| typed_store_error(changed.into_inner(), error))?;
+            .map_err(|error| typed_store_error(changed.into_inner(), error));
+        drop(timing);
+        let (value, appended, finished, hints, turns) = result?;
         // The transaction has committed. Queueing never waits on the bus.
         if let (Some(publisher), Some(hints)) = (publisher, hints) {
             let (hints, missing): (Vec<_>, Vec<_>) = hints
@@ -1206,6 +1245,7 @@ impl Store {
     /// store's removals journal (`kind`, `ids`) and synced first, then `f` runs in the
     /// transaction that records it as applied. The write is fenced like [`Store::write`],
     /// and the events `f` queues are appended before the commit.
+    #[track_caller]
     pub fn remove<T>(
         &self,
         session_ref: &str,
@@ -1227,7 +1267,9 @@ impl Store {
         // 0.4.0 `remove` appended first and did not fence the erase.
         let mut out = None;
         let payer = self.payer.read().unwrap_or_else(|p| p.into_inner()).clone();
-        self.db
+        let timing = WriterTiming::new(session_ref);
+        let result = self
+            .db
             .remove(kind, ids, |tx, _| {
                 #[cfg(test)]
                 let _holding = Holding::writer();
@@ -1249,7 +1291,9 @@ impl Store {
                 out = Some((value, handle.flush()? || lifetime, finished));
                 Ok(())
             })
-            .map_err(|error| crate::removals::describe(&error))?;
+            .map_err(|error| crate::removals::describe(&error));
+        drop(timing);
+        result?;
         let (value, appended, finished) = out.expect("a removal that committed ran its erase");
         self.finish_routing(session_ref, finished);
         if let Some(payer) = &payer {
@@ -1261,6 +1305,57 @@ impl Store {
         }
         Ok(value)
     }
+    pub(crate) async fn release_held_later(
+        &self,
+        session_ref: &str,
+        codec: &'static dyn entry_codec::EntryCodec,
+        after: Option<(String, u64)>,
+        limit: usize,
+    ) -> Result<entries::Released, Error> {
+        let batch = self.snapshot(session_ref, |tx| tx.pick_held(codec, after, limit))?;
+        let store = self.clone();
+        let session_ref = session_ref.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let batch = batch.read(true)?;
+            store.write(&session_ref, |tx| tx.release_held(batch))
+        })
+        .await?
+    }
+
+    pub(crate) async fn reseal_replies_later(
+        &self,
+        session_ref: &str,
+        codec: &'static dyn entry_codec::EntryCodec,
+        after: Option<(String, u64)>,
+        limit: usize,
+    ) -> Result<entries::Released, Error> {
+        let batch = self.snapshot(session_ref, |tx| tx.pick_replies(after, limit))?;
+        let store = self.clone();
+        let session_ref = session_ref.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let batch = batch.read(false)?;
+            store.write(&session_ref, |tx| tx.reseal_replies(codec, batch))
+        })
+        .await?
+    }
+
+    pub(crate) async fn release_call_args_later(
+        &self,
+        session_ref: &str,
+        codec: &'static dyn entry_codec::EntryCodec,
+        after: Option<(String, u64)>,
+        limit: usize,
+    ) -> Result<entries::Released, Error> {
+        let batch = self.snapshot(session_ref, |tx| tx.pick_call_args(after, limit))?;
+        let store = self.clone();
+        let session_ref = session_ref.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let batch = batch.read()?;
+            store.write(&session_ref, |tx| tx.release_call_args(codec, batch))
+        })
+        .await?
+    }
+
     /// Whether the store's single writer becomes free within `wait`. The check runs on a
     /// blocking thread because the writer is a synchronous mutex; a check that outlives
     /// `wait` finishes later on that thread, taking and releasing the writer without

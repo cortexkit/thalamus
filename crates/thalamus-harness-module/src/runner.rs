@@ -72,6 +72,8 @@ pub(crate) mod subscribe;
 pub(crate) mod test_providers;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_isolation;
 mod turn_events;
 #[cfg(test)]
 pub(crate) use tests::fakes as test_fakes;
@@ -1615,6 +1617,7 @@ pub struct Runner {
     plans: Option<Arc<dyn Provider>>,
     billing: std::sync::RwLock<Option<Arc<billing::Billing>>>,
     locks: Mutex<BTreeMap<String, Arc<session_lock::SessionMutex>>>,
+    sweep_skips: Mutex<BTreeMap<String, SweepSkip>>,
     send_gates: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     observation_errors: Mutex<BTreeMap<String, String>>,
     wake: Arc<tokio::sync::Notify>,
@@ -1709,6 +1712,12 @@ pub(crate) struct Compacting {
     /// Where a moved session's first view waits to be installed before its first step
     /// (`install-moved-view`), or `None` when this module takes no moved sessions.
     pub(crate) moved_views: Option<std::path::PathBuf>,
+}
+
+struct SweepSkip {
+    since: tokio::time::Instant,
+    passes: u64,
+    warned: bool,
 }
 
 /// How far a session's reseal pass got, and when it may run again after a failure.
@@ -1902,6 +1911,7 @@ impl Runner {
             plans,
             billing: std::sync::RwLock::new(None),
             locks: Mutex::new(BTreeMap::new()),
+            sweep_skips: Default::default(),
             send_gates: Mutex::new(BTreeMap::new()),
             observation_errors: Mutex::new(BTreeMap::new()),
             model_inputs: Mutex::new(BTreeMap::new()),
@@ -2207,6 +2217,17 @@ impl Runner {
     #[cfg(test)]
     pub(crate) fn forget_cached_bodies(&self, session_ref: &str) {
         self.store.content.forget(session_ref);
+    }
+
+    #[track_caller]
+    fn try_lock_quiet(&self, session_ref: &str) -> Option<session_lock::SessionGuard> {
+        self.locks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(session_ref.to_owned())
+            .or_insert_with(|| Arc::new(session_lock::SessionMutex::new(session_ref)))
+            .clone()
+            .try_lock_quiet(std::panic::Location::caller())
     }
 
     #[cfg(test)]

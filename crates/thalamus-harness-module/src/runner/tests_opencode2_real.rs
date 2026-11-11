@@ -1192,7 +1192,7 @@ async fn real_opencode2_session_renders_its_compaction_view() {
     };
     let before = blocks_digest().await;
     assert_ne!(before.0, "uncleaned", "a read served the uncleaned record");
-    rig.runner.reseal_replies(&reference, &session);
+    rig.runner.reseal_replies(&reference, &session).await;
     assert_eq!(digest_of(), cleaned, "the reseal pass moved the reply");
     assert_eq!(
         blocks_digest().await,

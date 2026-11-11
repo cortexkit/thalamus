@@ -397,7 +397,9 @@ const INLINE_RECORD_BYTES: i64 = 32 * 1024;
 impl Store {
     /// Read every stored part into memory, so a record decodes on any path. At open,
     /// after [`Store::drop_unnamed_parts`].
+    #[track_caller]
     pub(crate) fn load_parts(&self) -> Result<usize, Error> {
+        let _timing = super::WriterTiming::new("");
         let parts: Vec<(String, String)> = self.db.with_conn(|c| {
             c.prepare("SELECT digest, json FROM harness_runner_session_part")?
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -415,10 +417,12 @@ impl Store {
     /// members inline, so they move to the parts table now. A record moves them at its
     /// next write anyway, but an idle session can go days without one, and until then
     /// every read of its record parses its whole plan.
+    #[track_caller]
     pub(crate) fn move_inline_parts<T: DeserializeOwned + Serialize>(
         &self,
         now: u64,
     ) -> Result<usize, Error> {
+        let _timing = super::WriterTiming::new("");
         let inline: Vec<String> = self.db.with_conn(|c| {
             c.prepare(
                 "SELECT session_ref FROM harness_runner_session
@@ -440,7 +444,9 @@ impl Store {
 
     /// Remove the parts no session record names any more (a plan replaced, a session
     /// erased). At start, before anything reads or writes a record.
+    #[track_caller]
     pub(crate) fn drop_unnamed_parts(&self) -> Result<usize, Error> {
+        let _timing = super::WriterTiming::new("");
         Ok(self.db.with_conn(|c| {
             let mut named = BTreeSet::new();
             let mut rows = c.prepare("SELECT record FROM harness_runner_session")?;
