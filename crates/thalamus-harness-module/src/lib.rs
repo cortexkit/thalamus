@@ -51,6 +51,7 @@ mod routing;
 pub mod runner;
 pub mod session_events;
 pub mod session_rows;
+pub mod staging;
 mod stream_digest;
 pub mod vault_relay;
 pub mod wire;

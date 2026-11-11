@@ -1,0 +1,173 @@
+use super::*;
+use crate::holder::{compat::Digests, record::HolderRecord};
+use serde_json::json;
+
+fn fixture() -> (tempfile::TempDir, HolderRecord, Compat) {
+    let dir = tempfile::tempdir().unwrap();
+    let identity = thalamus_harness::process_identity::read_identity(std::process::id())
+        .unwrap()
+        .unwrap();
+    let record: HolderRecord = serde_json::from_value(json!({
+        "version": 1, "host_id": "opencode2",
+        "holder": {"identity": identity, "exe_digest": "image", "protocol": "thalamus-holder/1"},
+        "keeper": {"identity": identity, "protocol": crate::holder::KEEPER_PROTOCOL},
+        "host": {"identity": identity, "kind": "opencode2"},
+        "control_endpoint": "127.0.0.1:1", "pin": "pinned-image",
+        "launch_digest": "launch", "digest_algorithm": crate::holder::digest::ALGORITHM,
+        "plugin": {"digest": "plugin", "protocols_in_use": ["opencode2-plugin/1"]},
+    }))
+    .unwrap();
+    let mut compat = Compat::this_build();
+    compat.digests.insert(
+        "opencode2".into(),
+        Digests {
+            algorithm: crate::holder::digest::ALGORITHM.into(),
+            launch: "launch".into(),
+            plugin: "plugin".into(),
+        },
+    );
+    (dir, record, compat)
+}
+
+fn save(dir: &Path, record: &HolderRecord) {
+    record::write_record(&record::record_path(dir, &record.host_id), record).unwrap();
+}
+
+#[test]
+fn staging_routes_plugin_launch_and_algorithm_changes_terminally() {
+    let (dir, record, mut compat) = fixture();
+    save(dir.path(), &record);
+    assert_eq!(
+        check(dir.path(), &compat).unwrap().placement,
+        Placement::Restart
+    );
+    for field in ["plugin", "launch", "algorithm"] {
+        let mut changed = compat.clone();
+        let digests = changed.digests.get_mut("opencode2").unwrap();
+        match field {
+            "plugin" => digests.plugin = "new-plugin".into(),
+            "launch" => digests.launch = "new-launch".into(),
+            _ => digests.algorithm = "new-algorithm".into(),
+        }
+        assert_eq!(
+            check(dir.path(), &changed).unwrap().placement,
+            Placement::Terminal,
+            "{field}"
+        );
+    }
+    compat.digests.clear();
+    assert_eq!(
+        check(dir.path(), &compat).unwrap().placement,
+        Placement::Terminal
+    );
+}
+
+#[test]
+fn staging_refuses_each_unserved_protocol_even_when_the_plugin_also_changes() {
+    let (dir, record, compat) = fixture();
+    for field in ["holder", "keeper", "plugin"] {
+        let mut changed = record.clone();
+        match field {
+            "holder" => changed.holder.protocol = "future-holder".into(),
+            "keeper" => changed.keeper.as_mut().unwrap().protocol = "future-keeper".into(),
+            _ => {
+                changed
+                    .plugin
+                    .protocols_in_use
+                    .insert("future-plugin".into());
+            }
+        }
+        changed.plugin.digest = "different".into();
+        save(dir.path(), &changed);
+        let decision = check(dir.path(), &compat).unwrap();
+        assert_eq!(decision.placement, Placement::Refused, "{field}");
+        assert_eq!(decision.protocols.len(), 1, "{decision:?}");
+    }
+}
+
+#[test]
+fn staging_refuses_an_unknown_plugin_protocol_inventory() {
+    let (dir, mut record, compat) = fixture();
+    record.plugin.protocols_in_use.clear();
+    save(dir.path(), &record);
+    let decision = check(dir.path(), &compat).unwrap();
+    assert_eq!(decision.placement, Placement::Refused);
+    assert!(decision.protocols[0].contains("inventory is unknown"));
+    assert!(decision.protocols[0].contains("terminal placement is required"));
+}
+
+#[test]
+fn staging_accepts_supported_older_protocols_and_ignores_gone_records() {
+    let (dir, mut record, mut compat) = fixture();
+    record.holder.protocol = "older-holder".into();
+    record.keeper.as_mut().unwrap().protocol = "older-keeper".into();
+    record.plugin.protocols_in_use.insert("older-plugin".into());
+    compat.holder_protocols.insert("older-holder".into());
+    compat.keeper_protocols.insert("older-keeper".into());
+    compat.plugin_protocols.insert("older-plugin".into());
+    save(dir.path(), &record);
+    assert_eq!(
+        check(dir.path(), &compat).unwrap().placement,
+        Placement::Restart
+    );
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "read line"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let gone = thalamus_harness::process_identity::read_identity(child.id())
+        .unwrap()
+        .unwrap();
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    record.holder.identity = gone.clone();
+    record.keeper.as_mut().unwrap().identity = gone.clone();
+    record.host.as_mut().unwrap().identity = gone;
+    record.holder.protocol = "unsupported".into();
+    record.plugin.digest = "different".into();
+    save(dir.path(), &record);
+    assert_eq!(
+        check(dir.path(), &compat).unwrap().placement,
+        Placement::Restart
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn staging_reads_only_records_never_the_store_or_a_secret_and_writes_nothing() {
+    let (dir, record, compat) = fixture();
+    let holders = dir.path().join("holders");
+    std::fs::create_dir(&holders).unwrap();
+    save(&holders, &record);
+    // Opening either FIFO to read would block: neither has a writer. The decision
+    // must finish using only the record, including when the holder cannot be reached.
+    for path in [
+        dir.path().join("store.db"),
+        holders.join("opencode2.secret"),
+    ] {
+        assert!(std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let before = std::fs::read(holders.join("opencode2.json")).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let read = holders.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(check(&read, &compat));
+    });
+    assert_eq!(
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("the decision opened a FIFO instead of reading only holder records")
+            .unwrap()
+            .placement,
+        Placement::Restart
+    );
+    assert_eq!(
+        std::fs::read(holders.join("opencode2.json")).unwrap(),
+        before
+    );
+    assert_eq!(std::fs::read_dir(&holders).unwrap().count(), 2);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}

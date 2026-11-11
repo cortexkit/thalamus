@@ -24,12 +24,18 @@ pub enum Command {
     /// `launch-digests` and the arguments after it: the launch and plugin digests this
     /// build gives each held host of a module data folder, printed without launching.
     LaunchDigests(Vec<OsString>),
+    /// Read-only placement decision from holder records and candidate configuration.
+    StageCompatibility(Vec<OsString>),
     /// `restore-agents` and the arguments after it, which its own parser reads.
     RestoreAgents(Vec<OsString>),
 }
 
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error> {
     let mut args = args.into_iter().peekable();
+    if args.peek().is_some_and(|arg| arg == "stage-compatibility") {
+        args.next();
+        return Ok(Command::StageCompatibility(args.collect()));
+    }
     if args
         .peek()
         .is_some_and(|arg| arg == thalamus_high_water::restore_install::SUBCOMMAND)

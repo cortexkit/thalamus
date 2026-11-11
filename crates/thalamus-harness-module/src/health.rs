@@ -355,6 +355,7 @@ impl Health {
             .upgrade()
         {
             metrics["recovery"] = runner.recovery_status();
+            metrics["placement_live_runs"] = serde_json::json!(runner.placement_live_runs());
             if let Some(payer) = runner.payer() {
                 metrics["payer"] = payer.health_detail();
             }

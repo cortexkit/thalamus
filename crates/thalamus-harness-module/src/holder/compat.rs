@@ -57,7 +57,12 @@ impl SilentHolders {
 /// family and the version its requests carry: the hosted Pi head's attach (`pi-head`,
 /// `protocol_version` 4 in `crate::pi_head::open`) and the OpenCode 2 plugin's routes
 /// (`opencode2-plugin`, which carries no version yet, so version 1).
-pub const PLUGIN_PROTOCOLS: &[&str] = &["opencode2-plugin/1", "pi-head/4"];
+pub fn plugin_protocols() -> Vec<String> {
+    vec![
+        crate::opencode2::plugin_protocol(),
+        crate::pi_head::open::plugin_protocol(),
+    ]
+}
 
 /// The keeper protocols this build serves: a holder of an earlier build keeps speaking its
 /// own with the keeper it already runs, so this build adopts it only if it knows that one.
@@ -106,7 +111,12 @@ impl Compat {
         Self {
             holder_protocols: set(&found.serves_holder_protocols, super::HOLDER_PROTOCOLS),
             keeper_protocols: set(&found.serves_keeper_protocols, KEEPER_PROTOCOLS),
-            plugin_protocols: set(&found.serves_plugin_protocols, PLUGIN_PROTOCOLS),
+            plugin_protocols: found
+                .serves_plugin_protocols
+                .clone()
+                .unwrap_or_else(plugin_protocols)
+                .into_iter()
+                .collect(),
             digests: BTreeMap::new(),
             silent: SilentHolders::default(),
         }

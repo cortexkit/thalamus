@@ -27,6 +27,15 @@ use hyper::StatusCode;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+/// Bump when the plugin/module exchange changes so that an older plugin can no
+/// longer be served. Staging relies on this version to refuse incompatible module builds;
+/// the current exchange has no independent version field on each request.
+pub(crate) const PROTOCOL_VERSION: u64 = 1;
+
+pub(crate) fn plugin_protocol() -> String {
+    format!("opencode2-plugin/{PROTOCOL_VERSION}")
+}
+
 pub const SURFACE: &str = "/oc2/surface";
 pub const SURFACE_CONFIRM: &str = "/oc2/surface/confirm";
 pub const TOOLS_EXECUTE: &str = "/oc2/tools/execute";

@@ -24,9 +24,9 @@
 //! - `PI_BIN`: Pi 1.5.0.
 //!
 //! The file builds only with the `restart-survival-real` feature (see this crate's
-//! `Cargo.toml`), so no other test run starts these cases. Linux only for now: the macOS
-//! cases need the macOS staging of the same hosts.
-#![cfg(target_os = "linux")]
+//! `Cargo.toml`), so no other test run starts these cases. macOS stages the same accepted
+//! hosts through `probes/macos-hosts/fetch.sh` and uses the daemon's carried process group.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use cortexkit_test_support::ckdev_binary;
 use serde_json::{json, Value};
@@ -56,6 +56,17 @@ mod pinned_daemon;
 mod process;
 #[path = "support/scratch.rs"]
 mod scratch;
+
+#[path = "restart_survival_real/staging.rs"]
+mod staging_cases;
+
+#[cfg(target_os = "macos")]
+#[path = "restart_survival_real/fleet.rs"]
+mod staging_fleet;
+
+#[cfg(target_os = "macos")]
+#[path = "restart_survival_real/macos.rs"]
+mod macos;
 
 /// How long the daemon may take to start the module, and to start it again after a crash.
 const MODULE_START: Duration = Duration::from_secs(60);
@@ -161,11 +172,20 @@ impl Rig {
     /// module with. The module's `HOME` is the rig's `home` folder in any case: a hosted Pi
     /// head reads the person's Pi settings there.
     async fn start_with_env(label: &str, module_config: Value, module_env: Value) -> Self {
+        Self::start_binary(label, module_config, module_env, None).await
+    }
+
+    async fn start_binary(
+        label: &str,
+        module_config: Value,
+        module_env: Value,
+        binary: Option<PathBuf>,
+    ) -> Self {
         let root = std::fs::canonicalize(scratch::scratch(label)).unwrap();
         let hosts = Hosts::staged(&root.join("versions")).await;
         let daemon_exe = pinned_daemon_exe();
-        let staged = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
-        assert_eq!(staged.file_name().unwrap(), "ckdev-thalamus-harness");
+        let staged =
+            binary.unwrap_or_else(|| ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness")));
         for dir in [
             "bin",
             "home",
@@ -174,6 +194,7 @@ impl Rig {
             "data",
             "cache",
             "state",
+            "work-demo",
         ] {
             scratch::create_private_dir_all(&root.join(dir)).unwrap();
         }
@@ -181,10 +202,26 @@ impl Rig {
         // re-executes its image, runs from inside the test's data folder.
         let module_exe = root.join("bin").join(staged.file_name().unwrap());
         std::fs::copy(&staged, &module_exe).unwrap();
+        let scope_fixture = ckdev_binary(env!("CARGO_BIN_EXE_harness-native-fixture"));
+        let fixture_exe = root.join("bin").join(scope_fixture.file_name().unwrap());
+        std::fs::copy(scope_fixture, &fixture_exe).unwrap();
         let mut config = match module_config {
             Value::Object(config) => config,
             other => panic!("the module configuration is an object, not {other}"),
         };
+        #[cfg(target_os = "macos")]
+        if let Some(opencode) = config.get_mut("opencode2") {
+            let source = PathBuf::from(opencode["plugin"].as_str().expect("plugin path"));
+            let plugin = root.join("opencode2-plugin");
+            assert!(Command::new("/bin/cp")
+                .args(["-R", "-X"])
+                .arg(source)
+                .arg(&plugin)
+                .status()
+                .unwrap()
+                .success());
+            opencode["plugin"] = json!(plugin);
+        }
         assert!(
             !config.contains_key("carry_containment"),
             "the rig sets carry_containment itself"
@@ -194,12 +231,15 @@ impl Rig {
         config.insert("carry_containment".into(), Value::Bool(true));
         let harness_config = root.join("harness.json");
         std::fs::write(&harness_config, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        let head_plan = root.join("head-plan.json");
+        std::fs::write(&head_plan, staging_cases::no_tools_plan().to_string()).unwrap();
         let mut env = match module_env {
             Value::Object(env) => env,
             other => panic!("the module's added variables are an object, not {other}"),
         };
         env.insert("THALAMUS_HARNESS_CONFIG".into(), json!(harness_config));
         env.insert("HOME".into(), json!(root.join("home")));
+        env.insert("PATH".into(), json!(std::env::var("PATH").unwrap()));
         std::fs::write(
             root.join("config/cortexkit/subc.jsonc"),
             serde_json::to_vec_pretty(&json!({
@@ -211,6 +251,9 @@ impl Rig {
                     "args": [],
                     "carry_containment": true,
                     "env": env,
+                }, "prefrontal-core": {
+                    "program": fixture_exe, "reserved": true,
+                    "env": {"FIXTURE_EVIDENCE": root.join("scope-owner.json"), "FIXTURE_WORKDIR": root.join("work-demo"), "FIXTURE_HEAD_PLAN": head_plan},
                 }},
             }))
             .unwrap(),
@@ -457,27 +500,35 @@ fn pinned_daemon_exe() -> PathBuf {
 /// Every live process whose executable is `exe`, with its parent's pid. A zombie has no
 /// executable link, so it is never listed.
 fn processes_running(exe: &Path) -> Vec<(ProcessIdentity, u32)> {
-    let mut found = Vec::new();
-    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|n| n.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        if std::fs::read_link(entry.path().join("exe")).ok().as_deref() != Some(exe) {
-            continue;
-        }
-        if let (Some(parent), Ok(Some(identity))) = (parent_pid(pid), read_identity(pid)) {
-            found.push((identity, parent));
-        }
+    #[cfg(target_os = "macos")]
+    {
+        macos::processes_running(exe)
     }
-    found
+    #[cfg(target_os = "linux")]
+    {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if std::fs::read_link(entry.path().join("exe")).ok().as_deref() != Some(exe) {
+                continue;
+            }
+            if let (Some(parent), Ok(Some(identity))) = (parent_pid(pid), read_identity(pid)) {
+                found.push((identity, parent));
+            }
+        }
+        found
+    }
 }
 
 /// The parent pid from `/proc/<pid>/stat`. The command name before it may hold spaces and
 /// parentheses, so the fields are read after its last `)`: state, then the parent's pid.
+#[cfg(target_os = "linux")]
 fn parent_pid(pid: u32) -> Option<u32> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     stat.rsplit_once(')')?
@@ -819,9 +870,26 @@ impl Rig {
             )
             .unwrap();
         }
-        let extension = data.join(format!("pi-extension-{}", extension_commit()));
+        let image_version = version(&self.module_exe, &self.root.join("versions/module"));
+        let commit = image_version
+            .split("(commit ")
+            .nth(1)
+            .and_then(|tail| tail.get(..40))
+            .filter(|sha| sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .map(|sha| sha[..9].to_owned())
+            .unwrap_or_else(extension_commit);
+        let extension = data.join(format!("pi-extension-{commit}"));
         if !extension.exists() {
+            #[cfg(target_os = "linux")]
             std::os::unix::fs::symlink(repo().join("pi-extension/thalamus"), &extension).unwrap();
+            #[cfg(target_os = "macos")]
+            assert!(Command::new("/bin/cp")
+                .args(["-R", "-X"])
+                .arg(repo().join("pi-extension/thalamus"))
+                .arg(&extension)
+                .status()
+                .unwrap()
+                .success());
         }
         let work = self.root.join(format!("work-{name}"));
         scratch::create_private_dir_all(&work).unwrap();
@@ -910,28 +978,35 @@ impl Head {
     /// whose executable isn't the module's image (which holders and keepers run). Pi
     /// renames its process, so its command line names neither its session nor its head.
     fn pis(&self, module_exe: &Path) -> Vec<u32> {
-        let needle = format!("THALAMUS_MANAGED_HEAD={}\0", self.name);
-        let mut pids = Vec::new();
-        for entry in std::fs::read_dir("/proc").unwrap().flatten() {
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|n| n.parse::<u32>().ok())
-            else {
-                continue;
-            };
-            let Ok(environ) = std::fs::read(entry.path().join("environ")) else {
-                continue;
-            };
-            if !String::from_utf8_lossy(&environ).contains(&needle) {
-                continue;
-            }
-            match std::fs::read_link(entry.path().join("exe")) {
-                Ok(exe) if exe != module_exe => pids.push(pid),
-                _ => {}
-            }
+        #[cfg(target_os = "macos")]
+        {
+            macos::pis(&self.name, module_exe)
         }
-        pids
+        #[cfg(target_os = "linux")]
+        {
+            let needle = format!("THALAMUS_MANAGED_HEAD={}\0", self.name);
+            let mut pids = Vec::new();
+            for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+                let Some(pid) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|n| n.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                let Ok(environ) = std::fs::read(entry.path().join("environ")) else {
+                    continue;
+                };
+                if !String::from_utf8_lossy(&environ).contains(&needle) {
+                    continue;
+                }
+                match std::fs::read_link(entry.path().join("exe")) {
+                    Ok(exe) if exe != module_exe => pids.push(pid),
+                    _ => {}
+                }
+            }
+            pids
+        }
     }
 }
 
@@ -984,13 +1059,20 @@ fn logs(root: &Path) -> String {
 
 /// The scheduling state letter of process `pid` (`R`, `S`, `T` for stopped, ...).
 fn process_state(pid: u32) -> Option<char> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    stat.rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .next()?
-        .chars()
-        .next()
+    #[cfg(target_os = "macos")]
+    {
+        macos::process_state(pid)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .next()?
+            .chars()
+            .next()
+    }
 }
 
 /// Every orphan the module's inventory sweeps reported, by recorded pid, from its health

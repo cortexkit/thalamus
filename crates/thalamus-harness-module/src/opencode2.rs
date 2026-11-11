@@ -47,6 +47,7 @@ use thalamus_harness_opencode::{
 
 pub mod driver;
 pub mod endpoint;
+pub(crate) use endpoint::plugin_protocol;
 pub(crate) mod held;
 pub(crate) mod stored_media;
 
@@ -1975,7 +1976,7 @@ impl Opencode2Host {
             plugin: crate::holder::record::PluginEntry {
                 path: Some(prepared.plugin_dir.clone()),
                 digest: digests.plugin,
-                ..Default::default()
+                protocols_in_use: [plugin_protocol()].into_iter().collect(),
             },
             pi: None,
             plugin_link: Some(crate::holder::plugin::PluginLink {

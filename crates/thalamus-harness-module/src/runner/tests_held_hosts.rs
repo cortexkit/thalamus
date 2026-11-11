@@ -42,6 +42,16 @@ fn held_fixture() -> Fixture {
     f
 }
 
+#[tokio::test]
+async fn placement_health_counts_active_and_pending_runs_before_reporting_idle() {
+    let f = held_fixture();
+    let health = crate::health::Health::default();
+    health.runner(&f.runner);
+    assert_eq!(health.report().2["placement_live_runs"], 0);
+    queued_behind_a_turn(&f).await;
+    assert_eq!(health.report().2["placement_live_runs"], 2);
+}
+
 /// The receipt of the owner's send that started run `run_id`.
 fn receipt(f: &Fixture, run_id: &Value) -> Receipt {
     let key = owner().session_ref().unwrap();

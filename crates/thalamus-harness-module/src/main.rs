@@ -29,7 +29,8 @@ fn main() -> Result<(), Error> {
              ck-thalamus-harness pi-head remove --data <module data folder> --name <head>\n\
              ck-thalamus-harness pi-head list --data <module data folder>\n\
              ck-thalamus-harness move-sessions --from <store> --to <store> --runner-from <module> --session <id>... [--dry-run]\n\
-             ck-thalamus-harness launch-digests --data <module data folder>\n\
+              ck-thalamus-harness launch-digests --data <module data folder>\n\
+              ck-thalamus-harness stage-compatibility --holders <holder folder> --data <candidate configuration folder>\n\
              ck-thalamus-harness restore-agents --connection <connection-file> [--session <session-ref>]... [--dry-run]"
         ),
         Command::RestoreInstall(args) => {
@@ -47,6 +48,9 @@ fn main() -> Result<(), Error> {
         }
         Command::LaunchDigests(args) => {
             std::process::exit(thalamus_harness_module::holder::digest::run(args))
+        }
+        Command::StageCompatibility(args) => {
+            std::process::exit(thalamus_harness_module::staging::run(args))
         }
         Command::RestoreAgents(args) => std::process::exit(
             thalamus_harness_module::agent_streams::command::run(args),

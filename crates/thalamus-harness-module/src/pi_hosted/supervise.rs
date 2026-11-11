@@ -870,6 +870,9 @@ async fn launch(record: &HeadRecord, settings: &Settings) -> Result<HeldHead, St
         digest_algorithm: Some(digests.algorithm),
         plugin: crate::holder::record::PluginEntry {
             digest: digests.plugin,
+            protocols_in_use: [crate::pi_head::open::plugin_protocol()]
+                .into_iter()
+                .collect(),
             ..Default::default()
         },
         pi: Some(PiEntry {

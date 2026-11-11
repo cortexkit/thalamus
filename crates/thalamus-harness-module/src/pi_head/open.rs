@@ -8,6 +8,12 @@ use hyper::{body::Incoming, Request, Response, StatusCode};
 use rand::RngCore;
 use std::path::{Path, PathBuf};
 
+pub(crate) const PROTOCOL_VERSION: u64 = 4;
+
+pub(crate) fn plugin_protocol() -> String {
+    format!("pi-head/{PROTOCOL_VERSION}")
+}
+
 /// The Pi versions a head may attach from: those whose session journal and extension
 /// surface this runner has been proven against on real Pi. The extension refuses others
 /// before it attaches (`SUPPORTED_VERSIONS` in pi-extension/thalamus/head/bootstrap.ts),
@@ -262,7 +268,7 @@ impl Endpoint {
                 json!({"error":"module_stopping"}),
             );
         }
-        if value["protocol_version"] != 4
+        if value["protocol_version"] != PROTOCOL_VERSION
             || value["request_id"]
                 .as_str()
                 .and_then(|s| uuid::Uuid::parse_str(s).ok())
@@ -323,7 +329,7 @@ impl Endpoint {
             tracing::warn!(target: "pi_head", %session, %path, %reason, "Pi head request refused");
         }
         let mut reply = result.unwrap_or_else(|reason| json!({"accepted":false,"reason":reason}));
-        reply["protocol_version"] = json!(4);
+        reply["protocol_version"] = json!(PROTOCOL_VERSION);
         reply["request_id"] = value["request_id"].clone();
         (StatusCode::OK, reply)
     }

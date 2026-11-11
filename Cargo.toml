@@ -202,3 +202,10 @@ tokio-stream = "0.1"
 repository = "cortexkit/subconscious"
 rev = "3c102c3d81dc55d32223e5d08e376cfbc7b530d0"
 subc-daemon = "0.44.1"
+
+# The production build this line's first card (a staged executable/configuration
+# deployment) rolls back to. Update when production moves; the ancestry boundary,
+# not this rollback target, identifies holder-era builds.
+[workspace.metadata.restart-survival]
+pre-slice-2-rev = "3504d0e9f0d23e7a5596c4a5e4c94ae71d109cee"
+slice-2-first-rev = "0ce988bb31ef3ccad54050f7175d9000ccec4c98"

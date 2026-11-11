@@ -5,9 +5,15 @@ use subc_protocol::{Flags, Frame, FrameType, Priority};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 
 fn core_scope_sync() -> Value {
-    json!({"op":"scope.sync","generation":1,"scopes":[
+    let mut sync = json!({"op":"scope.sync","generation":1,"scopes":[
         {"ref":"not-carrier","scope_epoch":1,"kind":"head"},
-        {"ref":"carrier","scope_epoch":1,"kind":"head","carriers":[{"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":["aft","magic-context"]}]}]})
+        {"ref":"carrier","scope_epoch":1,"kind":"head","carriers":[{"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":["aft","magic-context"]}]}]});
+    if let Some(workdir) = std::env::var_os("FIXTURE_WORKDIR") {
+        for scope in sync["scopes"].as_array_mut().unwrap() {
+            scope["workdir"] = json!(PathBuf::from(&workdir));
+        }
+    }
+    sync
 }
 
 #[tokio::main]
@@ -29,6 +35,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "provides":[{"role":"tool_provider","tools":[{"name":"read","execution_mode":"pure","schema":{"type":"object"}}],"identity_scope":[],"concurrency":"module_managed","emits_push":false,"sub_supervises":false}]});
     if id == "prefrontal-core" {
         manifest["provides"] = json!([]);
+        if std::env::var_os("FIXTURE_HEAD_PLAN").is_some() {
+            manifest["provides"] = json!([{"role":"management_surface",
+                "operations":[{"name":"runner_head.attach","kind":"query"}],
+                "config_schema":{"type":"object"},"observability":[],
+                "identity_scope":[],"concurrency":"module_managed"}]);
+        }
     }
     let hello = json!({"manifest":manifest,"protocol_ver":2,"launch_nonce":nonce.value()});
     write_frame(
@@ -84,6 +96,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         if id == "prefrontal-core"
             && request.header.corr == 2
+            && request.header.ty == FrameType::Error
+        {
+            return Err(format!(
+                "scope.sync refused: {}",
+                String::from_utf8_lossy(&request.body)
+            )
+            .into());
+        }
+        if id == "prefrontal-core"
+            && request.header.corr == 2
             && request.header.ty == FrameType::Response
         {
             let mut body: Value = serde_json::from_slice(&request.body)?;
@@ -127,12 +149,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             continue;
         }
         let response = if body["op"] == "route.bind" {
+            let bindings =
+                if id == "prefrontal-core" && std::env::var_os("FIXTURE_HEAD_PLAN").is_some() {
+                    evidence.with_extension("bindings")
+                } else {
+                    evidence.clone()
+                };
             let mut file = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(&evidence)?;
+                .open(bindings)?;
             writeln!(file, "{body}")?;
             json!({"op":"route.bind"})
+        } else if id == "prefrontal-core"
+            && body["method"] == "runner_head.attach"
+            && std::env::var_os("FIXTURE_HEAD_PLAN").is_some()
+        {
+            let plan: Value = serde_json::from_slice(&std::fs::read(
+                std::env::var_os("FIXTURE_HEAD_PLAN").unwrap(),
+            )?)?;
+            json!({"result":{"plan":plan,"scope":{"selector":{"owner":{"kind":"reserved","module_id":"prefrontal-core"},"ref":"not-carrier","scope_epoch":1}}}})
         } else if body["name"] == "tool.catalog" {
             json!({"generation":"fixture","catalog_digest":"fixture","tools":[{"name":"read","description":"Private fake AFT read","input_schema":{"type":"object","properties":{"filePath":{"type":"string"}}},"schema_digest":"a".repeat(64),"semantics":1,"capabilities":["code.read/v1"]}]})
         } else if body["name"] == "read" {
