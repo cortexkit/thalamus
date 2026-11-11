@@ -66,10 +66,20 @@ impl Runner {
         read_at: DispatchMark,
     ) -> Result<BatchAck, &'static str> {
         let mut force_copy = false;
-        // A window change can make a planned cut unfit by the time of its write. That
-        // failed transaction left neither the cut nor any batch intake behind, so retry
-        // once with the copy forced. A copy cannot report PREFIX_UNFIT: at most two
-        // attempts run, and any other refusal ends the loop immediately.
+        // Only PREFIX_UNFIT reaches this retry; retirement's PREFIX_MOVED is returned
+        // as SESSION_BUSY. Live window-boundary writers use the session lock held from
+        // planning to write, so no current writer produces PREFIX_UNFIT here: it guards
+        // against a future writer outside that lock. Its failed transaction leaves no
+        // cut or batch intake, so retry once with copying forced. A copy cannot report
+        // PREFIX_UNFIT, which bounds the loop to two attempts; any other refusal ends it
+        // immediately.
+        //
+        // A retry reuses batch.messages; it does not reread the journal. Before making
+        // this retry reachable, keep all pre-write work repeatable on served bodies:
+        // deferred-turn settlement commits separately but removes settled work, and
+        // unused live-event orders publish nothing. Pi's edit is consumed once, but
+        // unmark_entry could strip an authored leading MARK again; normalization would
+        // need to run once outside the retry, or be made repeatable.
         loop {
             let result = self
                 .batch_locked_attempt(
@@ -135,11 +145,12 @@ impl Runner {
             }
             None => None,
         };
-        // A message stored again keeps the run, write time and delivery its removed
-        // entry had, whether its id is unchanged or `earlier_ids` maps its new id to the
-        // earlier one. The plan recorded those facts before the cut or copy changes the
-        // current history. Run ownership, usage/step marks, recorded calls and part
-        // numbers survive a cut by themselves (store::truncate's module notes).
+        // The plan carries a removed entry's run, write time and delivery for the same
+        // message stored again, including a new id mapped by earlier_ids. The surviving
+        // mid_owner table is consulted only for user ids and parent ids below: a reply
+        // with no parent needs the plan's run, or it would take the newest kept entry's
+        // run. Usage/step marks, recorded calls and part numbers survive the cut separately
+        // (store::truncate's module notes); they don't supply that reply's run.
         let restored = |mid: &str| -> Option<&super::lineage::RemovedEntry> {
             let (moving, earlier) = moving.as_ref()?;
             moving
@@ -740,14 +751,15 @@ impl Runner {
             .map_err(|error| {
                 let detail = error.to_string();
                 if detail.contains(super::lineage::PREFIX_MOVED) {
-                    // The line changed between the plan's read and this write. The
-                    // transaction rolled back; SESSION_BUSY asks the host to read and
-                    // hand over the messages again, as after a stale plan_survivors read.
+                    // Retirement can run under the send gate without this session lock
+                    // (sweep and send's expiry path), invalidating the plan. This write
+                    // rolled back; SESSION_BUSY asks the host to read and submit again.
                     return crate::bridge::shim_v4::SESSION_BUSY;
                 }
                 if detail.contains(super::lineage::PREFIX_UNFIT) {
-                    // Leave this control signal unrecorded: batch_locked_inner retries
-                    // once with a copy, rather than handing the signal to the host.
+                    // Defensive against a future retained-window writer outside the
+                    // session lock. Leave it unrecorded: batch_locked_inner retries once
+                    // with a copy instead of handing the signal to the host.
                     return super::lineage::PREFIX_UNFIT;
                 }
                 // A test stopped the module mid-write: nothing after that point runs.

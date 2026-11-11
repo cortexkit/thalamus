@@ -808,9 +808,9 @@ async fn a_cut_forgets_every_lifetime_number_from_its_end_but_keeps_shown_part_n
     assert_eq!(after.history_version, before.history_version + 1);
 }
 
-/// A cut keeps a number for an absent message before its end while a copy removes it,
-/// because the cut's cost follows only the suffix. The assignment is injected: storing numbers
-/// with entries and forgetting the whole suffix cannot create one on a clean line.
+/// A cut does not scan its kept prefix, so an absent message's assignment there survives
+/// while a copy sweeps it. The injected number violates the clean-window invariant
+/// defined in `store::truncate`, which ordinary entry/index writes preserve.
 #[tokio::test]
 async fn a_cut_keeps_a_left_behind_number_before_it_while_a_copy_sweeps_it() {
     let cut = numbered_history("number-difference-cut", 5).await;
@@ -849,8 +849,10 @@ async fn forgetting_a_cuts_lifetime_numbers_costs_the_suffix_not_the_kept_prefix
 }
 
 /// The host's listing after undo leaves out entries the runner wrote itself
-/// (`RUNNER_ENTRY_KEY`). A cut keeps such an entry before it at its ordinal and removes
-/// one after it with the rest.
+/// (`RUNNER_ENTRY_KEY`). A cut keeps entries before the undo point exactly as the model
+/// saw them, whoever wrote them, and removes one after it with the rest. The copy fallback
+/// instead loses runner-written entries because it rebuilds from the host's own listing;
+/// that is a known fallback limitation, not the intended prefix-preservation rule.
 #[tokio::test]
 async fn an_undo_keeps_runner_written_entries_before_the_cut_in_place() {
     struct Witness;
@@ -913,7 +915,8 @@ async fn an_undo_keeps_runner_written_entries_before_the_cut_in_place() {
 /// The host keeps only `u1` and hands back reply `a2` as `renamed-a2`, without its user
 /// turn `u2`. The reply stored again takes the run, write time and delivery of its removed
 /// entry `a2`, not the run of the newest kept entry; its step is marked under both ids,
-/// so session usage does not change.
+/// so session usage does not change. Its stored write time differs from its body's
+/// timestamp, and its recorded delivery is absent from the body, so both need restoring.
 #[tokio::test]
 async fn a_prefix_rewrite_keeps_a_renamed_replys_run_and_counts_its_step_once() {
     let rig = Rig::named("prefix-alias").await;
@@ -926,9 +929,20 @@ async fn a_prefix_rewrite_keeps_a_renamed_replys_run_and_counts_its_step_once() 
         answer.clone(),
     ])
     .await;
+    assert_eq!(rig.entry("a2").written_at, TEN_O_CLOCK + 4_000);
+    let stored_time = NOW + 123_456;
+    assert_ne!(stored_time, TEN_O_CLOCK + 4_000);
+    let delivery = json!({"mode": "idle_start"}).to_string();
+    let updated = rig.store.with_conn(|conn| conn.execute(
+        "UPDATE harness_runner_entry SET written_at=?3,delivered_as=?4 WHERE session_ref=?1 AND mid=?2",
+        rusqlite::params![rig.reference, "a2", stored_time, delivery],
+    )).unwrap();
+    assert_eq!(updated, 1);
     let old = rig.entry("a2");
     assert_ne!(old.run_id, rig.entry("u1").run_id);
     assert!(old.run_id.is_some());
+    assert_eq!(old.written_at, stored_time);
+    assert_eq!(old.delivered_as.as_deref(), Some(delivery.as_str()));
     let usage = || {
         rig.runner
             .store
@@ -957,9 +971,11 @@ async fn a_prefix_rewrite_keeps_a_renamed_replys_run_and_counts_its_step_once() 
         .await
         .unwrap();
     let restored = rig.entry("renamed-a2");
-    assert_eq!(restored.run_id, old.run_id);
-    assert_eq!(restored.written_at, old.written_at);
-    assert_eq!(restored.delivered_as, old.delivered_as);
+    assert_eq!(
+        (restored.run_id, restored.written_at, restored.delivered_as),
+        (old.run_id, stored_time, Some(delivery)),
+        "the re-stored reply lost its removed entry's run, write time or delivery"
+    );
     assert_eq!(usage(), spent, "the same model step was counted twice");
     let marked: u64 = rig.store.with_conn(|conn| conn.query_row(
         "SELECT COUNT(*) FROM harness_runner_usage_step WHERE session_ref=?1 AND mid IN ('a2','renamed-a2')",

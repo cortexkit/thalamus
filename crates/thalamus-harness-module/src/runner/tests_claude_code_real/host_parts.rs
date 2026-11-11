@@ -110,13 +110,16 @@ async fn reads(rig: &Rig, binding: &super::super::Binding) -> (Value, Value, Val
 /// later prompt of the marker's own text; raw history carries no facts. With the switch
 /// off (as shipped), nothing is marked and every reply is as before.
 ///
-/// The turn before the stop gives the session entries that the merge keeps. After a
-/// restart, the next turn runs a tool and makes Claude Code merge the stopped prompt
-/// with its interruption marker. The runner cuts the line in place after the entries
-/// it keeps, without reading their bodies through the store.
+/// The turn before the stop gives the session entries that the merge keeps. The next
+/// request merges the stopped prompt with its interruption marker; the cut happens
+/// during that next turn and removes the stopped history, not the new tool turn.
+/// Restarting makes the next turn use a new CLI process with `--resume`. Choosing a
+/// tool turn also exercises its call/result request cycle, rather than only a text
+/// answer; neither step is needed merely to trigger the interruption merge. The runner
+/// keeps the earlier entries on the same line without reading their bodies from the host.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
-async fn real_claude_code_marks_interrupt_parts_and_cuts_a_resumed_tool_turn_in_place_without_kept_body_reads(
+async fn real_claude_code_marks_interrupt_parts_and_rewrites_history_in_place_during_a_resumed_tool_turn_without_kept_body_reads(
 ) {
     let mut rig = Rig::start("real-claude-code-host-parts").await;
     let binding = rig.binding("cc-host-parts");

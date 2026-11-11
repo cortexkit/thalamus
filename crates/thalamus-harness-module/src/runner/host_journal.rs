@@ -153,8 +153,10 @@ impl Runner {
         session_ref: &str,
         keep_end: u64,
     ) -> Result<LineCutDone, &'static str> {
-        // The line can move between the read that plans the cut and the write that makes
-        // it (another write appended to it): plan again, a few times at most.
+        // Planning and cutting share one write, so a concurrent append cannot invalidate
+        // this plan. The bounded Moved retry is defensive: the generic cut validator can
+        // reject an expired session, or planning may be split from the write in a future
+        // refactor. It is not a retry for an append between these reads.
         for _ in 0..3 {
             let mut guard = Some(self.bridge_lock(session_ref).await?);
             let now = self.now();

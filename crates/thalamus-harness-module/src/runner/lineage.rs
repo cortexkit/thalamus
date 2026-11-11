@@ -215,8 +215,10 @@ pub(super) struct PrefixRewrite {
 /// entries are the survivors; the messages after them are removed or replaced.
 ///
 /// A cut is unfit when the retained window or its compaction boundary prevents it
-/// ([`store::Tx::line_cut_unfit`]). A copy is also used when nothing follows the prefix,
-/// or when a cut planned as fit becomes unfit before its write.
+/// ([`store::Tx::line_cut_unfit`]). A copy is also used when the kept prefix reaches the
+/// stored line's end, or after the defensive unfit-cut retry. No current caller keeps
+/// the whole stored line through this API; its existing copy behavior is retained and
+/// warned about so a first occurrence is visible.
 pub(super) enum PrefixPlan {
     /// Cut the current line in place without reading any kept body from the host.
     Cut {
@@ -236,10 +238,17 @@ pub(super) enum PrefixPlan {
 /// plan. The store's write closure can fail only with a `rusqlite::Error`, so the signal
 /// travels as its parameter-name string. Intake recognises it by substring and refuses `SESSION_BUSY`,
 /// asking the host to read and submit the messages again.
+///
+/// The bridge lock excludes normal line writers, but not retirement: `Runner::sweep`
+/// and send's expiry path release the session lock before expiring under the send gate.
+/// They can invalidate the session between this plan and its write.
 pub(super) const PREFIX_MOVED: &str = "prefix_line_moved";
 /// A control signal carried the same way as [`PREFIX_MOVED`]: the planned cut is now
 /// unfit. Intake rolls back the write and retries once with a copy of the kept entries;
 /// this signal is consumed by that retry and is not handed to the host as a refusal.
+/// Writers of a live line's window boundaries take the session lock held from cut
+/// planning to write. Retirement invalidates the session as [`PREFIX_MOVED`] instead,
+/// so this signal is defensive against a future window writer outside that lock.
 pub(super) const PREFIX_UNFIT: &str = "prefix_cut_unfit";
 
 impl PrefixPlan {
@@ -261,7 +270,8 @@ impl PrefixPlan {
         }
     }
 
-    /// Whether this write forgets `mid`'s lifetime number, so intake treats it as new.
+    /// Whether this write forgets `mid`'s lifetime number, resetting its numbering and
+    /// fresh-turn classification, not the removed-entry facts that intake may restore.
     /// A cut forgets every number from its new end on. A copy also sweeps numbers for
     /// absent messages before that end, within its retained window ([`SurvivorMove::forgets`]).
     pub(super) fn forgets(&self, mid: &str, ordinal: u64) -> bool {
@@ -386,8 +396,8 @@ pub(super) struct RemovedEntry {
 
 impl SurvivorMove {
     /// Move the session to its new line: the survivors are copied there under their
-    /// numbers, every number the new line doesn't hold is forgotten, and the session
-    /// record names the new line, which raises its history version once.
+    /// numbers, absent messages' numbers within the retained window are forgotten, and
+    /// the session record names the new line, raising its history version once.
     pub(super) fn write(&self, tx: &mut store::Tx<'_>) -> rusqlite::Result<()> {
         let (session, old) = (&self.session, &self.snapshot.lineage);
         let mut runs = Vec::<RunRecord>::new();
@@ -432,8 +442,8 @@ impl SurvivorMove {
 
     /// Whether the move forgets the number `ordinal` the lifetime index holds for `mid`
     /// ([`store::Tx::forget_numbers_off_line`]): `mid` isn't a survivor, and the number
-    /// is at or above the new line's retained window. Such a message is new again once
-    /// the move is written.
+    /// is at or above the new line's retained window. Its number and fresh-turn status
+    /// start over; intake in the same rewrite can still restore its removed entry's facts.
     pub(super) fn forgets(&self, mid: &str, ordinal: u64) -> bool {
         !self.kept.contains(mid) && ordinal >= self.window_first
     }
@@ -442,8 +452,8 @@ impl SurvivorMove {
 impl Runner {
     /// Plan how intake keeps `session`'s first `count` entries, without writing them.
     /// A cut uses only the entry index and leaves `session` and `guard` unchanged.
-    /// `force_copy` skips the cut even if it would fit; intake uses it to retry a cut
-    /// that became unfit when written.
+    /// `force_copy` skips the cut even if it would fit; intake uses it for the defensive
+    /// retry described by [`PREFIX_UNFIT`].
     ///
     /// A copy reads the kept bodies, releasing `guard` only for bodies the host must
     /// serve and taking it again before checking whether the session changed. On success
@@ -467,6 +477,9 @@ impl Runner {
                     .saturating_add(count as u64)
                     .min(catalog.end);
                 let reason = if keep_end == catalog.end {
+                    // No caller currently keeps the entire stored line through this
+                    // API. Keep its existing copy behavior rather than silently treating
+                    // this input as an append; the warning exposes a first occurrence.
                     Some("nothing_to_cut")
                 } else {
                     tx.line_cut_unfit(&session.lineage, keep_end)?
@@ -513,7 +526,7 @@ impl Runner {
                     .plan_surviving_prefix(session_ref, session.clone(), count, guard)
                     .await?;
                 tracing::warn!(target: "runner", session = %session_ref, reason,
-                    entries_copied = moving.kept.len(), "prefix rewrite requires a survivor copy");
+                    entries_copied = moving.kept.len(), "prefix rewrite is using a survivor copy");
                 *session = moving.session.clone();
                 Ok(PrefixPlan::Copy(Box::new(moving)))
             }
@@ -557,9 +570,9 @@ impl Runner {
     /// sees either the history as it was or the whole replacement, never the kept prefix
     /// alone, and an interrupted write changes nothing.
     ///
-    /// `earlier_ids` maps the id of each message in `batch` that the host once named
-    /// otherwise to that earlier id: a Claude Code answer may be identified by its
-    /// content hash or its provider message id. A message stored
+    /// `earlier_ids` maps each current batch id to the id its entry was stored under:
+    /// Claude Code supplies provider message id -> earlier content-hash id for an answer
+    /// indexed under its hash. A message stored
     /// again keeps the run its removed entry had, and a model step counted under its
     /// earlier id isn't counted again. `read_at` is where the hand-outs of calls stood when
     /// the host began reading the rows ([`Self::batch_read_at`]).
@@ -714,6 +727,11 @@ impl Runner {
             .filter_map(|entry| Some((entry.mid.clone(), entry.run_id.clone()?)))
             .collect();
         let attribution = super::read::attribute(&parsed, &owners);
+        // For Survivors::Rows this set comes from the host's own listing, which omits
+        // runner-written entries. That copy fallback loses those entries even before
+        // the undo point; the intended outcome is the in-place cut's unchanged prefix.
+        // Remove this fallback limitation when the host-row copy is reworked to carry
+        // runner-written entries too. Survivors::Prefix reads the stored entries instead.
         let kept: std::collections::BTreeSet<String> =
             parsed.iter().map(|row| row.id.clone()).collect();
         let survivors = entries.iter().filter(|entry| kept.contains(&entry.mid));

@@ -621,6 +621,8 @@ async fn real_claude_code_stops_a_running_turn() {
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_resumes_after_a_module_restart() {
     let mut rig = Rig::start("real-claude-code-restart").await;
+    // IDs and rewrite counting don't require a gateway, but this also checks that an
+    // ordinary resume leaves history unchanged through production request observation.
     let gateway = rig.through_gateway().await;
     let binding = rig.binding("cc-restart");
     let first = rig
@@ -641,6 +643,8 @@ async fn real_claude_code_resumes_after_a_module_restart() {
     .iter()
     .map(|entry| entry["mid"].clone())
     .collect();
+    // The listener's session callback points at this host. Stop accepting requests on
+    // it before restart replaces the host, then attach a gateway to the new host below.
     drop(gateway);
     rig.restart().await;
     let _gateway = rig.through_gateway().await;

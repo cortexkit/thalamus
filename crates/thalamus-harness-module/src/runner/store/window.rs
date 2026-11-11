@@ -170,8 +170,11 @@ impl Tx<'_> {
     /// sweeps absent messages' assignments inside the copied prefix; an in-place cut
     /// only forgets numbers from its new end on, without inspecting that prefix
     /// ([`Self::truncate_line`]). Numbers below the window stay because compaction removed
-    /// their entries from the window, not from history. A forgotten message is new to
-    /// subsequent intake, including its run attribution, events and calls. The copy's
+    /// their entries from the window, not from history. Forgetting resets numbering and
+    /// fresh-turn classification, not all attribution: a prefix-rewrite batch in this
+    /// same write can restore its removed entry's run, write time and delivery from the
+    /// plan. Later batches use ordinary owner/receipt attribution rather than that plan.
+    /// The copy's
     /// sweep does one indexed entry lookup per lifetime-index row from the window's
     /// first number on, including rows for kept entries and for absent messages.
     pub(crate) fn forget_numbers_off_line(&self, lineage: &str) -> rusqlite::Result<()> {

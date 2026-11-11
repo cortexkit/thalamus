@@ -11,12 +11,21 @@
 //! rows are deleted, never kept behind a lowered end, and the catalog is moved back to
 //! describe the rows that remain. Readers see an ordinary shorter line with contiguous
 //! rows up to its catalog end.
+//! No stored shape changes: a build from before in-place prefix rewrites reads the cut
+//! and appended line as an ordinary line and needs no conversion or repair on rollback.
 //!
 //! Lifetime message assignments from `keep_end` on are all forgotten, including any
 //! assignment with no entry on the line. Assignments before the cut are not inspected:
 //! unlike `Tx::forget_numbers_off_line` after a copy, a cut does not sweep an off-line
-//! assignment inside the kept prefix. On a clean retained window, storing assignments
-//! with their entries and forgetting the whole suffix cannot create such an assignment.
+//! assignment inside the kept prefix.
+//!
+//! A retained window is clean when every lifetime assignment at or above its first
+//! ordinal names a message with an entry on the current line. Ordinary intake inserts
+//! each entry with its assignment in one transaction; deleting suffix entries and all
+//! suffix assignments preserves this invariant. A legacy assignment for an absent
+//! message before `keep_end` is left untouched by a cut: a resent message still looks
+//! numbered to intake's fresh-turn classification. A copy's off-line-number sweep
+//! removes that assignment; this suffix-only operation does not repair a dirty prefix.
 //! Historical shown part numbers (`runner_part_number`) are a separate table and stay.
 //!
 //! The work is proportional to what is removed: each statement reads or deletes rows by
@@ -35,10 +44,10 @@
 //!   again would undo that.
 //! - session usage, and the per-message marks that keep a step from being counted twice:
 //!   usage is spend, which never decreases on a revert (llm-runner §4.3).
-//! - which run each message belongs to (`harness_runner_mid_owner`), recorded from send
-//!   receipts as well as from entries: it is read only when a message is stored, so it
-//!   matters only if the host brings a removed message back, and then that message is
-//!   stored under its own run again.
+//! - run owners recorded from receipts and entries (`harness_runner_mid_owner`): intake
+//!   consults them for user ids and parent ids when messages return. It does not look up
+//!   an unparented reply's own id there, so prefix rewrites also carry each removed
+//!   entry's run in their plan for replies stored again.
 //! - person-only command invocations: their own retention ends them.
 //! - the compaction service's own state (its views, window base, part numbers and reply
 //!   views, kept by `crate::neutral`): a compaction step finds a base or view edit that
@@ -48,7 +57,8 @@
 use super::*;
 use crate::runner::SessionRecord;
 
-/// Where an undo cuts a history line, as planned from a read of it.
+/// A planned removal of a history line's newest entries, used by undo, prefix
+/// replacement and host-journal intake.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LineCut {
     pub lineage: String,
@@ -254,10 +264,14 @@ impl Tx<'_> {
         )
     }
 
-    /// Why `lineage` can't keep only its entries before `keep_end` in place, if it can't:
-    /// the cut falls below the retained window, or would remove a compaction cut's first
-    /// kept entry or its head. A compacted window's base cannot be rebuilt in place;
-    /// recovering those entries requires a copy to a new line.
+    /// Why `lineage` cannot keep only entries before `keep_end` by suffix deletion:
+    /// - `cut_below_window`: the new end would precede the first retained ordinal;
+    ///   deleting a suffix cannot move the window's start or rebuild its missing prefix.
+    /// - `compaction_cut_removed`: the recorded compaction boundary's first entry would
+    ///   be removed, leaving that boundary without the entry it requires.
+    /// - `compaction_head_removed`: the recorded head's through-ordinal would be removed.
+    ///
+    /// The copy fallback rebuilds the line and its boundary; this operation does not.
     pub(crate) fn line_cut_unfit(
         &self,
         lineage: &str,
@@ -278,8 +292,10 @@ impl Tx<'_> {
                 return Ok(Some("compaction_head_removed"));
             }
         }
-        // Entries the runner wrote itself (origin='runner') don't make a cut unfit:
-        // those before keep_end stay at their ordinals, and the rest are deleted.
+        // Keep entries before keep_end exactly as shown to the model, including ones
+        // the runner wrote (origin='runner'); the suffix is deleted regardless of origin.
+        // The host-listing copy fallback loses runner-written entries the host doesn't
+        // hold. That is a fallback limitation, not the intended prefix-preservation rule.
         Ok(None)
     }
 

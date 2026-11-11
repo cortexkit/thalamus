@@ -2240,10 +2240,11 @@ impl ClaudeCodeHost {
                 (stored.len(), common)
             }
         };
-        // The runner and journal agree only on their first `common` entries. Claude Code
-        // can change a stored message's bytes with the same provider id (digest mismatch),
-        // or merge a stopped prompt with its interruption marker (id mismatch). Keep
-        // those first `common` entries and replace everything after them with the journal's.
+        // Replace only when both histories continue after their `common` matching
+        // entries. A handed fast-path match rewrites nothing; if the journal is only a
+        // shorter prefix, leave the runner's extra entries for a later pass. Divergence
+        // can be changed bytes under the same id, an interrupted prompt merged with its
+        // marker, or a stored content-hash answer now named by its provider message id.
         let rewritten = common < stored && common < len;
         let held = if rewritten { common } else { stored };
         let fresh: Vec<super::journal::EntryRef> =
