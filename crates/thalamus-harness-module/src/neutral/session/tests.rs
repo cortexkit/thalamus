@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cortexkit_compaction_view::render::PlanItem;
+use std::sync::Arc;
+
 use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_compaction::setup::ModelRef;
 use cortexkit_role_compaction::view::{Edit, EditOp, View};
@@ -158,6 +160,174 @@ fn counted() -> (
     (dir, store, compaction)
 }
 
+#[tokio::test]
+async fn notice_passes_parse_views_once_and_see_an_applied_view() {
+    let (_dir, store, initial) = counted();
+    let mut stored = super::Stored::default();
+    stored.setup.ready = true;
+    initial.store.put("s1", &stored).unwrap();
+    drop(initial);
+    let compaction = Compaction::new(CompactionStore::open(store.clone()).unwrap());
+    writes(&store);
+    let provider =
+        Provider::default().answer("compaction.notice", vec![json!({"answer": "received"})]);
+    let entries = entries();
+    for _ in 0..8 {
+        compaction
+            .wrote("s1", &facts(), &provider, &entries, None, 100)
+            .await
+            .unwrap();
+    }
+    assert_eq!(compaction.store.parse_count(), 1);
+    assert_eq!(
+        provider.calls("compaction.notice").len(),
+        1,
+        "redundant notices stay suppressed"
+    );
+    assert_eq!(writes(&store).0, 0, "notices must not rewrite views");
+
+    hand_over(&compaction, drop_first_question(1), &entries).await;
+    let before_step = writes(&store).0;
+    assert_eq!(before_step, 1, "accepting a view persists it");
+    let model = opus();
+    compaction
+        .before_step("s1", &facts(), &provider, &warm(&model), &entries, None)
+        .await
+        .unwrap();
+    assert_eq!(writes(&store).0, 1, "applying a pending view persists it");
+    compaction
+        .wrote("s1", &facts(), &provider, &entries, None, 101)
+        .await
+        .unwrap();
+    assert_eq!(
+        compaction.store.parse_count(),
+        1,
+        "committed views enter the cache directly"
+    );
+    assert_eq!(
+        newest(&provider, "compaction.notice")["applied_view"]["version"],
+        1
+    );
+    let disk = CompactionStore::open(store).unwrap().load("s1").unwrap();
+    assert_eq!(disk.views.applied.as_ref().unwrap().version, 1);
+}
+
+#[tokio::test]
+async fn a_changed_rebase_is_saved_but_an_identical_rebase_writes_nothing() {
+    let (_dir, store, compaction) = counted();
+    let entries = entries();
+    let mut stored = super::Stored::default();
+    stored.setup.ready = true;
+    Arc::make_mut(&mut stored.views).applied = Some(cutting(1, "a1"));
+    compaction.store.put("s1", &stored).unwrap();
+    writes(&store);
+    let provider = Provider::default();
+    let model = opus();
+    for expected_writes in [1, 0] {
+        compaction
+            .before_step("s1", &facts(), &provider, &warm(&model), &entries, None)
+            .await
+            .unwrap();
+        assert_eq!(writes(&store).0, expected_writes);
+        let disk = CompactionStore::open(store.clone())
+            .unwrap()
+            .load("s1")
+            .unwrap();
+        let base = disk.views.base.as_ref().unwrap();
+        assert_eq!(
+            (&*base.through, base.ordinal, base.checkpoint),
+            ("a1", 2, 2)
+        );
+    }
+}
+
+/// A synthetic large view for repeatable Linux release measurements, without a live
+/// store. Time the neutral notice path, including a suppressed redundant notice; host
+/// transcript mapping and runner-store attribution queries are outside this measurement.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn large_views_notice_pass_cpu() {
+    fn cpu_ticks() -> u64 {
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+        let fields: Vec<_> = stat
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .collect();
+        fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+    }
+    let (_dir, compaction) = compaction();
+    let mut edits: Vec<_> = (0..12_000)
+        .map(|i| {
+            Edit::new(
+                i + 1,
+                EditOp::Drop {
+                    mid: format!("message_{i:032}"),
+                    part: None,
+                },
+            )
+        })
+        .collect();
+    let initial_bytes = serde_json::to_vec(&View::seal(1, edits.clone()))
+        .unwrap()
+        .len();
+    edits.truncate(edits.len() * 819_200 / initial_bytes);
+    let views = crate::neutral::views::Views {
+        applied: Some(View::seal(1, edits)),
+        ..Default::default()
+    };
+    let bytes = serde_json::to_vec(&views).unwrap().len();
+    assert!((800_000..840_000).contains(&bytes), "{bytes}");
+    let mut stored = super::Stored::default();
+    stored.setup.ready = true;
+    stored.views = views.into();
+    compaction.store.put("s1", &stored).unwrap();
+    let provider =
+        Provider::default().answer("compaction.notice", vec![json!({"answer": "received"})]);
+    let entries = entries();
+    let facts = facts();
+    let passes = std::env::var("THALAMUS_NOTICE_BENCH_PASSES")
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(16);
+    // Warm the outbox and any token counts before the timed redundant passes.
+    compaction
+        .wrote("s1", &facts, &provider, &entries, None, 100)
+        .await
+        .unwrap();
+    let ticks_per_second: f64 = String::from_utf8(
+        std::process::Command::new("getconf")
+            .arg("CLK_TCK")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .parse()
+    .unwrap();
+    let start = cpu_ticks();
+    for _ in 0..passes {
+        assert!(compaction.owe_notice("s1").await.unwrap());
+        compaction.generated_under("s1", &[]).await.unwrap();
+        compaction
+            .next_plan("s1", &facts, &entries, None)
+            .await
+            .unwrap();
+        compaction
+            .marker_due("s1", &[], &entries, None, 100, || "marker".into())
+            .await
+            .unwrap();
+        compaction
+            .wrote("s1", &facts, &provider, &entries, None, 100)
+            .await
+            .unwrap();
+    }
+    let cpu_ms = (cpu_ticks() - start) as f64 * 1000.0 / ticks_per_second;
+    assert_eq!(provider.calls("compaction.notice").len(), 1);
+    println!("notice_cpu views_bytes={bytes} entries={} passes={passes} cpu_ms={cpu_ms:.3} cpu_ms_per_pass={:.6}", entries.len(), cpu_ms / f64::from(passes));
+}
+
 /// How many times the views' row and the progress row were written since the last call.
 fn writes(store: &cortexkit_store::SqliteStore) -> (u64, u64) {
     store
@@ -305,7 +475,7 @@ async fn a_view_applied_before_plan_versions_were_recorded_keeps_its_rides_until
     let first = replace_read_output(1, &entries);
     // What such a build stored: the applied view, and no plan version.
     let mut older = super::Stored::default();
-    older.views.applied = Some(first.clone());
+    Arc::make_mut(&mut older.views).applied = Some(first.clone());
     compaction.store.put("s1", &older).unwrap();
 
     let plan = compaction
@@ -823,8 +993,7 @@ async fn attributions_stay_out_of_the_state_each_step_loads() {
     let (_dir, compaction) = compaction();
     let view = cortexkit_role_compaction::view::AppliedView::new(7, "c");
     let mut stored = compaction.load("s1").unwrap();
-    stored
-        .views
+    Arc::make_mut(&mut stored.views)
         .generated_under
         .insert("legacy".into(), view.clone());
     compaction.save("s1", &mut stored).unwrap();
@@ -1388,7 +1557,7 @@ fn prompt_view_notices_match_the_contracts_samples() {
 /// Session `s1`'s stored views are `views`, as a step earlier than this one left them.
 fn store_views(compaction: &Compaction, views: crate::neutral::views::Views) {
     let stored = super::Stored {
-        views,
+        views: Arc::new(views),
         ..Default::default()
     };
     compaction.store.put("s1", &stored).unwrap();
@@ -1704,7 +1873,7 @@ async fn a_marker_whose_view_was_dropped_is_not_written_and_is_asked_for_again()
 
     // The view is dropped before the host runs its compaction.
     let mut stored = compaction.load("s1").unwrap();
-    stored.views.take_applied();
+    Arc::make_mut(&mut stored.views).take_applied();
     compaction.save("s1", &mut stored).unwrap();
     assert_eq!(
         compaction.marker_to_write("s1").unwrap(),
@@ -1716,7 +1885,7 @@ async fn a_marker_whose_view_was_dropped_is_not_written_and_is_asked_for_again()
     // The provider's next view cuts again: a new marker is asked for at once.
     hand_over(&compaction, cutting(2, "a1"), &entries).await;
     let mut stored = compaction.load("s1").unwrap();
-    stored.views.at_step_boundary(
+    Arc::make_mut(&mut stored.views).at_step_boundary(
         &entries,
         None,
         &facts().rules(),

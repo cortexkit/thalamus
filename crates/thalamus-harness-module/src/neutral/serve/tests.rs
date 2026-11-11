@@ -126,7 +126,7 @@ fn an_accepted_view_waits_for_the_next_step_and_a_refused_one_changes_nothing() 
 #[test]
 fn the_applied_view_and_entries_are_read_back() {
     let mut stored = Stored::default();
-    stored.views.applied = Some(drop_question(1));
+    std::sync::Arc::make_mut(&mut stored.views).applied = Some(drop_question(1));
     let rules = opus_rules();
     let applied = serve(
         MC,
@@ -201,7 +201,7 @@ fn the_applied_view_is_read_back_with_the_module_that_handed_it_over() {
         "a pending view isn't applied yet"
     );
     assert_eq!(
-        stored.views.at_step_boundary(
+        std::sync::Arc::make_mut(&mut stored.views).at_step_boundary(
             &entries(),
             None,
             &rules,
@@ -218,9 +218,10 @@ fn the_applied_view_is_read_back_with_the_module_that_handed_it_over() {
     let saved = serde_json::to_value(&stored.views).unwrap();
     assert_eq!(saved["applied_by"], MC);
     let read: crate::neutral::views::Views = serde_json::from_value(saved).unwrap();
-    assert_eq!(read, stored.views);
+    assert_eq!(read, *stored.views);
     let mut older = stored.clone();
-    older.views = serde_json::from_value(json!({"applied": drop_question(2)})).unwrap();
+    older.views =
+        std::sync::Arc::new(serde_json::from_value(json!({"applied": drop_question(2)})).unwrap());
     assert_eq!(
         call(&mut older, "session.applied_view", json!({})),
         json!({"view": drop_question(2)})
