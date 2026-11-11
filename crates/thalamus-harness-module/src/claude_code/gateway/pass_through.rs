@@ -68,7 +68,10 @@ pub(super) async fn send(
     body: Bytes,
 ) -> Result<Response<Incoming>, Refusal> {
     let headers = upstream_headers(&parts.headers)?;
-    let response = state.sender.send(path, headers, body).await?;
+    let response = state
+        .sender
+        .send(&super::Upstream::Subscription, path, headers, body)
+        .await?;
     let status = response.status().as_u16();
     let retry_after_secs =
         credential::retry_wait_secs(status, response.headers(), std::time::SystemTime::now());

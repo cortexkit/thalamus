@@ -97,6 +97,24 @@ impl Runner {
         }
     }
 
+    /// Forward a typed company-gateway authentication refusal to the matching admission.
+    pub(crate) fn gateway_credential_refused(
+        &self,
+        session: &str,
+        sequence: u64,
+        refusal: &crate::routing::GatewayCredentialRefused,
+    ) {
+        if let Some(relay) = self
+            .store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            relay.gateway_credential_refused(session, sequence, refusal);
+        }
+    }
+
     /// Routing's answer for one model request of `session` on `provider` and `model`,
     /// for the session's active run. Only `NoRouter` (no relay, or routing chooses no
     /// accounts here) and `NoRun` (no active run) leave the account to the host.

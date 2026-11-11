@@ -448,6 +448,7 @@ LOCAL_HOST_BINARY = {
     # session-file reader take the mark off.
     "thalamus-harness-module runner::tests_claude_code_real::groups::real_claude_code_takes_a_slash_send_as_plain_user_text",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_gateway_writes_a_payer_row_per_forwarded_request",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_uses_a_per_credential_company_gateway_and_metered_payer_row",
     # The send-side groups a Claude Code session serves from the shared runner, each
     # against the conformance kit's cases: marks and client message ids, wake directives,
     # the rich UI stamp, user commands, sender succession, a granted interrupt, the

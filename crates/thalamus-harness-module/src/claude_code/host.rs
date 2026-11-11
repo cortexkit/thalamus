@@ -3368,6 +3368,16 @@ async fn send_live(runner: &Runner, session: &Session, batch: Vec<Value>) {
 /// account through the runner as the hosts' auth plugins do.
 #[async_trait]
 impl super::gateway::GatewaySessions for ClaudeCodeHost {
+    async fn gateway_credential_refused(
+        &self,
+        session_ref: &str,
+        sequence: u64,
+        refusal: crate::routing::GatewayCredentialRefused,
+    ) {
+        if let Some(runner) = self.runner() {
+            runner.gateway_credential_refused(session_ref, sequence, &refusal);
+        }
+    }
     fn session(&self, claude_session_id: &str) -> Option<super::gateway::HostedSession> {
         let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
         let session = sessions
