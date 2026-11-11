@@ -458,10 +458,11 @@ async fn the_tag_floor_is_the_highest_number_shown_or_the_moved_checkpoint() {
     });
     assert_eq!(f.runner.tag_floor(&key, &session).unwrap(), None);
 
-    let numbers = crate::neutral::store::CompactionStore::open(f.store.clone()).unwrap();
+    let compaction = f.runner.compaction().unwrap();
+    let numbers = compaction.sessions.store_for_test();
     // A moved head no request has numbered yet: the checkpoint its provider gave.
     let mut loaded = numbers.load_to_change(&key).unwrap();
-    loaded.views.moved = Some(crate::neutral::views::Moved {
+    std::sync::Arc::make_mut(&mut loaded.views).moved = Some(crate::neutral::views::Moved {
         through: "m-cut".into(),
         checkpoint: 500,
     });

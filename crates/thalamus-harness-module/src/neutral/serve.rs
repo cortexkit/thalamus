@@ -109,10 +109,15 @@ pub fn serve(
                 request.view.built_through.is_some(),
                 request.view.new_signed.is_some(),
             );
-            let accepted =
-                stored
-                    .views
-                    .accept_from(Some(caller), request.view, entries, window, rules, floor);
+            let accepted = super::views::Views::accept_shared(
+                &mut stored.views,
+                Some(caller),
+                request.view,
+                entries,
+                window,
+                rules,
+                floor,
+            );
             let (reply, changed, refused_view) = match accepted {
                 Ok(()) => (ApplyViewAnswer::Accepted, true, None),
                 Err(Fit::Refused(refusal)) => {

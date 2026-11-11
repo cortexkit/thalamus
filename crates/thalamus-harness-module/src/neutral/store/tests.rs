@@ -1,6 +1,7 @@
 use cortexkit_role_compaction::view::View;
 
 use super::{CompactionStore, Stored};
+use std::sync::Arc;
 
 fn open() -> (tempfile::TempDir, CompactionStore) {
     let dir = tempfile::tempdir().unwrap();
@@ -15,8 +16,8 @@ fn a_sessions_views_and_outbox_survive_a_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.db");
     let mut stored = Stored::default();
-    stored.views.applied = Some(View::seal(3, Vec::new()));
-    stored.views.base = Some(crate::neutral::views::WindowBase {
+    Arc::make_mut(&mut stored.views).applied = Some(View::seal(3, Vec::new()));
+    Arc::make_mut(&mut stored.views).base = Some(crate::neutral::views::WindowBase {
         through: "m40".into(),
         ordinal: 40,
         checkpoint: 77,
@@ -142,4 +143,97 @@ fn an_older_builds_row_moves_its_outbox_setup_and_requests_on_the_first_save() {
         "the old row's requests came back"
     );
     assert_eq!(old_row(), before, "a state change rewrote the views' row");
+}
+
+#[test]
+fn cached_views_follow_committed_writes_and_erase() {
+    let (_dir, compaction) = open();
+    let empty = compaction.load("s1").unwrap();
+    let mut stored = Stored::default();
+    Arc::make_mut(&mut stored.views).pending = Some(View::seal(1, vec![]));
+    compaction.put("s1", &stored).unwrap();
+    let first = compaction.load("s1").unwrap();
+    assert_eq!(first.views.pending.as_ref().unwrap().version, 1);
+    assert!(!Arc::ptr_eq(&empty.views, &first.views));
+
+    let mut loaded = compaction.load_to_change("s1").unwrap();
+    assert!(Arc::ptr_eq(&loaded.views, &first.views));
+    assert!(Arc::ptr_eq(&loaded.views, &loaded.saved_views));
+    Arc::make_mut(&mut loaded.views).pending = Some(View::seal(2, vec![]));
+    compaction.save("s1", &mut loaded).unwrap();
+    let next = compaction.load("s1").unwrap();
+    assert_eq!(next.views.pending.as_ref().unwrap().version, 2);
+    assert!(Arc::ptr_eq(&next.views, &loaded.saved_views));
+    assert_eq!(first.views.pending.as_ref().unwrap().version, 1);
+    compaction.erase("s1").unwrap();
+    assert!(!compaction.views.lock().unwrap().contains_key("s1"));
+    assert_eq!(compaction.load("s1").unwrap(), Stored::default());
+    assert_eq!(
+        compaction.parse_count(),
+        0,
+        "writes populate the cache without parsing"
+    );
+}
+
+#[test]
+fn a_failed_views_transaction_keeps_the_cached_committed_views() {
+    let (_dir, compaction) = open();
+    let mut original = Stored::default();
+    Arc::make_mut(&mut original.views).pending = Some(View::seal(1, vec![]));
+    compaction.put("s1", &original).unwrap();
+    compaction
+        .store
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER refuse_progress BEFORE INSERT ON runner_compaction_progress
+         BEGIN SELECT RAISE(ABORT, 'injected progress failure'); END;",
+            )
+        })
+        .unwrap();
+
+    let mut loaded = compaction.load_to_change("s1").unwrap();
+    Arc::make_mut(&mut loaded.views).pending = Some(View::seal(2, vec![]));
+    loaded.setup.ready = true;
+    for result in [
+        compaction.save("s1", &mut loaded),
+        compaction.put("s1", &loaded),
+    ] {
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("injected progress failure"));
+        let next = compaction.load("s1").unwrap();
+        assert!(Arc::ptr_eq(&next.views, &original.views));
+        assert!(Arc::ptr_eq(&loaded.saved_views, &original.views));
+        let disk: String = compaction
+            .store
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT views FROM runner_compaction_session WHERE session_ref='s1'",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<super::Views>(&disk).unwrap(),
+            *next.views
+        );
+        assert_eq!(next, original);
+    }
+    compaction
+        .store
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER refuse_erase BEFORE DELETE ON runner_compaction_progress
+         BEGIN SELECT RAISE(ABORT, 'injected erase failure'); END;",
+            )
+        })
+        .unwrap();
+    assert!(compaction
+        .erase("s1")
+        .unwrap_err()
+        .to_string()
+        .contains("injected erase failure"));
+    assert_eq!(compaction.load("s1").unwrap(), original);
 }
