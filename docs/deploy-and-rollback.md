@@ -77,3 +77,24 @@ Rolling back is safe only if §2 passed for the deployment being undone. If a ch
 migrated past the rollback copy's version anyway, the rollback copy refuses to open the
 store and serves no sessions from it. Migrations have no reverse, so recovering from
 that state means deploying a build that knows the store's versions.
+
+## 6. Reclaim dead history lines
+
+A store written by builds that never deleted the history lines sessions left behind can
+hold most of its rows on such lines ([data model](data-model.md#history-lines)). The
+running module deletes new ones as they appear; a large backlog is deleted once, offline,
+with `reclaim-lines` ([module surface](module-surface.md#34-deleting-dead-history-lines-offline)):
+
+1. On a copy of the live store (a copied module data folder holding `store.db` and, if
+   present, `store.db-wal`), run `<placed binary> reclaim-lines --data <copy folder>
+   --dry-run`, then the same without `--dry-run`. Compare the two runs' counts, and note
+   the time of the deletes, of `VACUUM` and of the integrity check, and the file size
+   after: they are what the live run will take.
+2. Plan a stop at least that long. Take a snapshot of the store, then stop the module.
+3. Run `<placed binary> reclaim-lines --data <module data folder>`. It refuses while a
+   module holds the store (`module_running`) and when the store's folder hasn't room for
+   another copy of the file (`not_enough_space`). It must end with `integrity_check: ok`.
+4. Start the module and verify as in §4; compare the row counts and the file size with
+   the rehearsal.
+
+To undo it, put the snapshot back and start the build that ran before.

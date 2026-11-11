@@ -23,6 +23,41 @@ that body until Pi has written the same message, then drops it.
 
 `cortexkit-store` makes the store's folder and files owner-only.
 
+### History lines
+
+A session's stored history is kept under a history line: its entries, the records kept
+for each entry (its descriptor, its parts' identities, its tag numbers, its media index
+rows), the line's run summaries, a window row naming which entries the line retains,
+and a catalog row with the line's count of entries. The session record names the
+session's one current line. When the runner can't change a session's newest entries in
+place, it writes the entries that stay to a new line and moves the session to it, in
+one write. The line it left is then dead: a session's line ids never repeat, so nothing
+serves that line again.
+
+The module deletes the dead lines of live sessions in the background, once at start and
+then whenever a session moves to another line: one session at a time, with a pause
+between writes, leaving a session whose work is in progress for a later pass. A line
+goes in this order, so that a stop at any point leaves a store this build and earlier
+ones open:
+
+1. One write deletes the line's window row. When the store opens, it compares each
+   line's entries with its catalog row for every line that has a window row and every
+   line whose session is gone, and refuses the store when they differ. A live
+   session's line without a window row is outside that check.
+2. Writes of at most 5,000 rows each delete the line's per-entry rows and run
+   summaries, its entries last.
+3. One write deletes the catalog row, and marks the record of the move that left the
+   line completed.
+
+Each write first reads the session record and deletes nothing unless the session is
+still live and the line is still not its current line. Send and run records, the event
+log, history-rewrite records, tombstones, cleanup receipts, the message index and part
+numbers are kept: they are keyed by session, not by line. The lines of an expired or
+retired session are retention's to erase. These deletes are not journaled (§3): a store
+restored from an older copy has its dead lines back, and they are deleted again. A
+large backlog is deleted offline with `reclaim-lines`
+([module surface](module-surface.md#34-deleting-dead-history-lines-offline)).
+
 ## 2. Migration chains
 
 A store holds many independent migration chains, one per namespace. Each chain's

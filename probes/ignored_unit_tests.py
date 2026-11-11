@@ -728,6 +728,9 @@ LOCAL_CAPACITY = {
     # Deleting a million rows of tables nothing reads at module start, in short batches
     # (prints the total time and the longest batch).
     "thalamus-harness-module runner::store::unread_rows::tests::reclaims_a_million_unread_rows_in_short_batches",
+    # Deleting a dead history line of 200,000 entries in writes of at most 5,000 rows
+    # (prints the rows per second and the longest write).
+    "thalamus-harness-module runner::store::dead_lines::tests::deletes_a_line_of_200000_entries_in_short_writes",
 }
 
 # Ignored tests another test runs as a separate process: each does nothing unless the

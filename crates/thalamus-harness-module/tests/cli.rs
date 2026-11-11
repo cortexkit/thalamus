@@ -164,3 +164,40 @@ fn scratch_helper_creates_private_directories_under_group_writable_umask() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// `reclaim-lines` reads its arguments whole before it opens anything: an unknown flag
+/// is refused with the store's bytes untouched and no `-wal` beside it, and a missing
+/// data folder is never created.
+#[test]
+fn reclaim_lines_refuses_unknown_flags_before_opening_the_store() {
+    let dir = scratch::scratch("reclaim-lines-cli");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let store = data.join("store.db");
+    std::fs::write(&store, b"not opened").unwrap();
+    let missing = dir.join("missing");
+    let binary = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
+    for (folder, flags) in [
+        (&data, vec!["--bogus"]),
+        (&data, vec!["--dry-run", "--bogus"]),
+        (&missing, vec!["--bogus"]),
+    ] {
+        let output = Command::new(&binary)
+            .arg("reclaim-lines")
+            .arg("--data")
+            .arg(folder)
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("reclaim-lines: unknown argument: --bogus"),
+            "{error}"
+        );
+        assert!(output.stdout.is_empty());
+    }
+    assert_eq!(std::fs::read(&store).unwrap(), b"not opened");
+    assert!(!data.join("store.db-wal").exists());
+    assert!(!missing.exists());
+}

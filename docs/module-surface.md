@@ -26,6 +26,7 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness pi-head list --data <module data folder>` | Print each listed head as one JSON line. |
 | `ck-thalamus-harness move-sessions --from <store> --to <store> --runner-from <module> --session <id>... [--harness <name>] [--dry-run]` | Copy sessions another runner hosted into this module's store, with both modules stopped (§3.3). |
 | `ck-thalamus-harness restore-agents --connection <connection-file> [--session <session-ref>]... [--dry-run]` | Have the running module rebuild streamed agent sessions whose harness data is missing, from their Engram streams (§4). It prints what the module would rebuild before anything runs. |
+| `ck-thalamus-harness reclaim-lines --data <module data folder> [--dry-run]` | Delete the dead history lines of every live session in the stopped module's store, then compact the file (§3.4). |
 
 Exactly one command is accepted. The whole argument list is parsed first, so an
 unknown argument is refused before the launch nonce, the connection file or the daemon
@@ -217,6 +218,37 @@ when a session has a tool call still `dispatched` or `held` or a handed-back cal
 notice is still owed, when a session's lifetime ended, or when a table holding rows for
 a session is one it doesn't know how to move. It prints a JSON report: per session its
 old and new reference, the boundary entry and the rows copied from each table.
+
+### 3.4 Deleting dead history lines offline
+
+`ck-thalamus-harness reclaim-lines --data <module data folder> [--dry-run]` deletes the
+dead history lines ([data model](data-model.md#history-lines)) of every live session in
+`<module data folder>/store.db`, with the same deletes the running module makes, and
+then gives the freed space back to the file system with `VACUUM` and checks the file
+with `PRAGMA integrity_check`. For each live session it also forgets, once, the numbers
+the message index kept for messages the session's history no longer holds. It prints,
+per session, the dead lines, the rows deleted and the numbers forgotten, then the time
+of the deletes, of `VACUUM` and of the check, the check's answer and the file's size
+before and after. Lines of expired or retired sessions are left to retention.
+
+`--dry-run` opens the store read-only, prints the same counts and writes nothing (SQLite
+may leave an empty `store.db-wal` and a `store.db-shm` beside a store that had none, as
+for any reader). Run it on a copy first.
+
+The module must be stopped. The command refuses:
+
+| Refusal | When |
+|---|---|
+| `unknown argument: <arg>` | An argument other than `--data <folder>` and `--dry-run`, or one given twice. Arguments are read whole before anything is opened. |
+| `--data <module data folder> is required` | No `--data`. |
+| `module_running: ...` | A running module holds the store's writer lease. Nothing is written. |
+| `not_enough_space: ...` | The store's folder hasn't room for one more copy of `store.db` and its `-wal`, which `VACUUM` needs; the message names the bytes needed and available. Checked before the deletes, when nothing is written yet, and again before `VACUUM`. `VACUUM` also writes a temporary copy in the system's temporary folder. |
+| `... belongs to <module>` | The store records another module as its owner. |
+| `integrity_check failed: ...` | The check answered anything but `ok`; the exit code is 1. |
+
+Exit codes: 0 done, 1 refused or failed after the arguments were read, 2 bad arguments.
+See [deploy and roll back](deploy-and-rollback.md#6-reclaim-dead-history-lines) for
+running it on the live store.
 ## 4. Management operations
 
 The module declares four management operations: `events_get` (query), described in

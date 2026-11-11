@@ -426,8 +426,8 @@ impl Runner {
             }
             runner.resume_output_refs_at_start();
             runner.wake.notify_waiters();
-            // Rows earlier builds left in tables nothing reads. Deleting them is the
-            // last start-up job, in short transactions, so it holds up no session.
+            // Rows earlier builds left in tables nothing reads. Deleting them comes after
+            // recovery, in short transactions, so it holds up no session.
             let reclaim = runner.clone();
             match tokio::task::spawn_blocking(move || {
                 reclaim
@@ -452,6 +452,13 @@ impl Runner {
                         "the rows of tables nothing reads were not deleted; the next start tries again");
                 }
             }
+            // History lines a stop left part deleted, or that an earlier build never
+            // deleted, go once at start; later sweeps take only sessions that move.
+            if let Err(error) = runner.store.raise_sessions_with_dead_lines() {
+                tracing::warn!(target: "runner", %error,
+                    "dead history lines were not listed; the next start tries again");
+            }
+            runner.delete_changed_lines().await;
         }
     }
 
@@ -2574,6 +2581,7 @@ impl Runner {
             tracing::warn!(target: "runner", reason = "recovery_scan_failed", error = %error, "session recovery scan will retry from the watcher");
         }
         self.fork_retention().await;
+        self.delete_changed_lines_later();
         let Ok(refs) = self.store.session_refs() else {
             return;
         };
@@ -3332,6 +3340,106 @@ const RESEAL_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 const MEDIA_BACKFILL_BATCH: usize = 32;
 /// How long a session's media backfill waits after a step that couldn't read OpenCode 2.
 const MEDIA_BACKFILL_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long the dead-line task waits between two of its writes, so a session writing
+/// meanwhile never waits behind more than one of them.
+const DEAD_LINE_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
+
+impl Runner {
+    /// Start the task that deletes dead history lines ([`store::dead_lines`]) when a
+    /// session moved to another line since the task last ran. With no session moved this
+    /// checks one in-memory set and reads nothing from the store.
+    fn delete_changed_lines_later(&self) {
+        if !self.store.lines_changed.any() {
+            return;
+        }
+        let Some(runner) = self.self_ref.upgrade() else {
+            return;
+        };
+        tokio::spawn(async move { runner.delete_changed_lines().await });
+    }
+
+    /// Delete the dead lines of each session whose line changed, one session at a time.
+    /// A session busy meanwhile is raised again, and a later sweep tries it again. Only
+    /// one such task runs at a time; a call while one runs returns at once, and the
+    /// running one or the next sweep takes the sessions raised meanwhile.
+    pub(crate) async fn delete_changed_lines(&self) {
+        let Some(_running) = self.store.lines_changed.start() else {
+            return;
+        };
+        for session_ref in self.store.lines_changed.take() {
+            if !self.delete_dead_lines(&session_ref).await {
+                self.store.lines_changed.raise(&session_ref);
+            }
+        }
+    }
+
+    /// Delete every dead line of `session_ref`, one write at a time, with a yield and a
+    /// short pause between writes. Each write takes the session's lock only if it is
+    /// free, so the deletes never hold up a session's own work: answers `false` when the
+    /// lock was busy and the session needs another pass.
+    async fn delete_dead_lines(&self, session_ref: &str) -> bool {
+        let lines = {
+            let Some(_guard) = self.try_lock_quiet(session_ref) else {
+                return false;
+            };
+            match self.store.dead_lines_of(session_ref) {
+                Ok(lines) => lines,
+                Err(error) => {
+                    tracing::warn!(target: "runner", session = session_ref, %error,
+                        "dead history lines were not listed; the next start tries again");
+                    return true;
+                }
+            }
+        };
+        for lineage in lines {
+            let mut delete = store::dead_lines::LineDelete::new(session_ref, &lineage);
+            let started = std::time::Instant::now();
+            loop {
+                tokio::task::yield_now().await;
+                let Some(guard) = self.try_lock_quiet(session_ref) else {
+                    return false;
+                };
+                let store = self.store.clone();
+                let stepped = tokio::task::spawn_blocking(move || {
+                    let step = delete.step(&store, store::dead_lines::BATCH);
+                    (delete, step)
+                })
+                .await;
+                drop(guard);
+                let (stepped, step) = match stepped {
+                    Ok(stepped) => stepped,
+                    Err(error) => {
+                        tracing::warn!(target: "runner", session = session_ref, lineage = %lineage,
+                            %error, "a dead history line was not deleted; the next start tries again");
+                        return true;
+                    }
+                };
+                delete = stepped;
+                match step {
+                    Ok(store::dead_lines::Step::More(_)) => {
+                        tokio::time::sleep(DEAD_LINE_PAUSE).await;
+                    }
+                    Ok(store::dead_lines::Step::Done(rows)) => {
+                        tracing::info!(target: "runner", session = session_ref, lineage = %lineage,
+                            rows, writes = delete.writes,
+                            took_ms = started.elapsed().as_millis() as u64,
+                            longest_write_ms = delete.longest_write.as_millis() as u64,
+                            "dead history line deleted");
+                        break;
+                    }
+                    Ok(store::dead_lines::Step::Stopped) => break,
+                    Err(error) => {
+                        tracing::warn!(target: "runner", session = session_ref, lineage = %lineage,
+                            %error, "a dead history line was not deleted; the next start tries again");
+                        return true;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
 
 #[cfg(test)]
 mod relaunch_open_id_tests {
