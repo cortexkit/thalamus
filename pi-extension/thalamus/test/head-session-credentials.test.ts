@@ -73,6 +73,31 @@ test("module_restart_forces_discovery_and_reopen_before_retrying_session_routes"
   assert.equal(server.calls.at(-1)!.auth, `Bearer ${"a".repeat(62)}01`);
 });
 
+// The module answers a resync's last chunk only once it has replaced the whole history
+// line, which on a long history outlasts an ordinary batch's deadline. Abandoned there,
+// the resync went out again while the module finished the first, and on a 68,000-entry
+// head every resync started the next, all day.
+test("a_resync_batch_waits_past_the_ordinary_batch_deadline", async () => {
+  const slow = fetching(async (url, options) => {
+    const request = JSON.parse(options.body);
+    if (url.endsWith("/pi/open")) {
+      return new Response(JSON.stringify({ protocol_version: 4, request_id: request.request_id,
+        lineage: "lineage", first_ordinal: 0, session_token: "c".repeat(64) }));
+    }
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(resolve, 200);
+      options.signal.addEventListener("abort", () => { clearTimeout(timer); reject(options.signal.reason); });
+    });
+    return new Response(JSON.stringify({ protocol_version: 4, request_id: request.request_id, accepted: true }));
+  });
+  const connector = createHeadConnector({ discover: async () => ({ origin: "http://127.0.0.1:1", token: "boot" }),
+    fetchImpl: slow, deadlineMs: 50 });
+  await connector.open(metadata("one"));
+  await assert.rejects(connector.batch({ messages: [] }));
+  const reply = await connector.batch({ messages: [], resync: { id: "r", offset: 0, final: true, native: true } });
+  assert.equal(reply.accepted, true);
+});
+
 test("open_requires_a_fresh_256_bit_session_credential", async () => {
   for (const session_token of [undefined, "boot-token", "a".repeat(63)]) {
     const connector = createHeadConnector({ discover: async () => ({ origin: "http://127.0.0.1:1", token: "boot" }),

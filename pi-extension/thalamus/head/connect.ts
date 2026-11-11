@@ -18,6 +18,13 @@ const exec = promisify(execFile);
 const DISCOVERY_BYTES = 16_384;
 const OPEN_DEADLINE_MS = 5_000;
 const WATCH_DEADLINE_MS = 27_000;
+// A resync's last chunk replaces the session's whole history line in the module, and on
+// a long history that takes the module minutes, not seconds (a 68,000-entry head took
+// about 55 s). Given up on early, the request is sent again while the module finishes
+// the first one, so every resync starts the next. The module works on until its reply
+// either way; this bounds only how long a module that stopped answering keeps the
+// session's queue waiting.
+export const RESYNC_DEADLINE_MS = 600_000;
 
 // Where the module listens and the credential a request carries: the boot's discovery
 // token for an open, the session's own token after it.
@@ -231,7 +238,7 @@ export function createHeadConnector({
       opening ??= attach();
       return opening;
     },
-    batch: (payload) => route("batch", payload),
+    batch: (payload) => route("batch", payload, payload.resync ? RESYNC_DEADLINE_MS : deadlineMs),
     chunk: (payload) => route("chunk", payload),
     // The module holds an unchanged watch for up to 25 s before answering.
     watch: (payload) => route("watch", payload, WATCH_DEADLINE_MS),
