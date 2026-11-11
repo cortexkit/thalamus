@@ -68,6 +68,10 @@ pub(super) fn answered(
     // credential's category alone cannot: an OAuth login may be a metered Console one.
     if chosen.lease.account.plan_tier.is_some() {
         report[names::CHARGE_BASIS] = "subscription_included".into();
+    } else if chosen.lease.upstream.gateway() {
+        // Pricing uses the catalog provider/model, not the company's gateway id.
+        // The chosen credential_id becomes the payer row's auth_selection.
+        report[names::CHARGE_BASIS] = "metered_api".into();
     }
     Arc::new(Attempt {
         sessions: sessions.clone(),

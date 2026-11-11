@@ -109,6 +109,8 @@ struct Sessions {
     known: Mutex<HashMap<String, Vec<KnownMessage>>>,
     /// Every compaction step the gateway refused itself: its code and why.
     refused_steps: Mutex<Vec<(String, String)>>,
+    held_reasons: Mutex<Vec<String>>,
+    credential_refusals: Mutex<Vec<(String, u64, crate::routing::GatewayCredentialRefused)>>,
 }
 
 impl Sessions {
@@ -156,6 +158,20 @@ fn chosen(account_id: &str, credential_id: &str) -> Admission {
 
 #[async_trait]
 impl GatewaySessions for Sessions {
+    async fn gateway_credential_refused(
+        &self,
+        session_ref: &str,
+        sequence: u64,
+        refusal: crate::routing::GatewayCredentialRefused,
+    ) {
+        self.credential_refusals
+            .lock()
+            .unwrap()
+            .push((session_ref.into(), sequence, refusal));
+    }
+    async fn held(&self, _session_ref: &str, reason: &str) {
+        self.held_reasons.lock().unwrap().push(reason.to_owned());
+    }
     fn session(&self, claude_session_id: &str) -> Option<HostedSession> {
         self.hosted.lock().unwrap().get(claude_session_id).cloned()
     }
@@ -548,6 +564,13 @@ async fn rig() -> Rig {
 }
 
 async fn rig_with_vault(vault: FakeVault) -> Rig {
+    rig_with_source(vault, |vault, _provider| vault).await
+}
+
+async fn rig_with_source(
+    vault: FakeVault,
+    configure: impl FnOnce(Vault, &Provider) -> Vault,
+) -> Rig {
     let provider = provider().await;
     let sessions = Arc::new(Sessions::default());
     let secret = LaunchSecret::generate();
@@ -565,7 +588,7 @@ async fn rig_with_vault(vault: FakeVault) -> Rig {
     let gateway = Gateway::start(GatewayConfig {
         upstream: Upstream::plain_http(&provider.authority).unwrap(),
         sessions: sessions.clone(),
-        vault: Vault::new(vault.clone()),
+        vault: configure(Vault::new(vault.clone()), &provider),
     })
     .await
     .unwrap();
@@ -814,6 +837,13 @@ async fn neither_the_secret_nor_another_key_from_claude_code_is_forwarded() {
             headers.push(("authorization".to_owned(), format!("Bearer {secret}")));
         })
         .await;
+    let company_alone = rig
+        .send_captured(captured, |headers| {
+            headers.retain(|(name, _)| name != "x-api-key");
+            headers.push(("authorization".to_owned(), format!("Bearer {own}")));
+        })
+        .await;
+    assert_eq!(company_alone.status, StatusCode::UNAUTHORIZED);
     assert_eq!(with_own.status, StatusCode::OK);
     assert_eq!(as_bearer.status, StatusCode::OK);
     for got in rig.provider.received.lock().unwrap().iter() {
@@ -887,6 +917,10 @@ async fn side_requests_are_refused_without_a_retry_and_never_reach_the_provider(
     assert_eq!(rig.received(), 0);
     assert!(rig.vault.reads.lock().unwrap().is_empty());
     assert!(rig.sessions.calls.lock().unwrap().is_empty());
+    assert_eq!(
+        *rig.sessions.held_reasons.lock().unwrap(),
+        [HOST_POLICY_REFUSED]
+    );
 }
 
 /// A session whose process was started offering the model no tool (one admitted with
@@ -2062,3 +2096,6 @@ async fn a_chosen_vault_record_without_a_plan_tier_writes_null_basis() {
     assert_eq!(stored_charge_basis(None).await, None);
     assert_eq!(stored_charge_basis(Some(" ")).await, None);
 }
+
+#[path = "upstream_tests.rs"]
+mod upstream_tests;

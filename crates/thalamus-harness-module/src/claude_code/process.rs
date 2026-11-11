@@ -342,6 +342,7 @@ pub const STDERR_TAIL: usize = 16 * 1024;
 /// it said before a crash or a refused start can be logged when it exits.
 pub struct StderrTail {
     kept: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
+    first: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     reader: tokio::task::JoinHandle<()>,
 }
 
@@ -352,26 +353,49 @@ impl StderrTail {
             std::collections::VecDeque::with_capacity(STDERR_TAIL),
         ));
         let into = kept.clone();
+        let first = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let first_into = first.clone();
         let reader = tokio::spawn(async move {
             let mut chunk = [0u8; 4096];
             while let Ok(read @ 1..) = stderr.read(&mut chunk).await {
+                let mut first = first_into.lock().unwrap_or_else(|p| p.into_inner());
+                if first.len() < STDERR_TAIL && !first.contains(&b'\n') {
+                    let end = chunk[..read]
+                        .iter()
+                        .position(|byte| *byte == b'\n')
+                        .map_or(read, |at| at + 1);
+                    let remaining = STDERR_TAIL - first.len();
+                    first.extend_from_slice(&chunk[..end.min(remaining)]);
+                }
                 let mut kept = into.lock().unwrap_or_else(|p| p.into_inner());
                 kept.extend(&chunk[..read]);
                 let excess = kept.len().saturating_sub(STDERR_TAIL);
                 kept.drain(..excess);
             }
         });
-        Self { kept, reader }
+        Self {
+            kept,
+            first,
+            reader,
+        }
     }
 
     /// What the process wrote last: read once its stderr closed, or once `wait` passed
     /// (a child it left running may hold stderr open after it exited).
-    pub async fn finish(mut self, wait: Duration) -> String {
+    pub async fn finish(self, wait: Duration) -> String {
+        self.finish_with_first(wait).await.0
+    }
+
+    /// The diagnostic tail and the first stderr line, retained independently so a long
+    /// policy diagnostic cannot displace the refusal's reason.
+    pub async fn finish_with_first(mut self, wait: Duration) -> (String, String) {
         let _ = tokio::time::timeout(wait, &mut self.reader).await;
         self.reader.abort();
         let kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
         let (front, back) = kept.as_slices();
-        String::from_utf8_lossy(&[front, back].concat()).into_owned()
+        let tail = String::from_utf8_lossy(&[front, back].concat()).into_owned();
+        let first = self.first.lock().unwrap_or_else(|p| p.into_inner());
+        (tail, String::from_utf8_lossy(&first).trim_end().to_owned())
     }
 }
 

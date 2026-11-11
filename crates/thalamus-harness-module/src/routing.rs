@@ -215,6 +215,20 @@ pub struct RateLimited {
     pub headers: BTreeMap<String, String>,
 }
 
+/// An authentication refusal observed on a company gateway credential, never on a
+/// subscription. The admission must name both this account and the gateway auth method.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GatewayCredentialRefused {
+    pub account: Choice,
+    pub status: GatewayAuthRefusal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GatewayAuthRefusal {
+    Unauthorized,
+    Forbidden,
+}
+
 /// What routing's answer lets a host do for one model request. Only `NoRouter` and
 /// `NoRun` leave the account to the host's own choice. Every other outcome means routing
 /// is in charge of the request's account, so a host that can't use what routing said
@@ -992,6 +1006,42 @@ impl Relay {
             &sequence.to_string(),
             "account_limit_exhausted",
             fields,
+        );
+    }
+
+    /// A company gateway refused the credential of the current, still-held admission.
+    /// Ordinary plugin reports cannot construct this observation, and subscriptions
+    /// retain their existing vault-refresh and terminal-error handling.
+    pub(crate) fn gateway_credential_refused(
+        &self,
+        session: &str,
+        sequence: u64,
+        refusal: &GatewayCredentialRefused,
+    ) {
+        let Some(admission) = self
+            .latest
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session)
+            .cloned()
+        else {
+            return;
+        };
+        if admission.account != refusal.account || admission.method.as_deref() != Some("gateway") {
+            return;
+        }
+        let admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
+        if !admissions
+            .get(&(session.into(), admission.run.clone()))
+            .is_some_and(|list| list.iter().any(|a| a.id == admission.id))
+        {
+            return;
+        }
+        self.observe(
+            &admission,
+            &sequence.to_string(),
+            "credential_refused",
+            json!({}),
         );
     }
 

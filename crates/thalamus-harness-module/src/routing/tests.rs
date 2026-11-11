@@ -1832,3 +1832,45 @@ fn only_a_structured_auth_refusal_ending_the_run_refuses_the_credential() {
     assert!(!ended("cancelled", claude).credential_refused());
     assert!(!RunEnd::default().credential_refused());
 }
+
+#[tokio::test]
+async fn typed_gateway_credential_refusal_requires_the_matching_live_gateway_admission() {
+    for method in ["oauth", "apikey", "gateway"] {
+        let fake = Fake::new();
+        *fake.answer.lock().unwrap() =
+            Ok(json!({"account":{"account_id":"a","credential_id":"c","method":method}}));
+        let relay = Relay::new(fake.clone());
+        relay
+            .account_for("s", "r", "anthropic", "opus", None, || 100)
+            .await;
+        let refused = GatewayCredentialRefused {
+            account: Choice {
+                account_id: "a".into(),
+                credential_id: "c".into(),
+            },
+            status: GatewayAuthRefusal::Unauthorized,
+        };
+        relay.gateway_credential_refused("missing", 1, &refused);
+        let mut other = refused.clone();
+        other.account.credential_id = "other".into();
+        relay.gateway_credential_refused("s", 2, &other);
+        relay.gateway_credential_refused("s", 3, &refused);
+        relay.run_finished("s", "r");
+        relay.gateway_credential_refused("s", 4, &refused);
+        let expected_count = if method == "gateway" { 2 } else { 1 };
+        let observations = fake.observations(expected_count).await;
+        assert_eq!(
+            observations.len(),
+            expected_count,
+            "{method}: {observations:?}"
+        );
+        if method == "gateway" {
+            let admission = observations[0]["admission_id"].as_str().unwrap();
+            assert_eq!(
+                observations[0],
+                json!({"kind":"credential_refused", "admission_id":admission, "event_id":format!("{admission}:3:credential_refused")})
+            );
+        }
+        assert_eq!(observations.last().unwrap()["kind"], "run_finished");
+    }
+}

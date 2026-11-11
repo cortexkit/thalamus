@@ -591,7 +591,7 @@ async fn a_write_blocked_on_a_process_that_stopped_reading_never_holds_up_its_st
     let started = start_script(&script_spec(dir.path(), executable)).await;
     let server = crate::claude_code::mcp::Server::new();
     let registration = registered(&session, &server);
-    install(&session, started, server, registration);
+    install(&session, started, server, registration, Weak::new());
     // More than a pipe holds: the write waits for a reader that never comes.
     let line = "x".repeat(4 << 20);
     let writer = {
@@ -661,7 +661,7 @@ async fn an_exited_process_withdraws_only_its_own_launchs_registration() {
     let old = registered(&session, &server);
     let old_token = old.token.clone();
     let started = start_script(&script_spec(dir.path(), executable.clone())).await;
-    let old_generation = install(&session, started, server.clone(), old);
+    let old_generation = install(&session, started, server.clone(), old, Weak::new());
 
     // The relaunch stops the old process: the stop returns once the exit is published,
     // with the old process's teardown still to come.
@@ -691,7 +691,7 @@ async fn an_exited_process_withdraws_only_its_own_launchs_registration() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let started = start_script(&script_spec(dir.path(), executable)).await;
-    let new_generation = install(&session, started, server.clone(), new);
+    let new_generation = install(&session, started, server.clone(), new, Weak::new());
     assert_eq!(new_generation, old_generation + 1);
     HELD_TEARDOWNS.lock().unwrap().remove(&session.id);
 
@@ -725,7 +725,7 @@ async fn a_prompt_the_process_never_took_ends_when_it_exits() {
     let started = start_script(&script_spec(dir.path(), executable)).await;
     let server = crate::claude_code::mcp::Server::new();
     let registration = registered(&session, &server);
-    let generation = install(&session, started, server, registration);
+    let generation = install(&session, started, server, registration, Weak::new());
     let running = DeliveryId("llmr:running".into());
     let waiting = DeliveryId("llmr:waiting".into());
     session.mark(|state| {
@@ -1779,4 +1779,113 @@ fn a_markers_line_is_the_unescaped_compact_command() {
     let person: Value =
         serde_json::from_str(&stream::prompt_line("u", &format!("/compact {text}"), &[])).unwrap();
     assert_ne!(person["message"]["content"], line["message"]["content"]);
+}
+
+#[test]
+fn managed_settings_health_names_the_setting_and_clears_on_a_later_launch_check() {
+    let (dir, host) = host();
+    let health = Arc::new(crate::health::Health::default());
+    host.set_health(health.clone());
+    let path = dir.path().join("managed-settings.json");
+    std::fs::write(&path, r#"{"disableAllHooks":true}"#).unwrap();
+    let refused = host.check_managed_settings_at(&path).unwrap_err();
+    assert!(refused.contains("host_policy_refused"));
+    assert!(refused.contains("disableAllHooks"));
+    assert_eq!(
+        health.report().2["components"]["host_readiness"]["ready"],
+        false
+    );
+    assert!(health.report().2["components"]["host_readiness"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("disableAllHooks"));
+    std::fs::write(&path, "{}").unwrap();
+    host.check_managed_settings_at(&path).unwrap();
+    assert_eq!(
+        health.report().2["components"]["host_readiness"]["ready"],
+        true
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_policy_output_without_a_gateway_request_stops_the_process() {
+    use crate::claude_code::process::tests::{script, script_spec, start_script};
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let health = Arc::new(crate::health::Health::default());
+    host.set_health(health.clone());
+    let executable = script(
+        dir.path(),
+        "claude",
+        "read line\necho '{\"type\":\"result\",\"subtype\":\"success\"}'\nexec sleep 600",
+    );
+    let started = start_script(&script_spec(dir.path(), executable)).await;
+    let server = crate::claude_code::mcp::Server::new();
+    let registration = registered(&session, &server);
+    install(
+        &session,
+        started,
+        server,
+        registration,
+        Arc::downgrade(&host),
+    );
+    host.write(&session, "{}").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while session.state.lock().unwrap().alive {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let metrics = health.report().2;
+    assert!(metrics["components"]["host_readiness"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("host_policy_refused"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_policy_exit_before_request_keeps_first_stderr_line() {
+    use crate::claude_code::process::tests::{script, script_spec, start_script};
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let health = Arc::new(crate::health::Health::default());
+    host.set_health(health.clone());
+    let executable = script(dir.path(), "claude", "read line\necho 'forceLoginMethod requires sign-in' >&2\nhead -c 40000 /dev/zero | tr '\\0' x >&2\nexit 1");
+    let started = start_script(&script_spec(dir.path(), executable)).await;
+    let server = crate::claude_code::mcp::Server::new();
+    let registration = registered(&session, &server);
+    install(
+        &session,
+        started,
+        server,
+        registration,
+        Arc::downgrade(&host),
+    );
+    host.write(&session, "{}").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while session.state.lock().unwrap().alive {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let metrics = health.report().2;
+    assert_eq!(
+        metrics["components"]["host_readiness"]["reason"],
+        "host_policy_refused: forceLoginMethod requires sign-in"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_real_gateway_clears_the_direct_model_standin_observation_bypass() {
+    let (_dir, host) = host();
+    assert!(host.observes_gateway());
+    host.use_direct_model_standin();
+    assert!(!host.observes_gateway());
+    host.set_gateway("http://127.0.0.1:1");
+    assert!(host.observes_gateway());
 }

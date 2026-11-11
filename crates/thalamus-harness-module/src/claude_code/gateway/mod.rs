@@ -50,8 +50,10 @@ pub(crate) use tool_definitions::render as render_tool_definitions;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub use credential::Vault;
-pub use forward::Upstream;
+#[cfg(feature = "test-support")]
+pub use credential::TestUpstreams;
+pub use credential::{UpstreamSource, Vault};
+pub use forward::{AuthScheme, GatewayAuth, GatewayUpstream, Upstream};
 #[cfg(all(test, feature = "test-support"))]
 pub(crate) use pass_through::ANSWERED;
 #[cfg(feature = "test-support")]
@@ -236,6 +238,9 @@ pub enum RenderPlan {
 /// ([`GatewaySessions::held`]).
 pub const TOOLS_MISMATCH: &str = "tools_mismatch";
 
+/// The host was prevented from using the gateway or the plan's tools by managed policy.
+pub const HOST_POLICY_REFUSED: &str = "host_policy_refused";
+
 /// The reason code a request is held with, and its run ends with, when its `model` isn't
 /// the full model id its run selected.
 pub const MODEL_MISMATCH: &str = "model_mismatch";
@@ -314,6 +319,14 @@ pub struct WrittenMarker {
 /// What the gateway asks the module about the sessions it serves.
 #[async_trait]
 pub trait GatewaySessions: Send + Sync {
+    /// A company gateway refused the credential routing chose, not a subscription token.
+    async fn gateway_credential_refused(
+        &self,
+        _session_ref: &str,
+        _sequence: u64,
+        _refusal: crate::routing::GatewayCredentialRefused,
+    ) {
+    }
     /// The hosted session Claude Code names `claude_session_id`, or `None` when the
     /// module hosts no such session (its requests are then refused).
     fn session(&self, claude_session_id: &str) -> Option<HostedSession>;
@@ -653,12 +666,22 @@ async fn serve(
     } else {
         Value::Null
     };
-    request::main_thread(
+    request::main_thread(parts, &value, false).map_err(Refusal::not_served)?;
+    if request::main_thread(
         parts,
         &value,
         state.sessions.offers_tools(&hosted.session_ref),
     )
-    .map_err(Refusal::not_served)?;
+    .is_err()
+    {
+        return Err(hold(
+            state,
+            hosted,
+            HOST_POLICY_REFUSED,
+            "the first request offers no plan tools",
+        )
+        .await);
+    }
     let model = value
         .get("model")
         .and_then(Value::as_str)
@@ -839,15 +862,21 @@ async fn serve(
         credential::choose(&*state.sessions, &state.vault, &hosted.session_ref, model).await?;
     let mut renewed = false;
     let response = loop {
-        let headers = forward::upstream_headers(&parts.headers, &chosen.lease.token)?;
-        let response = state.sender.send(path, headers, outbound.clone()).await?;
+        let headers =
+            forward::upstream_headers(&parts.headers, &chosen.lease.token, &chosen.lease.upstream)?;
+        let response = state
+            .sender
+            .send(&chosen.lease.upstream, path, headers, outbound.clone())
+            .await?;
         let status = response.status().as_u16();
-        if matches!(status, 401 | 403) {
+        // Gateway key state (invalid_key) needs the gateway vault contract before a
+        // vault failure report is defined. Until then only routing hears its refusal.
+        if matches!(status, 401 | 403) && !chosen.lease.upstream.gateway() {
             state.vault.report_auth_failure(&chosen.lease, status).await;
         }
         // A token the provider refused may already have been replaced in the vault; the
         // request is sent once more with a newer token, never again with the same one.
-        if status == 401 && !renewed {
+        if status == 401 && !renewed && !chosen.lease.upstream.gateway() {
             renewed = true;
             if let Ok(fresh) = state.vault.lease(&chosen.lease.account, true).await {
                 if fresh.record_version > chosen.lease.record_version {
@@ -878,7 +907,11 @@ async fn serve(
         response.headers(),
     );
     let now = std::time::SystemTime::now();
-    let retry_after_secs = credential::retry_wait_secs(status.as_u16(), response.headers(), now);
+    let retry_after_secs = if chosen.lease.upstream.gateway() {
+        credential::gateway_retry_wait_secs(status.as_u16(), response.headers(), now)
+    } else {
+        credential::retry_wait_secs(status.as_u16(), response.headers(), now)
+    };
     log_answer(hosted, &chosen, status, response.headers());
     state
         .sessions
@@ -887,11 +920,35 @@ async fn serve(
         let sequence = state.sequence.fetch_add(1, Ordering::Relaxed) + 1;
         let sessions = state.sessions.clone();
         let session_ref = hosted.session_ref.clone();
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            let limit = credential::rate_limited(&chosen.lease.account, response.headers(), now);
-            tokio::spawn(async move {
+        if chosen.lease.upstream.gateway() && matches!(status.as_u16(), 401 | 403) {
+            let refusal = crate::routing::GatewayCredentialRefused {
+                account: crate::routing::Choice {
+                    account_id: chosen.lease.account.account_id.clone(),
+                    credential_id: chosen.lease.account.credential_id.clone(),
+                },
+                status: if status == StatusCode::UNAUTHORIZED {
+                    crate::routing::GatewayAuthRefusal::Unauthorized
+                } else {
+                    crate::routing::GatewayAuthRefusal::Forbidden
+                },
+            };
+            // Deliver before the response can end the run and release its admission.
+            sessions
+                .gateway_credential_refused(&session_ref, sequence, refusal)
+                .await;
+        } else if status == StatusCode::TOO_MANY_REQUESTS {
+            let limit = if chosen.lease.upstream.gateway() {
+                credential::gateway_rate_limited(&chosen.lease.account, response.headers(), now)
+            } else {
+                credential::rate_limited(&chosen.lease.account, response.headers(), now)
+            };
+            if chosen.lease.upstream.gateway() {
                 sessions.rate_limited(&session_ref, sequence, limit).await;
-            });
+            } else {
+                tokio::spawn(async move {
+                    sessions.rate_limited(&session_ref, sequence, limit).await;
+                });
+            }
         } else if let Some(report) =
             credential::report(&chosen.lease.account, status.as_u16(), response.headers())
         {

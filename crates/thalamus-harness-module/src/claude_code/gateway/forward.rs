@@ -30,22 +30,141 @@ const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(120);
 /// The Anthropic API version Claude Code 2.1.318 speaks and the gateway forwards.
 const ANTHROPIC_VERSION: &str = cortexkit_anthropic_policy::ANTHROPIC_VERSION;
 
-/// Where requests go.
+/// Where the chosen credential sends a request. Subscription forwarding keeps the
+/// existing OAuth policy; a company gateway uses its own endpoint and one secret.
 #[derive(Clone, Debug)]
-pub struct Upstream {
-    base: Uri,
+pub enum Upstream {
+    Subscription,
+    Gateway(GatewayUpstream),
+    #[cfg(any(test, feature = "test-support"))]
+    SubscriptionStandIn(Uri),
+}
+
+/// The non-secret fields planned for the vault's gateway credential, beside its secret.
+/// No vault reader accepts these fields until the gateway credential contract ships.
+#[derive(Clone, Debug)]
+pub struct GatewayUpstream {
+    pub base_url: String,
+    pub auth: GatewayAuth,
+    pub headers: std::collections::BTreeMap<String, String>,
+    pub hosts: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GatewayAuth {
+    pub header: String,
+    pub scheme: AuthScheme,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum AuthScheme {
+    Bearer,
+    Raw,
+}
+
+impl GatewayUpstream {
+    pub fn validate(&self) -> Result<(), String> {
+        let base: Uri = self
+            .base_url
+            .parse()
+            .map_err(|_| "gateway_base_url_invalid")?;
+        let host = base
+            .host()
+            .ok_or("gateway_base_url_invalid: host missing")?;
+        let authority = base
+            .authority()
+            .ok_or("gateway_base_url_invalid: authority missing")?;
+        let port = authority
+            .as_str()
+            .strip_prefix(host)
+            .ok_or("gateway_base_url_invalid: authority")?;
+        if !port.is_empty()
+            && !port
+                .strip_prefix(':')
+                .is_some_and(|port| port.parse::<u16>().is_ok_and(|port| port != 0))
+        {
+            return Err("gateway_base_url_invalid: port".into());
+        }
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        if self.base_url.contains(['?', '#'])
+            || self.base_url.ends_with('/')
+            || base
+                .authority()
+                .is_some_and(|authority| authority.as_str().contains('@'))
+        {
+            return Err(
+                "gateway_base_url_invalid: no userinfo, query, fragment or trailing slash allowed"
+                    .into(),
+            );
+        }
+        let loopback = host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        if base.scheme_str() != Some("https") && !(base.scheme_str() == Some("http") && loopback) {
+            return Err("gateway_transport_refused: HTTPS required except on loopback".into());
+        }
+        if self.hosts.len() != 1 || !self.hosts[0].eq_ignore_ascii_case(host) {
+            return Err("gateway_hosts_mismatch: hosts must contain only the base_url host".into());
+        }
+        let auth = HeaderName::from_bytes(self.auth.header.as_bytes())
+            .map_err(|_| "gateway_auth_header_invalid")?;
+        if HOP_BY_HOP.contains(&auth.as_str())
+            || [
+                "anthropic-beta",
+                "anthropic-version",
+                "x-app",
+                "accept-encoding",
+                "content-type",
+            ]
+            .contains(&auth.as_str())
+        {
+            return Err("gateway_auth_header_invalid: reserved header".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, value) in &self.headers {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| "gateway_fixed_header_invalid: name")?;
+            if !seen.insert(name.as_str().to_owned()) {
+                return Err(format!("gateway_fixed_header_invalid: duplicate {name}"));
+            }
+            // A string cannot prove that x-api-key is an inert placeholder rather than
+            // a second secret. Gateways needing a dummy key require a typed vault field.
+            if HOP_BY_HOP.contains(&name.as_str())
+                || name == auth
+                || [
+                    "authorization",
+                    "x-api-key",
+                    "anthropic-beta",
+                    "anthropic-version",
+                    "x-app",
+                    "accept-encoding",
+                ]
+                .contains(&name.as_str())
+            {
+                return Err(format!("gateway_fixed_header_refused: {name}"));
+            }
+            if value.trim_start().starts_with(['{', '[']) {
+                return Err(format!(
+                    "gateway_fixed_header_invalid: {name} looks like JSON"
+                ));
+            }
+            HeaderValue::from_str(value)
+                .map_err(|_| format!("gateway_fixed_header_invalid: {name}"))?;
+        }
+        Ok(())
+    }
 }
 
 impl Upstream {
     /// Anthropic's API.
     pub fn anthropic() -> Self {
-        Self {
-            base: Uri::from_static("https://api.anthropic.com"),
-        }
+        Self::Subscription
     }
 
     /// A stand-in for Anthropic's API reached over plain HTTP at `authority`
     /// (`host:port`), for tests.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn plain_http(authority: &str) -> Result<Self, String> {
         let base = Uri::builder()
             .scheme("http")
@@ -53,76 +172,121 @@ impl Upstream {
             .path_and_query("/")
             .build()
             .map_err(|error| format!("not a host and port: {error}"))?;
-        Ok(Self { base })
+        Ok(Self::SubscriptionStandIn(base))
+    }
+
+    pub(super) fn gateway(&self) -> bool {
+        matches!(self, Self::Gateway(_))
+    }
+
+    fn base(&self) -> Result<Uri, Refusal> {
+        match self {
+            Self::Subscription => Ok(Uri::from_static("https://api.anthropic.com")),
+            Self::Gateway(gateway) => {
+                gateway
+                    .validate()
+                    .map_err(|why| Refusal::credential(&why))?;
+                gateway
+                    .base_url
+                    .parse()
+                    .map_err(|_| Refusal::credential("gateway_base_url_invalid"))
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            Self::SubscriptionStandIn(base) => Ok(base.clone()),
+        }
     }
 }
 
 /// Sends requests to the [`Upstream`].
 pub(super) struct Sender {
     base: Uri,
-    client: Transport,
+    plain: Client<HttpConnector, Full<Bytes>>,
+    tls: tokio::sync::OnceCell<TlsClient>,
 }
 
-enum Transport {
-    Tls(Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>),
-    /// A stand-in on loopback, reached without TLS or a trust store.
-    Plain(Client<HttpConnector, Full<Bytes>>),
+type TlsClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
+
+fn tls_client() -> std::io::Result<TlsClient> {
+    Ok(Client::builder(TokioExecutor::new()).build(
+        hyper_rustls::HttpsConnectorBuilder::new()
+            .with_native_roots()?
+            .https_only()
+            .enable_http1()
+            .build(),
+    ))
 }
 
 impl Sender {
     /// Fails when the upstream needs TLS and the machine's trust store has no usable
     /// root certificate: the gateway never falls back to trusting other authorities.
     pub(super) fn new(upstream: Upstream) -> std::io::Result<Self> {
-        let builder = Client::builder(TokioExecutor::new());
-        let client = if upstream.base.scheme_str() == Some("http") {
-            Transport::Plain(builder.build(HttpConnector::new()))
-        } else {
-            Transport::Tls(
-                builder.build(
-                    hyper_rustls::HttpsConnectorBuilder::new()
-                        .with_native_roots()?
-                        .https_only()
-                        .enable_http1()
-                        .build(),
-                ),
-            )
-        };
+        if upstream.gateway() {
+            return Err(std::io::Error::other(
+                "a gateway upstream must come from the chosen credential",
+            ));
+        }
+        let base = upstream
+            .base()
+            .map_err(|_| std::io::Error::other("invalid subscription upstream"))?;
+        let tls = tokio::sync::OnceCell::new();
+        if base.scheme_str() == Some("https") {
+            let _ = tls.set(tls_client()?);
+        }
         Ok(Self {
-            base: upstream.base,
-            client,
+            base,
+            plain: Client::builder(TokioExecutor::new()).build(HttpConnector::new()),
+            tls,
         })
     }
 
     /// Send one request and wait for the response headers.
     pub(super) async fn send(
         &self,
+        upstream: &Upstream,
         path_and_query: &str,
         headers: HeaderMap,
         body: Bytes,
     ) -> Result<Response<Incoming>, Refusal> {
-        let mut parts = self.base.clone().into_parts();
+        let base = if upstream.gateway() {
+            upstream.base()?
+        } else {
+            self.base.clone()
+        };
+        let path = format!("{}{path_and_query}", base.path().trim_end_matches('/'));
+        let mut parts = base.into_parts();
         parts.path_and_query = Some(
-            path_and_query
-                .parse()
+            path.parse()
                 .map_err(|_| Refusal::invalid("the request path can't be forwarded"))?,
         );
         let uri = Uri::from_parts(parts)
             .map_err(|_| Refusal::invalid("the request path can't be forwarded"))?;
+        let plain = uri.scheme_str() == Some("http");
         let mut request = Request::post(uri)
             .body(Full::new(body))
             .map_err(|_| Refusal::invalid("the request can't be forwarded"))?;
         *request.headers_mut() = headers;
         let sent = async {
-            match &self.client {
-                Transport::Tls(client) => client.request(request).await,
-                Transport::Plain(client) => client.request(request).await,
+            if plain {
+                self.plain.request(request).await
+            } else {
+                let client = self
+                    .tls
+                    .get_or_try_init(|| async { tls_client() })
+                    .await
+                    .map_err(|error| {
+                        Refusal::upstream(&format!(
+                            "the TLS trust store could not be read: {error}"
+                        ))
+                    })?;
+                client.request(request).await
             }
+            .map_err(|error| {
+                Refusal::upstream(&format!("the provider could not be reached: {error}"))
+            })
         };
         match tokio::time::timeout(RESPONSE_HEADER_TIMEOUT, sent).await {
             Ok(Ok(response)) => Ok(response),
-            Ok(Err(error)) => Err(Refusal::upstream(&format!(
-                "the provider could not be reached: {error}"
-            ))),
+            Ok(Err(error)) => Err(error),
             Err(_) => Err(Refusal::upstream_timeout()),
         }
     }
@@ -181,7 +345,14 @@ fn connection_named(headers: &HeaderMap) -> Vec<String> {
 }
 
 /// The headers sent upstream: [`without_credential`], with the account's OAuth credential.
-pub(super) fn upstream_headers(incoming: &HeaderMap, token: &Token) -> Result<HeaderMap, Refusal> {
+pub(super) fn upstream_headers(
+    incoming: &HeaderMap,
+    token: &Token,
+    upstream: &Upstream,
+) -> Result<HeaderMap, Refusal> {
+    if let Upstream::Gateway(gateway) = upstream {
+        return gateway_headers(incoming, token, gateway);
+    }
     let policy = cortexkit_anthropic_policy::header_policy(
         cortexkit_anthropic_policy::AuthKind::OAuth,
         cortexkit_anthropic_policy::Features::default(),
@@ -195,6 +366,62 @@ pub(super) fn upstream_headers(incoming: &HeaderMap, token: &Token) -> Result<He
         value.map_err(|_| Refusal::credential("the vault's token can't be sent in a header"))?;
     value.set_sensitive(true);
     headers.insert(HeaderName::from_static(policy.credential.name), value);
+    Ok(headers)
+}
+
+fn gateway_headers(
+    incoming: &HeaderMap,
+    token: &Token,
+    gateway: &GatewayUpstream,
+) -> Result<HeaderMap, Refusal> {
+    gateway
+        .validate()
+        .map_err(|why| Refusal::credential(&why))?;
+    let policy = cortexkit_anthropic_policy::header_policy(
+        cortexkit_anthropic_policy::AuthKind::ApiKey,
+        cortexkit_anthropic_policy::Features::default(),
+    );
+    let auth = HeaderName::from_bytes(gateway.auth.header.as_bytes())
+        .map_err(|_| Refusal::credential("gateway_auth_header_invalid"))?;
+    let named = connection_named(incoming);
+    let mut headers = HeaderMap::new();
+    for (name, value) in incoming {
+        if HOP_BY_HOP.contains(&name.as_str())
+            || [
+                "authorization",
+                "x-api-key",
+                "x-app",
+                "accept-encoding",
+                policy.credential.name,
+            ]
+            .contains(&name.as_str())
+            || name == auth
+            || named.iter().any(|n| n == name.as_str())
+        {
+            continue;
+        }
+        // API-key forwarding adds no OAuth betas or app header. In particular, keep
+        // each beta/version line exactly as Claude Code sent it, without merging it.
+        headers.append(name.clone(), value.clone());
+    }
+    let mut secret = match gateway.auth.scheme {
+        AuthScheme::Bearer => b"Bearer ".to_vec(),
+        AuthScheme::Raw => Vec::new(),
+    };
+    secret.extend_from_slice(token.bytes());
+    let value = HeaderValue::from_bytes(&secret);
+    secret.fill(0);
+    let mut value = value.map_err(|_| Refusal::credential("gateway_auth_secret_invalid"))?;
+    value.set_sensitive(true);
+    headers.insert(auth, value);
+    for (name, value) in &gateway.headers {
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| Refusal::credential("gateway_fixed_header_invalid"))?;
+        let value = HeaderValue::from_str(value)
+            .map_err(|_| Refusal::credential("gateway_fixed_header_invalid"))?;
+        headers.insert(name, value);
+    }
+    headers.insert("accept-encoding", HeaderValue::from_static("identity"));
     Ok(headers)
 }
 
