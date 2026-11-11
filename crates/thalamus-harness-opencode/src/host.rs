@@ -1008,7 +1008,7 @@ fn login(
             Some(status) if status.success() => {}
             Some(status) => {
                 tracing::warn!(target: "opencode-host", plugin = ?each.plugin,
-                    provider = %each.provider, method = %each.method, %status,
+                    provider = %each.provider, method = %each.method, %status, output = %said,
                     "auth plugin failed to sign in on the OpenCode 2 server");
                 failed.push(format!(
                     "login for {} with {} failed: {status}: {said}",
@@ -1018,7 +1018,7 @@ fn login(
             }
             None => {
                 tracing::warn!(target: "opencode-host", plugin = ?each.plugin,
-                    provider = %each.provider, method = %each.method,
+                    provider = %each.provider, method = %each.method, output = %said,
                     "auth plugin sign-in timed out on the OpenCode 2 server");
                 failed.push(format!(
                     "login for {} with {} did not finish: {said}",
