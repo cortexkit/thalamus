@@ -287,9 +287,10 @@ fn a_line_made_current_between_two_writes_stops_its_delete() {
     assert!(left["harness_runner_entry"] == 20 && left["harness_runner_lineage"] == 1);
 }
 
-/// No write of a delete removes more than [`BATCH`] rows, counted from the store before
-/// and after each write, and the entries go only once every other row of the line is
-/// gone.
+/// No write of a delete removes more than 5,000 rows, counted from the store before and
+/// after each write, and the entries go only once every other row of the line is gone.
+/// The bound is spelled out rather than read from [`BATCH`], so raising the constant
+/// fails here too.
 #[test]
 fn no_write_deletes_more_than_a_batch() {
     let (_, db, store) = database("dead-lines-batch");
@@ -302,7 +303,7 @@ fn no_write_deletes_more_than_a_batch() {
         let now = rows_by_table(&db, S, DEAD_LINE);
         let total: u64 = now.values().sum();
         assert!(
-            left - total <= BATCH as u64,
+            left - total <= 5_000,
             "one write deleted {} rows",
             left - total
         );
