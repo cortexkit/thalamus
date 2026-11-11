@@ -1069,8 +1069,7 @@ impl Relay {
         let released = admissions
             .remove(&(session.into(), run.into()))
             .unwrap_or_default();
-        // Sent ahead of the release, through the same outbox: routing reads the ending
-        // while the admission is still held.
+        let mut ending = None;
         if let (Some(last), Some(end)) = (released.last(), end) {
             let limit_reported = self
                 .limited
@@ -1078,28 +1077,18 @@ impl Relay {
                 .unwrap_or_else(|p| p.into_inner())
                 .contains(&last.id);
             if let Some(retry_at_ms) = end.backoff_until() {
-                self.observe(
-                    last,
-                    "end",
-                    "transient_backoff",
-                    json!({"retry_at_ms": retry_at_ms}),
-                );
+                ending = Some(("transient_backoff", json!({"retry_at_ms": retry_at_ms})));
             } else if let Some(retry_at_ms) = end.rate_limit_until().filter(|_| !limit_reported) {
                 // The host's auth plugin didn't report this 429 (it names no usage window
                 // routing knows, or the plugin reports none), so routing would otherwise
                 // keep admitting the account. Logged to show which provider's plugin left
                 // its rate limits unreported.
                 tracing::info!(target: "routing", session_ref = session, run_id = run, provider = %last.provider, "a rate limit routing never heard of as account_limit_exhausted backs the account off instead");
-                self.observe(
-                    last,
-                    "end",
-                    "transient_backoff",
-                    json!({"retry_at_ms": retry_at_ms}),
-                );
+                ending = Some(("transient_backoff", json!({"retry_at_ms": retry_at_ms})));
             } else if end.credential_refused() {
                 match last.method.as_deref() {
                     Some(method) if REFUSABLE_METHODS.contains(&method) => {
-                        self.observe(last, "end", "credential_refused", json!({}));
+                        ending = Some(("credential_refused", json!({})));
                     }
                     // A refused sign-in pauses for signing in again, and routing has no
                     // block to apply for it.
@@ -1112,6 +1101,14 @@ impl Relay {
                     }
                 }
             }
+        }
+        // Account selection only needs the in-memory admissions. Durable observations
+        // may wait on the writer, so send them after releasing that shared lock.
+        drop(admissions);
+        // The ending precedes every release in the outbox, so routing still sees it
+        // while its own admission is held.
+        if let (Some(last), Some((kind, fields))) = (released.last(), ending) {
+            self.observe(last, "end", kind, fields);
         }
         for admission in released {
             self.observe(&admission, "end", "run_finished", json!({"run_id":run}));

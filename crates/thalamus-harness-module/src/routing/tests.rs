@@ -869,6 +869,63 @@ async fn admitted(
     })
 }
 
+#[tokio::test]
+async fn an_ending_run_waiting_on_the_writer_does_not_block_another_selection() {
+    let fake = Fake::new();
+    let store = scratch_store("release-writer-isolation");
+    let (relay, _) = admitted(&fake, &store, None).await;
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        store
+            .with_conn(|_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+            .unwrap();
+    });
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let ending = {
+        let relay = relay.clone();
+        std::thread::spawn(move || relay.run_finished("s", "r"))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while relay.counters.observations.total.load(Ordering::Relaxed) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "release never reached its observation"
+        );
+        std::thread::yield_now();
+    }
+    let (selected_tx, selected_rx) = std::sync::mpsc::channel();
+    let selecting = {
+        let relay = relay.clone();
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::spawn(move || {
+            let selected = runtime.block_on(relay.select(
+                "other",
+                "r2",
+                "anthropic",
+                "opus",
+                None,
+                None,
+                || 100,
+            ));
+            selected_tx.send(selected.admission.choice()).unwrap();
+        })
+    };
+    let result = selected_rx.recv_timeout(Duration::from_millis(100));
+    release_tx.send(()).unwrap();
+    writer.join().unwrap();
+    ending.join().unwrap();
+    selecting.join().unwrap();
+    assert_eq!(
+        result.expect("another session's selection waited for the writer"),
+        json!({"account_id":"a","credential_id":"c"})
+    );
+}
+
 /// A health stand-in for the outbox's parked rows: everything it was told, in order.
 fn parked_sink() -> (ParkedSink, Arc<Mutex<Vec<Option<String>>>>) {
     let heard = Arc::new(Mutex::new(Vec::new()));
