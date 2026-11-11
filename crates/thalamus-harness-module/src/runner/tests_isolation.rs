@@ -93,3 +93,214 @@ async fn whole_transcript_reads_report_each_explicit_reason() {
         assert!(fields["elapsed_ms"].parse::<u64>().is_ok());
     }
 }
+
+struct BlockingReader {
+    memory: MemoryReader,
+    entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    holds: Mutex<Vec<store::HeldReads>>,
+    batches: Mutex<Vec<Vec<String>>>,
+}
+
+impl store::harness_content::HarnessContent for BlockingReader {
+    fn profile(&self) -> &'static str {
+        self.memory.profile()
+    }
+    fn messages(&self, mids: &[&str]) -> Result<HashMap<String, Value>, String> {
+        let before = store::held_body_reads();
+        store::count_held_body_read();
+        self.holds
+            .lock()
+            .unwrap()
+            .push(store::held_body_reads() - before);
+        self.batches
+            .lock()
+            .unwrap()
+            .push(mids.iter().map(|mid| (*mid).to_owned()).collect());
+        if let Some(entered) = self.entered.lock().unwrap().take() {
+            let _ = entered.send(());
+        }
+        if let Some(release) = self.release.lock().unwrap().take() {
+            release
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|error| error.to_string())?;
+        }
+        self.memory.messages(mids)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Maintenance {
+    Bodies,
+    Arguments,
+    Replies,
+}
+
+async fn maintenance_isolated(pass: Maintenance, race: bool) {
+    use store::entries::{EntryInput, SourceCheckpoint};
+    let rig = stand_in::fixture();
+    let owner = stand_in::owner();
+    rig.call(&owner, "session.send", tests::send("hello", "first"))
+        .await
+        .unwrap();
+    let reference = owner.session_ref().unwrap();
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    let codec = store::entry_codec::for_session(&session).unwrap();
+    let row = json!({"id":"maintenance", "type":"assistant", "time":{"created":1,"completed":2},
+        "content":[{"type":"text","text":"\u{a7}35\u{a7} ok"},
+            {"type":"tool","id":"call-1","name":"read","state":{"status":"completed","input":{"path":"a"}}},
+            {"type":"tool","id":"call-2","name":"read","state":{"status":"completed","input":{"path":"b"}}}]});
+    let raw = row.to_string();
+    let digest = store::harness_content::entry_digest(&row);
+    rig.runner
+        .store
+        .write(&reference, |tx| {
+            tx.append_entries_as(
+                crate::compaction::OPENCODE2_SERIALIZER_PROFILE,
+                &session.lineage,
+                &[EntryInput {
+                    mid: "maintenance",
+                    raw: &raw,
+                    written_at: 2,
+                    role: "assistant",
+                    parent_mid: None,
+                    origin: "host",
+                    host_semantic_digest: &digest,
+                    entry_digest: &digest,
+                    run_id: None,
+                    delivered_as: None,
+                    anchor_mid: None,
+                    tag_rendered: false,
+                }],
+                SourceCheckpoint::default(),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    rig.store.with_conn(|c| {
+        if !matches!(pass, Maintenance::Bodies) {
+            c.execute("UPDATE harness_runner_entry SET raw=NULL WHERE session_ref=?1", [&reference])?;
+        }
+        if matches!(pass, Maintenance::Arguments) {
+            for (slot, path) in [(0, "a"), (1, "b")] {
+                let record = json!({"args":{"path":path}}).to_string();
+                c.execute("INSERT INTO harness_runner_call(session_ref,run_id,slot,native_mid,position,tool_call_id,outcome,record)
+                    VALUES (?1,'run',?2,'maintenance',?2,?3,'succeeded',?4)",
+                    rusqlite::params![reference, slot, format!("call-{slot}"), record])?;
+            }
+        }
+        Ok(())
+    }).unwrap();
+    let mut rows = rig.host.session(|session| session.rows.clone());
+    rows.push(row.clone());
+    let (entered, reading) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let reader = Arc::new(BlockingReader {
+        memory: MemoryReader(rows),
+        entered: Mutex::new(Some(entered)),
+        release: Mutex::new(Some(released)),
+        holds: Mutex::default(),
+        batches: Mutex::default(),
+    });
+    rig.runner
+        .store
+        .install_test_reader(&reference, reader.clone());
+    let store = rig.runner.store.clone();
+    let key = reference.clone();
+    let work = tokio::spawn(async move {
+        match pass {
+            Maintenance::Bodies => store.release_held_later(&key, codec, None, 256).await,
+            Maintenance::Arguments => store.release_call_args_later(&key, codec, None, 256).await,
+            Maintenance::Replies => store.reseal_replies_later(&key, codec, None, 64).await,
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), reading)
+        .await
+        .unwrap()
+        .unwrap();
+    let store = rig.runner.store.clone();
+    let mut write = tokio::task::spawn_blocking(move || store.write("another-session", |_| Ok(())));
+    let prompt = tokio::time::timeout(Duration::from_millis(500), &mut write).await;
+    if race && prompt.is_ok() {
+        rig.store.with_conn(|c| c.execute(
+            "UPDATE harness_runner_entry SET entry_digest='changed' WHERE session_ref=?1 AND mid='maintenance'",
+            [&reference])).unwrap();
+    }
+    release.send(()).unwrap();
+    if prompt.is_err() {
+        write.await.unwrap().unwrap();
+    }
+    let batch = work.await.unwrap().unwrap();
+    assert!(
+        prompt.is_ok(),
+        "another session's write waited for the host body read"
+    );
+    assert_eq!(batch.changed, race);
+    if !race {
+        assert!(batch.released > 0, "{batch:?}");
+    }
+    let holds = reader.holds.lock().unwrap();
+    assert_eq!(holds.len(), 1);
+    assert_eq!(
+        holds[0],
+        store::HeldReads {
+            writer: 0,
+            pool: 0,
+            free: 1
+        }
+    );
+    assert_eq!(reader.batches.lock().unwrap().len(), 1);
+    if race {
+        let digest: String = rig.store.with_read(|c| c.query_row(
+            "SELECT entry_digest FROM harness_runner_entry WHERE session_ref=?1 AND mid='maintenance'",
+            [&reference], |row| row.get(0))).unwrap();
+        assert_eq!(digest, "changed");
+        return;
+    }
+    if matches!(pass, Maintenance::Arguments) {
+        assert_eq!(batch.released, 2);
+        assert_eq!(reader.batches.lock().unwrap()[0], ["maintenance"]);
+    }
+    if matches!(pass, Maintenance::Replies) {
+        let expected = store::harness_content::entry_digest(
+            &store::harness_content::served_message(
+                crate::compaction::OPENCODE2_SERIALIZER_PROFILE,
+                true,
+                &row,
+            )
+            .unwrap(),
+        );
+        let actual: String = rig.store.with_read(|c| c.query_row(
+            "SELECT entry_digest FROM harness_runner_entry WHERE session_ref=?1 AND mid='maintenance'",
+            [&reference], |row| row.get(0))).unwrap();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[tokio::test]
+async fn maintenance_held_bodies_leave_the_writer_free() {
+    maintenance_isolated(Maintenance::Bodies, false).await;
+}
+
+#[tokio::test]
+async fn maintenance_call_arguments_leave_the_writer_free() {
+    maintenance_isolated(Maintenance::Arguments, false).await;
+}
+
+#[tokio::test]
+async fn maintenance_reply_resealing_leaves_the_writer_free() {
+    maintenance_isolated(Maintenance::Replies, false).await;
+}
+
+#[tokio::test]
+async fn maintenance_held_body_changes_are_retried() {
+    maintenance_isolated(Maintenance::Bodies, true).await;
+}
+#[tokio::test]
+async fn maintenance_call_message_changes_are_retried() {
+    maintenance_isolated(Maintenance::Arguments, true).await;
+}
+#[tokio::test]
+async fn maintenance_reply_changes_are_retried() {
+    maintenance_isolated(Maintenance::Replies, true).await;
+}

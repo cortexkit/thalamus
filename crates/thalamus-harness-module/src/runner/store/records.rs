@@ -11,6 +11,77 @@ use serde_json::{json, Value};
 /// events kept, say).
 const STEP_START_SCAN: i64 = 10_000;
 
+type CallArgsRow = (
+    String,
+    u64,
+    String,
+    u32,
+    String,
+    Option<(String, super::entries::Entry)>,
+);
+
+pub(crate) struct CallArgsBatch {
+    rows: Vec<CallArgsRow>,
+    next: Option<(String, u64)>,
+    reader: std::sync::Arc<dyn super::harness_content::HarnessContent>,
+    cleans: bool,
+    found: std::collections::HashMap<String, Value>,
+}
+
+impl CallArgsBatch {
+    pub(crate) fn read(mut self) -> rusqlite::Result<Self> {
+        let mids: std::collections::BTreeSet<_> = self
+            .rows
+            .iter()
+            .filter_map(|row| {
+                row.5
+                    .as_ref()
+                    .filter(|(_, entry)| entry.raw.is_empty())
+                    .map(|(_, entry)| entry.mid.as_str())
+            })
+            .collect();
+        let live = if mids.is_empty() {
+            Default::default()
+        } else {
+            #[cfg(test)]
+            super::count_held_body_read();
+            self.reader
+                .messages(&mids.into_iter().collect::<Vec<_>>())
+                .map_err(|error| {
+                    super::entries::refusal(super::entries::EntryError::ContentUnreadable(error))
+                })?
+        };
+        for (_, _, mid, _, _, entry) in &self.rows {
+            let Some((_, entry)) = entry else { continue };
+            let body =
+                if entry.raw.is_empty() {
+                    match live.get(mid) {
+                        Some(body) => super::harness_content::served_if_unchanged(
+                            self.reader.profile(),
+                            self.cleans,
+                            body,
+                            &entry.entry_digest,
+                        )
+                        .map_err(|error| {
+                            super::entries::refusal(super::entries::EntryError::ContentUnreadable(
+                                error,
+                            ))
+                        })?,
+                        None => None,
+                    }
+                } else {
+                    Some(serde_json::from_str(&entry.raw).map_err(|error| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                    })?)
+                };
+            if let Some(body) = body {
+                self.found.insert(mid.clone(), body);
+            }
+        }
+        Ok(self)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
     Send = 0,
@@ -469,12 +540,11 @@ impl Tx<'_> {
     /// A record whose numbered message the harness holds, digest-checked, with the
     /// same arguments at the call's position drops them; the rest keep them. Records
     /// written before calls stopped keeping arguments are released this way.
-    pub(crate) fn release_call_args(
+    pub(crate) fn pick_call_args(
         &self,
-        codec: &dyn super::entry_codec::EntryCodec,
         after: Option<(String, u64)>,
         limit: usize,
-    ) -> rusqlite::Result<super::entries::Released> {
+    ) -> rusqlite::Result<CallArgsBatch> {
         let (run, slot) = after.unwrap_or_default();
         let rows: Vec<(String, u64, String, u32, String)> = self
             .tx
@@ -497,7 +567,7 @@ impl Tx<'_> {
         let next = (rows.len() == limit)
             .then(|| rows.last().map(|row| (row.0.clone(), row.1)))
             .flatten();
-        let (mut released, mut kept) = (0, 0);
+        let mut picked = Vec::new();
         for (run_id, slot, mid, position, raw) in rows {
             let lineage: Option<String> = self
                 .tx
@@ -507,16 +577,50 @@ impl Tx<'_> {
                     |row| row.get(0),
                 )
                 .optional()?;
-            let held = match lineage {
-                Some(lineage) => self
-                    .call_messages(&lineage, &[mid.as_str()])?
-                    .remove(&mid)
-                    .flatten(),
+            let entry = match lineage {
+                Some(lineage) => self.tx.query_row(
+                    &format!("SELECT {} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3", super::entries::COLUMNS),
+                    params![self.session_ref, lineage, mid], super::entries::extract)
+                    .optional()?.map(|entry| (lineage, entry)),
                 None => None,
             };
+            picked.push((run_id, slot, mid, position, raw, entry));
+        }
+        Ok(CallArgsBatch {
+            rows: picked,
+            next,
+            reader: self.content_reader()?,
+            cleans: self.cleans_replies()?,
+            found: Default::default(),
+        })
+    }
+
+    pub(crate) fn release_call_args(
+        &self,
+        codec: &dyn super::entry_codec::EntryCodec,
+        batch: CallArgsBatch,
+    ) -> rusqlite::Result<super::entries::Released> {
+        let CallArgsBatch {
+            rows, next, found, ..
+        } = batch;
+        let (mut released, mut kept, mut changed) = (0, 0, false);
+        for (run_id, slot, mid, position, raw, entry) in rows {
+            let same_record: bool = self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_call
+                WHERE session_ref=?1 AND run_id=?2 AND slot=?3 AND record=?4 AND native_mid=?5 AND position=?6)",
+                params![self.session_ref, run_id, slot, raw, mid, position], |r| r.get(0))?;
+            let same_entry = match &entry {
+                Some((lineage, entry)) => self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_entry
+                    WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3 AND mid=?4 AND entry_digest=?5 AND COALESCE(raw,'')=?6)",
+                    params![self.session_ref, lineage, entry.ordinal, mid, entry.entry_digest, entry.raw], |r| r.get(0))?,
+                None => true,
+            };
+            if !same_record || !same_entry {
+                changed = true;
+                continue;
+            }
             let mut record: Value = parse(&raw, Kind::Call)?;
-            let same = held
-                .as_ref()
+            let same = found
+                .get(&mid)
                 .and_then(|message| codec.tool_call_at(message, position as usize))
                 .is_some_and(|call| call.input == record["args"]);
             if !same {
@@ -535,6 +639,7 @@ impl Tx<'_> {
             next,
             released,
             kept,
+            changed,
         })
     }
 

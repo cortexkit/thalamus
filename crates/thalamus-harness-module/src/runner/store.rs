@@ -1305,6 +1305,57 @@ impl Store {
         }
         Ok(value)
     }
+    pub(crate) async fn release_held_later(
+        &self,
+        session_ref: &str,
+        codec: &'static dyn entry_codec::EntryCodec,
+        after: Option<(String, u64)>,
+        limit: usize,
+    ) -> Result<entries::Released, Error> {
+        let batch = self.snapshot(session_ref, |tx| tx.pick_held(codec, after, limit))?;
+        let store = self.clone();
+        let session_ref = session_ref.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let batch = batch.read(true)?;
+            store.write(&session_ref, |tx| tx.release_held(batch))
+        })
+        .await?
+    }
+
+    pub(crate) async fn reseal_replies_later(
+        &self,
+        session_ref: &str,
+        codec: &'static dyn entry_codec::EntryCodec,
+        after: Option<(String, u64)>,
+        limit: usize,
+    ) -> Result<entries::Released, Error> {
+        let batch = self.snapshot(session_ref, |tx| tx.pick_replies(after, limit))?;
+        let store = self.clone();
+        let session_ref = session_ref.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let batch = batch.read(false)?;
+            store.write(&session_ref, |tx| tx.reseal_replies(codec, batch))
+        })
+        .await?
+    }
+
+    pub(crate) async fn release_call_args_later(
+        &self,
+        session_ref: &str,
+        codec: &'static dyn entry_codec::EntryCodec,
+        after: Option<(String, u64)>,
+        limit: usize,
+    ) -> Result<entries::Released, Error> {
+        let batch = self.snapshot(session_ref, |tx| tx.pick_call_args(after, limit))?;
+        let store = self.clone();
+        let session_ref = session_ref.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let batch = batch.read()?;
+            store.write(&session_ref, |tx| tx.release_call_args(codec, batch))
+        })
+        .await?
+    }
+
     /// Whether the store's single writer becomes free within `wait`. The check runs on a
     /// blocking thread because the writer is a synchronous mutex; a check that outlives
     /// `wait` finishes later on that thread, taking and releasing the writer without

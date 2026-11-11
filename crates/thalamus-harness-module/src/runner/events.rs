@@ -2637,8 +2637,8 @@ impl Runner {
             if let Err(error) = self.park_if_idle(&session_ref, &mut _guard).await {
                 tracing::warn!(target: "runner", %error, "idle private host stop will retry");
             }
-            self.release_held(&session_ref, &session);
-            self.reseal_replies(&session_ref, &session);
+            self.release_held(&session_ref, &session).await;
+            self.reseal_replies(&session_ref, &session).await;
             self.backfill_media(&session_ref, &session).await;
             if self.cut_work_pending(&session_ref).unwrap_or(false) {
                 drop(_guard.take());
@@ -2654,7 +2654,7 @@ impl Runner {
     /// the bytes served. Each batch reads its replies back from the harness, so the pass
     /// moves one batch per sweep, resuming after the last batch that committed, and a
     /// failed batch waits [`RESEAL_RETRY`] before the pass tries again.
-    pub(crate) fn reseal_replies(&self, session_ref: &str, session: &SessionRecord) {
+    pub(crate) async fn reseal_replies(&self, session_ref: &str, session: &SessionRecord) {
         if session.content.is_none() || !session.cleans_replies() {
             return;
         }
@@ -2677,9 +2677,11 @@ impl Runner {
         };
         // One batch per sweep: each batch reads its replies back from the harness, so a
         // session with thousands of replies is moved a batch at a time, not in one burst.
-        let batch = match self.store.write(session_ref, |tx| {
-            tx.reseal_replies(codec, after.clone(), RESEAL_BATCH)
-        }) {
+        let batch = match self
+            .store
+            .reseal_replies_later(session_ref, codec, after.clone(), RESEAL_BATCH)
+            .await
+        {
             Ok(batch) => batch,
             Err(error) => {
                 tracing::warn!(target: "runner", session = session_ref, %error, "moving replies to their cleaned digest will retry in a minute");
@@ -2696,6 +2698,20 @@ impl Runner {
                 return;
             }
         };
+        tokio::task::yield_now().await;
+        if batch.changed {
+            self.resealing
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(
+                    session_ref.to_owned(),
+                    crate::runner::Reseal {
+                        after,
+                        retry_at: None,
+                    },
+                );
+            return;
+        }
         if batch.kept > 0 {
             tracing::info!(target: "runner", session = session_ref, kept = batch.kept, "replies the harness changed or no longer holds keep their digest");
         }
@@ -2906,7 +2922,7 @@ impl Runner {
     /// Bodies stored before the runner read messages back from the harness, or while
     /// it didn't yet know where they live, are released here; a failed pass retries on
     /// the next sweep.
-    fn release_held(&self, session_ref: &str, session: &SessionRecord) {
+    async fn release_held(&self, session_ref: &str, session: &SessionRecord) {
         if session.content.is_none()
             || self
                 .released
@@ -2923,9 +2939,14 @@ impl Runner {
         loop {
             match self
                 .store
-                .write(session_ref, |tx| tx.release_held(codec, after.take(), 256))
+                .release_held_later(session_ref, codec, after.take(), 256)
+                .await
             {
                 Ok(batch) => {
+                    tokio::task::yield_now().await;
+                    if batch.changed {
+                        return;
+                    }
                     released += batch.released;
                     kept += batch.kept;
                     match batch.next {
@@ -2946,10 +2967,16 @@ impl Runner {
         // same way, once the harness holds the call's message with the same arguments.
         let (mut released, mut kept, mut after) = (0, 0, None);
         loop {
-            match self.store.write(session_ref, |tx| {
-                tx.release_call_args(codec, after.take(), 256)
-            }) {
+            match self
+                .store
+                .release_call_args_later(session_ref, codec, after.take(), 256)
+                .await
+            {
                 Ok(batch) => {
+                    tokio::task::yield_now().await;
+                    if batch.changed {
+                        return;
+                    }
                     released += batch.released;
                     kept += batch.kept;
                     match batch.next {
