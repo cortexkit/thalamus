@@ -156,6 +156,7 @@ fn facts(fills: StepFills) -> Facts {
         detects_cache_expiry: false,
         child_harness: None,
         signed_floor: None,
+        reported_floor: None,
     }
 }
 

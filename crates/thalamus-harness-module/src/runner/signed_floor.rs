@@ -211,6 +211,25 @@ pub(crate) fn settle(tx: &super::store::Tx<'_>, lineage: &str) -> rusqlite::Resu
     }
 }
 
+/// The floor a compaction provider is told about, in Setup and in every notice's and
+/// ride's conditions (compaction contract W3.5): `floor` while `lineage`, the session's
+/// current history line, holds its entry, else none. A floor whose entry is off the line
+/// is kept ([`settle`]) and still applies to rendering, where it covers nothing, but is
+/// reported absent until its entry is back; then it is reported again. Whether the line
+/// holds the entry comes from the runner's entry index, one lookup by id: never from the
+/// entries a step or notice happens to hold, which are often only the window after a cut,
+/// where a floor before that cut is still on the history.
+pub(crate) fn reported(
+    tx: &super::store::Tx<'_>,
+    lineage: &str,
+    floor: Option<Floor>,
+) -> rusqlite::Result<Option<Floor>> {
+    match floor {
+        Some(floor) if tx.entry_ordinal(lineage, &floor.through_mid)?.is_some() => Ok(Some(floor)),
+        _ => Ok(None),
+    }
+}
+
 /// The floor as the view library's checks take it (`rules::Floor`): through the floor's
 /// entry, or none. Every check of a view goes through this, so a check can't be given one
 /// floor and a render another.
@@ -629,6 +648,22 @@ impl super::Runner {
                 "a model request offers other tools than the last one; signed reasoning before it is left out from now on");
         }
         Ok(())
+    }
+
+    /// [`reported`] for `floor`, a floor of `session` read for a step, on the session's
+    /// current history line.
+    pub(crate) fn reported_floor(
+        &self,
+        session_ref: &str,
+        session: &super::SessionRecord,
+        floor: Option<Floor>,
+    ) -> Result<Option<Floor>, super::Refusal> {
+        if floor.is_none() {
+            return Ok(None);
+        }
+        Ok(self
+            .store
+            .snapshot(session_ref, |tx| reported(tx, &session.lineage, floor))?)
     }
 
     /// The session's signed floor as the store holds it, for tests.
