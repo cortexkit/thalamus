@@ -240,6 +240,40 @@ async fn a_pi_resync_keeps_entries_after_a_reply_with_no_stop_reason() {
     assert_eq!(rig.send(&rows, true).await, ["u1", "a1", "u2", "a2"]);
 }
 
+/// A resync whose rows are the stored line, entry for entry, changes nothing: the line
+/// stays. A reply is compared by the digest of its served form, which drops the tag the
+/// model echoed. Compared byte for byte with Pi's row instead, every line holding such a
+/// reply looked changed, and on 11 Nov each repeat of AGAUTH's resync rewrote all 68,650
+/// of its entries under a new line.
+#[tokio::test]
+async fn a_pi_resync_identical_to_the_line_changes_nothing() {
+    let rig = Rig::new().await;
+    // A head whose requests render tag numbers serves its replies cleaned, as a
+    // compacting Pi head does.
+    let mut record = rig.runner.session(&rig.reference).unwrap().unwrap();
+    record.render_tags = true;
+    rig.runner
+        .store
+        .write(&rig.reference, |tx| tx.put_session(&record, NOW))
+        .unwrap();
+    let mut reply = row("a1", "assistant", 2, Some("stop"));
+    reply["message"]["content"][0]["text"] = json!("§12§ the answer");
+    let rows = [
+        row("u1", "user", 1, None),
+        reply,
+        row("u2", "user", 3, None),
+    ];
+    rig.send(&rows, false).await;
+    let lineage = |rig: &Rig| rig.runner.session(&rig.reference).unwrap().unwrap().lineage;
+    let before = lineage(&rig);
+    assert_eq!(rig.send(&rows, true).await, ["u1", "a1", "u2"]);
+    assert_eq!(
+        lineage(&rig),
+        before,
+        "an identical resync replaced the line"
+    );
+}
+
 /// A Pi resync stores each row at the time Pi wrote it, as a batch does.
 #[tokio::test]
 async fn a_pi_resync_stores_each_row_at_the_time_pi_wrote_it() {

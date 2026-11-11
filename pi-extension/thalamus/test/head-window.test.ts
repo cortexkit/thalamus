@@ -158,6 +158,63 @@ test("a_resync_answered_after_its_new_line_was_reported_is_sent_once", async (t)
   assert.equal(sent.filter((batch) => batch.resync).length, 1);
 });
 
+// A reply Pi hides costs one resync, though Pi goes on while the module stores it. The
+// module answers as it does live: the window watch reports the new line before the
+// resync's reply, that reply is staged with a reopen, and a batch sent under the old
+// line is refused `reopen`. The entries Pi wrote meanwhile follow as ordinary batches.
+test("a_hidden_reply_costs_one_resync_while_pi_goes_on", async (t) => {
+  let line = "line";
+  let stored: string[] = [];
+  let release: (() => void) | null = null;
+  let install: ((state: Observed) => void) | null = null;
+  const sent: Observed[] = [];
+  const r = rig(t, chain(3), { client: fake<QueueClient>({
+    async batch(batch: Observed) {
+      sent.push(batch);
+      if (batch.lineage !== line) return { accepted: false, reason: "reopen" };
+      if (batch.resync) {
+        if (batch.resync.final) {
+          await new Promise<void>((resolve) => { release = resolve; });
+          stored = batch.messages.map(({ mid }: Item) => mid);
+          line = `${line}+`;
+          install!({ lineage: line, acked: { mid: stored.at(-1), ordinal: stored.length - 1 } });
+        }
+        return { accepted: true, staged: true, reopen: true, assigned: stored.map((mid, ordinal) => ({ mid, ordinal })) };
+      }
+      for (const { mid } of batch.messages as Item[]) if (!stored.includes(mid)) stored.push(mid);
+      return { accepted: true, assigned: batch.messages.map(({ mid }: Item) => ({ mid, ordinal: stored.indexOf(mid) })) };
+    },
+    async probe() { return { accepted: true }; },
+  }) });
+  install = (state) => r.window.install(state as never);
+  await r.start();
+  sent.length = 0;
+  r.manager.append(message("cut", "m2", "assistant"));
+  r.window.turnEnd({}, r.manager);
+  await r.window.queue.idle();
+  r.manager.append({ type: "context_edit", id: "hide", parentId: "cut", targetId: "cut", replacement: null });
+  assert.equal(r.window.context({}, r.manager).reason, "context_edit");
+  for (let i = 0; i < 200 && !release; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(release, "the resync's last chunk reached the module");
+  // Pi goes on while the module stores the resync: a retried prompt and its aborted reply.
+  r.manager.append(message("retry", "hide"));
+  r.window.context({}, r.manager);
+  r.manager.append(message("aborted", "retry", "assistant"));
+  r.window.turnEnd({}, r.manager);
+  release!();
+  for (let step = 0; step < 4; step++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await r.window.queue.idle();
+    r.window.context({}, r.manager);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await r.window.queue.idle();
+  const resyncs = sent.filter((batch) => batch.resync);
+  assert.equal(resyncs.length, 1, JSON.stringify(sent.map((batch) => [batch.lineage, batch.resync?.reason ?? null,
+    batch.messages.map(({ mid }: Item) => mid).join(",")])));
+  assert.deepEqual(stored, ["m0", "m1", "m2", "cut", "retry", "aborted"]);
+});
+
 // The module stores an edited entry with its edit applied, so the resync after an edit
 // sends each edited entry with the active path's last edit of it, and only that one.
 test("a_resync_after_an_edit_sends_the_last_edit_with_its_entry", async (t) => {

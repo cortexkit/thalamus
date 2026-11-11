@@ -187,11 +187,13 @@ impl Runner {
                 ))
             })
             .map_err(unreadable!())?;
-        // A body the runner doesn't hold can't be read back from the harness here: a
-        // removal has already deleted messages from its store. A surviving message is
-        // the same one exactly when its served form in the host's current window has
-        // the digest taken at intake, so that form stands in for its body; a message
-        // that is gone or changed keeps no body and matches nothing.
+        // A surviving message is the same one exactly when its served form in the host's
+        // current window has the digest taken at intake. That marks it unchanged, held
+        // body or not. A body the runner doesn't hold can't be read back from the harness
+        // here (a removal has already deleted messages from its store), so the served form
+        // stands in for it; a message that is gone or changed keeps no body and matches
+        // nothing.
+        let mut unchanged = std::collections::BTreeSet::new();
         if let Some(profile) = crate::compaction::serializer_profile(&session.harness) {
             let current: std::collections::BTreeMap<_, _> = mids
                 .iter()
@@ -201,8 +203,8 @@ impl Runner {
                     (mid.as_str(), row)
                 })
                 .collect();
-            for entry in entries.iter_mut().filter(|entry| entry.raw.is_empty()) {
-                let cleans = session.cleans_replies();
+            let cleans = session.cleans_replies();
+            for entry in entries.iter_mut() {
                 if let Some(served) = current.get(entry.mid.as_str()).and_then(|row| {
                     store::harness_content::served_if_unchanged(
                         profile,
@@ -213,16 +215,26 @@ impl Runner {
                     .ok()
                     .flatten()
                 }) {
-                    entry.raw = served.to_string();
+                    if entry.raw.is_empty() {
+                        entry.raw = served.to_string();
+                    }
+                    unchanged.insert(entry.mid.clone());
                 }
             }
         }
+        // The line agrees with the resync up to the first entry that is another message
+        // or a changed one. An entry matched by digest above is unchanged although its
+        // served form (stripped, replies cleaned) isn't the host's row it was compared
+        // with; comparing those bytes instead found every Pi line changed at its first
+        // cleaned reply, so a resync identical to the line rewrote all of it.
         let prefix = entries
             .iter()
-            .zip(&raws)
-            .take_while(|(entry, raw)| {
-                serde_json::from_str::<Value>(&entry.raw).ok()
-                    == serde_json::from_str::<Value>(raw).ok()
+            .zip(mids.iter().zip(&raws))
+            .take_while(|(entry, (mid, raw))| {
+                entry.mid == **mid
+                    && (unchanged.contains(&entry.mid)
+                        || serde_json::from_str::<Value>(&entry.raw).ok()
+                            == serde_json::from_str::<Value>(raw).ok())
             })
             .count();
         if prefix == entries.len()
@@ -231,7 +243,13 @@ impl Runner {
             && retired.is_empty()
             && report["reason"] != "removed"
         {
+            tracing::info!(target: "runner", session = session_ref,
+                reason = report["reason"].as_str().unwrap_or(""), entries = entries.len(),
+                "a resync matched the stored line; nothing changes");
+            // A staged resync's last chunk is answered staged, as its rewrite would be:
+            // the extension checks `assigned` only against the messages a batch carried.
             return Ok(BatchAck {
+                staged,
                 assigned: entries
                     .iter()
                     .map(|e| Assigned {
@@ -242,6 +260,9 @@ impl Runner {
                 ..Default::default()
             });
         }
+        tracing::info!(target: "runner", session = session_ref,
+            reason = report["reason"].as_str().unwrap_or(""), entries = entries.len(),
+            rows = raws.len(), unchanged_prefix = prefix, "a resync rewrites the stored line");
         session.lineage_generation = session
             .lineage_generation
             .max(self.store.lineage_floor())
