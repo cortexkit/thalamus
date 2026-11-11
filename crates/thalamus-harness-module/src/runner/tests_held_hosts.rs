@@ -42,6 +42,28 @@ fn held_fixture() -> Fixture {
     f
 }
 
+#[test]
+fn recovery_reads_do_not_inline_the_send_future_into_every_dispatch() {
+    let f = held_fixture();
+    let binding = owner();
+    let params = json!({});
+    let recovery = f
+        .runner
+        .stored_during_recovery(&binding, "session.head", &params);
+    let dispatch = f
+        .runner
+        .dispatch(&binding, br#"{"method":"session.head","params":{}}"#);
+    // These futures were about 30 KiB each when recovery embedded send by value.
+    // A 16 KiB ceiling leaves space for the ordinary read arms without restoring
+    // that cost at every nested request await on a default-size worker stack.
+    for (name, bytes) in [
+        ("recovery", std::mem::size_of_val(&recovery)),
+        ("dispatch", std::mem::size_of_val(&dispatch)),
+    ] {
+        assert!(bytes < 16 * 1024, "{name} future is {bytes} bytes");
+    }
+}
+
 #[tokio::test]
 async fn a_recorded_send_replays_byte_for_byte_during_recovery_without_store_or_host_writes() {
     let f = held_fixture();
@@ -52,6 +74,14 @@ async fn a_recorded_send_replays_byte_for_byte_during_recovery_without_store_or_
     f.observe(&owner().session_ref().unwrap()).await;
     let wire = json!({"method":"session.send","params":params}).to_string();
     let expected = f.runner.dispatch(&owner(), wire.as_bytes()).await.unwrap();
+    // Normal replay awakens a parked session; recovery must answer from storage alone.
+    let reference = owner().session_ref().unwrap();
+    let mut parked = f.runner.session(&reference).unwrap().unwrap();
+    parked.parked = true;
+    f.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&parked, f.runner.now()))
+        .unwrap();
     let files =
         || ["store.db", "store.db-wal"].map(|path| std::fs::read(f._dir.path().join(path)).ok());
     let before = files();

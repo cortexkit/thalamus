@@ -15,7 +15,7 @@ fn args(list: &[&str]) -> Vec<OsString> {
 
 /// SIGKILL to `pid`, as an outside kill would end a head's Pi. The head's supervisor
 /// keeps the process unreaped until it observes the exit, so the PID can't be reused.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn kill_hard(pid: u32) {
     let status = std::process::Command::new("kill")
         .args(["-KILL", &pid.to_string()])
@@ -1384,6 +1384,6 @@ while :; do /bin/sleep 1; done
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod real;
 mod reply_order;

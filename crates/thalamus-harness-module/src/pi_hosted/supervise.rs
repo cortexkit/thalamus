@@ -97,7 +97,7 @@ pub(crate) struct Settings {
     pub serve_wait: Duration,
     /// What this build serves of a head an earlier instance left under its holder; a
     /// holder whose record fails it at `hello` stays Unknown and unattached.
-    pub compat: crate::holder::compat::Compat,
+    pub compat: Arc<crate::holder::compat::Compat>,
     /// Ends the runs on a head's Pi, by the session file Pi ran on, with a run-ending
     /// reason; whether they were ended. `None` ends nothing (no runner, as in a test).
     pub end_runs: Option<EndRuns>,
@@ -220,7 +220,7 @@ pub fn start(
     host: Arc<PiHeadHost>,
     vault_relay: Option<crate::vault_relay::HostVault>,
     generation: u64,
-    compat: crate::holder::compat::Compat,
+    compat: Arc<crate::holder::compat::Compat>,
     endpoint: std::sync::Weak<crate::pi_head::open::Endpoint>,
     health: Arc<crate::health::Health>,
     runner: std::sync::Weak<crate::runner::Runner>,

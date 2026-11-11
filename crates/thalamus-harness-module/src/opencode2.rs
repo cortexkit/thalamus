@@ -650,7 +650,7 @@ pub struct Opencode2Host {
     generation: std::sync::atomic::AtomicU64,
     /// What this build serves of a server an earlier instance left under its holder; a
     /// holder whose record fails it at `hello` stays Unknown and unattached.
-    compat: std::sync::Mutex<crate::holder::compat::Compat>,
+    compat: std::sync::Mutex<Arc<crate::holder::compat::Compat>>,
     /// The plugin endpoint, which answers the plugin's requests the holder passes on.
     plugin: OnceLock<std::sync::Weak<endpoint::Endpoint>>,
     /// This host, for the tasks that answer its plugin's requests; set by [`start`].
@@ -1077,7 +1077,7 @@ impl Opencode2Host {
             // lease's epoch, which every start raises. It must exceed 0, the generation a
             // new holder starts from.
             generation: std::sync::atomic::AtomicU64::new(1),
-            compat: std::sync::Mutex::new(crate::holder::compat::Compat::this_build()),
+            compat: std::sync::Mutex::new(Arc::new(crate::holder::compat::Compat::this_build())),
             plugin: OnceLock::new(),
             this: OnceLock::new(),
             #[cfg(test)]
@@ -1484,11 +1484,11 @@ impl Opencode2Host {
 
     /// What this build serves and the digests it gives the server, which a held server's
     /// record must pass before this instance attaches to its holder.
-    pub fn set_compat(&self, compat: crate::holder::compat::Compat) {
-        *self.compat.lock().unwrap_or_else(|p| p.into_inner()) = compat;
+    pub fn set_compat(&self, compat: impl Into<Arc<crate::holder::compat::Compat>>) {
+        *self.compat.lock().unwrap_or_else(|p| p.into_inner()) = compat.into();
     }
 
-    fn compat(&self) -> crate::holder::compat::Compat {
+    fn compat(&self) -> Arc<crate::holder::compat::Compat> {
         self.compat
             .lock()
             .unwrap_or_else(|p| p.into_inner())

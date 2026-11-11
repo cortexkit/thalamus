@@ -57,6 +57,9 @@ mod process;
 #[path = "support/scratch.rs"]
 mod scratch;
 
+#[path = "restart_survival_real/pi_inventory.rs"]
+mod pi_inventory;
+
 #[path = "restart_survival_real/staging.rs"]
 mod staging_cases;
 
@@ -158,6 +161,7 @@ struct Rig {
     module_exe: PathBuf,
     hosts: Hosts,
     daemon: Option<Child>,
+    private_node: Option<pi_inventory::PrivateNode>,
 }
 
 impl Rig {
@@ -209,6 +213,17 @@ impl Rig {
             Value::Object(config) => config,
             other => panic!("the module configuration is an object, not {other}"),
         };
+        // Hosted launches put this Node first in their cleared PATH; config validation
+        // forbids overriding that PATH. No other Pi launch route is configured in the rig.
+        let private_node = config
+            .get_mut("pi")
+            .and_then(|pi| pi.get_mut("hosted_heads"))
+            .map(|hosted| {
+                let source = PathBuf::from(hosted["node"].as_str().expect("Node folder"));
+                let node = pi_inventory::PrivateNode::create(&root, &source.join("node"));
+                hosted["node"] = json!(node.folder());
+                node
+            });
         #[cfg(target_os = "macos")]
         if let Some(opencode) = config.get_mut("opencode2") {
             let source = PathBuf::from(opencode["plugin"].as_str().expect("plugin path"));
@@ -286,9 +301,26 @@ impl Rig {
             root,
             module_exe,
             hosts,
+            private_node,
         };
         rig.wait_for_module_hello().await;
         rig
+    }
+
+    fn assert_pis(&self, expected: &[ProcessIdentity]) {
+        let node = self
+            .private_node
+            .as_ref()
+            .expect("the rig configures hosted Pi");
+        let observed = node.census(expected);
+        let mut expected = expected.to_vec();
+        expected.sort_by_key(|identity| identity.pid);
+        assert_eq!(
+            observed,
+            expected,
+            "not exactly the original Pis on {}",
+            node.image_path().display()
+        );
     }
 
     fn daemon_pid(&self) -> u32 {
@@ -972,42 +1004,6 @@ impl Head {
         })
         .await
     }
-
-    /// The Pi processes running the head: every live process whose environment carries the
-    /// head's marker (`THALAMUS_MANAGED_HEAD=<name>`, which its holder sets for its Pi) and
-    /// whose executable isn't the module's image (which holders and keepers run). Pi
-    /// renames its process, so its command line names neither its session nor its head.
-    fn pis(&self, module_exe: &Path) -> Vec<u32> {
-        #[cfg(target_os = "macos")]
-        {
-            macos::pis(&self.name, module_exe)
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let needle = format!("THALAMUS_MANAGED_HEAD={}\0", self.name);
-            let mut pids = Vec::new();
-            for entry in std::fs::read_dir("/proc").unwrap().flatten() {
-                let Some(pid) = entry
-                    .file_name()
-                    .to_str()
-                    .and_then(|n| n.parse::<u32>().ok())
-                else {
-                    continue;
-                };
-                let Ok(environ) = std::fs::read(entry.path().join("environ")) else {
-                    continue;
-                };
-                if !String::from_utf8_lossy(&environ).contains(&needle) {
-                    continue;
-                }
-                match std::fs::read_link(entry.path().join("exe")) {
-                    Ok(exe) if exe != module_exe => pids.push(pid),
-                    _ => {}
-                }
-            }
-            pids
-        }
-    }
 }
 
 /// The last lines of every log the rig's processes wrote under `root` (the daemon's, the
@@ -1138,19 +1134,19 @@ async fn a_killed_module_comes_back_to_the_same_hosted_pi_head() {
         Some(pi.clone()),
         "the head's Pi didn't survive the module's death"
     );
-    assert_eq!(head.pis(&rig.module_exe), [pi.pid], "not exactly one Pi");
+    rig.assert_pis(std::slice::from_ref(&pi));
 
     // A head listed afterwards starts beside it: its launch sweeps the inventory, which
     // reports the kept Pi only if its recorded owner were gone.
     let late = rig.add_head(&data, &mock, "late");
-    late.running().await;
+    let late_pi = late.running().await.host.unwrap().identity;
     let health = rig.health_until("the module's health", 30, |_| true).await;
     assert!(
         !orphans(&health).contains(&u64::from(pi.pid)),
         "the kept Pi was reported orphaned: {health}"
     );
     assert_eq!(read_identity(pi.pid).unwrap(), Some(pi.clone()));
-    assert_eq!(head.pis(&rig.module_exe), [pi.pid], "not exactly one Pi");
+    rig.assert_pis(&[pi.clone(), late_pi]);
     assert_eq!(
         head.record().unwrap().holder.identity,
         before.holder.identity
@@ -1163,6 +1159,9 @@ async fn a_killed_module_comes_back_to_the_same_hosted_pi_head() {
 /// the paused heads' Pis aren't signalled. Once the holders resume, the module asks them
 /// again and adopts both heads, still with one Pi each. The hello bound and the re-ask
 /// interval are shortened through the test override (`THALAMUS_TEST_HOLDER_OVERRIDE`).
+/// macOS resumes a newly orphaned process group with stopped members using SIGHUP
+/// then SIGCONT. A test-owned same-session sentinel keeps the group parented only
+/// so the holders this test deliberately stopped remain stopped across the kill.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs the pinned daemon and real OpenCode 2, Claude Code and Pi; linux-kit.sh's restart-survival step stages them"]
 async fn a_start_leaves_paused_holders_unknown_within_one_bound_and_starts_no_second_pi() {
@@ -1185,11 +1184,48 @@ async fn a_start_leaves_paused_holders_unknown_within_one_bound_and_starts_no_se
     for head in &heads {
         befores.push(head.running().await);
     }
+    let original_pis: Vec<_> = befores
+        .iter()
+        .map(|record| record.host.as_ref().unwrap().identity.clone())
+        .collect();
+    let module = rig.module().await;
+    #[cfg(target_os = "macos")]
+    let parented = macos::keep_group_parented(module.group);
     for before in &befores {
         assert!(signal_process(&before.holder.identity, libc::SIGSTOP).unwrap());
     }
-    let module = rig.module().await;
+    // Freeze only the test-owned daemon so its short crash backoff cannot start
+    // the replacement while ps checks whether the holders remain stopped.
+    #[cfg(target_os = "macos")]
+    let resume_daemon = {
+        struct ResumeDaemon(ProcessIdentity);
+        impl Drop for ResumeDaemon {
+            fn drop(&mut self) {
+                let _ = signal_process(&self.0, libc::SIGCONT);
+            }
+        }
+        let daemon = read_identity(rig.daemon_pid()).unwrap().unwrap();
+        assert!(signal_process(&daemon, libc::SIGSTOP).unwrap());
+        ResumeDaemon(daemon)
+    };
     assert!(signal_process(&module, KILL).unwrap(), "{module:?}");
+    #[cfg(target_os = "macos")]
+    {
+        let deadline = Instant::now() + HELLO_WAIT;
+        while !proven_gone(&module) {
+            assert!(Instant::now() < deadline, "the killed module did not exit");
+            sleep(Duration::from_millis(1)).await;
+        }
+        for before in &befores {
+            assert_eq!(
+                process_state(before.holder.identity.pid),
+                Some('T'),
+                "paused-holder precondition was undone before replacement: {:?}",
+                before.holder.identity
+            );
+        }
+        drop(resume_daemon);
+    }
     rig.module_other_than(Some(&module)).await;
     let started = Instant::now();
     // Each head is named Unknown within one hello bound of the start, not one per holder.
@@ -1217,18 +1253,13 @@ async fn a_start_leaves_paused_holders_unknown_within_one_bound_and_starts_no_se
             head.name
         );
         assert_eq!(
-            head.pis(&rig.module_exe),
-            [pi.pid],
-            "a second Pi started for {}",
-            head.name
-        );
-        assert_eq!(
             head.record().unwrap().highest_generation,
             before.highest_generation,
             "{}'s paused holder was attached",
             head.name
         );
     }
+    rig.assert_pis(&original_pis);
 
     for before in &befores {
         assert!(signal_process(&before.holder.identity, libc::SIGCONT).unwrap());
@@ -1242,17 +1273,14 @@ async fn a_start_leaves_paused_holders_unknown_within_one_bound_and_starts_no_se
         assert_eq!(after.holder.identity, before.holder.identity);
         let pi = before.host.clone().unwrap().identity;
         assert_eq!(read_identity(pi.pid).unwrap(), Some(pi.clone()));
-        assert_eq!(
-            head.pis(&rig.module_exe),
-            [pi.pid],
-            "a second Pi started for {}",
-            head.name
-        );
     }
+    rig.assert_pis(&original_pis);
     rig.health_until("the adopted heads no longer named unknown", 60, |health| {
         !names_unknown(health, "first") && !names_unknown(health, "second")
     })
     .await;
+    #[cfg(target_os = "macos")]
+    drop(parented);
 }
 
 /// Wait up to `seconds` until the daemon runs no module from the rig's copy.
@@ -1305,6 +1333,7 @@ async fn a_disable_leaves_no_held_process_and_the_next_start_launches_one_fresh_
             "{process:?} outlived the module's disable"
         );
     }
+    rig.assert_pis(&[]);
     assert_eq!(
         head.record().unwrap().exit_reason,
         Some(ExitReason::Stopped),
@@ -1323,7 +1352,7 @@ async fn a_disable_leaves_no_held_process_and_the_next_start_launches_one_fresh_
         })
         .await;
     let pi = second.host.clone().unwrap().identity;
-    assert_eq!(head.pis(&rig.module_exe), [pi.pid], "not exactly one Pi");
+    rig.assert_pis(std::slice::from_ref(&pi));
     let health = rig.health_until("the module's health", 30, |_| true).await;
     assert!(
         !names_unknown(&health, "demo"),
@@ -1346,6 +1375,7 @@ async fn a_disable_leaves_no_held_process_and_the_next_start_launches_one_fresh_
         sleep(Duration::from_millis(100)).await;
     }
     no_module(&rig, 60).await;
+    rig.assert_pis(&[]);
     assert_eq!(
         head.record().unwrap().exit_reason,
         None,
@@ -1361,5 +1391,5 @@ async fn a_disable_leaves_no_held_process_and_the_next_start_launches_one_fresh_
         })
         .await;
     let pi = third.host.unwrap().identity;
-    assert_eq!(head.pis(&rig.module_exe), [pi.pid], "not exactly one Pi");
+    rig.assert_pis(std::slice::from_ref(&pi));
 }

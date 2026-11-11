@@ -6,6 +6,8 @@ pub(super) fn no_tools_plan() -> Value {
         serde_json::from_str(include_str!("../fixtures/fetch-plan-v1/broca-worker.json")).unwrap();
     plan["tool_items"] = json!([]);
     plan["system_text_items"] = json!([]);
+    // The private core owns the session and must be explicitly admitted to fork it.
+    plan["fork_callers"] = json!(["reserved:prefrontal-core"]);
     plan["composition"]["providers"] = json!([]);
     plan["composition_digest"] = json!(cortexkit_role_tool_provider::catalog::composition_digest(
         &plan["composition"]
@@ -48,7 +50,10 @@ impl Rig {
             .expect("session operation exceeded its readiness bound");
             match reply {
                 Ok(result) => return result,
-                Err(body) if body["code"] == "transient" && Instant::now() < deadline => {
+                Err(body)
+                    if matches!(body["code"].as_str(), Some("transient" | "module_warming"))
+                        && Instant::now() < deadline =>
+                {
                     sleep(Duration::from_millis(100)).await;
                 }
                 Err(body) => panic!("{method}: {body}\n{}", logs(&self.root)),
@@ -56,7 +61,7 @@ impl Rig {
         }
     }
 
-    async fn session_attempt(
+    pub(super) async fn session_attempt(
         &self,
         harness: &str,
         session: &str,
@@ -75,7 +80,7 @@ impl Rig {
         }
         let owner: Value = serde_json::from_slice(&std::fs::read(evidence).unwrap()).unwrap();
         let mut stream = self.control().await;
-        let opened = rpc(
+        let opened = request(
             &mut stream,
             1,
             json!({"op": "route.open",
@@ -84,7 +89,8 @@ impl Rig {
             "consumer_identity": owner["consumer_identity"],
             "scope": {"owner":{"kind":"reserved","module_id":"prefrontal-core"},"ref":"not-carrier","scope_epoch":1}}),
         )
-        .await;
+        .await.map_err(|error| serde_json::from_str::<Value>(&error)
+            .unwrap_or_else(|_| json!({"code":"invalid_response", "message":error})))?;
         let channel = opened["route_channel"].as_u64().unwrap() as u16;
         let epoch = opened["route_epoch"].as_u64().unwrap() as u32;
         let frame = Frame::build(
@@ -99,7 +105,10 @@ impl Rig {
         write_frame(&mut stream, &frame).await.unwrap();
         timeout(Duration::from_secs(60), async {
             loop {
-                let frame = read_frame(&mut stream).await.unwrap().unwrap();
+                let frame = match read_frame(&mut stream).await {
+                    Ok(Some(frame)) => frame,
+                    ended => return Err(json!({"code":"transient", "message":format!("session transport ended: {ended:?}")})),
+                };
                 if frame.header.channel == channel && frame.header.corr == 2 {
                     let body: Value = serde_json::from_slice(&frame.body).unwrap();
                     return match frame.header.ty {

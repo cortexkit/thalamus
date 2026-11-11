@@ -42,7 +42,9 @@ impl Runner {
             .scope((), async {
                 let text = |value: Value| Ok(value.to_string());
                 let result = match method {
-                    ops::SESSION_SEND => text(self.send(binding, params.clone()).await?),
+                    // Keep the large send future out of every recovery read and dispatch,
+                    // just as the ordinary request dispatcher does.
+                    ops::SESSION_SEND => text(Box::pin(self.send(binding, params.clone())).await?),
                     ops::SESSION_HEAD => text(self.head(binding, params).await?),
                     ops::SESSION_READ => self.read(binding, params).await,
                     ops::SESSION_HISTORY => self.history(binding, params).await,

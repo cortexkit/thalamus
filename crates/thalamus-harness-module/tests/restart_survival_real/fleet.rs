@@ -2,6 +2,9 @@
 //! only the rig's private daemon, binary destination, staging folder and stores.
 use super::staging_cases::{config, no_tools_plan};
 use super::*;
+
+#[path = "macos_cases.rs"]
+mod cases;
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
 
