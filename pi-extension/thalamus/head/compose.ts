@@ -232,7 +232,8 @@ export function registerManagedHead(pi: ExtensionAPI, {
   const live = registerEvents(pi, { head: managed, create: ({ connection }) => createEvents({
     post: (payload) => connection.events(payload), identify: identifyStored,
   }) });
-  const windowHooks = registerWindow(pi, { head: managed, create, onError });
+  const windowHooks = registerWindow(pi, { head: managed, create, onError, fenced: () => marked(),
+    settled: (ctx) => managed.started(ctx.sessionManager.getSessionId()) });
   const boundary = (event: BoundaryEvent, ctx: ExtensionContext) => markers.get(ctx.sessionManager.getSessionId())?.boundary(event, ctx.sessionManager);
   pi.on("turn_end", boundary);
   pi.on("agent_before_settle", boundary);

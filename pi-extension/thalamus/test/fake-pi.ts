@@ -112,7 +112,9 @@ type Send = { text: string; options: { deliverAs?: string } | undefined };
 // replaced. Persistence follows message_end handlers, just like AgentSession.
 export async function agentPi({ manager = new FakeSessionManager(), responses, tools = [], steeringMode = "all" }: {
   manager?: FakeSessionManager;
-  responses: () => Response | Promise<Response>;
+  // Called for each request the agent streams, with the request's abort signal: a real
+  // provider sends nothing for a request whose signal is already aborted.
+  responses: (request: { signal?: AbortSignal }) => Response | Promise<Response>;
   tools?: AgentTool[];
   steeringMode?: QueueMode;
 }) {
@@ -131,7 +133,7 @@ export async function agentPi({ manager = new FakeSessionManager(), responses, t
       const results = await pi.emit("context", { type: "context", messages }, ctx);
       return results.findLast((result) => result?.messages)?.messages ?? messages;
     },
-    streamFn: async () => responseStream(await responses()) });
+    streamFn: async (_model, _context, options) => responseStream(await responses({ signal: options?.signal })) });
   agent.subscribe(async (event) => {
     await pi.emit(event.type, event, ctx);
     if (event.type === "message_end") {

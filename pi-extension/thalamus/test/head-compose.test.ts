@@ -95,7 +95,10 @@ async function managedPi(t: TestContext, { module = connector(), loadHelpers = a
   // Whether to wait for the attach to settle before handing the Pi to the test.
   settle?: boolean;
 } = {}) {
-  const host = await agentPi({ responses: async () => ({}) });
+  // How many requests reached the model: a request streamed with its signal already
+  // aborted is never sent by a real provider.
+  let modelRequests = 0;
+  const host = await agentPi({ responses: async ({ signal }) => { if (!signal?.aborted) modelRequests++; return {}; } });
   const notices: { message: string; level: unknown }[] = [];
   // The tool definitions the extension registered, which the tests call as Pi would.
   const registered: Observed[] = [];
@@ -120,7 +123,8 @@ async function managedPi(t: TestContext, { module = connector(), loadHelpers = a
   if (settle) await head.started(SESSION);
   t.after(() => host.pi.emit("session_shutdown", {}, host.ctx));
   return { ...host, head, module, notices, errors, registered, returned, get active() { return active; },
-    get activations() { return activations; }, get shutdowns() { return shutdowns; } };
+    get activations() { return activations; }, get shutdowns() { return shutdowns; },
+    get modelRequests() { return modelRequests; } };
 }
 
 test("a turn's end tells the module Pi wrote, and its run state is left to Pi's RPC pipe", async (t) => {
@@ -247,6 +251,23 @@ test("an unattached managed head runs no agent and no tool; an unmarked Pi is le
     const blocked = answers.some((answer) => answer?.block === true);
     assert.equal(aborts, marked ? 1 : 0, `agent start aborted (marked: ${marked})`);
     assert.equal(blocked, marked, `tool call blocked (marked: ${marked})`);
+  }
+});
+
+// Behind the run-level stop above, the request itself is refused: a run that reaches a
+// model request without passing `before_agent_start` (this stand-in Pi emits none) still
+// sends nothing while the managed head is unattached. A Pi without the mark sends Pi's own
+// request unchanged.
+test("an unattached managed head's model request is refused before it reaches the model", async (t) => {
+  for (const marked of [true, false]) {
+    const module = connector();
+    Object.assign(module.connection, { open: async () => { throw Object.assign(new Error("refused"), { code: "plan_refused" }); } });
+    const pi = await managedPi(t, { module, env: marked ? { THALAMUS_MANAGED_HEAD: "demo" } : {} });
+    pi.start("hello");
+    await pi.idle();
+    assert.equal(pi.modelRequests, marked ? 0 : 1, `requests that reached the model (marked: ${marked})`);
+    const refused = pi.notices.filter((notice) => /refused this model step \(thalamus_head_unattached\)/.test(notice.message));
+    assert.equal(refused.length, marked ? 1 : 0, `refusal notices (marked: ${marked})`);
   }
 });
 

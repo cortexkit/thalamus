@@ -3,6 +3,7 @@ import type { EntryReader, Timing } from "./step.ts";
 import type { AgentMessage, ExtensionAPI, ExtensionContext, SessionManager } from "../host.ts";
 import type { StepRenderedBody } from "../wire.ts";
 import { unmarked } from "./mark.ts";
+import { failure } from "../shim/deadline.ts";
 
 // A session's model requests and turn ends.
 //
@@ -63,11 +64,16 @@ export type ActiveWindow = {
 };
 
 export function registerWindow(pi: ExtensionAPI,
-  { head, create, onError = () => {}, now = Date.now }: {
+  { head, create, onError = () => {}, now = Date.now, fenced = () => false, settled = () => Promise.resolve() }: {
     head: Head;
     create: (session: HeadSession & { sessionID: string }) => ActiveWindow | undefined;
     onError?: (error: unknown) => void;
     now?: () => number;
+    // Whether a session with no window may still send no request of its own: a managed
+    // head's (head/compose.ts). Any other session's requests go out as Pi built them.
+    fenced?: (ctx: ExtensionContext) => boolean;
+    // Settles once the session's attach, if one is still in progress, has settled.
+    settled?: (ctx: ExtensionContext) => Promise<unknown>;
   }) {
   const windows = new Map<string, { connection: HeadSession["connection"]; window: ActiveWindow | undefined }>();
   function active(ctx: ExtensionContext) {
@@ -89,9 +95,15 @@ export function registerWindow(pi: ExtensionAPI,
   // renders it as Pi built it (head/step.ts).
   // Each request's render is timed from the handler's entry to its return, and reported
   // once the request is rendered, never awaited, so the report holds no request up.
-  pi.on("context", (event, ctx) => {
-    const window = active(ctx);
-    if (!window) return undefined;
+  const refuse = (ctx: ExtensionContext, error: unknown) => {
+    onError(error);
+    ctx.abort();
+    const thrown = error as { code?: unknown } | null | undefined;
+    const code = typeof thrown?.code === "string" && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(thrown.code) ? ` (${thrown.code})` : "";
+    ctx.ui?.notify?.(`Thalamus refused this model step${code}; nothing was sent to the model.`, "error");
+    return { messages: [] };
+  };
+  function serve(window: ActiveWindow, event: { messages?: AgentMessage[] } | undefined, ctx: ExtensionContext) {
     const started = now();
     const timing: Timing = { wait_ms: 0, view_version: null };
     const report = (messages: AgentMessage[] | undefined) => {
@@ -108,22 +120,28 @@ export function registerWindow(pi: ExtensionAPI,
       const clean = unmarked(sent);
       return messages || clean !== sent ? { messages: clean } : undefined;
     };
-    const refuse = (error: unknown) => {
-      onError(error);
-      ctx.abort();
-      const thrown = error as { code?: unknown } | null | undefined;
-      const code = typeof thrown?.code === "string" && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(thrown.code) ? ` (${thrown.code})` : "";
-      ctx.ui?.notify?.(`Thalamus refused this model step${code}; nothing was sent to the model.`, "error");
-      return { messages: [] };
-    };
     let rendered: Promise<AgentMessage[] | undefined> | undefined;
     try {
       rendered = window.render(event, ctx.sessionManager, timing, ctx.model?.id);
     } catch (error) {
-      return refuse(error);
+      return refuse(ctx, error);
     }
     if (rendered === undefined) return report(undefined);
-    return rendered.then(report, refuse);
+    return rendered.then(report, (error) => refuse(ctx, error));
+  }
+  pi.on("context", (event, ctx) => {
+    const window = active(ctx);
+    if (window) return serve(window, event, ctx);
+    if (!fenced(ctx)) return undefined;
+    // A managed head's run is stopped before it starts while the head isn't attached
+    // (head/compose.ts `before_agent_start`). This is the guard behind that one, where the
+    // request is built: once any attach still in progress has settled, a request with no
+    // attached session is refused as a step the module couldn't answer is, so it never
+    // goes out with Pi's own tools and system prompt.
+    return settled(ctx).then(() => {
+      const attached = active(ctx);
+      return attached ? serve(attached, event, ctx) : refuse(ctx, failure("thalamus_head_unattached"));
+    });
   });
   pi.on("turn_end", (_event, ctx) => { active(ctx)?.turnEnd(); });
   pi.on("session_shutdown", (_event, ctx) => {
