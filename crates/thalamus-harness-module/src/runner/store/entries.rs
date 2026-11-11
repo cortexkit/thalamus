@@ -198,6 +198,11 @@ const RANGE: &str = "SELECT ordinal, raw_bytes FROM harness_runner_entry
     WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3 ORDER BY ordinal LIMIT ?4";
 const TAIL: &str = "SELECT ordinal, raw_bytes FROM harness_runner_entry
     WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3 ORDER BY ordinal DESC LIMIT ?4";
+/// The ordinals of a line's runner-written entries up to an ordinal
+/// ([`Tx::runner_written_through`]), from the origin index, which covers the query.
+const RUNNER_WRITTEN: &str = "SELECT ordinal FROM harness_runner_entry
+    INDEXED BY harness_runner_entry_origin_order
+    WHERE session_ref=?1 AND lineage=?2 AND origin='runner' AND ordinal<=?3 ORDER BY ordinal";
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1368,6 +1373,26 @@ impl Tx<'_> {
     pub(crate) fn entry_ordinal(&self, lineage: &str, mid: &str) -> rusqlite::Result<Option<u64>> {
         self.tx.query_row("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3",
             params![self.session_ref, lineage, mid], |r| r.get(0)).optional()
+    }
+
+    /// The ordinals of the entries on `lineage` that the runner wrote itself (origin
+    /// `runner`) at or below `through`, lowest first. The host's transcript doesn't hold
+    /// them, so a mapping of the host's messages numbers its entries without them. The
+    /// query reads the origin index alone, so its cost follows how many such entries the
+    /// line holds, not how long the line is, and no message body is read.
+    pub(crate) fn runner_written_through(
+        &self,
+        lineage: &str,
+        through: u64,
+    ) -> rusqlite::Result<Vec<u64>> {
+        let mut query = self.tx.prepare(RUNNER_WRITTEN)?;
+        let ordinals = query
+            .query_map(
+                params![self.session_ref, lineage, through.min(i64::MAX as u64)],
+                |row| row.get(0),
+            )?
+            .collect();
+        ordinals
     }
 
     /// The id and stored checksum of the entry at `ordinal`, without reading its body.

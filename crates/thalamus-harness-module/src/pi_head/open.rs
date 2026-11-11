@@ -429,7 +429,9 @@ impl Endpoint {
             return Ok(json!({"refused": "tool_result_unrecorded"}));
         }
         phases.mark("rides");
-        let mut answer = match self.compaction_step(reference, value).await? {
+        let planned = self.compaction_step(reference, value).await;
+        phases.provider(self.runner.take_step_waits(reference));
+        let mut answer = match planned? {
             Ok(answer) => answer,
             Err(refused) => return Ok(refused),
         };

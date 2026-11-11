@@ -82,15 +82,46 @@ pub(crate) fn elapsed_ms(started: std::time::Instant) -> u64 {
 /// compaction step, the step limits), logged once when the answer returns, whichever
 /// way it returns, in one fixed shape beside `step render`: `step answer session=<id>
 /// elapsed_ms=<n> bring_in_ms=<n> surface_ms=<n> rides_ms=<n> compaction_ms=<n>
-/// limits_ms=<n>`. Each phase's time is what passed since the phase before it, and a
-/// phase the answer didn't reach reads `-`. Nothing is logged for an answer that isn't
-/// a model request's.
+/// limits_ms=<n> setup_ms=<n> ride_ms=<n>`. Each phase's time is what passed since the
+/// phase before it, and a phase the answer didn't reach reads `-`. The last two say how
+/// much of the compaction step waited on its provider ([`ProviderWaits`]): `setup_ms`
+/// the round trips of the Setup calls the step made, `ride_ms` the waits for a ride's
+/// view, each summed over the step's calls and `-` when it made none. New fields go only
+/// at the end, because other tools parse this line. Nothing is logged for an answer that
+/// isn't a model request's.
 pub(crate) struct StepPhases {
     session: String,
     step: bool,
     started: std::time::Instant,
     last: std::time::Instant,
     phases: [Option<u64>; PHASES.len()],
+    waits: ProviderWaits,
+}
+
+/// How long a model request's compaction step waited on its session's compaction
+/// provider, by the kind of call, each summed over the calls of that kind and `None`
+/// when the step made none. A call that failed or ran out of time counts the time it
+/// took.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProviderWaits {
+    /// The round trips of its Setup calls.
+    pub setup_ms: Option<u64>,
+    /// Its waits for a ride's view.
+    pub ride_ms: Option<u64>,
+}
+
+impl ProviderWaits {
+    /// These and `other`, each kind summed.
+    pub(crate) fn add(self, other: Self) -> Self {
+        let sum = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(a), Some(b)) => Some(a.saturating_add(b)),
+            (a, b) => a.or(b),
+        };
+        Self {
+            setup_ms: sum(self.setup_ms, other.setup_ms),
+            ride_ms: sum(self.ride_ms, other.ride_ms),
+        }
+    }
 }
 
 /// The phases [`StepPhases`] times, in the order an answer reaches them.
@@ -117,7 +148,14 @@ impl StepPhases {
             started: now,
             last: now,
             phases: [None; PHASES.len()],
+            waits: ProviderWaits::default(),
         }
+    }
+
+    /// Add `waits`, what a compaction step of this answer waited on its provider, to
+    /// those the line reports.
+    pub(crate) fn provider(&mut self, waits: ProviderWaits) {
+        self.waits = self.waits.add(waits);
     }
 
     /// End the phase called `name`, one of [`PHASES`], now.
@@ -135,10 +173,12 @@ impl Drop for StepPhases {
             return;
         }
         let [bring_in, surface, rides, compaction, limits] = self.phases;
+        let ProviderWaits { setup_ms, ride_ms } = self.waits;
         tracing::info!(target: "step_render", session = %self.session,
             elapsed_ms = elapsed_ms(self.started), bring_in_ms = %Ms(bring_in),
             surface_ms = %Ms(surface), rides_ms = %Ms(rides),
-            compaction_ms = %Ms(compaction), limits_ms = %Ms(limits), "step answer");
+            compaction_ms = %Ms(compaction), limits_ms = %Ms(limits),
+            setup_ms = %Ms(setup_ms), ride_ms = %Ms(ride_ms), "step answer");
     }
 }
 
@@ -268,7 +308,13 @@ pub(crate) mod tests {
                 "{reached}: {fields:?}"
             );
         }
-        for missed in ["rides_ms", "compaction_ms", "limits_ms"] {
+        for missed in [
+            "rides_ms",
+            "compaction_ms",
+            "limits_ms",
+            "setup_ms",
+            "ride_ms",
+        ] {
             assert_eq!(fields[missed], "-", "{missed}: {fields:?}");
         }
         drop(super::StepPhases::new("ses_1", false));
@@ -277,5 +323,28 @@ pub(crate) mod tests {
             [],
             "an answer that isn't a model request's logs nothing"
         );
+    }
+
+    /// A step answer reports what its compaction steps waited on the provider, each kind
+    /// summed over the steps that made such a call, and `-` for a kind none made.
+    #[test]
+    fn a_step_answer_reports_its_provider_waits_summed_by_kind() {
+        let (lines, _guard) = Lines::of(&["step answer"]);
+        {
+            let mut phases = super::StepPhases::new("ses_1", true);
+            phases.provider(super::ProviderWaits {
+                setup_ms: Some(7),
+                ride_ms: None,
+            });
+            phases.provider(super::ProviderWaits::default());
+            phases.provider(super::ProviderWaits {
+                setup_ms: Some(5),
+                ride_ms: None,
+            });
+        }
+        let logged = lines.taken();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert_eq!(logged[0].fields["setup_ms"], "12", "{logged:?}");
+        assert_eq!(logged[0].fields["ride_ms"], "-", "{logged:?}");
     }
 }

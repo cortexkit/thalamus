@@ -55,9 +55,10 @@ struct LastRequest {
     counted: Option<[u8; 32]>,
 }
 
-/// The previous model request of each session.
+/// The previous model request of each session, and what each session's step in flight
+/// has waited on its provider so far ([`waits::StepWaitSlots`]).
 #[derive(Default)]
-pub(crate) struct LastRequests(Mutex<HashMap<String, LastRequest>>);
+pub(crate) struct LastRequests(Mutex<HashMap<String, LastRequest>>, waits::StepWaitSlots);
 
 /// The sessions whose notice is being prepared or sent, each with whether its
 /// transcript changed again since that notice began. A session has one notice at a time:
@@ -1224,6 +1225,8 @@ impl Runner {
         offered: Option<u64>,
     ) -> Result<Option<StepPlan>, Refusal> {
         let preview = self.take_plan_note_preview(session_ref);
+        // Whatever an earlier step left in the session's slot isn't this step's.
+        self.forget_step_waits(session_ref);
         let _total = span("total");
         let loading = span("session");
         let mut session = self
@@ -1257,7 +1260,7 @@ impl Runner {
         if !self.implements_compaction_for(&session.harness) {
             return Err(refuse(self, unavailable("this host can't render a view")));
         }
-        let route = self.compaction_route(&session, &facts)?;
+        let route = self.timed_route(session_ref, self.compaction_route(&session, &facts)?);
         // A session moved here from another host has its provider's first view waiting
         // to be installed before its first step; a step never runs without it.
         let installing = span("moved_view");
@@ -1945,6 +1948,9 @@ pub(super) mod rig;
 mod speaks_for_tests;
 #[cfg(test)]
 mod undo_tests;
+mod waits;
+#[cfg(test)]
+mod waits_tests;
 #[cfg(test)]
 mod wire_tests;
 
