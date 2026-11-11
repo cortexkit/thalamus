@@ -342,6 +342,12 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
             const reply = await client.batch({ lineage: pending.lineage ?? lineage, base: cursor,
               messages, steps: stepsUpload ? [] : steps, ...(stepsUpload ? { steps_upload_id: stepsUpload } : {}),
               ...(sentRefusal ? { refusal: sentRefusal } : {}), ...(resync ? { resync } : {}) }, encoded);
+            // The module took the report's last chunk: the resync is done, even when a reopen
+            // moved the generation while the reply was on its way. That reopen is most often
+            // the resync's own new line, which the window watch can report before this reply
+            // arrives. Kept, the report would go out again under the new line and replace it
+            // again, so on a long history each resync would start the next one.
+            if (reply.accepted === true && snapshot && last && report?.id === snapshot.id) report = null;
             if (generation !== startedGeneration) { overflow = true; break; }
             if (reply.accepted !== true) {
               push(reply);

@@ -130,6 +130,34 @@ for (const [name, change] of [
   });
 }
 
+// The module replaces the line before it answers a resync's last chunk, and the window
+// watch can report the new line first. The resync is done all the same: sent again under
+// the new line, it would replace the line again, and on a long history each resync would
+// start the next one.
+test("a_resync_answered_after_its_new_line_was_reported_is_sent_once", async (t) => {
+  const sent: Observed[] = [];
+  let configure: ((state: Observed) => void) | null = null;
+  let reported = false;
+  const r = rig(t, chain(3), { client: fake<QueueClient>({
+    async batch(batch: Observed) {
+      sent.push(batch);
+      if (batch.resync?.final && !reported) {
+        reported = true;
+        configure?.({ lineage: "line-after-resync", acked: { mid: "m2", ordinal: 2 } });
+      }
+      return { accepted: true, assigned: batch.messages.map(({ mid }: Item, ordinal: number) => ({ mid, ordinal })) };
+    },
+    async probe() { return { accepted: true }; },
+  }) });
+  configure = (state) => r.window.queue.configure(state as never);
+  await r.start();
+  sent.length = 0;
+  r.manager.append({ type: "context_edit", id: "edit", parentId: "m2", targetId: "m0", replacement: null });
+  assert.equal(r.window.context({}, r.manager).reason, "context_edit");
+  await r.window.queue.idle();
+  assert.equal(sent.filter((batch) => batch.resync).length, 1);
+});
+
 // The module stores an edited entry with its edit applied, so the resync after an edit
 // sends each edited entry with the active path's last edit of it, and only that one.
 test("a_resync_after_an_edit_sends_the_last_edit_with_its_entry", async (t) => {
