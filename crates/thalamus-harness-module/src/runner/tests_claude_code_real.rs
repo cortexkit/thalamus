@@ -3486,21 +3486,22 @@ async fn real_claude_code_uses_a_per_credential_company_gateway_and_metered_paye
     let binding = rig.binding("cc-company");
     let status = rig.turn(&binding, json!({"prompt":"say something", "send_id":"company-1", "model":model(), "plan":plan()})).await;
     assert_eq!(status["state"], "completed", "{status}");
-    let received = company.received.lock().unwrap();
-    assert_eq!(received.len(), 1);
-    assert_eq!(received[0].path, "/company/v1/messages?beta=true");
-    assert_eq!(received[0].headers["x-portkey-api-key"], "token-two");
-    assert_eq!(received[0].headers["x-portkey-provider"], "@anthropic-prod");
-    assert!(!received[0].headers.contains_key("authorization"));
-    assert!(!received[0].headers.contains_key("x-api-key"));
-    assert!(!received[0].headers.contains_key("x-app"));
-    let sent: Value = serde_json::from_slice(&received[0].body).unwrap();
-    assert!(sent["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|tool| tool["name"] == "echo"));
-    drop(received);
+    {
+        let received = company.received.lock().unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].path, "/company/v1/messages?beta=true");
+        assert_eq!(received[0].headers["x-portkey-api-key"], "token-two");
+        assert_eq!(received[0].headers["x-portkey-provider"], "@anthropic-prod");
+        assert!(!received[0].headers.contains_key("authorization"));
+        assert!(!received[0].headers.contains_key("x-api-key"));
+        assert!(!received[0].headers.contains_key("x-app"));
+        let sent: Value = serde_json::from_slice(&received[0].body).unwrap();
+        assert!(sent["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "echo"));
+    }
     type Stored = (String, String, String, String);
     let rows = || -> Vec<Stored> {
         payer.store().with_read(|c| {

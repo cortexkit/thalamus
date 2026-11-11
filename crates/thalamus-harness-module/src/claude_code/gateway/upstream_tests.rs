@@ -131,47 +131,48 @@ mod gateways {
                 })
                 .await;
             assert_eq!(answer.status, StatusCode::OK);
-            let received = rig.provider.received.lock().unwrap();
-            assert_eq!(received.len(), 1);
-            let got = &received[0];
-            assert_eq!(
-                got.path,
-                format!("{prefix}/v1/messages?beta=true&trace=one%2Ftwo")
-            );
-            assert_eq!(got.body, MODEL_BODY.as_bytes());
-            let mut actual: Vec<_> = got
-                .headers
-                .iter()
-                .map(|(n, v)| (n.as_str().to_owned(), v.to_str().unwrap().to_owned()))
-                .collect();
-            actual.sort();
-            let mut expected = BTreeMap::from([
-                ("accept-encoding".into(), "identity".into()),
-                ("anthropic-version".into(), "2023-06-01".into()),
-                ("content-length".into(), MODEL_BODY.len().to_string()),
-                ("content-type".into(), "application/json".into()),
-                ("host".into(), rig.provider.authority.clone()),
-                (SESSION_HEADER.into(), SESSION.into()),
-                (header.into(), credential.into()),
-            ]);
-            expected.extend(fixed);
-            let mut expected: Vec<_> = expected.into_iter().collect();
-            expected.extend([
-                (
-                    "anthropic-beta".into(),
-                    "claude-code-20250219,custom-beta".into(),
-                ),
-                ("anthropic-beta".into(), "second-beta ,third-beta".into()),
-            ]);
-            expected.sort();
-            assert_eq!(actual, expected);
-            assert!(!got.headers.contains_key("x-api-key"));
-            assert!(!got.headers.contains_key("x-app"));
-            assert!(got
-                .headers
-                .values()
-                .all(|v| !contains(v.as_bytes(), rig.secret.expose().as_bytes())));
-            drop(received);
+            {
+                let received = rig.provider.received.lock().unwrap();
+                assert_eq!(received.len(), 1);
+                let got = &received[0];
+                assert_eq!(
+                    got.path,
+                    format!("{prefix}/v1/messages?beta=true&trace=one%2Ftwo")
+                );
+                assert_eq!(got.body, MODEL_BODY.as_bytes());
+                let mut actual: Vec<_> = got
+                    .headers
+                    .iter()
+                    .map(|(n, v)| (n.as_str().to_owned(), v.to_str().unwrap().to_owned()))
+                    .collect();
+                actual.sort();
+                let mut expected = BTreeMap::from([
+                    ("accept-encoding".into(), "identity".into()),
+                    ("anthropic-version".into(), "2023-06-01".into()),
+                    ("content-length".into(), MODEL_BODY.len().to_string()),
+                    ("content-type".into(), "application/json".into()),
+                    ("host".into(), rig.provider.authority.clone()),
+                    (SESSION_HEADER.into(), SESSION.into()),
+                    (header.into(), credential.into()),
+                ]);
+                expected.extend(fixed);
+                let mut expected: Vec<_> = expected.into_iter().collect();
+                expected.extend([
+                    (
+                        "anthropic-beta".into(),
+                        "claude-code-20250219,custom-beta".into(),
+                    ),
+                    ("anthropic-beta".into(), "second-beta ,third-beta".into()),
+                ]);
+                expected.sort();
+                assert_eq!(actual, expected);
+                assert!(!got.headers.contains_key("x-api-key"));
+                assert!(!got.headers.contains_key("x-app"));
+                assert!(got
+                    .headers
+                    .values()
+                    .all(|v| !contains(v.as_bytes(), rig.secret.expose().as_bytes())));
+            }
             let report = eventually(|| rig.sessions.billing_reports().pop()).await;
             let crate::payer::report::Read::Billing(report) =
                 crate::payer::report::Report::read(&report)
