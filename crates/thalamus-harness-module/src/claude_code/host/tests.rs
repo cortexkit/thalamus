@@ -1889,6 +1889,34 @@ fn managed_settings_health_names_the_setting_and_clears_on_a_later_launch_check(
     );
 }
 
+#[test]
+fn managed_settings_folder_health_names_setting_and_document_and_clears() {
+    let (dir, host) = host();
+    let health = Arc::new(crate::health::Health::default());
+    host.set_health(health.clone());
+    let path = dir.path().join("managed-settings.json");
+    let folder = dir.path().join("managed-settings.d");
+    std::fs::create_dir(&folder).unwrap();
+    let document = folder.join("hooks.json");
+    std::fs::write(&document, r#"{"allowManagedHooksOnly":true}"#).unwrap();
+    let refused = host.check_managed_settings_at(&path).unwrap_err();
+    assert!(refused.contains("host_policy_refused"));
+    assert!(refused.contains("allowManagedHooksOnly"));
+    let report = health.report().2;
+    assert_eq!(report["components"]["host_readiness"]["ready"], false);
+    let reason = report["components"]["host_readiness"]["reason"]
+        .as_str()
+        .unwrap();
+    assert!(reason.contains("allowManagedHooksOnly"), "{reason}");
+    assert!(reason.contains(&document.display().to_string()), "{reason}");
+    std::fs::write(&document, r#"{"allowManagedHooksOnly":false}"#).unwrap();
+    host.check_managed_settings_at(&path).unwrap();
+    assert_eq!(
+        health.report().2["components"]["host_readiness"]["ready"],
+        true
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn managed_policy_output_without_a_gateway_request_stops_the_process() {

@@ -58,21 +58,31 @@ provider id is not the pricing provider.
 ## Managed policy
 
 Before admission and every process launch, the host re-reads Claude Code 2.1.318's fixed
-`managed-settings.json` path:
+`managed-settings.json` path and the sibling `managed-settings.d/` folder:
 
 - Linux: `/etc/claude-code/managed-settings.json`
 - macOS: `/Library/Application Support/ClaudeCode/managed-settings.json`
 - Windows: `C:\Program Files\ClaudeCode\managed-settings.json`
 
-A missing file is allowed. Unreadable or malformed policy, managed base URL/API key,
-disabled hooks, Model Context Protocol (MCP) denials targeting the `thalamus` server or
+The file is read first, followed by the folder's non-hidden, lowercase `.json` files
+and symlinks in filename order (JavaScript UTF-16 order); subfolders are not read.
+Later documents override scalars and individual `env` entries, while permission-denial
+arrays combine, so an empty later array does not clear an earlier denial. Omitted or
+ignored fields keep the earlier value. Missing files and folders are allowed.
+Unreadable or malformed policy, managed base URL/API key,
+disabled hooks (`disableAllHooks: true` or restrictive `allowManagedHooksOnly`),
+Model Context Protocol (MCP) denials targeting the `thalamus` server or
 its tools, and forced login/provider policies refuse the host
-as `host_policy_refused`, naming the setting, and degrade module health. A later clean
+as `host_policy_refused`, naming the setting and its document, and degrade module health.
+`allowManagedHooksOnly` restricts hooks for `true`, `"true"`, or invalid non-null values;
+`false`, `"false"`, and an unset/null value do not add a restriction. Our `--plugin-dir`
+plugin is not a managed plugin, so its compaction hook cannot run under this restriction.
+A later clean
 launch check clears that health reason. Managed bearer tokens and `apiKeyHelper` are
 allowed: they do not authenticate a request without our launch key and their credential
 headers are removed before forwarding.
 
-For policy invisible in that file, a process exiting before a gateway request reports
+For policy invisible in those documents, a process exiting before a gateway request reports
 `host_policy_refused` with its first stderr line retained in diagnostics and health.
 Model output without a gateway request, or a request offering none of the plan's tools,
 also refuses the run and stops the process. These guards reuse stdout, process exit and
