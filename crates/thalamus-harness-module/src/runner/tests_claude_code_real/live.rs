@@ -74,7 +74,11 @@ async fn real_claude_code_a_two_step_turn_publishes_a_step_hint_per_step() {
             .unwrap();
         delta["usage"] = json!({"output_tokens": output, "output_tokens_details": {"thinking_tokens": reasoning}});
     }
-    routed.answer([streamed(&first), streamed(&second)]);
+    let mut first_reply = streamed(&first);
+    first_reply
+        .headers
+        .push(("request-id", "req_hint_call".into()));
+    routed.answer([first_reply, streamed(&second)]);
     let run = rig
         .start_run(
             &binding,
@@ -88,6 +92,7 @@ async fn real_claude_code_a_two_step_turn_publishes_a_step_hint_per_step() {
     let hints = step_hints(&queued);
     assert_eq!(hints.len(), 2, "{queued:?}");
     assert_eq!(routed.upstream.received.lock().unwrap().len(), 2);
+    let transcript = session_rows(&rig, &binding);
     for (hint, mid) in hints.iter().zip(["msg_hint_call", "msg_hint_final"]) {
         assert_eq!(hint.runner, crate::MODULE_ID);
         assert_eq!(hint.session_ref, binding.session_ref().unwrap());
@@ -95,7 +100,27 @@ async fn real_claude_code_a_two_step_turn_publishes_a_step_hint_per_step() {
         assert_eq!(hint.harness, "claude-code");
         assert_eq!(hint.run_id, run.as_str().unwrap());
         assert_eq!(hint.step_id, mid);
-        assert_eq!(hint.harness_step_ref.as_deref(), Some(mid));
+        let entry = transcript
+            .iter()
+            .rev()
+            .find(|entry| entry["message"]["id"] == mid)
+            .unwrap();
+        let native_key = entry["requestId"]
+            .as_str()
+            .or_else(|| entry["message"]["id"].as_str())
+            .unwrap();
+        assert_eq!(
+            hint.harness_step_ref,
+            cortexkit_usage_steps::claude_code_step_ref(native_key)
+        );
+        assert_eq!(
+            hint.harness_step_ref.as_deref(),
+            Some(if mid == "msg_hint_call" {
+                "req_hint_call"
+            } else {
+                mid
+            })
+        );
         assert_eq!(hint.terminal_status, "completed");
         assert_eq!(hint.provider, "anthropic");
         assert_eq!(hint.model, "claude-haiku-5-5");
@@ -165,6 +190,39 @@ async fn real_claude_code_a_two_step_turn_publishes_a_step_hint_per_step() {
     assert!(stored
         .iter()
         .all(|entry| entry["message"].get("step_timing").is_none()));
+    let roots = rig.host.billing().roots().unwrap();
+    let root = roots
+        .iter()
+        .find(|root| root.session_ref == binding.session_ref().unwrap())
+        .unwrap();
+    assert_eq!(
+        root.owner_session.as_deref(),
+        Some(hints[0].session.as_str())
+    );
+    // A new host attaches before any idle session is relaunched or sent another turn.
+    // Old roots must acquire the owner mapping at that point, not at the next send.
+    let path = rig.host.billing().roots_file();
+    let mut legacy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(legacy["roots"].as_array().unwrap().len(), 1);
+    legacy["roots"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("owner_session");
+    std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let attached = ClaudeCodeHost::new(rig.ledger.clone(), rig.config.clone(), &rig.root);
+    attached.attach_runner(&rig.runner);
+    assert_eq!(
+        attached.billing().roots().unwrap()[0]
+            .owner_session
+            .as_deref(),
+        Some("cc-step-hints")
+    );
+    use std::os::unix::fs::MetadataExt;
+    let inode = std::fs::metadata(&path).unwrap().ino();
+    let attached_again = ClaudeCodeHost::new(rig.ledger.clone(), rig.config.clone(), &rig.root);
+    attached_again.attach_runner(&rig.runner);
+    assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+    println!("ROOTS_STARTUP_REWRITTEN 1; ROOTS_SECOND_START_REWRITTEN 0");
 }
 
 /// An HTTP 500 leaves no provider answer, but Claude Code's API-error row still marks
@@ -194,6 +252,14 @@ async fn real_claude_code_a_failed_step_publishes_a_failed_hint() {
     let queued = step_notices(&publisher).await;
     let hints = step_hints(&queued);
     assert_eq!(hints.len(), 1, "{queued:?}");
+    println!(
+        "REAL_FAILED_CLAUDE_STEP {}",
+        queued
+            .iter()
+            .find(|notice| notice.event_name == crate::session_events::STEP_FINISHED)
+            .unwrap()
+            .body
+    );
     let hint = &hints[0];
     assert_eq!(hint.terminal_status, "failed");
     assert_eq!(hint.finish_reason, None);

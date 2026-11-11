@@ -133,12 +133,13 @@ impl Tx<'_> {
             .run_state::<crate::runner::RunRecord>(step.run_id)
             .ok()
             .flatten();
-        if let Some(notice) = crate::runner::step_events::notice_with_message_id(
+        if let Some(notice) = crate::runner::step_events::notice_with_switches(
             &session,
             run.as_ref(),
             step,
             cache.facts(),
             hints.message_id,
+            hints.claude_code_step_key,
         ) {
             hints
                 .pending

@@ -94,6 +94,8 @@ impl EntryCodec for OpenCode2 {
                     .collect(),
             ),
             run_facts: EntryFacts {
+                host_request_id: None,
+                host_message_id: None,
                 assistant,
                 errored: error,
                 finish: finish.map(str::to_owned),

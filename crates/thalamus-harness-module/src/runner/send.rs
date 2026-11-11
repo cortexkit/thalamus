@@ -1678,6 +1678,7 @@ impl Runner {
                     .session_recorded(
                         &session.key,
                         session_ref,
+                        &session.session,
                         &handle.id,
                         &session.owner.principal,
                         true,

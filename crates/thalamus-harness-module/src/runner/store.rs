@@ -332,6 +332,7 @@ pub(crate) struct Store {
     pub(super) step_publisher:
         Arc<std::sync::RwLock<Option<Arc<crate::session_events::Publisher>>>>,
     pub(super) step_message_id: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) claude_code_step_key: Arc<std::sync::atomic::AtomicBool>,
     high_water: Option<Arc<thalamus_high_water::HighWater>>,
     /// Readers of each session's harness store, from which host messages are read back.
     pub(crate) content: Arc<harness_content::ContentSources>,
@@ -1119,6 +1120,9 @@ impl Store {
             step_message_id: Arc::new(std::sync::atomic::AtomicBool::new(
                 super::step_events::MESSAGE_ID,
             )),
+            claude_code_step_key: Arc::new(std::sync::atomic::AtomicBool::new(
+                crate::claude_code::billing::STEP_KEY_AND_OWNER_SESSION,
+            )),
             event_reads: Arc::default(),
             #[cfg(test)]
             write_transactions: Arc::default(),
@@ -1226,6 +1230,7 @@ impl Store {
                     step_hints: publisher.as_ref().map(|_| super::step_events::HintQueue {
                         pending: Default::default(),
                         message_id: self.step_message_id.load(Ordering::Relaxed),
+                        claude_code_step_key: self.claude_code_step_key.load(Ordering::Relaxed),
                     }),
                     finished_runs: Default::default(),
                     high_water: self.high_water.as_deref(),

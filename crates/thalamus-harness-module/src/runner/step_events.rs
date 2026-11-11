@@ -26,13 +26,21 @@ use serde_json::Value;
 use std::sync::Arc;
 use thalamus_harness::session_events::SessionBinding;
 
-/// Step back by omitting `message_id` while a step-event reader runs a contract before
-/// llm-runner 0.8.37: its closed-body decoder would drop the whole event.
+/// Whether a step event names the reply it is about (`message_id`, llm-runner 0.8.37).
+/// Set this to `false` to roll back while a step-event reader still runs an earlier
+/// contract: such a reader refuses a body with a member it doesn't know, and would drop
+/// the whole event.
 pub(super) const MESSAGE_ID: bool = true;
 
+/// The step events one store transaction has built and not yet published, with the two
+/// rollback switches as they stood when the transaction began, so every event of one
+/// transaction has the same shape.
 pub(super) struct HintQueue {
     pub pending: std::cell::RefCell<Vec<StagedHint>>,
+    /// [`MESSAGE_ID`].
     pub message_id: bool,
+    /// [`crate::claude_code::billing::STEP_KEY_AND_OWNER_SESSION`].
+    pub claude_code_step_key: bool,
 }
 
 impl Runner {
@@ -48,6 +56,13 @@ impl Runner {
     pub(crate) fn set_step_message_id(&self, on: bool) {
         self.store
             .step_message_id
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_claude_code_step_key(&self, on: bool) {
+        self.store
+            .claude_code_step_key
             .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -100,15 +115,23 @@ pub(super) fn notice(
     step: &RecordedStep<'_>,
     cache: Option<cortexkit_role_llm_runner::cache::Report>,
 ) -> Option<Notice> {
-    notice_with_message_id(session, run, step, cache, MESSAGE_ID)
+    notice_with_switches(
+        session,
+        run,
+        step,
+        cache,
+        MESSAGE_ID,
+        crate::claude_code::billing::STEP_KEY_AND_OWNER_SESSION,
+    )
 }
 
-pub(super) fn notice_with_message_id(
+pub(super) fn notice_with_switches(
     session: &SessionRecord,
     run: Option<&RunRecord>,
     step: &RecordedStep<'_>,
     cache: Option<cortexkit_role_llm_runner::cache::Report>,
     message_id: bool,
+    claude_code_step_key: bool,
 ) -> Option<Notice> {
     if !step.facts.step || !publishes(&session.harness) {
         return None;
@@ -124,10 +147,10 @@ pub(super) fn notice_with_message_id(
         tracing::warn!(target: "session_events", reason = "step_hint_model_unknown", "step hint unavailable");
         return None;
     }
-    let harness_step_ref = match harness_step_ref(&session.harness, step.row, step.mid) {
+    let harness_step_ref = match step_key(session, step, claude_code_step_key) {
         Ok(key) => key,
         Err(missing) => {
-            tracing::warn!(target: "session_events", reason = "step_hint_ref_unknown", missing, "step hint unavailable");
+            tracing::warn!(target: "session_events", reason = "step_hint_ref_unknown", session = %session.session, mid = step.mid, missing, "step hint unavailable");
             return None;
         }
     };
@@ -195,6 +218,48 @@ pub(super) fn notice_with_message_id(
             None
         }
     }
+}
+
+/// The key a step event names its host record by. A Claude Code reply that used tokens is
+/// keyed by the request id Claude Code wrote beside it, or by the provider's message id
+/// when the upstream sent no request id, both through the usage feed's own function, so
+/// the live row joins the row the feed records from the session file. Every other step
+/// keeps [`harness_step_ref`]'s key.
+fn step_key(
+    session: &SessionRecord,
+    step: &RecordedStep<'_>,
+    claude_code_step_key: bool,
+) -> Result<String, &'static str> {
+    let usage = step.facts.usage;
+    let has_usage = [
+        usage.input_tokens,
+        usage.cached_input_tokens,
+        usage.cache_write_tokens,
+        usage.output_tokens,
+        usage.reasoning_tokens,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|count| count > 0);
+    if claude_code_step_key
+        && session.harness == crate::claude_code::HARNESS
+        && !step.facts.errored
+        && has_usage
+    {
+        // An upstream may send neither id. There is then no host key and no durable
+        // provider-attempt identity to use instead; guessing one would create a row
+        // the transcript feed cannot replace. Failed and zero-usage steps keep their
+        // existing key, since they are not transcript usage rows.
+        let id = step
+            .facts
+            .host_request_id
+            .as_deref()
+            .or(step.facts.host_message_id.as_deref());
+        return id
+            .and_then(cortexkit_usage_steps::claude_code_step_ref)
+            .ok_or("host_step_id");
+    }
+    harness_step_ref(&session.harness, step.row, step.mid)
 }
 
 /// The key the usage feed records `row`'s step under, which the hint names its host record

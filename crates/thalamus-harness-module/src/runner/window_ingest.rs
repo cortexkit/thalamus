@@ -1048,6 +1048,12 @@ pub(super) fn fill_step_facts(
     facts: &crate::bridge::shim_v4::StepFacts,
 ) {
     let bare = entry.provider.is_empty() && entry.model.is_empty();
+    if entry.host_request_id.is_none() {
+        entry.host_request_id.clone_from(&facts.host_request_id);
+    }
+    if entry.host_message_id.is_none() {
+        entry.host_message_id.clone_from(&facts.host_message_id);
+    }
     if entry.finish.is_none() {
         entry.finish.clone_from(&facts.finish_reason);
     }

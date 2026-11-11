@@ -29,6 +29,13 @@ use std::sync::Mutex;
 /// The roots file's name, in the host's folder.
 pub const ROOTS: &str = "roots.json";
 
+/// Whether a Claude Code step event is keyed by its request id and a roots entry names
+/// `owner_session`. The two change together because the usage feed needs both to replace
+/// a live step row with the row it records from the session file. Set this to `false` to
+/// roll back to the earlier shape (steps keyed by the served message id, roots entries
+/// without the member) for a usage-feed reader older than usage-steps 0.2.7.
+pub(crate) const STEP_KEY_AND_OWNER_SESSION: bool = true;
+
 /// How long after a session became done its folder is kept, even once Astrocyte has
 /// acknowledged reading it.
 pub const DELETE_AFTER_MS: u64 = 60 * 60 * 1000;
@@ -50,8 +57,11 @@ pub enum State {
 pub struct Root {
     /// Claude Code's own session id, which the host passes with `--session-id`.
     pub session: String,
-    /// The runner's name for the session.
+    /// The runner's opaque reference for the session.
     pub session_ref: String,
+    /// The runner session name carried by step events, for transcript usage rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_session: Option<String>,
     /// The session's config folder, symlinks resolved:
     /// `<module root>/claude-code/sessions/<session>/config`.
     pub path: PathBuf,
@@ -112,6 +122,9 @@ pub struct Billing {
     /// read is never written over, since it may list done sessions still waiting for
     /// Astrocyte.
     document: Mutex<Option<Document>>,
+    /// Whether entries are written with `owner_session`: [`STEP_KEY_AND_OWNER_SESSION`],
+    /// which a test may switch off to prove the earlier file shape.
+    owner_session: std::sync::atomic::AtomicBool,
 }
 
 impl Billing {
@@ -126,6 +139,7 @@ impl Billing {
             folder: folder.to_path_buf(),
             acks,
             document: Mutex::new(None),
+            owner_session: std::sync::atomic::AtomicBool::new(STEP_KEY_AND_OWNER_SESSION),
         }
     }
 
@@ -134,10 +148,48 @@ impl Billing {
         self.folder.join(ROOTS)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_owner_session(&self, on: bool) {
+        self.owner_session
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// The roots file's entries, as last written.
     pub fn roots(&self) -> Result<Vec<Root>, String> {
         let mut document = self.lock();
         Ok(self.loaded(&mut document)?.roots.clone())
+    }
+
+    /// Give every active entry written before `owner_session` existed its name. The host
+    /// calls this once, when the runner attaches at start, so a session that stays idle
+    /// across the restart is named without being started again. `resolve` answers the
+    /// runner's own name for a `session_ref` from its stored record (`None` when it holds
+    /// no record); the name is never derived from Claude Code's session id. All names
+    /// found are written in one atomic rewrite, an error from `resolve` writes nothing,
+    /// and a file that needs no change is left untouched.
+    pub(crate) fn refresh_owner_sessions(
+        &self,
+        mut resolve: impl FnMut(&str) -> Result<Option<String>, String>,
+    ) -> Result<(), String> {
+        if !self
+            .owner_session
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(());
+        }
+        let mut document = self.lock();
+        let current = self.loaded(&mut document)?;
+        let mut next = current.clone();
+        for root in &mut next.roots {
+            if root.state == State::Active && root.owner_session.is_none() {
+                root.owner_session = resolve(&root.session_ref)?;
+            }
+        }
+        if next != *current {
+            self.write(&next)?;
+            *current = next;
+        }
+        Ok(())
     }
 
     /// Declare `session` active, owned by `owner_principal`, writing the roots file and
@@ -151,12 +203,17 @@ impl Billing {
         session: uuid::Uuid,
         session_ref: &str,
         owner_principal: &str,
+        owner_session: &str,
     ) -> Result<(), String> {
         let mut document = self.lock();
         let current = self.loaded(&mut document)?;
         let entry = Root {
             session: session.to_string(),
             session_ref: session_ref.to_owned(),
+            owner_session: self
+                .owner_session
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .then(|| owner_session.to_owned()),
             path: self.config_path(session)?,
             owner_principal: owner_principal.to_owned(),
             state: State::Active,
@@ -405,6 +462,15 @@ impl Billing {
     /// never part of one, and an entry this returned for survives a crash.
     fn write(&self, document: &Document) -> Result<(), String> {
         use std::io::Write;
+        let mut wire = document.clone();
+        if !self
+            .owner_session
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            for root in &mut wire.roots {
+                root.owner_session = None;
+            }
+        }
         let temporary = self
             .folder
             .join(format!(".roots-{}.tmp", uuid::Uuid::new_v4()));
@@ -418,7 +484,7 @@ impl Billing {
                 options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
             }
             let mut file = options.open(&temporary)?;
-            file.write_all(&serde_json::to_vec(document)?)?;
+            file.write_all(&serde_json::to_vec(&wire)?)?;
             file.sync_all()?;
             std::fs::rename(&temporary, self.roots_file())?;
             #[cfg(unix)]

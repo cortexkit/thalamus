@@ -939,3 +939,40 @@ fn a_calls_holders_and_its_stored_result_are_read_from_the_file() {
         ]
     );
 }
+
+#[test]
+fn response_ids_come_from_the_transcript_without_entering_the_served_body() {
+    let user = json!({"role":"user", "content":[{"type":"text", "text":"question"}]});
+    for (request_id, message_id) in [
+        (Some("req_native"), Some("msg_native")),
+        (None, Some("msg_native")),
+        (None, None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut answer = json!({"type":"assistant", "timestamp":"2026-01-01T00:00:02Z", "requestRef":"r1",
+            "message":{"role":"assistant", "model":"claude-haiku-5-5", "content":[{"type":"text", "text":"answer"}],
+                "stop_reason":"end_turn", "usage":{"input_tokens":11,"output_tokens":7}}});
+        if let Some(id) = request_id {
+            answer["requestId"] = json!(id);
+        }
+        if let Some(id) = message_id {
+            answer["message"]["id"] = json!(id);
+        }
+        let text = format!(
+            "{}\n{}\n{answer}\n",
+            blob(&user),
+            request("r1", None, 0, &[&user])
+        );
+        let journal = whole(&dir, &text);
+        let entries = journal.entries(true).unwrap();
+        let mid = &entries.last().unwrap().mid;
+        let response = journal.response(mid).unwrap().unwrap();
+        let facts = response.step_facts(mid);
+        assert_eq!(facts.host_request_id.as_deref(), request_id);
+        assert_eq!(facts.host_message_id.as_deref(), message_id);
+        assert_eq!(
+            journal.bodies(&[mid.as_str()]).unwrap()[mid],
+            json!({"role":"assistant", "content":[{"type":"text", "text":"answer"}]})
+        );
+    }
+}

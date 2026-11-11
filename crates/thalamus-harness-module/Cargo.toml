@@ -57,7 +57,7 @@ cortexkit-role-agent-data = { workspace = true }
 cortexkit-agent-identity = { workspace = true }
 cortexkit-project-identity = { workspace = true }
 cortexkit-role-llm-runner = { workspace = true }
-# Derives a Pi step hint's `harness_step_ref` (`runner::step_events`).
+# Derives Pi and Claude Code step hints' `harness_step_ref` (`runner::step_events`).
 cortexkit-usage-steps = { workspace = true }
 # The previous contract, only to check heads from runners that still serve it while
 # runners move to 0.8 (the app reader's Broca heads).
