@@ -3380,7 +3380,9 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         let definitions = surface["tools"].as_array().cloned().unwrap_or_default();
         // Compare what the model will receive, not Claude Code's saved definitions.
         // On routes whose thinking signatures bind to the tools, a changed definition
-        // makes the earlier signed thinking unusable and moves the session's floor.
+        // makes the signed thinking before it unusable. The runner then moves the
+        // session's signed floor, the newest entry at or before which every request
+        // strips signed thinking.
         let forwarded = match super::gateway::render_tool_definitions(request.body, &definitions)
             .and_then(|body| {
                 serde_json::from_slice::<Value>(&body).map_err(|error| error.to_string())
