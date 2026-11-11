@@ -71,12 +71,14 @@ pub(super) fn enable(db: &SqliteStore) -> Result<(), Error> {
 }
 
 impl Store {
+    #[track_caller]
     pub(crate) fn publish_billing(
         &self,
         billing: &super::super::billing::Billing,
         done: Option<&str>,
         clock: &dyn Fn() -> u64,
     ) -> Result<Option<u64>, Error> {
+        let _timing = super::WriterTiming::new("");
         // Serialize the file writer with the same fenced writer used by sessions.
         // A superseded module cannot replace a newer module's declaration.
         Ok(self.db.with_conn_fenced(|tx| {
@@ -106,7 +108,9 @@ impl Store {
         })?)
     }
 
+    #[track_caller]
     pub fn erase_shim(&self, native: Option<&str>) -> Result<(), Error> {
+        let _timing = super::WriterTiming::new(native.unwrap_or_default());
         if let Some(native) = native {
             self.db.with_conn_fenced(|tx| {
                 tx.execute(

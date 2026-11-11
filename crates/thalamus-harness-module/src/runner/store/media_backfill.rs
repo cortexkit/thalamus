@@ -239,7 +239,9 @@ impl Store {
     /// rows for sessions that ended or are gone are dropped and the pass is recorded
     /// finished, in one transaction; the call that does so returns the counts, for the
     /// one line that reports them. While a live session remains this only reads.
+    #[track_caller]
     pub(crate) fn settle_media_backfill(&self) -> Result<Settled, Error> {
+        let _timing = super::WriterTiming::new("");
         const LIVE: &str = "SELECT session_ref FROM harness_runner_session WHERE json_extract(record,'$.expired_at') IS NULL";
         let (finished, pending): (bool, bool) = self.db.with_read(|c| {
             c.query_row(
