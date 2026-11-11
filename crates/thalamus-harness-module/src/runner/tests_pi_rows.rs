@@ -27,8 +27,8 @@ impl Rig {
         Self::named("pi-rows").await
     }
 
-    /// [`Self::new`], with its own session id, for a test that counts something the
-    /// runner keeps per session across tests running at once.
+    /// [`Self::new`], with its own session id, for a test whose session must not be
+    /// shared with the other tests in this file running at the same time.
     async fn named(session: &str) -> Self {
         // A session admitted by a send, moved onto a Pi head in its own store.
         let template = stand_in::fixture();
