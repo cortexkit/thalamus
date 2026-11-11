@@ -242,8 +242,10 @@ async fn a_changed_rebase_is_saved_but_an_identical_rebase_writes_nothing() {
 }
 
 /// A synthetic large view for repeatable Linux release measurements, without a live
-/// store. Time the neutral notice path, including a suppressed redundant notice; host
-/// transcript mapping and runner-store attribution queries are outside this measurement.
+/// store. Times only this module's notice pass over stored views, including a suppressed
+/// redundant notice. It leaves out the runner's work before the pass: turning the host's
+/// stored messages into compaction entries, and looking up which view each reply was
+/// generated under.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn large_views_notice_pass_cpu() {
