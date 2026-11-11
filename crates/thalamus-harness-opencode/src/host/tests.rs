@@ -2018,7 +2018,7 @@ async fn a_server_whose_vault_accessor_sits_in_the_bridge_folder_is_admitted() {
 }
 
 #[test]
-fn runner_sign_in_outcomes_keep_times_across_resume_without_caching_failures() {
+fn login_outcomes_name_plugins_and_retry_failures_across_starts() {
     let scratch = Scratch(crate::test_scratch_dir("login-outcomes"));
     fs::create_dir_all(scratch.path()).unwrap();
     let state_dir = scratch.path().join("launch");
@@ -2045,7 +2045,7 @@ fn runner_sign_in_outcomes_keep_times_across_resume_without_caching_failures() {
             .map(|provider| Login {
                 provider: provider.into(),
                 method: "vault".into(),
-                plugin: None,
+                plugin: Some(format!("{provider}-auth")),
             })
             .collect(),
     };
@@ -2058,12 +2058,8 @@ fn runner_sign_in_outcomes_keep_times_across_resume_without_caching_failures() {
     assert!(!outcomes[2].signed_in);
     assert_eq!(outcomes[2].reason, Some("login_exited"));
     assert_eq!(outcomes[2].exit_status, Some(7));
-    assert!(outcomes.iter().all(|outcome| outcome.checked_at > 0));
-    let times: serde_json::Value =
-        serde_json::from_slice(&fs::read(state_dir.join(LOGIN_TIMES)).unwrap()).unwrap();
-    assert_eq!(times["a/vault"], outcomes[0].checked_at);
-    assert!(times.get("bad/vault").is_none());
-    let first = outcomes[0].checked_at;
+    assert_eq!(outcomes[2].plugin.as_deref(), Some("bad-auth"));
+    assert!(!state_dir.join("logins-done.times.json").exists());
     let mut resumed = Vec::new();
     assert_eq!(
         login(&executable, &state_dir, &config, &mut resumed)
@@ -2072,27 +2068,27 @@ fn runner_sign_in_outcomes_keep_times_across_resume_without_caching_failures() {
         1
     );
     assert_eq!(resumed.len(), 3);
-    assert_eq!(resumed[0].checked_at, first);
+    assert!(resumed[0].signed_in);
+    assert_eq!(
+        resumed[0].exit_status, None,
+        "cached success did not run again"
+    );
+    assert_eq!(resumed[0].plugin.as_deref(), Some("a-auth"));
     assert!(!resumed[2].signed_in);
-    fs::remove_file(state_dir.join(LOGIN_TIMES)).unwrap();
-    let legacy_time = fs::metadata(state_dir.join(LOGINS_DONE))
-        .unwrap()
-        .modified()
-        .unwrap()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
-    let mut legacy = Vec::new();
-    login(&executable, &state_dir, &config, &mut legacy).unwrap();
-    assert_eq!(legacy[0].checked_at, legacy_time);
-    assert_eq!(legacy[1].checked_at, legacy_time);
     let done: serde_json::Value =
         serde_json::from_slice(&fs::read(state_dir.join(LOGINS_DONE)).unwrap()).unwrap();
     assert_eq!(done, serde_json::json!([["a", "vault"], ["b", "vault"]]));
+    fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
+    let mut recovered = Vec::new();
+    assert!(login(&executable, &state_dir, &config, &mut recovered)
+        .unwrap()
+        .is_empty());
+    assert_eq!(recovered.len(), 3);
+    assert!(recovered.iter().all(|outcome| outcome.signed_in));
 }
 
 #[test]
-fn runner_sign_in_sidecar_failures_do_not_block_the_login_pass() {
+fn login_leaves_retired_timestamp_sidecars_untouched() {
     let scratch = Scratch(crate::test_scratch_dir("login-times-failures"));
     fs::create_dir_all(scratch.path()).unwrap();
     let executable = scratch.path().join("opencode");
@@ -2102,19 +2098,12 @@ fn runner_sign_in_sidecar_failures_do_not_block_the_login_pass() {
         let state_dir = scratch.path().join(scenario);
         fs::create_dir_all(&state_dir).unwrap();
         fs::write(state_dir.join(LOGINS_DONE), br#"[["cached","vault"]]"#).unwrap();
-        let legacy_time = fs::metadata(state_dir.join(LOGINS_DONE))
-            .unwrap()
-            .modified()
-            .unwrap()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
+        let times_file = state_dir.join("logins-done.times.json");
+        let staged = state_dir.join("logins-done.times.json.new");
         match scenario {
-            "corrupt" => fs::write(state_dir.join(LOGIN_TIMES), b"not json").unwrap(),
-            "unreadable" => fs::create_dir(state_dir.join(LOGIN_TIMES)).unwrap(),
-            // Directories force read/rename or staging-create failures without relying
-            // on the test process running with particular file permissions.
-            "staging" => fs::create_dir(state_dir.join(format!("{LOGIN_TIMES}.new"))).unwrap(),
+            "corrupt" => fs::write(&times_file, b"not json").unwrap(),
+            "unreadable" => fs::create_dir(&times_file).unwrap(),
+            "staging" => fs::create_dir(&staged).unwrap(),
             _ => unreachable!(),
         }
         let config = HostConfig {
@@ -2141,13 +2130,19 @@ fn runner_sign_in_sidecar_failures_do_not_block_the_login_pass() {
             });
         assert!(failed.is_empty(), "{scenario}: {failed:?}");
         assert_eq!(outcomes.len(), 2, "{scenario}");
-        assert_eq!(outcomes[0].checked_at, legacy_time, "{scenario}");
         assert!(
-            outcomes
-                .iter()
-                .all(|outcome| outcome.signed_in && outcome.checked_at > 0),
+            outcomes.iter().all(|outcome| outcome.signed_in),
             "{scenario}"
         );
+        match scenario {
+            "corrupt" => assert_eq!(fs::read(&times_file).unwrap(), b"not json"),
+            "unreadable" => assert!(times_file.is_dir()),
+            "staging" => {
+                assert!(staged.is_dir());
+                assert!(!times_file.exists());
+            }
+            _ => unreachable!(),
+        }
         let done: serde_json::Value =
             serde_json::from_slice(&fs::read(state_dir.join(LOGINS_DONE)).unwrap()).unwrap();
         assert_eq!(

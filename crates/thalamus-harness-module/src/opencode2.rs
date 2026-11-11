@@ -85,7 +85,7 @@ pub struct Hosts {
     /// Unattended logins run before the server first starts, such as an auth plugin's
     /// vault method.
     #[serde(default)]
-    #[serde(deserialize_with = "crate::connectors::deserialize_logins")]
+    #[serde(deserialize_with = "deserialize_logins")]
     pub logins: Vec<thalamus_harness_opencode::host::Login>,
     /// The providers whose auth plugin, as loaded here, reads a session's cache policy
     /// through the routing handle's `cache()` (llm-runner `cache_policy`). The module
@@ -95,6 +95,22 @@ pub struct Hosts {
     /// callers their request reaches a plugin that acts on it.
     #[serde(default)]
     pub cache_policy: Vec<String>,
+}
+
+fn deserialize_logins<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<launcher::Login>, D::Error> {
+    let logins = Vec::<launcher::Login>::deserialize(deserializer)?;
+    for login in &logins {
+        if login
+            .plugin
+            .as_deref()
+            .is_some_and(|id| crate::vault_relay::share::Plugin::from_id(id).is_none())
+        {
+            return Err(serde::de::Error::custom("unknown relay plugin in login"));
+        }
+    }
+    Ok(logins)
 }
 
 fn empty_object() -> Value {
@@ -549,6 +565,10 @@ pub struct Opencode2Host {
     /// The driver that brings each session's finished messages into the runner.
     driver: OnceLock<std::sync::Weak<driver::Driver>>,
     server: tokio::sync::Mutex<Option<Server>>,
+    /// Immutable outcomes from the most recent server start that passed readiness,
+    /// shared with its handle. Kept after the server stops until another start replaces
+    /// them; health reads never start a server.
+    login_outcomes: Mutex<Arc<[launcher::LoginOutcome]>>,
     /// Whether a server is wanted: set when an operation first asks for one, cleared when
     /// the module shuts it down. Changed only under `server`'s lock. The watcher keeps a
     /// wanted server up ([`watch`]).
@@ -886,13 +906,24 @@ fn start_failure(error: &launcher::HostError, executable: &std::path::Path) -> &
 }
 
 impl Opencode2Host {
-    /// Read only the current server's completed logins; never start a server for a read.
-    pub(crate) async fn runner_sign_ins(&self) -> Vec<crate::connectors::SignIn> {
-        let server = self.server.lock().await;
-        let Some(server) = server.as_ref() else {
-            return Vec::new();
-        };
-        crate::connectors::sign_ins(&self.config.hosts, server.handle.login_outcomes())
+    pub(crate) fn sign_in_health_reason(&self) -> Option<String> {
+        let outcomes = self
+            .login_outcomes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let failures: Vec<_> = outcomes
+            .iter()
+            .filter(|outcome| !outcome.signed_in)
+            .map(|outcome| {
+                format!(
+                    "auth plugin {} failed to sign in ({}, {}) on the OpenCode 2 server",
+                    outcome.plugin.as_deref().unwrap_or("(unspecified)"),
+                    outcome.provider,
+                    outcome.method
+                )
+            })
+            .collect();
+        (!failures.is_empty()).then(|| failures.join("; "))
     }
     /// The key this host's server is known by in content locators: its state folder,
     /// which stays the same across server and module restarts.
@@ -928,6 +959,7 @@ impl Opencode2Host {
             without_vault_accessor: std::sync::atomic::AtomicBool::new(false),
             driver: OnceLock::new(),
             server: tokio::sync::Mutex::new(None),
+            login_outcomes: Mutex::new(Arc::from([])),
             wanted: std::sync::atomic::AtomicBool::new(false),
             shut_down: std::sync::atomic::AtomicBool::new(false),
             watch: Mutex::new(Watch::default()),
@@ -1516,6 +1548,10 @@ impl Opencode2Host {
         );
         write_attach(&self.attach_file, &endpoint, &self.config.executable);
         publish_endpoint(&self.server_key(), Some(endpoint));
+        *self
+            .login_outcomes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = handle.login_outcomes();
         *server = Some(Server {
             handle,
             client: client.clone(),
@@ -1536,6 +1572,13 @@ impl Opencode2Host {
     /// Start the server now if it isn't running, answering why when it can't start.
     pub async fn start_server(&self) -> Result<(), Value> {
         self.client().await.map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn restart_server(&self) -> Result<(), Value> {
+        let mut server = self.server.lock().await;
+        self.stop_server(&mut server).await;
+        self.launch(&mut server).await.map(|_| ())
     }
 
     pub(crate) async fn copy_scenario(
@@ -2490,6 +2533,95 @@ impl Host for Opencode2Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_sign_ins_degrade_health_until_an_all_good_start() {
+        let root = crate::tests::scratch::scratch("sign-in-health");
+        let (_, ledger) = crate::tests::open(&root.join("store.db"));
+        let host = Arc::new(Opencode2Host::new(
+            ledger,
+            Config {
+                executable: root.join("opencode"),
+                plugin: root.join("plugin"),
+                providers: json!({}),
+                hosts: Hosts::default(),
+            },
+            &root,
+        ));
+        let health = crate::health::Health::default();
+        health.storage(None);
+        health.connected(true);
+        health.opencode2(&host);
+        assert_eq!(health.report().0, subc_protocol::session::HealthStatus::Ok);
+        let outcome = |plugin: Option<&str>, provider: &str, method: &str, signed_in| {
+            launcher::LoginOutcome {
+                plugin: plugin.map(str::to_owned),
+                provider: provider.into(),
+                method: method.into(),
+                signed_in,
+                reason: (!signed_in).then_some("login_exited"),
+                exit_status: Some(if signed_in { 0 } else { 7 }),
+            }
+        };
+        *host.login_outcomes.lock().unwrap() = Arc::from([
+            outcome(
+                Some("antigravity-auth"),
+                "google",
+                "antigravity-vault",
+                false,
+            ),
+            outcome(Some("openai-auth"), "openai", "vault", false),
+            outcome(Some("anthropic-auth"), "anthropic", "vault", true),
+            outcome(None, "custom", "headless", false),
+        ]);
+        let (status, reason, metrics) = health.report();
+        assert_eq!(status, subc_protocol::session::HealthStatus::Degraded);
+        let expected = "auth plugin antigravity-auth failed to sign in (google, antigravity-vault) on the OpenCode 2 server; auth plugin openai-auth failed to sign in (openai, vault) on the OpenCode 2 server; auth plugin (unspecified) failed to sign in (custom, headless) on the OpenCode 2 server";
+        assert_eq!(reason.as_deref(), Some(expected));
+        assert_eq!(
+            metrics["components"]["opencode_sign_in"],
+            json!({"ready":false,"reason":expected})
+        );
+        health.host(Some("server restarting".into()));
+        assert_eq!(health.report().1.as_deref(), Some("server restarting"));
+        assert_eq!(
+            health.report().2["components"]["opencode_sign_in"]["reason"],
+            expected
+        );
+        health.host(None);
+        *host.login_outcomes.lock().unwrap() = Arc::from([
+            outcome(
+                Some("antigravity-auth"),
+                "google",
+                "antigravity-vault",
+                true,
+            ),
+            outcome(Some("openai-auth"), "openai", "vault", true),
+        ]);
+        let (status, reason, metrics) = health.report();
+        assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
+        assert_eq!(reason, None);
+        assert_eq!(
+            metrics["components"]["opencode_sign_in"],
+            json!({"ready":true,"reason":null})
+        );
+        assert!(!host.state_dir.exists(), "health must not start a server");
+    }
+
+    #[test]
+    fn login_config_keeps_validated_optional_plugin_names() {
+        let hosts: Hosts = serde_json::from_value(json!({"logins":[
+            {"provider":"google","method":"vault","plugin":"antigravity-auth"},
+            {"provider":"custom","method":"headless"}
+        ]}))
+        .unwrap();
+        assert_eq!(hosts.logins[0].plugin.as_deref(), Some("antigravity-auth"));
+        assert_eq!(hosts.logins[1].plugin, None);
+        assert!(serde_json::from_value::<Hosts>(
+            json!({"logins":[{"provider":"a","method":"vault","plugin":"unknown"}]})
+        )
+        .is_err());
+    }
 
     fn row(id: &str, text: &str) -> Value {
         json!({"id": id, "type": "user", "text": text})

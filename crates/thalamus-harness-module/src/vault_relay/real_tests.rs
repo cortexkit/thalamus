@@ -373,7 +373,8 @@ fn relayed_host(
 /// the auth plugins without the Thalamus plugin, which needs the module's link. With the
 /// relay on they load the vault accessor plugin first, so a login method that reaches the
 /// vault lists its share through the relay, succeeds, and is recorded in the server's
-/// folder as done.
+/// folder as done. A missing method degrades module health until a later start can
+/// sign in with that method too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN"]
 async fn real_opencode2_a_login_reaches_the_vault_through_the_accessor_plugin() {
@@ -409,34 +410,54 @@ async fn real_opencode2_a_login_reaches_the_vault_through_the_accessor_plugin() 
         },
     );
     let host = Arc::new(host);
-    assert!(host.runner_sign_ins().await.is_empty());
+    let health = crate::health::Health::default();
+    health.storage(None);
+    health.connected(true);
+    health.opencode2(&host);
+    assert_eq!(health.report().0, subc_protocol::session::HealthStatus::Ok);
     host.start_server()
         .await
         .unwrap_or_else(|error| panic!("the OpenCode 2 server did not start: {error}"));
-    let service = crate::connectors::Service {
-        host: Some(host.clone()),
-        vault: vault.clone(),
-    };
-    let peer = subc_protocol::peer::RouteBindPeer::default();
-    let reply = crate::connectors::serve(
-        Some(&service),
-        crate::connectors::Caller {
-            principal: Some(&subc_protocol::Principal::Direct),
-            scoped: false,
-            identity: None,
-            peer: &peer,
-        },
-        br#"{"method":"connectors.runner_sign_in"}"#,
-    )
-    .await
-    .unwrap();
-    assert_eq!(reply[0]["account"], "oauth:anthropic");
-    assert_eq!(reply[0]["plugin"], "anthropic-auth");
-    assert_eq!(reply[0]["signedIn"], false);
-    assert_eq!(reply[0]["reason"], "login_exited");
-    assert!(reply[0]["checkedAt"].as_u64().unwrap() > 0);
+    let (status, reason, metrics) = health.report();
+    assert_eq!(status, subc_protocol::session::HealthStatus::Degraded);
+    let expected = "auth plugin anthropic-auth failed to sign in (vault-probe, missing-method) on the OpenCode 2 server";
+    assert_eq!(reason.as_deref(), Some(expected));
+    assert_eq!(
+        metrics["components"]["opencode_sign_in"]["reason"],
+        expected
+    );
     let done = std::fs::read(root.join("opencode2-server/logins-done.json"));
     let seen = std::fs::read(&report_path);
+    // The previously missing method is now available. The first method is already
+    // recorded as done, so this start runs only the failed method again.
+    std::fs::write(
+        root.join("stand-in-auth/index.mjs"),
+        LOGIN_STAND_IN.replace(
+            "const METHOD = \"vault-probe-vault\";",
+            "const METHOD = \"missing-method\";",
+        ),
+    )
+    .unwrap();
+    host.restart_server().await.unwrap();
+    let (status, reason, metrics) = health.report();
+    assert_eq!(
+        status,
+        subc_protocol::session::HealthStatus::Ok,
+        "{reason:?}"
+    );
+    assert_eq!(reason, None);
+    assert_eq!(metrics["components"]["opencode_sign_in"]["ready"], true);
+    let resumed_done: Value = serde_json::from_slice(
+        &std::fs::read(root.join("opencode2-server/logins-done.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        resumed_done,
+        json!([
+            ["vault-probe", "vault-probe-vault"],
+            ["vault-probe", "missing-method"]
+        ])
+    );
     host.shutdown().await;
     drop(relay);
     let seen: Value = serde_json::from_slice(&seen.expect("the login method never ran")).unwrap();
