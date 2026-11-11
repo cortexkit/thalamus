@@ -52,6 +52,7 @@ fn step_hints(
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_a_two_step_turn_publishes_a_step_hint_per_step() {
     let rig = Rig::start("real-claude-code-step-hints").await;
+    rig.runner.set_step_message_id(true);
     let routed = rig.route_through_gateway().await;
     let publisher = crate::session_events::Publisher::open(
         rig.store.clone(),
@@ -141,6 +142,13 @@ async fn real_claude_code_a_two_step_turn_publishes_a_step_hint_per_step() {
         )
         .await;
     let stored = entries(&body);
+    for hint in &hints {
+        let reply = stored
+            .iter()
+            .find(|entry| entry["mid"] == hint.step_id)
+            .unwrap();
+        assert_eq!(hint.message_id.as_deref(), reply["mid"].as_str());
+    }
     let sent = received(&routed);
     let answer = stored
         .iter()
