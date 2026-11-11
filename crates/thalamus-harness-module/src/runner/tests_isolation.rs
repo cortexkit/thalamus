@@ -385,3 +385,24 @@ async fn shutdown_sealing_still_waits_for_busy_session_locks() {
         .unwrap();
     assert_eq!(run.reason.as_deref(), Some("runner_shutdown"));
 }
+
+#[test]
+fn window_landings_uses_both_send_index_terms() {
+    let rig = stand_in::fixture();
+    let plan: Vec<String> = rig
+        .store
+        .with_read(|conn| {
+            conn.prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                store::records::WINDOW_LANDINGS
+            ))?
+            .query_map(["session", "lineage"], |row| row.get(3))?
+            .collect()
+        })
+        .unwrap();
+    assert!(
+        plan.iter().any(|detail| detail
+            .contains("USING INDEX harness_runner_landing_mid (session_ref=? AND <expr>=?)")),
+        "{plan:#?}"
+    );
+}

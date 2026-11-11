@@ -11,6 +11,10 @@ use serde_json::{json, Value};
 /// events kept, say).
 const STEP_START_SCAN: i64 = 10_000;
 
+// Remove the entry column's text affinity so SQLite can use both columns of the
+// send expression index rather than scanning every landing in the session.
+pub(crate) const WINDOW_LANDINGS: &str = "SELECT s.record FROM harness_runner_entry e CROSS JOIN harness_runner_send s INDEXED BY harness_runner_landing_mid WHERE e.session_ref=?1 AND e.lineage=?2 AND e.origin='host' AND s.session_ref=e.session_ref AND json_extract(s.record,'$.ordered.tool_result.mid')=+e.mid AND json_extract(s.record,'$.ordered.tool_result') IS NOT NULL ORDER BY s.seq";
+
 type CallArgsRow = (
     String,
     u64,
@@ -925,7 +929,7 @@ impl Tx<'_> {
         &self,
         lineage: &str,
     ) -> rusqlite::Result<Vec<crate::runner::SendRecord>> {
-        let mut query=self.tx.prepare("SELECT s.record FROM harness_runner_entry e CROSS JOIN harness_runner_send s INDEXED BY harness_runner_landing_mid WHERE e.session_ref=?1 AND e.lineage=?2 AND e.origin='host' AND s.session_ref=e.session_ref AND json_extract(s.record,'$.ordered.tool_result.mid')=e.mid AND json_extract(s.record,'$.ordered.tool_result') IS NOT NULL ORDER BY s.seq")?;
+        let mut query = self.tx.prepare(WINDOW_LANDINGS)?;
         let records = query
             .query_map(params![self.session_ref, lineage], |row| {
                 row.get::<_, String>(0)
