@@ -701,6 +701,67 @@ async fn an_unfit_prefix_rewrite_that_finds_the_session_changed_is_refused_busy(
     assert!(stored.is_none(), "the rewrite stored the new reply");
 }
 
+/// The messages the host lists after undo omit runner-owned entries. A row before the cut
+/// is still part of the stored line, and a runner-owned row after it is removed too.
+#[tokio::test]
+async fn an_undo_keeps_runner_written_entries_before_the_cut_in_place() {
+    struct Witness;
+    #[async_trait::async_trait]
+    impl super::super::lineage::UndoWitness for Witness {
+        async fn holds(&self, mid: &str) -> Result<bool, String> {
+            Ok(matches!(mid, "u1" | "u2"))
+        }
+        async fn listed_older(&self) -> Result<(Vec<String>, bool), String> {
+            Ok((vec!["u1".into()], true))
+        }
+    }
+    let rig = Rig::named("undo-runner-entry").await;
+    let mut kept_runner = row("runner-kept", "user", 2, None);
+    kept_runner[super::super::request_rides::RUNNER_ENTRY_KEY] = json!(true);
+    let mut removed_runner = row("runner-removed", "user", 4, None);
+    removed_runner[super::super::request_rides::RUNNER_ENTRY_KEY] = json!(true);
+    rig.send(&[
+        row("u1", "user", 1, None),
+        kept_runner,
+        row("u2", "user", 3, None),
+        removed_runner,
+        row("a2", "assistant", 5, Some("stop")),
+    ])
+    .await;
+    let before = rig.runner.session(&rig.reference).unwrap().unwrap();
+    let runner_entry = rig.entry("runner-kept");
+    assert_eq!(runner_entry.ordinal, 2);
+    assert_eq!(runner_entry.origin, "runner");
+    let undone = rig
+        .runner
+        .undo_in_place(&rig.reference, Some("u2"), &Witness)
+        .await
+        .unwrap();
+    assert_eq!(undone, super::super::lineage::Undo::Cut);
+    let after = rig.runner.session(&rig.reference).unwrap().unwrap();
+    assert_eq!(after.lineage, before.lineage);
+    assert_eq!(after.history_version, before.history_version + 1);
+    assert_eq!(rig.entry("runner-kept"), runner_entry);
+    let line = rig
+        .runner
+        .store
+        .snapshot(&rig.reference, |tx| tx.full_entry_index(&after.lineage))
+        .unwrap();
+    assert_eq!(
+        line.entries
+            .iter()
+            .map(|entry| entry.mid.as_str())
+            .collect::<Vec<_>>(),
+        ["u1", "runner-kept", "u2"]
+    );
+    let page = rig
+        .call("session.read", json!({"from_ordinal":1, "limit":10}))
+        .await
+        .unwrap();
+    assert_eq!(page["messages"].as_array().unwrap().len(), 3, "{page}");
+    assert_eq!(page["messages"][1]["mid"], "runner-kept");
+}
+
 /// A renamed reply can be restored without its user turn. Its run comes from the removed
 /// envelope, not the newest kept entry, and its usage mark follows the earlier id.
 #[tokio::test]

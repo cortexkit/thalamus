@@ -244,9 +244,7 @@ impl Tx<'_> {
 
     /// Why `lineage` can't keep only its entries before `keep_end` in place, if it can't:
     /// a compaction cut whose first kept entry, or whose head, would be removed (its
-    /// pruned prefix can't be rebuilt in place), or an entry the runner wrote itself
-    /// before the cut, which only a copy of the survivors treats the way the runner always
-    /// has.
+    /// pruned prefix can't be rebuilt in place).
     pub(crate) fn line_cut_unfit(
         &self,
         lineage: &str,
@@ -267,13 +265,9 @@ impl Tx<'_> {
                 return Ok(Some("compaction_head_removed"));
             }
         }
-        let runner_written = self.cut_query(
-            "SELECT 1 FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2
-             AND origin='runner' AND ordinal<?3 LIMIT 1",
-            params![self.session_ref, lineage, keep_end],
-            |_| Ok(()),
-        )?;
-        Ok((!runner_written.is_empty()).then_some("runner_written_entries"))
+        // Origin does not constrain the cut: runner-written rows before it stay at
+        // their ordinals, and rows from it on are removed by the same ordinal keys.
+        Ok(None)
     }
 
     /// Cut the session's current line back to `cut.keep_end`, if the line is still as
