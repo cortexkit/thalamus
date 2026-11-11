@@ -119,11 +119,18 @@ impl Runner {
                     .and_then(|run| run.model))
             })
             .map_err(|error| unavailable(format!("the session's runs are unreadable: {error}")))?;
-        // The floor the session's views are checked under and Setup names; a step reads it
-        // again with its catch-up ([`Runner::render_floor`]).
-        let signed_floor = self
+        // The floor the session's views are checked under, and the one Setup names, which
+        // is that floor only while the history holds its entry
+        // ([`super::signed_floor::reported`]); a step reads both again with its catch-up
+        // ([`Runner::render_floor`]).
+        let lineage = session.lineage.clone();
+        let (signed_floor, reported_floor) = self
             .store
-            .read(&reference, |tx| tx.signed_floor())
+            .read(&reference, |tx| {
+                let floor = tx.signed_floor()?;
+                let reported = super::signed_floor::reported(tx, &lineage, floor.clone())?;
+                Ok((floor, reported))
+            })
             .map_err(|error| {
                 unavailable(format!("the session's signed floor is unreadable: {error}"))
             })?;
@@ -165,6 +172,7 @@ impl Runner {
             detects_cache_expiry,
             child_harness: child_harness(&session.harness).map(str::to_owned),
             signed_floor,
+            reported_floor,
         }))
     }
 
@@ -1240,6 +1248,8 @@ impl Runner {
         // A run's first request offered a change that moves the floor renders under the
         // floor that change records once the host confirms it.
         facts.signed_floor = self.render_floor(session_ref, &session, offered)?;
+        facts.reported_floor =
+            self.reported_floor(session_ref, &session, facts.signed_floor.clone())?;
         let refuse = |runner: &Runner, refusal: Refusal| {
             runner.refuse_step(session_ref, super::steps::COMPACTION_UNAVAILABLE);
             refusal

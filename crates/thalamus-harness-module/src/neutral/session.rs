@@ -108,9 +108,18 @@ pub struct Facts {
     pub child_harness: Option<String>,
     /// The session's signed floor its requests render under
     /// ([`crate::runner::signed_floor`]): every plan leaves out the signed parts at or
-    /// before it on a route that binds them, and Setup and conditions name it to a
-    /// provider that declared `compaction-signed-floor/v1`.
+    /// before it on a route that binds them, and every view is checked under it. It
+    /// applies whether or not the history holds its entry: a floor whose entry is off the
+    /// history covers nothing, and it applies again the moment that entry is back.
     pub signed_floor: Option<crate::runner::signed_floor::Floor>,
+    /// The signed floor Setup and conditions name to a provider that declared
+    /// `compaction-signed-floor/v1`: [`Self::signed_floor`] while the session's history
+    /// line holds its entry, none while it doesn't (compaction contract W3.5,
+    /// [`crate::runner::signed_floor::reported`]). The two differ on purpose and must not
+    /// be merged: the provider takes what it is told literally, so it must never be told of
+    /// a floor through an entry the history lacks, while rendering keeps the floor so it
+    /// applies again, with no write, when the entry returns.
+    pub reported_floor: Option<crate::runner::signed_floor::Floor>,
 }
 
 /// The token counts of a request's system text and tool definitions.
@@ -176,7 +185,7 @@ impl Facts {
             self.output_reserve,
             self.rules(),
         );
-        if let Some(floor) = &self.signed_floor {
+        if let Some(floor) = &self.reported_floor {
             conditions = conditions.with_signed_floor(floor.contract(), floor_declared);
         }
         let own = moved
@@ -247,7 +256,7 @@ impl Facts {
             detects_cache_expiry: self.detects_cache_expiry,
             child_harness: self.child_harness.as_deref(),
             signed_floor: self
-                .signed_floor
+                .reported_floor
                 .as_ref()
                 .filter(|_| floor_declared)
                 .map(crate::runner::signed_floor::Floor::contract),

@@ -12,6 +12,7 @@
 use cortexkit_role_compaction::notice::{
     Conditions, Event, NoticeAnswer, NoticeRequest, ENTRIES_BUDGET_BYTES,
 };
+use cortexkit_role_compaction::part::{PartBody, ToolStatus};
 use cortexkit_role_compaction::read::{Cursor, Entry};
 use cortexkit_role_compaction::view::AppliedView;
 use serde::{Deserialize, Serialize};
@@ -57,7 +58,34 @@ pub struct Outbox {
     sent_context: Option<NoticeContext>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sending_context: Option<NoticeContext>,
+    /// The entries the provider last received with a tool call that could still change
+    /// (one not yet completed, failed or denied), each as it was sent, oldest first, at
+    /// most [`RUNNING_KEPT`]. Such an entry changes when its call finishes, which can
+    /// happen after newer entries were sent; the next notice resends from the oldest one
+    /// whose digest no longer matches, so the provider doesn't keep a finished call as
+    /// running.
+    ///
+    /// It is stored with the rest of the outbox only because the outbox is loaded again
+    /// for every notice attempt, so the set must outlive one attempt within a run.
+    /// Losing it is harmless: a build without these fields, rolled back to or forward
+    /// from, drops them when it rewrites the outbox, but that is a restart, a restart
+    /// sets the session up with its provider again, and at Setup the provider reads again
+    /// every entry after the cut of the view it applied (all of them without a view). Empty,
+    /// it isn't written, so an outbox with no running call stores exactly what it did
+    /// before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sent_running: Vec<Cursor>,
+    /// The running entries the provider holds once it has the notice in flight: they
+    /// become [`Self::sent_running`] when the provider answers that notice `received`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sending_running: Vec<Cursor>,
 }
+
+/// The most entries with a call that could still change the outbox keeps
+/// ([`Outbox::sent_running`]): the oldest ones. A session rarely holds more than a few.
+/// A change to one past the bound reaches the provider when it next reads its entries
+/// again: at its next Setup, or when that entry is the newest it was sent.
+pub const RUNNING_KEPT: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct NoticeContext {
@@ -87,6 +115,10 @@ impl Outbox {
         // An older in-flight notice cannot acknowledge the newly set-up state.
         self.sending_newest = None;
         self.sending_context = None;
+        // The provider reads its entries again, so what it held running is unknown until
+        // the next notice resends them.
+        self.sent_running.clear();
+        self.sending_running.clear();
         self.wrote();
     }
 
@@ -156,6 +188,15 @@ impl Outbox {
             }
             (None, None) => 0,
         };
+        // An older entry sent with a call that could still change, which changed since:
+        // its call finished, or its host closed it without a result.
+        let changed_running = self
+            .sent_running
+            .iter()
+            .filter(|sent| at(entries, sent).is_some_and(|entry| entry.digest != sent.digest))
+            .map(|sent| sent.ordinal)
+            .min();
+        let resend_from = changed_running.map_or(resend_from, |from| from.min(resend_from));
         // A write signal can race a notice or repeat a host batch. Once the provider
         // received this state, another signal alone is not a transcript change.
         // Explicit edits and events still go out, even if the newest cursor is stable.
@@ -203,6 +244,7 @@ impl Outbox {
         self.dirty = false;
         self.sending_newest = newest.clone();
         self.sending_context = Some(context);
+        self.sending_running = self.running_after(entries, resend_from);
         let mut notice = NoticeRequest::new(self.seq, conditions)
             .with_events(events)
             .with_entries(carried);
@@ -228,10 +270,12 @@ impl Outbox {
         let sending_newest = self.sending_newest.take();
         let sending_changed_from = self.sending_changed_from.take();
         let sending_context = self.sending_context.take();
+        let sending_running = std::mem::take(&mut self.sending_running);
         match answer {
             Some(NoticeAnswer::Received) => {
                 self.sent_newest = sending_newest;
                 self.sent_context = sending_context;
+                self.sent_running = sending_running;
             }
             // A provider that lost the session, a call that failed, or an answer this
             // runner doesn't know: the provider may not have seen this notice, so its
@@ -253,6 +297,48 @@ impl Outbox {
             _ => After::Idle,
         }
     }
+}
+
+impl Outbox {
+    /// The entries with a call that could still change that the provider holds once a
+    /// notice resending `entries` from ordinal `resend_from` on is received: those it held
+    /// before that ordinal, still as it was sent them, and those the notice carries (or,
+    /// past its budget, leaves the provider to read). Oldest first, at most
+    /// [`RUNNING_KEPT`]. Its cost follows the kept set and the entries resent, never the
+    /// entries before `resend_from`.
+    fn running_after(&self, entries: &[Entry], resend_from: u64) -> Vec<Cursor> {
+        let held = self.sent_running.iter().filter(|sent| {
+            sent.ordinal < resend_from
+                && at(entries, sent).is_some_and(|entry| entry.digest == sent.digest)
+        });
+        let first = entries.partition_point(|entry| entry.ordinal < resend_from);
+        let resent = entries[first..]
+            .iter()
+            .filter(|entry| may_change(entry))
+            .map(|entry| Cursor::new(entry.ordinal, entry.mid.clone(), entry.digest.clone()));
+        held.cloned().chain(resent).take(RUNNING_KEPT).collect()
+    }
+}
+
+/// The entry of `entries`, ordered by ordinal, that `sent` names: the same ordinal and
+/// message. `None` when the entries no longer hold it there.
+fn at<'a>(entries: &'a [Entry], sent: &Cursor) -> Option<&'a Entry> {
+    let index = entries
+        .binary_search_by_key(&sent.ordinal, |entry| entry.ordinal)
+        .ok()?;
+    Some(&entries[index]).filter(|entry| entry.mid == sent.mid)
+}
+
+/// Whether `entry` holds a tool call that could still change: one not yet completed,
+/// failed or denied, which a view may not cut either.
+fn may_change(entry: &Entry) -> bool {
+    entry.parts.iter().any(|part| match &part.body {
+        PartBody::Tool(tool) => !matches!(
+            tool.status,
+            ToolStatus::Completed | ToolStatus::Error | ToolStatus::Denied
+        ),
+        _ => false,
+    })
 }
 
 /// Whether `entries`, a notice's compact entries, are over the notice's budget.

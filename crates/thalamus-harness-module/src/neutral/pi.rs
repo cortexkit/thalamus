@@ -11,7 +11,11 @@
 //!
 //! Pi stores a tool's result in its own `toolResult` row after the assistant row that
 //! called it. That row is an entry with no parts: its result is folded into the call's
-//! tool part (contract P3), which stays `running` until the result row is stored.
+//! tool part (contract P3), which stays `running` until the result row is stored. A call
+//! Pi will never answer is closed the way Pi closes it when it sends the history to the
+//! model: once a later assistant row or a row Pi sends as a user message follows the
+//! call before any result for it, Pi sends the model `No result provided` as the call's
+//! error result, and the call's part carries that result ([`results_in_runs`]).
 //! Content blocks come from llm-runner's Pi projection, so a shell run and a branch
 //! summary carry the text Pi sends for them.
 
@@ -52,14 +56,96 @@ pub fn entries<R: std::borrow::Borrow<Value>>(
     Ok(out)
 }
 
-/// The `toolResult` rows of `rows`, by the id of the call each answers: where a call's
-/// tool part takes its result from.
+/// The results of the calls among `rows`, a contiguous stretch of a session's rows on
+/// Pi's active path in order, by the id of the call each answers: where a call's tool
+/// part takes its result from. See [`results_in_runs`].
 pub fn results<R: std::borrow::Borrow<Value>>(rows: &[R]) -> HashMap<&str, &Value> {
-    rows.iter()
-        .map(std::borrow::Borrow::borrow)
-        .filter(|row: &&Value| journal::role(row) == Some("toolResult"))
-        .filter_map(|row| Some((row["message"]["toolCallId"].as_str()?, &row["message"])))
-        .collect()
+    results_in_runs([rows])
+}
+
+/// The result Pi sends the model for a call it closed without one: its own words and an
+/// error, as Pi's `transformMessages` writes it.
+fn no_result() -> &'static Value {
+    static NO_RESULT: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    NO_RESULT.get_or_init(|| {
+        serde_json::json!({
+            "role": "toolResult",
+            "content": [{"type": "text", "text": "No result provided"}],
+            "isError": true,
+        })
+    })
+}
+
+/// The results of the calls among `runs`, each a contiguous stretch of a session's rows
+/// on Pi's active path, the runs in path order with rows possibly left out between them,
+/// by the id of the call each answers.
+///
+/// A call's result is the `toolResult` row Pi stored for it. Pi sends the model a
+/// history in which every call is answered: walking it in order, the calls of an
+/// assistant row wait for their results, and when the next assistant row or the next row
+/// it sends as a user message comes first, each call still waiting is answered with
+/// `No result provided`, as an error. So a call that such a row follows before any result
+/// for it is closed and takes that answer, and a result stored after that point is not
+/// its result: Pi doesn't count it either. An assistant row Pi leaves out of the history
+/// (stopped by an error or an abort) closes the calls before it too, and its own calls
+/// are closed the same way. A system row closes nothing.
+///
+/// Whether a call is closed is decided only within the run holding its row: rows left
+/// out after a run may hold its result or what closes it, so a call still waiting at the
+/// end of its run has no answer here, and a result in a later run isn't taken for it.
+/// A result whose call isn't among the runs (it lies before them) is taken as stored.
+pub fn results_in_runs<'a, R: std::borrow::Borrow<Value> + 'a>(
+    runs: impl IntoIterator<Item = &'a [R]>,
+) -> HashMap<&'a str, &'a Value> {
+    let mut answers: HashMap<&str, &Value> = HashMap::new();
+    // Calls whose run ended while they waited: undecided.
+    let mut undecided: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for run in runs {
+        let mut waiting: Vec<&str> = Vec::new();
+        for row in run.iter().map(std::borrow::Borrow::borrow) {
+            match journal::role(row) {
+                Some("toolResult") => {
+                    let Some(id) = row["message"]["toolCallId"].as_str() else {
+                        continue;
+                    };
+                    let closed = answers
+                        .get(id)
+                        .is_some_and(|answer| std::ptr::eq(*answer, no_result()));
+                    if !closed && !undecided.contains(id) {
+                        answers.insert(id, &row["message"]);
+                    }
+                    waiting.retain(|call| *call != id);
+                }
+                Some("assistant") => {
+                    close(&mut waiting, &mut answers);
+                    waiting = calls(row).collect();
+                }
+                Some("user" | "custom" | "branchSummary" | "bashExecution") => {
+                    close(&mut waiting, &mut answers);
+                }
+                _ => {}
+            }
+        }
+        undecided.extend(waiting);
+    }
+    answers
+}
+
+/// Answer each of `waiting`, calls Pi closed without a result, with [`no_result`].
+fn close<'a>(waiting: &mut Vec<&'a str>, answers: &mut HashMap<&'a str, &'a Value>) {
+    for call in waiting.drain(..) {
+        answers.insert(call, no_result());
+    }
+}
+
+/// The ids of the calls assistant row `row` makes.
+fn calls(row: &Value) -> impl Iterator<Item = &str> {
+    row["message"]["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "toolCall")
+        .filter_map(|block| block["id"].as_str())
 }
 
 /// Map `row`, the row at `index` of the rows being mapped, to the entry that takes
@@ -212,8 +298,9 @@ fn part(
     Some(Part::new(id, body).with_seal(seal))
 }
 
-/// A tool call with its result, from the `toolResult` row Pi stored for it, when there
-/// is one yet. Pi sends the result's text blocks and images; the text blocks are joined
+/// A tool call with its result, from the `toolResult` row Pi stored for it or the
+/// answer Pi gives a call it closed without one ([`results_in_runs`]), when there is one
+/// yet. Pi sends the result's text blocks and images; the text blocks are joined
 /// into the output with a newline between them.
 fn tool(call: &Value, result: Option<&Value>, known: &Known) -> ToolPart {
     let call_id = call["id"].as_str().unwrap_or_default().to_owned();

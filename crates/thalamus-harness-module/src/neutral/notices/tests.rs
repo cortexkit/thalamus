@@ -1,5 +1,8 @@
-use cortexkit_role_compaction::notice::{Conditions, Event, NoticeAnswer, ENTRIES_BUDGET_BYTES};
-use cortexkit_role_compaction::read::{Entry, SpeaksFor};
+use cortexkit_role_compaction::notice::{
+    Conditions, Event, NoticeAnswer, NoticeRequest, ENTRIES_BUDGET_BYTES,
+};
+use cortexkit_role_compaction::part::{PartBody, ToolStatus};
+use cortexkit_role_compaction::read::{Cursor, Entry, SpeaksFor};
 use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
 use cortexkit_role_compaction::setup::ModelRef;
 use cortexkit_role_compaction::tokens::SurfaceTokens;
@@ -500,4 +503,263 @@ fn a_notice_names_the_agent_a_message_speaks_for_only_to_a_provider_that_declare
         serde_json::to_vec(&undeclared).unwrap(),
         serde_json::to_vec(&notice(&plain, false)).unwrap()
     );
+}
+
+/// A Pi journal row with id `id` holding `message`.
+fn pi_row(id: &str, message: serde_json::Value) -> serde_json::Value {
+    json!({"type": "message", "id": id, "parentId": null,
+        "timestamp": "2026-11-05T10:00:00.000Z", "message": message})
+}
+
+/// A Pi step calling `bash` twice, `call_1` and `call_2`, after a prompt.
+fn two_calls() -> Vec<serde_json::Value> {
+    vec![
+        pi_row(
+            "u1",
+            json!({"role": "user", "content": [{"type": "text", "text": "go"}]}),
+        ),
+        pi_row(
+            "a2",
+            json!({"role": "assistant", "stopReason": "toolUse", "content": [
+                {"type": "toolCall", "id": "call_1", "name": "bash", "arguments": {"command": "ls"}},
+                {"type": "toolCall", "id": "call_2", "name": "bash", "arguments": {"command": "pwd"}}]}),
+        ),
+    ]
+}
+
+fn pi_result(id: &str, call: &str) -> serde_json::Value {
+    pi_row(
+        id,
+        json!({"role": "toolResult", "toolCallId": call, "toolName": "bash", "isError": false,
+            "content": [{"type": "text", "text": format!("output of {call}")}]}),
+    )
+}
+
+fn pi_entries(rows: &[serde_json::Value]) -> Vec<Entry> {
+    let mut entries = crate::neutral::pi::entries(rows, 1, &Known::default()).unwrap();
+    number(0, &mut entries);
+    entries
+}
+
+/// The statuses and output sizes of the tool parts of the entry `mid` in `notice`.
+fn calls_in(
+    notice: &cortexkit_role_compaction::notice::NoticeRequest,
+    mid: &str,
+) -> Vec<(ToolStatus, Option<u64>)> {
+    notice
+        .entries
+        .iter()
+        .find(|entry| entry.mid == mid)
+        .unwrap_or_else(|| panic!("{mid} isn't carried: {:?}", ordinals(notice)))
+        .parts
+        .iter()
+        .filter_map(|part| match &part.body {
+            PartBody::Tool(tool) => Some((tool.status.clone(), tool.output_bytes)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A notice sent and received for `rows`, a Pi session's rows.
+fn received(outbox: &mut Outbox, rows: &[serde_json::Value]) -> NoticeRequest {
+    outbox.wrote();
+    let notice = outbox
+        .next(&pi_entries(rows), None, conditions(), None, false)
+        .expect("a notice goes out");
+    outbox.answered(Some(NoticeAnswer::Received));
+    notice
+}
+
+/// A step's second call finishes after its first one's result was sent, so after newer
+/// entries: the step is sent again with both calls finished, though it is no longer the
+/// newest entry the provider was sent.
+#[test]
+fn a_step_is_sent_again_when_its_second_call_finishes_after_the_first() {
+    let mut rows = two_calls();
+    let mut outbox = Outbox::default();
+    received(&mut outbox, &rows);
+    rows.push(pi_result("r3", "call_1"));
+    let first = received(&mut outbox, &rows);
+    assert_eq!(
+        calls_in(&first, "a2"),
+        [
+            (ToolStatus::Completed, Some(16)),
+            (ToolStatus::Running, None)
+        ]
+    );
+    rows.push(pi_result("r4", "call_2"));
+    let second = received(&mut outbox, &rows);
+    assert_eq!(ordinals(&second), [2, 3, 4], "the step and what follows it");
+    assert_eq!(
+        calls_in(&second, "a2"),
+        [
+            (ToolStatus::Completed, Some(16)),
+            (ToolStatus::Completed, Some(16))
+        ]
+    );
+    assert!(outbox.sent_running.is_empty(), "{:?}", outbox.sent_running);
+}
+
+/// A step's second call that Pi closes without a result, a prompt following its first
+/// call's result: the step is sent again with that call the error Pi sends the model.
+#[test]
+fn a_step_is_sent_again_when_its_second_call_is_closed_without_a_result() {
+    let mut rows = two_calls();
+    let mut outbox = Outbox::default();
+    received(&mut outbox, &rows);
+    rows.push(pi_result("r3", "call_1"));
+    received(&mut outbox, &rows);
+    rows.push(pi_row(
+        "u4",
+        json!({"role": "user", "content": [{"type": "text", "text": "never mind"}]}),
+    ));
+    let notice = received(&mut outbox, &rows);
+    assert_eq!(ordinals(&notice), [2, 3, 4]);
+    assert_eq!(
+        calls_in(&notice, "a2"),
+        [
+            (ToolStatus::Completed, Some(16)),
+            (ToolStatus::Error, Some("No result provided".len() as u64))
+        ]
+    );
+}
+
+/// A session whose provider holds a running call and that changes no further sends no
+/// notice, however often it is asked to: an unchanged running entry is never resent.
+#[test]
+fn an_idle_session_with_a_running_call_sends_no_notice() {
+    let mut rows = two_calls();
+    rows.push(pi_result("r3", "call_1"));
+    rows.push(json!({"type": "model_change", "id": "mc", "parentId": "r3",
+        "timestamp": "2026-11-05T10:00:00.000Z", "provider": "anthropic", "modelId": "claude"}));
+    let mut outbox = Outbox::default();
+    received(&mut outbox, &rows[..2]);
+    received(&mut outbox, &rows);
+    assert_eq!(outbox.sent_running.len(), 1, "{:?}", outbox.sent_running);
+    for _ in 0..5 {
+        outbox.wrote();
+        assert!(
+            outbox
+                .next(&pi_entries(&rows), None, conditions(), None, false)
+                .is_none(),
+            "an unchanged running call was sent again"
+        );
+    }
+}
+
+/// `count` OpenCode 2 steps, each with a call still running, except those in `finished`.
+fn running_steps(count: u64, finished: &[u64]) -> Vec<Entry> {
+    let messages: Vec<_> = (1..=count)
+        .map(|n| {
+            let status = if finished.contains(&n) {
+                "completed"
+            } else {
+                "running"
+            };
+            json!({"id": format!("m{n}"), "type": "assistant", "time": {"created": n},
+                   "content": [{"type": "tool", "id": format!("c{n}"), "name": "bash",
+                                "state": {"status": status, "input": {},
+                                          "content": [{"type": "text", "text": "done"}]}}]})
+        })
+        .collect();
+    let mut entries = opencode2::entries(&messages, 1, &Known::default()).unwrap();
+    number(0, &mut entries);
+    entries
+}
+
+/// The outbox keeps at most [`super::RUNNING_KEPT`] running entries, the oldest: a
+/// change to one of them is sent, a change to one past them waits for the provider's next
+/// full read.
+#[test]
+fn the_running_entries_kept_are_bounded_to_the_oldest() {
+    let count = super::RUNNING_KEPT as u64 + 6;
+    let mut outbox = Outbox::default();
+    outbox.wrote();
+    outbox
+        .next(&running_steps(count, &[]), None, conditions(), None, false)
+        .unwrap();
+    outbox.answered(Some(NoticeAnswer::Received));
+    let kept: Vec<u64> = outbox.sent_running.iter().map(|c| c.ordinal).collect();
+    assert_eq!(kept, (1..=super::RUNNING_KEPT as u64).collect::<Vec<_>>());
+
+    let past = super::RUNNING_KEPT as u64 + 2;
+    outbox.wrote();
+    assert!(
+        outbox
+            .next(
+                &running_steps(count, &[past]),
+                None,
+                conditions(),
+                None,
+                false
+            )
+            .is_none(),
+        "a change past the bound was sent"
+    );
+    outbox.wrote();
+    let notice = outbox
+        .next(
+            &running_steps(count, &[past, 3]),
+            None,
+            conditions(),
+            None,
+            false,
+        )
+        .expect("a change within the bound is sent");
+    assert_eq!(ordinals(&notice)[0], 3);
+}
+
+/// An outbox with no running entry stores exactly what it stored before running entries
+/// were kept, and a build from before then reads one that keeps some.
+#[test]
+fn the_stored_outbox_is_unchanged_without_running_entries_and_readable_by_older_builds() {
+    let outbox = Outbox {
+        seq: 3,
+        dirty: true,
+        sent_newest: Some(Cursor::new(2, "m2", "d")),
+        ..Outbox::default()
+    };
+    assert_eq!(
+        serde_json::to_string(&outbox).unwrap(),
+        r#"{"seq":3,"dirty":true,"sent_newest":{"ordinal":2,"mid":"m2","digest":"d"}}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&Outbox::default()).unwrap(),
+        r#"{"seq":0}"#
+    );
+
+    // The outbox's shape in a build from before running entries were kept.
+    #[derive(serde::Deserialize, Debug)]
+    #[allow(dead_code)]
+    struct Before {
+        seq: u64,
+        #[serde(default)]
+        in_flight: bool,
+        #[serde(default)]
+        dirty: bool,
+        #[serde(default)]
+        sent_newest: Option<Cursor>,
+        #[serde(default)]
+        sending_newest: Option<Cursor>,
+        #[serde(default)]
+        sending_changed_from: Option<u64>,
+        #[serde(default)]
+        changed_from: Option<u64>,
+        #[serde(default)]
+        events: Vec<Event>,
+        #[serde(default)]
+        sending: Vec<Event>,
+        #[serde(default)]
+        sent_context: Option<super::NoticeContext>,
+        #[serde(default)]
+        sending_context: Option<super::NoticeContext>,
+    }
+    let mut keeping = outbox.clone();
+    keeping.sent_running = vec![Cursor::new(1, "m1", "d1")];
+    keeping.sending_running = vec![Cursor::new(1, "m1", "d2")];
+    let stored = serde_json::to_string(&keeping).unwrap();
+    assert!(stored.contains("sent_running") && stored.contains("sending_running"));
+    let before: Before = serde_json::from_str(&stored).unwrap();
+    assert_eq!(before.seq, 3);
+    assert_eq!(serde_json::from_str::<Outbox>(&stored).unwrap(), keeping);
 }

@@ -1018,6 +1018,84 @@ async fn reads_before_the_window_on_a_6000_message_session() {
     }
 }
 
+/// Pi answers a call no result row will answer with `No result provided`, as an error,
+/// once a user message follows it (`crate::neutral::pi::results_in_runs`). A read of
+/// such a call's message before the window reads the message after it, finds the call
+/// closed there, and answers as the whole transcript does.
+#[tokio::test]
+async fn pi_a_call_closed_without_a_result_before_the_window_reads_as_the_whole_transcript() {
+    let (system, tools) = surface();
+    let mut rows = Shape::Pi.turns(0, 6, 3, 1_000);
+    let call = step_row(&rows, rows.len() / 2);
+    // The call's result row never written: a prompt follows the call instead.
+    rows[call + 1] = Shape::Pi
+        .prompt(call + 1, 1_000 + call as u64 + 1)
+        .remove(0);
+    let mut rig = Rig::new(Shape::Pi, rows).await;
+    rig.index();
+    rig.step(&system, &tools).await;
+    rig.hand_over(6).await;
+    rig.step(&system, &tools).await;
+    let base = window_of(&rig, rig.next() - 7);
+
+    let whole_entry = entries(&rig)
+        .await
+        .into_iter()
+        .find(|entry| entry.mid == mid(call))
+        .unwrap();
+    assert!(whole_entry.ordinal < base.ordinal, "{base:?}");
+    let closed = whole_entry
+        .parts
+        .iter()
+        .find_map(|part| match &part.body {
+            cortexkit_role_compaction::part::PartBody::Tool(tool) => Some(tool),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        closed.status,
+        cortexkit_role_compaction::part::ToolStatus::Error
+    );
+    assert_eq!(closed.output.as_deref(), Some("No result provided"));
+
+    let read = params(mids(&[&mid(call)]), false, None);
+    let (answer, messages) = served(&rig, &read).await;
+    assert_eq!(messages, 2, "the call's message and the prompt after it");
+    assert_eq!(answer["entries"].as_array().unwrap().len(), 1, "{answer}");
+    assert!(
+        answer.to_string().contains("No result provided"),
+        "{answer}"
+    );
+    same_bytes(
+        "a call closed without a result",
+        &answer,
+        &whole(&rig, &read).await,
+    );
+}
+
+/// A call whose message is the newest the session holds may still get its result, so a
+/// read of it before the window has nothing to settle it with and reads the whole
+/// transcript.
+#[tokio::test]
+async fn pi_a_call_nothing_follows_is_not_read_before_the_window() {
+    let (system, tools) = surface();
+    let mut rows = Shape::Pi.turns(0, 4, 3, 1_000);
+    // The newest step's result row isn't written yet.
+    rows.pop();
+    let call = rows.len() - 1;
+    let mut rig = Rig::new(Shape::Pi, rows).await;
+    rig.index();
+    rig.step(&system, &tools).await;
+    rig.hand_over(0).await;
+    rig.step(&system, &tools).await;
+    window_of(&rig, call);
+    let read = params(mids(&[&mid(call)]), false, None);
+    assert_eq!(
+        why_whole(&rig, &read).await,
+        Some("a tool call's result isn't in the messages after it")
+    );
+}
+
 /// A host whose models differ in size: `small` has a small window, every other model a
 /// large one. It serves only model limits.
 struct SizedHost;

@@ -76,13 +76,4 @@ impl Tx<'_> {
         )?;
         Ok(())
     }
-
-    /// Take the session's floor away: nothing signed is left before it.
-    pub(crate) fn clear_signed_floor(&self) -> rusqlite::Result<()> {
-        self.tx.execute(
-            "DELETE FROM harness_runner_signed_floor WHERE session_ref=?1",
-            [self.session_ref],
-        )?;
-        Ok(())
-    }
 }

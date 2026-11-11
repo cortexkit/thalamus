@@ -549,3 +549,252 @@ async fn an_undo_past_the_floor_moves_it_to_the_newest_entry_left() {
     assert_eq!(answer["answer"], "accepted", "{answer}");
     assert_eq!(dropped(&step(&f).await, &first), ["0"]);
 }
+
+/// A line cut short of the floor's entry and of every assistant entry before it keeps the
+/// floor as it was: the entries can come back, and the compaction provider keeps the floor
+/// it was told about. While its entry is off the line the floor covers nothing, so a
+/// request renders and a view is checked as without it; once the entry is back the floor
+/// strips what it stripped before, and a view relying on it is accepted again.
+#[tokio::test]
+async fn a_floor_whose_history_is_cut_short_is_kept_and_applies_again_when_its_entry_returns() {
+    let (f, _mc) = compacting(false);
+    let first = thought(&f, Some(compacted_plan()), "first", "ONE").await;
+    step(&f).await;
+    apply(&f, without_tool(compacted_plan(), "bash"), 1).await;
+    let floor = f.runner.stored_floor(&key()).expect("no floor");
+    assert_eq!(floor.through_mid, first);
+    assert_eq!(dropped(&step(&f).await, &first), ["0"]);
+
+    // The line is cut to the session's first prompt: no assistant entry is left at or
+    // before the floor's.
+    let id = f.host.only();
+    let rows = f.host.session(|session| session.rows.clone());
+    let prompt = listed(&f)[0].clone();
+    f.host
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&id)
+        .unwrap()
+        .rows
+        .retain(|row| row["id"] == prompt.as_str());
+    let witness = Witness {
+        listed: vec![prompt.clone()],
+        survivor: Some(prompt.clone()),
+    };
+    let undone = f
+        .runner
+        .undo_in_place(&key(), Some(&prompt), &witness)
+        .await
+        .unwrap();
+    assert_eq!(undone, Undo::Cut);
+    assert_eq!(
+        f.runner.stored_floor(&key()),
+        Some(floor.clone()),
+        "the floor changed when its entry left the line"
+    );
+
+    // Without its entry the floor covers nothing: the request renders, nothing is
+    // stripped, and a view is checked as on a session without a floor.
+    let plan = step(&f).await;
+    assert!(plan.drop.is_empty(), "{:?}", plan.drop);
+    let drops = f.runner.floor_drops(&key(), None).await.unwrap();
+    assert!(drops.is_empty(), "{drops:?}");
+    let answer = f
+        .call(
+            &provider(),
+            "session.apply_view",
+            json!({"view": View::seal(1, Vec::new())}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer["answer"], "accepted", "{answer}");
+
+    // The history comes back with the floor's entry: the floor applies again, with no
+    // write, and a view whose edit only the floor makes valid is accepted.
+    f.host.sessions.lock().unwrap().get_mut(&id).unwrap().rows = rows;
+    f.observe(&key()).await;
+    assert!(
+        f.runner.message_stored(&key(), &first).unwrap(),
+        "the floor's entry isn't back on the line"
+    );
+    assert_eq!(f.runner.stored_floor(&key()), Some(floor));
+    assert_eq!(dropped(&step(&f).await, &first), ["0"]);
+    let drops = f.runner.floor_drops(&key(), None).await.unwrap();
+    assert_eq!(drops.get(&first), Some(&vec!["0".to_owned()]), "{drops:?}");
+    let answer = f
+        .call(
+            &provider(),
+            "session.apply_view",
+            json!({"view": View::seal(2, vec![Edit::new(2, EditOp::Drop { mid: prompt, part: None })])}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer["answer"], "accepted", "{answer}");
+}
+
+/// A turn whose answer only says something, with no reasoning to sign.
+async fn said(f: &Fixture, send_id: &str, marker: &str) -> String {
+    f.call(
+        &owner(),
+        "session.send",
+        bound_send(&format!("prompt {marker}"), send_id),
+    )
+    .await
+    .unwrap();
+    f.host.reply(
+        &f.host.only(),
+        json!([{"type": "text", "text": format!("said {marker}")}]),
+    );
+    f.observe(&key()).await;
+    f.host.session(|session| {
+        session.rows.last().unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    })
+}
+
+/// The newest notice since the `from`th the provider received whose `signed_floor`
+/// passes `wanted`, asking the runner for one until it arrives.
+async fn notice_naming(
+    f: &Fixture,
+    mc: &Mc,
+    from: usize,
+    wanted: impl Fn(&Value) -> bool,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        f.runner.compaction_wrote(&key());
+        let notices = mc.calls_to("compaction.notice");
+        if let Some(notice) = notices
+            .iter()
+            .skip(from)
+            .rev()
+            .find(|notice| wanted(&notice["params"]["conditions"]["signed_floor"]))
+        {
+            return notice["params"].clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no such notice: {:?}",
+            &notices[from.min(notices.len())..]
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// The `signed_floor` the provider's next Setup names.
+async fn setup_floor(f: &Fixture, mc: &Mc) -> Value {
+    f.runner
+        .compaction()
+        .unwrap()
+        .sessions
+        .setup_again(&key())
+        .await
+        .unwrap();
+    step(f).await;
+    let setups = mc.calls_to("compaction.setup");
+    setups.last().unwrap()["params"]["signed_floor"].clone()
+}
+
+/// A floor whose entry is off the session's history is kept, but the provider is told of
+/// none, in Setup and in notices' conditions, until that entry is back; then it is told of
+/// it again, with the floor as stored all along (compaction contract W3.5).
+#[tokio::test]
+async fn a_floor_whose_entry_is_off_the_history_is_reported_absent_until_it_returns() {
+    let (f, mc) = compacting(true);
+    let first = thought(&f, Some(compacted_plan()), "first", "ONE").await;
+    step(&f).await;
+    apply(&f, without_tool(compacted_plan(), "bash"), 1).await;
+    let floor = f.runner.stored_floor(&key()).expect("no floor");
+    assert_eq!(floor.through_mid, first);
+    let named = json!({"through": first});
+    assert_eq!(setup_floor(&f, &mc).await, named);
+
+    // The line is cut to the session's first prompt.
+    let id = f.host.only();
+    let rows = f.host.session(|session| session.rows.clone());
+    let prompt = listed(&f)[0].clone();
+    f.host
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&id)
+        .unwrap()
+        .rows
+        .retain(|row| row["id"] == prompt.as_str());
+    let witness = Witness {
+        listed: vec![prompt.clone()],
+        survivor: Some(prompt.clone()),
+    };
+    let from = mc.calls_to("compaction.notice").len();
+    f.runner
+        .undo_in_place(&key(), Some(&prompt), &witness)
+        .await
+        .unwrap();
+    notice_naming(&f, &mc, from, Value::is_null).await;
+    assert_eq!(
+        setup_floor(&f, &mc).await,
+        Value::Null,
+        "Setup named a floor whose entry is off the history"
+    );
+    assert_eq!(f.runner.stored_floor(&key()), Some(floor.clone()));
+
+    // The entry comes back: the floor is named again, as it was stored all along.
+    let from = mc.calls_to("compaction.notice").len();
+    f.host.sessions.lock().unwrap().get_mut(&id).unwrap().rows = rows;
+    f.observe(&key()).await;
+    notice_naming(&f, &mc, from, |floor| *floor == named).await;
+    assert_eq!(setup_floor(&f, &mc).await, named);
+    assert_eq!(f.runner.stored_floor(&key()), Some(floor));
+}
+
+/// A floor whose entry is on the history but before the applied view's cut is still
+/// named: it is on the history, though the window a step or notice reads starts after it.
+#[tokio::test]
+async fn a_floor_before_the_views_cut_is_still_reported() {
+    let (f, mc) = compacting(true);
+    let first = thought(&f, Some(compacted_plan()), "first", "ONE").await;
+    step(&f).await;
+    apply(&f, without_tool(compacted_plan(), "bash"), 1).await;
+    assert_eq!(
+        f.runner.stored_floor(&key()).map(|floor| floor.through_mid),
+        Some(first.clone())
+    );
+    said(&f, "second", "TWO").await;
+    // The view cuts through the floor's entry; the turn after it, with nothing signed,
+    // is the window.
+    let answer = f
+        .call(
+            &provider(),
+            "session.apply_view",
+            json!({"view": View::seal(1, vec![Edit::new(1, EditOp::Cut { through: first.clone() })])}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer["answer"], "accepted", "{answer}");
+    step(&f).await;
+    let base = f
+        .runner
+        .compaction()
+        .unwrap()
+        .sessions
+        .window_base(&key())
+        .unwrap()
+        .expect("the view's cut starts a window");
+    assert_eq!(base.through, first);
+
+    let from = mc.calls_to("compaction.notice").len();
+    said(&f, "third", "THREE").await;
+    let named = json!({"through": first});
+    let notice = notice_naming(&f, &mc, from, |_| true).await;
+    assert!(
+        notice["entries"]
+            .as_array()
+            .is_some_and(|entries| entries.iter().all(|entry| entry["mid"] != first.as_str())),
+        "{notice}"
+    );
+    assert_eq!(notice["conditions"]["signed_floor"], named, "{notice}");
+    assert_eq!(setup_floor(&f, &mc).await, named);
+}
