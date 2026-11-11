@@ -553,9 +553,10 @@ impl Runner {
         self.recover_pending().await
     }
 
-    // Pending recovery still waits for its session's lock before the sweep can start.
-    // Avoiding that coupling needs per-session scheduling rather than just skipping
-    // busy sessions in the ordinary maintenance loop.
+    // `Runner::sweep` calls this first, and it waits for each pending session's lock. So
+    // one busy pending session delays the whole sweep, although the sweep's own loop
+    // over sessions skips busy ones. Removing that wait needs recovery scheduled per
+    // session.
     async fn recover_pending(&self) -> Result<(), Error> {
         use futures_util::{stream::FuturesUnordered, StreamExt};
         {
@@ -2598,7 +2599,7 @@ impl Runner {
                 if !skipped.warned && skipped.since.elapsed() > std::time::Duration::from_secs(30) {
                     skipped.warned = true;
                     tracing::warn!(target: "runner", session = %session_ref, skipped = skipped.passes,
-                        "session busy for more than 30 seconds of periodic sweeps");
+                        "periodic sweeps have skipped this busy session for over 30 seconds");
                 }
                 continue;
             };
@@ -2683,8 +2684,10 @@ impl Runner {
     /// and descriptor record of its cleaned form ([`store::Tx::reseal_replies`]). Reads
     /// already serve those replies cleaned; this keeps their descriptor records true to
     /// the bytes served. Each batch reads its replies back from the harness, so the pass
-    /// moves one batch per sweep, resuming after the last batch that committed, and a
-    /// failed batch waits [`RESEAL_RETRY`] before the pass tries again.
+    /// moves one batch per sweep, resuming after the last batch that committed; a batch
+    /// in which a row changed while the harness was read is run again from its own
+    /// cursor at the next sweep, and a failed batch waits [`RESEAL_RETRY`] before the
+    /// pass tries again.
     pub(crate) async fn reseal_replies(&self, session_ref: &str, session: &SessionRecord) {
         if session.content.is_none() || !session.cleans_replies() {
             return;
@@ -2729,7 +2732,11 @@ impl Runner {
                 return;
             }
         };
+        // The batch ran on a blocking thread; let tasks that queued meanwhile run before
+        // this one goes on.
         tokio::task::yield_now().await;
+        // A row changed under the batch: keep the cursor where it was, so the next sweep
+        // runs the same batch again.
         if batch.changed {
             self.resealing
                 .lock()
@@ -2974,7 +2981,12 @@ impl Runner {
                 .await
             {
                 Ok(batch) => {
+                    // The batch ran on a blocking thread; let tasks that queued meanwhile
+                    // run before the next one.
                     tokio::task::yield_now().await;
+                    // A row changed under the batch. Leave the pass unfinished: the next
+                    // sweep runs it again from the start, and rows already released are
+                    // no longer picked.
                     if batch.changed {
                         return;
                     }
@@ -3004,7 +3016,12 @@ impl Runner {
                 .await
             {
                 Ok(batch) => {
+                    // The batch ran on a blocking thread; let tasks that queued meanwhile
+                    // run before the next one.
                     tokio::task::yield_now().await;
+                    // A row changed under the batch. Leave the pass unfinished: the next
+                    // sweep runs it again from the start, and rows already released are
+                    // no longer picked.
                     if batch.changed {
                         return;
                     }

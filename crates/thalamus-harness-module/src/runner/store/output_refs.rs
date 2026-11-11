@@ -114,7 +114,7 @@ impl Store {
     /// The sessions with reference work owed, which an earlier process may have left.
     #[track_caller]
     pub(crate) fn output_ref_work_sessions(&self) -> Result<Vec<String>, Error> {
-        let _timing = super::WriterTiming::at_open();
+        let _timing = super::WriterTiming::new("");
         Ok(self.db.with_conn(|c| {
             let mut query = c.prepare("SELECT DISTINCT session_ref FROM harness_runner_output_ref_request WHERE mid<>'' ORDER BY session_ref")?;
             let sessions = query

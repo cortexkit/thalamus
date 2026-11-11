@@ -21,15 +21,18 @@ use std::{
 };
 use tokio::sync::watch;
 
-// A step has 30 s, but a healthy write takes under a millisecond: a quarter second
-// waiting for or holding the shared writer is already a fault worth a log line.
+// A healthy store call that takes the shared writer finishes in under a millisecond, so
+// one that spends more than a quarter second is logged with its call site. The time is
+// the whole call's: waiting for the writer, holding it, and whatever the call reads or
+// syncs before it writes. While sessions are served that is a warning; the start-up
+// passes report at info (see `WriterTiming::at_open`).
 const LONG_WRITER_CALL: std::time::Duration = std::time::Duration::from_millis(250);
 
 struct WriterTiming<'a> {
     session: &'a str,
     caller: &'static std::panic::Location<'static>,
     started: std::time::Instant,
-    /// A pass of the store's open, before any session is served.
+    /// Work that runs once while the runner starts, before it serves any request.
     at_open: bool,
 }
 
@@ -44,10 +47,12 @@ impl<'a> WriterTiming<'a> {
         }
     }
 
-    /// For the passes the store runs once while it opens. They cover the whole store
-    /// and delay nothing but the start itself, so a long one is reported as the start's
-    /// cost, not as a fault: a warning on every start would teach its reader to skip
-    /// warnings.
+    /// For work that runs once while the runner starts, before it serves any request:
+    /// `Store::open` and the passes `Runner::new` runs right after it. Such work covers
+    /// the whole store and delays only the start, so a long one is logged at info as the
+    /// start's cost; a warning on every start would teach its reader to skip warnings.
+    /// `Store::open`'s own line includes the time of the passes it calls. Never use it
+    /// for a call that can also run while sessions are served.
     #[track_caller]
     fn at_open() -> WriterTiming<'static> {
         WriterTiming {
@@ -1327,6 +1332,12 @@ impl Store {
         }
         Ok(value)
     }
+    /// One batch of the pass that drops message bodies the runner still holds
+    /// (`Tx::release_held`), in three steps so that no store connection is held while
+    /// the harness answers: pick rows on a read snapshot, read their messages from the
+    /// harness on a blocking thread, then apply in one write that skips any row changed
+    /// since the pick. A batch that comes back with `changed` set may be partly applied:
+    /// the caller must not record the pass as done and must run it again.
     pub(crate) async fn release_held_later(
         &self,
         session_ref: &str,
@@ -1344,6 +1355,9 @@ impl Store {
         .await?
     }
 
+    /// One batch of the pass that moves replies to their cleaned digest
+    /// (`Tx::reseal_replies`), in the three steps of [`Self::release_held_later`] and
+    /// with the same rule for a batch that comes back `changed`.
     pub(crate) async fn reseal_replies_later(
         &self,
         session_ref: &str,
@@ -1361,6 +1375,9 @@ impl Store {
         .await?
     }
 
+    /// One batch of the pass that drops the arguments call records still hold
+    /// (`Tx::release_call_args`), in the three steps of [`Self::release_held_later`] and
+    /// with the same rule for a batch that comes back `changed`.
     pub(crate) async fn release_call_args_later(
         &self,
         session_ref: &str,

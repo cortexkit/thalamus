@@ -119,8 +119,10 @@ pub(crate) struct Released {
     pub next: Option<(String, u64)>,
     pub released: usize,
     pub kept: usize,
-    /// A picked row changed while the host was being read. Retry from the previous
-    /// cursor rather than marking the pass complete or skipping the changed row.
+    /// A picked row changed between the pick and the apply, so it was skipped while the
+    /// batch's other rows were applied. The caller must not mark the pass complete and
+    /// must run it again over the same rows: from this batch's cursor, or from the start
+    /// of the pass.
     pub changed: bool,
 }
 
@@ -602,8 +604,9 @@ impl Tx<'_> {
         }
     }
 
-    /// Pick one batch for moving a session's model replies to the digest of their cleaned
-    /// served form, for a session that serves its replies cleaned
+    /// Pick the next batch for [`Self::reseal_replies`], which moves a session's model
+    /// replies to the digest of their cleaned served form, for a session that serves its
+    /// replies cleaned
     /// ([`Self::cleans_replies`]). A reply ingested before replies were served cleaned
     /// had its digest and descriptor record taken over the strip list's form alone;
     /// reads accept that digest too (`harness_content::served_if_unchanged`), but the
@@ -647,8 +650,10 @@ impl Tx<'_> {
         })
     }
 
-    /// Apply only rows whose identity, digest and held body still match the snapshot;
-    /// otherwise the next pass must read the changed row again before deciding.
+    /// Apply a batch from [`Self::pick_replies`], as that doc describes, to each row that
+    /// is still as picked: same lineage, ordinal, mid, digest, held body and
+    /// `tag_rendered`. A row that changed is skipped and `changed` is set, so the caller
+    /// runs the batch again.
     pub(crate) fn reseal_replies(
         &self,
         codec: &dyn super::entry_codec::EntryCodec,
@@ -853,13 +858,9 @@ impl Tx<'_> {
             .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(e)))
     }
 
-    /// Pick up to `limit` message bodies the runner still holds to check against the harness,
-    /// after `after` (a lineage and ordinal), in key order. A body is dropped only when
-    /// the harness holds the same message: its served form there, under the strip rule
-    /// for that message, has the digest taken at intake. A message served with members
-    /// its strip list now leaves out stays held, as do bodies the harness never stores
-    /// and bodies whose copy there differs. The detached batch keeps the cursor so its
-    /// apply transaction can resume the pass after checking the picked rows again.
+    /// Pick up to `limit` message bodies the runner still holds, after `after` (a lineage
+    /// and ordinal) and in key order, that [`Self::release_held`] may drop, with the
+    /// cursor to continue from.
     pub(crate) fn pick_held(
         &self,
         codec: &dyn super::entry_codec::EntryCodec,
@@ -915,6 +916,12 @@ impl Tx<'_> {
         })
     }
 
+    /// Drop each held body of a batch from [`Self::pick_held`] whose row is still as
+    /// picked and that the harness holds too: its served form there, under the strip rule
+    /// for that message, has the digest taken at intake. A message served with members
+    /// its strip list now leaves out stays held, as do bodies the harness never stores
+    /// and bodies whose copy there differs. A row that changed since the pick is skipped
+    /// and sets `changed`.
     pub(crate) fn release_held(&self, batch: ReplyBatch) -> rusqlite::Result<Released> {
         let ReplyBatch {
             rows,

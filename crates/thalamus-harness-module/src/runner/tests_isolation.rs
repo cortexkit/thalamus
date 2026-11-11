@@ -68,14 +68,23 @@ async fn whole_transcript_reads_report_each_explicit_reason() {
     let (lines, _guard) = Lines::of(&["whole transcript read"]);
     for (reason, expected) in [
         (NoWindow, "no window base and no cut"),
-        (CutNotOnPath, "the cut is not on the host's path"),
+        (
+            CutNotOnPath,
+            "the window's base or cut is no longer in the host's history or the runner's index",
+        ),
         (
             ViewOutsideWindow,
             "a view names a message outside the window",
         ),
-        (StaleWindow, "a stale window plan"),
+        (
+            StaleWindow,
+            "the step found the window no longer the session's history",
+        ),
         (ProviderRead, "a provider read the window can't answer"),
-        (MovedFirstView, "a moved session's first view"),
+        (
+            MovedFirstView,
+            "a moved session's first view reaches outside its window",
+        ),
     ] {
         let (rows, _, _) = rig
             .runner
@@ -293,15 +302,15 @@ async fn maintenance_reply_resealing_leaves_the_writer_free() {
 }
 
 #[tokio::test]
-async fn maintenance_held_body_changes_are_retried() {
+async fn maintenance_held_body_changed_during_host_read_is_flagged_and_kept() {
     maintenance_isolated(Maintenance::Bodies, true).await;
 }
 #[tokio::test]
-async fn maintenance_call_message_changes_are_retried() {
+async fn maintenance_call_message_changed_during_host_read_is_flagged_and_kept() {
     maintenance_isolated(Maintenance::Arguments, true).await;
 }
 #[tokio::test]
-async fn maintenance_reply_changes_are_retried() {
+async fn maintenance_reply_changed_during_host_read_is_flagged_and_kept() {
     maintenance_isolated(Maintenance::Replies, true).await;
 }
 
@@ -323,7 +332,8 @@ async fn periodic_sweep_skips_a_busy_session_and_expires_the_next_one() {
         .write(&b, |tx| tx.put_session(&session, 1))
         .unwrap();
     let guard = rig.runner.lock(&a).await;
-    let (lines, _logs) = Lines::of(&["session busy for more than 30 seconds of periodic sweeps"]);
+    let (lines, _logs) =
+        Lines::of(&["periodic sweeps have skipped this busy session for over 30 seconds"]);
     tokio::time::timeout(Duration::from_millis(500), rig.runner.sweep())
         .await
         .expect("one busy session must not hold up the periodic pass");

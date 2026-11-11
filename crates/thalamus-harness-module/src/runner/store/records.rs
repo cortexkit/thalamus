@@ -11,8 +11,10 @@ use serde_json::{json, Value};
 /// events kept, say).
 const STEP_START_SCAN: i64 = 10_000;
 
-// Remove the entry column's text affinity so SQLite can use both columns of the
-// send expression index rather than scanning every landing in the session.
+// The unary `+` in `=+e.mid` strips the column's TEXT affinity. Without it SQLite applies
+// that affinity to the `json_extract` side, and can then use the
+// `(session_ref, json_extract(...))` index on `session_ref` only, which scans every
+// landing of the session.
 pub(crate) const WINDOW_LANDINGS: &str = "SELECT s.record FROM harness_runner_entry e CROSS JOIN harness_runner_send s INDEXED BY harness_runner_landing_mid WHERE e.session_ref=?1 AND e.lineage=?2 AND e.origin='host' AND s.session_ref=e.session_ref AND json_extract(s.record,'$.ordered.tool_result.mid')=+e.mid AND json_extract(s.record,'$.ordered.tool_result') IS NOT NULL ORDER BY s.seq";
 
 type CallArgsRow = (
@@ -24,6 +26,9 @@ type CallArgsRow = (
     Option<(String, super::entries::Entry)>,
 );
 
+/// Call records picked by `Tx::pick_call_args`, with each one's message entry and the
+/// reader needed to check it, detached from the snapshot that picked them. Host I/O must
+/// finish before a writer is taken to apply the batch.
 pub(crate) struct CallArgsBatch {
     rows: Vec<CallArgsRow>,
     next: Option<(String, u64)>,
@@ -33,6 +38,9 @@ pub(crate) struct CallArgsBatch {
 }
 
 impl CallArgsBatch {
+    /// Collect each picked call's message: the body the runner holds, or the harness's
+    /// copy when its served form still has the entry's digest. The caller runs this after
+    /// dropping the read snapshot.
     pub(crate) fn read(mut self) -> rusqlite::Result<Self> {
         let mids: std::collections::BTreeSet<_> = self
             .rows
@@ -540,10 +548,8 @@ impl Tx<'_> {
             .collect()
     }
 
-    /// One page of call records that still hold their arguments, in (run, slot) order.
-    /// A record whose numbered message the harness holds, digest-checked, with the
-    /// same arguments at the call's position drops them; the rest keep them. Records
-    /// written before calls stopped keeping arguments are released this way.
+    /// Pick one page of call records that still hold their arguments, in (run, slot)
+    /// order, for [`Self::release_call_args`].
     pub(crate) fn pick_call_args(
         &self,
         after: Option<(String, u64)>,
@@ -599,6 +605,11 @@ impl Tx<'_> {
         })
     }
 
+    /// Drop the arguments of each picked call whose record and entry are unchanged since
+    /// the pick and whose numbered message, digest-checked, has the same arguments at the
+    /// call's position; the rest keep them. Records written before calls stopped keeping
+    /// arguments are released this way. A row that changed since the pick is skipped and
+    /// sets `changed`.
     pub(crate) fn release_call_args(
         &self,
         codec: &dyn super::entry_codec::EntryCodec,

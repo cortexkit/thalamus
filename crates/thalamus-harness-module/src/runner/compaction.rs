@@ -396,9 +396,7 @@ impl Runner {
             .any(|((_, mapped), stored)| stored.is_some_and(|stored| stored != *mapped)))
     }
 
-    /// Every message of the session, mapped and numbered from its first: what a read the
-    /// window can't answer, and that can't be answered from the entries it needs before
-    /// the window ([`before`]), is answered from.
+    /// Test shorthand for [`Self::whole_transcript_for`].
     #[cfg(test)]
     pub(super) async fn whole_transcript(
         &self,
@@ -409,6 +407,11 @@ impl Runner {
             .await
     }
 
+    /// Every message of the session, mapped and numbered from its first: what a read the
+    /// window can't answer, and that can't be answered from the entries it needs before
+    /// the window ([`before`]), is answered from. Its cost follows the whole history, so
+    /// each read logs one "whole transcript read" line with `reason`, the message count
+    /// and the time it took.
     pub(super) async fn whole_transcript_for(
         &self,
         session_ref: &str,
@@ -1706,7 +1709,9 @@ impl Runner {
         }
         // Otherwise the whole transcript is read from the host: by far the slowest way to
         // answer, so each one is logged with what it cost, what the call selected and why
-        // reading only that couldn't answer it.
+        // reading only that couldn't answer it. `whole_transcript_for` logs its own line
+        // first, whose `reason` is only "a provider read"; this line's `reason` is the
+        // specific one.
         drop(window_rows);
         let whole_started = std::time::Instant::now();
         let (rows, entries, _) = self
@@ -2166,11 +2171,13 @@ impl WholeTranscriptReason {
     fn as_str(self) -> &'static str {
         match self {
             Self::NoWindow => "no window base and no cut",
-            Self::CutNotOnPath => "the cut is not on the host's path",
+            Self::CutNotOnPath => {
+                "the window's base or cut is no longer in the host's history or the runner's index"
+            }
             Self::ViewOutsideWindow => "a view names a message outside the window",
-            Self::StaleWindow => "a stale window plan",
+            Self::StaleWindow => "the step found the window no longer the session's history",
             Self::ProviderRead => "a provider read the window can't answer",
-            Self::MovedFirstView => "a moved session's first view",
+            Self::MovedFirstView => "a moved session's first view reaches outside its window",
         }
     }
 }
