@@ -201,18 +201,70 @@ struct CachedViews {
     legacy_requests: Vec<Rendered>,
 }
 
+#[derive(Default)]
+struct ViewsSlot {
+    cached: Option<CachedViews>,
+    retired: bool,
+}
+
 pub struct CompactionStore {
     store: Arc<SqliteStore>,
     // The module's single-writer lease makes this the only live writer of views.
     // Store restores restart the module; move-sessions runs offline under the same
-    // lease. Both therefore start with an empty cache. Hold the mutex through reads
-    // and commits so a concurrent fetch or erase cannot publish an older entry.
-    views: Mutex<HashMap<String, CachedViews>>,
+    // lease. Both therefore start with an empty cache. Each session's slot stays locked
+    // through its reads and commits so a concurrent fetch cannot publish older views.
+    // At most one non-retired slot per session is reachable from the map; the outer
+    // lock and a slot lock are never held together. Retired-slot waiters retry the map.
+    views: Mutex<HashMap<String, Arc<Mutex<ViewsSlot>>>>,
     #[cfg(test)]
     parses: std::sync::atomic::AtomicUsize,
 }
 
 impl CompactionStore {
+    fn slot(&self, session_ref: &str) -> Arc<Mutex<ViewsSlot>> {
+        self.views
+            .lock()
+            .expect("compaction views cache")
+            .entry(session_ref.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    fn remove_slot(&self, session_ref: &str, slot: &Arc<Mutex<ViewsSlot>>) {
+        let mut slots = self.views.lock().expect("compaction views cache");
+        if slots
+            .get(session_ref)
+            .is_some_and(|current| Arc::ptr_eq(current, slot))
+        {
+            slots.remove(session_ref);
+        }
+    }
+
+    fn with_slot<R>(
+        &self,
+        session_ref: &str,
+        operation: impl FnOnce(&mut ViewsSlot, &Arc<Mutex<ViewsSlot>>) -> R,
+    ) -> R {
+        self.with_slot_from(session_ref, self.slot(session_ref), operation)
+    }
+
+    fn with_slot_from<R>(
+        &self,
+        session_ref: &str,
+        mut slot: Arc<Mutex<ViewsSlot>>,
+        operation: impl FnOnce(&mut ViewsSlot, &Arc<Mutex<ViewsSlot>>) -> R,
+    ) -> R {
+        loop {
+            let mut state = slot.lock().expect("session compaction views cache");
+            if !state.retired {
+                return operation(&mut state, &slot);
+            }
+            drop(state);
+            self.remove_slot(session_ref, &slot);
+            slot = self.slot(session_ref);
+        }
+    }
+
     pub fn open(store: Arc<SqliteStore>) -> Result<Self, crate::Error> {
         if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
             return Err("runner_compaction_session_schema_ahead".into());
@@ -273,8 +325,17 @@ impl CompactionStore {
     /// The session's state, and whether `runner_compaction_progress` describes it: false
     /// while an older build's row still holds its outbox and Setup status.
     fn fetch(&self, session_ref: &str) -> Result<(Stored, bool), crate::Error> {
-        let mut cache = self.views.lock().expect("compaction views cache");
-        let cached = cache.contains_key(session_ref);
+        self.with_slot(session_ref, |slot, _| {
+            self.fetch_cached(session_ref, &mut slot.cached)
+        })
+    }
+
+    fn fetch_cached(
+        &self,
+        session_ref: &str,
+        cache: &mut Option<CachedViews>,
+    ) -> Result<(Stored, bool), crate::Error> {
+        let cached = cache.is_some();
         type Columns = [Option<String>; 6];
         // One statement, so both rows are read as one write left them.
         let columns: Columns = self.store.with_read(|conn| {
@@ -308,15 +369,12 @@ impl CompactionStore {
                 None => Views::default(),
             };
             let legacy_requests = std::mem::take(&mut views.legacy_requests);
-            cache.insert(
-                session_ref.to_owned(),
-                CachedViews {
-                    views: Arc::new(views),
-                    legacy_requests,
-                },
-            );
+            *cache = Some(CachedViews {
+                views: Arc::new(views),
+                legacy_requests,
+            });
         }
-        let cached = cache.get(session_ref).expect("cached views");
+        let cached = cache.as_ref().expect("cached views");
         let views = cached.views.clone();
         if let (Some(outbox), Some(setup), Some(requests)) = (outbox, setup, requests) {
             let stored = Stored {
@@ -432,7 +490,7 @@ impl CompactionStore {
         // finish a notice or a step after its replacement took the store over, and must
         // not put back an outbox, a Setup status or views the new process already moved
         // past. Its write is refused instead.
-        let mut cache = self.views.lock().expect("compaction views cache");
+        self.with_slot(session_ref, |slot, _| {
         self.store.with_conn_fenced(|tx| {
             drop(waiting);
             insert_numbers(tx, session_ref, at_ms, numbers)?;
@@ -455,15 +513,13 @@ impl CompactionStore {
             Ok(())
         })?;
         if let Some(views) = views {
-            cache.insert(
-                session_ref.to_owned(),
-                CachedViews {
+            slot.cached = Some(CachedViews {
                     views: views.clone(),
                     legacy_requests: Vec::new(),
-                },
-            );
+                });
         }
         Ok(())
+        })
     }
 
     /// Discard the session's compaction state, its part numbers and its replies' views.
@@ -473,22 +529,26 @@ impl CompactionStore {
         // One transaction: a progress row left without its views' row would come back as
         // the state of a session moved here again under the same id. Fenced as
         // [`Self::write`] is.
-        let mut cache = self.views.lock().expect("compaction views cache");
-        self.store.with_conn_fenced(|tx| {
-            for table in [
-                "runner_compaction_session",
-                "runner_compaction_progress",
-                "runner_part_number",
-                "runner_reply_view",
-            ] {
-                tx.execute(
-                    &format!("DELETE FROM {table} WHERE session_ref=?1"),
-                    params![session_ref],
-                )?;
-            }
-            Ok(())
+        let slot = self.with_slot(session_ref, |state, slot| {
+            self.store.with_conn_fenced(|tx| {
+                for table in [
+                    "runner_compaction_session",
+                    "runner_compaction_progress",
+                    "runner_part_number",
+                    "runner_reply_view",
+                ] {
+                    tx.execute(
+                        &format!("DELETE FROM {table} WHERE session_ref=?1"),
+                        params![session_ref],
+                    )?;
+                }
+                Ok(())
+            })?;
+            state.cached = None;
+            state.retired = true;
+            Ok::<_, crate::Error>(slot.clone())
         })?;
-        cache.remove(session_ref);
+        self.remove_slot(session_ref, &slot);
         Ok(())
     }
 

@@ -237,3 +237,121 @@ fn a_failed_views_transaction_keeps_the_cached_committed_views() {
         .contains("injected erase failure"));
     assert_eq!(compaction.load("s1").unwrap(), original);
 }
+
+#[test]
+fn a_blocked_session_save_does_not_block_other_sessions_cached_or_uncached_fetches() {
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+    let (_dir, compaction) = open();
+    let compaction = Arc::new(compaction);
+    let cached = compaction.load("cached").unwrap();
+    let mut stored = Stored::default();
+    Arc::make_mut(&mut stored.views).pending = Some(View::seal(7, vec![]));
+    compaction.put("uncached", &stored).unwrap();
+    compaction.views.lock().unwrap().remove("uncached");
+    let mut loaded = compaction.load_to_change("blocked").unwrap();
+    loaded.setup.ready = true;
+    let slot = compaction.slot("blocked");
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let writer = {
+        let store = compaction.store.clone();
+        std::thread::spawn(move || {
+            store
+                .with_conn(|_| {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                })
+                .unwrap()
+        })
+    };
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let saving = {
+        let compaction = compaction.clone();
+        std::thread::spawn(move || compaction.save("blocked", &mut loaded).unwrap())
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while slot.try_lock().is_ok() {
+        assert!(Instant::now() < deadline, "save never took its slot");
+        std::thread::yield_now();
+    }
+    let (fetched_tx, fetched_rx) = mpsc::channel();
+    let fetching = {
+        let compaction = compaction.clone();
+        std::thread::spawn(move || {
+            fetched_tx
+                .send((
+                    compaction.load("cached").unwrap(),
+                    compaction.load("uncached").unwrap(),
+                ))
+                .unwrap()
+        })
+    };
+    let result = fetched_rx.recv_timeout(Duration::from_millis(100));
+    release_tx.send(()).unwrap();
+    writer.join().unwrap();
+    saving.join().unwrap();
+    fetching.join().unwrap();
+    let (hit, miss) = result.expect("another session's fetch waited for the writer");
+    assert!(Arc::ptr_eq(&hit.views, &cached.views));
+    assert_eq!(miss, stored);
+    assert_eq!(compaction.parse_count(), 1);
+}
+
+#[test]
+fn a_fetch_with_an_old_slot_retries_after_erase() {
+    let (_dir, compaction) = open();
+    let compaction = Arc::new(compaction);
+    compaction.load("s1").unwrap();
+    let cloned = Arc::new(std::sync::Barrier::new(2));
+    let erased = Arc::new(std::sync::Barrier::new(2));
+    let fetching = {
+        let compaction = compaction.clone();
+        let cloned = cloned.clone();
+        let erased = erased.clone();
+        std::thread::spawn(move || {
+            let old = compaction.slot("s1");
+            cloned.wait();
+            erased.wait();
+            let fetched = compaction
+                .with_slot_from("s1", old.clone(), |slot, _| {
+                    compaction.fetch_cached("s1", &mut slot.cached)
+                })
+                .unwrap()
+                .0;
+            assert!(old.lock().unwrap().retired);
+            assert!(old.lock().unwrap().cached.is_none());
+            fetched
+        })
+    };
+    cloned.wait();
+    compaction.erase("s1").unwrap();
+    let later = compaction.load("s1").unwrap();
+    erased.wait();
+    let fetched = fetching.join().unwrap();
+    assert!(Arc::ptr_eq(&later.views, &fetched.views));
+}
+
+#[test]
+fn erase_then_write_starts_from_a_fresh_empty_slot() {
+    let (_dir, compaction) = open();
+    let mut stored = Stored::default();
+    Arc::make_mut(&mut stored.views).pending = Some(View::seal(1, vec![]));
+    compaction.put("s1", &stored).unwrap();
+    let old = compaction.slot("s1");
+    compaction.erase("s1").unwrap();
+    let fresh = compaction.slot("s1");
+    assert!(!Arc::ptr_eq(&old, &fresh));
+    assert!(fresh.lock().unwrap().cached.is_none());
+    assert!(!fresh.lock().unwrap().retired);
+    Arc::make_mut(&mut stored.views).pending = Some(View::seal(2, vec![]));
+    compaction.put("s1", &stored).unwrap();
+    assert!(Arc::ptr_eq(
+        &compaction.load("s1").unwrap().views,
+        &stored.views
+    ));
+    assert!(old.lock().unwrap().cached.is_none());
+}
