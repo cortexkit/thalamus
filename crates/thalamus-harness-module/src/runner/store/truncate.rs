@@ -2,13 +2,22 @@
 //! and the runner drops the same entries from the end of the session's current history
 //! line, with everything stored only about them, in one write. The line keeps its id;
 //! the session's history version rises in place.
+//! The same cut serves a host replacing messages after a kept prefix (`PrefixPlan`),
+//! with the replacement entries stored before that transaction commits.
 //!
 //! The catalog row of a line is both the line's read bound and the next ordinal to hand
 //! out, a full read of the line expects its rows to run contiguously up to that end, and
 //! the store's open check compares the catalog with the rows it counts. So the removed
 //! rows are deleted, never kept behind a lowered end, and the catalog is moved back to
-//! describe the rows that remain. A build that predates this sees an ordinary shorter
-//! line and needs nothing to roll back.
+//! describe the rows that remain. Readers see an ordinary shorter line with contiguous
+//! rows up to its catalog end.
+//!
+//! Lifetime message assignments from `keep_end` on are all forgotten, including any
+//! assignment with no entry on the line. Assignments before the cut are not inspected:
+//! unlike `Tx::forget_numbers_off_line` after a copy, a cut does not sweep an off-line
+//! assignment inside the kept prefix. On a clean retained window, storing assignments
+//! with their entries and forgetting the whole suffix cannot create such an assignment.
+//! Historical shown part numbers (`runner_part_number`) are a separate table and stay.
 //!
 //! The work is proportional to what is removed: each statement reads or deletes rows by
 //! a key that starts at the removed entries (their ordinals, or their message ids), never
@@ -108,8 +117,11 @@ fn count(read: usize, written: usize, statement: &rusqlite::Statement<'_>) {
 }
 
 impl Tx<'_> {
-    /// Cut the current line and record the unchanged prefix for history cursors in the
-    /// same transaction. Callers may append the replacement suffix before committing.
+    /// [`Self::truncate_line`], and on `Cut` also record in the same transaction that
+    /// the raised history version changed nothing before `cut.keep_end`, so a history
+    /// cursor anchored before it stays valid. `Moved` (the line no longer matches the
+    /// plan) and `Unfit` (the suffix cannot be cut in place) write nothing. The caller may store
+    /// replacement entries after the cut before committing.
     pub(crate) fn cut_current_line(
         &mut self,
         cut: &LineCut,
@@ -243,8 +255,9 @@ impl Tx<'_> {
     }
 
     /// Why `lineage` can't keep only its entries before `keep_end` in place, if it can't:
-    /// a compaction cut whose first kept entry, or whose head, would be removed (its
-    /// pruned prefix can't be rebuilt in place).
+    /// the cut falls below the retained window, or would remove a compaction cut's first
+    /// kept entry or its head. A compacted window's base cannot be rebuilt in place;
+    /// recovering those entries requires a copy to a new line.
     pub(crate) fn line_cut_unfit(
         &self,
         lineage: &str,
@@ -265,8 +278,8 @@ impl Tx<'_> {
                 return Ok(Some("compaction_head_removed"));
             }
         }
-        // Origin does not constrain the cut: runner-written rows before it stay at
-        // their ordinals, and rows from it on are removed by the same ordinal keys.
+        // Entries the runner wrote itself (origin='runner') don't make a cut unfit:
+        // those before keep_end stay at their ordinals, and the rest are deleted.
         Ok(None)
     }
 

@@ -615,7 +615,8 @@ async fn real_claude_code_stops_a_running_turn() {
 
 /// After a module restart the session stays, and its next send resumes Claude Code from
 /// its own session file (`--resume`): the model is sent the first turn's messages again,
-/// and the history keeps their ids.
+/// and the history keeps their ids. The plain resumed turn leaves the history line and
+/// its version unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_resumes_after_a_module_restart() {
@@ -672,10 +673,7 @@ async fn real_claude_code_resumes_after_a_module_restart() {
         after_resume.history_version - before_resume.history_version,
         cuts_during_turn
     );
-    assert_eq!(
-        cuts_during_turn, 0,
-        "a plain resume did not rewrite history"
-    );
+    assert_eq!(cuts_during_turn, 0, "a plain resume rewrote history");
     let sent = rig.requests();
     let resumed = sent.last().unwrap()["messages"].to_string();
     assert!(

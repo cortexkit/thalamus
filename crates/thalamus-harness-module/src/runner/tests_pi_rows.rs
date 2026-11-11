@@ -538,8 +538,9 @@ fn listing(
     }
 }
 
-/// Exercise the survivor-copy fallback explicitly: fitting prefix rewrites no longer
-/// read the journal at all, but an unfit cut must still release its lock for body reads.
+/// The host's rewrite after the first entry, with copying forced: `u1` survives and a
+/// new reply `a2`, which `journal` holds too, follows it in the same write. A cut in place
+/// reads no kept bodies, so only a copy exercises the body read with the lock released.
 fn copy_after_the_first(
     rig: &Rig,
     journal: &SlowJournal,
@@ -658,10 +659,9 @@ async fn run_tool_calls_that_find_the_session_changed_read_again() {
     assert!(page.to_string().contains("call_1"), "{page}");
 }
 
-/// The copy fallback for an unfit prefix cut reads survivors back from the harness with
-/// the session's lock released.
+/// A forced copy reads the entries it keeps from the host with the session lock released.
 #[tokio::test]
-async fn an_unfit_prefix_rewrite_reads_survivors_without_the_sessions_lock() {
+async fn a_survivor_copy_reads_survivors_without_the_sessions_lock() {
     let rig = Rig::new().await;
     let journal = running_on_a_journal(&rig).await;
     journal.block();
@@ -680,7 +680,7 @@ async fn an_unfit_prefix_rewrite_reads_survivors_without_the_sessions_lock() {
 /// changed while the harness answered is refused as busy, with nothing written, and the
 /// host hands the messages over again.
 #[tokio::test]
-async fn an_unfit_prefix_rewrite_that_finds_the_session_changed_is_refused_busy() {
+async fn a_survivor_copy_that_finds_the_session_changed_is_refused_busy() {
     let rig = Rig::new().await;
     let journal = running_on_a_journal(&rig).await;
     let lineage = rig.runner.session(&rig.reference).unwrap().unwrap().lineage;
@@ -808,8 +808,8 @@ async fn a_cut_forgets_every_lifetime_number_from_its_end_but_keeps_shown_part_n
     assert_eq!(after.history_version, before.history_version + 1);
 }
 
-/// A cut keeps an off-line assignment before its end while a copy removes it, because
-/// the cut's cost follows only the suffix. The assignment is injected: storing numbers
+/// A cut keeps a number for an absent message before its end while a copy removes it,
+/// because the cut's cost follows only the suffix. The assignment is injected: storing numbers
 /// with entries and forgetting the whole suffix cannot create one on a clean line.
 #[tokio::test]
 async fn a_cut_keeps_a_left_behind_number_before_it_while_a_copy_sweeps_it() {
@@ -848,8 +848,9 @@ async fn forgetting_a_cuts_lifetime_numbers_costs_the_suffix_not_the_kept_prefix
     assert_eq!(costs[0], costs[1], "the cut walked the kept prefix");
 }
 
-/// The messages the host lists after undo omit runner-owned entries. A row before the cut
-/// is still part of the stored line, and a runner-owned row after it is removed too.
+/// The host's listing after undo leaves out entries the runner wrote itself
+/// (`RUNNER_ENTRY_KEY`). A cut keeps such an entry before it at its ordinal and removes
+/// one after it with the rest.
 #[tokio::test]
 async fn an_undo_keeps_runner_written_entries_before_the_cut_in_place() {
     struct Witness;
@@ -909,10 +910,12 @@ async fn an_undo_keeps_runner_written_entries_before_the_cut_in_place() {
     assert_eq!(page["messages"][1]["mid"], "runner-kept");
 }
 
-/// A renamed reply can be restored without its user turn. Its run comes from the removed
-/// envelope, not the newest kept entry, and its usage mark follows the earlier id.
+/// The host keeps only `u1` and hands back reply `a2` as `renamed-a2`, without its user
+/// turn `u2`. The reply stored again takes the run, write time and delivery of its removed
+/// entry `a2`, not the run of the newest kept entry; its step is marked under both ids,
+/// so session usage does not change.
 #[tokio::test]
-async fn a_prefix_rewrite_alias_keeps_its_removed_run_and_counts_its_step_once() {
+async fn a_prefix_rewrite_keeps_a_renamed_replys_run_and_counts_its_step_once() {
     let rig = Rig::named("prefix-alias").await;
     let mut answer = row("a2", "assistant", 4, Some("stop"));
     answer["message"]["usage"] = json!({"input":17, "output":3, "cacheRead":0, "cacheWrite":0});
@@ -1010,8 +1013,8 @@ fn session_rows(rig: &Rig) -> std::collections::BTreeMap<String, Vec<Vec<String>
 #[tokio::test]
 async fn a_prefix_rewrite_cuts_a_long_line_without_reading_kept_bodies() {
     let rig = Rig::named("prefix-long").await;
-    // Keep the host idle: observing an active person's run may legitimately fetch its
-    // latest reply, independently of the prefix rewrite's kept-body cost.
+    // Mark this session as not a person-driven head. Observing a head's person's run
+    // can fetch that run's latest reply, a body read unrelated to the prefix rewrite.
     let mut idle = rig.runner.session(&rig.reference).unwrap().unwrap();
     idle.head = false;
     rig.runner

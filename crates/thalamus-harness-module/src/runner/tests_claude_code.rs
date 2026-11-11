@@ -575,8 +575,9 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
 }
 
 /// After an interrupt Claude Code merges the stopped prompt with the record of the
-/// interruption into one message. The entries before it keep their ids and numbers on a
-/// history line; the merged message and what follows are stored after them in place.
+/// interruption into one message. The entries before it keep their ids and numbers on
+/// the same history line, whose history version rises; the merged message and what
+/// follows replace the newer entries in place.
 #[tokio::test]
 async fn a_rewritten_newest_message_keeps_what_came_before() {
     let rig = Rig::new(&before_resume()).await;

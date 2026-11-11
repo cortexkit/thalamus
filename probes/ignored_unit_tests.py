@@ -503,7 +503,7 @@ LOCAL_HOST_BINARY = {
     # run's end settles its record, publishes nothing, and is what reads list.
     "thalamus-harness-module runner::tests_claude_code_real::stop_all::real_claude_code_stop_all_stops_a_long_mutating_call_and_ends_the_turn_once",
     "thalamus-harness-module runner::tests_claude_code_real::stop_all::real_claude_code_a_result_after_stop_alls_run_end_settles_the_record_and_publishes_nothing",
-    "thalamus-harness-module runner::tests_claude_code_real::host_parts::real_claude_code_marks_the_interrupt_marker_only_with_the_switch_on",
+    "thalamus-harness-module runner::tests_claude_code_real::host_parts::real_claude_code_marks_interrupt_parts_and_cuts_a_resumed_tool_turn_in_place_without_kept_body_reads",
     # Photos and files on Claude Code: a send's uploads reach the model as stdin image
     # and document blocks with their bytes (an unsupported type refused before sending),
     # a send of files alone lands where Claude Code first sent it, media bytes are read

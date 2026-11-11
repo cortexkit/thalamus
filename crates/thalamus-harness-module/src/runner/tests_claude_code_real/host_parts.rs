@@ -109,11 +109,15 @@ async fn reads(rig: &Rig, binding: &super::super::Binding) -> (Value, Value, Val
 /// rows mark exactly that block, with code `interrupted`, and nothing in the person's
 /// later prompt of the marker's own text; raw history carries no facts. With the switch
 /// off (as shipped), nothing is marked and every reply is as before.
-/// A completed turn leaves a kept prefix, and after a restart the next turn runs a tool:
-/// its merged interruption rewrites the suffix in place without reading kept bodies.
+///
+/// The turn before the stop gives the session entries that the merge keeps. After a
+/// restart, the next turn runs a tool and makes Claude Code merge the stopped prompt
+/// with its interruption marker. The runner cuts the line in place after the entries
+/// it keeps, without reading their bodies through the store.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
-async fn real_claude_code_marks_the_interrupt_marker_only_with_the_switch_on() {
+async fn real_claude_code_marks_interrupt_parts_and_cuts_a_resumed_tool_turn_in_place_without_kept_body_reads(
+) {
     let mut rig = Rig::start("real-claude-code-host-parts").await;
     let binding = rig.binding("cc-host-parts");
     let first = rig.turn(&binding, json!({"prompt":"[[script:plain]] before the stop", "send_id":"cc-before", "model":model(), "plan":plan()})).await;
