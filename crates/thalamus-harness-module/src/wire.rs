@@ -1218,6 +1218,13 @@ pub async fn serve_with_services<R: AsyncRead + Unpin>(
                             .as_ref()
                             .and_then(|(_, _, _, identity)| identity.clone())
                         else {
+                            // Logged for the same reason as any refused send
+                            // (`log_refused_send`): the sender's messages never arrive, and
+                            // nothing else records why.
+                            if method == cortexkit_role_llm_runner::ops::SESSION_SEND {
+                                tracing::info!(target: "runner", code = "invalid_params",
+                                    "a session.send was refused: its route has no bind identity");
+                            }
                             send(
                                 tx,
                                 error(&frame, "invalid_params", "the route has no bind identity")?,
@@ -1276,7 +1283,10 @@ pub async fn serve_with_services<R: AsyncRead + Unpin>(
                                     match runner.dispatch(&runner_binding, &frame.body).await {
                                         Ok(text) if bare => bare_reply(&frame, &text),
                                         Ok(text) => runner_reply(&frame, &text),
-                                        Err(refusal) => refusal_frame(&frame, &refusal),
+                                        Err(refusal) => {
+                                            log_refused_send(&method, &runner_binding, &refusal);
+                                            refusal_frame(&frame, &refusal)
+                                        }
                                     };
                                 if let Ok(frame) = response {
                                     let _ = send(&egress, frame).await;
@@ -1411,6 +1421,32 @@ pub(crate) fn runner_reply_body(text: &str) -> Result<Vec<u8>, serde_json::Error
 /// never the `result` envelope role replies carry.
 fn stream_frame(request: &Frame, event: serde_json::Value) -> Result<Frame, Error> {
     reply(request, FrameType::StreamData, event)
+}
+
+/// Log a refused `session.send`: who sent it, to which session, the refusal's code and the
+/// member it names. A refusal writes nothing to the store, so without this line a sender
+/// whose messages never arrive can't be told from one whose sends are refused. Only sends
+/// are logged: a refused read or status poll can repeat many times a second.
+fn log_refused_send(
+    method: &str,
+    binding: &crate::runner::Binding,
+    refusal: &crate::runner::Refusal,
+) {
+    if method != cortexkit_role_llm_runner::ops::SESSION_SEND {
+        return;
+    }
+    let caller = binding
+        .attested()
+        .map(|principal| format!("{principal:?}"))
+        .unwrap_or_default();
+    let field = refusal
+        .detail
+        .as_ref()
+        .and_then(|detail| detail["field"].as_str())
+        .unwrap_or("-");
+    tracing::info!(target: "runner", caller = %caller, harness = %binding.identity.harness,
+        session = %binding.identity.session, code = %refusal.code, field,
+        "a session.send was refused");
 }
 
 fn refusal_frame(request: &Frame, refusal: &crate::runner::Refusal) -> Result<Frame, Error> {
