@@ -742,9 +742,12 @@ async fn real_claude_code_declares_its_session_to_astrocyte_before_its_first_req
         "Claude Code's config folder is {}",
         config.display()
     );
+    // `owner_session` is the name the session's owner addresses it by, which its step
+    // events carry, never Claude Code's own id or the runner's reference.
     assert_eq!(
         roots,
         json!({"version": 1, "roots": [{"session": id, "session_ref": reference,
+            "owner_session": "cc-billing",
             "path": config, "owner_principal": "prefrontal-core", "state": "active",
             "done_at_ms": null}]})
     );
@@ -823,6 +826,7 @@ async fn real_claude_code_head_starts_idle_and_takes_its_first_message_from_a_pl
     assert_eq!(
         roots["roots"],
         json!([{"session": id.to_string(), "session_ref": binding.session_ref().unwrap(),
+            "owner_session": "cctest-head",
             "path": folder.canonicalize().unwrap().join("config"),
             "owner_principal": "prefrontal-core", "state": "active", "done_at_ms": null}]),
         "{roots}"
