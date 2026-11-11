@@ -575,8 +575,9 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
 }
 
 /// After an interrupt Claude Code merges the stopped prompt with the record of the
-/// interruption into one message. The entries before it keep their ids and numbers on a
-/// new history line; the merged message and what follows are stored after them.
+/// interruption into one message. The entries before it keep their ids and numbers on
+/// the same history line, whose history version rises; the merged message and what
+/// follows replace the newer entries in place.
 #[tokio::test]
 async fn a_rewritten_newest_message_keeps_what_came_before() {
     let rig = Rig::new(&before_resume()).await;
@@ -584,6 +585,12 @@ async fn a_rewritten_newest_message_keeps_what_came_before() {
     let first = rig.runner.stored_mids(&rig.reference()).unwrap();
     assert_eq!(first.len(), 10, "the interrupted request's messages");
     let head = rig.call("session.head", json!({})).await;
+    let lineage = rig
+        .runner
+        .session(&rig.reference())
+        .unwrap()
+        .unwrap()
+        .lineage;
     std::fs::write(&rig.file, SESSION).unwrap();
     rig.catch_up().await;
     let now = rig.runner.stored_mids(&rig.reference()).unwrap();
@@ -596,6 +603,14 @@ async fn a_rewritten_newest_message_keeps_what_came_before() {
     );
     assert_ne!(now[9], first[9], "the stopped prompt was merged");
     let after = rig.call("session.head", json!({})).await;
+    assert_eq!(
+        rig.runner
+            .session(&rig.reference())
+            .unwrap()
+            .unwrap()
+            .lineage,
+        lineage
+    );
     assert!(
         after["history_version"].as_u64() > head["history_version"].as_u64(),
         "{head} then {after}"
@@ -2373,6 +2388,7 @@ async fn a_pre_deploy_history_moves_to_provider_ids_in_one_write() {
     let hashed: Vec<String> = journal.iter().map(|entry| entry.hash_mid.clone()).collect();
     assert_eq!(rig.runner.stored_mids(&reference).unwrap(), hashed);
     let before = everything_read(&rig, &runs).await;
+    let lineage = rig.runner.session(&reference).unwrap().unwrap().lineage;
     assert_eq!(before["usage"]["input_tokens"], 100, "{before}");
     assert_eq!(before["usage"]["output_tokens"], 20, "{before}");
     assert_eq!(before["runs"][0]["input_tokens"], 30, "{before}");
@@ -2425,6 +2441,10 @@ async fn a_pre_deploy_history_moves_to_provider_ids_in_one_write() {
         .remove(&(reference.clone(), RewriteStep::Finished));
     rig.catch_up().await;
     let after = everything_read(&rig, &runs).await;
+    assert_eq!(
+        rig.runner.session(&reference).unwrap().unwrap().lineage,
+        lineage
+    );
     assert_eq!(
         after["version"].as_u64(),
         Some(before["version"].as_u64().unwrap() + 1),

@@ -2240,8 +2240,10 @@ impl ClaudeCodeHost {
                 (stored.len(), common)
             }
         };
-        // Claude Code rewrote a message the runner holds: after an interrupt it merges the
-        // stopped prompt with the record of the interruption into one message.
+        // The runner and journal agree only on their first `common` entries. Claude Code
+        // can change a stored message's bytes with the same provider id (digest mismatch),
+        // or merge a stopped prompt with its interruption marker (id mismatch). Keep
+        // those first `common` entries and replace everything after them with the journal's.
         let rewritten = common < stored && common < len;
         let held = if rewritten { common } else { stored };
         let fresh: Vec<super::journal::EntryRef> =

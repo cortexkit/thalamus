@@ -40,10 +40,10 @@ impl Runner {
     }
 
     /// [`Self::batch_locked`] for a host that rewrote the session's history after its
-    /// first `rewrite.count` entries, `batch` holding every message after those: the move
-    /// to a line holding only the survivors ([`super::lineage::SurvivorMove`]) and the
-    /// intake of `batch` are one write, so no reader sees the survivors without what
-    /// follows them, and a write that doesn't finish changes nothing.
+    /// first `rewrite.count` entries, `batch` holding every message after those: the cut
+    /// (or a copy of the kept entries, see [`super::lineage::PrefixPlan`]) and intake are
+    /// one write, so no reader sees the kept entries without what follows them. A write
+    /// that doesn't finish changes nothing.
     pub(super) async fn batch_locked_after_prefix(
         &self,
         session_ref: &str,
@@ -65,6 +65,42 @@ impl Runner {
         rewrite: Option<super::lineage::PrefixRewrite>,
         read_at: DispatchMark,
     ) -> Result<BatchAck, &'static str> {
+        let mut force_copy = false;
+        // A window change can make a planned cut unfit by the time of its write. That
+        // failed transaction left neither the cut nor any batch intake behind, so retry
+        // once with the copy forced. A copy cannot report PREFIX_UNFIT: at most two
+        // attempts run, and any other refusal ends the loop immediately.
+        loop {
+            let result = self
+                .batch_locked_attempt(
+                    session_ref,
+                    &mut batch,
+                    observe,
+                    guard,
+                    rewrite.as_ref().map(|rewrite| (rewrite, force_copy)),
+                    read_at,
+                )
+                .await;
+            if matches!(result, Err(super::lineage::PREFIX_UNFIT)) && !force_copy {
+                force_copy = true;
+                continue;
+            }
+            return result;
+        }
+    }
+
+    /// Validate, plan and write one batch. `rewrite` pairs the host's prefix rewrite
+    /// with whether to skip an in-place cut and force a copy of the kept entries.
+    /// `PREFIX_UNFIT` asks the wrapper to retry; other errors are batch refusals.
+    async fn batch_locked_attempt(
+        &self,
+        session_ref: &str,
+        batch: &mut Batch,
+        observe: bool,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        rewrite: Option<(&super::lineage::PrefixRewrite, bool)>,
+        read_at: DispatchMark,
+    ) -> Result<BatchAck, &'static str> {
         let mut session = self
             .session(session_ref)
             .map_err(unreadable!())?
@@ -78,24 +114,32 @@ impl Runner {
         if session.parked {
             return Err("host_parked");
         }
-        // From here on the session is read as the move leaves it: on its new line, where
-        // the survivors keep their numbers and every message after them is new.
+        // A cut needs only the entry index, with no kept body read from the host. A copy
+        // reads the kept bodies and replaces `session` with its planned new-line record.
         let moving = match rewrite {
-            Some(rewrite) => {
-                // A turn stored earlier without an owner is settled on the line it was
-                // stored on, before the move leaves that line.
+            Some((rewrite, force_copy)) => {
+                // Settle a previously unowned turn on the line where it was stored,
+                // before the cut removes entries or the copy moves to another line.
                 self.settle_deferred_turns(session_ref, &session)
                     .map_err(unreadable!())?;
                 let moving = self
-                    .plan_surviving_prefix(session_ref, session, rewrite.count, guard)
+                    .plan_prefix_rewrite(
+                        session_ref,
+                        &mut session,
+                        rewrite.count,
+                        force_copy,
+                        guard,
+                    )
                     .await?;
-                session = moving.session.clone();
-                Some((moving, rewrite.earlier_ids))
+                Some((moving, &rewrite.earlier_ids))
             }
             None => None,
         };
-        // A message the rewrite stores again, under its id or under the id it was stored
-        // under before, keeps the run its removed entry had and the time it was stored.
+        // A message stored again keeps the run, write time and delivery its removed
+        // entry had, whether its id is unchanged or `earlier_ids` maps its new id to the
+        // earlier one. The plan recorded those facts before the cut or copy changes the
+        // current history. Run ownership, usage/step marks, recorded calls and part
+        // numbers survive a cut by themselves (store::truncate's module notes).
         let restored = |mid: &str| -> Option<&super::lineage::RemovedEntry> {
             let (moving, earlier) = moving.as_ref()?;
             moving
@@ -162,7 +206,7 @@ impl Runner {
                 .store
                 .write(session_ref, |tx| {
                     let (_, mut state) = tx.transport()?;
-                    // The line the session is on (a rewrite's move isn't written here).
+                    // The line the session is on; the rewrite is not written here.
                     state["lineage"] = json!(batch.lineage);
                     state["ingest_error"] = json!("invalid_message");
                     state["refusal"] = json!({"reason":"transcript_unreadable"});
@@ -187,7 +231,7 @@ impl Runner {
             return Err("invalid_message");
         }
         // A turn stored earlier without an owner may have one by now. Settle it first, so
-        // the entries below follow its run (a rewrite settled it before planning its move).
+        // the entries below follow its run (a rewrite settled it before planning its cut or copy).
         if moving.is_none() {
             self.settle_deferred_turns(session_ref, &session)
                 .map_err(unreadable!())?;
@@ -227,7 +271,7 @@ impl Runner {
             .store
             .snapshot(session_ref, |tx| {
                 let current = match &moving {
-                    // The new line isn't written yet.
+                    // The planned cut or copy has not been written yet.
                     Some((moving, _)) => moving.newest_kept_run(),
                     None => tx.newest_entry_run(&session.lineage)?.flatten(),
                 };
@@ -258,7 +302,7 @@ impl Runner {
                     }
                     let unnumbered = match tx.message_assignment(&message.mid)? {
                         None => true,
-                        // A number the move forgets before the message is stored.
+                        // A number the rewrite forgets before the message is stored.
                         Some(assigned) => moving.as_ref().is_some_and(|(moving, _)| {
                             moving.forgets(&message.mid, assigned.ordinal)
                         }),
@@ -434,11 +478,11 @@ impl Runner {
             .store
             .write(session_ref, |tx| {
                 if let Some((moving, earlier)) = &moving {
-                    moving.write(tx)?;
+                    moving.write(tx, now)?;
                     super::lineage::rewrite_step(session_ref, super::lineage::RewriteStep::Moved)?;
                     // A step counted under the id its message had before is the same
                     // step stored again: it isn't counted twice.
-                    for (mid, earlier) in earlier {
+                    for (mid, earlier) in *earlier {
                         if mid != earlier && moving.removed(earlier).is_some() {
                             tx.count_step_as(earlier, mid)?;
                         }
@@ -670,7 +714,7 @@ impl Runner {
                     state["render_seq"] = json!(render_seq);
                     state["last_step"] = json!(step);
                 }
-                if let Some(refusal) = batch.refusal {
+                if let Some(refusal) = &batch.refusal {
                     tx.refuse_window(&refusal.reason, now)?;
                     state["refusal"] = json!(refusal);
                 }
@@ -695,6 +739,17 @@ impl Runner {
             })
             .map_err(|error| {
                 let detail = error.to_string();
+                if detail.contains(super::lineage::PREFIX_MOVED) {
+                    // The line changed between the plan's read and this write. The
+                    // transaction rolled back; SESSION_BUSY asks the host to read and
+                    // hand over the messages again, as after a stale plan_survivors read.
+                    return crate::bridge::shim_v4::SESSION_BUSY;
+                }
+                if detail.contains(super::lineage::PREFIX_UNFIT) {
+                    // Leave this control signal unrecorded: batch_locked_inner retries
+                    // once with a copy, rather than handing the signal to the host.
+                    return super::lineage::PREFIX_UNFIT;
+                }
                 // A test stopped the module mid-write: nothing after that point runs.
                 if super::lineage::rewrite_interrupted(&detail) {
                     return "rewrite_interrupted";

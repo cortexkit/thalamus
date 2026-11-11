@@ -174,12 +174,7 @@ impl Runner {
                         end: catalog.end,
                         keep_end,
                     };
-                    let outcome = tx.truncate_line(&cut, now)?;
-                    if matches!(outcome, CutOutcome::Cut(_)) {
-                        // Nothing before `keep_end` changed: a history cursor anchored
-                        // before it still holds.
-                        tx.note_history_rewrite(Some(keep_end))?;
-                    }
+                    let outcome = tx.cut_current_line(&cut, now)?;
                     Ok(Some((
                         outcome,
                         usize::try_from(keep_end - catalog.first_ordinal).unwrap_or(usize::MAX),

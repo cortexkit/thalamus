@@ -1,6 +1,6 @@
-//! A session's history lines: the id of each, the cut that removes a line's newest
-//! entries in place when the host undid them, and the move to a new line that keeps only
-//! the entries a host's rewrite left.
+//! A session's history lines and their ids. When a host removes or replaces its newest
+//! messages, the runner keeps the entries before them by cutting the current line in
+//! place, or by copying those entries to a new line when the cut cannot be made.
 use super::*;
 use crate::bridge::shim_v4::{Batch, BatchAck};
 
@@ -120,15 +120,7 @@ impl Runner {
         let now = self.now();
         let outcome = self
             .store
-            .write(session_ref, |tx| {
-                let outcome = tx.truncate_line(&cut, now)?;
-                if matches!(outcome, store::truncate::CutOutcome::Cut(_)) {
-                    // The cut raised the history version and changed nothing before
-                    // `keep_end`: a history cursor anchored before it still holds.
-                    tx.note_history_rewrite(Some(cut.keep_end))?;
-                }
-                Ok(outcome)
-            })
+            .write(session_ref, |tx| tx.cut_current_line(&cut, now))
             .map_err(unreadable!())?;
         match outcome {
             store::truncate::CutOutcome::Cut(_) => {}
@@ -219,11 +211,90 @@ pub(super) struct PrefixRewrite {
     pub(super) earlier_ids: std::collections::BTreeMap<String, String>,
 }
 
+/// How a host's rewrite keeps the current line's first `count` entries. Those kept
+/// entries are the survivors; the messages after them are removed or replaced.
+///
+/// A cut is unfit when the retained window or its compaction boundary prevents it
+/// ([`store::Tx::line_cut_unfit`]). A copy is also used when nothing follows the prefix,
+/// or when a cut planned as fit becomes unfit before its write.
+pub(super) enum PrefixPlan {
+    /// Cut the current line in place without reading any kept body from the host.
+    Cut {
+        /// The line and end that must still match, and where its new end will be.
+        cut: store::truncate::LineCut,
+        /// Run, write time and delivery facts of the removed entries, by message id.
+        removed: std::collections::BTreeMap<String, RemovedEntry>,
+        /// The run of the newest entry before the cut, if that entry has a run.
+        newest_kept_run: Option<String>,
+    },
+    /// Copy the kept entries to a new line with their planned bodies ([`SurvivorMove`]).
+    Copy(Box<SurvivorMove>),
+}
+
+/// A control signal carried by the database error that aborts [`PrefixPlan::write`]:
+/// the session is missing or expired, or its current line or end no longer matches the
+/// plan. The store's write closure can fail only with a `rusqlite::Error`, so the signal
+/// travels as its parameter-name string. Intake recognises it by substring and refuses `SESSION_BUSY`,
+/// asking the host to read and submit the messages again.
+pub(super) const PREFIX_MOVED: &str = "prefix_line_moved";
+/// A control signal carried the same way as [`PREFIX_MOVED`]: the planned cut is now
+/// unfit. Intake rolls back the write and retries once with a copy of the kept entries;
+/// this signal is consumed by that retry and is not handed to the host as a refusal.
+pub(super) const PREFIX_UNFIT: &str = "prefix_cut_unfit";
+
+impl PrefixPlan {
+    /// The facts a removed entry gives to the same message when it is stored again.
+    pub(super) fn removed(&self, mid: &str) -> Option<&RemovedEntry> {
+        match self {
+            Self::Cut { removed, .. } => removed.get(mid),
+            Self::Copy(moving) => moving.removed(mid),
+        }
+    }
+
+    /// The run of the newest kept entry, as intake will read it after the cut or copy.
+    pub(super) fn newest_kept_run(&self) -> Option<String> {
+        match self {
+            Self::Cut {
+                newest_kept_run, ..
+            } => newest_kept_run.clone(),
+            Self::Copy(moving) => moving.newest_kept_run(),
+        }
+    }
+
+    /// Whether this write forgets `mid`'s lifetime number, so intake treats it as new.
+    /// A cut forgets every number from its new end on. A copy also sweeps numbers for
+    /// absent messages before that end, within its retained window ([`SurvivorMove::forgets`]).
+    pub(super) fn forgets(&self, mid: &str, ordinal: u64) -> bool {
+        match self {
+            Self::Cut { cut, .. } => ordinal >= cut.keep_end,
+            Self::Copy(moving) => moving.forgets(mid, ordinal),
+        }
+    }
+
+    /// Keep the prefix in this transaction, before intake appends its replacement.
+    /// An invalidated cut plan aborts the transaction with [`PREFIX_MOVED`] or
+    /// [`PREFIX_UNFIT`]; intake maps those signals to a fresh host read or a copy retry.
+    pub(super) fn write(&self, tx: &mut store::Tx<'_>, now: u64) -> rusqlite::Result<()> {
+        match self {
+            Self::Copy(moving) => moving.write(tx),
+            Self::Cut { cut, .. } => match tx.cut_current_line(cut, now)? {
+                store::truncate::CutOutcome::Cut(_) => Ok(()),
+                store::truncate::CutOutcome::Moved => {
+                    Err(rusqlite::Error::InvalidParameterName(PREFIX_MOVED.into()))
+                }
+                store::truncate::CutOutcome::Unfit(_) => {
+                    Err(rusqlite::Error::InvalidParameterName(PREFIX_UNFIT.into()))
+                }
+            },
+        }
+    }
+}
+
 /// The steps of [`Runner::replace_after_prefix`]'s one write, after each of which a test
 /// can interrupt it ([`rewrite_step`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum RewriteStep {
-    /// The session moved to a line holding only the survivors.
+    /// The prefix is kept, by a cut in place or a move to a new line.
     Moved,
     /// Steps counted under their earlier ids were marked counted under their ids now.
     Rekeyed,
@@ -302,8 +373,8 @@ pub(super) struct SurvivorMove {
     now: u64,
 }
 
-/// What an entry a [`SurvivorMove`] removes held that the same message keeps when it is
-/// stored again after the survivors.
+/// Facts of an entry removed by a cut or a [`SurvivorMove`] that the same message keeps
+/// when it is stored again after the kept prefix.
 pub(super) struct RemovedEntry {
     /// The run it belonged to, if any.
     pub(super) run_id: Option<String>,
@@ -369,6 +440,86 @@ impl SurvivorMove {
 }
 
 impl Runner {
+    /// Plan how intake keeps `session`'s first `count` entries, without writing them.
+    /// A cut uses only the entry index and leaves `session` and `guard` unchanged.
+    /// `force_copy` skips the cut even if it would fit; intake uses it to retry a cut
+    /// that became unfit when written.
+    ///
+    /// A copy reads the kept bodies, releasing `guard` only for bodies the host must
+    /// serve and taking it again before checking whether the session changed. On success
+    /// it replaces `*session` with the record as the move to the new line will leave it.
+    /// `Err` is a refusal for the whole batch, including `SESSION_BUSY` when the unlocked
+    /// read went stale; no plan is written and `session` is unchanged on that error.
+    pub(super) async fn plan_prefix_rewrite(
+        &self,
+        session_ref: &str,
+        session: &mut SessionRecord,
+        count: usize,
+        force_copy: bool,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<PrefixPlan, &'static str> {
+        let plan = self
+            .store
+            .snapshot(session_ref, |tx| {
+                let catalog = tx.entry_catalog(&session.lineage)?;
+                let keep_end = catalog
+                    .first_ordinal
+                    .saturating_add(count as u64)
+                    .min(catalog.end);
+                let reason = if keep_end == catalog.end {
+                    Some("nothing_to_cut")
+                } else {
+                    tx.line_cut_unfit(&session.lineage, keep_end)?
+                }
+                .or(force_copy.then_some("cut_became_unfit"));
+                if let Some(reason) = reason {
+                    return Ok(Err(reason));
+                }
+                let mut removed = std::collections::BTreeMap::new();
+                for ordinal in keep_end..catalog.end {
+                    let entry = tx
+                        .entry_index_at(&session.lineage, ordinal)?
+                        .ok_or(rusqlite::Error::InvalidQuery)?;
+                    removed.insert(
+                        entry.mid,
+                        RemovedEntry {
+                            run_id: entry.run_id,
+                            written_at: entry.written_at,
+                            delivered_as: entry.delivered_as,
+                        },
+                    );
+                }
+                let newest_kept_run = if keep_end > catalog.first_ordinal {
+                    tx.entry_index_at(&session.lineage, keep_end - 1)?
+                        .and_then(|entry| entry.run_id)
+                } else {
+                    None
+                };
+                Ok(Ok(PrefixPlan::Cut {
+                    cut: store::truncate::LineCut {
+                        lineage: session.lineage.clone(),
+                        end: catalog.end,
+                        keep_end,
+                    },
+                    removed,
+                    newest_kept_run,
+                }))
+            })
+            .map_err(unreadable!())?;
+        match plan {
+            Ok(plan) => Ok(plan),
+            Err(reason) => {
+                let moving = self
+                    .plan_surviving_prefix(session_ref, session.clone(), count, guard)
+                    .await?;
+                tracing::warn!(target: "runner", session = %session_ref, reason,
+                    entries_copied = moving.kept.len(), "prefix rewrite requires a survivor copy");
+                *session = moving.session.clone();
+                Ok(PrefixPlan::Copy(Box::new(moving)))
+            }
+        }
+    }
+
     /// The host removed messages the runner held (a person undid turns), and `rows` are
     /// the session's messages that survived, oldest first: each one a message the runner
     /// already stored, ending with the newest survivor. The session moves to a new history
@@ -385,14 +536,11 @@ impl Runner {
             .await
     }
 
-    /// [`Self::keep_surviving_history`] for a host that rewrote its history after the
-    /// session's first `count` entries: those survive, the rest are gone. Claude Code
-    /// does this when it merges an interrupted prompt with the record of the interruption
-    /// into one message, and its follower takes the messages after the survivors in with
-    /// the same write ([`Self::replace_after_prefix`]); this move alone is the reference
-    /// the undo tests compare a cut in place with. The survivors are the entries the
-    /// runner holds, read back with the ids they are indexed under, so a session whose
-    /// bodies name no id keeps them.
+    /// Copy the current line's first `count` entries to a new line and discard the rest
+    /// from the session's current history. Tests use this unconditional copy as a
+    /// reference for a cut in place; unlike [`Self::replace_after_prefix`], it stores no
+    /// replacement messages. Bodies are read back with their indexed ids, so entries
+    /// whose bodies name no id keep the ids the runner stored them under.
     #[cfg(test)]
     pub(crate) async fn keep_surviving_prefix(
         &self,
@@ -403,14 +551,15 @@ impl Runner {
             .await
     }
 
-    /// [`Self::keep_surviving_prefix`] and the intake of `batch`, the messages that now
-    /// follow the survivors, in one write ([`Self::batch_locked_after_prefix`]): a reader
-    /// sees either the history as it was or the whole history the host now holds, never
-    /// the survivors alone, and an interrupted attempt changes nothing.
+    /// Keep the session's first `count` entries and store `batch` after them in one write
+    /// ([`Self::batch_locked_after_prefix`]). A cut keeps the current line in place; a
+    /// copy to a new line is used when the cut cannot be made ([`PrefixPlan`]). A reader
+    /// sees either the history as it was or the whole replacement, never the kept prefix
+    /// alone, and an interrupted write changes nothing.
     ///
     /// `earlier_ids` maps the id of each message in `batch` that the host once named
-    /// otherwise to that earlier id: Claude Code's answers were stored under their content
-    /// hash before they were stored under their provider message id. A message stored
+    /// otherwise to that earlier id: a Claude Code answer may be identified by its
+    /// content hash or its provider message id. A message stored
     /// again keeps the run its removed entry had, and a model step counted under its
     /// earlier id isn't counted again. `read_at` is where the hand-outs of calls stood when
     /// the host began reading the rows ([`Self::batch_read_at`]).

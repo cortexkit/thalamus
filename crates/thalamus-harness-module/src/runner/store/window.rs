@@ -165,16 +165,15 @@ impl Tx<'_> {
         Ok((assigned.ordinal < self.window_first(lineage)?).then_some(assigned))
     }
 
-    /// After the session moved to `lineage` by copying the entries that survived a host's
-    /// rewrite, forget every number the lifetime index holds for a message the line
-    /// doesn't hold: the removed entries' numbers, as cutting a line in place forgets them
-    /// (`Tx::truncate_line`), and any number an earlier move left behind. A host that sends
-    /// one of those messages again then has it stored as new, and intake treats it as new
-    /// throughout: its run, its events and its calls. Numbers below the line's retained
-    /// window stay, since a compaction cut removed those entries from the window, not from
-    /// the history. The work is one lookup per index row the session holds from the
-    /// window's first number on: one per entry the copy wrote again, plus one per message
-    /// the line no longer holds.
+    /// After a copy to `lineage`, forget lifetime numbers at or above its retained
+    /// window's first ordinal when the line has no entry for their message. This also
+    /// sweeps absent messages' assignments inside the copied prefix; an in-place cut
+    /// only forgets numbers from its new end on, without inspecting that prefix
+    /// ([`Self::truncate_line`]). Numbers below the window stay because compaction removed
+    /// their entries from the window, not from history. A forgotten message is new to
+    /// subsequent intake, including its run attribution, events and calls. The copy's
+    /// sweep does one indexed entry lookup per lifetime-index row from the window's
+    /// first number on, including rows for kept entries and for absent messages.
     pub(crate) fn forget_numbers_off_line(&self, lineage: &str) -> rusqlite::Result<()> {
         let first = self.window_first(lineage)?;
         self.tx.execute(
