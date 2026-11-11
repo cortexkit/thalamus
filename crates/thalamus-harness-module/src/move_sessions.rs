@@ -352,6 +352,12 @@ pub(crate) const TABLES: &[(&str, Treatment)] = {
             "harness_runner_fork_callers",
             Refused("a fork of the session, which only OpenCode 2 sessions serve"),
         ),
+        (
+            "harness_runner_scenario_copy",
+            Refused(
+                "a scenario copy whose billing boundary belongs to this shared OpenCode 2 server",
+            ),
+        ),
     ]
 };
 

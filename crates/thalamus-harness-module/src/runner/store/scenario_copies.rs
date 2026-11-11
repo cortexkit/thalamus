@@ -1,0 +1,43 @@
+//! Durable billing boundaries for native scenario forks, including unadopted copies.
+
+use super::{decode, encode, SqliteStore, Tx};
+use crate::Error;
+use serde::{Deserialize, Serialize};
+
+pub(crate) const NAMESPACE: &str = "runner_scenario_copies";
+pub(crate) const VERSION: u32 = 1;
+
+pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
+    if db.migrate(NAMESPACE, &[cortexkit_store::Migration {
+        version: VERSION,
+        statements: "CREATE TABLE harness_runner_scenario_copy (native TEXT PRIMARY KEY, session_ref TEXT NOT NULL UNIQUE, imported_through_seq INTEGER NOT NULL CHECK(imported_through_seq >= 0), copied_at_ms INTEGER NOT NULL, caller_principal TEXT NOT NULL) WITHOUT ROWID;",
+    }])?.store_ahead() {
+        return Err("runner scenario copies schema ahead".into());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct Copy {
+    pub(crate) native: String,
+    pub(crate) session_ref: String,
+    pub(crate) imported_through_seq: u64,
+    pub(crate) copied_at_ms: u64,
+    pub(crate) caller_principal: subc_protocol::Principal,
+}
+
+pub(crate) fn all(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<Copy>> {
+    conn.prepare("SELECT native, session_ref, imported_through_seq, copied_at_ms, caller_principal FROM harness_runner_scenario_copy ORDER BY native")?
+        .query_map([], |row| Ok(Copy {
+            native: row.get(0)?, session_ref: row.get(1)?, imported_through_seq: row.get(2)?,
+            copied_at_ms: row.get(3)?, caller_principal: decode(&row.get::<_, String>(4)?)?,
+        }))?.collect()
+}
+
+impl Tx<'_> {
+    pub(crate) fn put_scenario_copy(&self, copy: &Copy) -> rusqlite::Result<()> {
+        self.tx.execute("INSERT INTO harness_runner_scenario_copy(native,session_ref,imported_through_seq,copied_at_ms,caller_principal) VALUES(?1,?2,?3,?4,?5)",
+            rusqlite::params![copy.native, copy.session_ref, copy.imported_through_seq, copy.copied_at_ms, encode(&copy.caller_principal)?])?;
+        Ok(())
+    }
+}

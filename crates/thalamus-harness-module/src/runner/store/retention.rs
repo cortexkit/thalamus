@@ -99,8 +99,9 @@ impl Store {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             // Fork children are declared from their own records (`runner::fork`).
             let forks = super::forks::billing_forks(tx)?;
+            let copies = super::scenario_copies::all(tx)?;
             billing
-                .publish(sessions, forks, done, clock)
+                .publish(sessions, forks, copies, done, clock)
                 .map_err(rusqlite::Error::ToSqlConversionFailure)
         })?)
     }

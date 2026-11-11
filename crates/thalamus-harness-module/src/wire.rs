@@ -73,6 +73,11 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
                     kind: ManagementOperationKind::Mutate,
                     description: None,
                 },
+                ManagementOperation {
+                    name: crate::scenario_copy::OPERATION.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: None,
+                },
             ],
             config_schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
             observability: vec![],
@@ -1206,6 +1211,43 @@ async fn serve_with_connectors<R: AsyncRead + Unpin>(
                         event_jobs.spawn(async move {
                             let answer = crate::agent_streams::serve_restore(
                                 restorer.as_deref(),
+                                principal.as_ref(),
+                                scoped,
+                                &frame.body,
+                            )
+                            .await;
+                            let response = match answer {
+                                Ok(result) => reply(
+                                    &frame,
+                                    FrameType::Response,
+                                    serde_json::json!({"result": result}),
+                                ),
+                                Err((code, message)) => error(&frame, code, &message),
+                            };
+                            if let Ok(response) = response {
+                                let _ = send(&egress, response).await;
+                            }
+                        });
+                        continue;
+                    }
+                    if frame.body.len() <= MAX_REQUEST_BYTES
+                        && crate::scenario_copy::is_copy(&frame.body)
+                    {
+                        while event_jobs.try_join_next().is_some() {}
+                        if event_jobs.len() >= QUEUE_CAPACITY {
+                            send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
+                            continue;
+                        }
+                        let principal = binding
+                            .as_ref()
+                            .and_then(|(principal, ..)| principal.clone());
+                        let scoped = binding
+                            .as_ref()
+                            .is_some_and(|(_, _, stamp, _)| stamp.is_some());
+                        let (runner, egress) = (runner.clone(), tx.clone());
+                        event_jobs.spawn(async move {
+                            let answer = crate::scenario_copy::serve(
+                                runner.as_deref(),
                                 principal.as_ref(),
                                 scoped,
                                 &frame.body,

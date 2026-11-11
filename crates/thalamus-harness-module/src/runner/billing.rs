@@ -48,6 +48,8 @@ struct SharedSession {
     owner_principal: String,
     state: String,
     done_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    imported_through_seq: Option<u64>,
 }
 
 /// A roots file entry. A shared entry is told apart by its `kind` and `sessions`, which
@@ -162,6 +164,7 @@ impl Billing {
         &self,
         sessions: Vec<(String, SessionRecord)>,
         forks: Vec<ForkItem>,
+        copies: Vec<super::store::scenario_copies::Copy>,
         done: Option<&str>,
         clock: &dyn Fn() -> u64,
     ) -> Result<Option<u64>, Error> {
@@ -169,6 +172,10 @@ impl Billing {
         let mut roots = BTreeMap::new();
         let mut done_at = None;
         let mut shared: Vec<SharedSession> = Vec::new();
+        let mut copies: BTreeMap<_, _> = copies
+            .into_iter()
+            .map(|copy| (copy.session_ref.clone(), copy))
+            .collect();
         for (reference, session) in sessions {
             if session.harness == crate::opencode2::HARNESS {
                 // OpenCode's own id: the live handle's, else the one published before
@@ -177,6 +184,7 @@ impl Billing {
                     .host
                     .as_ref()
                     .map(|host| host.native_id.0.clone())
+                    .or_else(|| copies.get(&reference).map(|copy| copy.native.clone()))
                     .or_else(|| {
                         document
                             .shared_sessions()
@@ -209,6 +217,9 @@ impl Billing {
                     }
                     .into(),
                     done_at_ms: timestamp,
+                    imported_through_seq: copies
+                        .remove(&reference)
+                        .map(|copy| copy.imported_through_seq),
                 });
                 continue;
             }
@@ -299,6 +310,21 @@ impl Billing {
                 return Err("duplicate OpenCode billing folder".into());
             }
         }
+        for (reference, copy) in copies {
+            let owner_principal = match copy.caller_principal {
+                Principal::Direct => crate::MODULE_ID.to_owned(),
+                Principal::Reserved { module_id } => module_id,
+                Principal::Unverified => return Err("scenario copy owner is not attested".into()),
+            };
+            shared.push(SharedSession {
+                session: copy.native,
+                session_ref: reference,
+                owner_principal,
+                state: "active".into(),
+                done_at_ms: None,
+                imported_through_seq: Some(copy.imported_through_seq),
+            });
+        }
         // A fork's child is done once the fork has finished; `done` naming a fork only
         // asks when it was first published done.
         for fork in forks {
@@ -320,6 +346,7 @@ impl Billing {
                 }
                 .into(),
                 done_at_ms: timestamp,
+                imported_through_seq: None,
             });
         }
         let mut entries: Vec<Entry> = roots.into_values().map(Entry::Folder).collect();

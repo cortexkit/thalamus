@@ -251,12 +251,7 @@ pub async fn serve_restore(
     scoped: bool,
     body: &[u8],
 ) -> Result<serde_json::Value, (&'static str, String)> {
-    if scoped || !matches!(principal, Some(subc_protocol::Principal::Direct)) {
-        return Err((
-            "caller_forbidden",
-            format!("{RESTORE_OPERATION} is the operator's: call it unscoped, as ck does"),
-        ));
-    }
+    admit_operator(RESTORE_OPERATION, principal, scoped)?;
     let Some(restorer) = restorer else {
         return Err((
             "unavailable",
@@ -278,6 +273,20 @@ pub async fn serve_restore(
         .run(request)
         .await
         .map_err(|error| ("unavailable", error.to_string()))
+}
+
+pub(crate) fn admit_operator(
+    operation: &str,
+    principal: Option<&subc_protocol::Principal>,
+    scoped: bool,
+) -> Result<(), (&'static str, String)> {
+    if scoped || !matches!(principal, Some(subc_protocol::Principal::Direct)) {
+        return Err((
+            "caller_forbidden",
+            format!("{operation} is the operator's: call it unscoped, as ck does"),
+        ));
+    }
+    Ok(())
 }
 
 /// Whether a management request names the restore operation.

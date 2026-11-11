@@ -50,6 +50,7 @@ mod retention;
 mod rich_ui;
 mod routing;
 mod run_params;
+mod scenario_copy;
 mod send;
 mod session_change;
 mod session_lock;

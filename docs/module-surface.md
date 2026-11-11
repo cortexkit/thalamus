@@ -219,15 +219,30 @@ a session is one it doesn't know how to move. It prints a JSON report: per sessi
 old and new reference, the boundary entry and the rows copied from each table.
 ## 4. Management operations
 
-The module declares three management operations: `events_get` (query), described in
+The module declares four management operations: `events_get` (query), described in
 [session events](harness-session-events.md#events_get), and `agent_streams.restore`
 (mutate), which `restore-agents` calls. `agent_streams.restore` answers only an unscoped
 direct caller, the operator, as `ck` reaches the module; every module is refused
 `caller_forbidden`, and while agent streams are off it is refused `unavailable`. Its
 params are `{dry_run?, sessions?}`; it answers each streamed session with `action`
-(`present`, `rebuild` on a dry run, `rebuilt`) or `refused {code, message}`. The
-`llm-runner/v1` ops are
-served on session-bound routes beside it (see
+(`present`, `rebuild` on a dry run, `rebuilt`) or `refused {code, message}`.
+
+`scenario.copy` (mutate) takes `{session}`, the native id of an idle session on the
+shared OpenCode 2 server. It admits the same unscoped operator as
+`agent_streams.restore`, and starts the server if necessary. OpenCode's native fork
+copies the whole settled history to a fresh session without writing the source;
+unfinished rows are not copied. It replies `{session_id, messages}`, counting the
+rows actually copied. Before replying, the module durably records the copy and
+atomically publishes its billing item with `imported_through_seq`, the copied
+session's maximum message sequence. Astrocyte skips those frozen rows but bills
+later turns normally. Bring the copy into the runner with `harness.host_start`,
+then `session.adopt`; until adoption its billing owner is the operator's module,
+and afterwards it is the adopter. The operator must wait until Astrocyte can use
+`imported_through_seq` to skip copied rows before using this operation on the live
+server. Scenario copies cannot be moved with `move-sessions`, so their billing
+boundary cannot be lost during a move.
+
+The `llm-runner/v1` ops are served on session-bound routes beside it (see
 [the llm-runner surface](harness-llm-runner.md)), and the `compaction-runner/v1` ops on
 the routes a session's compaction provider opens. Any other method is refused as
 `invalid_request`.

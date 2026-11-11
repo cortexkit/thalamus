@@ -1538,6 +1538,65 @@ impl Opencode2Host {
         self.client().await.map(|_| ())
     }
 
+    pub(crate) async fn copy_scenario(
+        &self,
+        native: &str,
+    ) -> Result<(String, u64, u64), (&'static str, String)> {
+        let unavailable = |error: String| ("unavailable", error);
+        let client = self
+            .client()
+            .await
+            .map_err(|error| unavailable(error.to_string()))?;
+        if client
+            .session(native)
+            .await
+            .map_err(|error| unavailable(error.to_string()))?
+            .is_none()
+        {
+            return Err((
+                "scenario_session_missing",
+                format!("no shared-server session {native}"),
+            ));
+        }
+        if client
+            .active(native)
+            .await
+            .map_err(|error| unavailable(error.to_string()))?
+        {
+            return Err((
+                "scenario_session_busy",
+                "the source session must be idle".into(),
+            ));
+        }
+        let copied = client
+            .fork(native)
+            .await
+            .map_err(|error| unavailable(error.to_string()))?;
+        let id = copied["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| unavailable("OpenCode's fork returned no session id".into()))?
+            .to_owned();
+        let database = stored_media::database(&self.server_key());
+        let session = id.clone();
+        let stats = tokio::task::spawn_blocking(move || {
+            crate::scenario_copy::copied_rows(&database, &session)
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|stats| stats);
+        match stats {
+            Ok((messages, through)) => Ok((id, messages, through)),
+            Err(error) => {
+                // A copy without a billing boundary must not remain available for adoption.
+                let removed = client.remove(&id).await;
+                Err(unavailable(format!(
+                    "cannot read copy {id}: {error}; cleanup: {removed:?}"
+                )))
+            }
+        }
+    }
+
     fn session(&self, key: &str) -> Option<SessionId> {
         self.attached
             .lock()

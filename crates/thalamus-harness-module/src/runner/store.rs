@@ -42,6 +42,7 @@ pub(crate) mod payer_queue;
 pub(crate) mod projections;
 pub(crate) mod provider_notice_keys;
 pub(crate) mod records;
+pub(crate) mod scenario_copies;
 
 /// A message a send delivered: `(message id, the send's sender, its template, whether the
 /// send kept its notice, whether its notice mark counts)`. The keep mark is llm-runner
@@ -877,6 +878,18 @@ impl Tx<'_> {
             "UPDATE harness_runner_tombstone SET deleted=1 WHERE session_ref=?1 AND lineage=?2",
             params![self.session_ref, lineage],
         )?;
+        // Keep the copied-usage boundary until the host's rows are gone, not merely retired.
+        // Journal replay can precede the migration that installs the copy table.
+        let copies_exist: bool = self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_runner_scenario_copy')",
+            [], |row| row.get(0),
+        )?;
+        if copies_exist {
+            self.tx.execute(
+                "DELETE FROM harness_runner_scenario_copy WHERE session_ref=?1 AND EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=?1 AND lineage=?2 AND deleted<>0)",
+                params![self.session_ref, lineage],
+            )?;
+        }
         Ok(())
     }
     /// Erase the session-owned tables, including event/error and adoption payloads.
@@ -1029,6 +1042,7 @@ impl Store {
         provider_notice_keys::enable(&store)?;
         stop_all_replies::enable(&store)?;
         forks::enable(&store)?;
+        scenario_copies::enable(&store)?;
         payer_queue::enable(&store)?;
         signed_floor::enable(&store)?;
         let opened = Self {

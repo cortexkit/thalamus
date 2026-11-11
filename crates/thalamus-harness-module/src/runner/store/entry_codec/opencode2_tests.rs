@@ -55,6 +55,26 @@ fn a_finished_step_reads_its_run_facts_and_usage() {
     );
 }
 
+#[test]
+fn fork_shaped_message_ids_are_opaque_and_keep_tool_identity() {
+    let mut row = assistant(
+        Some(20),
+        Some("tool-calls"),
+        json!([
+            {"type":"tool","id":"call_1","name":"read","state":{"status":"completed",
+             "input":{"path":"a"},"content":[{"type":"text","text":"body"}]}}
+        ]),
+    );
+    row["id"] = json!("msg_019abcdef012ABCDEFGHIJKLMN_12");
+    let entry = OpenCode2.decode(&row);
+    assert_eq!(entry.mid, Some("msg_019abcdef012ABCDEFGHIJKLMN_12"));
+    let call = OpenCode2.tool_call_at(&row, 0).unwrap();
+    assert_eq!(
+        call.call_key.as_deref(),
+        Some("msg_019abcdef012ABCDEFGHIJKLMN_12/call_1")
+    );
+}
+
 /// A reply's tool items are its run's calls, with what became of each: OpenCode 2
 /// keeps them in `content`, not in an OpenCode 1 `parts` list. A finished reply's item
 /// left running was cut off with its step; one the model was still writing never ran.

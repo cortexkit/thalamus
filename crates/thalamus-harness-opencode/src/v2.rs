@@ -59,6 +59,16 @@ impl Client {
         self.data("POST", "/api/session", Some(body)).await
     }
 
+    /// Copy the session's whole settled history through OpenCode's native fork.
+    pub async fn fork(&self, session: &str) -> Result<Value, ClientError> {
+        self.data(
+            "POST",
+            &format!("/api/session/{}/fork", segment(session)),
+            Some(json!({})),
+        )
+        .await
+    }
+
     /// The session, or `None` when the server holds no session with that id.
     pub async fn session(&self, id: &str) -> Result<Option<Value>, ClientError> {
         Ok(self
@@ -419,5 +429,58 @@ impl Client {
         })
         .await
         .map_err(|_| ClientError::Transport)?
+    }
+}
+
+#[cfg(test)]
+mod scenario_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn scenario_fork_posts_an_empty_body_to_the_encoded_native_session() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut bytes = [0; 1024];
+                let count = stream.read(&mut bytes).unwrap();
+                assert_ne!(count, 0);
+                request.extend_from_slice(&bytes[..count]);
+                if request
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .is_some_and(|end| request.len() >= end + 6)
+                {
+                    break;
+                }
+            }
+            let body = r#"{"data":{"id":"ses_new"}}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let client = Client::new(ServerEndpoint {
+            base_url: format!("http://{address}"),
+            password: "scenario-secret".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            client.fork("ses_source/with space").await.unwrap(),
+            json!({"id":"ses_new"})
+        );
+        let request = server.join().unwrap();
+        assert!(
+            request.starts_with("POST /api/session/ses_source%2Fwith%20space/fork HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert_eq!(request.split_once("\r\n\r\n").unwrap().1, "{}");
+        assert!(request
+            .to_ascii_lowercase()
+            .contains("authorization: basic "));
     }
 }

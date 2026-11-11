@@ -184,6 +184,7 @@ LOCAL_HOST_BINARY = {
     # less its counted reply, and the page and every notice carrying token counts name the
     # tokenizer that counted them (`token_family`).
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_pages_carry_a_steps_reasoning_estimate",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_scenario_copies_keep_numbering_and_isolate_turns",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_head_starts_without_a_turn_and_takes_its_first_send",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_start_refused_after_launch_leaves_no_session_it_created",
     # A head moved in with a long history is adopted within a few seconds while its
