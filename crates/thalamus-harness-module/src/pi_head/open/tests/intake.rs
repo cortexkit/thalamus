@@ -381,3 +381,50 @@ async fn a_long_catch_up_is_stored_in_bounded_writes() {
     assert_eq!(mids.last().map(String::as_str), Some("a299"));
     assert_eq!(writes() - before, 3, "600 entries, 200 a write");
 }
+
+/// A session under a compaction provider stores each reply without the tag number the
+/// model echoed at its start, so the stored body differs from the journal's line. The
+/// check a first read makes of the line's newest entries compares them as stored: an
+/// unchanged journal changes nothing. Compared with the journal's raw line instead, every
+/// tagged reply looked edited, and each attach cut the line and stored it again.
+#[tokio::test]
+async fn an_attach_finds_a_cleaned_reply_unchanged() {
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+    let f = fixture();
+    f.source.compaction.store(true, Ordering::SeqCst);
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(&f.endpoint.runner, &f.store, &mc);
+    let session = "cleaned-reply";
+    open_on_journal(&f, session).await;
+    let key = reference(session);
+    assert!(
+        f.endpoint
+            .runner
+            .session(&key)
+            .unwrap()
+            .unwrap()
+            .cleans_replies(),
+        "the session must store its replies cleaned for this to test anything"
+    );
+    pi_writes(
+        &f,
+        &key,
+        &[
+            user("u1", None, "first"),
+            reply("a1", "u1", "§2§ the answer"),
+            user("u2", Some("a1"), "second"),
+            reply("a2", "u2", "§4§ another"),
+        ],
+    );
+    f.endpoint.take_in(&key, false).await.unwrap();
+    let before = line(&f, &key);
+    assert_eq!(before.2, ["u1", "a1", "u2", "a2"]);
+    // A reader starting afresh, as after an attach, checks the line's newest entries.
+    f.endpoint.intake.forget(&key);
+    f.endpoint.take_in(&key, false).await.unwrap();
+    assert_eq!(
+        line(&f, &key),
+        before,
+        "an unchanged journal changed the line"
+    );
+}
