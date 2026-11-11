@@ -370,6 +370,13 @@ fn rate_limited(error: &cortexkit_role_llm_runner::run::RunError) -> bool {
     error.status == Some(429) || error.provider_code == "provider.rate-limit"
 }
 
+/// Providers whose usage limits always state when they end. An auth plugin's `exhausted`
+/// report for one of them that carries no reset time was not read from the refusing
+/// response: it is the plugin's guess at which limit a plain 429 hit. Such a report never
+/// reaches routing ([`Relay::report`]). A provider leaves this list once its plugin
+/// reports only the limits a response's own headers confirm.
+const LIMITS_STATE_THEIR_RESET: &[&str] = &["anthropic"];
+
 #[derive(Clone)]
 struct Admitted {
     id: String,
@@ -925,6 +932,17 @@ impl Relay {
                         return;
                     }
                 };
+                // Routing holds an account off new sessions for as long as a limit
+                // report says, and every session it moves to another account rewrites
+                // its whole prompt cache there. So a guessed limit is not forwarded. A
+                // run that then ends on the same 429 still backs the account off for
+                // the wait the provider named, when its admission is released.
+                if report["resets_at"].as_u64().is_none()
+                    && LIMITS_STATE_THEIR_RESET.contains(&admission.provider.as_str())
+                {
+                    tracing::warn!(target: "routing", provider = %admission.provider, limit_window, "dropped an exhausted report with no reset time: this provider's limits always state one");
+                    return;
+                }
                 let mut fields = json!({"limit_window": limit_window});
                 match report.get("pool") {
                     None | Some(Value::Null) => {}

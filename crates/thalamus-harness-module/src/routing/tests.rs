@@ -337,12 +337,46 @@ async fn served_maps_both_observations_preserves_headers_and_repeat_event_ids() 
     assert_eq!(observations[0]["admission_id"], calls[0].2["admission_id"]);
 }
 
+/// A limit report with no reset time, from a provider whose limits always state one, is the
+/// auth plugin's guess: nothing reaches routing for it. The same report with a reset time
+/// does, and so does one with none from a provider whose limits may come without.
 #[tokio::test]
-async fn exhausted_maps_all_windows_and_optional_reset() {
+async fn an_exhausted_report_with_no_reset_is_dropped_where_limits_always_state_one() {
     let fake = Fake::new();
     let relay = Relay::new(fake.clone());
     relay
         .account_for("s", "r", "anthropic", "opus", None, || 100)
+        .await;
+    relay
+        .account_for("other", "r", "openai", "gpt", None, || 100)
+        .await;
+    let guessed = json!({"account_id":"a","outcome":"exhausted","window":"7d"});
+    relay.report("s", 1, &guessed);
+    relay.report(
+        "s",
+        2,
+        &json!({"account_id":"a","outcome":"exhausted","window":"7d","resets_at":9000}),
+    );
+    relay.report("other", 3, &guessed);
+    let o = fake.observations(2).await;
+    // Reports reach routing in the order they were made, so a forwarded guess would be
+    // the first of three.
+    assert_eq!(o.len(), 2, "{o:?}");
+    assert_eq!(o[0]["kind"], "account_limit_exhausted");
+    assert_eq!(o[0]["limit_window"], "seven_day");
+    assert_eq!(o[0]["resets_at_ms"], 9000);
+    assert_eq!(o[1]["kind"], "account_limit_exhausted");
+    assert!(o[1].get("resets_at_ms").is_none(), "{o:?}");
+}
+
+#[tokio::test]
+async fn exhausted_maps_all_windows_and_optional_reset() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    // A provider whose limits may come without a reset time, so the report with none
+    // below is forwarded.
+    relay
+        .account_for("s", "r", "openai", "gpt", None, || 100)
         .await;
     for (seq, (window, pool)) in [("5h", None), ("7d", None), ("5h", Some("non-gemini"))]
         .into_iter()
@@ -677,7 +711,7 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
         assert_eq!(fields["outcome"], outcome, "{fields:?}");
     }
 
-    let exhausted = json!({"account_id":"a","outcome":"exhausted","window":"5h"});
+    let exhausted = json!({"account_id":"a","outcome":"exhausted","window":"5h","resets_at":9000});
     relay.report("other", 1, &json!({"outcome":"auth_failed"}));
     relay.report("other", 2, &exhausted);
     relay.report("s", 3, &json!({"account_id":"wrong","outcome":"served"}));
@@ -849,7 +883,7 @@ fn stored(store: &cortexkit_store::SqliteStore) -> Vec<(String, Option<String>)>
 }
 
 fn exhausted() -> Value {
-    json!({"account_id":"a","outcome":"exhausted","window":"5h"})
+    json!({"account_id":"a","outcome":"exhausted","window":"5h","resets_at":9000})
 }
 
 /// A relay on `store` asking `fake`, with an admission for session `s` and run `r`, and
