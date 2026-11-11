@@ -321,3 +321,63 @@ fn a_pi_call_is_mapped_again_when_its_result_arrives() {
     assert_eq!(read(&rows), 2, "the call and its result are mapped");
     assert_eq!(read(&rows), 0);
 }
+
+/// A call Pi will never answer takes Pi's `No result provided` once a user row follows
+/// it: the call's entry is mapped again when that row arrives, though neither its own row
+/// nor anything else it read changed.
+#[test]
+fn a_pi_call_is_mapped_again_when_a_row_closes_it_without_a_result() {
+    use cortexkit_role_compaction::part::{PartBody, ToolStatus};
+    let kept = MappedWindows::default();
+    let known = Known::default();
+    let mut rows = vec![
+        pi_row(
+            "e1",
+            1,
+            json!({"role": "user", "content": [{"type": "text", "text": "go"}]}),
+        ),
+        pi_row(
+            "e2",
+            2,
+            json!({"role": "assistant", "stopReason": "toolUse", "content": [
+                {"type": "toolCall", "id": "call_1", "name": "bash", "arguments": {"command": "ls"}}]}),
+        ),
+    ];
+    let read = |rows: &[Value]| {
+        let results = pi::results(rows);
+        let mapped = Cell::new(0);
+        let entries = kept
+            .entries(
+                "s1",
+                &scope(),
+                &shared(rows),
+                8,
+                20,
+                |mid, entry| pi::inputs(mid, entry, &known, &results),
+                |index, row, ordinal| {
+                    mapped.set(mapped.get() + 1);
+                    pi::entry(index, row, ordinal, &known, &results)
+                },
+            )
+            .unwrap();
+        let mut whole = pi::entries(rows, 8, &known).unwrap();
+        number(20, &mut whole);
+        assert_eq!(entries, whole);
+        let PartBody::Tool(call) = &entries[1].parts[0].body else {
+            panic!("{:?}", entries[1]);
+        };
+        (call.status.clone(), call.output.clone(), mapped.get())
+    };
+    assert_eq!(read(&rows), (ToolStatus::Running, None, 2));
+    rows.push(pi_row(
+        "e3",
+        3,
+        json!({"role": "user", "content": [{"type": "text", "text": "never mind"}]}),
+    ));
+    assert_eq!(
+        read(&rows),
+        (ToolStatus::Error, Some("No result provided".to_owned()), 2),
+        "the call and the closing row are mapped"
+    );
+    assert_eq!(read(&rows).2, 0);
+}

@@ -428,3 +428,166 @@ async fn an_attach_finds_a_cleaned_reply_unchanged() {
         "an unchanged journal changed the line"
     );
 }
+
+/// Real Pi 1.5.0 under a compaction provider, on a session file holding a `bash` call no
+/// result row answers, a user message after it: a turn cut short before its call ran.
+/// Pi sends the model `No result provided` as that call's error result, so the provider
+/// is served the call the same way, an error and not a running call, and a view cutting
+/// through it is accepted: a running call could never be cut, and the session's history
+/// before it would stay uncompacted for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_a_call_closed_without_a_result_is_served_as_an_error_and_can_be_cut() {
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+    use cortexkit_role_compaction::read::Role;
+    use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+    let f = fixture();
+    f.source.compaction.store(true, Ordering::SeqCst);
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(&f.endpoint.runner, &f.store, &mc);
+    let mut pi = start_real_pi(&f).await;
+    let session = pi.session.clone();
+    let runner = f.endpoint.runner.clone();
+    let core = head_binding(&session, "prefrontal-core");
+    let plan = head_plan(true, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    core_turn(&runner, &core, &mut pi, "t1", "FIRST_TURN Say hello.").await;
+
+    // Pi stops, and its file gains a step that called `bash` and a prompt after it, with
+    // no result row between them, as Pi leaves a turn cut short before its call ran.
+    let file = session_file(pi.root.path());
+    let cwd = pi.root.path().join("work");
+    let _ = pi.child.kill().await;
+    let journal = std::fs::read_to_string(&file).unwrap();
+    let rows: Vec<Value> = journal
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let last = rows.last().unwrap()["id"].as_str().unwrap().to_owned();
+    let mut asked = rows
+        .iter()
+        .rfind(|row| row["message"]["role"] == "assistant")
+        .expect("the first turn's reply")
+        .clone();
+    asked["id"] = json!("closedcall1");
+    asked["parentId"] = json!(last);
+    asked["message"]["stopReason"] = json!("toolUse");
+    asked["message"]["content"] = json!([{"type": "toolCall", "id": "call_closed",
+        "name": "bash", "arguments": {"command": "echo NEVER_RAN"}}]);
+    let mut prompt = rows
+        .iter()
+        .find(|row| row["message"]["role"] == "user")
+        .expect("the first turn's prompt")
+        .clone();
+    prompt["id"] = json!("closedcall2");
+    prompt["parentId"] = json!("closedcall1");
+    prompt["message"]["content"] = json!([{"type": "text", "text": "CLOSING_PROMPT go on"}]);
+    std::fs::write(&file, format!("{journal}{asked}\n{prompt}\n")).unwrap();
+
+    let resume = vec!["--session".into(), file.clone().into_os_string()];
+    let mut pi = start_real_pi_in(&f, &resume, Some(&cwd)).await;
+    assert_eq!(pi.session, session, "Pi resumed another session");
+    core_turn(&runner, &core, &mut pi, "t3", "THIRD_TURN Say more.").await;
+    let request = captures(pi.port)
+        .iter()
+        .rfind(|request| {
+            request["body"]["messages"]
+                .to_string()
+                .contains("THIRD_TURN")
+        })
+        .unwrap_or_else(|| panic!("no request carried THIRD_TURN"))["body"]["messages"]
+        .to_string();
+    assert!(
+        request.contains("NEVER_RAN") && request.contains("No result provided"),
+        "Pi didn't answer the call itself: {request}"
+    );
+
+    let mut provider = core.clone();
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    let page = call_as(
+        &runner,
+        &provider,
+        "session.entries",
+        json!({"select": {"by": "after"}, "detail": "full"}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.entries refused: {refusal:?}"));
+    let entries = page["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{page}"));
+    let closed = entries
+        .iter()
+        .find(|entry| entry["mid"] == "closedcall1")
+        .unwrap_or_else(|| panic!("the call's step isn't served: {page}"));
+    assert!(closed.to_string().contains("NEVER_RAN"), "{closed}");
+    let tool = closed["parts"][0].clone();
+    let state = serde_json::to_string(&tool).unwrap();
+    assert!(
+        state.contains("\"error\"") && state.contains("No result provided"),
+        "the call isn't served as Pi's error: {state}"
+    );
+
+    // The provider cuts through the closing prompt, the call before it included.
+    let view = View::seal(
+        1,
+        vec![
+            Edit::new(
+                1,
+                EditOp::Insert {
+                    at: InsertAt::Start,
+                    message: InsertedMessage::new(
+                        "head",
+                        Role::User,
+                        vec!["SUMMARY_MARKER of the cut turns.".into()],
+                    ),
+                },
+            ),
+            Edit::new(
+                1,
+                EditOp::Cut {
+                    through: "closedcall2".into(),
+                },
+            ),
+        ],
+    );
+    let accepted = call_as(
+        &runner,
+        &provider,
+        "session.apply_view",
+        json!({"view": view}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.apply_view refused: {refusal:?}"));
+    assert_eq!(accepted["answer"], "accepted", "{accepted}");
+    core_turn(&runner, &core, &mut pi, "t4", "FOURTH_TURN Say it again.").await;
+    let request = captures(pi.port)
+        .iter()
+        .rfind(|request| {
+            request["body"]["messages"]
+                .to_string()
+                .contains("FOURTH_TURN")
+        })
+        .unwrap_or_else(|| panic!("no request carried FOURTH_TURN"))["body"]["messages"]
+        .to_string();
+    assert!(request.contains("SUMMARY_MARKER"), "{request}");
+    for cut in ["FIRST_TURN", "NEVER_RAN", "CLOSING_PROMPT"] {
+        assert!(
+            !request.contains(cut),
+            "{cut} reached the model past the cut: {request}"
+        );
+    }
+}

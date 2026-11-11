@@ -168,6 +168,11 @@ LOCAL_HOST_BINARY = {
     # (the counter readers watch to learn that earlier history was rewritten, as after an
     # undo), and the repeated turn's request is byte for byte the one the file gave before.
     "thalamus-harness-module pi_head::open::tests::agent_streams::real_pi_resyncs_a_store_a_turn_ahead_of_its_rebuilt_session_file",
+    # Pi in PI_BIN with python3: a session file holding a call no result row answers, a
+    # prompt after it. Pi sends the model "No result provided" for it, the provider is
+    # served the call as that error rather than as running, and a view cutting through it
+    # is accepted.
+    "thalamus-harness-module pi_head::open::tests::intake::real_pi_a_call_closed_without_a_result_is_served_as_an_error_and_can_be_cut",
     "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_session_file_is_rebuilt_exactly_from_its_stream",
     # A plan offering apply_patch and write but no edit, as the AFT tool provider's catalog
     # does for GPT models, is admitted on a GPT model id, and its apply_patch call runs in

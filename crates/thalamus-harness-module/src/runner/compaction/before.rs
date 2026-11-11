@@ -617,8 +617,11 @@ impl Runner {
         // A tool call whose result the host stores in a later message takes its result
         // from there ([`unanswered`]). Pi's results of one model step follow it, one
         // message each, so a step with `n` calls unanswered among the messages read finds
-        // them in the `n` messages after it; Claude Code's are all in the one message after
-        // it. Those past the cut are the window's own, already read.
+        // them in the `n` messages after it, unless a message Pi treats as closing the
+        // step without them comes first (`crate::neutral::pi::results_in_runs`), which
+        // those messages show too; Claude Code's are all in the one message after it.
+        // Those past the cut are the window's own, already read; the window may end
+        // before all `n`, and the messages it holds may already settle every call.
         let waiting = unanswered(&session.harness, at, &order, &rows);
         if !waiting.is_empty() {
             let wanted: BTreeSet<u64> = waiting
@@ -629,7 +632,11 @@ impl Runner {
             let (inside, outside): (Vec<u64>, Vec<u64>) = wanted
                 .into_iter()
                 .partition(|ordinal| *ordinal > window.base.ordinal);
-            for ordinal in inside {
+            let newest = window
+                .entries
+                .last()
+                .map_or(window.base.ordinal, |e| e.ordinal);
+            for ordinal in inside.into_iter().filter(|ordinal| *ordinal <= newest) {
                 let (mid, row) = window
                     .message_at(ordinal)
                     .ok_or("the window misses the messages after a tool call")?;
@@ -667,7 +674,7 @@ impl Runner {
             .compaction_known(session_ref, session, &read)
             .await
             .map_err(|_| "the runner's facts about the messages are unreadable")?;
-        let results = Results::of(&session.harness, &read);
+        let results = Results::of(&session.harness, &order, &read);
         let compaction = self
             .compaction()
             .ok_or("this module holds no compaction state")?;
@@ -793,7 +800,7 @@ fn unanswered(
         return Vec::new();
     }
     let read: Vec<Value> = order.values().map(|mid| rows[mid].clone()).collect();
-    let results = Results::of(harness, &read);
+    let results = Results::of(harness, order, &read);
     at.iter()
         .filter_map(|(ordinal, mid)| {
             let known = crate::neutral::Known::default();
@@ -823,10 +830,24 @@ enum Results<'a> {
 }
 
 impl<'a> Results<'a> {
-    /// The results among `read`, the messages read, oldest first.
-    fn of(harness: &str, read: &'a [Value]) -> Self {
+    /// The results among `read`, the messages read, oldest first, each at the ordinal
+    /// `order` gives it. Pi's are taken from each run of messages that follow one another
+    /// with nothing left out between them: whether a call Pi closed without a result is
+    /// closed shows only in the messages right after its own.
+    fn of(harness: &str, order: &BTreeMap<u64, String>, read: &'a [Value]) -> Self {
         match harness {
-            "pi" => Self::Pi(crate::neutral::pi::results(read)),
+            "pi" => {
+                let ordinals: Vec<u64> = order.keys().copied().collect();
+                let mut runs = Vec::new();
+                let mut start = 0;
+                for end in 1..=read.len() {
+                    if end == read.len() || ordinals[end] != ordinals[end - 1] + 1 {
+                        runs.push(&read[start..end]);
+                        start = end;
+                    }
+                }
+                Self::Pi(crate::neutral::pi::results_in_runs(runs))
+            }
             crate::claude_code::HARNESS => {
                 Self::ClaudeCode(crate::neutral::claude_code::results(read))
             }
