@@ -63,7 +63,6 @@ impl EntryCodec for OpenCode2 {
         >(delivery.clone())
         .ok()
         .and_then(|delivered| serde_json::to_string(&delivered).ok());
-        let settled = !assistant || completed;
         DecodedEntry {
             codec: &OpenCode2,
             value,
@@ -116,7 +115,6 @@ impl EntryCodec for OpenCode2 {
                 created
             },
             native: delivery["mode"] != "tool_result",
-            settled,
             // OpenCode writes a model or folder switch as its own row the model sees as a
             // user turn; nobody took a turn with it.
             turn: !matches!(

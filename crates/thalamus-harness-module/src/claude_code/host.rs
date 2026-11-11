@@ -2560,7 +2560,6 @@ impl ClaudeCodeHost {
                 }]
             },
             refusal: None,
-            resync: None,
         };
         match rewrite {
             Some(count) => {

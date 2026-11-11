@@ -1,5 +1,5 @@
 //! A Pi head on the module. Pi journal rows read through Pi's entry codec when its
-//! batches and resyncs are stored: when each row was written, whether a reply is
+//! batches are stored: when each row was written, whether a reply is
 //! finished, and when a reply ended the model's loop. A send that waits for a tool
 //! result, taken back or replaced while it waits and once a model request carried it
 //! with that result. And the reads from the harness that an observation pass, a model
@@ -99,9 +99,8 @@ impl Rig {
         }
     }
 
-    /// Send `rows` as one batch, or as one final resync when `resync` is set, and return
-    /// the ids the runner stored, in order.
-    async fn send(&self, rows: &[Value], resync: bool) -> Vec<String> {
+    /// Send `rows` as one batch, and return the ids the runner stored, in order.
+    async fn send(&self, rows: &[Value]) -> Vec<String> {
         let lineage = self
             .runner
             .session(&self.reference)
@@ -117,11 +116,6 @@ impl Rig {
                     base: None,
                     steps: vec![],
                     refusal: None,
-                    resync: resync.then(|| {
-                        json!({"id": uuid::Uuid::new_v4().to_string(),
-                            "reason": "cursor_not_found", "offset": 0, "final": true,
-                            "native": true})
-                    }),
                     messages: rows
                         .iter()
                         .map(|row| Message {
@@ -180,7 +174,7 @@ fn row(id: &str, role: &str, second: u32, stop: Option<&str>) -> Value {
 #[tokio::test]
 async fn a_pi_row_is_stored_at_the_time_pi_wrote_it() {
     let rig = Rig::new().await;
-    assert_eq!(rig.send(&[row("u1", "user", 1, None)], false).await, ["u1"]);
+    assert_eq!(rig.send(&[row("u1", "user", 1, None)]).await, ["u1"]);
     assert_eq!(rig.entry("u1").written_at, TEN_O_CLOCK + 1000);
 }
 
@@ -194,153 +188,10 @@ async fn a_turn_typed_after_a_pi_reply_ended_the_loop_starts_a_new_run() {
         row("a1", "assistant", 2, Some("stop")),
         row("u2", "user", 3, None),
     ];
-    assert_eq!(rig.send(&rows, false).await, ["u1", "a1", "u2"]);
+    assert_eq!(rig.send(&rows).await, ["u1", "a1", "u2"]);
     let first = rig.entry("u1").run_id.expect("u1 started a run");
     let second = rig.entry("u2").run_id.expect("u2 has a run");
     assert_ne!(first, second, "the second turn joined the first turn's run");
-}
-
-/// A Pi resync stores the rows up to the first reply Pi is still writing. That reply
-/// waits for a batch that has it finished.
-#[tokio::test]
-async fn a_pi_resync_stops_before_an_unfinished_reply() {
-    let rig = Rig::new().await;
-    rig.send(&[row("u1", "user", 1, None)], false).await;
-    let rows = [
-        row("u1", "user", 1, None),
-        row("a1", "assistant", 2, Some("stop")),
-        row("u2", "user", 3, None),
-        row("a2", "assistant", 4, None),
-    ];
-    assert_eq!(rig.send(&rows, true).await, ["u1", "a1", "u2"]);
-    let unfinished = rig
-        .runner
-        .store
-        .snapshot(&rig.reference, |tx| tx.message_assignment("a2"))
-        .unwrap();
-    assert!(
-        unfinished.is_none(),
-        "the reply Pi is still writing was stored"
-    );
-}
-
-/// A reply with no stop reason that Pi went on past isn't one Pi is still writing (a reply
-/// moved in from another harness carries none): a resync stores it and every entry after
-/// it, not the history before it alone.
-#[tokio::test]
-async fn a_pi_resync_keeps_entries_after_a_reply_with_no_stop_reason() {
-    let rig = Rig::new().await;
-    rig.send(&[row("u1", "user", 1, None)], false).await;
-    let rows = [
-        row("u1", "user", 1, None),
-        row("a1", "assistant", 2, None),
-        row("u2", "user", 3, None),
-        row("a2", "assistant", 4, Some("stop")),
-    ];
-    assert_eq!(rig.send(&rows, true).await, ["u1", "a1", "u2", "a2"]);
-}
-
-/// A resync whose rows are the stored line, entry for entry, changes nothing: the line
-/// stays. A reply is compared by the digest of its served form, which drops the tag the
-/// model echoed. Compared byte for byte with Pi's row instead, every line holding such a
-/// reply looked changed, so an identical resync rewrote the whole line under a new id.
-#[tokio::test]
-async fn a_pi_resync_identical_to_the_line_changes_nothing() {
-    let rig = Rig::new().await;
-    // A session whose requests render tag numbers serves its replies with the echoed
-    // tags cleaned off, as a Pi session with a compaction provider does.
-    let mut record = rig.runner.session(&rig.reference).unwrap().unwrap();
-    record.render_tags = true;
-    rig.runner
-        .store
-        .write(&rig.reference, |tx| tx.put_session(&record, NOW))
-        .unwrap();
-    let mut reply = row("a1", "assistant", 2, Some("stop"));
-    reply["message"]["content"][0]["text"] = json!("§12§ the answer");
-    let rows = [
-        row("u1", "user", 1, None),
-        reply,
-        row("u2", "user", 3, None),
-    ];
-    rig.send(&rows, false).await;
-    let lineage = |rig: &Rig| rig.runner.session(&rig.reference).unwrap().unwrap().lineage;
-    let before = lineage(&rig);
-    assert_eq!(rig.send(&rows, true).await, ["u1", "a1", "u2"]);
-    assert_eq!(
-        lineage(&rig),
-        before,
-        "an identical resync replaced the line"
-    );
-}
-
-/// A Pi resync stores each row at the time Pi wrote it, as a batch does.
-#[tokio::test]
-async fn a_pi_resync_stores_each_row_at_the_time_pi_wrote_it() {
-    let rig = Rig::new().await;
-    rig.send(&[row("u1", "user", 1, None)], false).await;
-    let rows = [
-        row("u1", "user", 1, None),
-        row("a1", "assistant", 2, Some("stop")),
-        row("u2", "user", 3, None),
-    ];
-    assert_eq!(rig.send(&rows, true).await, ["u1", "a1", "u2"]);
-    for (mid, second) in [("u1", 1), ("a1", 2), ("u2", 3)] {
-        assert_eq!(
-            rig.entry(mid).written_at,
-            TEN_O_CLOCK + second * 1000,
-            "{mid}"
-        );
-    }
-}
-
-/// A Pi resync with no unfinished message to ask Pi about is stored even while another
-/// operation waits for the session's lock to change the session. Had the resync released
-/// the lock before storing, that operation would take it, and the resync would be
-/// discarded as stale; on a long history a resync holds the lock for seconds, so
-/// something always waits, and the extension would send the same resync again without
-/// end.
-#[tokio::test]
-async fn a_pi_resync_is_stored_while_another_operation_waits_to_change_the_session() {
-    let rig = Arc::new(Rig::named("pi-rows-resync-waiter").await);
-    rig.send(&[row("u1", "user", 1, None)], false).await;
-    let rows = vec![
-        row("u1", "user", 1, None),
-        row("a1", "assistant", 2, Some("stop")),
-        row("u2", "user", 3, None),
-    ];
-    // The session's lock is fair: holding it here queues the resync, then the operation
-    // that changes the session, in that order.
-    let held = rig.runner.lock(&rig.reference).await;
-    let resync = {
-        let rig = rig.clone();
-        tokio::spawn(async move { rig.send(&rows, true).await })
-    };
-    for _ in 0..50 {
-        tokio::task::yield_now().await;
-    }
-    let changer = {
-        let (runner, reference) = (rig.runner.clone(), rig.reference.clone());
-        tokio::spawn(async move {
-            let _guard = runner.lock(&reference).await;
-            runner
-                .store
-                .write(&reference, |tx| {
-                    let (_, mut transport) = tx.transport()?;
-                    transport["changed_by_test"] = json!(true);
-                    tx.put_transport(&transport).map(|_| ())
-                })
-                .unwrap();
-        })
-    };
-    for _ in 0..50 {
-        tokio::task::yield_now().await;
-    }
-    drop(held);
-    assert_eq!(
-        resync.await.expect("the resync was refused"),
-        ["u1", "a1", "u2"]
-    );
-    changer.await.unwrap();
 }
 
 /// A send that waits for the run's next tool result, under dedupe key `k`, with the
@@ -390,8 +241,7 @@ async fn running_with_a_result(rig: &Rig) {
         "timestamp": "2026-10-31T10:00:03.000Z",
         "message": {"role": "toolResult", "toolCallId": "call_1", "toolName": "read",
             "content": [{"type": "text", "text": "read"}], "isError": false}});
-    rig.send(&[row("u1", "user", 1, None), asked, result], false)
-        .await;
+    rig.send(&[row("u1", "user", 1, None), asked, result]).await;
 }
 
 /// A send waiting for a tool result is taken back at once: no host acknowledges a
@@ -548,7 +398,7 @@ async fn running_on_a_journal(rig: &Rig) -> Arc<SlowJournal> {
         rows.iter()
             .map(|row| (row["id"].as_str().unwrap().to_owned(), row.clone())),
     );
-    rig.send(&rows, false).await;
+    rig.send(&rows).await;
     assert!(
         rig.entry("a1").raw.is_empty(),
         "the runner kept the reply's body, so no read of it reaches the journal"
@@ -706,7 +556,6 @@ fn rewrite_after_the_first(
             base: None,
             steps: vec![],
             refusal: None,
-            resync: None,
             messages: vec![message(&rewritten)],
         };
         let read_at = runner.dispatch_mark();

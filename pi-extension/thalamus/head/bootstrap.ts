@@ -132,6 +132,9 @@ export function registerHead(pi: ExtensionAPI, { readVersion = readPiVersion, co
     sessions.set(id, session);
     session.opening = (async () => {
       let connection: HeadConnection | undefined;
+      // Whether the module was asked to attach this Pi. From then on it may hold the Pi
+      // as attached whatever answer got back here.
+      let asked = false;
       try {
         // A Pi the module didn't start has no RPC pipe the module holds, so nothing
         // could tell the module whether its turns run or stop them.
@@ -159,6 +162,7 @@ export function registerHead(pi: ExtensionAPI, { readVersion = readPiVersion, co
           warn(ctx, "A persisted Pi session and project directory are required.");
           return;
         }
+        asked = true;
         connection = connect();
         const initial = await connection.open({
           session_id: id, session_file: file, cwd: ctx.cwd, pi_version: version,
@@ -186,7 +190,18 @@ export function registerHead(pi: ExtensionAPI, { readVersion = readPiVersion, co
         const named = typeof thrown?.code === "string" && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(thrown.code) ? thrown.code
           : ["TypeError", "RangeError", "ReferenceError", "SyntaxError"].includes(thrown?.name as string) ? thrown!.name as string : "";
         const code = named ? ` (${named})` : "";
-        warn(ctx, `Could not verify Pi safety or connect to the Pi heads module${code}; check its private discovery file and module availability.`);
+        if (!asked) {
+          warn(ctx, `Could not verify Pi safety or connect to the Pi heads module${code}; check its private discovery file and module availability.`);
+          return;
+        }
+        // A session Pi already shut down has nothing left to stop.
+        if (sessions.get(id) !== session) return;
+        // The attach was sent and its answer didn't arrive, so the module may have
+        // completed it and now hands this Pi its turns. Left running, Pi would take them
+        // with its own tools, system prompt and history. It shuts down; the module
+        // starts it again.
+        ctx.ui.notify(`Thalamus did not attach this Pi: the attach to the Pi heads module failed${code}; Pi shuts down.`, "error");
+        ctx.shutdown();
       }
     })();
     return session.opening;

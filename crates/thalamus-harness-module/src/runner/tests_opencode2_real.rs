@@ -10887,7 +10887,6 @@ async fn store_contention_never_ends_a_running_turn() {
         messages: vec![],
         steps: vec![],
         refusal: None,
-        resync: None,
     };
     let (refused, _) = with_store_wait_for_test(
         std::time::Duration::from_millis(25),

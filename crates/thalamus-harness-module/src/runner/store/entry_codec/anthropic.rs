@@ -99,7 +99,6 @@ impl EntryCodec for Anthropic {
             created: 0,
             finished_at: None,
             native: true,
-            settled: true,
             turn: is_turn(value),
         }
     }

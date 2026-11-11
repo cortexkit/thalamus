@@ -46,14 +46,15 @@ pub const PI_MARKER: &str = "/pi/marker";
 /// An auth plugin in Pi asking routing for an account, or reporting the outcome, through
 /// the extension's `cortexkit.routing` accessor.
 pub const PI_ROUTING: &str = "/pi/routing";
+/// Pi wrote entries to the session's journal (a turn ended): the module reads them from
+/// the journal itself. The request carries no entry.
+pub const PI_WROTE: &str = "/pi/wrote";
 pub fn pi_route(path: &str) -> bool {
     matches!(
         path,
         PI_OPEN
             // The window's current state for a step that waits on a promised view.
             | OPEN
-            | BATCH
-            | CHUNK
             | WATCH
             | RIDE
             | EVENTS
@@ -71,6 +72,7 @@ pub fn pi_route(path: &str) -> bool {
             | PI_STEP_RENDERED
             | PI_MARKER
             | PI_ROUTING
+            | PI_WROTE
     )
 }
 pub const BATCH: &str = "/bridge/v4/shim/batch";
@@ -412,8 +414,6 @@ pub struct Batch {
     /// Ingest records its run ending in the same transaction as that confirmation.
     #[serde(default)]
     pub refusal: Option<Refusal>,
-    #[serde(default)]
-    pub resync: Option<Value>,
 }
 
 /// Committed session settings returned when a plugin opens the connection.
@@ -569,17 +569,6 @@ impl Transport {
     ) -> Result<(), &'static str> {
         self.ingest()?
             .record_call_dispatch(session, key, module, pin)
-    }
-    /// The message a complete upload of `session` holds, which a batch names by
-    /// `upload_id` in place of the message; `None` for any other upload or one that
-    /// can't be read.
-    pub(crate) fn uploaded_message(&self, session: &str, id: &str) -> Option<Value> {
-        let mut uploads = self.uploads.lock().ok()?;
-        let upload = uploads
-            .get_mut(id)
-            .filter(|upload| upload.session == session && upload.complete)?;
-        upload.file.seek(SeekFrom::Start(0)).ok()?;
-        serde_json::from_reader(std::io::BufReader::new(&mut upload.file)).ok()
     }
     fn chunk(&self, session: &str, value: &Value, gate: &WaitGate) -> Result<(), &'static str> {
         let id = value["upload_id"]

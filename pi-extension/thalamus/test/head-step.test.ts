@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { SUPPORTED_VERSIONS } from "../head/bootstrap.ts";
 import type { HeadConnection } from "../head/connect.ts";
 import { activeRows, createStep, loadPiHelpers, servedEntry } from "../head/step.ts";
-import type { EntryReader, Idle, StepOptions } from "../head/step.ts";
+import type { EntryReader, StepOptions } from "../head/step.ts";
 import { createMarker, MARKER_DETAIL } from "../head/marker.ts";
 import { renderWithPlan } from "../head/plan.ts";
 import type { ToMessages } from "../head/plan.ts";
@@ -70,9 +70,8 @@ function connection({ answer, refusals = [] }: { answer?: unknown; refusals?: Ob
     stepRefused: async (payload: unknown) => { refusals.push(payload); return {}; },
   };
 }
-const queue: Idle = { idle: async () => {} };
 
-test("a request renders from the module's plan, after the queue drains", async () => {
+test("a request renders from the module's plan", async () => {
   const entries = [message("a", null, "user", "first"), message("b", "a", "assistant", " 3 reply"), message("c", "b", "user", "second")];
   // The provider's summary stands in for `a`; `b` is kept; `c` is newer than the view
   // and numbered locally after the plan's last number.
@@ -84,11 +83,9 @@ test("a request renders from the module's plan, after the queue drains", async (
     through: "b",
     last_tag: 3,
   };
-  let drained = false;
   const module = connection({ answer: { plan, view_version: 1 } });
-  const step = makeStep({ queue: { idle: async () => { drained = true; } }, connection: module, helpers: { toMessages }, clean, now: () => 1234 });
+  const step = makeStep({ connection: module, helpers: { toMessages }, clean, now: () => 1234 });
   const messages = await step.render({}, manager(entries));
-  assert.ok(drained, "the module holds the session's entries before it answers");
   assert.deepEqual(module.calls, [{ at_ms: 1234 }]);
   assert.ok(Array.isArray(messages) && messages.length === 3);
   assert.notEqual(JSON.stringify(messages).indexOf("summary of a"), -1);
@@ -145,7 +142,7 @@ test("a planned request reads only the plan's window and the entries after it, a
     last_tag: 7,
   };
   const module = connection({ answer: { plan, view_version: 1 } });
-  const step = makeStep({ queue, connection: module, helpers: { toMessages }, clean });
+  const step = makeStep({ connection: module, helpers: { toMessages }, clean });
   const journal = counting(entries);
   const messages = await step.render({}, journal);
 
@@ -168,7 +165,7 @@ test("a plan naming an entry off the active path is refused as stale", async () 
     message("x", "b", "user", "abandoned branch"), message("c", "b", "user", "second")];
   const plan = { items: [{ item: "keep", mid: "x", parts: [] }, { item: "keep", mid: "c", parts: [] }], drop: {}, through: "c", last_tag: 0 };
   const module = connection({ answer: { plan } });
-  const step = makeStep({ queue, connection: module, helpers: { toMessages }, clean });
+  const step = makeStep({ connection: module, helpers: { toMessages }, clean });
   await assert.rejects(step.render({}, manager(entries)), { code: "plan_stale" });
   assert.deepEqual(module.refusals.map((refusal) => refusal.reason), ["plan_stale"]);
 });
@@ -180,7 +177,7 @@ test("a plan cut at an entry off the active path is refused without walking the 
   entries.push(message("x", "e150", "user", "abandoned branch"));
   const plan = { items: [{ item: "keep", mid: "e100", parts: [] }], drop: {}, through: "x", last_tag: 0 };
   const module = connection({ answer: { plan } });
-  const step = makeStep({ queue, connection: module, helpers: { toMessages }, clean });
+  const step = makeStep({ connection: module, helpers: { toMessages }, clean });
   const journal = counting(entries, "e199");
   await assert.rejects(step.render({}, journal), { code: "plan_stale" });
   const deepest = Math.min(...journal.looked.filter((id) => id !== "x").map((id) => Number(id.slice(1))));
@@ -189,7 +186,7 @@ test("a plan cut at an entry off the active path is refused without walking the 
 
 test("a run the module says needn't ask stops asking after its first answer", async () => {
   const module = connection({ answer: { per_request: false } });
-  const step = makeStep({ queue, connection: module, helpers: { toMessages }, clean });
+  const step = makeStep({ connection: module, helpers: { toMessages }, clean });
   assert.equal(await step.render({}, manager([message("a", null, "user", "hi")])), undefined);
   assert.equal(step.render({}, manager([])), undefined, "later requests don't wait on the module");
   assert.equal(module.calls.length, 1);
@@ -204,7 +201,7 @@ test("each run asks again before its first request, so a provider added between 
     through: "b", last_tag: 1 };
   let answer: object = { per_request: false };
   const module = connection({ answer: () => answer });
-  const step = makeStep({ queue, connection: module, helpers: { toMessages }, clean });
+  const step = makeStep({ connection: module, helpers: { toMessages }, clean });
   assert.equal(await step.render({}, manager(entries)), undefined);
   assert.equal(step.render({}, manager(entries)), undefined, "the rest of the run doesn't ask");
   // The next run starts on a plan that names a compaction provider.
@@ -227,7 +224,7 @@ test("a request names its model, and each answer's turn notes are handed on", as
   let answer: object = { per_request: true, turn_notes: notes };
   const module = connection({ answer: () => answer });
   const handed: (TurnNote[] | undefined)[] = [];
-  const step = makeStep({ queue, connection: module, helpers: { toMessages }, clean, now: () => 5,
+  const step = makeStep({ connection: module, helpers: { toMessages }, clean, now: () => 5,
     onTurnNotes: (listed) => handed.push(listed) });
   const pi = [{ role: "user", content: "go" }];
   assert.equal(await step.render({ messages: pi }, manager([]), {}, "claude-opus-5-5"), undefined,
@@ -259,7 +256,7 @@ test("a send delivered with a tool result follows that result, on Pi's own messa
   const before = structuredClone(pi);
   const ride_plan = { items: carrying("b", "toolu_1", [ride(0, "reminder one"), ride(1, "reminder two")]) };
   const module = connection({ answer: { per_request: true, ride_plan } });
-  const step = makeStep({ queue, connection: module, helpers: { toMessages }, clean });
+  const step = makeStep({ connection: module, helpers: { toMessages }, clean });
   const messages = await step.render({ messages: pi }, manager([message("a", null, "user", "go")]));
   assert.deepEqual(messages[2].content, [{ type: "text", text: "file text\n\nreminder one\n\nreminder two" }]);
   assert.deepEqual(messages.slice(0, 2), pi.slice(0, 2));
@@ -285,7 +282,7 @@ test("a session without a plan leaves out the signed reasoning its signed floor'
   const before = structuredClone(pi);
   const ride_plan = { items: [], drop: { a: ["0"], b: ["0"] } };
   const module = connection({ answer: { per_request: true, ride_plan } });
-  const step = makeStep({ queue, connection: module, helpers: { toMessages }, clean });
+  const step = makeStep({ connection: module, helpers: { toMessages }, clean });
   const messages = await step.render({ messages: pi }, manager(entries));
   // `a` keeps its call; `b`, left with nothing, isn't sent; `c` is newer than the floor.
   assert.deepEqual(messages.map((m: Observed) => m.role), ["user", "assistant", "toolResult", "user", "assistant"]);
@@ -311,7 +308,7 @@ test("a planned request carries exactly the rides its plan lists", async () => {
     drop: {}, through: "r", last_tag: 0,
   });
   const render = async (answer: object) => {
-    const step = makeStep({ queue, connection: connection({ answer }), helpers: { toMessages }, clean });
+    const step = makeStep({ connection: connection({ answer }), helpers: { toMessages }, clean });
     const messages = await step.render({}, manager(entries));
     return messages.find((m: Observed) => m.role === "toolResult").content;
   };
@@ -337,12 +334,12 @@ test("a ride follows the call it rode when a later step reuses that call's id", 
   const results = (messages: Observed[]) => messages.filter((message) => message.role === "toolResult")
     .map((message) => message.content.map((block: Observed) => block.text).join(""));
   const expected = ["first result\n\nfirst reminder", "second result\n\nsecond reminder"];
-  const planned = makeStep({ queue, connection: connection({ answer: { plan: { items, drop: {}, through: "r1", last_tag: 0 } } }), helpers: { toMessages }, clean });
+  const planned = makeStep({ connection: connection({ answer: { plan: { items, drop: {}, through: "r1", last_tag: 0 } } }), helpers: { toMessages }, clean });
   assert.deepEqual(results(await planned.render({}, manager(entries))), expected);
   // Pi hands a context handler copies of its messages, so only their order ties them to
   // the entries that store them.
   const pi = structuredClone(entries.map((entry) => entry.message));
-  const ridesOnly = makeStep({ queue, connection: connection({ answer: { per_request: true, ride_plan: { items } } }), helpers: { toMessages }, clean });
+  const ridesOnly = makeStep({ connection: connection({ answer: { per_request: true, ride_plan: { items } } }), helpers: { toMessages }, clean });
   assert.deepEqual(results(await ridesOnly.render({ messages: pi }, manager(entries))), expected);
 });
 
@@ -352,7 +349,7 @@ test("a ride landed before the module recorded ride forms keeps Pi's old place, 
     { role: "toolResult", toolCallId: "toolu_1", content: [{ type: "text", text: "Read image file" }, { type: "image", data: "AAAA", mimeType: "image/png" }] },
   ];
   const render = async (rides: unknown[]) => {
-    const step = makeStep({ queue, connection: connection({ answer: { per_request: true, ride_plan: { items: carrying("a", "toolu_1", rides) } } }), helpers: { toMessages }, clean });
+    const step = makeStep({ connection: connection({ answer: { per_request: true, ride_plan: { items: carrying("a", "toolu_1", rides) } } }), helpers: { toMessages }, clean });
     return (await step.render({ messages: pi }, manager([])))[1].content;
   };
   const image = pi[1]!.content[1];
@@ -364,7 +361,7 @@ test("a ride landed before the module recorded ride forms keeps Pi's old place, 
 
 test("a module refusal refuses the request, and isn't reported back", async () => {
   const module = connection({ answer: { refused: "compaction_unavailable" } });
-  const step = makeStep({ queue, connection: module, helpers: { toMessages }, clean });
+  const step = makeStep({ connection: module, helpers: { toMessages }, clean });
   await assert.rejects(step.render({}, manager([message("a", null, "user", "hi")])), { code: "compaction_unavailable" });
   assert.deepEqual(module.refusals, []);
 });
@@ -372,7 +369,7 @@ test("a module refusal refuses the request, and isn't reported back", async () =
 test("a plan the extension can't render refuses the request and ends its run with the reason", async () => {
   const plan = { items: [{ item: "keep", mid: "missing", parts: [] }], through: null };
   const module = connection({ answer: { plan } });
-  const step = makeStep({ queue, connection: module, helpers: { toMessages }, clean });
+  const step = makeStep({ connection: module, helpers: { toMessages }, clean });
   await assert.rejects(step.render({}, manager([message("a", null, "user", "hi")])));
   assert.equal(module.refusals.length, 1);
   assert.match(module.refusals[0].reason, /^[a-z][a-z0-9_]*$/);
@@ -380,7 +377,7 @@ test("a plan the extension can't render refuses the request and ends its run wit
 
 test("a module that doesn't answer in time refuses the request", async () => {
   const module = connection({ answer: () => new Promise(() => {}) });
-  const step = makeStep({ queue, connection: module, helpers: { toMessages }, clean, deadlineMs: 20 });
+  const step = makeStep({ connection: module, helpers: { toMessages }, clean, deadlineMs: 20 });
   await assert.rejects(step.render({}, manager([message("a", null, "user", "hi")])), { code: "deadline" });
   assert.deepEqual(module.refusals.map((refusal) => refusal.reason), ["deadline"]);
 });
@@ -403,7 +400,7 @@ test("a marker the module asked for is added at the turn boundary, keeping the e
 
 // A marker whose stand-in module answers each marker question with what `marker` gives.
 function markerOf(marker: () => Promise<unknown>) {
-  return createMarker({ queue, connection: fake<Pick<HeadConnection, "marker">>({ marker }) });
+  return createMarker({ connection: fake<Pick<HeadConnection, "marker">>({ marker }) });
 }
 
 test("no marker is added when the module no longer waits for one, or none was asked for", async () => {

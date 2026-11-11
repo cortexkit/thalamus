@@ -33,6 +33,7 @@ pub(crate) mod fork;
 mod head_selection;
 mod history;
 pub mod host;
+pub(crate) mod host_journal;
 mod host_parts;
 mod io_phase;
 mod lifecycle;
@@ -1616,7 +1617,6 @@ pub struct Runner {
     locks: Mutex<BTreeMap<String, Arc<session_lock::SessionMutex>>>,
     send_gates: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     observation_errors: Mutex<BTreeMap<String, String>>,
-    resync_windows: Mutex<BTreeMap<String, lineage::ResyncWindow>>,
     wake: Arc<tokio::sync::Notify>,
     clock: Clock,
     compaction: std::sync::RwLock<Option<Arc<Compacting>>>,
@@ -1908,7 +1908,6 @@ impl Runner {
             model_limits: Mutex::new(BTreeMap::new()),
             step_refusals: Mutex::new(BTreeMap::new()),
             intakes: Mutex::new(BTreeMap::new()),
-            resync_windows: Mutex::new(BTreeMap::new()),
             wake,
             clock,
             compaction: std::sync::RwLock::new(None),

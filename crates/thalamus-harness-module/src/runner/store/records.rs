@@ -355,10 +355,6 @@ impl Tx<'_> {
         Ok(())
     }
 
-    pub(crate) fn live_source_mids(&self) -> rusqlite::Result<Vec<String>> {
-        self.tx.prepare("SELECT DISTINCT native_mid FROM harness_runner_live_call WHERE session_ref=?1 ORDER BY native_mid")?.query_map([self.session_ref], |row|row.get(0))?.collect()
-    }
-
     /// Whether any source is still in flight for a run boundary: a live tool call.
     pub(crate) fn sources_in_flight(&self) -> rusqlite::Result<bool> {
         self.tx.query_row(
@@ -370,22 +366,6 @@ impl Tx<'_> {
 
     pub(crate) fn source_retired(&self, mid: &str) -> rusqlite::Result<bool> {
         self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_retired_source WHERE session_ref=?1 AND mid=?2)",params![self.session_ref,mid],|row|row.get(0))
-    }
-
-    pub(crate) fn retire_sources(&self, mids: &[String]) -> rusqlite::Result<()> {
-        if mids.is_empty() {
-            return Ok(());
-        }
-        for mid in mids {
-            self.clear_live_message(mid)?;
-            // Native IDs are never reused. Keep only an ID fence so a delayed
-            // plugin update cannot recreate a source that cleanup removed.
-            self.tx.execute(
-                "INSERT OR IGNORE INTO harness_runner_retired_source VALUES (?1,?2)",
-                params![self.session_ref, mid],
-            )?;
-        }
-        Ok(())
     }
 
     pub(crate) fn live_tool_ids(&self, run: &str) -> rusqlite::Result<Vec<(String, String)>> {

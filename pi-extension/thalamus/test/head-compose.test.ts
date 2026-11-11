@@ -19,9 +19,10 @@ function connector({ opened = {}, toolReply, eventsDelayMs = 0 }: {
   toolReply?: (payload: ToolExecuteBody) => unknown;
   eventsDelayMs?: number;
 } = {}) {
-  // What the extension sent on each route, and the order entries and controls arrived in.
-  const calls: { batch: Observed[]; state: Observed[]; tool: Observed[]; events: Observed[]; order: string[] } =
-    { batch: [], state: [], tool: [], events: [], order: [] };
+  // What the extension sent on each route, and the order its turn-end calls and controls
+  // arrived in. `wrote` counts the turn ends it told the module of.
+  const calls: { wrote: number; state: Observed[]; tool: Observed[]; events: Observed[]; order: string[] } =
+    { wrote: 0, state: [], tool: [], events: [], order: [] };
   const waiters: ((reply: unknown) => void)[] = [];
   const replies: unknown[] = [];
   let closed = false;
@@ -36,17 +37,17 @@ function connector({ opened = {}, toolReply, eventsDelayMs = 0 }: {
       open: async () => ({ lineage: "line", first_ordinal: 0, seq: 0, run_control: "rpc", ...opened }),
       tool: async (payload: ToolExecuteBody, deadline: number) => { calls.tool.push({ payload, deadline }); return toolReply!(payload); },
       cancelTool: async () => ({}),
-      batch: async (request: Observed) => {
-        calls.batch.push(request);
-        for (const envelope of request.messages) calls.order.push(`entry ${envelope.message.id}`);
-        return { accepted: true, assigned: request.messages.map((envelope: Observed, index: number) => ({ mid: envelope.message.id, ordinal: calls.batch.flatMap((batch) => batch.messages).length - request.messages.length + index })) };
+      // A turn ended: the module reads Pi's journal itself, so the call names no entry.
+      wrote: async (...sent: unknown[]) => {
+        assert.deepEqual(sent, [], "a turn end hands the module no entry");
+        calls.wrote++;
+        calls.order.push("wrote");
+        return {};
       },
-      chunk: async () => ({ accepted: true }),
       // A session whose plan names no compaction provider: no plan to render.
       step: async () => ({}),
       stepRefused: async () => ({}),
       marker: async () => ({}),
-      reopen: async () => ({ lineage: "line", first_ordinal: 0, seq: 0 }),
       watch: () => replies.length ? Promise.resolve(replies.shift()) : new Promise((resolve) => waiters.push(resolve)),
       // No longer called: whether Pi runs a turn is the module's to read over Pi's RPC
       // pipe. Kept so a report would show up here rather than as a missing method.
@@ -99,14 +100,13 @@ async function managedPi(t: TestContext, { module = connector(), loadHelpers = a
   return { ...host, module, notices, errors, registered, get active() { return active; }, get shutdowns() { return shutdowns; } };
 }
 
-test("a turn's entries reach the module, and its run state is left to Pi's RPC pipe", async (t) => {
+test("a turn's end tells the module Pi wrote, and its run state is left to Pi's RPC pipe", async (t) => {
   const pi = await managedPi(t);
   pi.start("hello");
   await pi.idle();
-  await until(() => pi.module.calls.batch.flatMap((batch) => batch.messages).length >= 2, "both entries batched");
-  const reported = pi.module.calls.batch.flatMap((batch) => batch.messages).map((envelope) => envelope.message.id);
-  assert.deepEqual(reported, ["entry-1", "entry-2"]);
+  await until(() => pi.module.calls.wrote >= 1, "the turn's end told");
   await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(pi.module.calls.wrote, 1, "once for the turn");
   assert.deepEqual(pi.module.calls.state, [], "the extension reported Pi's loop state");
   assert.deepEqual(pi.errors, []);
 });
@@ -127,16 +127,16 @@ test("a turn's lifecycle reaches the module named by the entries Pi stored", asy
   assert.deepEqual(pi.errors, []);
 });
 
-test("a turn's lifecycle reaches the module before the entries that store it", async (t) => {
-  // A slow events post: without the flush the window's batch would overtake it, and
-  // the runner would end the run before readers saw the reply's lifecycle.
+test("a turn's lifecycle reaches the module before it is told to read the entries that store it", async (t) => {
+  // A slow events post: without the flush the turn-end call would overtake it, and the
+  // runner would end the run before readers saw the reply's lifecycle.
   const pi = await managedPi(t, { module: connector({ eventsDelayMs: 40 }) });
   pi.start("hello");
   await pi.idle();
-  await until(() => pi.module.calls.order.includes("entry entry-2")
-    && pi.module.calls.order.includes("message_finished entry-2"), "the reply's entry and lifecycle");
+  await until(() => pi.module.calls.order.includes("wrote")
+    && pi.module.calls.order.includes("message_finished entry-2"), "the turn-end call and the reply's lifecycle");
   const order = pi.module.calls.order;
-  assert.ok(order.indexOf("message_finished entry-2") < order.indexOf("entry entry-2"), JSON.stringify(order));
+  assert.ok(order.indexOf("message_finished entry-2") < order.indexOf("wrote"), JSON.stringify(order));
   assert.deepEqual(pi.errors, []);
 });
 
@@ -205,6 +205,23 @@ test("a session whose Pi helpers can't load hands nothing over, and Pi is asked 
   pi.start("hello");
   await pi.idle();
   await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.deepEqual(pi.module.calls.batch, []);
+  assert.equal(pi.module.calls.wrote, 0);
   assert.deepEqual(pi.module.calls.state, []);
+});
+
+// A turn-end call the module didn't answer is tried again: the entries are in Pi's
+// journal either way, and the module also reads it when Pi's run state changes.
+test("a turn-end call that fails is tried again", async (t) => {
+  const module = connector();
+  let failures = 2;
+  const wrote = module.connection.wrote;
+  module.connection.wrote = async () => {
+    if (failures-- > 0) throw new Error("unreachable");
+    return wrote();
+  };
+  const pi = await managedPi(t, { module });
+  pi.start("hello");
+  await pi.idle();
+  await until(() => pi.module.calls.wrote >= 1, "the turn-end call got through");
+  assert.deepEqual(pi.errors, []);
 });

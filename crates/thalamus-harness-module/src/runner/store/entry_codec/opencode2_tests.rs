@@ -31,7 +31,7 @@ fn a_finished_step_reads_its_run_facts_and_usage() {
     let entry = OpenCode2.decode(&row);
     assert_eq!(entry.mid, Some("msg_a"));
     assert_eq!(entry.role, Some("assistant"));
-    assert!(entry.settled);
+    assert!(entry.finished_at.is_some());
     assert_eq!(entry.origin, "host");
     assert!(entry.run_facts.step && entry.run_facts.completed_step);
     assert_eq!(entry.run_facts.finish.as_deref(), Some("tool-calls"));
@@ -153,10 +153,10 @@ fn a_replys_tool_items_are_its_calls_with_what_became_of_each() {
 }
 
 #[test]
-fn an_unfinished_step_is_not_settled_and_an_error_is_no_completed_step() {
+fn an_unfinished_step_has_no_finish_time_and_an_error_is_no_completed_step() {
     let running = assistant(None, None, json!([]));
     let entry = OpenCode2.decode(&running);
-    assert!(!entry.settled && !entry.run_facts.step);
+    assert!(entry.finished_at.is_none() && !entry.run_facts.step);
     let mut failed = assistant(Some(20), Some("error"), json!([]));
     failed["error"] = json!({"type": "provider.error", "message": "overloaded"});
     let entry = OpenCode2.decode(&failed);

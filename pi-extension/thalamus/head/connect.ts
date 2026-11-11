@@ -7,24 +7,23 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { encode, failure, MAX_BYTES, within } from "../transport.ts";
 import type { CodedError } from "../transport.ts";
-import type { QueueReply } from "../shim/queue.ts";
 import type {
   ConfirmAnswer, ConfirmBody, DivergedBody, EventsBody, MarkerAnswer, OpenAnswer, OpenBody,
-  OpenState, PreUserAnswer, PreUserBody, RoutingAnswer, RoutingBody, StepAnswer, StepBody, StepRefusedBody,
+  OpenState, PreUserAnswer, PreUserBody, Reply, RoutingAnswer, RoutingBody, StepAnswer, StepBody, StepRefusedBody,
   StepRenderedBody, SurfaceAnswer, SurfaceBody, ToolCallKey, ToolExecuteBody, ToolReply, WatchBody, WindowState,
 } from "../wire.ts";
 
 const exec = promisify(execFile);
 const DISCOVERY_BYTES = 16_384;
 const OPEN_DEADLINE_MS = 5_000;
+// An attach waits in the module for the session's lock (up to 10 s) and the store (up to
+// 5 s), and a first attach fetches the plan. A shorter deadline here gives up on an
+// attach the module then completes. The module stops a Pi that hasn't attached 30 s
+// after it started, so a longer one gains nothing.
+const ATTACH_DEADLINE_MS = 25_000;
 const WATCH_DEADLINE_MS = 27_000;
-// A resync's last chunk replaces the session's whole history line in the module, and on
-// a long history that takes the module minutes, not seconds (a 68,000-entry head took
-// about 55 s). Given up on early, the request is sent again while the module finishes
-// the first one, so every resync starts the next. The module works on until its reply
-// either way; this bounds only how long a module that stopped answering keeps the
-// session's queue waiting.
-export const RESYNC_DEADLINE_MS = 600_000;
+// The module reads the journal before it answers, and waits up to 10 s for a busy store.
+const WROTE_DEADLINE_MS = 15_000;
 
 // Where the module listens and the credential a request carries: the boot's discovery
 // token for an open, the session's own token after it.
@@ -152,18 +151,18 @@ export type ConnectorOptions = {
   path?: string;
   discover?: (path: string) => Promise<Credentials>;
   fetchImpl?: typeof fetch;
+  // Each request's deadline, the attach included unless `attachDeadlineMs` is given.
   deadlineMs?: number;
+  attachDeadlineMs?: number;
 };
 
 // One session's connection to the module, as the connector answers it.
 export type HeadConnection = {
   open(payload: OpenBody): Promise<OpenState>;
-  batch(payload: Record<string, unknown>): Promise<QueueReply>;
-  chunk(payload: Record<string, unknown>): Promise<QueueReply>;
   watch(payload: WatchBody): Promise<WindowState>;
   ride(payload: Record<string, unknown>): Promise<unknown>;
   hold(payload: Record<string, unknown>): Promise<unknown>;
-  events(payload: EventsBody): Promise<QueueReply>;
+  events(payload: EventsBody): Promise<Reply>;
   preUser(payload: PreUserBody, deadline?: number): Promise<PreUserAnswer>;
   surface(payload: SurfaceBody): Promise<SurfaceAnswer>;
   confirmSurface(payload: ConfirmBody): Promise<ConfirmAnswer>;
@@ -176,7 +175,7 @@ export type HeadConnection = {
   stepRefused(payload: StepRefusedBody): Promise<unknown>;
   stepRendered(payload: StepRenderedBody): Promise<unknown>;
   marker(payload: Record<string, never>): Promise<MarkerAnswer>;
-  reopen(): Promise<OpenState>;
+  wrote(): Promise<unknown>;
   close(): void;
 };
 
@@ -184,8 +183,10 @@ export type HeadConnection = {
 // the connection. Credentials never leave this implementation. A connector is for
 // one session only, with no arbitrary-route or caller-supplied-token escape hatch.
 export function createHeadConnector({
-  path = discoveryPath(), discover = readDiscovery, fetchImpl = fetch, deadlineMs = OPEN_DEADLINE_MS,
+  path = discoveryPath(), discover = readDiscovery, fetchImpl = fetch, deadlineMs: routeDeadlineMs, attachDeadlineMs,
 }: ConnectorOptions = {}): HeadConnection {
+  const deadlineMs = routeDeadlineMs ?? OPEN_DEADLINE_MS;
+  const attachDeadline = attachDeadlineMs ?? routeDeadlineMs ?? ATTACH_DEADLINE_MS;
   let session: string | undefined;
   let opening: Promise<OpenState> | undefined;
   let metadata: Record<string, unknown> | undefined;
@@ -194,7 +195,7 @@ export function createHeadConnector({
   async function attach(): Promise<OpenState> {
     const discovered = await discover(path);
     if (closed) throw failure("closed");
-    const reply: OpenAnswer = await postOpen(discovered, metadata!, { fetchImpl, deadlineMs });
+    const reply: OpenAnswer = await postOpen(discovered, metadata!, { fetchImpl, deadlineMs: attachDeadline });
     if (closed) throw failure("closed");
     const { session_token, ...state } = reply;
     credentials = { origin: discovered.origin, token: session_token };
@@ -238,8 +239,6 @@ export function createHeadConnector({
       opening ??= attach();
       return opening;
     },
-    batch: (payload) => route("batch", payload, payload.resync ? RESYNC_DEADLINE_MS : deadlineMs),
-    chunk: (payload) => route("chunk", payload),
     // The module holds an unchanged watch for up to 25 s before answering.
     watch: (payload) => route("watch", payload, WATCH_DEADLINE_MS),
     ride: (payload) => route("ride", payload),
@@ -271,15 +270,9 @@ export function createHeadConnector({
     stepRendered: (payload) => routePath("/pi/step/rendered", payload),
     // The text, checkpoint and cut of the compaction marker the module asked Pi to write.
     marker: (payload) => routePath("/pi/marker", payload),
-    // A fresh open of the same session. The module keeps the session credential,
-    // and the reply is its current state, as a probe after an outage needs.
-    async reopen() {
-      if (closed) throw failure("closed");
-      if (!opening) throw failure("head_not_open");
-      await opening.catch(() => {});
-      opening = attach();
-      return opening;
-    },
+    // Pi wrote entries to the session's journal: the module reads them from the file.
+    // The request names no entry.
+    wrote: () => routePath("/pi/wrote", {}, WROTE_DEADLINE_MS),
     close() { closed = true; },
   };
 }

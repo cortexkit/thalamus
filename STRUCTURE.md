@@ -9,7 +9,7 @@ A map of the repository, where new code belongs, and the checks a change must pa
 |---|---|
 | `crates/` | The Rust workspace (below). |
 | `opencode2-plugin/thalamus/` | The plugin the module loads into its shared OpenCode 2 server. TypeScript that OpenCode 2 runs as it is, with no build step; `npm run typecheck` checks it against OpenCode 2.2.3's published plugin types (`@opencode/plugin`, pinned in its lockfile). `vendor/compaction-view/` is the compaction view library built to WebAssembly, which stays JavaScript. |
-| `pi-extension/thalamus/` | The extension Pi heads load. TypeScript that Pi loads as it is, with no build step; `npm run typecheck` checks it against Pi 1.5.0's own declarations. `head/` is the head path: attach, deliveries, step rendering, tools, markers. `shim/` is the host-neutral transport, queue and digest code. It has a lockfile because its tests import Pi itself. |
+| `pi-extension/thalamus/` | The extension Pi heads load. TypeScript that Pi loads as it is, with no build step; `npm run typecheck` checks it against Pi 1.5.0's own declarations. `head/` is the head path: attach, step rendering, tools, markers, live events. `shim/` holds the live-event batcher and the deadline helper. It has a lockfile because its tests import Pi itself. |
 | `claude-code-plugin/thalamus/` | The plugin each Claude Code session loads: hooks that strip the text Claude Code adds to each request. |
 | `probes/` | Repository guards, operator checks and opt-in measurement rigs (below). |
 | `scripts/` | `gate.sh` (the landing gate) and `check-cortexkit-layout.sh`. |
@@ -41,7 +41,7 @@ Inside `crates/thalamus-harness-module/src/`:
 | `runner.rs`, `runner/` | The llm-runner role: admission, sends, runs, reads, subscriptions, plan changes, retention, forks (`runner/fork*`), session exports (`runner/export.rs`) and stop everything (`runner/stop_all.rs`); `runner/store/` holds its records and the message index. |
 | `neutral/`, `runner/compaction.rs`, `compaction/` | The compaction contract: per-host entry mapping, Setup, notices, rides, views, render plans. |
 | `opencode2.rs`, `opencode2/` | The OpenCode 2 host: the shared server, the driver that ingests its messages, and the endpoint its plugin calls. |
-| `pi_head.rs`, `pi_head/`, `pi_hosted.rs`, `pi_hosted/` | Pi heads: the host, the attach endpoint, core's plan at attach, and the supervisor for hosted heads. |
+| `pi_head.rs`, `pi_head/`, `pi_hosted.rs`, `pi_hosted/` | Pi heads: the host, the attach endpoint, intake of a session's entries from Pi's journal (`pi_head/open/intake.rs`), core's plan at attach, and the supervisor for hosted heads. |
 | `head_tools.rs`, `native_tools.rs`, `native_tools/` | Plan tool catalogs and calls through tool providers. |
 | `routing.rs`, `routing/` | The routing relay for account choices. |
 | `session_events.rs`, `session_events/` | Session-event publication and `events_get`. |
@@ -50,7 +50,7 @@ Inside `crates/thalamus-harness-module/src/`:
 | `moved_view.rs`, `session_rows.rs`, `move_sessions.rs` | Offline commands that help move a session onto the runner; `move-sessions` copies sessions another runner hosted into this module's store. |
 | `claude_code.rs`, `claude_code/` | The Claude Code host: one process per session, the session-file reader, the loopback gateway, the MCP tool server, tool names, and the roots file Astrocyte reads. |
 | `vault_relay.rs`, `vault_relay/` | The vault relay for auth plugins inside a host. |
-| `bridge/` | The window transport hosts report their stored messages over (`shim_v4.rs`: the routes the Pi extension uses to send session entries and receive deliveries, and the batch types every host's driver hands the runner), and `shim.rs`, whose `harness_shim` chain an existing store still holds. |
+| `bridge/` | The window transport hosts report their stored messages over (`shim_v4.rs`: the routes the Pi extension calls, and the batch types every host's intake hands the runner), and `shim.rs`, which only declares the `harness_shim` migration chain: no code uses its table any more, but a store made by an earlier build records the chain, and a build that didn't declare it would refuse that store as newer than itself. |
 | `runner/stand_in.rs` | The in-memory OpenCode 2 host the shared runner's unit tests run on. |
 
 `test-vectors/` holds pinned sample sets and the store schema baseline; `tests/`

@@ -144,6 +144,37 @@ impl Tx<'_> {
             .pop())
     }
 
+    /// The ordinal of message `mid` on `lineage` and the digest it is stored under, if
+    /// the line holds it.
+    pub(crate) fn line_digest(
+        &self,
+        lineage: &str,
+        mid: &str,
+    ) -> rusqlite::Result<Option<(u64, String)>> {
+        Ok(self
+            .cut_query(
+                "SELECT ordinal, entry_digest FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3",
+                params![self.session_ref, lineage, mid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+            .pop())
+    }
+
+    /// The id of the entry at `ordinal` on `lineage`, if the line holds one there.
+    pub(crate) fn line_mid_at(
+        &self,
+        lineage: &str,
+        ordinal: u64,
+    ) -> rusqlite::Result<Option<String>> {
+        Ok(self
+            .cut_query(
+                "SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
+                params![self.session_ref, lineage, ordinal],
+                |r| r.get(0),
+            )?
+            .pop())
+    }
+
     /// The entries of `lineage` from ordinal `from` on, oldest first, from the index
     /// alone.
     pub(crate) fn line_entries_from(

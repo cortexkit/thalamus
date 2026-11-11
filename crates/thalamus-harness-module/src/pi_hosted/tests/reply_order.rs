@@ -1,9 +1,10 @@
 //! A Pi head's reply as its readers see it when the reply's lifecycle reaches the module
-//! before the entry that stores it. Pi's extension sends a turn's lifecycle ahead of the
-//! entries that store the turn (`head/compose.ts`), so a reader never sees a run end
-//! ahead of the reply it streamed; this shows what a reader sees between the two.
+//! before the entry that stores it. Pi's extension sends a reply's lifecycle as it
+//! happens; the module takes the entry from Pi's journal when it next reads it (at the
+//! turn's end, or before the next model request). This shows what a reader sees between
+//! the two.
 
-use crate::bridge::shim_v4::{self, Batch, EventBatch, Message, WindowIngest};
+use crate::bridge::shim_v4::{self, EventBatch, WindowIngest};
 use crate::pi_head::open::{listen, tests as open_tests};
 use serde_json::{json, Value};
 
@@ -12,19 +13,6 @@ const SESSION: &str = "pi-reply-order";
 fn entry(id: &str, parent: Option<&str>, message: Value) -> Value {
     json!({"type": "message", "id": id, "parentId": parent,
         "timestamp": "2026-11-07T10:00:00.000Z", "message": message})
-}
-
-fn handed(entry: &Value) -> Message {
-    Message {
-        mid: entry["id"].as_str().unwrap().to_owned(),
-        digest: crate::runner::store::transcript::digest(entry),
-        edit: None,
-        message: entry.clone(),
-        tags: vec![],
-        live: false,
-        point_read: false,
-        tag_rendered: Some(false),
-    }
 }
 
 /// The reply's `message_started` and `message_finished` wait for the entry that stores
@@ -44,7 +32,7 @@ async fn a_reply_finished_before_its_entry_arrives_goes_out_with_its_ordinal_onc
         .as_str()
         .unwrap()
         .to_owned();
-    // Pi's journal, holding the turn's prompt and its reply, as Pi wrote them.
+    // The turn's prompt and its reply, as Pi writes them to its journal.
     let prompt = entry(
         "entry-prompt",
         None,
@@ -60,7 +48,8 @@ async fn a_reply_finished_before_its_entry_arrives_goes_out_with_its_ordinal_onc
     let file = dir.path().join("pi.jsonl");
     let header = json!({"type": "session", "version": 3, "id": SESSION,
         "timestamp": "2026-11-07T10:00:00.000Z", "cwd": "/project"});
-    std::fs::write(&file, format!("{header}\n{prompt}\n{reply}\n")).unwrap();
+    // The journal holds the prompt; the reply isn't written yet.
+    std::fs::write(&file, format!("{header}\n{prompt}\n")).unwrap();
     let pi = crate::pi_hosted::rpc::tests::FakePi::start();
     let launch = "reply-order-launch";
     let _attach = open_tests::host(&f).host_pi(launch, file.clone(), pi.rpc.clone());
@@ -95,16 +84,7 @@ async fn a_reply_finished_before_its_entry_arrives_goes_out_with_its_ordinal_onc
     .await
     .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
     let mut live = runner.subscribe(&core, &json!({})).await.unwrap();
-    let lineage = runner.session(&key).unwrap().unwrap().lineage;
-    let batch = |message: &Value| Batch {
-        lineage: lineage.clone(),
-        base: None,
-        steps: vec![],
-        refusal: None,
-        resync: None,
-        messages: vec![handed(message)],
-    };
-    runner.batch(&key, batch(&prompt)).await.unwrap();
+    f.endpoint.take_in(&key, false).await.unwrap();
 
     // The reply's lifecycle arrives first, as the extension sends it ...
     let control =
@@ -127,8 +107,9 @@ async fn a_reply_finished_before_its_entry_arrives_goes_out_with_its_ordinal_onc
         "the reply's lifecycle went out before its entry arrived: {early:?}"
     );
 
-    // ... and the entry that stores it after.
-    runner.batch(&key, batch(&reply)).await.unwrap();
+    // ... and the module reads the entry that stores it from the journal after.
+    std::fs::write(&file, format!("{header}\n{prompt}\n{reply}\n")).unwrap();
+    f.endpoint.take_in(&key, false).await.unwrap();
     let frames = runner.poll(&mut live).unwrap();
     let reply_frame = |kind: &str| {
         frames

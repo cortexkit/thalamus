@@ -1207,7 +1207,6 @@ async fn a_run_ends_as_the_host_reports_its_turn_ended() {
                     }],
                     steps: Vec::new(),
                     refusal: None,
-                    resync: None,
                 },
             )
             .await
@@ -1396,7 +1395,6 @@ async fn start_reported_turn(
                 }],
                 steps: Vec::new(),
                 refusal: None,
-                resync: None,
             },
         )
         .await

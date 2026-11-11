@@ -15,17 +15,15 @@ export type Clean = (text: string) => string;
 export type PiHelpers = { toMessages: ToMessages };
 // How long a request's render waited on the module, and the view it rendered from.
 export type Timing = { wait_ms?: number; view_version?: number | null };
-// The window queue's wait for its entries to reach the module.
-export type Idle = { idle(): Promise<void> };
 // The parts of a session manager the renderer reads.
 export type EntryReader = Pick<SessionManager, "getLeafId" | "getEntry">;
 
 // A model request of a session whose plan names a compaction provider, rendered from
 // the provider's view (`cortexkit-role-compaction`, whose CONTRACT.md defines views and
-// render plans). Before each request the session's finished entries reach the module,
-// the module runs the session's compaction (Setup, a ride when the request wouldn't
-// fit) and answers the request's render plan, and the request is rendered from Pi's
-// journal under that plan. A request that can't be rendered is refused: Pi sends a
+// render plans). Before each request the module reads the entries Pi wrote to the
+// session's journal since its last read, runs the session's compaction (Setup, a ride
+// when the request wouldn't fit) and answers the request's render plan, and the request
+// is rendered from Pi's own entries under that plan. A request that can't be rendered is refused: Pi sends a
 // context hook's history unmodified when the hook fails, so nothing unreduced may go
 // out in its place.
 //
@@ -41,10 +39,9 @@ export type EntryReader = Pick<SessionManager, "getLeafId" | "getEntry">;
 // Each run asks again before its first request: a plan change applied at a run's start
 // may give the session a compaction provider or senders.
 
-// How long a request waits for its entries to reach the module and for the module's
-// answer. The module may first wait on its compaction provider's Setup answer (10 s) and
-// then on a ride's answer (15 s), each bounded by the module, and maps the session's
-// transcript; the step call gets whatever is left of this. A module test keeps this
+// How long a request waits for the module's answer. The module reads the session's
+// journal, may then wait on its compaction provider's Setup answer (10 s) and on a ride's
+// answer (15 s), each bounded by the module, and maps the session's transcript. A module test keeps this
 // above the module's own bounds.
 export const STEP_DEADLINE_MS = 30_000;
 
@@ -365,7 +362,7 @@ export function contextOwners(messages: readonly AgentMessage[], items: readonly
   });
 }
 
-// `queue` is the window's shared queue; `connection` the session's module connection.
+// `connection` is the session's module connection.
 // `render(event, manager, timing, model)` answers undefined at once for a session that
 // needn't ask, and otherwise a promise of the request's messages, or of undefined when
 // the request goes out as Pi built it. `model` is the id of the model the request goes
@@ -374,7 +371,6 @@ export function contextOwners(messages: readonly AgentMessage[], items: readonly
 // it, so the run ends with its reason. `onTurnNotes(notes)` gets the session's live turn
 // notes from each answer, for the routing accessor's `turn_notes()`.
 export type StepOptions = {
-  queue: Idle;
   connection: Pick<HeadConnection, "step" | "stepRefused" | "stepRendered">;
   helpers: PiHelpers;
   clean?: () => Promise<Clean>;
@@ -385,7 +381,7 @@ export type StepOptions = {
 // A model request's `context` event, as far as the renderer reads it.
 export type StepEvent = { messages?: AgentMessage[] } | undefined;
 
-export function createStep({ queue, connection, helpers, clean = libraryClean, now = Date.now,
+export function createStep({ connection, helpers, clean = libraryClean, now = Date.now,
   deadlineMs = STEP_DEADLINE_MS, onTurnNotes = () => {} }: StepOptions) {
   let asking = true;
   // `timing` gets how long the request waited on the module's answer, which includes any
@@ -393,9 +389,6 @@ export function createStep({ queue, connection, helpers, clean = libraryClean, n
   async function step(event: StepEvent, manager: EntryReader, timing: Timing, model: string | undefined) {
     const deadline = now() + deadlineMs;
     try {
-      // The module maps the session from Pi's journal; the entries it records as the
-      // session's must be there first.
-      await within(queue.idle(), deadline, now);
       const asked = now();
       const request: { at_ms: number; model?: string } = { at_ms: now() };
       if (typeof model === "string" && model) request.model = model;

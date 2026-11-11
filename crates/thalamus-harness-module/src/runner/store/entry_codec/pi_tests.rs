@@ -254,7 +254,6 @@ async fn pi_bad_timestamp_is_refused_as_transcript_unreadable() {
                 }],
                 steps: vec![],
                 refusal: None,
-                resync: None,
             },
         )
         .await;

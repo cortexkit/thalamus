@@ -143,13 +143,23 @@ A Pi head runs the same runner with a different host:
   (`get_state`), stops a turn (`clear_queue`, then `abort`), and sets a run's model
   (`set_model`, `set_thinking_level`). A Pi whose attach is refused, or doesn't arrive
   within 30 s of its start, is stopped and started again.
-- **Model request.** The extension's `context` hook sends Pi's new session entries,
-  then asks for the request's plan (`POST /pi/step`), renders the messages from Pi's
-  own journal with it, and returns them to Pi.
-- **Tools and storage.** Plan tools run in the module (`/pi/tools/execute`). Pi is the
-  only writer of its session journal; the module indexes its entries and reads bodies
-  back from the file, read-only. When Pi reports a message before its journal holds it,
-  the module keeps that body only until Pi has written the same message.
+- **Model request.** The extension's `context` hook asks for the request's plan
+  (`POST /pi/step`), renders the messages from Pi's own entries with it, and returns
+  them to Pi. The module reads the session's journal before it answers, so the plan
+  covers everything Pi wrote before the request.
+- **History.** Pi is the only writer of its session journal, and writes each entry
+  there as it appends it. The module reads the journal itself, read-only, as it follows
+  OpenCode's store: before each model request, when the extension says a turn ended
+  (`POST /pi/wrote`, which names no entry), when Pi's run state changes, and at attach.
+  Each read takes the entries after the newest one taken before, in bounded store
+  writes, so its cost follows what is new. When the journal changes an entry the
+  module already holds (Pi's `context_edit`, written to hide a reply whose stream
+  failed, say) or its active path moves to another branch, the stored history is cut
+  back in place to the last entry both agree on and the journal's entries after it are
+  stored again. A journal that shares no entry with the stored history is refused,
+  never used to replace it. The extension sends no entry.
+- **Tools and bodies.** Plan tools run in the module (`/pi/tools/execute`). The module
+  keeps each entry's id, number and digest, and reads its body back from the journal.
 
 ## A Claude Code session
 

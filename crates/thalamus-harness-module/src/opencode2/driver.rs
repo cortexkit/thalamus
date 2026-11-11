@@ -934,7 +934,6 @@ pub(crate) async fn ingest(
             messages,
             steps: Vec::new(),
             refusal: None,
-            resync: None,
         };
         runner.batch_read_at(reference, batch, read_at).await?;
         messages = rest;

@@ -107,12 +107,6 @@ impl Runner {
                 pi_served(message)?;
             }
         }
-        if batch.resync.is_some() {
-            let ack = self
-                .resync_window(session_ref, session, &batch, guard)
-                .await?;
-            return Ok(ack);
-        }
         // A message the host is still writing (`live`), or one the module would have to
         // read back from the host itself (`point_read`), was only ever sent by OpenCode 1's
         // plugin. No host sends either now: Pi's extension never sets them, and the
@@ -679,9 +673,6 @@ impl Runner {
                 if let Some(refusal) = batch.refusal {
                     tx.refuse_window(&refusal.reason, now)?;
                     state["refusal"] = json!(refusal);
-                }
-                if let Some(resync) = batch.resync {
-                    state["resync"] = resync;
                 }
                 let seq = tx.put_transport(&state)?;
                 if moving.is_some() {
