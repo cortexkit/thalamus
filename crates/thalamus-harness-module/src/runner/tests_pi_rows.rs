@@ -224,6 +224,22 @@ async fn a_pi_resync_stops_before_an_unfinished_reply() {
     );
 }
 
+/// A reply with no stop reason that Pi went on past isn't one Pi is still writing (a reply
+/// moved in from another harness carries none): a resync stores it and every entry after
+/// it, not the history before it alone.
+#[tokio::test]
+async fn a_pi_resync_keeps_entries_after_a_reply_with_no_stop_reason() {
+    let rig = Rig::new().await;
+    rig.send(&[row("u1", "user", 1, None)], false).await;
+    let rows = [
+        row("u1", "user", 1, None),
+        row("a1", "assistant", 2, None),
+        row("u2", "user", 3, None),
+        row("a2", "assistant", 4, Some("stop")),
+    ];
+    assert_eq!(rig.send(&rows, true).await, ["u1", "a1", "u2", "a2"]);
+}
+
 /// A Pi resync stores each row at the time Pi wrote it, as a batch does.
 #[tokio::test]
 async fn a_pi_resync_stores_each_row_at_the_time_pi_wrote_it() {

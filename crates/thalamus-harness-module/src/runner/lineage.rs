@@ -128,14 +128,17 @@ impl Runner {
         // so it carries no compaction cut the host wrote itself: the replacement line has
         // none and starts at 1.
         // The host's own bytes, kept as they are: entries are stored and checked by them.
-        // The line ends before the first reply the host is still writing, as the codec
-        // reads it: that reply and what follows are stored once a later batch has it
-        // finished.
-        let raws: Vec<String> = values
-            .iter()
-            .take_while(|row| codec.decode(row).settled)
-            .map(Value::to_string)
-            .collect();
+        // Only the newest entry can be a reply the host is still writing; when the codec
+        // reads it so, the line ends before it, and it is stored once a later batch has it
+        // finished. An unfinished-looking reply with entries after it isn't being written:
+        // the host went on past it (a reply moved in from another harness carries no
+        // stop reason, say). Ending the line there would replace the session's history
+        // with whatever came before it.
+        let stored = match values.split_last() {
+            Some((newest, earlier)) if !codec.decode(newest).settled => earlier,
+            _ => &values[..],
+        };
+        let raws: Vec<String> = stored.iter().map(Value::to_string).collect();
         // The line always starts at ordinal 1: a resync is the session's whole history.
         // Numbering it from a later ordinal, say after the host deleted earlier messages
         // from its own store, would leave a line whose start is missing.
