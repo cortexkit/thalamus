@@ -1788,7 +1788,8 @@ mod runner_wire_tests {
 
     /// A test build takes the stand-in its environment names. One that isn't on loopback is
     /// refused, so the gateway doesn't start and no Claude Code session runs. Without the
-    /// variable the gateway sends to Anthropic.
+    /// variable the gateway sends with a subscription, which goes to Anthropic
+    /// (`Upstream::Subscription`), as a shipped build always does.
     #[cfg(feature = "test-support")]
     #[test]
     fn a_test_build_sends_to_the_named_loopback_stand_in_only() {
@@ -1811,9 +1812,6 @@ mod runner_wire_tests {
             .to_string();
         assert!(refusal.contains("loopback"), "{refusal}");
         let (upstream, _vault) = unset.expect("without the variable the gateway is Anthropic's");
-        assert!(
-            format!("{upstream:?}").contains("https://api.anthropic.com"),
-            "{upstream:?}"
-        );
+        assert_eq!(format!("{upstream:?}"), "Subscription");
     }
 }
