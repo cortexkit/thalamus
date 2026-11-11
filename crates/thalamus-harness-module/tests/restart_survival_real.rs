@@ -975,12 +975,22 @@ impl Head {
 
     /// The Pi processes running the head: every live process whose environment carries the
     /// head's marker (`THALAMUS_MANAGED_HEAD=<name>`, which its holder sets for its Pi) and
-    /// whose executable isn't the module's image (which holders and keepers run). Pi
+    /// whose executable isn't the module's image or its macOS build pin (which holders
+    /// and keepers run). Pi
     /// renames its process, so its command line names neither its session nor its head.
     fn pis(&self, module_exe: &Path) -> Vec<u32> {
         #[cfg(target_os = "macos")]
         {
-            macos::pis(&self.name, module_exe)
+            let record = self.record();
+            macos::pis(
+                &self.name,
+                module_exe,
+                record.as_ref().map(|r| r.pin.as_path()),
+                record
+                    .as_ref()
+                    .and_then(|r| r.host.as_ref())
+                    .map(|p| &p.identity),
+            )
         }
         #[cfg(target_os = "linux")]
         {
@@ -1163,6 +1173,9 @@ async fn a_killed_module_comes_back_to_the_same_hosted_pi_head() {
 /// the paused heads' Pis aren't signalled. Once the holders resume, the module asks them
 /// again and adopts both heads, still with one Pi each. The hello bound and the re-ask
 /// interval are shortened through the test override (`THALAMUS_TEST_HOLDER_OVERRIDE`).
+/// macOS resumes a newly orphaned process group with stopped members using SIGHUP
+/// then SIGCONT. A test-owned same-session sentinel keeps the group parented only
+/// so the holders this test deliberately stopped remain stopped across the kill.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs the pinned daemon and real OpenCode 2, Claude Code and Pi; linux-kit.sh's restart-survival step stages them"]
 async fn a_start_leaves_paused_holders_unknown_within_one_bound_and_starts_no_second_pi() {
@@ -1185,11 +1198,44 @@ async fn a_start_leaves_paused_holders_unknown_within_one_bound_and_starts_no_se
     for head in &heads {
         befores.push(head.running().await);
     }
+    let module = rig.module().await;
+    #[cfg(target_os = "macos")]
+    let parented = macos::keep_group_parented(module.group);
     for before in &befores {
         assert!(signal_process(&before.holder.identity, libc::SIGSTOP).unwrap());
     }
-    let module = rig.module().await;
+    // Freeze only the test-owned daemon so its short crash backoff cannot start
+    // the replacement while ps checks whether the holders remain stopped.
+    #[cfg(target_os = "macos")]
+    let resume_daemon = {
+        struct ResumeDaemon(ProcessIdentity);
+        impl Drop for ResumeDaemon {
+            fn drop(&mut self) {
+                let _ = signal_process(&self.0, libc::SIGCONT);
+            }
+        }
+        let daemon = read_identity(rig.daemon_pid()).unwrap().unwrap();
+        assert!(signal_process(&daemon, libc::SIGSTOP).unwrap());
+        ResumeDaemon(daemon)
+    };
     assert!(signal_process(&module, KILL).unwrap(), "{module:?}");
+    #[cfg(target_os = "macos")]
+    {
+        let deadline = Instant::now() + HELLO_WAIT;
+        while !proven_gone(&module) {
+            assert!(Instant::now() < deadline, "the killed module did not exit");
+            sleep(Duration::from_millis(1)).await;
+        }
+        for before in &befores {
+            assert_eq!(
+                process_state(before.holder.identity.pid),
+                Some('T'),
+                "paused-holder precondition was undone before replacement: {:?}",
+                before.holder.identity
+            );
+        }
+        drop(resume_daemon);
+    }
     rig.module_other_than(Some(&module)).await;
     let started = Instant::now();
     // Each head is named Unknown within one hello bound of the start, not one per holder.
@@ -1253,6 +1299,8 @@ async fn a_start_leaves_paused_holders_unknown_within_one_bound_and_starts_no_se
         !names_unknown(health, "first") && !names_unknown(health, "second")
     })
     .await;
+    #[cfg(target_os = "macos")]
+    drop(parented);
 }
 
 /// Wait up to `seconds` until the daemon runs no module from the rig's copy.

@@ -732,6 +732,9 @@ pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
     run_inner(connection_file_path, |_| {}).await
 }
 
+#[cfg(all(feature = "runner-crash-hooks", debug_assertions, unix))]
+mod control_close_hook;
+
 /// Run the normal module with an adapter-observation seam for private-bus tests.
 /// The callback receives the configured publisher, never a substitute transport.
 #[cfg(feature = "test-support")]
@@ -770,7 +773,12 @@ async fn run_inner(
     // The control channel is served from the handshake on, so health checks, pings and a
     // drain notice are answered while the start runs its compatibility preflight and opens
     // the store; a request for the runner waits until the start has one.
-    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (reader, mut writer) = tokio::io::split(stream);
+    #[cfg(all(feature = "runner-crash-hooks", debug_assertions, unix))]
+    let mut reader =
+        control_close_hook::Reader::new(reader, module_data_root(&storage_descriptor(&ack)?)?);
+    #[cfg(not(all(feature = "runner-crash-hooks", debug_assertions, unix)))]
+    let mut reader = reader;
     let (tx, mut rx) = mpsc::channel::<Frame>(QUEUE_CAPACITY);
     let mut writer_task = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {

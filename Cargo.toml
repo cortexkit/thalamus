@@ -31,6 +31,11 @@ panic = "unwind"
 [profile.dev.package."*"]
 opt-level = 2
 
+# Compatibility checks hash complete host binaries while debug hooks remain enabled.
+# Keep SHA-256 at shipping optimization in development and inherited test builds.
+[profile.dev.package.sha2]
+opt-level = 3
+
 [workspace.dependencies]
 # Sibling contract crates are git-rev dependencies pinned to a specific pushed
 # commit, not local relative paths. Relative `../sibling` paths only resolve when

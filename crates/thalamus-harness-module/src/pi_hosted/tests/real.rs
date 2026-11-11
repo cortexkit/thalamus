@@ -135,6 +135,20 @@ fn running_pid(data: &Path) -> Option<u32> {
 /// Every process whose command line names `file`.
 fn processes_naming(file: &Path) -> Vec<String> {
     let needle = file.display().to_string();
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("/bin/ps")
+            .args(["-ww", "-axo", "command="])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| line.contains(&needle))
+            .map(str::to_owned)
+            .collect()
+    }
+    #[cfg(target_os = "linux")]
     std::fs::read_dir("/proc")
         .unwrap()
         .flatten()
