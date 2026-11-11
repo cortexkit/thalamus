@@ -253,7 +253,13 @@ impl Runner {
             sizes: None,
         };
         let Read::Window(cut) = read else {
-            return self.whole_transcript(session_ref, session).await.map(whole);
+            let Read::Whole(reason) = read else {
+                unreachable!()
+            };
+            return self
+                .whole_transcript_for(session_ref, session, reason)
+                .await
+                .map(whole);
         };
         let reading = span("window_state");
         let state = match self.compaction() {
@@ -264,7 +270,13 @@ impl Runner {
             None => Default::default(),
         };
         drop(reading);
-        let base = match (state.base, cut.map(str::to_owned).or(state.cut)) {
+        let cut = cut.map(str::to_owned).or(state.cut);
+        let mut reason = if state.base.is_none() && cut.is_none() {
+            WholeTranscriptReason::NoWindow
+        } else {
+            WholeTranscriptReason::CutNotOnPath
+        };
+        let base = match (state.base, cut) {
             (Some(base), _) => Some((base, None)),
             (None, Some(cut)) => self
                 .derived_window(session_ref, session, &cut)
@@ -309,9 +321,12 @@ impl Runner {
                         sizes,
                     });
                 }
+                reason = WholeTranscriptReason::ViewOutsideWindow;
             }
         }
-        self.whole_transcript(session_ref, session).await.map(whole)
+        self.whole_transcript_for(session_ref, session, reason)
+            .await
+            .map(whole)
     }
 
     /// The window after a moved session's first cut, numbered from its provider's
@@ -384,16 +399,31 @@ impl Runner {
     /// Every message of the session, mapped and numbered from its first: what a read the
     /// window can't answer, and that can't be answered from the entries it needs before
     /// the window ([`before`]), is answered from.
+    #[cfg(test)]
     pub(super) async fn whole_transcript(
         &self,
         session_ref: &str,
         session: &SessionRecord,
     ) -> Result<(Vec<Row>, Vec<Entry>, Option<WindowBase>), Refusal> {
+        self.whole_transcript_for(session_ref, session, WholeTranscriptReason::ProviderRead)
+            .await
+    }
+
+    pub(super) async fn whole_transcript_for(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        reason: WholeTranscriptReason,
+    ) -> Result<(Vec<Row>, Vec<Entry>, Option<WindowBase>), Refusal> {
+        let started = std::time::Instant::now();
         let rows = self
             .host_rows(session_ref, session, None)
             .await?
             .unwrap_or_default();
         let entries = self.map_rows(session_ref, session, &rows, None).await?;
+        tracing::info!(target: "compaction", session = session_ref, messages = rows.len(),
+            elapsed_ms = crate::logging::elapsed_ms(started), reason = reason.as_str(),
+            "whole transcript read");
         Ok((rows, entries, None))
     }
 
@@ -1290,7 +1320,11 @@ impl Runner {
             && matches!(&step, Err(error) if error == crate::neutral::session::STALE_WINDOW)
         {
             let (rows, whole, _) = match self
-                .compaction_transcript_as(session_ref, &session, Read::Whole)
+                .compaction_transcript_as(
+                    session_ref,
+                    &session,
+                    Read::Whole(WholeTranscriptReason::StaleWindow),
+                )
                 .await
             {
                 Ok(read) => read,
@@ -1459,7 +1493,11 @@ impl Runner {
                 Err(crate::neutral::views::InstallRefusal::Outside(_))
             ) {
                 let (entries, _) = self
-                    .compaction_entries_as(session_ref, session, Read::Whole)
+                    .compaction_entries_as(
+                        session_ref,
+                        session,
+                        Read::Whole(WholeTranscriptReason::MovedFirstView),
+                    )
                     .await?;
                 installed = compaction
                     .sessions
@@ -1671,11 +1709,9 @@ impl Runner {
         // reading only that couldn't answer it.
         drop(window_rows);
         let whole_started = std::time::Instant::now();
-        let rows = self
-            .host_rows(&session_ref, &session, None)
-            .await?
-            .unwrap_or_default();
-        let entries = self.map_rows(&session_ref, &session, &rows, None).await?;
+        let (rows, entries, _) = self
+            .whole_transcript_for(&session_ref, &session, WholeTranscriptReason::ProviderRead)
+            .await?;
         tracing::info!(target: "compaction", session = %session_ref, method,
             select = selection.kind, named = selection.named,
             after_ordinal = selection.after_ordinal, limit = selection.limit,
@@ -2113,7 +2149,30 @@ enum Read<'a> {
     /// pending view's.
     Window(Option<&'a str>),
     /// Every message, from the first.
-    Whole,
+    Whole(WholeTranscriptReason),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum WholeTranscriptReason {
+    NoWindow,
+    CutNotOnPath,
+    ViewOutsideWindow,
+    StaleWindow,
+    ProviderRead,
+    MovedFirstView,
+}
+
+impl WholeTranscriptReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NoWindow => "no window base and no cut",
+            Self::CutNotOnPath => "the cut is not on the host's path",
+            Self::ViewOutsideWindow => "a view names a message outside the window",
+            Self::StaleWindow => "a stale window plan",
+            Self::ProviderRead => "a provider read the window can't answer",
+            Self::MovedFirstView => "a moved session's first view",
+        }
+    }
 }
 
 /// What [`Runner::compaction_read`] read: the host's messages, their numbered entries,
