@@ -331,10 +331,60 @@ fn small_publisher(store: Arc<cortexkit_store::SqliteStore>, capacity: usize) ->
     Publisher {
         bodies: Bodies::open(store).unwrap(),
         buffer: Mutex::new(Buffer::default()),
+        snapshot: Snapshot::default(),
         notify: tokio::sync::Notify::new(),
         capacity,
         failure_reporter: Arc::new(TracingFailureReporter),
     }
+}
+
+#[test]
+fn snapshot_and_health_do_not_wait_for_an_enqueue_blocked_on_the_writer() {
+    let (_root, store, publisher) = fixture();
+    let health = Arc::new(Health::default());
+    health.session_events(&publisher);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        store
+            .with_conn(|_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+            .unwrap();
+    });
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let enqueue = {
+        let publisher = publisher.clone();
+        std::thread::spawn(move || publisher.enqueue(notice()))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while publisher.buffer.try_lock().is_ok() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "enqueue never took the buffer"
+        );
+        std::thread::yield_now();
+    }
+    let (snapshot_tx, snapshot_rx) = std::sync::mpsc::channel();
+    let report = std::thread::spawn(move || {
+        snapshot_tx
+            .send((publisher.snapshot(), health.report().2))
+            .unwrap();
+    });
+    let result = snapshot_rx.recv_timeout(Duration::from_millis(100));
+    // Release and join even on a failed assertion, so a regression cannot hang the suite.
+    release_tx.send(()).unwrap();
+    writer.join().unwrap();
+    enqueue.join().unwrap();
+    report.join().unwrap();
+    let (snapshot, metrics) = result.expect("snapshot and health waited for the store writer");
+    assert_eq!(
+        snapshot,
+        json!({"configured":true,"queued":0,"dropped_oldest":0,"published":0,"reason":null})
+    );
+    assert_eq!(metrics["components"]["session_events"], snapshot);
 }
 
 /// The event sequences `bus` received, in the order it received them.
