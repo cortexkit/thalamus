@@ -462,7 +462,7 @@ test("pi_helpers_load_on_every_version_a_head_attaches_from", async (t) => {
 });
 
 // A module that has gone away and comes back when the test says: while it is away the
-// connection is in an outage, a step waits, and the window's queue can't send.
+// connection is in an outage, and a step waits.
 function away(answer: unknown) {
   const order: string[] = [];
   let back!: () => void;
@@ -475,38 +475,38 @@ function away(answer: unknown) {
   };
   const step = module.step;
   module.step = async (payload: unknown) => { order.push("step"); await returned; return step(payload); };
-  const blocked: Idle = { idle: async () => { order.push("idle"); await returned; } };
-  return { module, blocked, order, returned: () => { gone = false; back(); } };
+  return { module, order, returned: () => { gone = false; back(); } };
 }
 
-// The module is checked before the request waits on the window's queue: the queue can't
-// send while the module is away, and a wait on it alone would refuse the request on the
-// step's own bound.
-test("a request checks the module before it waits on the window's queue", async () => {
+// The module is checked before the request asks it for anything: while the module is
+// away, an ask alone would refuse the request on the step's own bound.
+test("a request checks the module before it asks for its step", async () => {
   const outage = away({ per_request: false });
-  const step = makeStep({ queue: outage.blocked, connection: outage.module, helpers: { toMessages }, clean, deadlineMs: 20 });
+  const step = makeStep({ connection: outage.module, helpers: { toMessages }, clean, deadlineMs: 20 });
   const rendered = step.render({}, manager([message("a", null, "user", "hi")]));
   await new Promise((resolve) => setTimeout(resolve, 100));
-  assert.deepEqual(outage.order, ["available"], "the request waits on the module, not yet on the queue");
+  assert.deepEqual(outage.order, ["available"], "the request waits on the module, not yet on its step");
   outage.returned();
   assert.equal(await rendered, undefined);
-  assert.deepEqual(outage.order, ["available", "idle", "step"]);
+  assert.deepEqual(outage.order, ["available", "step"]);
   assert.deepEqual(outage.module.refusals, [], "nothing was refused while the module was away");
 });
 
-// The queue's wait keeps the step's own bound while the module answers, but an outage
-// that starts during it gets the outage's deadline instead.
-test("the queue's wait is bounded by the step's deadline only while the module answers", async () => {
-  const stuck: Idle = { idle: () => new Promise<void>(() => {}) };
-  const step = makeStep({ queue: stuck, connection: connection({ answer: {} }), helpers: { toMessages }, clean, deadlineMs: 20 });
+// The wait for the module's answer keeps the step's own bound while the module answers,
+// but an outage that starts during it gets the outage's deadline instead.
+test("the wait for the step's answer is bounded by the step's deadline only while the module answers", async () => {
+  const stuck = { ...connection({ answer: {} }), step: () => new Promise<never>(() => {}) };
+  const step = makeStep({ connection: stuck, helpers: { toMessages }, clean, deadlineMs: 20 });
   await assert.rejects(step.render({}, manager([])), { code: "deadline" });
   let gone = true;
   let back!: () => void;
   const returned = new Promise<void>((resolve) => { back = resolve; });
-  let idle = false;
+  let answered = false;
+  const base = connection({ answer: {} });
   const waits = makeStep({
-    queue: { idle: async () => { await returned; idle = true; } },
-    connection: { ...connection({ answer: {} }), available: async () => { if (gone) await returned; }, inOutage: () => gone },
+    connection: { ...base,
+      step: async (payload: unknown) => { await returned; answered = true; return base.step(payload); },
+      available: async () => { if (gone) await returned; }, inOutage: () => gone },
     helpers: { toMessages }, clean, deadlineMs: 20,
   });
   gone = false;
@@ -517,7 +517,7 @@ test("the queue's wait is bounded by the step's deadline only while the module a
   gone = false;
   back();
   assert.equal(await rendered, undefined);
-  assert.ok(idle);
+  assert.ok(answered);
 });
 
 // A request rendered after waiting out the module's absence is the very request it would
@@ -532,10 +532,10 @@ test("a request rendered after a wait for the module is byte-identical to one re
   };
   const pi = [{ role: "user", content: "as Pi built it" }];
   for (const answer of [{ plan, view_version: 1 }, { per_request: false }, { per_request: true }]) {
-    const direct = makeStep({ queue, connection: connection({ answer }), helpers: { toMessages }, clean, now: () => 7 });
+    const direct = makeStep({ connection: connection({ answer }), helpers: { toMessages }, clean, now: () => 7 });
     const without = await direct.render({ messages: pi }, manager(entries), {}, "probe");
     const outage = away(answer);
-    const waited = makeStep({ queue: outage.blocked, connection: outage.module, helpers: { toMessages }, clean, now: () => 7 });
+    const waited = makeStep({ connection: outage.module, helpers: { toMessages }, clean, now: () => 7 });
     const rendering = waited.render({ messages: pi }, manager(entries), {}, "probe");
     setTimeout(outage.returned, 50);
     const after = await rendering;

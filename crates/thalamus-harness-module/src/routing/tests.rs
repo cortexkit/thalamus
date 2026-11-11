@@ -944,6 +944,7 @@ async fn an_ending_run_waiting_on_the_writer_does_not_block_another_selection() 
                 "opus",
                 None,
                 None,
+                None,
                 || 100,
             ));
             selected_tx.send(selected.admission.choice()).unwrap();

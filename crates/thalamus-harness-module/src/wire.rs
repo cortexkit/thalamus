@@ -1793,6 +1793,8 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                         };
                         let egress = tx.clone();
                         let waited = serving.clone();
+                        // The method is checked again in the closure and logged after it.
+                        let checked = method.clone();
                         // The runner, checked as above once a start still running has it;
                         // `None` once the request has been answered without it.
                         let runner_once_started =
@@ -1802,7 +1804,7 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                                 }
                                 let answer = match served_once_started(waited).await {
                                     Ok((runner, _, _))
-                                        if runner.serves_method(&harness, &method) =>
+                                        if runner.serves_method(&harness, &checked) =>
                                     {
                                         return Some((runner, frame));
                                     }

@@ -1347,7 +1347,7 @@ fn a_stop_signals_only_claude_code_and_reports_what_it_started() {
             }
             let server = crate::claude_code::mcp::Server::new();
             let registration = registered(&session, &server);
-            install(&session, started, server, registration);
+            install(&session, started, server, registration, Weak::new());
             ClaudeCodeHost::stop_process(&session).await;
             assert!(thalamus_harness::process_identity::proven_gone(&pid));
             std::fs::write(

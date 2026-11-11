@@ -2134,11 +2134,18 @@ impl Opencode2Host {
         self.client().await.map(|_| ())
     }
 
+    /// Stop the server and start a new one, which runs the logins again. Dropping the
+    /// attachment would leave the server to its holder, so it is stopped through the
+    /// holder as a shutdown stops it.
     #[cfg(test)]
     pub(crate) async fn restart_server(&self) -> Result<(), Value> {
         let mut server = self.server.lock().await;
-        self.stop_server(&mut server).await;
-        self.launch(&mut server).await.map(|_| ())
+        if let Some(current) = server.take() {
+            self.stop_held(current).await;
+        }
+        publish_endpoint(&self.server_key(), None);
+        let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        self.launch(&mut server, generation).await.map(|_| ())
     }
 
     pub(crate) async fn copy_scenario(
@@ -2290,26 +2297,32 @@ impl Opencode2Host {
         self.wanted
             .store(false, std::sync::atomic::Ordering::SeqCst);
         if let Some(current) = server.take() {
-            if current.held.ended().is_none() {
-                if let Err(error) = current.held.stop("shutdown").await {
-                    tracing::warn!(target: "opencode2", %error, "the OpenCode 2 server's holder refused its stop");
-                }
-                let _ = current.held.end(STOP_WITHIN).await;
-            }
-            // The holder exits once it delivered its notice, and its keeper with it.
-            let path = self.record_path();
-            let deadline = tokio::time::Instant::now() + STOP_WITHIN;
-            while tokio::time::Instant::now() < deadline {
-                match crate::holder::record::read_record(&path) {
-                    Ok(Some(record))
-                        if crate::holder::record::absence(&record)
-                            != crate::holder::record::Absence::Gone => {}
-                    _ => break,
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
+            self.stop_held(current).await;
         }
         publish_endpoint(&self.server_key(), None);
+    }
+
+    /// Stop `current`'s server through its holder and wait, at most [`STOP_WITHIN`], for
+    /// the holder to report it gone.
+    async fn stop_held(&self, current: Server) {
+        if current.held.ended().is_none() {
+            if let Err(error) = current.held.stop("shutdown").await {
+                tracing::warn!(target: "opencode2", %error, "the OpenCode 2 server's holder refused its stop");
+            }
+            let _ = current.held.end(STOP_WITHIN).await;
+        }
+        // The holder exits once it delivered its notice, and its keeper with it.
+        let path = self.record_path();
+        let deadline = tokio::time::Instant::now() + STOP_WITHIN;
+        while tokio::time::Instant::now() < deadline {
+            match crate::holder::record::read_record(&path) {
+                Ok(Some(record))
+                    if crate::holder::record::absence(&record)
+                        != crate::holder::record::Absence::Gone => {}
+                _ => break,
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
 }
 
