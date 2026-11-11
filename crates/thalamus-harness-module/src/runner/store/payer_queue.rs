@@ -161,15 +161,20 @@ impl Tx<'_> {
             // The gateway's own report: Claude Code stores a reply it got, whole or cut,
             // under the response's `request-id`, so the row names it at once. A request
             // the provider refused, or whose answer Claude Code never got, has no entry.
+            //
+            // An upstream that is not Anthropic itself (a company's LLM gateway) may not
+            // pass `request-id` through. The stored reply then carries no request id
+            // either, so the row names it by the reply's message id, which both sides
+            // still hold and which Astrocyte keys such an entry by. `provider_request_id`
+            // stays empty: it only ever holds the header.
             Class::Primary if harness == CLAUDE_CODE => {
                 let stored = report.completed() || report.outcome == names::CUT;
                 let row = if stored {
-                    Row::main(
-                        report,
-                        harness,
-                        &session,
-                        report.provider_request_id.clone(),
-                    )
+                    let step_ref = report
+                        .provider_request_id
+                        .clone()
+                        .or_else(|| report.provider_response_id.clone());
+                    Row::main(report, harness, &session, step_ref)
                 } else {
                     Row::row_less(report, harness, &session, kinds::FAILED_BEFORE_ROW)
                 };

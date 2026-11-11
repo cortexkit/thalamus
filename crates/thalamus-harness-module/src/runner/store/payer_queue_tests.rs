@@ -509,6 +509,33 @@ fn a_claude_code_report_names_its_request_id() {
     assert_eq!(rows[1].usage_json.as_deref(), Some(r#"{"usage":{}}"#));
 }
 
+/// An upstream that drops the `request-id` header still leaves a joinable row: the step
+/// key is the reply's message id, and the request-id column stays empty. The header wins
+/// when both are there.
+#[test]
+fn a_claude_code_report_without_a_request_id_names_its_message_id() {
+    let rig = rig();
+    rig.session("cc", "claude-code", "6f1c2a4e-0000-4000-8000-000000000001");
+    let mut bare = primary("bare", 1, "completed", None);
+    bare.as_object_mut().unwrap().remove("provider_request_id");
+    bare["provider_response_id"] = json!("msg_01bare");
+    rig.report("cc", bare);
+    let mut both = primary("both", 1, "completed", None);
+    both["provider_request_id"] = json!("req_012");
+    both["provider_response_id"] = json!("msg_01both");
+    rig.report("cc", both);
+    let rows = rig.outbox();
+    assert_eq!(
+        kinds_of(&rows),
+        owned(&[
+            ("bare", "main", Some("msg_01bare")),
+            ("both", "main", Some("req_012")),
+        ])
+    );
+    assert_eq!(rows[0].provider_request_id, None);
+    assert_eq!(rows[0].provider_response_id.as_deref(), Some("msg_01bare"));
+}
+
 /// The rows the payer store holds: attempt, kind, step key, host and session.
 fn written(rig: &Rig) -> Vec<(String, String, Option<String>, String, String)> {
     rig.payer
