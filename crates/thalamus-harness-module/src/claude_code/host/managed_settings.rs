@@ -60,9 +60,10 @@ pub(super) fn check(path: &Path) -> Result<(), String> {
     policy.check()
 }
 
-// Keep the projection used by our refusals, with the document supplying each
-// value. Checking documents separately would reject switches a later file clears
-// and lose inherited env entries or permission denials that later files omit.
+// The merged values of the settings our refusals look at, each with the document
+// that supplied it. Checking documents separately would reject switches a later
+// file clears and lose inherited env entries or permission denials that later files
+// omit.
 #[derive(Default)]
 struct Policy {
     settings: BTreeMap<&'static str, (Value, PathBuf)>,
