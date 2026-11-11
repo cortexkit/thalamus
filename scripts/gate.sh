@@ -56,6 +56,10 @@ git -C "$SUBC_REPO" archive "$pin" | tar -x -C "$sub" || fail "extracting daemon
 git -C "$sub" init -q \
   && git -C "$SUBC_REPO" rev-parse --path-format=absolute --git-path objects > "$sub/.git/objects/info/alternates" \
   && git -C "$sub" update-ref --no-deref HEAD "$pin" || fail "preparing daemon checkout"
+# The build server keeps cargo offline and prefetches only the lockfiles in the checkout
+# it was sent, so the extracted daemon tree's crates may be missing on a fresh server.
+# Fetch them here; the gate runs with network access for this.
+(cd "$sub" && CARGO_NET_OFFLINE=false cargo fetch --locked >/dev/null) || fail "fetching daemon $pin dependencies"
 rd=(); for f in crates/*/tests/real_daemon_e2e.rs; do p=${f#crates/}; rd+=(-p "${p%%/*}"); done
 THALAMUS_SUBCONSCIOUS_ROOT=$sub cargo nextest run --locked "${rd[@]}" -E 'kind(test)' --run-ignored=all --no-fail-fast >$T/daemon 2>&1 \
   || { grep -E 'FAIL|Summary' $T/daemon | tail; fail "real-daemon suite" $T/daemon; }
