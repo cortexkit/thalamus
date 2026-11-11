@@ -243,13 +243,12 @@ async fn a_pi_resync_keeps_entries_after_a_reply_with_no_stop_reason() {
 /// A resync whose rows are the stored line, entry for entry, changes nothing: the line
 /// stays. A reply is compared by the digest of its served form, which drops the tag the
 /// model echoed. Compared byte for byte with Pi's row instead, every line holding such a
-/// reply looked changed, and on 11 Nov each repeat of AGAUTH's resync rewrote all 68,650
-/// of its entries under a new line.
+/// reply looked changed, so an identical resync rewrote the whole line under a new id.
 #[tokio::test]
 async fn a_pi_resync_identical_to_the_line_changes_nothing() {
     let rig = Rig::new().await;
-    // A head whose requests render tag numbers serves its replies cleaned, as a
-    // compacting Pi head does.
+    // A session whose requests render tag numbers serves its replies with the echoed
+    // tags cleaned off, as a Pi session with a compaction provider does.
     let mut record = rig.runner.session(&rig.reference).unwrap().unwrap();
     record.render_tags = true;
     rig.runner
