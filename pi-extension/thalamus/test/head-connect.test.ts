@@ -291,6 +291,22 @@ test("past the outage's deadline a request is refused thalamus_unavailable", asy
   await connector.available();
 });
 
+// An attach that fails for good ends the wait at once when the module refuses it outright,
+// and once the outage's deadline passes while it goes unanswered; the bootstrap then shuts
+// Pi down (head-bootstrap.test.ts).
+test("through its holder an attach fails for good on a refusal at once, and past the outage's deadline", async (t) => {
+  const refusing = await holder(t, (_path, body) => [200, answered(body, { accepted: false, reason: "plan_refused" })]);
+  const refused = createHeadConnector({ link: { origin: refusing.url, token: HOLDER_TOKEN }, outageMs: 2_000, ...fast });
+  await assert.rejects(refused.open(payload()), { code: "plan_refused" });
+  assert.equal(refusing.received.length, 1, "a refusal was sent again");
+  const away = await holder(t, () => [503, { error: "recovering" }]);
+  const waiting = createHeadConnector({ link: { origin: away.url, token: HOLDER_TOKEN }, outageMs: 200, ...fast });
+  const started = performance.now();
+  await assert.rejects(waiting.open(payload()), { code: "thalamus_unavailable" });
+  assert.ok(performance.now() - started >= 150, "the attach gave up before the outage's deadline");
+  assert.ok(away.received.length >= 2, "the attach wasn't sent again during the outage");
+});
+
 test("an execute is sent again only with its durable key, and a cancel waits for the module", async (t) => {
   let up = false;
   const module = await holder(t, (path, body) => {

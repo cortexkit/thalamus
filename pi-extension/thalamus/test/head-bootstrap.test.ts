@@ -258,6 +258,23 @@ test("a_failed_attach_shuts_pi_down_with_one_notice_and_no_token_leak", async ()
   assert.equal(f.aborts(), 0);
 });
 
+// A Pi under a holder is shut down too once its attach has failed for good: the module
+// refused it, or its holder's link stayed in an outage past the outage's deadline. Pi
+// ends itself; its holder then sees its host end.
+test("a_held_pi_whose_attach_failed_for_good_shuts_down_and_is_left_unattached", async () => {
+  const link = { origin: "http://127.0.0.1:4555", token: "b".repeat(64) };
+  for (const code of ["thalamus_unavailable", "plan_refused"]) {
+    const f = fixture({ holder: { link }, connectError: Object.assign(new Error(code), { code }) });
+    await f.start();
+    assert.deepEqual(f.connected, [{ link }]);
+    assert.equal(f.head.session("head-session"), undefined, `a Pi whose attach failed counts as attached (${code})`);
+    assert.equal(f.closes(), 1);
+    assert.equal(f.shutdowns(), 1, `a held Pi whose attach failed for good kept running (${code})`);
+    assert.equal(f.notices.length, 1);
+    assert.match(f.notices[0].message, new RegExp(`attach to the Pi heads module failed \\(${code}\\); Pi shuts down`));
+  }
+});
+
 test("a_pi_refused_before_the_module_was_asked_keeps_running_unattached", async () => {
   const f = fixture({ readError: new Error("no version metadata") });
   await f.start();
