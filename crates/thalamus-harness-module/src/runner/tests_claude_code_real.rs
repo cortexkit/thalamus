@@ -1701,9 +1701,12 @@ async fn real_claude_code_ends_a_run_cut_at_its_output_cap_without_going_on() {
         .map(|body| body["messages"].as_array().unwrap().last().unwrap().clone())
         .collect();
     eprintln!("OUTPUT_CAP continuations={}", json!(continuations));
+    // The run ends because the gateway holds the request Claude Code goes on with, so that
+    // request is already here when the run has settled. When it is missing, how the run
+    // ended instead is the fact to read, so the message leads with it.
     assert!(
         !continuations.is_empty(),
-        "Claude Code never went on: {written:?}"
+        "Claude Code never went on, and its run ended {status}: {written:?}"
     );
     for last in &continuations {
         assert_eq!(last["role"], "user", "{last}");
