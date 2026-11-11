@@ -162,6 +162,10 @@ pub(crate) fn reclaim(
     let dead = db.with_read(|conn| dead_lines::dead_lines(conn, None))?;
     let live = db.with_read(lifetime_numbers::live_sessions)?;
     let mut sessions: BTreeMap<String, Session> = BTreeMap::new();
+    // How many writes the deletes made and the longest any took. The running module
+    // makes the same writes when it deletes a dead line, so a rehearsal on a copy of a
+    // store shows how long one such write would hold that store's writer.
+    let (mut writes, mut longest_write) = (0u64, Duration::ZERO);
     for (session, lineage) in dead {
         let mut delete = LineDelete::new(&session, &lineage);
         let rows = loop {
@@ -173,6 +177,8 @@ pub(crate) fn reclaim(
                 Step::Stopped => break None,
             }
         };
+        writes += delete.writes;
+        longest_write = longest_write.max(delete.longest_write);
         if let Some(rows) = rows {
             let found = found(&mut sessions, &session);
             found.lines += 1;
@@ -200,6 +206,12 @@ pub(crate) fn reclaim(
     }
     let sessions: Vec<Session> = sessions.into_values().collect();
     print(out, &sessions, started.elapsed(), false)?;
+    writeln!(
+        out,
+        "line deletes: {writes} writes of at most {} rows, the longest {} ms",
+        dead_lines::BATCH,
+        longest_write.as_millis()
+    )?;
     drop(store);
     room_for_a_copy(&path, available)?;
     let started = Instant::now();

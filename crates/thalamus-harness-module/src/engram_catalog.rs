@@ -24,12 +24,9 @@ pub const FILE_NAME: &str = "engram-catalog.json";
 /// schema's order and there is no trailing newline, so `write` has one form to compare
 /// against. Excluded files omit `mechanism`, as Engram's catalog contract permits.
 ///
-/// The store is captured by its pages inside one read transaction (`page-db`,
-/// `read-transaction-live`), which is safe against this process's live writer and lets
-/// a backup carry only the pages that changed since the one before, instead of the
-/// whole file every time. The payer database is still captured whole through the
-/// SQLite backup API. Each entry names a path so a rename shows up as drift instead of
-/// a silent gap in what a backup claims to hold.
+/// The store is captured through the SQLite backup API, which is safe against this
+/// process's live writer. The entry names a path so a rename shows up as drift
+/// instead of a silent gap in what a backup claims to hold.
 ///
 /// Capture the payer database after the runner store: restoring the pair may replay
 /// an outbox entry already in the payer database. Its unique `attempt_id` makes that
@@ -44,8 +41,8 @@ pub const FILE_NAME: &str = "engram-catalog.json";
 /// the store refuses to open a database that is ahead of its journal.
 pub const CATALOG_JSON: &str = concat!(
     r#"{"schema_version":1,"module_id":"thalamus-harness","entries":["#,
-    r#"{"entry_id":"thalamus-harness/store","class":"portable","mechanism":"page-db","#,
-    r#""path":"store.db","writer_interaction":"read-transaction-live"},"#,
+    r#"{"entry_id":"thalamus-harness/store","class":"portable","mechanism":"whole-db","#,
+    r#""path":"store.db","writer_interaction":"backup-api-live"},"#,
     r#"{"entry_id":"thalamus-harness/payer","class":"portable","mechanism":"whole-db","#,
     r#""path":"payer/payer.db","writer_interaction":"backup-api-live"},"#,
     r#"{"entry_id":"thalamus-harness/store-high-water","class":"excluded","path":"store.high-water","reason":"rewind detector; must describe the live store, never a restored one"},"#,
@@ -163,8 +160,8 @@ mod tests {
             text,
             concat!(
                 r#"{"schema_version":1,"module_id":"thalamus-harness","entries":["#,
-                r#"{"entry_id":"thalamus-harness/store","class":"portable","mechanism":"page-db","#,
-                r#""path":"store.db","writer_interaction":"read-transaction-live"},"#,
+                r#"{"entry_id":"thalamus-harness/store","class":"portable","mechanism":"whole-db","#,
+                r#""path":"store.db","writer_interaction":"backup-api-live"},"#,
                 r#"{"entry_id":"thalamus-harness/payer","class":"portable","mechanism":"whole-db","#,
                 r#""path":"payer/payer.db","writer_interaction":"backup-api-live"},"#,
                 r#"{"entry_id":"thalamus-harness/store-high-water","class":"excluded","path":"store.high-water","reason":"rewind detector; must describe the live store, never a restored one"},"#,
@@ -204,12 +201,8 @@ mod tests {
         assert!(parsed["entries"][2].get("mechanism").is_none());
         assert_eq!(parsed["entries"][0]["entry_id"], "thalamus-harness/store");
         assert_eq!(parsed["entries"][0]["class"], "portable");
-        assert_eq!(parsed["entries"][0]["mechanism"], "page-db");
+        assert_eq!(parsed["entries"][0]["mechanism"], "whole-db");
         assert_eq!(parsed["entries"][0]["path"], "store.db");
-        assert_eq!(
-            parsed["entries"][0]["writer_interaction"],
-            "read-transaction-live"
-        );
         // Portable entries need a capture mechanism. Excluded entries deliberately
         // omit one because Engram must never capture or install their bytes.
         for entry in parsed["entries"]

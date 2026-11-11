@@ -229,8 +229,10 @@ then gives the freed space back to the file system with `VACUUM` and checks the 
 with `PRAGMA integrity_check`. For each live session it also forgets, once, the numbers
 the message index kept for messages the session's history no longer holds. It prints,
 per session, the dead lines, the rows deleted and the numbers forgotten, then the time
-of the deletes, of `VACUUM` and of the check, the check's answer and the file's size
-before and after. Lines of expired or retired sessions are left to retention.
+of the deletes, how many writes they made and the longest one, the time of `VACUUM` and
+of the check, the check's answer and the file's size before and after. The longest write
+is how long the running module would hold its store's writer for one such delete. Lines
+of expired or retired sessions are left to retention.
 
 `--dry-run` opens the store read-only, prints the same counts and writes nothing (SQLite
 may leave an empty `store.db-wal` and a `store.db-shm` beside a store that had none, as
