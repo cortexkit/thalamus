@@ -927,3 +927,75 @@ fn copied_lineage_keeps_its_descriptor_records() {
         );
     }
 }
+
+/// The entries the runner wrote itself on a line, up to an ordinal, are read from the
+/// origin index alone, which holds only them for the query's origin: on a line of 50,000
+/// entries and on one of 250,000, each with a body, the read walks the same three entries
+/// and reads no body. The times, printed beside a scan of the whole line for comparison,
+/// are reported by running this test with `--nocapture`.
+#[test]
+fn runner_written_entries_are_read_from_the_origin_index_alone() {
+    for size in [50_000u64, 250_000] {
+        let (_db, store) = fixture();
+        let written = [10, size / 2, size - 5];
+        store
+            .write("session", |tx| {
+                tx.tx.execute(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+                     INSERT INTO harness_runner_entry (session_ref,lineage,ordinal,mid,written_at,
+                         role,origin,host_semantic_digest,entry_digest,tag_rendered,raw_bytes,raw)
+                     SELECT 'session','lineage',i,'msg_'||i,i,'user',
+                         CASE WHEN i IN (?2,?3,?4) THEN 'runner' ELSE 'host' END,
+                         's','d',0,400,substr(hex(zeroblob(200)),1,400) FROM n",
+                    params![size, written[0], written[1], written[2]],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        store
+            .snapshot("session", |tx| {
+                let plans: Vec<String> = tx
+                    .tx
+                    .prepare(&format!("EXPLAIN QUERY PLAN {RUNNER_WRITTEN}"))?
+                    .query_map(params!["session", "lineage", size], |r| r.get(3))?
+                    .collect::<rusqlite::Result<_>>()?;
+                assert!(
+                    plans.iter().any(|plan| plan
+                        .contains("USING COVERING INDEX harness_runner_entry_origin_order")),
+                    "{plans:?}"
+                );
+                assert!(
+                    !plans
+                        .iter()
+                        .any(|plan| plan.contains("SCAN ") || plan.contains("TEMP B-TREE")),
+                    "{plans:?}"
+                );
+                assert_eq!(tx.runner_written_through("lineage", size)?, written);
+                assert_eq!(
+                    tx.runner_written_through("lineage", size / 2)?,
+                    written[..2]
+                );
+                const READS: u32 = 200;
+                let started = std::time::Instant::now();
+                for _ in 0..READS {
+                    std::hint::black_box(tx.runner_written_through("lineage", size)?);
+                }
+                let indexed = started.elapsed() / READS;
+                let started = std::time::Instant::now();
+                let scanned: u64 = tx.tx.query_row(
+                    "SELECT count(*) FROM harness_runner_entry NOT INDEXED
+                     WHERE session_ref=?1 AND lineage=?2 AND ordinal<=?3 AND origin='runner'",
+                    params!["session", "lineage", size],
+                    |r| r.get(0),
+                )?;
+                let scan = started.elapsed();
+                assert_eq!(scanned, 3);
+                eprintln!(
+                    "a line of {size} entries: the runner-written entries read in {indexed:?} \
+                     from the origin index; a scan of the line takes {scan:?}"
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+}

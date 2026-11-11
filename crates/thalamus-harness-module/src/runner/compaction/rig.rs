@@ -503,6 +503,15 @@ impl Rig {
     /// the index holds a stand-in body no compaction read uses. The first call moves the
     /// session to a history line of its own, which then holds only these messages.
     pub fn index(&self) {
+        self.index_with(&[]);
+    }
+
+    /// [`Self::index`], with an entry the host's transcript doesn't hold put in the index
+    /// right after the entry of row `n`, for each `(n, origin)` of `extra`, in the order
+    /// given: under origin `runner`, a send the runner stored as a transcript entry of its
+    /// own, as an older build did for a send delivered with a tool result. Every later
+    /// entry then takes an index ordinal one above the one the mapping gives it.
+    pub fn index_with(&self, extra: &[(usize, &str)]) {
         use crate::runner::store::entries::{EntryInput, SourceCheckpoint};
         const LINE: u64 = 100;
         if self
@@ -532,33 +541,53 @@ impl Rig {
             .store
             .write(&self.key, |tx| {
                 tx.create_lineage(&lineage)?;
-                let end = tx.entry_catalog(&lineage)?.end;
-                let new: Vec<_> = entries
+                let mut new = Vec::new();
+                for entry in &entries {
+                    if tx.entry_ordinal(&lineage, &entry.mid)?.is_none() {
+                        new.push(entry);
+                    }
+                }
+                // Each new entry, then the entries `extra` puts after it: its id, stand-in
+                // body, write time, origin and delivery.
+                let mut written: Vec<(String, String, u64, &str, Option<String>)> = Vec::new();
+                for entry in new {
+                    let body = json!({"id": entry.mid, "type": "user",
+                        "time": {"created": entry.written_at}});
+                    written.push((
+                        entry.mid.clone(),
+                        body.to_string(),
+                        entry.written_at,
+                        "host",
+                        None,
+                    ));
+                    for (n, origin) in extra.iter().filter(|(n, _)| mid(*n) == entry.mid) {
+                        let id = format!("thalamus-send-{n}-{}", written.len());
+                        let delivered = json!({"mode": "tool_result", "call_key": format!("{}/call_{n}", mid(*n))});
+                        let body = json!({"id": id, "type": "user",
+                            "time": {"created": entry.written_at}, "text": "a send",
+                            "metadata": {"cortexkit_runner_entry": true}});
+                        written.push((
+                            id,
+                            body.to_string(),
+                            entry.written_at,
+                            origin,
+                            Some(delivered.to_string()),
+                        ));
+                    }
+                }
+                let inputs: Vec<EntryInput<'_>> = written
                     .iter()
-                    .filter(|entry| entry.ordinal >= end)
-                    .collect();
-                let raws: Vec<String> = new
-                    .iter()
-                    .map(|entry| {
-                        json!({"id": entry.mid, "type": "user",
-                            "time": {"created": entry.written_at}})
-                        .to_string()
-                    })
-                    .collect();
-                let inputs: Vec<EntryInput<'_>> = new
-                    .iter()
-                    .zip(&raws)
-                    .map(|(entry, raw)| EntryInput {
-                        mid: &entry.mid,
+                    .map(|(id, raw, written_at, origin, delivered)| EntryInput {
+                        mid: id,
                         raw,
-                        written_at: entry.written_at,
+                        written_at: *written_at,
                         role: "user",
                         parent_mid: None,
-                        origin: "host",
+                        origin,
                         host_semantic_digest: "rig",
                         entry_digest: "rig",
                         run_id: None,
-                        delivered_as: None,
+                        delivered_as: delivered.as_deref(),
                         anchor_mid: None,
                         tag_rendered: false,
                     })
