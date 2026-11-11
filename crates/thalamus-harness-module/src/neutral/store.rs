@@ -201,6 +201,8 @@ struct CachedViews {
     legacy_requests: Vec<Rendered>,
 }
 
+/// One session's cached views. `retired` is set by [`CompactionStore::erase`], which
+/// also unlinks the slot from the map; a retired slot is never used again.
 #[derive(Default)]
 struct ViewsSlot {
     cached: Option<CachedViews>,
@@ -211,10 +213,15 @@ pub struct CompactionStore {
     store: Arc<SqliteStore>,
     // The module's single-writer lease makes this the only live writer of views.
     // Store restores restart the module; move-sessions runs offline under the same
-    // lease. Both therefore start with an empty cache. Each session's slot stays locked
-    // through its reads and commits so a concurrent fetch cannot publish older views.
-    // At most one non-retired slot per session is reachable from the map; the outer
-    // lock and a slot lock are never held together. Retired-slot waiters retry the map.
+    // lease. Both therefore start with an empty cache.
+    //
+    // Each session has its own slot, locked through that session's read or commit, so a
+    // concurrent fetch cannot cache views older than a commit. Slots are per session
+    // because a commit holds its slot while it waits for the store's single writer: one
+    // lock for all sessions would make every other session's fetch wait too. A caller
+    // that locks a retired slot drops it and looks the session up again, so it ends up
+    // on the one live slot. The map's lock is only taken with no slot lock held, so the
+    // two can't deadlock.
     views: Mutex<HashMap<String, Arc<Mutex<ViewsSlot>>>>,
     #[cfg(test)]
     parses: std::sync::atomic::AtomicUsize,

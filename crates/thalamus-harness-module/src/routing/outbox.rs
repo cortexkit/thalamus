@@ -109,8 +109,10 @@ pub(super) struct Outbox {
     /// How many rows the store holds, parked ones included. Read without the lock above,
     /// so a health report never waits on a write.
     held: AtomicU64,
-    /// Updated after committed parks and deletes; reporting must not recount the outbox
-    /// for every row drained after an outage.
+    /// How many stored rows are parked, changed only after a park or a delete has
+    /// committed. It saves `report_parked` a count over the whole outbox on each call,
+    /// which a start that sends many parked rows again makes once per row. Read without
+    /// the lock above, like `held`.
     parked: AtomicU64,
     /// Wakes the sending task when a row is stored or the outbox is closed.
     stored: tokio::sync::Notify,

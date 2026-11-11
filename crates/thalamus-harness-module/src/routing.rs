@@ -1102,11 +1102,13 @@ impl Relay {
                 }
             }
         }
-        // Account selection only needs the in-memory admissions. Durable observations
-        // may wait on the writer, so send them after releasing that shared lock.
+        // Every account selection locks `admissions`. `observe` stores into the outbox and
+        // can wait for the store's single writer, so `admissions` is released first:
+        // otherwise one ending run behind a slow write stalls every session's selection.
         drop(admissions);
-        // The ending precedes every release in the outbox, so routing still sees it
-        // while its own admission is held.
+        // Queued ahead of the `run_finished` observations below. The outbox delivers in
+        // order, so routing applies the backoff or refusal while it still counts this run
+        // against the account, before `run_finished` frees it.
         if let (Some(last), Some((kind, fields))) = (released.last(), ending) {
             self.observe(last, "end", kind, fields);
         }

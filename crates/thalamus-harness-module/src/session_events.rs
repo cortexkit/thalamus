@@ -182,12 +182,15 @@ struct Buffer {
     step_positions: VecDeque<cortexkit_role_llm_runner::step_events::StepRef>,
 }
 
+/// The figures [`Publisher::snapshot`] reports, kept outside `buffer`: `enqueue` holds
+/// `buffer` while it writes a notice's body to the store, and a health report must not
+/// wait behind that write. Code that changes `buffer.notices` stores its new length in
+/// `queued`.
 #[derive(Default)]
 struct Snapshot {
     queued: AtomicUsize,
     dropped: AtomicU64,
     published: AtomicU64,
-    // Independent of the buffer: health must not wait behind a notice's store write.
     reason: Mutex<Option<&'static str>>,
 }
 
