@@ -247,27 +247,13 @@ The `llm-runner/v1` ops are served on session-bound routes beside it (see
 the routes a session's compaction provider opens. Any other method is refused as
 `invalid_request`.
 
-`connectors.runner_sign_in` (query) returns a list of
-`{account, plugin, version?, signedIn, reason?, checkedAt, incarnation?, exitStatus?}`.
-It joins the current shared OpenCode 2 server's completed logins to vault
-`credential.list_scoped` rows using the relay's share rules. `plugin` is the relay id
-(for example `anthropic-auth`); `version` comes from its configured package.json.
-Each login may name its relay id in an optional `plugin` field; untagged logins
-produce no entries. All logins naming a plugin must have outcomes. If any of those logins failed,
-the returned sign-in status is failing, with a code only; `checkedAt` is the
-latest finish (epoch ms).
-No started server or no outcome means no entry, not success. The read never starts
-a server or prompts. It admits the `alfonso-desktop` operator-app stamp, a logged
-plain-direct development admission for this op only, unscoped `reserved:callosum`
-with a `fed-phone:` bind harness (never `fed-sim:`), and `reserved:cingulate`;
-others receive `caller_forbidden`. Pi and the Claude Code gateway are not included.
 
 ## 5. Health
 
 `health.check` answers `Ok` or `Degraded`, never `Failing`, while the process can
 answer. The detail is the first component that is not ready, in this order: `store`,
 `lease`, `migration`, `control`, `host_readiness`, `bridge_handshake`,
-`observation_quality`, `opencode_billing`, `routing_outbox`, `agent_streams`. The
+`observation_quality`, `opencode_billing`, `opencode_sign_in`, `routing_outbox`, `agent_streams`. The
 metrics report each as
 `{ready, reason}`, together with `engram_catalog`, `scan_cache`, `high_water`,
 `session_events`, `native_tools` when configured, the sessions, recovery and the
@@ -275,6 +261,16 @@ routing relay. Proven by `health::tests::health_separates_components_and_never_f
 A stopped agent stream degrades the module with the detail `agent stream stopped:
 <session_ref>: <code>`, proven by
 `health::tests::a_stopped_agent_stream_degrades_naming_its_session_and_code`.
+
+`opencode_sign_in` degrades when a configured sign-in failed at the shared OpenCode 2
+server's last start. Its reason lists every failure, naming the sign-in's optional
+`plugin` config field (or `(unspecified)`), provider and method, for example
+`auth plugin antigravity-auth failed to sign in (google, antigravity-vault) on the OpenCode 2 server`.
+A later start with no failed sign-ins clears the reason. Reading health never starts
+a server or signs in. Pi loads its auth plugins in-process and has no separate sign-in
+step, so it is not included. Proven by
+`opencode2::tests::failed_sign_ins_degrade_health_until_an_all_good_start` and
+`vault_relay::real_tests::real_opencode2_a_login_reaches_the_vault_through_the_accessor_plugin`.
 
 When the payer store is open, `payer.steps_without_cache` counts live
 `step.finished.v1` hints queued for publication since module start on the harnesses
