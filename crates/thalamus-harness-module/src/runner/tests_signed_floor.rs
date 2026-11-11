@@ -549,3 +549,86 @@ async fn an_undo_past_the_floor_moves_it_to_the_newest_entry_left() {
     assert_eq!(answer["answer"], "accepted", "{answer}");
     assert_eq!(dropped(&step(&f).await, &first), ["0"]);
 }
+
+/// A line cut short of the floor's entry and of every assistant entry before it keeps the
+/// floor as it was: the entries can come back, and the compaction provider keeps the floor
+/// it was told about. While its entry is off the line the floor covers nothing, so a
+/// request renders and a view is checked as without it; once the entry is back the floor
+/// strips what it stripped before, and a view relying on it is accepted again.
+#[tokio::test]
+async fn a_floor_whose_history_is_cut_short_is_kept_and_applies_again_when_its_entry_returns() {
+    let (f, _mc) = compacting(false);
+    let first = thought(&f, Some(compacted_plan()), "first", "ONE").await;
+    step(&f).await;
+    apply(&f, without_tool(compacted_plan(), "bash"), 1).await;
+    let floor = f.runner.stored_floor(&key()).expect("no floor");
+    assert_eq!(floor.through_mid, first);
+    assert_eq!(dropped(&step(&f).await, &first), ["0"]);
+
+    // The line is cut to the session's first prompt: no assistant entry is left at or
+    // before the floor's.
+    let id = f.host.only();
+    let rows = f.host.session(|session| session.rows.clone());
+    let prompt = listed(&f)[0].clone();
+    f.host
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&id)
+        .unwrap()
+        .rows
+        .retain(|row| row["id"] == prompt.as_str());
+    let witness = Witness {
+        listed: vec![prompt.clone()],
+        survivor: Some(prompt.clone()),
+    };
+    let undone = f
+        .runner
+        .undo_in_place(&key(), Some(&prompt), &witness)
+        .await
+        .unwrap();
+    assert_eq!(undone, Undo::Cut);
+    assert_eq!(
+        f.runner.stored_floor(&key()),
+        Some(floor.clone()),
+        "the floor changed when its entry left the line"
+    );
+
+    // Without its entry the floor covers nothing: the request renders, nothing is
+    // stripped, and a view is checked as on a session without a floor.
+    let plan = step(&f).await;
+    assert!(plan.drop.is_empty(), "{:?}", plan.drop);
+    let drops = f.runner.floor_drops(&key(), None).await.unwrap();
+    assert!(drops.is_empty(), "{drops:?}");
+    let answer = f
+        .call(
+            &provider(),
+            "session.apply_view",
+            json!({"view": View::seal(1, Vec::new())}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer["answer"], "accepted", "{answer}");
+
+    // The history comes back with the floor's entry: the floor applies again, with no
+    // write, and a view whose edit only the floor makes valid is accepted.
+    f.host.sessions.lock().unwrap().get_mut(&id).unwrap().rows = rows;
+    f.observe(&key()).await;
+    assert!(
+        f.runner.message_stored(&key(), &first).unwrap(),
+        "the floor's entry isn't back on the line"
+    );
+    assert_eq!(f.runner.stored_floor(&key()), Some(floor));
+    assert_eq!(dropped(&step(&f).await, &first), ["0"]);
+    let drops = f.runner.floor_drops(&key(), None).await.unwrap();
+    assert_eq!(drops.get(&first), Some(&vec!["0".to_owned()]), "{drops:?}");
+    let answer = f
+        .call(
+            &provider(),
+            "session.apply_view",
+            json!({"view": View::seal(2, vec![Edit::new(2, EditOp::Drop { mid: prompt, part: None })])}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer["answer"], "accepted", "{answer}");
+}
