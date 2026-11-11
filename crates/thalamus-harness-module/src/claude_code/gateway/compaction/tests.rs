@@ -122,6 +122,7 @@ fn rendering() -> Rendering {
         plan_text: PLAN_TEXT.to_owned(),
         plan_text_from: "the test",
         system: PLAN_TEXT.to_owned(),
+        tools: Vec::new(),
         notes: Vec::new(),
         sends: Vec::new(),
         answers: Vec::new(),

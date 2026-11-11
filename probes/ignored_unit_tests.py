@@ -526,6 +526,10 @@ LOCAL_HOST_BINARY = {
     # a required change that can't be installed; the run's first request checked against
     # the change; a route change going ahead with a required tools change pending.
     "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_takes_an_added_tool_without_a_relaunch",
+    "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_applies_changed_tool_definitions_at_the_next_run",
+    "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_applies_changed_tool_definitions_and_added_compaction_at_the_next_run",
+    "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_applies_changed_tool_definitions_and_added_tool_without_a_relaunch",
+    "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_passes_inputs_its_restored_tool_schema_does_not_allow",
     "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_refuses_a_removed_tool_and_relaunches_when_not_told",
     "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_ends_a_run_when_a_required_tools_change_cant_be_installed",
     "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_checks_a_runs_first_request_against_the_tools_change",
