@@ -26,6 +26,15 @@ use serde_json::Value;
 use std::sync::Arc;
 use thalamus_harness::session_events::SessionBinding;
 
+/// Step back by omitting `message_id` while a step-event reader runs a contract before
+/// llm-runner 0.8.37: its closed-body decoder would drop the whole event.
+pub(super) const MESSAGE_ID: bool = true;
+
+pub(super) struct HintQueue {
+    pub pending: std::cell::RefCell<Vec<StagedHint>>,
+    pub message_id: bool,
+}
+
 impl Runner {
     pub(crate) fn set_step_publisher(&self, publisher: Arc<Publisher>) {
         *self
@@ -33,6 +42,13 @@ impl Runner {
             .step_publisher
             .write()
             .unwrap_or_else(|p| p.into_inner()) = Some(publisher);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_step_message_id(&self, on: bool) {
+        self.store
+            .step_message_id
+            .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -77,11 +93,22 @@ pub(super) struct StagedHint {
 /// `step_events`, the message isn't a finished step, or its row lacks a fact the hint
 /// requires. `run` is the step's run record, when the store holds it. `cache` is the
 /// cache facts of the billing report matched to the row before this hint was built.
+#[cfg(test)]
 pub(super) fn notice(
     session: &SessionRecord,
     run: Option<&RunRecord>,
     step: &RecordedStep<'_>,
     cache: Option<cortexkit_role_llm_runner::cache::Report>,
+) -> Option<Notice> {
+    notice_with_message_id(session, run, step, cache, MESSAGE_ID)
+}
+
+pub(super) fn notice_with_message_id(
+    session: &SessionRecord,
+    run: Option<&RunRecord>,
+    step: &RecordedStep<'_>,
+    cache: Option<cortexkit_role_llm_runner::cache::Report>,
+    message_id: bool,
 ) -> Option<Notice> {
     if !step.facts.step || !publishes(&session.harness) {
         return None;
@@ -126,6 +153,15 @@ pub(super) fn notice(
     )
     .with_harness_step_ref(harness_step_ref)
     .with_usage(host_counts(&session.harness, step.row, step.facts.usage));
+    // An error placeholder is a recorded step, not the reply placed for a caller.
+    // Use `step.mid`, the id session.read serves, never the usage-feed key (Pi's differs).
+    if message_id
+        && step.facts.assistant
+        && !step.facts.errored
+        && cortexkit_role_llm_runner::step_events::valid_message_id(step.mid)
+    {
+        hint = hint.with_message_id(step.mid);
+    }
     // The runner's output count includes reasoning (`runner::usage`, llm-runner §6.4).
     if hint.reasoning_tokens.is_some() {
         hint = hint.with_reasoning_included_in_output(true);

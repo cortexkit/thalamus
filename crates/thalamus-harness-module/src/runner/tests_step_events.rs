@@ -13,6 +13,7 @@ use std::time::Duration;
 use thalamus_harness::contract::HarnessIdentity;
 
 fn publisher(f: &Fixture) -> Arc<Publisher> {
+    f.runner.set_step_message_id(false);
     let publisher = Publisher::open(f.store.clone(), &crate::health::Health::default()).unwrap();
     f.runner.set_step_publisher(publisher.clone());
     publisher
@@ -1151,4 +1152,165 @@ async fn a_report_arriving_after_the_row_leaves_the_event_without_cache_facts() 
         json!({"no_report_yet": 1, "report_without_cache": 0}),
         "the late match does not count the event again"
     );
+}
+
+/// Fixed identities keep compatibility assertions independent of generated run ids.
+async fn fixed_step(harness: &str) -> (Fixture, SessionRecord, Value, super::EntryFacts) {
+    let f = fixture();
+    let (key, _) = active_run(&f).await;
+    let mut session = f.runner.session(&key).unwrap().unwrap();
+    session.harness = harness.into();
+    session.session = "s1".into();
+    session.lineage = "lineage".into();
+    let row = match harness {
+        "opencode2" => opencode2_step("reply", 10, 20, "stop", json!({"input": 11, "output": 7})),
+        "pi" => pi_step("reply", Some("stop")),
+        "claude-code" => {
+            json!({"role": "assistant", "content": [{"type": "text", "text": "step"}]})
+        }
+        _ => unreachable!(),
+    };
+    let mut facts = super::super::store::entry_codec::for_harness(harness)
+        .unwrap()
+        .decode(&row)
+        .run_facts;
+    if harness == crate::claude_code::HARNESS {
+        super::super::window_ingest::fill_step_facts(
+            &mut facts,
+            &crate::bridge::shim_v4::StepFacts {
+                mid: "reply".into(),
+                provider: "anthropic".into(),
+                model: "claude-opus-4-5".into(),
+                input_tokens: Some(11),
+                output_tokens: Some(7),
+                step_timing: Some(crate::bridge::shim_v4::StepTiming {
+                    started_at_ms: 10,
+                    finished_at_ms: 20,
+                    ending: crate::bridge::shim_v4::StepEnding::Completed,
+                }),
+                ..Default::default()
+            },
+        );
+    }
+    (f, session, row, facts)
+}
+
+fn fixed_notice(
+    session: &SessionRecord,
+    row: &Value,
+    facts: &super::EntryFacts,
+    mid: &str,
+    message_id: bool,
+) -> Notice {
+    super::notice_with_message_id(
+        session,
+        None,
+        &super::RecordedStep {
+            lineage: &session.lineage,
+            ordinal: 1,
+            mid,
+            run_id: "run-1",
+            row,
+            facts,
+        },
+        None,
+        message_id,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn message_id_off_is_byte_identical_for_every_host() {
+    assert!(
+        super::MESSAGE_ID,
+        "the reader accepts message_id by default"
+    );
+    let recorded = [
+        (
+            "opencode2",
+            r#"{"runner":"thalamus-harness","session_ref":"195525b9a0da4dd28bb9ce4e999404ce","log_incarnation":"lineage","seq":1,"run_id":"run-1","step_id":"reply","attempt":1,"terminal_status":"completed","harness_step_ref":"reply","harness":"opencode2","session":"s1","provider":"anthropic","model":"claude-opus-4-5","input_tokens":11,"output_tokens":7,"finish_reason":"stop","started_at_ms":10,"finished_at_ms":20}"#,
+        ),
+        (
+            "pi",
+            r#"{"runner":"thalamus-harness","session_ref":"ea0ae29bb13b0fe0b53482b22a6fd57f","log_incarnation":"lineage","seq":1,"run_id":"run-1","step_id":"reply","attempt":1,"terminal_status":"completed","harness_step_ref":"pi:message:reply:1793787341765:anthropic:claude-opus-4-5:Some(11):Some(7):Some(900):Some(0)","harness":"pi","session":"s1","provider":"anthropic","model":"claude-opus-4-5","input_tokens":11,"cached_input_tokens":900,"output_tokens":7,"finish_reason":"stop","started_at_ms":1793787339000,"finished_at_ms":1793787341765}"#,
+        ),
+        (
+            "claude-code",
+            r#"{"runner":"thalamus-harness","session_ref":"cb2c568e869581765be4eac1746afc63","log_incarnation":"lineage","seq":1,"run_id":"run-1","step_id":"reply","attempt":1,"terminal_status":"completed","harness_step_ref":"reply","harness":"claude-code","session":"s1","provider":"anthropic","model":"claude-opus-4-5","input_tokens":11,"output_tokens":7,"started_at_ms":10,"finished_at_ms":20}"#,
+        ),
+    ];
+    for (harness, expected) in recorded {
+        let (_f, session, row, facts) = fixed_step(harness).await;
+        let notice = fixed_notice(&session, &row, &facts, "reply", false);
+        println!("BEFORE_{harness} {}", notice.body);
+        assert_eq!(notice.body, expected, "{harness}");
+    }
+}
+
+#[tokio::test]
+async fn message_id_on_names_only_a_placed_reply_and_uses_contract_validation() {
+    for harness in ["opencode2", "pi", "claude-code"] {
+        let (_f, session, row, mut facts) = fixed_step(harness).await;
+        for mid in ["x".to_owned(), "~".repeat(256)] {
+            let notice = fixed_notice(&session, &row, &facts, &mid, true);
+            assert_eq!(
+                decoded(&notice).message_id.as_deref(),
+                Some(mid.as_str()),
+                "{harness}"
+            );
+        }
+        for mid in ["", " ", "bad\nid", "é", &"x".repeat(257)] {
+            let notice = fixed_notice(&session, &row, &facts, mid, true);
+            assert_eq!(decoded(&notice).message_id, None, "{harness}: {mid:?}");
+        }
+        let notice = fixed_notice(&session, &row, &facts, "reply", true);
+        println!("MESSAGE_ID_ON_{harness} {}", notice.body);
+        facts.errored = true;
+        assert_eq!(
+            decoded(&fixed_notice(
+                &session,
+                &row,
+                &facts,
+                "error-placeholder",
+                true
+            ))
+            .message_id,
+            None
+        );
+    }
+}
+
+#[tokio::test]
+async fn message_id_on_matches_opencode2_session_read() {
+    let f = fixture();
+    let publisher = Publisher::open(f.store.clone(), &crate::health::Health::default()).unwrap();
+    f.runner.set_step_publisher(publisher.clone());
+    let (key, _) = active_run(&f).await;
+    f.host.push(opencode2_step(
+        "reply",
+        10,
+        20,
+        "stop",
+        json!({"input":11,"output":7}),
+    ));
+    f.host.stop_turn(&f.host.only());
+    f.observe(&key).await;
+    let page = f
+        .call(
+            &owner(),
+            "session.read",
+            json!({"from_ordinal":1,"limit":50}),
+        )
+        .await
+        .unwrap();
+    let reply = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["mid"] == "reply")
+        .unwrap();
+    let queued = publisher.pending_for_test(3).await;
+    let hints = steps(&queued);
+    assert_eq!(hints.len(), 1);
+    assert_eq!(hints[0].message_id.as_deref(), reply["mid"].as_str());
 }
