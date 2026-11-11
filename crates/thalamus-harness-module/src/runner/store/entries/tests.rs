@@ -983,13 +983,19 @@ fn runner_written_entries_are_read_from_the_origin_index_alone() {
                 let indexed = started.elapsed() / READS;
                 let started = std::time::Instant::now();
                 let scanned: u64 = tx.tx.query_row(
-                    "SELECT count(*) FROM harness_runner_entry NOT INDEXED
-                     WHERE session_ref=?1 AND lineage=?2 AND ordinal<=?3 AND origin='runner'",
+                    "SELECT count(*) FROM harness_runner_entry
+                     WHERE session_ref=?1 AND lineage=?2 AND ordinal<=?3 AND +origin='runner'",
                     params!["session", "lineage", size],
                     |r| r.get(0),
                 )?;
                 let scan = started.elapsed();
                 assert_eq!(scanned, 3);
+                let held: u64 = tx.tx.query_row(
+                    "SELECT count(*) FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2",
+                    params!["session", "lineage"],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(held, size, "the line holds every entry");
                 eprintln!(
                     "a line of {size} entries: the runner-written entries read in {indexed:?} \
                      from the origin index; a scan of the line takes {scan:?}"

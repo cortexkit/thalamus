@@ -198,7 +198,7 @@ async fn answers_as_the_whole_transcript(rig: &Rig, prompt: usize, carrier: usiz
         .window_base(&rig.key)
         .unwrap()
         .expect("the second view's cut starts a window");
-    let all = entries(&rig).await;
+    let all = entries(rig).await;
     let before: Vec<&Entry> = all.iter().filter(|e| e.ordinal <= base.ordinal).collect();
     let window: Vec<&Entry> = all.iter().filter(|e| e.ordinal > base.ordinal).collect();
     assert!(
@@ -287,8 +287,8 @@ async fn answers_as_the_whole_transcript(rig: &Rig, prompt: usize, carrier: usiz
         ),
     ];
     for (label, params) in calls {
-        let (answer, messages) = served(&rig, &params).await;
-        let expected = whole(&rig, &params).await;
+        let (answer, messages) = served(rig, &params).await;
+        let expected = whole(rig, &params).await;
         assert!(messages > 0, "{label}: read nothing before the window");
         assert_eq!(
             serde_json::to_string(&answer).unwrap(),
