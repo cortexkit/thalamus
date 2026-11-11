@@ -244,7 +244,7 @@ impl PrefixPlan {
 
     pub(super) fn forgets(&self, mid: &str, ordinal: u64) -> bool {
         match self {
-            Self::Cut { cut, removed, .. } => ordinal >= cut.keep_end && removed.contains_key(mid),
+            Self::Cut { cut, .. } => ordinal >= cut.keep_end,
             Self::Copy(moving) => moving.forgets(mid, ordinal),
         }
     }

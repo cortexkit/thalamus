@@ -313,18 +313,20 @@ impl Tx<'_> {
                 base,
             )?;
         }
-        // What is keyed by the removed messages' ids. The lifetime message index loses
-        // their numbers: a removed entry's number is unknown until a new entry takes it,
-        // which the raised history version allows (llm-runner §4.2, §4.5).
+        // No lifetime message number from the cut on can name an entry left on the line.
+        // Delete that whole indexed range, including numbers a different line left behind.
+        // Assigning a number with its entry, then removing the suffix's numbers together,
+        // keeps a clean retained window free of assignments for messages it doesn't hold.
+        self.cut_execute(
+            "DELETE FROM harness_runner_message_index WHERE session_ref=?1 AND ordinal>=?2",
+            params![self.session_ref, keep_end],
+        )?;
+        // What is keyed by the removed messages' ids.
         for entry in &removed {
             let mid = entry.mid.as_str();
             let at_mid = params![self.session_ref, lineage, mid];
             self.cut_execute("DELETE FROM harness_runner_entry_part WHERE session_ref=?1 AND lineage=?2 AND mid=?3", at_mid)?;
             self.cut_execute("DELETE FROM harness_runner_window_tag WHERE session_ref=?1 AND lineage=?2 AND mid=?3", at_mid)?;
-            self.cut_execute(
-                "DELETE FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?2 AND ordinal=?3",
-                params![self.session_ref, mid, entry.ordinal],
-            )?;
             let of_mid = params![self.session_ref, mid];
             for sql in [
                 "DELETE FROM harness_runner_crash_edit WHERE session_ref=?1 AND native_mid=?2",

@@ -701,6 +701,153 @@ async fn an_unfit_prefix_rewrite_that_finds_the_session_changed_is_refused_busy(
     assert!(stored.is_none(), "the rewrite stored the new reply");
 }
 
+async fn numbered_history(name: &str, count: usize) -> Rig {
+    let rig = Rig::named(name).await;
+    let mut session = rig.runner.session(&rig.reference).unwrap().unwrap();
+    session.head = false;
+    rig.runner
+        .store
+        .write(&rig.reference, |tx| tx.put_session(&session, NOW))
+        .unwrap();
+    let rows: Vec<_> = (0..count)
+        .map(|i| row(&format!("number-{i}"), "user", 1, None))
+        .collect();
+    rig.send(&rows).await;
+    rig
+}
+
+fn leave_numbers(rig: &Rig, keep_end: u64) {
+    rig.store.with_conn(|conn| {
+        for (mid, ordinal) in [
+            ("before-window", 0),
+            ("before-cut", 2),
+            ("from-cut-a", keep_end),
+            ("from-cut-b", keep_end),
+            ("beyond-end", keep_end + 9),
+        ] {
+            conn.execute("INSERT INTO harness_runner_message_index(session_ref,mid,ordinal,written_at) VALUES (?1,?2,?3,1)", rusqlite::params![rig.reference, mid, ordinal])?;
+        }
+        Ok(())
+    }).unwrap();
+}
+
+fn assigned_number(rig: &Rig, mid: &str) -> Option<u64> {
+    rig.runner
+        .store
+        .snapshot(&rig.reference, |tx| {
+            Ok(tx.message_assignment(mid)?.map(|a| a.ordinal))
+        })
+        .unwrap()
+}
+
+fn cut_numbered_line(rig: &Rig, keep_end: u64) -> store::truncate::CutCost {
+    let session = rig.runner.session(&rig.reference).unwrap().unwrap();
+    let end = rig
+        .runner
+        .store
+        .snapshot(&rig.reference, |tx| {
+            Ok(tx.entry_catalog(&session.lineage)?.end)
+        })
+        .unwrap();
+    store::truncate::take_cut_cost();
+    let outcome = rig
+        .runner
+        .store
+        .write(&rig.reference, |tx| {
+            tx.cut_current_line(
+                &store::truncate::LineCut {
+                    lineage: session.lineage.clone(),
+                    end,
+                    keep_end,
+                },
+                NOW,
+            )
+        })
+        .unwrap();
+    assert!(matches!(outcome, store::truncate::CutOutcome::Cut(_)));
+    store::truncate::take_cut_cost()
+}
+
+/// Lifetime message numbers from the cut on are forgotten even when no entry holds them,
+/// including two messages assigned the same number. Historical shown part numbers stay.
+#[tokio::test]
+async fn a_cut_forgets_every_lifetime_number_from_its_end_but_keeps_shown_part_numbers() {
+    let rig = numbered_history("cut-number-range", 5).await;
+    leave_numbers(&rig, 4);
+    crate::neutral::store::CompactionStore::open(rig.store.clone())
+        .unwrap()
+        .record_numbers(
+            &rig.reference,
+            NOW,
+            &[
+                (77, "number-4".into(), "0".into()),
+                (78, "from-cut-a".into(), "0".into()),
+            ],
+        )
+        .unwrap();
+    let shown = session_rows(&rig)["runner_part_number"].clone();
+    let before = rig.runner.session(&rig.reference).unwrap().unwrap();
+    cut_numbered_line(&rig, 4);
+    for mid in [
+        "number-3",
+        "number-4",
+        "from-cut-a",
+        "from-cut-b",
+        "beyond-end",
+    ] {
+        assert_eq!(
+            assigned_number(&rig, mid),
+            None,
+            "{mid} kept a number from the cut on"
+        );
+    }
+    assert_eq!(assigned_number(&rig, "number-2"), Some(3));
+    assert_eq!(session_rows(&rig)["runner_part_number"], shown);
+    let after = rig.runner.session(&rig.reference).unwrap().unwrap();
+    assert_eq!(after.lineage, before.lineage);
+    assert_eq!(after.history_version, before.history_version + 1);
+}
+
+/// A cut keeps an off-line assignment before its end while a copy removes it, because
+/// the cut's cost follows only the suffix. The assignment is injected: storing numbers
+/// with entries and forgetting the whole suffix cannot create one on a clean line.
+#[tokio::test]
+async fn a_cut_keeps_a_left_behind_number_before_it_while_a_copy_sweeps_it() {
+    let cut = numbered_history("number-difference-cut", 5).await;
+    let copy = numbered_history("number-difference-copy", 5).await;
+    for rig in [&cut, &copy] {
+        leave_numbers(rig, 4);
+    }
+    cut_numbered_line(&cut, 4);
+    copy.runner
+        .keep_surviving_prefix(&copy.reference, 3)
+        .await
+        .unwrap();
+    assert_eq!(assigned_number(&cut, "before-cut"), Some(2));
+    assert_eq!(assigned_number(&copy, "before-cut"), None);
+    for rig in [&cut, &copy] {
+        assert_eq!(assigned_number(rig, "before-window"), Some(0));
+        for mid in ["from-cut-a", "from-cut-b", "beyond-end"] {
+            assert_eq!(assigned_number(rig, mid), None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn forgetting_a_cuts_lifetime_numbers_costs_the_suffix_not_the_kept_prefix() {
+    let mut costs = Vec::new();
+    for count in [64, 4096] {
+        let rig = numbered_history(&format!("number-cost-{count}"), count).await;
+        let keep_end = count as u64 - 1;
+        leave_numbers(&rig, keep_end);
+        let cost = cut_numbered_line(&rig, keep_end);
+        assert_eq!(assigned_number(&rig, "from-cut-a"), None);
+        assert_eq!(assigned_number(&rig, "from-cut-b"), None);
+        costs.push(cost);
+    }
+    assert_eq!(costs[0], costs[1], "the cut walked the kept prefix");
+}
+
 /// The messages the host lists after undo omit runner-owned entries. A row before the cut
 /// is still part of the stored line, and a runner-owned row after it is removed too.
 #[tokio::test]
