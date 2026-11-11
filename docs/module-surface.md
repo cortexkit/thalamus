@@ -235,7 +235,9 @@ before and after. Lines of expired or retired sessions are left to retention.
 may leave an empty `store.db-wal` and a `store.db-shm` beside a store that had none, as
 for any reader). Run it on a copy first.
 
-The module must be stopped. The command refuses:
+The module must be stopped. A run without `--dry-run` opens the store the way the module
+does, which applies this build's migrations to it, so run the build you are about to
+start. The command refuses:
 
 | Refusal | When |
 |---|---|
@@ -249,6 +251,7 @@ The module must be stopped. The command refuses:
 Exit codes: 0 done, 1 refused or failed after the arguments were read, 2 bad arguments.
 See [deploy and roll back](deploy-and-rollback.md#6-reclaim-dead-history-lines) for
 running it on the live store.
+
 ## 4. Management operations
 
 The module declares four management operations: `events_get` (query), described in
