@@ -606,6 +606,7 @@ impl host::Host for StandInHost {
         &self,
         _key: &str,
         _session_ref: &str,
+        _owner_session: &str,
         _session: &SessionId,
         _owner: &subc_protocol::Principal,
         _head: bool,

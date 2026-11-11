@@ -82,6 +82,8 @@ impl EntryCodec for Anthropic {
             // sends an answer back only once it ended. How it ended (and what it cost)
             // isn't in the body, so no finish reason and no usage are claimed.
             run_facts: EntryFacts {
+                host_request_id: None,
+                host_message_id: None,
                 assistant,
                 errored: false,
                 finish: None,

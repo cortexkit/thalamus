@@ -2366,6 +2366,8 @@ impl Journal {
                 .and_then(|stamp| async_nats::datetime::parse_rfc3339(stamp).ok())
                 .and_then(|time| u64::try_from(time.unix_timestamp_nanos() / 1_000_000).ok());
             if message["role"] == "assistant" {
+                facts.host_request_id = row["requestId"].as_str().map(str::to_owned);
+                facts.host_message_id = message["id"].as_str().map(str::to_owned);
                 facts.completed_at_ms = at;
                 facts.finish_reason = message["stop_reason"].as_str().map(str::to_owned);
                 facts.row_kind = Some(if row["isApiErrorMessage"] == true {

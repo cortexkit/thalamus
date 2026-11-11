@@ -96,6 +96,7 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `opencode2-server/`, `hosts/` | The shared server's private state and its process record. |
 | `opencode2-attach.json` | The running server's address and password, owner-only, so a person can attach a terminal to a session. |
 | `opencode-sessions/roots.json` | The sessions Astrocyte reads for billing. |
+| `claude-code/roots.json` | Claude Code billing roots, including the runner's `owner_session` name from the build that sends request-id step keys; see [Claude Code notes](harness-llm-runner.md#claude-code-notes). |
 | `payer/payer.db`, `payer/store.high-water` | The payer store Astrocyte reads who paid for each request from, and its restore detection; see [data model](data-model.md#6-the-payer-store). |
 | `moved-views/` | First views placed by `install-moved-view`. |
 | `pi-heads.json` | The Pi attach endpoint's discovery file (§3.1). |

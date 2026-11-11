@@ -63,6 +63,11 @@ pub(crate) fn step(info: &Value) -> StepUsage {
 /// stored so later status and result reads never parse the transcript again.
 #[derive(Clone)]
 pub(super) struct EntryFacts {
+    /// The id the host recorded for the model request that produced this reply, and the
+    /// provider's own id for the reply, when the host's store names them. Neither is
+    /// stored with the entry; a step event's key is derived from them at intake.
+    pub host_request_id: Option<String>,
+    pub host_message_id: Option<String>,
     pub assistant: bool,
     /// The entry records an error (an aborted or failed step). Such an entry is never a
     /// run's answer.
@@ -84,6 +89,8 @@ impl EntryFacts {
     /// The facts of an entry that adds nothing to its run: no answer, no step.
     pub(super) fn none() -> Self {
         Self {
+            host_request_id: None,
+            host_message_id: None,
             assistant: false,
             errored: false,
             finish: None,

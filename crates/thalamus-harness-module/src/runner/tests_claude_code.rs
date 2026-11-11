@@ -274,6 +274,58 @@ fn mids(page: &Value) -> Vec<String> {
         .collect()
 }
 
+#[tokio::test]
+async fn step_message_id_matches_the_claude_reply_served_by_session_read() {
+    let user = says("user", "answer please");
+    let mut request: Value =
+        serde_json::from_str(&request("r-message-id", None, 0, &[&user])).unwrap();
+    request["timestamp"] = json!("2026-01-01T00:00:00.123Z");
+    request["params"] = json!({"model": "claude-from-journal"});
+    let mut answer: Value = serde_json::from_str(&facts_row(
+        "msg_reply",
+        json!([{"type":"text","text":"answer"}]),
+        2,
+        "end_turn",
+        12,
+        3,
+    ))
+    .unwrap();
+    answer["requestRef"] = json!("r-message-id");
+    let rig = Rig::new(&format!(
+        "{}\n{request}\n{answer}\n",
+        json!({"type":"user", "message":user})
+    ))
+    .await;
+    own_fact_turn(&rig, &user);
+    let publisher = crate::session_events::Publisher::open(
+        rig._f.store.clone(),
+        &crate::health::Health::default(),
+    )
+    .unwrap();
+    rig.runner.set_step_publisher(publisher.clone());
+    rig.catch_up().await;
+    let page = rig
+        .call("session.read", json!({"from_ordinal": 0, "limit": 50}))
+        .await;
+    let reply = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["mid"] == "msg_reply")
+        .unwrap();
+    let notices = publisher.pending_for_test(1).await;
+    let notice = notices
+        .iter()
+        .find(|notice| notice.event_name == crate::session_events::STEP_FINISHED)
+        .unwrap();
+    let hint = cortexkit_role_llm_runner::step_events::decode_step_finished(
+        &notice.subject_for("acme", crate::MODULE_ID).unwrap(),
+        notice.body.as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(hint.message_id.as_deref(), reply["mid"].as_str());
+}
+
 /// Window ingest, `session.read` and `session.history` (raw and display) name every
 /// entry by the id the host gave it, and serve the body read back from the file.
 #[tokio::test]

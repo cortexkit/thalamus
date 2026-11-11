@@ -171,6 +171,52 @@ fn row(id: &str, role: &str, second: u32, stop: Option<&str>) -> Value {
         "timestamp": format!("2026-10-31T10:00:{second:02}.000Z"), "message": message})
 }
 
+#[tokio::test]
+async fn step_message_id_matches_the_pi_reply_served_by_session_read() {
+    let rig = Rig::new().await;
+    let mut reply = row("pi-reply", "assistant", 2, Some("stop"));
+    reply["message"]["provider"] = json!("probe");
+    reply["message"]["model"] = json!("probe");
+    reply["message"]["timestamp"] = json!(TEN_O_CLOCK + 1_000);
+    reply["message"]["usage"] = json!({"input": 11, "output": 7});
+    rig.send(&[reply.clone()]).await;
+    let page = rig
+        .call("session.read", json!({"from_ordinal": 0, "limit": 50}))
+        .await
+        .unwrap();
+    let served = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["mid"] == "pi-reply")
+        .unwrap();
+    let session = rig.runner.session(&rig.reference).unwrap().unwrap();
+    let facts = store::entry_codec::for_harness("pi")
+        .unwrap()
+        .decode(&reply)
+        .run_facts;
+    let notice = crate::runner::step_events::notice(
+        &session,
+        None,
+        &crate::runner::step_events::RecordedStep {
+            lineage: &session.lineage,
+            ordinal: 0,
+            mid: "pi-reply",
+            run_id: "run",
+            row: &reply,
+            facts: &facts,
+        },
+        None,
+    )
+    .unwrap();
+    let hint = cortexkit_role_llm_runner::step_events::decode_step_finished(
+        &notice.subject_for("acme", crate::MODULE_ID).unwrap(),
+        notice.body.as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(hint.message_id.as_deref(), served["mid"].as_str());
+}
+
 /// A Pi row is stored as written when Pi wrote it, the time its own `timestamp` names,
 /// not when the runner received it.
 #[tokio::test]
