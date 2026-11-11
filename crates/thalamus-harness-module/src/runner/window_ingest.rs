@@ -1016,6 +1016,16 @@ pub(super) fn fill_step_facts(
         usage.output_tokens = facts.output_tokens;
         usage.reasoning_tokens = facts.reasoning_tokens;
     }
+    if bare {
+        if let Some(timing) = &facts.step_timing {
+            // An API-error row is not an answer, but an observed model request still
+            // finished: count it once and publish its failed or stopped ending.
+            entry.step_timing = Some(timing.clone());
+            entry.step = true;
+            entry.completed_step = timing.ending == crate::bridge::shim_v4::StepEnding::Completed;
+            entry.errored = !entry.completed_step;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1035,6 +1045,11 @@ mod step_facts_tests {
             cache_write_tokens: Some(3),
             output_tokens: Some(4),
             reasoning_tokens: Some(5),
+            step_timing: Some(crate::bridge::shim_v4::StepTiming {
+                started_at_ms: 10,
+                finished_at_ms: 20,
+                ending: crate::bridge::shim_v4::StepEnding::Failed,
+            }),
             ..Default::default()
         }
     }
@@ -1071,6 +1086,15 @@ mod step_facts_tests {
             assert_eq!(
                 summary(&filled.run_facts),
                 summary(&read.run_facts),
+                "{profile}"
+            );
+            assert_eq!(filled.run_facts.step_timing, None, "{profile}");
+            assert_eq!(
+                filled.run_facts.errored, read.run_facts.errored,
+                "{profile}"
+            );
+            assert_eq!(
+                filled.run_facts.completed_step, read.run_facts.completed_step,
                 "{profile}"
             );
         }

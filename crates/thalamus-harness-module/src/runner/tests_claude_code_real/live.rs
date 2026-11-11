@@ -4,6 +4,201 @@
 //! dies, the sender of a module's send, and a response cut and retried.
 use super::*;
 
+async fn step_notices(
+    publisher: &crate::session_events::Publisher,
+) -> Vec<crate::session_events::Notice> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let queued = publisher.pending_for_test(0).await;
+            if queued
+                .iter()
+                .any(|notice| notice.event_name == "turn_ended")
+            {
+                return queued;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the turn's end never reached the publisher")
+}
+
+fn step_hints(
+    queued: &[crate::session_events::Notice],
+) -> Vec<cortexkit_role_llm_runner::step_events::StepFinished> {
+    let end = queued
+        .iter()
+        .position(|notice| notice.event_name == "turn_ended")
+        .unwrap();
+    queued
+        .iter()
+        .enumerate()
+        .filter(|(_, notice)| notice.event_name == crate::session_events::STEP_FINISHED)
+        .map(|(at, notice)| {
+            assert!(at < end, "step after turn end: {queued:?}");
+            cortexkit_role_llm_runner::step_events::decode_step_finished(
+                &notice.subject_for("acme", crate::MODULE_ID).unwrap(),
+                notice.body.as_bytes(),
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+/// A real tool turn publishes the provider's two steps, not one turn-shaped hint or a
+/// hint under Claude Code's private UUID. Counts include reported zeros and reasoning
+/// already included in output; no cache policy is inferred from those counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_a_two_step_turn_publishes_a_step_hint_per_step() {
+    let rig = Rig::start("real-claude-code-step-hints").await;
+    let routed = rig.route_through_gateway().await;
+    let publisher = crate::session_events::Publisher::open(
+        rig.store.clone(),
+        &crate::health::Health::default(),
+    )
+    .unwrap();
+    rig.runner.set_step_publisher(publisher.clone());
+    let binding = rig.binding("cc-step-hints");
+    let mut first = answer_events("msg_hint_call", "Calling echo.", Some("toolu_hint"));
+    let mut second = answer_events("msg_hint_final", "Echo said hi.", None);
+    for (events, input, read, write, output, reasoning) in
+        [(&mut first, 17, 23, 0, 9, 3), (&mut second, 0, 0, 7, 5, 0)]
+    {
+        events[0]["message"]["usage"] = json!({"input_tokens": input, "output_tokens": 1,
+            "cache_read_input_tokens": read, "cache_creation_input_tokens": write});
+        let delta = events
+            .iter_mut()
+            .find(|event| event["type"] == "message_delta")
+            .unwrap();
+        delta["usage"] = json!({"output_tokens": output, "output_tokens_details": {"thinking_tokens": reasoning}});
+    }
+    routed.answer([streamed(&first), streamed(&second)]);
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "call echo please", "send_id": "hints-1",
+        "model": model(), "plan": plan(), "route_decision_id": "decision-step-hints"}),
+        )
+        .await;
+    let status = settle(&rig.runner, &binding, &run, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let queued = step_notices(&publisher).await;
+    let hints = step_hints(&queued);
+    assert_eq!(hints.len(), 2, "{queued:?}");
+    assert_eq!(routed.upstream.received.lock().unwrap().len(), 2);
+    for (hint, mid) in hints.iter().zip(["msg_hint_call", "msg_hint_final"]) {
+        assert_eq!(hint.runner, crate::MODULE_ID);
+        assert_eq!(hint.session_ref, binding.session_ref().unwrap());
+        assert_eq!(hint.session, "cc-step-hints");
+        assert_eq!(hint.harness, "claude-code");
+        assert_eq!(hint.run_id, run.as_str().unwrap());
+        assert_eq!(hint.step_id, mid);
+        assert_eq!(hint.harness_step_ref.as_deref(), Some(mid));
+        assert_eq!(hint.terminal_status, "completed");
+        assert_eq!(hint.provider, "anthropic");
+        assert_eq!(hint.model, "claude-haiku-5-5");
+        assert_eq!(
+            hint.route_decision_id.as_deref(),
+            Some("decision-step-hints")
+        );
+        assert!(
+            0 < hint.started_at_ms && hint.started_at_ms <= hint.finished_at_ms,
+            "{hint:?}"
+        );
+        assert!(hint.cache.is_none(), "{hint:?}");
+        assert_eq!(hint.reasoning_included_in_output, Some(true));
+    }
+    assert!(hints[0].seq < hints[1].seq);
+    assert!(hints[0].finished_at_ms <= hints[1].started_at_ms);
+    assert_eq!(hints[0].finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(hints[1].finish_reason.as_deref(), Some("stop"));
+    assert_eq!(
+        (
+            hints[0].input_tokens,
+            hints[0].cached_input_tokens,
+            hints[0].cache_write_tokens,
+            hints[0].output_tokens,
+            hints[0].reasoning_tokens
+        ),
+        (Some(17), Some(23), Some(0), Some(9), Some(3))
+    );
+    assert_eq!(
+        (
+            hints[1].input_tokens,
+            hints[1].cached_input_tokens,
+            hints[1].cache_write_tokens,
+            hints[1].output_tokens,
+            hints[1].reasoning_tokens
+        ),
+        (Some(0), Some(0), Some(7), Some(5), Some(0))
+    );
+    let body = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50}),
+        )
+        .await;
+    let stored = entries(&body);
+    let sent = received(&routed);
+    let answer = stored
+        .iter()
+        .find(|entry| entry["mid"] == "msg_hint_call")
+        .unwrap();
+    assert!(
+        sent[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| uncached(message) == answer["message"]),
+        "the stored answer is sent unchanged: {answer}"
+    );
+    assert!(stored
+        .iter()
+        .all(|entry| entry["message"].get("step_timing").is_none()));
+}
+
+/// An HTTP 500 leaves no provider answer, but Claude Code's API-error row still marks
+/// the observed request's failed step and publishes it before the turn ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_a_failed_step_publishes_a_failed_hint() {
+    let rig = Rig::start("real-claude-code-failed-step-hint").await;
+    let routed = rig.route_through_gateway().await;
+    let publisher = crate::session_events::Publisher::open(
+        rig.store.clone(),
+        &crate::health::Health::default(),
+    )
+    .unwrap();
+    rig.runner.set_step_publisher(publisher.clone());
+    let binding = rig.binding("cc-failed-hint");
+    routed.answer((0..10).map(|_| refusal(500, "api_error", &[])));
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "answer please", "send_id": "failed-hint-1",
+        "model": model(), "plan": plan()}),
+        )
+        .await;
+    let status = settle(&rig.runner, &binding, &run, 120).await;
+    assert_eq!(status["state"], "error", "{status}");
+    let queued = step_notices(&publisher).await;
+    let hints = step_hints(&queued);
+    assert_eq!(hints.len(), 1, "{queued:?}");
+    let hint = &hints[0];
+    assert_eq!(hint.terminal_status, "failed");
+    assert_eq!(hint.finish_reason, None);
+    assert_eq!(hint.session_ref, binding.session_ref().unwrap());
+    assert_eq!(hint.session, "cc-failed-hint");
+    assert_eq!(hint.run_id, run.as_str().unwrap());
+    assert_eq!(hint.provider, "anthropic");
+    assert_eq!(hint.model, "claude-haiku-5-5");
+    assert!(0 < hint.started_at_ms && hint.started_at_ms <= hint.finished_at_ms);
+    assert!(hint.cache.is_none());
+    assert_eq!((hint.input_tokens, hint.output_tokens), (None, None));
+}
+
 /// How long apart a paced stand-in answer's events stream.
 const PACE: std::time::Duration = std::time::Duration::from_millis(40);
 
@@ -55,6 +250,10 @@ fn answer(
     text: &str,
     call: Option<&str>,
 ) -> crate::claude_code::gateway::tests::Reply {
+    streamed(&answer_events(message, text, call))
+}
+
+fn answer_events(message: &str, text: &str, call: Option<&str>) -> Vec<Value> {
     let mut events = answer_opening(message, text);
     if let Some(id) = call {
         events.extend([
@@ -71,7 +270,7 @@ fn answer(
             "usage": {"output_tokens": 5}}),
         json!({"type": "message_stop"}),
     ]);
-    streamed(&events)
+    events
 }
 
 /// A subscription and the typed event of every frame it sent.

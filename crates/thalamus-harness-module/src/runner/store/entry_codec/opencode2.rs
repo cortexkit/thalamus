@@ -107,6 +107,7 @@ impl EntryCodec for OpenCode2 {
                 model: value["model"]["id"].as_str().unwrap_or_default().to_owned(),
                 variant: value["model"]["variant"].as_str().map(str::to_owned),
                 usage: crate::runner::usage::step(value),
+                step_timing: None,
             },
             created: created.unwrap_or(0),
             finished_at: if assistant {

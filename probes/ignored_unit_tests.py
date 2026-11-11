@@ -466,6 +466,9 @@ LOCAL_HOST_BINARY = {
     # subscribers (and a mid-call attach) while it runs, and the order Claude Code runs a
     # call and writes its answer in, which publishing the running call's start rests on.
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_subscriber_follows_a_tool_turn_as_it_happens",
+    # The same real host publishes a hint per model step, including a provider refusal.
+    "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_two_step_turn_publishes_a_step_hint_per_step",
+    "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_failed_step_publishes_a_failed_hint",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_process_exit_ends_its_run_once_after_its_rows",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_senders_message_names_it_when_it_starts",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_cut_and_retried_response_leaves_only_the_stored_answer",

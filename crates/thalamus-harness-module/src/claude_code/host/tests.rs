@@ -119,6 +119,7 @@ fn session(host: &ClaudeCodeHost, dir: &std::path::Path) -> Arc<Session> {
         closed: AtomicBool::new(false),
         tool_uses: Mutex::default(),
         reasoning: Mutex::default(),
+        observed_steps: Mutex::default(),
         live: Mutex::default(),
         launched: Mutex::default(),
         installing: Mutex::default(),
@@ -821,7 +822,12 @@ fn an_answers_step_facts_are_its_responses_counts() {
         )
     };
     assert_eq!(
-        step_facts("m", &response, &seen(&[("other", Some(1)), ("m", Some(4))])),
+        step_facts(
+            "m",
+            &response,
+            &seen(&[("other", Some(1)), ("m", Some(4))]),
+            &Mutex::default()
+        ),
         crate::bridge::shim_v4::StepFacts {
             mid: "m".into(),
             provider: "anthropic".into(),
@@ -835,7 +841,10 @@ fn an_answers_step_facts_are_its_responses_counts() {
         }
     );
     for unseen in [seen(&[("m", None)]), seen(&[("other", Some(4))])] {
-        assert_eq!(step_facts("m", &response, &unseen).reasoning_tokens, None);
+        assert_eq!(
+            step_facts("m", &response, &unseen, &Mutex::default()).reasoning_tokens,
+            None
+        );
     }
     let made_up = super::super::journal::Response {
         facts: Default::default(),
@@ -843,7 +852,7 @@ fn an_answers_step_facts_are_its_responses_counts() {
         usage: json!({"input_tokens": 0, "cache_read_input_tokens": 0,
             "cache_creation_input_tokens": 0, "output_tokens": 0}),
     };
-    let facts = step_facts("m", &made_up, &seen(&[("m", Some(3))]));
+    let facts = step_facts("m", &made_up, &seen(&[("m", Some(3))]), &Mutex::default());
     assert_eq!(
         (
             facts.input_tokens,
@@ -853,6 +862,78 @@ fn an_answers_step_facts_are_its_responses_counts() {
             facts.reasoning_tokens
         ),
         (None, None, None, None, None)
+    );
+}
+
+#[test]
+fn gateway_timing_joins_answers_by_id_and_api_errors_without_inventing_usage() {
+    use crate::bridge::shim_v4::{RowKind, StepEnding, StepTiming};
+    let timing = StepTiming {
+        started_at_ms: 10,
+        finished_at_ms: 20,
+        ending: StepEnding::Failed,
+    };
+    let observed = Mutex::new(std::collections::VecDeque::from([ObservedStep {
+        message: None,
+        model: "claude-haiku-5-5".into(),
+        timing: timing.clone(),
+    }]));
+    let error = super::super::journal::Response {
+        model: "<synthetic>".into(),
+        usage: json!({"input_tokens": 0, "output_tokens": 0}),
+        facts: crate::bridge::shim_v4::StepFacts {
+            row_kind: Some(RowKind::ApiError),
+            ..Default::default()
+        },
+    };
+    let facts = step_facts("error-row", &error, &Mutex::default(), &observed);
+    assert_eq!(facts.model, "claude-haiku-5-5");
+    assert_eq!(facts.step_timing, Some(timing.clone()));
+    assert_eq!((facts.input_tokens, facts.output_tokens), (None, None));
+    assert_eq!(facts.row_kind, Some(RowKind::ApiError));
+    // Re-reading the same row finds its timing, but a different API-error row cannot
+    // borrow that request after it has been assigned.
+    assert_eq!(
+        step_facts("error-row", &error, &Mutex::default(), &observed),
+        facts
+    );
+    assert_eq!(
+        step_facts("other-error", &error, &Mutex::default(), &observed).step_timing,
+        None
+    );
+    let answer = super::super::journal::Response {
+        model: "claude-haiku-5-5".into(),
+        usage: json!({"input_tokens": 0, "output_tokens": 7}),
+        facts: Default::default(),
+    };
+    let observed = Mutex::new(std::collections::VecDeque::from([ObservedStep {
+        message: Some("answer".into()),
+        model: "claude-haiku-5-5".into(),
+        timing: StepTiming {
+            ending: StepEnding::Completed,
+            ..timing
+        },
+    }]));
+    let facts = step_facts("answer", &answer, &Mutex::default(), &observed);
+    assert_eq!(facts.input_tokens, Some(0));
+    assert_eq!(
+        facts.step_timing.as_ref().unwrap().ending,
+        StepEnding::Completed
+    );
+    assert_eq!(
+        step_facts("unseen", &answer, &Mutex::default(), &observed).step_timing,
+        None
+    );
+    let mut journalled = answer.clone();
+    journalled.facts.step_timing = Some(StepTiming {
+        started_at_ms: 1,
+        finished_at_ms: 9,
+        ending: StepEnding::Completed,
+    });
+    assert_eq!(
+        step_facts("answer", &journalled, &Mutex::default(), &observed).step_timing,
+        journalled.facts.step_timing,
+        "the journal survives a restart; gateway timing is only a fallback"
     );
 }
 
@@ -880,6 +961,7 @@ fn hosted_session(host: &ClaudeCodeHost, root: &std::path::Path, id: uuid::Uuid)
         closed: AtomicBool::new(false),
         tool_uses: Mutex::default(),
         reasoning: Mutex::default(),
+        observed_steps: Mutex::default(),
         live: Mutex::default(),
         launched: Mutex::default(),
         installing: Mutex::default(),
@@ -1107,7 +1189,7 @@ fn a_normal_zero_usage_step_is_reported_not_synthetic() {
         usage: json!({"input_tokens":0,"output_tokens":0}),
         facts: Default::default(),
     };
-    let facts = super::step_facts("msg_zero", &response, &Mutex::default());
+    let facts = super::step_facts("msg_zero", &response, &Mutex::default(), &Mutex::default());
     assert_eq!(facts.input_tokens, Some(0));
     assert_eq!(facts.output_tokens, Some(0));
 }

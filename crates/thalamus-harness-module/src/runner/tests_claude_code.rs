@@ -503,6 +503,7 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
         groups::STEER,
         groups::QUEUE,
         groups::FINISH_REASON,
+        groups::STEP_EVENTS,
         groups::READ_DISPLAY_FACTS,
         groups::RUN_USAGE,
         groups::SESSION_USAGE,
@@ -1886,6 +1887,93 @@ fn own_fact_turn(rig: &Rig, user: &Value) {
             tx.bind_mid_owner(&mid, &run.run_id, None)
         })
         .unwrap();
+}
+
+/// An answer written while the module is down has no gateway observation in the new
+/// host. Its native request and response rows still supply the hint's timing and model.
+#[tokio::test]
+async fn a_step_written_while_the_module_is_down_publishes_its_journal_facts_at_intake() {
+    use std::io::Write;
+    let user = says("user", "recover this step");
+    let mut request_row: Value =
+        serde_json::from_str(&request("recover-request", None, 0, &[&user])).unwrap();
+    request_row["timestamp"] = json!("2026-01-01T00:00:00.123Z");
+    request_row["params"] = json!({"model": "claude-from-journal"});
+    let prefix = format!(
+        "{}\n{request_row}\n",
+        json!({"type": "user", "message": user})
+    );
+    let mut rig = Rig::new(&prefix).await;
+    own_fact_turn(&rig, &user);
+    rig.host.shutdown().await;
+    let mut answer: Value = serde_json::from_str(&facts_row(
+        "msg_recovered_step",
+        json!([{"type": "text", "text": "recovered answer"}]),
+        2,
+        "end_turn",
+        12,
+        3,
+    ))
+    .unwrap();
+    answer["requestRef"] = json!("recover-request");
+    answer["message"]["model"] = json!("claude-from-journal");
+    writeln!(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&rig.file)
+            .unwrap(),
+        "{answer}"
+    )
+    .unwrap();
+    rig.restart().await;
+    let publisher = crate::session_events::Publisher::open(
+        rig._f.store.clone(),
+        &crate::health::Health::default(),
+    )
+    .unwrap();
+    rig.runner.set_step_publisher(publisher.clone());
+    rig.catch_up().await;
+    let queued = match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        publisher.pending_for_test(1),
+    )
+    .await
+    {
+        Ok(queued) => queued,
+        Err(_) => publisher.pending_for_test(0).await,
+    };
+    let hints: Vec<_> = queued
+        .iter()
+        .filter(|notice| notice.event_name == crate::session_events::STEP_FINISHED)
+        .map(|notice| {
+            cortexkit_role_llm_runner::step_events::decode_step_finished(
+                &notice.subject_for("acme", crate::MODULE_ID).unwrap(),
+                notice.body.as_bytes(),
+            )
+            .unwrap()
+        })
+        .collect();
+    assert_eq!(hints.len(), 1, "{queued:?}");
+    let hint = &hints[0];
+    assert_eq!(hint.session_ref, rig.reference());
+    assert_eq!(hint.session, rig.binding.identity.session);
+    assert_eq!(hint.run_id, "facts-run");
+    assert_eq!(hint.step_id, "msg_recovered_step");
+    assert_eq!(hint.model, "claude-from-journal");
+    assert_eq!(hint.provider, "anthropic");
+    assert_eq!(
+        (hint.started_at_ms, hint.finished_at_ms),
+        (1_767_225_600_123, 1_767_225_602_000)
+    );
+    assert_eq!((hint.input_tokens, hint.output_tokens), (Some(12), Some(3)));
+    assert_eq!(hint.terminal_status, "completed");
+    assert!(hint.cache.is_none());
+    rig.catch_up().await;
+    assert_eq!(
+        publisher.pending_for_test(0).await.len(),
+        queued.len(),
+        "a replay must not publish twice"
+    );
 }
 
 // The shared page serializer with display facts, read directly rather than through
