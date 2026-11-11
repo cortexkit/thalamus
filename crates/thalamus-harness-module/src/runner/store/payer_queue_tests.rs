@@ -711,6 +711,42 @@ fn replaying_an_outbox_entry_already_in_payer_is_idempotent() {
         })
         .unwrap();
     assert_eq!(count, 1);
+    assert_eq!(
+        rig.payer.attempt_ids_reused(),
+        0,
+        "the same request written again is a replay, not a reused id"
+    );
+}
+
+/// A reporter whose attempt ids start again (a counter that restarts with its process,
+/// say) offers an id a second time for another session's request. The first row stays,
+/// the second request gets none, and health counts it: nothing else would show that a
+/// request lost its billing row.
+#[test]
+fn an_attempt_id_offered_for_another_request_is_counted_and_not_written() {
+    let rig = rig();
+    rig.session("head", "opencode2", "ses_head");
+    rig.report("head", stand_in("attempt-1", "keep_warm", "completed"));
+    let first = rig.outbox();
+    assert_eq!(rig.payer.insert(&first).unwrap(), 1);
+    let mut second = first.clone();
+    second[0].session = "ses_other".into();
+    assert_eq!(rig.payer.insert(&second).unwrap(), 0);
+    assert_eq!(rig.payer.attempt_ids_reused(), 1);
+    assert_eq!(rig.payer.health_detail()["attempt_ids_reused"], 1);
+    let stored: (u64, String) = rig
+        .payer
+        .store()
+        .with_read(|c| {
+            c.query_row(
+                "SELECT COUNT(*), MAX(session) FROM payer_record WHERE attempt_id='attempt-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(stored.0, 1, "a row is never written over");
+    assert_ne!(stored.1, "ses_other", "the first request keeps its row");
 }
 
 #[test]
@@ -726,6 +762,7 @@ fn payer_mismatches_are_visible_in_health_without_degrading_it() {
         health.report().2["payer"],
         json!({
             "usage_mismatches": 0, "last_usage_mismatch_at_ms": null,
+            "attempt_ids_reused": 0, "last_attempt_id_reused_at_ms": null,
             "steps_without_cache": {"no_report_yet": 0, "report_without_cache": 0},
         })
     );
@@ -745,6 +782,7 @@ fn payer_mismatches_are_visible_in_health_without_degrading_it() {
         detail["payer"],
         json!({
             "usage_mismatches": 2, "last_usage_mismatch_at_ms": 3_000,
+            "attempt_ids_reused": 0, "last_attempt_id_reused_at_ms": null,
             "steps_without_cache": {"no_report_yet": 0, "report_without_cache": 0},
         })
     );
