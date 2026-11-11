@@ -22,6 +22,157 @@ use std::{
 /// The owner-only directory holding `arm` and, once a point is reached, `reached`.
 pub(crate) const CRASH_DIR_ENV: &str = "THALAMUS_RUNNER_CRASH_DIR";
 
+#[cfg(debug_assertions)]
+mod handoff {
+    use super::*;
+    use std::{
+        os::unix::fs::MetadataExt,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            OnceLock,
+        },
+    };
+
+    const MARKER: &str = "restart-survival-handoff-barrier/v1";
+    const BOUND: std::time::Duration = std::time::Duration::from_secs(120);
+    static ARMED: OnceLock<Option<Barrier>> = OnceLock::new();
+
+    struct Barrier {
+        folder: PathBuf,
+        send_id: String,
+        used: AtomicBool,
+    }
+
+    fn from_folder(folder: PathBuf, user: u32) -> Option<Barrier> {
+        let metadata = std::fs::symlink_metadata(&folder).ok()?;
+        if !metadata.is_dir() || metadata.uid() != user || metadata.mode() & 0o777 != 0o700 {
+            return None;
+        }
+        let armed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(folder.join("arm")).ok()?).ok()?;
+        if armed["marker"] != MARKER {
+            return None;
+        }
+        let send_id = armed["send_id"].as_str()?.to_owned();
+        if send_id.is_empty() {
+            return None;
+        }
+        Some(Barrier {
+            folder,
+            send_id,
+            used: AtomicBool::new(false),
+        })
+    }
+
+    /// Sample the environment and validate the owner-only schedule once at startup.
+    /// An unarmed send consults only the cached option, not the filesystem.
+    pub(crate) fn arm() {
+        ARMED.get_or_init(|| {
+            std::env::var_os("THALAMUS_RESTART_HANDOFF_DIR").and_then(|folder| {
+                let own = thalamus_harness::process_identity::read_identity(std::process::id())
+                    .ok()??;
+                from_folder(folder.into(), own.uid)
+            })
+        });
+    }
+
+    pub(crate) async fn wait(run: &str, send: &str) {
+        let Some(Some(barrier)) = ARMED.get() else {
+            return;
+        };
+        wait_at(barrier, run, send).await;
+    }
+
+    pub(crate) fn matches(send: &str) -> bool {
+        ARMED
+            .get()
+            .and_then(Option::as_ref)
+            .is_some_and(|barrier| barrier.send_id == send && !barrier.used.load(Ordering::SeqCst))
+    }
+
+    async fn wait_at(barrier: &Barrier, run: &str, send: &str) {
+        if barrier.used.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Ok(Some(identity)) =
+            thalamus_harness::process_identity::read_identity(std::process::id())
+        else {
+            return;
+        };
+        let pending = barrier.folder.join("reached.pending");
+        let written = std::fs::write(
+            &pending,
+            serde_json::json!({"marker":MARKER,"identity":identity,"run_id":run,"send_id":send})
+                .to_string(),
+        )
+        .and_then(|()| std::fs::rename(pending, barrier.folder.join("reached")));
+        if written.is_err() {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + BOUND;
+        while !barrier.folder.join("release").exists() {
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!(target:"runner", "the test-only send handoff barrier expired after 120 seconds");
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[test]
+    fn a_handoff_schedule_is_armed_only_from_the_owned_private_directory() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("schedule");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            folder.join("arm"),
+            serde_json::json!({"marker":MARKER,"send_id":"send"}).to_string(),
+        )
+        .unwrap();
+        let user = std::fs::metadata(tmp.path()).unwrap().uid();
+        assert!(from_folder(folder.clone(), user).is_some());
+        assert!(from_folder(folder.clone(), user.wrapping_add(1)).is_none());
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(from_folder(folder.clone(), user).is_none());
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = tmp.path().join("link");
+        symlink(&folder, &link).unwrap();
+        assert!(from_folder(link, user).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_handoff_release_cannot_wait_past_120_seconds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let barrier = std::sync::Arc::new(Barrier {
+            folder: tmp.path().into(),
+            send_id: "send".into(),
+            used: AtomicBool::new(false),
+        });
+        let task = tokio::spawn({
+            let barrier = barrier.clone();
+            async move { wait_at(&barrier, "run", "send").await }
+        });
+        tokio::task::yield_now().await;
+        assert!(tmp.path().join("reached").exists());
+        tokio::time::advance(std::time::Duration::from_secs(119)).await;
+        assert!(!task.is_finished());
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            task.is_finished(),
+            "a lost release waited past its 120-second bound"
+        );
+        task.await.unwrap();
+    }
+}
+
+#[cfg(debug_assertions)]
+pub(super) use handoff::{
+    arm as arm_handoff, matches as handoff_matches, wait as wait_after_handoff,
+};
+
 /// Stop the whole process if `point` is the armed point; otherwise return at once.
 ///
 /// Never returns when the point is armed: the process is stopped and the rig kills

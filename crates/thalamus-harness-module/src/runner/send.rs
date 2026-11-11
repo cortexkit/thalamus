@@ -819,6 +819,9 @@ impl Runner {
         // shows. Working them out reads the host's transcript, so it happens before the
         // session's lock is taken, and only for a send that names a template.
         let numbering = match params.get("template").filter(|value| !value.is_null()) {
+            Some(_) if super::recovery_reads::local_only() => {
+                Err(super::recovery_reads::recovering())
+            }
             Some(_) => self.next_shown_numbers(&session_ref).await,
             None => Ok(None),
         };
@@ -924,6 +927,15 @@ impl Runner {
                 ));
             }
             Self::check_retracted(&existing)?;
+            if super::recovery_reads::local_only() {
+                // This is a stored receipt, not a new host-dependent mutation. A
+                // recovering replay must never awaken, observe, renumber a template
+                // or migrate a notice's receipt keys before returning that receipt.
+                if notice_keys.is_some() || record.is_none() {
+                    return Err(super::recovery_reads::recovering());
+                }
+                return self.recorded_reply(&session_ref, &existing.send_id);
+            }
             if let Some((provider, keys)) = notice_keys {
                 // An older build's already-accepted send needs its per-push receipts
                 // recorded too, so a later offer in another batch cannot repeat it.
@@ -943,6 +955,10 @@ impl Runner {
             self.observe_locked(&session_ref, &mut _guard).await;
             return self.recorded_reply(&session_ref, &existing.send_id);
         }
+        if super::recovery_reads::local_only() {
+            return Err(super::recovery_reads::recovering());
+        }
+
         // A top-level cache policy is checked before anything is written, the wake of a
         // parked session below included: only a planless session's creating send carries
         // one (`cache_policy`). A send to an expired session creates it afresh.
@@ -2375,6 +2391,10 @@ impl Runner {
                     self.host_for(&session)?.deliver(&session.key, request),
                 )
                 .await;
+            #[cfg(all(feature = "runner-crash-hooks", debug_assertions))]
+            if super::crash_hook::handoff_matches(&send_id) {
+                super::crash_hook::wait_after_handoff(&run_id, &send_id).await;
+            }
         }
         if interrupting && !interrupt_first {
             self.interrupt_host(session_ref, guard, &session).await?;
@@ -2760,6 +2780,9 @@ impl Runner {
         else {
             return Ok(json!("not_active"));
         };
+        if self.stop_unknown_run(&session_ref, &session, &mut run)? {
+            return Ok(json!("ack"));
+        }
         run.cancel_requested = true;
         self.store
             .write(&session_ref, |tx| tx.put_run(&run.run_id.clone(), &run))?;

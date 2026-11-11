@@ -387,6 +387,9 @@ impl Runner {
         reference: &str,
         guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<Option<SessionRecord>, Refusal> {
+        if super::recovery_reads::local_only() {
+            return self.readable_snapshot(reference);
+        }
         let Some(mut session) = self.readable_snapshot(reference)? else {
             return Ok(None);
         };

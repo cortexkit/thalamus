@@ -45,6 +45,8 @@ pub(crate) mod classify;
 pub mod client;
 pub mod compat;
 pub mod digest;
+#[cfg(all(feature = "test-support", debug_assertions))]
+mod grant_witness;
 pub mod host_calls;
 mod overrides;
 pub mod plugin;
@@ -52,6 +54,8 @@ pub mod process;
 pub mod protocol;
 pub mod proxy;
 pub mod record;
+#[cfg(all(feature = "test-support", debug_assertions))]
+mod request_recorder;
 pub mod rpc;
 pub mod secret;
 

@@ -356,6 +356,9 @@ impl Runner {
         session_ref: &str,
         guard: &mut Option<super::session_lock::SessionGuard>,
     ) {
+        if super::recovery_reads::local_only() {
+            return;
+        }
         match self.observe_inner(session_ref, false, guard).await {
             Ok(_) => {
                 if let Ok(Some(error)) = self.store.read(session_ref, |tx| {
@@ -399,7 +402,10 @@ impl Runner {
                 "a host entry exceeds the runner storage limit",
                 None,
             )),
-            Some(_) => Err(Refusal::transient("transcript observation failed")),
+            Some(_) if !super::recovery_reads::local_only() => {
+                Err(Refusal::transient("transcript observation failed"))
+            }
+            Some(_) => Ok(()),
             None => Ok(()),
         }
     }
@@ -890,6 +896,7 @@ impl Runner {
                     "a session on a held host resumes once its host knows it again");
             }
         }
+        self.drain_deferred_interrupts(session_ref, guard).await?;
         // Recovery is done once the session resumed: it seals nothing, so its first
         // observation is an ordinary one, which every operation and the watcher run again.
         // One that fails (the session changed meanwhile, as when the held host's end ended
@@ -1038,6 +1045,9 @@ impl Runner {
         // I/O; see `carry_concurrent_writes`. Boxed: the pass's future is held across
         // every host call, and a second inline record overflows a test thread's stack.
         let original = Box::new(session.clone());
+        if !recovering {
+            self.drain_deferred_interrupts(session_ref, guard).await?;
+        }
 
         let Some(host) = session.host.clone() else {
             return Ok(host::HostState::Unknown);
@@ -2659,6 +2669,14 @@ impl Runner {
     /// When the lineage expires: wall-clock last activity plus its retention, and never
     /// while a run has not ended. `None` while it has not expired.
     pub(super) fn expiry(&self, session_ref: &str, session: &SessionRecord) -> Option<u64> {
+        if !self
+            .store
+            .snapshot(session_ref, |tx| tx.deferred_interrupts())
+            .ok()?
+            .is_empty()
+        {
+            return None;
+        }
         let seconds = session.retention?;
         let runs: Vec<RunRecord> = self.store.snapshot(session_ref, |tx| tx.live_runs()).ok()?;
         if runs.iter().any(|r| {
@@ -2806,9 +2824,10 @@ impl Runner {
                 .snapshot(&session_ref, |tx| {
                     let runs: Vec<RunRecord> = tx.live_runs()?;
                     let sends: Vec<SendRecord> = tx.live_sends()?;
-                    Ok(runs
-                        .iter()
-                        .any(|r| r.lineage == session.lineage && !r.terminal())
+                    Ok(!tx.deferred_interrupts()?.is_empty()
+                        || runs
+                            .iter()
+                            .any(|r| r.lineage == session.lineage && !r.terminal())
                         || sends.iter().any(|s| {
                             s.lineage == session.lineage
                                 && s.state == SendState::Accepted

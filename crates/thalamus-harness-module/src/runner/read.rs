@@ -836,7 +836,12 @@ impl Runner {
     /// that a new record's own replaces.
     pub(super) fn unwritten_head(&self, session_ref: &str) -> HeadMeta {
         let (version, incarnation) = self.unwritten_identity(session_ref);
-        HeadMeta::empty(version, incarnation)
+        let head = HeadMeta::empty(version, incarnation);
+        if super::recovery_reads::local_only() {
+            head.with_host(cortexkit_role_llm_runner::read::HostState::Unknown)
+        } else {
+            head
+        }
     }
 
     /// The history version and incarnation a session this runner holds no record of
@@ -2023,6 +2028,9 @@ impl Runner {
             catalog.first_ordinal,
             session.last_activity,
         );
+        if super::recovery_reads::local_only() {
+            meta = meta.with_host(cortexkit_role_llm_runner::read::HostState::Unknown);
+        }
         meta = meta.with_input(input);
         if let Some(cut) = self
             .store

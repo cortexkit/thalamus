@@ -30,6 +30,7 @@ mod events;
 pub mod export;
 // Fork answers (llm-runner `fork_answer`) on OpenCode 2 heads.
 pub(crate) mod answers;
+mod deferred_interrupts;
 pub(crate) mod fork;
 mod head_selection;
 pub(crate) mod held_ends;
@@ -48,6 +49,7 @@ pub(crate) mod plan_notes;
 pub(crate) mod read;
 mod record_patch;
 mod recovery;
+mod recovery_reads;
 pub(crate) mod request_rides;
 pub(crate) mod restored;
 mod retention;
@@ -1661,6 +1663,7 @@ pub struct Runner {
     /// Each moved head whose first history intake is running, by session ([`Intake`]).
     intakes: Mutex<BTreeMap<String, Intake>>,
     live_events: Mutex<BTreeMap<String, subscribe::DisplayState>>,
+    restart_display_gaps: BTreeMap<String, Cursor>,
     /// Each session's plan tool calls handed out since its newest stored reply.
     dispatched_calls: dispatched_calls::DispatchedCalls,
     /// The providers whose auth plugin reads a session's cache policy, and each session's
@@ -1676,6 +1679,8 @@ pub struct Runner {
     /// [`HOST_PARTS`] as this runner applies it ([`host_parts_switch`]), unless a unit
     /// test set it otherwise (`Runner::set_host_parts`).
     host_parts: std::sync::atomic::AtomicBool,
+    carry_containment: std::sync::atomic::AtomicBool,
+    deferred_drains: Mutex<std::collections::BTreeSet<String>>,
     /// The parts each session's signed floor leaves out of a request rendered without a
     /// compaction view, kept while nothing they were read from can change
     /// ([`signed_floor::FloorDrops`]).
@@ -1881,8 +1886,11 @@ impl Runner {
         plans: Option<Arc<dyn Provider>>,
         clock: Clock,
     ) -> Result<Arc<Self>, Error> {
+        #[cfg(all(feature = "runner-crash-hooks", debug_assertions))]
+        crash_hook::arm_handoff();
         let wake = Arc::new(tokio::sync::Notify::new());
         let store = Store::open(store)?.with_high_water(high_water);
+        let restart_display_gaps = subscribe::restart_display_gaps(&store)?;
         // A late result of a call whose record still waits for it is kept however old it
         // gets, since the record takes it only once the module runs again.
         ledger
@@ -1943,6 +1951,7 @@ impl Runner {
             relaunch_slots: tokio::sync::Semaphore::new(events::RECOVERY_CONCURRENCY),
             command_tasks: user_commands::Tasks::new(weak.clone(), commands_started),
             live_events: Mutex::new(BTreeMap::new()),
+            restart_display_gaps,
             dispatched_calls: Default::default(),
             cache: Default::default(),
             lifecycle,
@@ -1951,6 +1960,8 @@ impl Runner {
             history_changing_refusals: std::sync::atomic::AtomicU64::new(0),
             turn_system_cleared: std::sync::atomic::AtomicBool::new(TURN_SYSTEM_CLEARED),
             host_parts: std::sync::atomic::AtomicBool::new(host_parts_switch()),
+            carry_containment: std::sync::atomic::AtomicBool::new(false),
+            deferred_drains: Mutex::new(std::collections::BTreeSet::new()),
             floor_drops: Default::default(),
             #[cfg(test)]
             transcript_reads: std::sync::atomic::AtomicU64::new(0),
@@ -1962,6 +1973,41 @@ impl Runner {
     pub(crate) fn turn_system_cleared(&self) -> bool {
         self.turn_system_cleared
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_carry_containment(&self, enabled: bool) {
+        self.carry_containment
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn describe_restart_survival(&self, binding: &Binding, mut description: Value) -> Value {
+        // The module's setting must mirror the daemon's: holders cannot keep hosts
+        // alive if the daemon kills this module's entire descendant process tree
+        // instead of preserving its operating-system containment across a restart.
+        let enabled = self
+            .carry_containment
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let content = binding
+            .session_ref()
+            .ok()
+            .and_then(|reference| self.session(&reference).ok().flatten());
+        if enabled
+            && self.hosts.get(binding.harness()).is_some_and(|host| {
+                host.restart_survives(
+                    content
+                        .as_ref()
+                        .and_then(|session| session.content.as_ref()),
+                )
+            })
+        {
+            description["capabilities"]
+                .as_array_mut()
+                .expect("describe capabilities")
+                .push(json!(
+                    cortexkit_role_llm_runner::capabilities::RESTART_SURVIVAL
+                ));
+        }
+        description
     }
 
     /// Turns [`TURN_SYSTEM_CLEARED`] on or off for this runner alone, so one test build
@@ -2330,6 +2376,57 @@ impl Runner {
             return text(self.fork_dispatch(binding, method, &params).await?);
         }
         self.admit_session(binding, method)?;
+        let held_recovering = if method == ops::ROLE_DESCRIBE {
+            false
+        } else {
+            let reference = binding.session_ref()?;
+            let session = self.session(&reference)?.map(Box::new);
+            let key = session
+                .as_ref()
+                .map(|session| session.key.as_str())
+                .unwrap_or(&reference);
+            let unresolved = self.recovery_ready(&reference).is_err()
+                || self
+                    .hosts
+                    .get(binding.harness())
+                    .is_some_and(|host| host.held_unknown(key));
+            unresolved
+                && self.hosts.get(binding.harness()).is_some_and(|host| {
+                    host.holder_managed(
+                        session
+                            .as_ref()
+                            .and_then(|session| session.content.as_ref()),
+                    )
+                })
+        };
+        if held_recovering {
+            if method == ops::SESSION_SEND && provider_notice.is_none() {
+                return self.stored_during_recovery(binding, method, &params).await;
+            }
+            if recovery_reads::stored_read(method) {
+                return self.stored_during_recovery(binding, method, &params).await;
+            }
+            if method != ops::RUN_CANCEL && method != ops::SESSION_STOP_ALL {
+                return Err(recovery_reads::recovering());
+            }
+        }
+        if method != ops::ROLE_DESCRIBE
+            && !recovery_reads::stored_read(method)
+            && !matches!(method, ops::RUN_CANCEL | ops::SESSION_STOP_ALL)
+        {
+            let reference = binding.session_ref()?;
+            if !self
+                .store
+                .snapshot(&reference, |tx| tx.deferred_interrupts())?
+                .is_empty()
+            {
+                self.wake.notify_one();
+                if method == ops::SESSION_SEND && provider_notice.is_none() {
+                    return self.stored_during_recovery(binding, method, &params).await;
+                }
+                return Err(recovery_reads::recovering());
+            }
+        }
         if matches!(
             method,
             ops::SESSION_SEND | ops::SESSION_REFRESH | ops::SESSION_ADOPT
@@ -2360,7 +2457,10 @@ impl Runner {
                 delivery::check_notice_yield(binding, object, admission.as_ref())?;
             }
         }
-        if method != ops::ROLE_DESCRIBE && !self.reads_as_provider(binding, method) {
+        if method != ops::ROLE_DESCRIBE
+            && !self.reads_as_provider(binding, method)
+            && !(held_recovering && matches!(method, ops::RUN_CANCEL | ops::SESSION_STOP_ALL))
+        {
             self.wait_for_recovery(&binding.session_ref()?, deadline)
                 .await?;
         }
@@ -2373,7 +2473,9 @@ impl Runner {
             // session was adopted).
             let wait = deadline.min(tokio::time::Instant::now() + ADOPT_CATCH_UP_WAIT);
             self.adopt_catch_up(&binding.session_ref()?, wait).await;
-        } else if method != ops::ROLE_DESCRIBE {
+        } else if method != ops::ROLE_DESCRIBE
+            && !(held_recovering && matches!(method, ops::RUN_CANCEL | ops::SESSION_STOP_ALL))
+        {
             let reference = binding.session_ref()?;
             // While a moved head's first history intake runs, the operations core makes
             // right after adopting it answer from what is stored: waiting for the host's
@@ -2402,20 +2504,20 @@ impl Runner {
                 if binding.harness() == crate::pi_head::HARNESS
                     && self.hosts.contains_key(crate::pi_head::HARNESS)
                 {
-                    return text(describe_pi_with(self.turn_system_cleared()));
+                    return text(self.describe_restart_survival(binding, describe_pi_with(self.turn_system_cleared())));
                 }
                 // A Claude Code session's caller is told what Claude Code sessions get,
                 // whatever other harness this module also hosts.
                 if binding.harness() == crate::claude_code::HARNESS
                     && self.hosts.contains_key(crate::claude_code::HARNESS)
                 {
-                    return text(describe_claude_code());
+                    return text(self.describe_restart_survival(binding, describe_claude_code()));
                 }
                 // The module serving OpenCode 2 sessions describes what they get.
                 if self.hosts.contains_key(crate::opencode2::HARNESS) {
-                    return text(self.describe_cache_policy(describe_opencode2_with(
+                    return text(self.describe_restart_survival(binding, self.describe_cache_policy(describe_opencode2_with(
                         self.turn_system_cleared(),
-                    )));
+                    ))));
                 }
                 // Advertised limits must be enforced by every registered host.
                 let limits = self
@@ -2428,7 +2530,7 @@ impl Runner {
                         max_steps: a.max_steps && b.max_steps,
                     })
                     .unwrap_or_default();
-                text(describe_with(limits))
+                text(self.describe_restart_survival(binding, describe_with(limits)))
             }
             ops::SESSION_BASELINE => text(self.baseline(binding, &params).await?),
             ops::SESSION_USER_COMMAND => text(self.user_command(binding, &params, deadline).await?),

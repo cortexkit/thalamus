@@ -514,6 +514,37 @@ pub trait Host: Send + Sync {
         request: DeliveryRequest,
     ) -> Result<Receipt, DeliverError>;
     async fn interrupt(&self, key: &str, session: &SessionId) -> Result<(), InterruptError>;
+    /// The process a held session belongs to, from its holder's existing record.
+    /// Reading this fact must not contact, adopt or start a host.
+    fn held_identity(
+        &self,
+        _content: Option<&super::store::harness_content::ContentLocator>,
+    ) -> Option<thalamus_harness::process_identity::ProcessIdentity> {
+        None
+    }
+    /// A cached unresolved holder state; never performs host I/O on the admission path.
+    fn held_unknown(&self, _key: &str) -> bool {
+        false
+    }
+    /// Whether this host path can promise restart survival. Test or legacy RPC
+    /// registrations may share the held-host API without an OS holder attachment.
+    fn restart_survives(
+        &self,
+        content: Option<&super::store::harness_content::ContentLocator>,
+    ) -> bool {
+        self.holder_managed(content)
+    }
+    /// Interrupt through an already-attached transport for exactly `expected`.
+    /// The default refuses rather than falling back to a path that could launch a host.
+    async fn interrupt_held(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _op_id: &str,
+        _expected: &thalamus_harness::process_identity::ProcessIdentity,
+    ) -> Result<(), InterruptError> {
+        Err(InterruptError::TransportUnavailable)
+    }
     /// One native message, without reading the session's message list.
     async fn message(
         &self,

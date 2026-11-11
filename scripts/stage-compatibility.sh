@@ -8,6 +8,18 @@ stage_boundary() {
     | python3 -c 'import json,sys; print(json.load(sys.stdin)["metadata"]["restart-survival"]["slice-2-first-rev"])'
 }
 
+stage_refuse_test_hooks() {
+  python3 - "$1" <<'PY'
+import pathlib, sys
+image = pathlib.Path(sys.argv[1]).read_bytes()
+for marker, name in [(b"restart-survival-handoff-barrier/v1", "send handoff barrier"),
+                     (b"restart-survival-host-audit/v1", "holder host-call recorder"),
+                     (b"restart-survival-grant-witness/v1", "instance grant witness")]:
+    if marker in image:
+        raise SystemExit("refusing: the staged executable contains the test-only " + name)
+PY
+}
+
 stage_crosses_slice_two() {
   local repo=$1 running=$2 incoming=$3 boundary=$4 old=0 new=0
   git -C "$repo" cat-file -e "$running^{commit}" || return 2

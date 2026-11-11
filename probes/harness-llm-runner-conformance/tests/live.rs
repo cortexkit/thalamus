@@ -72,7 +72,7 @@ async fn real_runner_conformance() {
             );
         }
     };
-    let arguments = serde_json::json!({"probe":"live-adapter-preflight"});
+    let arguments = serde_json::json!({"marker":"live-adapter-preflight"});
     subject
         .install_script(
             "preflight",
@@ -91,10 +91,19 @@ async fn real_runner_conformance() {
         )
         .await
         .unwrap();
-    let route = subject
+    let route = match subject
         .session_route(&smoke, "preflight", &subject.owner_stamp())
         .await
-        .unwrap();
+    {
+        Ok(route) => route,
+        Err(error) => {
+            let kept = root.keep();
+            panic!(
+                "preflight route failed: {error:?}; private daemon evidence: {}",
+                kept.display()
+            );
+        }
+    };
     let mut params = subject.send_fields("preflight", true);
     params.insert(
         "prompt".into(),

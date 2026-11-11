@@ -2,6 +2,16 @@
 set -euo pipefail
 umask 077
 
+# Workers run named published case bodies; the repository owner runs the full kit
+# after merging their changes. Positional binary paths belong only to that full run.
+if [[ -n ${KIT_CASES:-} ]]; then
+    if [[ $# != 0 ]]; then
+        echo "Filtered mode uses KIT_CASES and accepts no positional arguments" >&2
+        exit 2
+    fi
+    exec bash "$(dirname "$0")/filtered-kit.sh"
+fi
+
 # KIT_HOST=claude-code runs the kit's sessions on Claude Code; HOST_BINARY is then Claude
 # Code 2.1.318 (probes/claude-code-linux/fetch.sh) instead of OpenCode 2.2.3.
 if [[ $# -lt 2 || $# -gt 3 || $(uname -s) != Linux ]]; then

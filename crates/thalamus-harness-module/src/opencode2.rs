@@ -2378,6 +2378,28 @@ impl Host for Opencode2Host {
         true
     }
 
+    fn held_identity(
+        &self,
+        _content: Option<&crate::runner::store::harness_content::ContentLocator>,
+    ) -> Option<thalamus_harness::process_identity::ProcessIdentity> {
+        let attached = self.server.try_lock().ok().and_then(|server| {
+            server
+                .as_ref()
+                .and_then(|server| server.held.record.host.as_ref())
+                .map(|host| host.identity.clone())
+        });
+        attached.or_else(|| {
+            crate::holder::record::read_record(&self.record_path())
+                .ok()
+                .flatten()
+                .and_then(|record| record.host.map(|host| host.identity))
+        })
+    }
+
+    fn held_unknown(&self, _key: &str) -> bool {
+        self.unknown.lock().unwrap().is_some()
+    }
+
     /// Every session runs on the shared server, which its holder keeps.
     fn holder_managed(
         &self,
@@ -2932,6 +2954,50 @@ impl Host for Opencode2Host {
             .map_err(|_| InterruptError::TransportUnavailable)?;
         client
             .interrupt(&session.0)
+            .await
+            .map(|_| ())
+            .map_err(|_| InterruptError::TransportUnavailable)
+    }
+
+    async fn interrupt_held(
+        &self,
+        key: &str,
+        session: &SessionId,
+        op_id: &str,
+        expected: &thalamus_harness::process_identity::ProcessIdentity,
+    ) -> Result<(), InterruptError> {
+        self.session(key)
+            .filter(|attached| attached == session)
+            .ok_or(InterruptError::SessionGone)?;
+        let client = {
+            let server = self.server.lock().await;
+            let current = server
+                .as_ref()
+                .ok_or(InterruptError::TransportUnavailable)?;
+            if current.held.ended().is_some()
+                || current
+                    .held
+                    .record
+                    .host
+                    .as_ref()
+                    .is_none_or(|host| &host.identity != expected)
+            {
+                return Err(InterruptError::TransportUnavailable);
+            }
+            current.held.client.clone()
+        };
+        if thalamus_harness::process_identity::read_identity(expected.pid)
+            .ok()
+            .flatten()
+            .as_ref()
+            != Some(expected)
+        {
+            return Err(InterruptError::TransportUnavailable);
+        }
+        // Do not use client(): it may acquire a replacement. This grant and client
+        // belong only to the old, identity-checked holder attachment.
+        client
+            .interrupt_keyed(&session.0, op_id)
             .await
             .map(|_| ())
             .map_err(|_| InterruptError::TransportUnavailable)

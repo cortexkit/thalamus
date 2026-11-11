@@ -152,28 +152,103 @@ pub fn import_call(
     Ok(())
 }
 
-/// A client for the shared server and the kit session's OpenCode 2 id.
-fn host(root: &Path, name: &str) -> Result<(Client, String), HarnessError> {
-    let attach: Value = serde_json::from_slice(
-        &std::fs::read(root.join("data/cortexkit/thalamus-harness/opencode2-attach.json"))
-            .map_err(|e| error(format!("the server's attach file: {e}")))?,
-    )
-    .map_err(error)?;
-    let endpoint = thalamus_harness_opencode::http::ServerEndpoint {
-        base_url: attach["url"]
-            .as_str()
-            .ok_or_else(|| error("the attach file names no url"))?
-            .to_owned(),
-        password: attach["password"]
-            .as_str()
-            .ok_or_else(|| error("the attach file names no password"))?
-            .to_owned(),
+/// A separate reader of the held server. Fixture mutations authenticate at the
+/// current generation without sending hello or displacing the running module.
+struct HostClient {
+    client: Client,
+    root: std::path::PathBuf,
+    _grant: thalamus_harness_module::holder::client::ReadGrantConnection,
+}
+
+impl std::ops::Deref for HostClient {
+    type Target = Client;
+    fn deref(&self) -> &Client {
+        &self.client
+    }
+}
+
+impl HostClient {
+    async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Option<Value>, HarnessError> {
+        if method == "GET" || method == "HEAD" {
+            return self.client.request(method, path, body).await.map_err(error);
+        }
+        use thalamus_harness_module::{
+            holder::record::read_record, process_identity::read_identity,
+        };
+        let record = read_record(
+            &self
+                .root
+                .join("data/cortexkit/thalamus-harness/holders/opencode2.json"),
+        )
+        .map_err(error)?
+        .ok_or_else(|| error("the native fixture has no held server"))?;
+        let witness: Value = serde_json::from_slice(
+            &std::fs::read(self.root.join("instance-grant"))
+                .map_err(|_| error("the private native-write grant is unavailable"))?,
+        )
+        .map_err(|_| error("the private native-write grant is not ready"))?;
+        if witness["generation"].as_u64() != Some(record.highest_generation)
+            || witness["holder"] != serde_json::to_value(&record.holder.identity).map_err(error)?
+            || read_identity(record.holder.identity.pid)
+                .map_err(error)?
+                .as_ref()
+                != Some(&record.holder.identity)
+        {
+            return Err(error(
+                "the private native-write grant belongs to a retired instance",
+            ));
+        }
+        let field = |name| {
+            witness[name]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| error("the private native-write grant is incomplete"))
+        };
+        let client = Client::through_holder(thalamus_harness_opencode::http::HolderEndpoint {
+            base_url: field("endpoint")?,
+            token: field("token")?,
+            generation: Some(record.highest_generation),
+        })
+        .map_err(error)?;
+        client.request(method, path, body).await.map_err(error)
+    }
+}
+
+/// A grant kept for this client and the kit session's independent native id.
+async fn host(root: &Path, name: &str) -> Result<(HostClient, String), HarnessError> {
+    use thalamus_harness_module::holder::{
+        client::{read_grant, Credentials},
+        record::read_record,
     };
+    let folder = root.join("data/cortexkit/thalamus-harness/holders");
+    let record = read_record(&folder.join("opencode2.json"))
+        .map_err(error)?
+        .ok_or_else(|| error("the shared server has no holder record"))?;
+    let credentials = Credentials::of(&folder, &record).map_err(error)?;
+    let (grant, connection) = read_grant(&credentials).await.map_err(error)?;
+    let client = Client::through_holder(thalamus_harness_opencode::http::HolderEndpoint {
+        base_url: grant.endpoint,
+        token: grant.token,
+        generation: None,
+    })
+    .map_err(error)?;
     let native = session(root, name)?["host"]["native_id"]
         .as_str()
         .ok_or_else(|| error("the session has no OpenCode 2 session yet"))?
         .to_owned();
-    Ok((Client::new(endpoint).map_err(error)?, native))
+    Ok((
+        HostClient {
+            client,
+            root: root.into(),
+            _grant: connection,
+        },
+        native,
+    ))
 }
 
 /// Every message the server holds for `native`, oldest first.
@@ -207,7 +282,7 @@ pub async fn notices_stored_output(
     name: &str,
     arguments: &Value,
 ) -> Result<(String, u32, String, String), HarnessError> {
-    let (client, native) = host(root, name)?;
+    let (client, native) = host(root, name).await?;
     for message in messages(&client, &native).await? {
         let Some(items) = message["content"].as_array() else {
             continue;
@@ -257,7 +332,7 @@ pub async fn runner_commands(
     name: &str,
     frozen: &[cortexkit_role_llm_runner::user_commands::FrozenUserCommand],
 ) -> Result<Vec<String>, HarnessError> {
-    let (client, _) = host(root, name)?;
+    let (client, _) = host(root, name).await?;
     let directory = root.join("project");
     let path = format!(
         "/api/command?location[directory]={}",
@@ -360,7 +435,7 @@ fn native_command_observation_reports_only_runner_registered_names() {
 /// does: stage the revert, then commit it. OpenCode stages from the user message that
 /// starts `mid`'s turn, so the commit removes from that boundary.
 pub async fn revert(root: &Path, name: &str, mid: &str) -> Result<(), HarnessError> {
-    let (client, native) = host(root, name)?;
+    let (client, native) = host(root, name).await?;
     let before = messages(&client, &native).await?;
     let requested = before
         .iter()
@@ -537,8 +612,122 @@ async fn observe_revert_with_budget<R: RunnerRoute + ?Sized>(
 /// Every message OpenCode 2 stores for kit session `name`, oldest first, read from the
 /// shared server.
 pub async fn stored_messages(root: &Path, name: &str) -> Result<Vec<Value>, HarnessError> {
-    let (client, native) = host(root, name)?;
+    let (client, native) = host(root, name).await?;
     messages(&client, &native).await
+}
+
+pub async fn active(root: &Path, name: &str) -> Result<bool, HarnessError> {
+    let (client, native) = host(root, name).await?;
+    client.active(&native).await.map_err(error)
+}
+
+pub fn pending_stops(root: &Path, name: &str) -> Result<usize, HarnessError> {
+    let reference = session_reference(name)?;
+    let connection = Connection::open_with_flags(
+        root.join("data/cortexkit/thalamus-harness/store.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(error)?;
+    connection
+        .query_row(
+            "SELECT COUNT(*) FROM harness_runner_deferred_interrupts WHERE session_ref=?1",
+            [reference],
+            |row| row.get(0),
+        )
+        .map_err(error)
+}
+
+pub fn tool_call_record(root: &Path, name: &str, key: &str) -> Result<Value, HarnessError> {
+    let reference = session_reference(name)?;
+    let connection = Connection::open_with_flags(
+        root.join("data/cortexkit/thalamus-harness/store.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(error)?;
+    connection
+        .query_row(
+            "SELECT incarnation,provider_key,state,dispatches,changed_at FROM harness_runner_tool_call WHERE session_ref=?1 AND call_key=?2",
+            [&reference, key],
+            |row| {
+                Ok(json!({
+                    "incarnation":row.get::<_, String>(0)?,
+                    "provider_key":row.get::<_, String>(1)?,
+                    "state":row.get::<_, String>(2)?,
+                    "dispatches":row.get::<_, u64>(3)?,
+                    "changed_at":row.get::<_, u64>(4)?,
+                }))
+            },
+        )
+        .map_err(error)
+}
+
+pub fn recovery_snapshot(root: &Path, name: &str) -> Result<Value, HarnessError> {
+    let reference = session_reference(name)?;
+    let connection = Connection::open_with_flags(
+        root.join("data/cortexkit/thalamus-harness/store.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(error)?;
+    let rows = |table: &str| -> Result<Vec<String>, HarnessError> {
+        connection
+            .prepare(&format!(
+                "SELECT record FROM {table} WHERE session_ref=?1 ORDER BY record"
+            ))
+            .map_err(error)?
+            .query_map([&reference], |row| row.get(0))
+            .map_err(error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(error)
+    };
+    let events: usize = connection
+        .query_row(
+            "SELECT COUNT(*) FROM harness_runner_event WHERE session_ref=?1",
+            [&reference],
+            |row| row.get(0),
+        )
+        .map_err(error)?;
+    Ok(
+        json!({"session":rows("harness_runner_session")?,"sends":rows("harness_runner_send")?,"runs":rows("harness_runner_run")?,"events":events}),
+    )
+}
+
+pub fn record_native_message_schema(root: &Path, name: &str) -> Result<(), HarnessError> {
+    if std::env::var("KIT_NATIVE_SCHEMA").ok().as_deref() != Some("1") {
+        return Ok(());
+    }
+    let native = session(root, name)?["host"]["native_id"]
+        .as_str()
+        .ok_or_else(|| error("no native session for schema evidence"))?
+        .to_owned();
+    let connection = Connection::open_with_flags(
+        root.join("data/cortexkit/thalamus-harness/opencode2-server/data/opencode/opencode.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(error)?;
+    let schema = connection.prepare("SELECT name,sql FROM sqlite_master WHERE name IN ('session_message','session_part') ORDER BY name").map_err(error)?
+        .query_map([],|row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?))).map_err(error)?
+        .collect::<Result<Vec<_>,_>>().map_err(error)?;
+    let rows = connection
+        .prepare(
+            "SELECT id,type,data FROM session_message WHERE session_id=?1 ORDER BY seq LIMIT 2",
+        )
+        .map_err(error)?
+        .query_map([native], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(error)?;
+    std::fs::write(
+        root.join("native-message-schema.log"),
+        serde_json::to_vec_pretty(&json!({"schema":schema,"synthetic_messages":rows}))
+            .map_err(error)?,
+    )
+    .map_err(error)
 }
 
 /// The module store's reference for kit session `name`.
@@ -621,7 +810,7 @@ pub async fn provider_notices(root: &Path, name: &str) -> Result<Vec<Value>, Har
         return Ok(Vec::new());
     }
     // A session the host doesn't hold yet has no stored messages to read.
-    let stored = match host(root, name) {
+    let stored = match host(root, name).await {
         Ok((client, native)) => messages(&client, &native).await?,
         Err(_) => Vec::new(),
     };
@@ -650,7 +839,7 @@ pub async fn provider_notices(root: &Path, name: &str) -> Result<Vec<Value>, Har
 /// The person types `prompt` into the session on the shared server, as their attached
 /// app would; OpenCode starts the turn itself. Returns once OpenCode holds the message.
 pub async fn person_turn(root: &Path, name: &str, prompt: &str) -> Result<(), HarnessError> {
-    let (client, native) = host(root, name)?;
+    let (client, native) = host(root, name).await?;
     client
         .request(
             "POST",
@@ -674,6 +863,31 @@ pub async fn person_turn(root: &Path, name: &str, prompt: &str) -> Result<(), Ha
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+}
+
+/// The independent SQL event rows after the public cursor, before wire projection.
+pub fn stored_controls(
+    root: &Path,
+    name: &str,
+    cursor: &Value,
+) -> Result<Vec<Value>, HarnessError> {
+    let reference = session_reference(name)?;
+    let wal = cursor["wal_seq"]
+        .as_u64()
+        .ok_or_else(|| error("saved cursor has no wal_seq"))?;
+    let sub = cursor["sub_index"]
+        .as_u64()
+        .ok_or_else(|| error("saved cursor has no sub_index"))?;
+    let connection = Connection::open_with_flags(
+        root.join("data/cortexkit/thalamus-harness/store.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(error)?;
+    let rows:Vec<String> = connection.prepare("SELECT event FROM harness_runner_event WHERE session_ref=?1 AND (wal_seq>?2 OR (wal_seq=?2 AND sub_index>?3)) ORDER BY wal_seq,sub_index").map_err(error)?
+        .query_map(rusqlite::params![reference,wal,sub],|row|row.get(0)).map_err(error)?.collect::<Result<Vec<_>,_>>().map_err(error)?;
+    rows.iter()
+        .map(|row| serde_json::from_str(row).map_err(error))
+        .collect()
 }
 
 #[cfg(test)]

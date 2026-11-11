@@ -180,6 +180,9 @@ impl Runner {
         {
             return Ok(input.clone());
         }
+        if super::recovery_reads::local_only() {
+            return Ok(HeadInput::new("unknown"));
+        }
         match self
             .host_for(session)?
             .model_input(&session.key, &host.id, model)

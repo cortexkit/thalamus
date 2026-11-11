@@ -128,11 +128,16 @@ fn conflict_of(method: &str, path: &str) -> Option<String> {
 }
 
 fn op_id() -> String {
+    if let Ok(key) = KEYED_OPERATION.try_with(Clone::clone) {
+        return key;
+    }
     use rand::RngCore;
     let mut bytes = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+
+tokio::task_local! { static KEYED_OPERATION: String; }
 
 impl Http {
     pub(crate) fn new(endpoint: ServerEndpoint) -> Result<Self, ClientError> {
@@ -214,6 +219,21 @@ impl Http {
         budget: Duration,
     ) -> Result<Option<Value>, ClientError> {
         self.json_mode(method, path, body, budget, JSON_BYTES).await
+    }
+
+    /// Retry a durable host mutation under its original holder operation key. The
+    /// task-local scope never changes another request sharing this HTTP client.
+    pub(crate) async fn json_keyed(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        budget: Duration,
+        key: &str,
+    ) -> Result<Option<Value>, ClientError> {
+        KEYED_OPERATION
+            .scope(key.to_owned(), self.json(method, path, body, budget))
+            .await
     }
     /// [`Self::json`] for a reply of up to `cap` bytes; a larger one is refused as
     /// [`ClientError::TooLarge`], so the caller can ask for less.
@@ -358,4 +378,75 @@ pub(crate) fn segment(text: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod keyed_interrupt_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn a_durable_interrupt_reuses_its_wire_key_without_leaking_it_to_normal_calls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut keys = Vec::new();
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let header_end = loop {
+                    let mut chunk = [0; 512];
+                    let read = socket.read(&mut chunk).await.unwrap();
+                    assert_ne!(read, 0);
+                    bytes.extend_from_slice(&chunk[..read]);
+                    assert!(bytes.len() < 8192);
+                    if let Some(at) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                        break at + 4;
+                    }
+                };
+                let header = String::from_utf8(bytes[..header_end].to_vec())
+                    .unwrap()
+                    .to_lowercase();
+                let key = header
+                    .lines()
+                    .find_map(|line| line.strip_prefix(&format!("{}: ", holder_headers::OP)))
+                    .unwrap()
+                    .to_owned();
+                keys.push(key);
+                let length: usize = header
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                if bytes.len() < header_end + length {
+                    let mut remaining = vec![0; header_end + length - bytes.len()];
+                    socket.read_exact(&mut remaining).await.unwrap();
+                }
+                let body = br#"{"interrupted":true}"#;
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len());
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.write_all(body).await.unwrap();
+            }
+            keys
+        });
+        let client = crate::v2::Client::through_holder(HolderEndpoint {
+            base_url: format!("http://{address}"),
+            token: "fixture".into(),
+            generation: Some(1),
+        })
+        .unwrap();
+        assert!(client
+            .interrupt_keyed("native", "durable-stop")
+            .await
+            .unwrap());
+        assert!(client
+            .interrupt_keyed("native", "durable-stop")
+            .await
+            .unwrap());
+        assert!(client.interrupt("native").await.unwrap());
+        let keys = server.await.unwrap();
+        assert_eq!(&keys[..2], &["durable-stop", "durable-stop"]);
+        assert_ne!(keys[2], "durable-stop");
+    }
 }

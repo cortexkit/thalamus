@@ -46,11 +46,26 @@ impl ContentLocator {
 
 /// Reads one session's messages from its harness's store.
 pub(crate) trait HarnessContent: Send + Sync {
+    /// Whether a body miss would contact the running host rather than read a local
+    /// immutable/cache or read-only file source.
+    fn requires_live_host(&self) -> bool {
+        false
+    }
     /// Each named message as the harness stores it, before the strip list, keyed by
     /// message id. A message the store doesn't hold is absent from the answer. It blocks
     /// the calling thread until the harness answers; a caller that can wait without
     /// holding its thread uses [`Self::messages_later`].
     fn messages(&self, mids: &[&str]) -> Result<HashMap<String, Value>, String>;
+
+    /// Local-only recovery hydration. A reader that needs a host must explicitly
+    /// implement an offline source; its ordinary HTTP/RPC path is never a fallback.
+    fn recovery_messages(&self, mids: &[&str]) -> Result<HashMap<String, Value>, String> {
+        if self.requires_live_host() {
+            Err("the host is recovering and the body is not cached".into())
+        } else {
+            self.messages(mids)
+        }
+    }
     /// Facts that bare message bodies omit, read from the harness's own rows.
     fn entry_facts(
         &self,
@@ -700,6 +715,34 @@ async fn read_messages(
 }
 
 impl HarnessContent for Opencode2 {
+    fn recovery_messages(&self, mids: &[&str]) -> Result<HashMap<String, Value>, String> {
+        let database = crate::opencode2::stored_media::database(&self.server);
+        let reader = crate::host_db::open_readonly(&database).map_err(|error| error.to_string())?;
+        reader.read(|connection| {
+            use rusqlite::OptionalExtension;
+            let mut found = HashMap::new();
+            for mid in mids {
+                let row:Option<(String,String,bool)> = connection.query_row(
+                    "SELECT m.type,m.data,EXISTS(SELECT 1 FROM session_part p WHERE p.session_id=m.session_id AND p.message_id=m.id) FROM session_message m WHERE m.session_id=?1 AND m.id=?2",
+                    rusqlite::params![self.session,mid],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
+                let Some((kind,data,has_parts)) = row else { continue };
+                // Only self-contained rows can be decoded without the server's part
+                // hydration. Refuse the entire read rather than return a truncated
+                // assistant reply or omit a tool result, image or attachment.
+                if has_parts { return Err(std::io::Error::other("the recovering message requires native part hydration").into()); }
+                let mut message:Value = serde_json::from_str(&data)?;
+                if !message.is_object() || message.get("id").is_some() || message.get("type").is_some() {
+                    return Err(std::io::Error::other("the recovering message has an unsupported native shape").into());
+                }
+                message["id"] = serde_json::json!(mid); message["type"] = serde_json::json!(kind);
+                found.insert((*mid).to_owned(),message);
+            }
+            Ok(found)
+        }).map_err(|error|error.to_string())
+    }
+    fn requires_live_host(&self) -> bool {
+        true
+    }
     fn profile(&self) -> &'static str {
         crate::compaction::OPENCODE2_SERIALIZER_PROFILE
     }
@@ -903,6 +946,33 @@ impl PiJournal {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recovering_opencode2_reads_self_contained_rows_without_http_or_database_writes() {
+        use super::{HarnessContent, Opencode2};
+        let directory = tempfile::tempdir().unwrap();
+        let database = crate::opencode2::stored_media::database(directory.path().to_str().unwrap());
+        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection.execute_batch("CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,data TEXT); CREATE TABLE session_part(message_id TEXT,session_id TEXT,ordinal INTEGER,data TEXT); INSERT INTO session_message VALUES('user','native','user','{\"text\":\"kept offline\",\"time\":{\"created\":17}}'); INSERT INTO session_message VALUES('tool','native','assistant','{\"content\":[]}'); INSERT INTO session_part VALUES('tool','native',0,'{\"type\":\"tool\"}');").unwrap();
+        drop(connection);
+        let before = std::fs::read(&database).unwrap();
+        let reader = Opencode2 {
+            session: "native".into(),
+            server: directory.path().to_str().unwrap().into(),
+        };
+        let found = reader.recovery_messages(&["user"]).unwrap();
+        assert_eq!(
+            found["user"],
+            serde_json::json!({"id":"user","type":"user","text":"kept offline","time":{"created":17}})
+        );
+        assert!(
+            reader.recovery_messages(&["user", "tool"]).is_err(),
+            "a page requiring native part hydration must refuse, not omit parts"
+        );
+        assert_eq!(std::fs::read(&database).unwrap(), before);
+        assert!(!database.with_extension("db-wal").exists());
+        assert!(!database.with_extension("db-shm").exists());
+    }
     use super::*;
 
     /// A read of many messages from the OpenCode 2 server reuses a few connections

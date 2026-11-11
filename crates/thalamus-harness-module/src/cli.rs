@@ -202,6 +202,10 @@ pub fn chain_versions() -> Vec<(&'static str, u32)> {
             crate::runner::store::request_answers::VERSION,
         ),
         (
+            crate::runner::store::deferred_interrupts::NAMESPACE,
+            crate::runner::store::deferred_interrupts::VERSION,
+        ),
+        (
             crate::runner::store::restore_calls::NAMESPACE,
             crate::runner::store::restore_calls::VERSION,
         ),
@@ -417,7 +421,55 @@ mod tests {
         }
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&migration_chains()).unwrap(),
-            serde_json::json!({"harness_delivery_handed":1,"harness_delivery_message":1,"harness_events":1,"harness_late_results":1,"harness_ledger":5,"harness_runner":8,"harness_runner_cleanup":1,"harness_shim":1,"high_water":1,"runner_agent_streams":1,"runner_call_identity":1,"runner_compaction_progress":1,"runner_compaction_session":1,"runner_display_rules":1,"runner_entry_indexes":1,"runner_event_lineage":1,"runner_forks":1,"runner_history_floor":1,"runner_history_rewrite":1,"runner_media":1,"runner_media_backfill":1,"runner_model_digest":1,"runner_output_ref_index":1,"runner_output_refs":1,"runner_part_numbers":1,"runner_payer_queue":1,"runner_provider_notice_keys":1,"runner_reply_view":1,"runner_request_answers":1,"runner_restore_calls":1,"runner_retention":1,"runner_routing_outbox":1,"runner_session_parts":1,"runner_session_usage":1,"runner_signed_floor":1,"runner_stop_all":1,"runner_tool_calls":1,"runner_uploads":1,"runner_user_commands":1,"runner_window":3,"runner_yielded_calls":1})
+            serde_json::Value::Object(
+                [
+                    ("harness_delivery_handed", 1_u32),
+                    ("harness_delivery_message", 1_u32),
+                    ("harness_events", 1_u32),
+                    ("harness_late_results", 1_u32),
+                    ("harness_ledger", 5_u32),
+                    ("harness_runner", 8_u32),
+                    ("harness_runner_cleanup", 1_u32),
+                    ("harness_shim", 1_u32),
+                    ("high_water", 1_u32),
+                    ("runner_agent_streams", 1_u32),
+                    ("runner_call_identity", 1_u32),
+                    ("runner_compaction_progress", 1_u32),
+                    ("runner_compaction_session", 1_u32),
+                    ("runner_deferred_interrupts", 1_u32),
+                    ("runner_display_rules", 1_u32),
+                    ("runner_entry_indexes", 1_u32),
+                    ("runner_event_lineage", 1_u32),
+                    ("runner_forks", 1_u32),
+                    ("runner_history_floor", 1_u32),
+                    ("runner_history_rewrite", 1_u32),
+                    ("runner_media", 1_u32),
+                    ("runner_media_backfill", 1_u32),
+                    ("runner_model_digest", 1_u32),
+                    ("runner_output_ref_index", 1_u32),
+                    ("runner_output_refs", 1_u32),
+                    ("runner_part_numbers", 1_u32),
+                    ("runner_payer_queue", 1_u32),
+                    ("runner_provider_notice_keys", 1_u32),
+                    ("runner_reply_view", 1_u32),
+                    ("runner_request_answers", 1_u32),
+                    ("runner_restore_calls", 1_u32),
+                    ("runner_retention", 1_u32),
+                    ("runner_routing_outbox", 1_u32),
+                    ("runner_session_parts", 1_u32),
+                    ("runner_session_usage", 1_u32),
+                    ("runner_signed_floor", 1_u32),
+                    ("runner_stop_all", 1_u32),
+                    ("runner_tool_calls", 1_u32),
+                    ("runner_uploads", 1_u32),
+                    ("runner_user_commands", 1_u32),
+                    ("runner_window", 3_u32),
+                    ("runner_yielded_calls", 1_u32),
+                ]
+                .into_iter()
+                .map(|(name, version)| (name.to_owned(), serde_json::Value::from(version)))
+                .collect()
+            )
         );
         assert_eq!(
             provenance(None).wire_crate_version.as_deref(),

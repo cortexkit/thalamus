@@ -521,7 +521,11 @@ pub(crate) fn host_id(name: &str) -> String {
 pub fn recovering(data: &Path, host: &PiHeadHost) {
     for found in held_records(&crate::holder::holders_dir(data)) {
         if let Some(pi) = &found.pi {
-            host.recovering_pi(&pi.launch_token_hash, pi.session_file.clone());
+            host.recovering_pi_identity(
+                &pi.launch_token_hash,
+                pi.session_file.clone(),
+                found.host.as_ref().map(|host| host.identity.clone()),
+            );
         }
     }
 }
@@ -726,6 +730,7 @@ fn held_rpc(
         stdout,
         stdin,
     );
+    rpc.bind_holder(attached.clone());
     let reread = Arc::downgrade(&rpc);
     tokio::spawn(async move {
         while let Some(event) = events.recv().await {
@@ -1233,10 +1238,16 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
             }
             unknown(&settings, &name, None);
         }
-        let mut attach =
-            settings
+        let mut attach = settings.host.host_pi_hashed_identity(
+            &hash,
+            record.session_file.clone(),
+            rpc.clone(),
+            attached
+                .record
                 .host
-                .host_pi_hashed(&hash, record.session_file.clone(), rpc.clone());
+                .as_ref()
+                .map(|host| host.identity.clone()),
+        );
         // The attach deadline applies only to a Pi this instance launched: an adopted one
         // attached long ago, and its extension attaches again when it next asks.
         let end = watch_run(

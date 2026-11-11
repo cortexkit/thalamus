@@ -69,8 +69,9 @@ pub struct HostEntry {
     pub kind: String,
 }
 
-/// The plugin the host loads: its folder, that folder's digest, and every plugin protocol
-/// version a plugin generation of this host has spoken.
+/// The plugin the host loads: its folder, content digest and protocol requirements.
+/// Launch seeds the inventory from the endpoint's version constant; requests without
+/// a version field cannot be used to infer which protocol the plugin requires.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginEntry {
     #[serde(default)]

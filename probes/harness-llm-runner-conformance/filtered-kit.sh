@@ -51,7 +51,7 @@ for path in root.rglob('*'):
             for line in stream:
                 if ('native cut declined' in line or 'THALAMUS_CUT_WAIT' in line
                     or 'native cut marker write failed' in line
-                    or any(term in line for term in ('panicked', 'overflowed its stack', 'fatal runtime', 'ERROR', 'module_id=thalamus-harness'))):
+                    or any(term in line for term in ('panicked', 'overflowed its stack', 'fatal runtime', 'ERROR', 'module_id=thalamus-harness', 'pending Stop', 'session recovery will retry', 'adopted the OpenCode'))):
                     selected.append(f'{path.relative_to(root)}: {line.rstrip()}')
                 if 'SESSION_LOCK_HOLD' in line:
                     fields = dict(re.findall(r'\b(held_from|held_line|hold_us)=([^\s]+)', line))
@@ -62,6 +62,18 @@ for path in root.rglob('*'):
         selected.append(f'cut trace unavailable for {path.relative_to(root)}: {error}')
 text = '\n'.join(selected).replace(str(root), '<scratch>') + '\n'
 (evidence / 'cut-trace.log').write_text(text)
+observations = []
+for path in sorted(root.rglob('*')):
+    if path.name in ('restart-observation.log', 'native-message-schema.log', 'restart-failure.log') and path.is_file() and not path.is_symlink():
+        observations.append(str(path.relative_to(root)) + '\n' + path.read_text())
+(evidence / 'restart-observations.log').write_text('\n'.join(observations))
+preflight = []
+for path in sorted(root.rglob('*')):
+    if 'smoke' in path.parts and path.is_file() and not path.is_symlink() and (path.suffix == '.log' or 'stderr' in path.name):
+        with path.open('rb') as source:
+            content = source.read(256 * 1024)
+        preflight.append(str(path.relative_to(root)) + '\n' + content.decode(errors='replace'))
+(evidence / 'preflight-logs.log').write_text('\n'.join(preflight))
 # KIT_KEEP_LOGS=1 keeps every log file the case scratch held (the harness module's
 # included), since the scratch is removed below, and each Claude Code session folder's
 # launch prompt and session files (`.txt`, `.jsonl`), which record what Claude Code was
@@ -96,11 +108,9 @@ with open(sys.argv[1], 'rb') as source:
 PY
 )"
 source_repository="${KIT_SUBCONSCIOUS_SOURCE:-/Users/sampleuser/Work/Projects/CortexKit/subconscious}"
-mkdir -p "$work/sub"
-git -C "$source_repository" archive "$pin" | tar -x -C "$work/sub"
-git -C "$work/sub" init --quiet
-git -C "$source_repository" rev-parse --path-format=absolute --git-path objects > "$work/sub/.git/objects/info/alternates"
-git -C "$work/sub" update-ref --no-deref HEAD "$pin"
+git -C "$source_repository" archive "$pin" | gzip > "$work/sub.tar.gz"
+git -C "$source_repository" cat-file commit "$pin" > "$work/sub.commit"
+bash "$root/scripts/extract-pinned-tree.sh" "$work/sub.tar.gz" "$work/sub.commit" "$work/sub" "$pin"
 export THALAMUS_SUBCONSCIOUS_ROOT="$work/sub"
 # KIT_HOST=claude-code runs the kit's sessions on Claude Code instead of OpenCode 2.
 case "${KIT_HOST:-opencode2}" in

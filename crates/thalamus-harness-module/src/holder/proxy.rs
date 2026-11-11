@@ -204,6 +204,8 @@ impl Proxy {
     /// Issue the token for the instance now attached at `generation`. The displaced
     /// generation's token is retired, and its reads still in flight are cancelled.
     pub(super) fn grant(&self, generation: u64) -> ProxyGrant {
+        #[cfg(all(feature = "test-support", debug_assertions))]
+        super::grant_witness::revoke();
         let token = super::secret::random_hex(32);
         let mut grants = self.grants();
         if let Some(previous) = grants.current.replace((generation, token.clone())) {
@@ -220,10 +222,13 @@ impl Proxy {
             }
             !displaced && !read.is_finished()
         });
-        ProxyGrant {
+        let grant = ProxyGrant {
             endpoint: self.endpoint.clone(),
             token,
-        }
+        };
+        #[cfg(all(feature = "test-support", debug_assertions))]
+        super::grant_witness::publish(generation, &grant);
+        grant
     }
 
     /// A read-only grant and its id, for [`Self::revoke_reader`].
@@ -311,6 +316,13 @@ impl Proxy {
         }
         grants.reads.retain(|(_, read)| !read.is_finished());
         grants.reads.push((caller, read));
+    }
+}
+
+#[cfg(all(feature = "test-support", debug_assertions))]
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        super::grant_witness::revoke();
     }
 }
 
@@ -450,6 +462,10 @@ pub(super) async fn handle(
     let method = parts.method.as_str().to_owned();
     let headers = passed_on(&parts.headers);
     if parts.method == hyper::Method::GET || parts.method == hyper::Method::HEAD {
+        #[cfg(all(feature = "test-support", debug_assertions))]
+        if let Caller::Instance(generation) = caller {
+            super::request_recorder::record(generation, &method, &path);
+        }
         return Ok(read(&control, &proxy, caller, &method, &path, &headers, body).await);
     }
     let Caller::Instance(generation) = caller else {
@@ -508,7 +524,15 @@ pub(super) async fn handle(
             .await;
             Ok(from_record(holder.settled(&op_id).await))
         }
-        Ok(true) => Ok(mutate(holder, control, op_id, method, path, headers, body).await),
+        Ok(true) => Ok(mutate(
+            holder,
+            control,
+            op_id,
+            (generation, method, path),
+            headers,
+            body,
+        )
+        .await),
     }
 }
 
@@ -594,16 +618,18 @@ async fn mutate(
     holder: Arc<Holder>,
     control: HostControl,
     op_id: String,
-    method: String,
-    path: String,
+    mutation: (u64, String, String),
     headers: Vec<(header::HeaderName, header::HeaderValue)>,
     body: Incoming,
 ) -> Response<ProxyBody> {
+    let (_generation, method, path) = mutation;
     let (head_sender, head) = tokio::sync::oneshot::channel();
     let (frames, received) = tokio::sync::mpsc::channel(16);
     let budget = thalamus_harness_opencode::http::Mutation::for_request(&method, &path).budget();
     tokio::spawn(async move {
         holder.set_op(&op_id, OpState::Pending, None);
+        #[cfg(all(feature = "test-support", debug_assertions))]
+        super::request_recorder::record(_generation, &method, &path);
         let sent = tokio::time::timeout(budget, control.open(&method, &path, &headers, body))
             .await
             .unwrap_or_else(|_| Err(CallError::Lost("no answer in time".into())));

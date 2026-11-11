@@ -315,8 +315,7 @@ impl BodyRead {
             if !entry.raw.is_empty() {
                 continue;
             }
-            match self
-                .cached
+            match (self.cached || super::super::recovery_reads::local_only())
                 .then(|| self.cache.get(&self.key(entry)))
                 .flatten()
             {
@@ -395,10 +394,12 @@ pub(crate) fn fill_bodies(
     }
     let mids: Vec<&str> = wanted.iter().map(|&i| entries[i].mid.as_str()).collect();
     read.counted();
-    let mut found = read
-        .reader
-        .messages(&mids)
-        .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
+    let mut found = (if super::super::recovery_reads::local_only() {
+        read.reader.recovery_messages(&mids)
+    } else {
+        read.reader.messages(&mids)
+    })
+    .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
     read.served(&mut entries, wanted, &mut found)?;
     Ok(entries)
 }
@@ -424,9 +425,7 @@ pub(crate) async fn fill_bodies_later(
     }
     let mids: Vec<String> = wanted.iter().map(|&i| entries[i].mid.clone()).collect();
     read.counted();
-    let mut found = read
-        .reader
-        .messages_later(mids)
+    let mut found = messages_later(&read, mids)
         .await
         .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
     read.served(&mut entries, wanted, &mut found)?;
@@ -449,8 +448,7 @@ pub(crate) async fn fill_each_later(
     } else {
         let mids: Vec<String> = wanted.iter().map(|&i| entries[i].mid.clone()).collect();
         read.counted();
-        read.reader
-            .messages_later(mids)
+        messages_later(&read, mids)
             .await
             .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?
     };
@@ -459,10 +457,14 @@ pub(crate) async fn fill_each_later(
         match read.served(&mut entries, vec![index], &mut found) {
             Ok(()) => {}
             Err(rusqlite::Error::ToSqlConversionFailure(error))
-                if matches!(
-                    error.downcast_ref::<EntryError>(),
-                    Some(EntryError::ContentMissing { .. } | EntryError::ServedBytesChanged { .. })
-                ) =>
+                if !super::super::recovery_reads::local_only()
+                    && matches!(
+                        error.downcast_ref::<EntryError>(),
+                        Some(
+                            EntryError::ContentMissing { .. }
+                                | EntryError::ServedBytesChanged { .. }
+                        )
+                    ) =>
             {
                 gone.insert(index);
             }
@@ -474,6 +476,97 @@ pub(crate) async fn fill_each_later(
         .enumerate()
         .map(|(index, entry)| (!gone.contains(&index)).then_some(entry))
         .collect())
+}
+
+async fn messages_later(
+    read: &BodyRead,
+    mids: Vec<String>,
+) -> Result<std::collections::HashMap<String, serde_json::Value>, String> {
+    if super::super::recovery_reads::local_only() {
+        let reader = read.reader.clone();
+        tokio::task::spawn_blocking(move || {
+            reader.recovery_messages(&mids.iter().map(String::as_str).collect::<Vec<_>>())
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    } else {
+        read.reader.messages_later(mids).await
+    }
+}
+
+#[cfg(test)]
+mod recovery_body_tests {
+    use super::super::harness_content::{BodyCache, HarnessContent};
+    use super::*;
+    use serde_json::Value;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    struct UnavailableHttp;
+    impl HarnessContent for UnavailableHttp {
+        fn profile(&self) -> &'static str {
+            "opencode2"
+        }
+        fn requires_live_host(&self) -> bool {
+            true
+        }
+        fn messages(&self, _: &[&str]) -> Result<HashMap<String, Value>, String> {
+            panic!("an Unknown held host received a body request");
+        }
+    }
+
+    fn entry(mid: &str) -> Entry {
+        Entry {
+            ordinal: 1,
+            mid: mid.into(),
+            raw: String::new(),
+            written_at: 1,
+            role: "user".into(),
+            parent_mid: None,
+            origin: "host".into(),
+            host_semantic_digest: "native".into(),
+            entry_digest: "served".into(),
+            run_id: None,
+            delivered_as: None,
+            anchor_mid: None,
+            tag_rendered: false,
+        }
+    }
+
+    fn reader() -> BodyRead {
+        BodyRead {
+            session_ref: "owner/session".into(),
+            reader: Arc::new(UnavailableHttp),
+            cleans: false,
+            cache: Arc::new(BodyCache::default()),
+            cached: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_body_reads_use_the_cache_and_never_an_unknown_hosts_http_api() {
+        let read = reader();
+        let body = r#"{"id":"cached","role":"user","parts":[{"type":"text","text":"kept"}]}"#;
+        read.cache.put(read.key(&entry("cached")), body);
+        crate::runner::recovery_reads::LOCAL_BODIES
+            .scope((), async {
+                let cached = fill_bodies_later(vec![entry("cached")], Some(read.clone()))
+                    .await
+                    .unwrap();
+                assert_eq!(cached[0].raw, body);
+                assert!(
+                    fill_bodies_later(vec![entry("cached"), entry("missing")], Some(read.clone()))
+                        .await
+                        .is_err(),
+                    "a mixed cached/missing page must refuse as a whole"
+                );
+                assert!(fill_each_later(vec![entry("missing")], Some(read.clone()))
+                    .await
+                    .is_err());
+                assert!(fill_bodies(vec![entry("missing")], Some(read)).is_err());
+            })
+            .await;
+    }
 }
 
 impl Tx<'_> {

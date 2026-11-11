@@ -178,6 +178,25 @@ impl Client {
             .ok_or(ClientError::InvalidResponse)
     }
 
+    /// Settle one durable interrupt through a holder without sending it twice after
+    /// a lost reply. The key must be reused for every retry of that same Stop only.
+    pub async fn interrupt_keyed(&self, session: &str, key: &str) -> Result<bool, ClientError> {
+        let reply = self
+            .http
+            .json_keyed(
+                "POST",
+                &format!("/api/session/{}/interrupt", segment(session)),
+                Some(json!({})),
+                BUDGET,
+                key,
+            )
+            .await?
+            .ok_or(ClientError::Gone)?;
+        reply["interrupted"]
+            .as_bool()
+            .ok_or(ClientError::InvalidResponse)
+    }
+
     /// Whether the session is executing now: the server lists only active sessions.
     pub async fn active(&self, session: &str) -> Result<bool, ClientError> {
         let reply = self

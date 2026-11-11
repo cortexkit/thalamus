@@ -92,6 +92,7 @@ pub(crate) struct StandInHost {
     /// module restart, and its runs and deliveries settle from its own evidence. Off by
     /// default.
     pub held: std::sync::atomic::AtomicBool,
+    pub keyed_interrupts: Mutex<BTreeSet<String>>,
     /// The sessions, by native id, whose history the host can't list
     /// (`Host::history_ids`), as a held host its holder can't reach.
     pub history_unreadable: Mutex<BTreeSet<String>>,
@@ -139,6 +140,7 @@ impl StandInHost {
             next: Mutex::new(0),
             compaction: std::sync::atomic::AtomicBool::new(false),
             held: std::sync::atomic::AtomicBool::new(false),
+            keyed_interrupts: Mutex::new(BTreeSet::new()),
             history_unreadable: Mutex::default(),
             pause_next_history: Mutex::default(),
             history_ids_listed: std::sync::atomic::AtomicUsize::new(0),
@@ -264,6 +266,37 @@ fn finished(row: &Value) -> bool {
 
 #[async_trait::async_trait]
 impl host::Host for StandInHost {
+    fn held_identity(
+        &self,
+        _content: Option<&crate::runner::store::harness_content::ContentLocator>,
+    ) -> Option<thalamus_harness::process_identity::ProcessIdentity> {
+        self.held.load(Ordering::SeqCst).then(|| {
+            thalamus_harness::process_identity::read_identity(std::process::id())
+                .unwrap()
+                .unwrap()
+        })
+    }
+
+    async fn interrupt_held(
+        &self,
+        key: &str,
+        session: &SessionId,
+        op_id: &str,
+        expected: &thalamus_harness::process_identity::ProcessIdentity,
+    ) -> Result<(), InterruptError> {
+        if thalamus_harness::process_identity::read_identity(expected.pid)
+            .ok()
+            .flatten()
+            .as_ref()
+            != Some(expected)
+        {
+            return Err(InterruptError::TransportUnavailable);
+        }
+        if !self.keyed_interrupts.lock().unwrap().insert(op_id.into()) {
+            return Ok(());
+        }
+        self.interrupt(key, session).await
+    }
     fn holder_managed(
         &self,
         _content: Option<&crate::runner::store::harness_content::ContentLocator>,

@@ -118,6 +118,24 @@ class Staging(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "0ce988bb31ef3ccad54050f7175d9000ccec4c98")
 
+    def test_staging_refuses_an_executable_with_the_test_only_handoff_barrier(self):
+        image = self.root / "image"
+        image.write_bytes(b"production image")
+        command = f"stage_refuse_test_hooks {shlex.quote(str(image))}"
+        self.assertEqual(self.shell(command).returncode, 0)
+        image.write_bytes(b"production image restart-survival-handoff-barrier/v1")
+        refused = self.shell(command)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("test-only send handoff barrier", refused.stderr)
+        image.write_bytes(b"production image restart-survival-host-audit/v1")
+        refused = self.shell(command)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("test-only holder host-call recorder", refused.stderr)
+        image.write_bytes(b"production image restart-survival-grant-witness/v1")
+        refused = self.shell(command)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("test-only instance grant witness", refused.stderr)
+
 
 class ArchivedTree(unittest.TestCase):
     def test_archive_recreates_the_pin_including_tracked_ignored_lockfiles(self):

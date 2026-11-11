@@ -39,6 +39,15 @@ pub const VARIABLE: &str = "THALAMUS_TEST_HOLDER_OVERRIDE";
 #[serde(deny_unknown_fields)]
 #[cfg_attr(not(any(debug_assertions, feature = "test-support")), allow(dead_code))]
 pub struct Override {
+    #[cfg(all(feature = "test-support", debug_assertions))]
+    #[serde(default)]
+    pub host_request_recorder: Option<PathBuf>,
+    #[cfg(all(feature = "test-support", debug_assertions))]
+    #[serde(default)]
+    pub instance_grant_witness: Option<PathBuf>,
+    #[cfg(all(feature = "test-support", debug_assertions))]
+    #[serde(default)]
+    pub evidence_arming: Option<String>,
     #[serde(default)]
     pub pause_at: Option<String>,
     #[serde(default)]
@@ -75,6 +84,12 @@ pub fn get() -> &'static Override {
 #[cfg(not(any(debug_assertions, feature = "test-support")))]
 pub fn get() -> &'static Override {
     static NONE: Override = Override {
+        #[cfg(all(feature = "test-support", debug_assertions))]
+        host_request_recorder: None,
+        #[cfg(all(feature = "test-support", debug_assertions))]
+        instance_grant_witness: None,
+        #[cfg(all(feature = "test-support", debug_assertions))]
+        evidence_arming: None,
         pause_at: None,
         marker_dir: None,
         orphan_ms: None,
@@ -87,6 +102,21 @@ pub fn get() -> &'static Override {
         serves_plugin_protocols: None,
     };
     &NONE
+}
+
+#[cfg(all(test, not(all(feature = "test-support", debug_assertions))))]
+#[test]
+fn evidence_fields_are_not_accepted_without_debug_test_support() {
+    for field in [
+        "host_request_recorder",
+        "instance_grant_witness",
+        "evidence_arming",
+    ] {
+        assert!(
+            serde_json::from_str::<Override>(&format!(r#"{{"{field}":"fixture"}}"#)).is_err(),
+            "{field} was accepted without debug test-support"
+        );
+    }
 }
 
 /// Stop at `point` when the override names it: write its marker, then wait until the test

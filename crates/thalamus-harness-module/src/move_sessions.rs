@@ -226,6 +226,12 @@ pub(crate) const TABLES: &[(&str, Treatment)] = {
         ("harness_runner_offered_tools", SessionRef),
         ("harness_runner_stop_all", SessionRef),
         ("harness_runner_request_answers", SessionRef),
+        // This Stop still names a live process in the source module's containment.
+        // Moving its terminal run must not strand the outstanding native interrupt.
+        (
+            "harness_runner_deferred_interrupts",
+            Refused("a pending native Stop must settle before the session can move"),
+        ),
         ("harness_runner_restore_calls", SessionRef),
         ("harness_runner_payer_report", SessionRef),
         ("harness_runner_payer_awaiting", SessionRef),

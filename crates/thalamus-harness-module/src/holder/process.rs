@@ -202,6 +202,10 @@ fn run_inner() -> io::Result<i32> {
         return Err(io::Error::other("the record names another holder"));
     }
     let writer = RecordWriter::new(path, first);
+    #[cfg(all(feature = "test-support", debug_assertions))]
+    super::request_recorder::arm(spec.dir.parent().unwrap_or(&spec.dir));
+    #[cfg(all(feature = "test-support", debug_assertions))]
+    super::grant_witness::arm(spec.dir.parent().unwrap_or(&spec.dir));
     // The plugin's listener and token, stable for the host's life: the host's plugin reads
     // them from its environment once, and every later module instance is reached through
     // them.
@@ -412,6 +416,8 @@ fn launch_host(
     })?;
     overrides::pause("holder:after_keeper_record");
     let host = capture(watch.fork_host()?)?;
+    #[cfg(all(feature = "test-support", debug_assertions))]
+    let started = host.clone();
     overrides::pause("holder:after_host_capture");
     writer.update(|record| {
         record.host = Some(HostEntry {
@@ -420,6 +426,8 @@ fn launch_host(
         })
     })?;
     overrides::pause("holder:after_host_record");
+    #[cfg(all(feature = "test-support", debug_assertions))]
+    super::request_recorder::lifecycle("HOST_START", 0, Some(&started));
     watch.start()?;
     if spec.rpc {
         let (Some(input), Some(output)) = (input, output) else {
@@ -566,6 +574,8 @@ impl Holder {
     /// and the keeper's ladder follows only if it is still running [`super::rpc::STDIN_GRACE`]
     /// later.
     fn stop_host(self: &Arc<Self>, reason: ExitReason) {
+        #[cfg(all(feature = "test-support", debug_assertions))]
+        super::grant_witness::revoke();
         {
             let mut state = self.state();
             if state.stopping.is_some() || state.ended {
@@ -987,6 +997,8 @@ impl Holder {
     /// The host has ended for `reason`: record it, then deliver the notice to the attached
     /// instance, or keep it for the next one.
     fn host_ended(&self, reason: ExitReason, status: Option<i32>) {
+        #[cfg(all(feature = "test-support", debug_assertions))]
+        super::grant_witness::revoke();
         let notice = ExitNotice { reason, status };
         if let Err(error) = self.writer.update(|record| {
             record.stopped = true;
@@ -1505,6 +1517,17 @@ fn stop(holder: &Arc<Holder>, id: Option<u64>, reason: &str, generation: u64) ->
         return refused(code, message);
     }
     eprintln!("holder_stop: reason={reason} generation={generation}");
+    #[cfg(all(feature = "test-support", debug_assertions))]
+    super::request_recorder::lifecycle(
+        "CONTROL_STOP",
+        generation,
+        holder
+            .writer
+            .snapshot()
+            .host
+            .as_ref()
+            .map(|host| &host.identity),
+    );
     holder.stop_host(ExitReason::Stopped);
     FromHolder::Reply {
         id: id.unwrap_or(0),

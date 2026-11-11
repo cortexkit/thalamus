@@ -122,6 +122,48 @@ fn step_in_flight(tx: &store::Tx<'_>) -> rusqlite::Result<Option<(u64, u64)>> {
     Ok(newest)
 }
 
+/// Snapshot only previously announced, unstored messages at instance start. Their
+/// display deltas may have been lost, so resuming an older stored cursor emits a
+/// conservative display_gap instead of replaying those deltas. Completed or idle
+/// sessions, stored messages and cursors begun in this instance never earn a gap.
+pub(super) fn restart_display_gaps(
+    store: &store::Store,
+) -> Result<BTreeMap<String, Cursor>, Error> {
+    let mut gaps = BTreeMap::new();
+    for reference in store.session_refs()? {
+        let unstored = store.snapshot(&reference, |tx| {
+            if !tx
+                .live_runs::<RunRecord>()?
+                .iter()
+                .any(|run| run.state == "active")
+            {
+                return Ok(false);
+            }
+            let (_, state) = tx.transport()?;
+            for (mid, control) in state["canonical_controls"]
+                .as_object()
+                .into_iter()
+                .flatten()
+            {
+                if control["started"] == true
+                    && control["finished"] != true
+                    && !control["held"].is_object()
+                    && tx.message_assignment(mid)?.is_none()
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })?;
+        if unstored {
+            if let Some(cursor) = store.last_cursor(&reference)? {
+                gaps.insert(reference, cursor);
+            }
+        }
+    }
+    Ok(gaps)
+}
+
 /// One open subscription, its durable position, and its change signal.
 #[derive(Debug)]
 pub struct Subscription {
@@ -135,6 +177,7 @@ pub struct Subscription {
     display: tokio::sync::broadcast::Receiver<Value>,
     attach: Vec<Value>,
     replay_through: Option<Cursor>,
+    restart_gap: bool,
     seq: u64,
     limits: Option<Limits>,
     lineage: String,
@@ -226,6 +269,7 @@ impl Runner {
             None
         };
         let last = self.store.last_cursor(&session_ref)?;
+        let requested_after = matches!(&from, SubscribeFrom::After(_));
         let after = match (from, resume) {
             (SubscribeFrom::Start, _) => before_first,
             // A live attach made while a step is in flight first replays that step's
@@ -278,6 +322,12 @@ impl Runner {
             attach.push(json!({"type":"display_reset"}));
         }
         let attach_order = state.order;
+        let restart_gap = requested_after
+            && after.as_ref().is_some_and(|after| {
+                self.restart_display_gaps
+                    .get(&session_ref)
+                    .is_some_and(|boundary| after <= boundary)
+            });
         Ok(Subscription {
             session_ref,
             after,
@@ -286,6 +336,7 @@ impl Runner {
             display,
             attach,
             replay_through: last,
+            restart_gap,
             seq: 0,
             limits,
             lineage,
@@ -584,6 +635,12 @@ impl Runner {
             .collect();
         let mut displays: Vec<(u64, Value)> = Vec::new();
         if replay_done && !subscription.invalidated {
+            if std::mem::take(&mut subscription.restart_gap) {
+                displays.push((
+                    0,
+                    json!({"kind":"display","event":{"type":"display_gap","dropped":1}}),
+                ));
+            }
             subscription.replay_through = None;
             let active = self
                 .live_events

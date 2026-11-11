@@ -43,6 +43,351 @@ fn held_fixture() -> Fixture {
 }
 
 #[tokio::test]
+async fn a_recorded_send_replays_byte_for_byte_during_recovery_without_store_or_host_writes() {
+    let f = held_fixture();
+    let params = send("accepted before restart", "replay-while-unknown");
+    f.call(&owner(), "session.send", params.clone())
+        .await
+        .unwrap();
+    f.observe(&owner().session_ref().unwrap()).await;
+    let wire = json!({"method":"session.send","params":params}).to_string();
+    let expected = f.runner.dispatch(&owner(), wire.as_bytes()).await.unwrap();
+    let files =
+        || ["store.db", "store.db-wal"].map(|path| std::fs::read(f._dir.path().join(path)).ok());
+    let before = files();
+    let host_reads = || {
+        (
+            f.host
+                .observations
+                .load(std::sync::atomic::Ordering::SeqCst),
+            f.host.point_reads.load(std::sync::atomic::Ordering::SeqCst),
+            f.host
+                .history_ids_listed
+                .load(std::sync::atomic::Ordering::SeqCst),
+        )
+    };
+    let reads = host_reads();
+    f.runner.expect_recovery();
+    assert_eq!(
+        f.runner.dispatch(&owner(), wire.as_bytes()).await.unwrap(),
+        expected
+    );
+    let changed = f
+        .call(
+            &owner(),
+            "session.send",
+            send("different fields", "replay-while-unknown"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(changed.code, "send_id_reuse");
+    let new = f
+        .call(&owner(), "session.send", send("not accepted", "a-new-key"))
+        .await
+        .unwrap_err();
+    assert_eq!(new.code, "transient");
+    assert_eq!(new.detail.unwrap()["reason"], "recovering");
+    let stranger = super::super::stand_in::binding_as("a-stranger");
+    assert!(f.runner.dispatch(&stranger, wire.as_bytes()).await.is_err());
+    assert_eq!(host_reads(), reads, "stored replay performed host I/O");
+    assert_eq!(
+        files(),
+        before,
+        "stored replay or a definitive refusal changed SQLite bytes"
+    );
+}
+
+async fn display_gap_fixture(kind: &str, restart: bool) -> Vec<Value> {
+    let mut f = held_fixture();
+    f.call(&owner(), "session.send", send("live reply", "display-gap"))
+        .await
+        .unwrap();
+    let reference = owner().session_ref().unwrap();
+    f.observe(&reference).await;
+    if kind == "idle" {
+        f.host.answer(&f.host.only(), "finished");
+        f.observe(&reference).await;
+    }
+    let mid = if kind == "stored" {
+        f.host
+            .session(|session| session.rows[0]["id"].as_str().unwrap().to_owned())
+    } else {
+        "an-unstored-native-message".into()
+    };
+    f.runner.store.write(&reference,|tx| {
+        tx.put_transport(&json!({"canonical_controls":{&mid:{"started":true,"finished":kind == "finished"}}}))?;
+        tx.event(json!({"event":{"type":"message_started","mid":mid}})); Ok(())
+    }).unwrap();
+    let cursor =
+        serde_json::to_value(f.runner.store.last_cursor(&reference).unwrap().unwrap()).unwrap();
+    if restart {
+        f.restart();
+    }
+    let mut subscription = f
+        .runner
+        .subscribe(&owner(), &json!({"from":cursor}))
+        .await
+        .unwrap();
+    let frames = f.runner.poll_later(&mut subscription).await.unwrap();
+    assert!(
+        !f.runner
+            .poll_later(&mut subscription)
+            .await
+            .unwrap()
+            .iter()
+            .any(|frame| frame["event"]["type"] == "display_gap"),
+        "one subscription must not report the same loss twice"
+    );
+    let mut fresh = f
+        .runner
+        .subscribe(
+            &owner(),
+            &json!({"from":cortexkit_role_llm_runner::subscribe::SubscribeFrom::Start}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !f.runner
+            .poll_later(&mut fresh)
+            .await
+            .unwrap()
+            .iter()
+            .any(|frame| frame["event"]["type"] == "display_gap"),
+        "a fresh subscription did not resume lost deltas"
+    );
+    frames
+}
+
+#[tokio::test]
+async fn an_unstored_live_message_before_restart_marks_a_resumed_cursor_with_one_gap() {
+    let frames = display_gap_fixture("live", true).await;
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|frame| frame["event"]["type"] == "display_gap")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn idle_finished_stored_and_same_instance_messages_never_report_a_restart_gap() {
+    for kind in ["idle", "finished", "stored"] {
+        assert!(
+            !display_gap_fixture(kind, true)
+                .await
+                .iter()
+                .any(|frame| frame["event"]["type"] == "display_gap"),
+            "{kind}"
+        );
+    }
+    assert!(!display_gap_fixture("live", false)
+        .await
+        .iter()
+        .any(|frame| frame["event"]["type"] == "display_gap"));
+}
+
+async fn stopped_while_unknown() -> (Fixture, Value) {
+    let f = held_fixture();
+    let sent = f
+        .call(
+            &owner(),
+            "session.send",
+            send("an active native turn", "unknown-stop"),
+        )
+        .await
+        .unwrap();
+    let reference = owner().session_ref().unwrap();
+    f.observe(&reference).await;
+    f.runner.expect_recovery();
+    f.call(
+        &owner(),
+        "run.cancel",
+        json!({"run_id":sent["run_id"],"at":"now"}),
+    )
+    .await
+    .unwrap();
+    (f, sent)
+}
+
+#[tokio::test]
+async fn the_watcher_drains_a_stop_even_after_its_run_and_send_are_terminal() {
+    let (f, _) = stopped_while_unknown().await;
+    let reference = owner().session_ref().unwrap();
+    *f.runner.recovery.lock().unwrap() = Default::default();
+    f.runner.sweep().await;
+    assert!(f
+        .runner
+        .store
+        .read(&reference, |tx| tx.deferred_interrupts())
+        .unwrap()
+        .is_empty());
+    assert_eq!(f.host.session(|session| session.interrupts), 1);
+}
+
+#[tokio::test]
+async fn unknown_stop_is_durable_immediate_and_interrupts_only_its_session_after_recovery() {
+    let (mut f, sent) = stopped_while_unknown().await;
+    let reference = owner().session_ref().unwrap();
+    let stopped = f
+        .call(&owner(), "run.result", json!({"run_id":sent["run_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(stopped["state"], "interrupted");
+    assert_eq!(stopped["reason"], "host_unknown");
+    assert_eq!(f.host.session(|session| session.interrupts), 0);
+    assert!(f.host.session(|session| session.busy));
+    f.host.sessions.lock().unwrap().insert(
+        "zz-unrelated".into(),
+        super::super::stand_in::StandInSession {
+            busy: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        f.runner
+            .store
+            .read(&reference, |tx| tx.deferred_interrupts())
+            .unwrap()
+            .len(),
+        1
+    );
+    let refused = f
+        .call(&owner(), "session.send", send("must wait", "later"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.detail.unwrap()["reason"], "recovering");
+    f.restart();
+    let mut guard = Some(f.runner.lock(&reference).await);
+    f.runner
+        .drain_deferred_interrupts(&reference, &mut guard)
+        .await
+        .unwrap();
+    assert!(f
+        .runner
+        .store
+        .read(&reference, |tx| tx.deferred_interrupts())
+        .unwrap()
+        .is_empty());
+    assert_eq!(f.host.session(|session| session.interrupts), 1);
+    let sessions = f.host.sessions.lock().unwrap();
+    assert!(sessions["zz-unrelated"].busy);
+    assert_eq!(sessions["zz-unrelated"].interrupts, 0);
+}
+
+#[tokio::test]
+async fn a_pending_stop_invalidated_by_restore_or_lineage_never_interrupts_a_native_turn() {
+    for invalidation in ["restore", "lineage"] {
+        let (mut f, _) = stopped_while_unknown().await;
+        let reference = owner().session_ref().unwrap();
+        let mut intent = f
+            .runner
+            .store
+            .read(&reference, |tx| tx.deferred_interrupts())
+            .unwrap()
+            .remove(0);
+        if invalidation == "restore" {
+            intent.restore_epoch = Some("a different restore epoch".into());
+        } else {
+            intent.lineage.push_str("-discarded");
+        }
+        f.runner
+            .store
+            .write(&reference, |tx| {
+                tx.forget_deferred_interrupt(&intent.run_id)?;
+                tx.keep_deferred_interrupt(&intent)
+            })
+            .unwrap();
+        f.restart();
+        let mut guard = Some(f.runner.lock(&reference).await);
+        f.runner
+            .drain_deferred_interrupts(&reference, &mut guard)
+            .await
+            .unwrap();
+        assert!(f
+            .runner
+            .store
+            .read(&reference, |tx| tx.deferred_interrupts())
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            f.host.session(|session| session.interrupts),
+            0,
+            "{invalidation}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_pending_stop_for_a_proven_gone_process_never_interrupts_its_replacement() {
+    let (mut f, _) = stopped_while_unknown().await;
+    let reference = owner().session_ref().unwrap();
+    let mut intent = f
+        .runner
+        .store
+        .read(&reference, |tx| tx.deferred_interrupts())
+        .unwrap()
+        .remove(0);
+    intent.expected_host.start.push_str("-an-earlier-process");
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            tx.forget_deferred_interrupt(&intent.run_id)?;
+            tx.keep_deferred_interrupt(&intent)
+        })
+        .unwrap();
+    f.restart();
+    let mut guard = Some(f.runner.lock(&reference).await);
+    f.runner
+        .drain_deferred_interrupts(&reference, &mut guard)
+        .await
+        .unwrap();
+    assert!(f
+        .runner
+        .store
+        .read(&reference, |tx| tx.deferred_interrupts())
+        .unwrap()
+        .is_empty());
+    assert_eq!(f.host.session(|session| session.interrupts), 0);
+}
+
+#[tokio::test]
+async fn a_failed_unknown_stop_run_write_rolls_back_its_native_intent_too() {
+    let f = held_fixture();
+    let sent = f
+        .call(&owner(), "session.send", send("active", "atomic-stop"))
+        .await
+        .unwrap();
+    let reference = owner().session_ref().unwrap();
+    f.observe(&reference).await;
+    let connection = rusqlite::Connection::open(f._dir.path().join("store.db")).unwrap();
+    connection.execute_batch("CREATE TRIGGER refuse_stop_insert BEFORE INSERT ON harness_runner_run BEGIN SELECT RAISE(ABORT,'fixture rejects run write'); END; CREATE TRIGGER refuse_stop_update BEFORE UPDATE ON harness_runner_run BEGIN SELECT RAISE(ABORT,'fixture rejects run write'); END;").unwrap();
+    f.runner.expect_recovery();
+    assert!(f
+        .call(
+            &owner(),
+            "run.cancel",
+            json!({"run_id":sent["run_id"],"at":"now"})
+        )
+        .await
+        .is_err());
+    assert!(f
+        .runner
+        .store
+        .read(&reference, |tx| tx.deferred_interrupts())
+        .unwrap()
+        .is_empty());
+    let run: RunRecord = f
+        .runner
+        .store
+        .read(&reference, |tx| tx.run(sent["run_id"].as_str().unwrap()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.state, "active");
+    assert_eq!(f.host.session(|session| session.interrupts), 0);
+}
+
+#[tokio::test]
 async fn placement_health_counts_active_and_pending_runs_before_reporting_idle() {
     let f = held_fixture();
     let health = crate::health::Health::default();
@@ -50,6 +395,101 @@ async fn placement_health_counts_active_and_pending_runs_before_reporting_idle()
     assert_eq!(health.report().2["placement_live_runs"], 0);
     queued_behind_a_turn(&f).await;
     assert_eq!(health.report().2["placement_live_runs"], 2);
+}
+
+#[tokio::test]
+async fn restart_survival_is_declared_only_for_a_held_host_in_carried_containment() {
+    let f = held_fixture();
+    let binding = owner();
+    let describe = || {
+        f.runner
+            .dispatch(&binding, br#"{"method":"role.describe","params":{}}"#)
+    };
+    let declared = |reply: String| {
+        let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        let value = reply.get("result").unwrap_or(&reply);
+        let contract: cortexkit_role_llm_runner::describe::RoleDescribe =
+            serde_json::from_value(value.clone()).unwrap();
+        contract.declares(cortexkit_role_llm_runner::capabilities::RESTART_SURVIVAL)
+    };
+    assert!(!declared(describe().await.unwrap()));
+    f.runner.set_carry_containment(true);
+    assert!(declared(describe().await.unwrap()));
+    f.host
+        .held
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(!declared(describe().await.unwrap()));
+}
+
+#[tokio::test]
+async fn held_recovery_serves_stored_metadata_and_refuses_mutations_without_writes() {
+    let f = held_fixture();
+    queued_behind_a_turn(&f).await;
+    let reference = owner().session_ref().unwrap();
+    let head = f.call(&owner(), "session.head", json!({})).await.unwrap();
+    let receipt = f
+        .call(&owner(), "send.status", json!({"send_id":"first"}))
+        .await
+        .unwrap();
+    let snapshot = || {
+        serde_json::json!({
+            "session":f.runner.session(&reference).unwrap(),
+            "runs":f.runner.store.read(&reference,|tx| tx.runs::<RunRecord>()).unwrap(),
+        })
+    };
+    let before = snapshot();
+    f.runner.expect_recovery();
+    let stored = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        f.call(&owner(), "session.head", json!({})),
+    )
+    .await
+    .expect("a stored head waited for the unavailable host")
+    .unwrap();
+    assert_eq!(stored["host"], "unknown");
+    let typed: cortexkit_role_llm_runner::read::HeadMeta =
+        serde_json::from_value(stored.clone()).unwrap();
+    assert_eq!(
+        typed.host,
+        Some(cortexkit_role_llm_runner::read::HostState::Unknown)
+    );
+    assert_eq!(serde_json::to_value(typed).unwrap(), stored);
+    let empty = super::super::recovery_reads::LOCAL_BODIES
+        .scope((), async {
+            f.runner.unwritten_head("a-never-written-session")
+        })
+        .await;
+    assert_eq!(
+        empty.host,
+        Some(cortexkit_role_llm_runner::read::HostState::Unknown)
+    );
+    for field in ["history_version", "incarnation", "last_run_state"] {
+        assert_eq!(stored[field], head[field], "{field}");
+    }
+    assert_eq!(
+        f.call(&owner(), "send.status", json!({"send_id":"first"}))
+            .await
+            .unwrap(),
+        receipt
+    );
+    let tail = head["last_ordinal"].as_u64().unwrap_or(0) + 1;
+    let page = f
+        .call(&owner(), "session.read", json!({"from_ordinal":tail}))
+        .await
+        .unwrap();
+    assert_eq!(page["history_version"], head["history_version"]);
+    assert_eq!(page["messages"], json!([]));
+    let refused = f
+        .call(
+            &owner(),
+            "session.send",
+            send("never handed", "recovering-send"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, errors::TRANSIENT);
+    assert_eq!(refused.detail.unwrap()["reason"], "recovering");
+    assert_eq!(snapshot(), before);
 }
 
 /// The receipt of the owner's send that started run `run_id`.

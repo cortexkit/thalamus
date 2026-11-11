@@ -1,0 +1,67 @@
+//! Stored reads remain available while a host cannot be reached. The request-local
+//! body policy forbids fetching message bodies over HTTP while the host is Unknown,
+//! without changing the background recovery task's ability to contact that host.
+
+use super::*;
+
+tokio::task_local! { pub(super) static LOCAL_BODIES: (); }
+
+pub(super) fn local_only() -> bool {
+    LOCAL_BODIES.try_with(|()| ()).is_ok()
+}
+
+pub(super) fn recovering() -> Refusal {
+    Refusal::new(
+        errors::TRANSIENT,
+        "the held host is recovering",
+        Some(json!({"reason":"recovering"})),
+    )
+}
+
+pub(super) fn stored_read(method: &str) -> bool {
+    matches!(
+        method,
+        ops::SESSION_HEAD
+            | ops::SESSION_READ
+            | ops::SESSION_HISTORY
+            | ops::RUN_STATUS
+            | ops::RUN_RESULT
+            | ops::SESSION_SEND_STATUS
+            | ops::SEND_STATUS
+    )
+}
+
+impl Runner {
+    pub(super) async fn stored_during_recovery(
+        &self,
+        binding: &Binding,
+        method: &str,
+        params: &Value,
+    ) -> Result<String, Refusal> {
+        LOCAL_BODIES
+            .scope((), async {
+                let text = |value: Value| Ok(value.to_string());
+                let result = match method {
+                    ops::SESSION_SEND => text(self.send(binding, params.clone()).await?),
+                    ops::SESSION_HEAD => text(self.head(binding, params).await?),
+                    ops::SESSION_READ => self.read(binding, params).await,
+                    ops::SESSION_HISTORY => self.history(binding, params).await,
+                    ops::RUN_STATUS => text(self.run_status(binding, params).await?),
+                    ops::RUN_RESULT => text(self.run_result(binding, params).await?),
+                    ops::SESSION_SEND_STATUS | ops::SEND_STATUS => {
+                        text(self.send_status(binding, params).await?)
+                    }
+                    _ => return Err(Refusal::invalid("method")),
+                };
+                result
+            })
+            .await
+            .map_err(|refusal| {
+                if refusal.code == errors::TRANSIENT {
+                    recovering()
+                } else {
+                    refusal
+                }
+            })
+    }
+}

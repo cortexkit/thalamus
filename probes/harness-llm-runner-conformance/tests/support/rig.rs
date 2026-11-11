@@ -10,6 +10,10 @@ mod signed_tool;
 use cortexkit_role_harness::{
     Harness, HarnessError, KillPoint, KillReport, PointDeclaration, RouteStamp, ScopeStamp, Trigger,
 };
+#[path = "evidence.rs"]
+mod evidence;
+#[path = "restart.rs"]
+mod restart;
 use cortexkit_role_llm_runner_conformance::{
     Capability, LlmRunnerSubject, ModelRequestObservation, RunnerRoute as _, Script, ScriptedPart,
     ScriptedTurn, ToolResultLimitObservation, ToolResultObservation,
@@ -774,9 +778,23 @@ impl Subject {
         }
         start_fork_clock(root)?;
         let harness_config = root.join("harness.json");
-        json_file(&harness_config, &self.harness_config())?;
+        let mut configuration = self.harness_config();
+        configuration["carry_containment"] = json!(self.host_survives_restart());
+        json_file(&harness_config, &configuration)?;
         let owner_env = |id: &str| json!({"CONFORMANCE_IDENTITY":root.join(format!("{id}.json")),"CONFORMANCE_WORKDIR":root.join("project")});
         let mut harness_env = json!({"THALAMUS_HARNESS_CONFIG":harness_config,"THALAMUS_RUNNER_CRASH_DIR":root.join("crash"),"THALAMUS_TEST_FORK_CLOCK_FILE":root.join(FORK_CLOCK_FILE)});
+        if self.host == Host::OpenCode2 {
+            let (arming, witness, audit) = evidence::arm(root)?;
+            harness_env["THALAMUS_TEST_HOLDER_OVERRIDE"] = json!(json!({
+                "instance_grant_witness":witness,"host_request_recorder":audit,
+                "evidence_arming":arming,
+                "hello_wait_ms":300,"reask_ms":200,
+            })
+            .to_string());
+        }
+        if self.host_survives_restart() && root.join("handoff").is_dir() {
+            harness_env["THALAMUS_RESTART_HANDOFF_DIR"] = json!(root.join("handoff"));
+        }
         // Claude Code's gateway sends every model request to the loopback model, signed
         // with the module's fixed test account, in place of Anthropic and the daemon's
         // account store the module reads subscription logins from; only
@@ -806,7 +824,7 @@ impl Subject {
                 "conformance-sender-b":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-sender-b")},
                 "conformance-tools":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_WIRE_LOG":root.join("provider-wire.jsonl")}},
                 "conformance-compaction":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_VIEWS":root.join("provider-views"),"CONFORMANCE_IDENTITY":root.join(format!("{COMPACTION_PROVIDER}.json"))}},
-                "thalamus-harness":{"program":self.harness,"reserved":true,"args":[],"env":harness_env}
+                "thalamus-harness":{"program":self.harness,"reserved":true,"args":[],"carry_containment":self.host_survives_restart(),"env":harness_env}
             }}),
         )?;
         // A restart reuses the root: files the previous daemon and its scope owners
@@ -1005,6 +1023,22 @@ impl Harness for Subject {
 
 #[async_trait::async_trait]
 impl LlmRunnerSubject for Subject {
+    fn host_survives_restart(&self) -> bool {
+        self.host == Host::OpenCode2
+            && std::env::var("KIT_RESTART_SURVIVAL").is_ok_and(|value| value == "1")
+    }
+
+    async fn restart_survival_observation(
+        &self,
+        root: &Path,
+        point: cortexkit_role_llm_runner_conformance::RestartPoint,
+        mode: cortexkit_role_llm_runner_conformance::RestartMode,
+        marker: &str,
+    ) -> Result<cortexkit_role_llm_runner_conformance::RestartSurvivalObservation, HarnessError>
+    {
+        restart::observe(self, root, point, mode, marker).await
+    }
+
     async fn prepare_user_commands(
         &self,
         session: &str,
@@ -1109,6 +1143,11 @@ impl LlmRunnerSubject for Subject {
             Capability::MaxOutputTokens,
             Capability::NoTools,
         ]);
+        if self.host_survives_restart() {
+            declared.extend(advertised(&[
+                cortexkit_role_llm_runner::capabilities::RESTART_SURVIVAL,
+            ]));
+        }
         declared
     }
     async fn dispatched_schema_pin(

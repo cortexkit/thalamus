@@ -100,6 +100,7 @@ pub enum AttachState {
 
 /// A Pi the module started, known by the launch token it was given.
 struct HostedPi {
+    identity: Option<thalamus_harness::process_identity::ProcessIdentity>,
     /// The Pi's RPC pipe; none while the module hasn't adopted the Pi's holder yet (the
     /// module just started, or the holder doesn't answer), when an attach is answered
     /// `503 recovering`.
@@ -215,6 +216,10 @@ pub struct PiHeadHost {
     attached: Arc<Mutex<BTreeMap<String, Attached>>>,
     /// The Pis the module started, by launch token, until each is stopped or gone.
     hosted: Mutex<BTreeMap<String, HostedPi>>,
+    // A disconnected RPC pipe does not erase the process identity needed by an
+    // accepted Stop. Startup rebuilds these facts from the holder records.
+    held_identities: Mutex<BTreeMap<PathBuf, thalamus_harness::process_identity::ProcessIdentity>>,
+    held_keys: Mutex<BTreeMap<String, thalamus_harness::process_identity::ProcessIdentity>>,
     signals: Mutex<BTreeMap<String, tokio::sync::watch::Sender<u64>>>,
     liveness: std::sync::RwLock<Option<Arc<dyn open::Liveness>>>,
     /// Told the runner session reference whose Pi changed state, so the runner looks
@@ -318,6 +323,8 @@ impl PiHeadHost {
             ledger,
             attached: Arc::default(),
             hosted: Mutex::new(BTreeMap::new()),
+            held_identities: Mutex::new(BTreeMap::new()),
+            held_keys: Mutex::new(BTreeMap::new()),
             signals: Mutex::new(BTreeMap::new()),
             liveness: std::sync::RwLock::new(None),
             listener: std::sync::RwLock::new(None),
@@ -438,10 +445,27 @@ impl PiHeadHost {
         session_file: PathBuf,
         rpc: Arc<PiRpc>,
     ) -> tokio::sync::watch::Receiver<AttachState> {
+        self.host_pi_hashed_identity(hash, session_file, rpc, None)
+    }
+
+    pub(crate) fn host_pi_hashed_identity(
+        &self,
+        hash: &str,
+        session_file: PathBuf,
+        rpc: Arc<PiRpc>,
+        identity: Option<thalamus_harness::process_identity::ProcessIdentity>,
+    ) -> tokio::sync::watch::Receiver<AttachState> {
+        if let Some(identity) = &identity {
+            self.held_identities.lock().unwrap().insert(
+                std::fs::canonicalize(&session_file).unwrap_or_else(|_| session_file.clone()),
+                identity.clone(),
+            );
+        }
         let (attach, state) = tokio::sync::watch::channel(AttachState::Waiting);
         self.hosted.lock().unwrap().insert(
             hash.to_owned(),
             HostedPi {
+                identity,
                 rpc: Some(rpc),
                 session_file,
                 attach,
@@ -467,10 +491,26 @@ impl PiHeadHost {
     /// waits through, until [`Self::host_pi_hashed`] adopts it or [`Self::release_pi_hashed`]
     /// lets it go.
     pub fn recovering_pi(&self, hash: &str, session_file: PathBuf) {
+        self.recovering_pi_identity(hash, session_file, None);
+    }
+
+    pub(crate) fn recovering_pi_identity(
+        &self,
+        hash: &str,
+        session_file: PathBuf,
+        identity: Option<thalamus_harness::process_identity::ProcessIdentity>,
+    ) {
+        if let Some(identity) = &identity {
+            self.held_identities.lock().unwrap().insert(
+                std::fs::canonicalize(&session_file).unwrap_or_else(|_| session_file.clone()),
+                identity.clone(),
+            );
+        }
         let (attach, _) = tokio::sync::watch::channel(AttachState::Waiting);
         self.hosted.lock().unwrap().insert(
             hash.to_owned(),
             HostedPi {
+                identity,
                 rpc: None,
                 session_file,
                 attach,
@@ -662,11 +702,18 @@ impl PiHeadHost {
     ) -> Result<(), crate::Error> {
         let token = launch_hash(token);
         let token = token.as_str();
-        let (rpc, attach) = {
+        let (rpc, attach, identity) = {
             let hosted = self.hosted.lock().unwrap();
             let pi = hosted.get(token).ok_or("pi_head_not_hosted")?;
-            (pi.rpc.clone().ok_or(RECOVERING)?, pi.attach.clone())
+            (
+                pi.rpc.clone().ok_or(RECOVERING)?,
+                pi.attach.clone(),
+                pi.identity.clone(),
+            )
         };
+        if let Some(identity) = identity {
+            self.held_keys.lock().unwrap().insert(key.into(), identity);
+        }
         let (reference, abandoned) = {
             let mut attached = self.attached.lock().unwrap();
             let current = attached
@@ -1508,8 +1555,118 @@ impl PiHeadHost {
     }
 }
 
+impl PiHeadHost {
+    /// Clear this fixed pipe's queue, then abort its turn. Deliveries handed after
+    /// the clear are reconciled again after the abort, never charged to another Pi.
+    async fn interrupt_bound(
+        &self,
+        key: &str,
+        reference: String,
+        rpc: Arc<PiRpc>,
+    ) -> Result<(), InterruptError> {
+        let stops = self
+            .stops_of(key, &rpc)
+            .ok_or(InterruptError::TransportUnavailable)?;
+        let mut handled = stops.lock().await;
+        let before = match rpc.stop_turn(|| self.handed_now(key)).await {
+            Ok(before) => before,
+            Err(error) => {
+                tracing::warn!(target:"pi_head",session=%reference,%error,"Pi's turn could not be stopped");
+                return Err(InterruptError::TransportUnavailable);
+            }
+        };
+        self.record_cleared(key, &rpc, &before);
+        *handled = rpc.aborts();
+        self.clear_after_abort(key, &rpc, *handled).await;
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl Host for PiHeadHost {
+    fn held_identity(
+        &self,
+        content: Option<&crate::runner::store::harness_content::ContentLocator>,
+    ) -> Option<thalamus_harness::process_identity::ProcessIdentity> {
+        let Some(crate::runner::store::harness_content::ContentLocator::Pi { file, .. }) = content
+        else {
+            return None;
+        };
+        let file = std::fs::canonicalize(file).unwrap_or_else(|_| file.clone());
+        self.held_identities.lock().unwrap().get(&file).cloned()
+    }
+
+    fn held_unknown(&self, key: &str) -> bool {
+        if !self.held_keys.lock().unwrap().contains_key(key) {
+            return false;
+        }
+        self.attached
+            .lock()
+            .unwrap()
+            .get(key)
+            .is_some_and(|attached| {
+                attached
+                    .rpc
+                    .as_ref()
+                    .is_none_or(|(_, rpc)| rpc.busy().is_none())
+            })
+    }
+
+    fn restart_survives(
+        &self,
+        content: Option<&crate::runner::store::harness_content::ContentLocator>,
+    ) -> bool {
+        self.holder_managed(content) && self.held_identity(content).is_some()
+    }
+
+    async fn interrupt_held(
+        &self,
+        key: &str,
+        session: &SessionId,
+        op_id: &str,
+        expected: &thalamus_harness::process_identity::ProcessIdentity,
+    ) -> Result<(), InterruptError> {
+        let (token, rpc) = {
+            let attached = self.attached.lock().unwrap();
+            let current = attached
+                .get(key)
+                .filter(|current| &current.session == session)
+                .ok_or(InterruptError::SessionGone)?;
+            let (token, rpc) = current
+                .rpc
+                .as_ref()
+                .ok_or(InterruptError::TransportUnavailable)?;
+            (token.clone(), rpc.clone())
+        };
+        {
+            let hosted = self.hosted.lock().unwrap();
+            let pi = hosted
+                .get(&token)
+                .ok_or(InterruptError::TransportUnavailable)?;
+            if pi.identity.as_ref() != Some(expected)
+                || pi
+                    .rpc
+                    .as_ref()
+                    .is_none_or(|current| !Arc::ptr_eq(current, &rpc))
+            {
+                return Err(InterruptError::TransportUnavailable);
+            }
+        }
+        if thalamus_harness::process_identity::read_identity(expected.pid)
+            .ok()
+            .flatten()
+            .as_ref()
+            != Some(expected)
+        {
+            return Err(InterruptError::TransportUnavailable);
+        }
+        let before = self.handed_now(key);
+        rpc.stop_turn_keyed(op_id, &session.0)
+            .await
+            .map_err(|_| InterruptError::TransportUnavailable)?;
+        self.record_cleared(key, &rpc, &before);
+        Ok(())
+    }
     /// A session whose entries live in the session file of a Pi this module hosts, adopted
     /// or still recovering: that Pi runs under its holder. A Pi the person runs is not.
     fn holder_managed(
@@ -1731,37 +1888,17 @@ impl Host for PiHeadHost {
         self.hand(key, &reference, &request, receipt).await
     }
 
-    /// Stop Pi's turn over RPC: `clear_queue`, so Pi doesn't run what was queued once
-    /// the turn stops, then `abort`, whose answer comes once Pi is idle. Deliveries the
-    /// clear removed are recorded as not delivered.
-    ///
-    /// Only a delivery handed to Pi by the time Pi answered the clear can have been in
-    /// the queue it cleared, so those are noted then. The answer to `abort` can come well
-    /// after Pi settled, and a delivery handed to the idle Pi in between is one Pi runs:
-    /// it is left handed, so its run ends from what Pi stores. A steer handed after the
-    /// clear while the turn was still stopping waits in Pi's queue through the abort, so
-    /// the queue is looked at again once Pi settled ([`Self::clear_after_abort`]).
+    /// Stop the session on its current RPC pipe and clear only that pipe's queue.
     async fn interrupt(&self, key: &str, session: &SessionId) -> Result<(), InterruptError> {
         let (reference, rpc) = self
             .bound(key, session)
             .ok_or(InterruptError::SessionGone)?;
-        let rpc = rpc.ok_or(InterruptError::TransportUnavailable)?;
-        // The turn this aborts is dealt with here, not again by `after_abort`.
-        let stops = self
-            .stops_of(key, &rpc)
-            .ok_or(InterruptError::TransportUnavailable)?;
-        let mut handled = stops.lock().await;
-        let before = match rpc.stop_turn(|| self.handed_now(key)).await {
-            Ok(before) => before,
-            Err(error) => {
-                tracing::warn!(target: "pi_head", session = %reference, %error, "Pi's turn could not be stopped");
-                return Err(InterruptError::TransportUnavailable);
-            }
-        };
-        self.record_cleared(key, &rpc, &before);
-        *handled = rpc.aborts();
-        self.clear_after_abort(key, &rpc, *handled).await;
-        Ok(())
+        self.interrupt_bound(
+            key,
+            reference,
+            rpc.ok_or(InterruptError::TransportUnavailable)?,
+        )
+        .await
     }
 
     async fn refused_delivery(

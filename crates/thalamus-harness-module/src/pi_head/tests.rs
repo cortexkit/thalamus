@@ -49,6 +49,33 @@ async fn fixture() -> Fixture {
         pi,
     }
 }
+
+#[tokio::test]
+async fn restart_survival_requires_a_recorded_held_pi_identity_not_just_a_registered_rpc() {
+    let f = fixture().await;
+    let file = PathBuf::from(SESSION_FILE);
+    let content = crate::runner::store::harness_content::ContentLocator::Pi {
+        file: file.clone(),
+        session: f.session.0.clone(),
+    };
+    assert!(
+        !f.host.restart_survives(Some(&content)),
+        "a legacy RPC registration is not an OS holder"
+    );
+    let identity = thalamus_harness::process_identity::read_identity(std::process::id())
+        .unwrap()
+        .unwrap();
+    let hash = launch_hash(LAUNCH);
+    f.host
+        .host_pi_hashed_identity(&hash, file, f.pi.rpc.clone(), Some(identity.clone()));
+    assert!(f.host.restart_survives(Some(&content)));
+    f.host.release_pi_hashed(&hash);
+    assert_eq!(
+        f.host.held_identity(Some(&content)),
+        Some(identity),
+        "a lost pipe must not erase the pending Stop's identity fence"
+    );
+}
 fn request(session: &SessionId, id: &str) -> DeliveryRequest {
     DeliveryRequest {
         delivery_id: DeliveryId(id.into()),

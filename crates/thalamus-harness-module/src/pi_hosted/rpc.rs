@@ -116,6 +116,7 @@ type Listener = Arc<dyn Fn() + Send + Sync>;
 
 /// One Pi process's RPC pipe.
 pub struct PiRpc {
+    held: std::sync::OnceLock<Arc<crate::holder::attached::Attached>>,
     /// The head's name, for the log.
     name: String,
     /// What each command's id starts with. A held head's commands carry the generation of
@@ -154,6 +155,7 @@ impl PiRpc {
         stdin: impl AsyncWrite + Send + Unpin + 'static,
     ) -> Arc<Self> {
         let rpc = Arc::new(Self {
+            held: std::sync::OnceLock::new(),
             name: name.into(),
             ids: ids.into(),
             writer: tokio::sync::Mutex::new(Some(Box::new(stdin))),
@@ -813,3 +815,5 @@ pub(crate) async fn next_record(
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+mod deferred_stop;

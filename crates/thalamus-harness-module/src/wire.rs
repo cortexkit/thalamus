@@ -422,7 +422,7 @@ pub(crate) fn open_runner(
     health: &Arc<Health>,
     connection_file_path: &std::path::Path,
     nonce: Option<&subc_os::LaunchNonce>,
-    silent: &crate::holder::compat::SilentHolders,
+    compat: &crate::holder::compat::Compat,
 ) -> Result<OpenedRunner, Error> {
     // Session events and step hints share one renewable bus credential.
     let bus = Arc::new(crate::session_events::live::LiveBus::new(
@@ -443,7 +443,7 @@ pub(crate) fn open_runner(
         // start raises, so a later instance always displaces this one and never the reverse.
         host.set_generation(store.epoch());
         // A held server's record must pass what this build serves before it attaches.
-        host.set_compat(held_compat(root, silent));
+        host.set_compat(compat.clone());
         host.set_health(health.clone());
         host
     });
@@ -566,9 +566,8 @@ async fn start_pi(
     nonce: Option<&subc_os::LaunchNonce>,
     vault: Option<crate::vault_relay::HostVault>,
     generation: u64,
-    silent: &crate::holder::compat::SilentHolders,
+    compat: crate::holder::compat::Compat,
 ) -> Result<Pi, Error> {
-    let compat = held_compat(root, silent);
     let endpoint = crate::pi_head::open::Endpoint::new(
         runner.clone(),
         host.clone(),
@@ -625,6 +624,22 @@ fn held_compat(
     compat
 }
 
+async fn blocking_compat(
+    compute: impl FnOnce() -> crate::holder::compat::Compat + Send + 'static,
+) -> Result<crate::holder::compat::Compat, Error> {
+    Ok(tokio::task::spawn_blocking(compute).await?)
+}
+
+async fn prepare_compat(
+    root: &std::path::Path,
+    silent: &crate::holder::compat::SilentHolders,
+) -> Result<crate::holder::compat::Compat, Error> {
+    let root = root.to_owned();
+    let silent = silent.clone();
+    // Executable and plugin hashing must not block the task polling the control loop.
+    blocking_compat(move || held_compat(&root, &silent)).await
+}
+
 /// Run the start's compatibility preflight ([`crate::preflight`]) until it passes, then open
 /// the store. While it refuses, the instance stays up and serves nothing: health names the
 /// refusal, a runner request is refused transient, and the preflight runs again every
@@ -673,7 +688,11 @@ pub(crate) async fn open_compatible_within(
         let checked = match &target {
             Ok((root, descriptor)) => {
                 silent.clear();
-                crate::preflight::check(root, descriptor, &held_compat(root, silent), wait).await
+                let compat = match prepare_compat(root, silent).await {
+                    Ok(compat) => compat,
+                    Err(error) => return Some(Err(error)),
+                };
+                crate::preflight::check(root, descriptor, &compat, wait).await
             }
             Err(_) => Ok(crate::preflight::StoreVersions::Missing),
         };
@@ -830,6 +849,7 @@ async fn run_inner(
                     carry_containment = crate::config::carry_containment(&root)?;
                     // The Claude Code host (when configured) is registered with the runner here;
                     // its gateway address and MCP server are wired in where those start, below.
+                    let compat = prepare_compat(&root, &silent).await?;
                     let OpenedRunner {
                         runner,
                         events,
@@ -845,8 +865,9 @@ async fn run_inner(
                         &health,
                         &connection_file_path,
                         nonce.as_ref(),
-                        &silent,
+                        &compat,
                     )?;
+                    runner.set_carry_containment(carry_containment);
                     observe(events.clone());
                     // Agent streams, when the configuration turns them on. A failure to start them
                     // is logged and leaves every session served.
@@ -896,7 +917,7 @@ async fn run_inner(
                             nonce.as_ref(),
                             vault_relay.as_ref().map(|opened| opened.hosts.clone()),
                             store.epoch(),
-                            &silent,
+                            prepare_compat(&root, &silent).await?,
                         )
                         .await
                         {
@@ -2172,6 +2193,87 @@ async fn control(
 mod runner_wire_tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bind_and_ping_answer_while_compatibility_digest_work_is_blocked() {
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        struct Release(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                *self.0 .0.lock().unwrap() = true;
+                self.0 .1.notify_all();
+            }
+        }
+        // Release even on assertion failure, so a synchronous-hashing regression cannot hang.
+        let release = Release(gate.clone());
+        let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (mut client, mut server) = tokio::io::duplex(8192);
+        let (tx, mut rx) = mpsc::channel(8);
+        let (_serving, watched) = tokio::sync::watch::channel(Serving::Starting);
+        let finished = completed.clone();
+        let task = tokio::spawn(async move {
+            let health = Arc::new(Health::default());
+            let drain = crate::drain::Drain::default();
+            let hashing = blocking_compat(move || {
+                entered.send(()).unwrap();
+                let (lock, wake) = &*gate;
+                let _released = wake
+                    .wait_while(lock.lock().unwrap(), |open| !*open)
+                    .unwrap();
+                finished.store(true, std::sync::atomic::Ordering::SeqCst);
+                crate::holder::compat::Compat::this_build()
+            });
+            // As at startup, both futures are polled by the same task.
+            let (served, prepared) = tokio::join!(
+                serve_from(&mut server, &tx, health, watched, &drain),
+                hashing,
+            );
+            served.unwrap();
+            prepared.unwrap();
+        });
+        waiting.await.unwrap();
+        let bind = json!({"op":"route.bind","route_channel":7,"epoch":1,
+            "principal":{"kind":"unverified"},"identity":{"harness":"desktop","session":""},
+            "target":{"kind":"management_surface","module_id":crate::MODULE_ID}});
+        let frame = Frame::build(
+            FrameType::Request,
+            flags(),
+            0,
+            0,
+            1,
+            serde_json::to_vec(&bind).unwrap(),
+        )
+        .unwrap();
+        write_frame(&mut client, &frame).await.unwrap();
+        let ack = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("route.bind waited for blocked compatibility digest work")
+            .unwrap();
+        assert_eq!(
+            (ack.header.ty, ack.header.channel, ack.header.corr),
+            (FrameType::Response, 0, 1)
+        );
+        assert!(matches!(
+            serde_json::from_slice::<ModuleControlResponse>(&ack.body).unwrap(),
+            ModuleControlResponse::RouteBindAck {}
+        ));
+        let ping = Frame::build(FrameType::Ping, flags(), 0, 0, 2, vec![]).unwrap();
+        write_frame(&mut client, &ping).await.unwrap();
+        let pong = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("ping waited for blocked compatibility digest work")
+            .unwrap();
+        assert_eq!(
+            (pong.header.ty, pong.header.channel, pong.header.corr),
+            (FrameType::Pong, 0, 2)
+        );
+        assert!(!completed.load(std::sync::atomic::Ordering::SeqCst));
+        drop(release);
+        drop(client);
+        task.await.unwrap();
+        assert!(completed.load(std::sync::atomic::Ordering::SeqCst));
+    }
 
     #[tokio::test]
     async fn runner_sign_in_wire_retains_operator_stamp_and_declares_query() {

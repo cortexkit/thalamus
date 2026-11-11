@@ -17,6 +17,8 @@ pub mod held;
 
 #[derive(Default)]
 pub struct State {
+    pub midstream_models: std::collections::BTreeSet<String>,
+    pub dispatch_keys: BTreeMap<String, Vec<String>>,
     pub dispatch_pins: BTreeMap<String, Option<String>>,
     pub changed_tool_definition: bool,
     pub denied_call_sessions: std::collections::BTreeSet<String>,
@@ -709,6 +711,7 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
     let mut bytes = Vec::new();
     request.as_reader().read_to_end(&mut bytes).unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let mut midstream = None;
     let answer = if request.url() == "/native-late" {
         let page = late_results(&shared.0.lock().unwrap(), &body);
         match page {
@@ -803,6 +806,13 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
                 .as_str()
                 .map(str::to_owned),
         );
+        if let Some(call_key) = body["native_call"]["call_key"].as_str() {
+            state
+                .dispatch_keys
+                .entry(key.clone())
+                .or_default()
+                .push(call_key.to_owned());
+        }
         *state.counts.entry(key.clone()).or_default() += 1;
         call_yield::received(&mut state, &key, &body);
         shared.1.notify_all();
@@ -858,17 +868,21 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
         if state.model_holds.get(&model) == Some(&ModelHold::Armed) {
             state.model_holds.insert(model.clone(), ModelHold::Received);
             shared.1.notify_all();
-            let deadline = std::time::Instant::now() + Duration::from_secs(120);
-            while state.model_holds.get(&model) == Some(&ModelHold::Received)
-                && std::time::Instant::now() < deadline
-            {
-                state = shared
-                    .1
-                    .wait_timeout(state, Duration::from_millis(100))
-                    .unwrap()
-                    .0;
+            if state.midstream_models.remove(&model) {
+                midstream = Some(model.clone());
+            } else {
+                let deadline = std::time::Instant::now() + Duration::from_secs(120);
+                while state.model_holds.get(&model) == Some(&ModelHold::Received)
+                    && std::time::Instant::now() < deadline
+                {
+                    state = shared
+                        .1
+                        .wait_timeout(state, Duration::from_millis(100))
+                        .unwrap()
+                        .0;
+                }
+                timed_out = state.model_holds.remove(&model) == Some(ModelHold::Received);
             }
-            timed_out = state.model_holds.remove(&model) == Some(ModelHold::Received);
         }
         let turn = match state.scripts.get(&model) {
             _ if timed_out => Err("held model step timed out without release".into()),
@@ -917,11 +931,26 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
             "application/json",
         ),
     };
+    if let Some(model) = midstream {
+        let reader = midstream::HeldStream::new(payload, shared, model);
+        let response = tiny_http::Response::new(
+            tiny_http::StatusCode(status),
+            vec![tiny_http::Header::from_bytes("Content-Type", content_type).unwrap()],
+            reader,
+            None,
+            None,
+        );
+        let _ = request.respond(response);
+        return;
+    }
     let response = tiny_http::Response::from_string(payload)
         .with_status_code(status)
         .with_header(tiny_http::Header::from_bytes("Content-Type", content_type).unwrap());
     let _ = request.respond(response);
 }
+
+#[path = "midstream.rs"]
+mod midstream;
 
 #[test]
 fn late_results_pulls_read_one_feed_whatever_session_route_they_come_on() {
