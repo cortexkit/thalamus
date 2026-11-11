@@ -1772,7 +1772,8 @@ mod runner_wire_tests {
     }
 
     /// A build without the `test-support` feature ignores the stand-in variable: with it
-    /// set to a loopback address, Claude Code's gateway still sends to Anthropic. The
+    /// set to a loopback address, Claude Code's gateway still sends with a subscription,
+    /// which goes to Anthropic (`Upstream::Subscription`). The
     /// vault comes from the same branch, `Vault::claustrum`, since this build compiles no
     /// other vault: `claude_code::gateway::stand_in` exists only with the feature.
     #[cfg(not(feature = "test-support"))]
@@ -1782,9 +1783,7 @@ mod runner_wire_tests {
         let ends = claude_code_gateway_ends(std::path::Path::new("/nonexistent/subc.json"));
         std::env::remove_var("THALAMUS_TEST_CLAUDE_CODE_UPSTREAM");
         let (upstream, _vault) = ends.expect("a shipped build's gateway ends never fail");
-        let upstream = format!("{upstream:?}");
-        assert!(upstream.contains("https://api.anthropic.com"), "{upstream}");
-        assert!(!upstream.contains("127.0.0.1"), "{upstream}");
+        assert_eq!(format!("{upstream:?}"), "Subscription");
     }
 
     /// A test build takes the stand-in its environment names. One that isn't on loopback is
