@@ -40,6 +40,10 @@ pub struct FakeProvider {
     pub command_replies: Mutex<BTreeMap<String, Value>>,
     /// Model-facing replies keyed by the provider module and native tool name.
     pub tool_replies: Mutex<BTreeMap<(String, String), Value>>,
+    /// Per module and tool, a replacement catalog description.
+    pub tool_descriptions: Mutex<BTreeMap<(String, String), String>>,
+    /// Per module and tool, a replacement catalog input schema.
+    pub tool_schemas: Mutex<BTreeMap<(String, String), Value>>,
     /// Per module and tool, the result format its catalog entry declares
     /// (`tool-result/v1` lets the tool hold a call).
     pub result_formats: Mutex<BTreeMap<(String, String), String>>,
@@ -413,6 +417,24 @@ impl Route for FakeRoute {
                         "description": format!("{name} from {}", self.module),
                         "input_schema": {"type": "object", "properties": {}},
                     });
+                    if let Some(description) = self
+                        .provider
+                        .tool_descriptions
+                        .lock()
+                        .unwrap()
+                        .get(&(self.module.clone(), name.clone()))
+                    {
+                        tool["description"] = json!(description);
+                    }
+                    if let Some(schema) = self
+                        .provider
+                        .tool_schemas
+                        .lock()
+                        .unwrap()
+                        .get(&(self.module.clone(), name.clone()))
+                    {
+                        tool["input_schema"] = schema.clone();
+                    }
                     if let Some(format) = formats.get(&(self.module.clone(), name.clone())) {
                         tool["result_format"] = json!(format);
                     }

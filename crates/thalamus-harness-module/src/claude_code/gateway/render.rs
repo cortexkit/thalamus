@@ -87,6 +87,9 @@ pub struct Rendering {
     pub plan_text_from: &'static str,
     /// The system text of the plan last applied, which the plan-text block carries.
     pub system: String,
+    /// Definitions of the plan in effect. Membership and deferred-loading flags still
+    /// come from Claude Code; a kept tool's saved definition is replaced by the plan's.
+    pub tools: Vec<Value>,
     /// The plan notes the request lists, oldest first.
     pub notes: Vec<Note>,
     /// The sends the request carries on its calls' results, in the order they landed.
@@ -293,6 +296,8 @@ pub(super) fn render(
     }
 
     let body = edits.apply(body).map_err(walk)?;
+    let body =
+        super::render_tool_definitions(&body, &rendering.tools).map_err(Unrendered::Malformed)?;
     Ok(Rendered {
         body,
         missing,
@@ -795,6 +800,7 @@ mod tests {
             plan_text: LAUNCH.to_owned(),
             plan_text_from: "the test",
             system: system.to_owned(),
+            tools: Vec::new(),
             notes,
             sends: Vec::new(),
             answers: Vec::new(),
@@ -815,7 +821,7 @@ mod tests {
         })
     }
 
-    /// A request whose plan text and notes are what Claude Code already sends goes out
+    /// A request whose plan text, tools and notes are what Claude Code already sends goes out
     /// byte for byte as it came: whitespace, key order and cache markers included.
     #[test]
     fn a_request_on_the_plan_it_was_launched_with_is_unchanged() {
@@ -823,10 +829,14 @@ mod tests {
             r#"{{"model":"m", "system":[{{"type":"text","text":"x-anthropic-billing-header: v"}},
  {{"type":"text","text":{},"cache_control":{{"type":"ephemeral"}}}}],
  "messages":[{{"role":"user","content":[{{"type":"text","text":"go","cache_control":{{"type":"ephemeral"}}}}]}},
-  {{"role":"system","content":[],"output_config":{{"effort":"medium"}}}}]}}"#,
+  {{"role":"system","content":[],"output_config":{{"effort":"medium"}}}}],
+ "tools": [{{"name":"echo", "description":"Echo.", "input_schema": {{"properties":{{}}, "type":"object"}}, "defer_loading":true}}]}}"#,
             serde_json::to_string(LAUNCH).unwrap()
         );
-        let (out, missing) = rendered(&body, &rendering(LAUNCH, Vec::new())).unwrap();
+        let mut plan = rendering(LAUNCH, Vec::new());
+        plan.tools = vec![json!({"name": "echo", "description": "Echo.",
+            "input_schema": {"type": "object", "properties": {}}})];
+        let (out, missing) = rendered(&body, &plan).unwrap();
         assert_eq!(out, body);
         assert!(missing.is_empty());
     }

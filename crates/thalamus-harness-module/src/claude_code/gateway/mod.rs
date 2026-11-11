@@ -45,6 +45,8 @@ mod scan;
 #[cfg(feature = "test-support")]
 pub mod stand_in;
 mod stream;
+mod tool_definitions;
+pub(crate) use tool_definitions::render as render_tool_definitions;
 #[cfg(test)]
 pub(crate) mod tests;
 

@@ -17,6 +17,10 @@ fn plans() -> Value {
             {"text": "Calling shout.", "tools": [{"name": "mcp__thalamus__shout", "input": {"text": "hi"}}]},
             {"text": "Shout answered."},
         ],
+        "cc-revision": [
+            {"text": "Calling the revised echo.", "tools": [{"name": "mcp__thalamus__echo", "input": {"text": "hi", "revision": "B"}}]},
+            {"text": "Revised echo answered."},
+        ],
     })
 }
 
@@ -115,6 +119,230 @@ impl Rig {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
     }
+}
+
+/// Claude Code keeps its saved schema after a relist, but does not validate calls
+/// against it: the gateway can offer the new required field and the call reaches MCP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_passes_inputs_its_restored_tool_schema_does_not_allow() {
+    let rig = rig("real-claude-code-stale-schema-input", None).await;
+    let _gateway = rig.through_gateway().await;
+    let binding = rig.binding("cc-stale-schema-input");
+    let original = json!({"type": "object", "properties": {"text": {"type": "string"}},
+        "required": ["text"], "additionalProperties": false});
+    let key = ("prefrontal-core".into(), "echo".into());
+    rig.provider
+        .tool_schemas
+        .lock()
+        .unwrap()
+        .insert(key.clone(), original.clone());
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] first run", "send_id": "first",
+        "model": model(), "plan": plan()}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let revised = json!({"type": "object", "properties": {"text": {"type": "string"}, "revision": {"type": "string"}},
+        "required": ["text", "revision"], "additionalProperties": false});
+    rig.provider
+        .tool_schemas
+        .lock()
+        .unwrap()
+        .insert(key, revised.clone());
+    rig.refresh(&binding, &["echo"], "immediately", false).await;
+    let second = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-revision]] revised input", "send_id": "second"}),
+        )
+        .await;
+    assert_eq!(second["state"], "completed", "{second}");
+    let requests = carrying(&rig, "revised input");
+    assert_eq!(
+        requests[0]["tools"][0]["input_schema"], revised,
+        "the model gets the applied schema"
+    );
+    let calls: Vec<Value> = rig
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, body)| body["name"] == "echo")
+        .map(|(_, body)| body.clone())
+        .collect();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call["arguments"]["revision"] == "B"),
+        "the revised call never reached MCP: {calls:?}; requests: {requests:?}"
+    );
+}
+
+async fn changed_definition_at_next_run(add_compaction: bool, add_tool: bool) {
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+    use std::sync::Arc;
+
+    let label = if add_compaction {
+        "compaction"
+    } else if add_tool {
+        "mixed"
+    } else {
+        "tools"
+    };
+    let rig = rig(&format!("real-claude-code-definition-{label}"), None).await;
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(&rig.runner, &rig.store, &mc);
+    let _gateway = rig.through_gateway().await;
+    let binding = rig.binding(&format!("cc-definition-{label}"));
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] first run", "send_id": "first",
+                "model": model(), "plan": plan()}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(mc.calls_to("compaction.setup").is_empty());
+    let reference = binding.session_ref().unwrap();
+    let starts = rig.host.process_starts(&reference);
+    assert!(rig.runner.stored_floor(&reference).is_none());
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    let before = rig
+        .runner
+        .store
+        .snapshot(&reference, |tx| {
+            tx.newest_assistant_entry(&session.lineage, None)
+        })
+        .unwrap()
+        .expect("the first run's answer");
+
+    const DESCRIPTION: &str = "Echo with the refreshed plan's definition.";
+    rig.provider.tool_descriptions.lock().unwrap().insert(
+        ("prefrontal-core".into(), "echo".into()),
+        DESCRIPTION.into(),
+    );
+    rig.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), CHANGED_TEXT.into());
+    let names = if add_tool {
+        vec!["echo", "shout"]
+    } else {
+        vec!["echo"]
+    };
+    let mut changed = changed_plan(&names);
+    if add_compaction {
+        changed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    }
+    let refresh = rig
+        .call(
+            &binding,
+            "session.refresh",
+            json!({"plan": changed, "policy": "immediately", "generation": 1}),
+        )
+        .await;
+    assert_eq!(refresh["accepted_generation"], 1, "{refresh}");
+    let waiting = rig.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(waiting.baseline.applied_generation, 0, "not verified yet");
+    assert!(waiting.change.pending.is_some());
+
+    let script = if add_tool { "cc-shout" } else { "cc-echo" };
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt": format!("[[script:{script}]] refreshed run"), "send_id": "second"}),
+        )
+        .await;
+    let status = settle(&rig.runner, &binding, &run, 180).await;
+    let held: Vec<Value> = crate::claude_code::gateway::HELD
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(session, _)| *session == reference)
+        .map(|(_, body)| serde_json::from_slice(body).unwrap())
+        .collect();
+    assert_eq!(
+        status["state"], "completed",
+        "{status}; held requests: {held:?}"
+    );
+    assert!(held.is_empty(), "a run was cut: {held:?}");
+    assert_eq!(
+        rig.host.process_starts(&reference),
+        starts,
+        "a definition change needs no process restart"
+    );
+    let send = rig
+        .call(
+            &binding,
+            "session.send_status",
+            json!({"send_id": "second"}),
+        )
+        .await;
+    assert_eq!(send["run_id"], run, "the send was redelivered: {send}");
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(session.baseline.applied_generation, 1);
+    assert!(
+        session.change.pending.is_none(),
+        "{:?}",
+        session.change.pending
+    );
+    let floor = rig
+        .runner
+        .stored_floor(&reference)
+        .expect("the changed definition moves the signed floor");
+    assert_eq!((floor.through_mid, floor.through_ordinal), before);
+    let requests = carrying(&rig, "refreshed run");
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(
+        requests[0]["tools"], requests[1]["tools"],
+        "definitions stay frozen within the run"
+    );
+    for request in requests {
+        assert_eq!(tool_names(&request), names, "{request}");
+        assert_eq!(request["tools"][0]["description"], DESCRIPTION, "{request}");
+        assert!(system_texts(&request)
+            .iter()
+            .any(|text| text == CHANGED_TEXT));
+    }
+    if add_tool {
+        assert_eq!(rig.provider_calls("shout"), 1);
+    } else {
+        assert_eq!(rig.provider_calls("echo"), 2);
+    }
+    if add_compaction {
+        let setups = mc.calls_to("compaction.setup");
+        assert!(!setups.is_empty(), "the added provider got no Setup");
+        assert_eq!(setups[0]["params"]["model"], model(), "{setups:?}");
+    }
+}
+
+/// The gateway replaces a kept tool's saved definition with the applied plan's at the
+/// next run boundary. The original run completes without a restart or redelivery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_applies_changed_tool_definitions_at_the_next_run() {
+    changed_definition_at_next_run(false, false).await;
+}
+
+/// A compaction item added with changed tool definitions applies with the same plan,
+/// and its provider gets Setup on that next run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_applies_changed_tool_definitions_and_added_compaction_at_the_next_run() {
+    changed_definition_at_next_run(true, false).await;
+}
+
+/// A retained definition change and an added tool apply together without a relaunch;
+/// neither the old definition nor a partial tool set reaches the next run's model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_applies_changed_tool_definitions_and_added_tool_without_a_relaunch() {
+    changed_definition_at_next_run(false, true).await;
 }
 
 /// An added tool reaches the running process through `list_changed`: at the next run's

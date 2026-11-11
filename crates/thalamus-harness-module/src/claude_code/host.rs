@@ -350,9 +350,10 @@ fn plan_tools(tools: &Value) -> std::collections::BTreeMap<String, Definition> {
 }
 
 /// Whether a request offering `offered` shows its process took the change to `tools` from
-/// `previous`: it offers every one of the change's tools as the plan defines it, and
-/// nothing but those and the ones the change replaces. Claude Code 2.1.318 keeps a tool
-/// it was told is gone in later requests, and adds a new one at the end.
+/// `previous`: it offers every one of the change's names, and nothing but those and the
+/// ones the change replaces. Claude Code 2.1.318 keeps removed tools and retained tools'
+/// saved definitions in later requests, so the gateway renders definitions from the
+/// applied plan; only membership is verified here.
 fn took(
     offered: &std::collections::BTreeMap<String, Definition>,
     tools: &Value,
@@ -360,9 +361,7 @@ fn took(
 ) -> bool {
     let tools = plan_tools(tools);
     let previous = plan_tools(previous);
-    tools
-        .iter()
-        .all(|(name, definition)| offered.get(name) == Some(definition))
+    tools.keys().all(|name| offered.contains_key(name))
         && offered
             .keys()
             .all(|name| tools.contains_key(name) || previous.contains_key(name))
@@ -1609,7 +1608,7 @@ impl ClaudeCodeHost {
                 "the run's first request offers the plan change's tools; the change is in effect");
             return Ok(None);
         }
-        let previous = offered == plan_tools(&change.previous);
+        let previous = offered.keys().eq(plan_tools(&change.previous).keys());
         if !change.required && previous {
             self.put_back(session, &change);
             runner
@@ -3378,7 +3377,18 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             .get(session_ref)
             .cloned()
             .unwrap_or(plan_text);
-        if let Err(refusal) = runner.observe_offered_tools(session_ref, request.sent) {
+        let definitions = surface["tools"].as_array().cloned().unwrap_or_default();
+        // Compare what the model will receive, not Claude Code's saved definitions.
+        // On routes whose thinking signatures bind to the tools, a changed definition
+        // makes the earlier signed thinking unusable and moves the session's floor.
+        let forwarded = match super::gateway::render_tool_definitions(request.body, &definitions)
+            .and_then(|body| {
+                serde_json::from_slice::<Value>(&body).map_err(|error| error.to_string())
+            }) {
+            Ok(forwarded) => forwarded,
+            Err(why) => return unavailable(&why),
+        };
+        if let Err(refusal) = runner.observe_offered_tools(session_ref, &forwarded) {
             return unavailable(&refusal.message);
         }
         RenderPlan::Render(Rendering {
@@ -3388,6 +3398,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
                 .as_str()
                 .unwrap_or_default()
                 .to_owned(),
+            tools: definitions,
             notes: notes
                 .into_iter()
                 .map(|note| Note {
