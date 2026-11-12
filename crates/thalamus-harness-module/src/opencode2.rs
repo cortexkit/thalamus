@@ -36,7 +36,9 @@ use thalamus_harness::{
         DeliverError, DeliveryClass, DeliveryId, HarnessIdentity, HostHandle, HostId,
         InterruptError, LandedVia, MessageId, NativeSessionId, SessionHandle, SessionId,
     },
-    ledger::{DeliveryRequest, HostDeliveryMetadata, LandedEvidence, Receipt, ReceiptState},
+    ledger::{
+        DeliveryRequest, HostDeliveryMetadata, LandedEvidence, NotSentReason, Receipt, ReceiptState,
+    },
     read_surface::{ReadError, Usage},
 };
 use thalamus_harness_opencode::{
@@ -49,7 +51,10 @@ pub mod driver;
 pub mod endpoint;
 pub(crate) use endpoint::plugin_protocol;
 pub(crate) mod held;
+#[cfg(test)]
+mod replace_tests;
 pub(crate) mod stored_media;
+mod unresolved;
 
 /// The harness name OpenCode 2 sessions carry on the wire and in the store.
 pub const HARNESS: &str = "opencode2";
@@ -567,6 +572,8 @@ async fn watch(host: std::sync::Weak<Opencode2Host>) {
     // The server the liveness record is about, and when it is probed next.
     let mut probed: Option<Arc<Client>> = None;
     let mut next_probe = tokio::time::Instant::now();
+    // When the inputs whose outcome the holder couldn't confirm are read again.
+    let mut next_settle = tokio::time::Instant::now();
     loop {
         let Some(every) = host.upgrade().map(|host| host.watch().every) else {
             return;
@@ -610,6 +617,10 @@ async fn watch(host: std::sync::Weak<Opencode2Host>) {
             Seen::Running(client) => client,
         };
         retry = Retry::default();
+        if now >= next_settle && host.has_unresolved() {
+            next_settle = now + unresolved::SETTLE_EVERY;
+            host.settle_unresolved_soon();
+        }
         if !probed
             .as_ref()
             .is_some_and(|probed| Arc::ptr_eq(probed, &client))
@@ -806,6 +817,9 @@ pub struct Opencode2Host {
     /// Fork answers on this server's sessions: each head's newest served request and each
     /// question a fork is asking now (`runner::fork`).
     forks: Arc<crate::runner::fork::Forks>,
+    /// Inputs whose outcome the server's holder couldn't confirm, to read from the server
+    /// and resolve, so the holder lets that session's inputs through again.
+    unresolved: unresolved::Unresolveds,
 }
 
 /// The most failed turns [`Opencode2Host::failed_turns`] keeps per session. Only the turn
@@ -1202,6 +1216,7 @@ impl Opencode2Host {
             runner: OnceLock::new(),
             failed_turns: Mutex::new(HashMap::new()),
             forks: Arc::default(),
+            unresolved: Default::default(),
         }
     }
 
@@ -1995,6 +2010,16 @@ impl Opencode2Host {
         use crate::holder::classify::{classify, Classification};
         use crate::runner::held_ends::{reason_of, HOLDER_LOST};
         let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        // A server whose plugin isn't this build's is stopped through its holder and
+        // launched fresh with this build's plugin. Only it: no other host is touched.
+        if let Ok(Some(found)) = crate::holder::record::read_record(&self.record_path()) {
+            if let (crate::holder::record::Absence::NotProven(_), Some(why)) = (
+                crate::holder::record::absence(&found),
+                crate::holder::client::to_replace(&self.compat(), &found),
+            ) {
+                return self.replace(found, why, generation).await;
+            }
+        }
         let found = classify(
             &self.holders_dir,
             &self.record_path(),
@@ -2078,11 +2103,69 @@ impl Opencode2Host {
         Ok(Reached::Client(self.attached(server, attached)))
     }
 
+    /// Stop the server `found` names, whose plugin isn't this build's (`why`), through its
+    /// holder, attached at `generation` only for that; then its runs end `plugin_replaced`,
+    /// and the next reach launches a fresh server once the record reads Gone. A holder that
+    /// can't be reached, or a server not proven gone after its stop, leaves the server
+    /// Unknown, its runs open, and the watcher asks again.
+    async fn replace(
+        &self,
+        found: crate::holder::record::HolderRecord,
+        why: String,
+        generation: u64,
+    ) -> Result<Reached, Value> {
+        let holder = found.holder.identity.clone();
+        let attached = crate::holder::attached::Attached::attach_to_replace(
+            &self.holders_dir,
+            &found,
+            generation,
+            self.waits().0,
+            &self.compat(),
+        )
+        .await
+        .map_err(|error| {
+            self.mark_unknown(format!(
+                "its server is to be replaced ({why}), but its holder can't be reached to stop it: {error}"
+            ))
+        })?;
+        tracing::warn!(target: "opencode2", holder = holder.pid, %why,
+            "the OpenCode 2 server runs a plugin this build doesn't serve; it alone is stopped through its holder and started fresh");
+        if attached.ended().is_none() {
+            if let Err(error) = attached.stop("replaced").await {
+                tracing::warn!(target: "opencode2", %error, "the replaced OpenCode 2 server's holder refused its stop");
+            }
+            let _ = attached.end(STOP_WITHIN).await;
+        }
+        drop(attached);
+        let path = self.record_path();
+        let deadline = tokio::time::Instant::now() + STOP_WITHIN;
+        loop {
+            match crate::holder::record::read_record(&path) {
+                Ok(Some(record))
+                    if crate::holder::record::absence(&record)
+                        != crate::holder::record::Absence::Gone => {}
+                _ => break,
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(self.mark_unknown(format!(
+                    "its server, to be replaced ({why}), isn't proven gone after its stop"
+                )));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        self.mark_known();
+        Ok(self.end_runs_once(holder, crate::runner::held_ends::PLUGIN_REPLACED, None))
+    }
+
     /// Keep `held` as the attached server.
     fn attached(&self, server: &mut Option<Server>, held: held::Held) -> Arc<Client> {
         let client = held.client.clone();
         publish_endpoint(&self.server_key(), Some(Reach::Held(held.endpoint.clone())));
+        // Inputs earlier instances sent whose outcome the holder couldn't confirm: until
+        // each is resolved, the holder refuses its session's next inputs.
+        let handed = held.attachment().handed_ops.clone();
         *server = Some(Server { held });
+        self.note_handed(&handed);
         // The sign-ins of the server's last launch, which its holder kept; a launch that
         // follows sets its own. Health reads them without waiting on the server's lock.
         *self
@@ -2749,7 +2832,10 @@ impl Host for Opencode2Host {
             .compact(&session.0, id)
             .await
             .map(drop)
-            .map_err(|error| format!("{error:?}"))
+            .map_err(|error| {
+                self.input_failed(&session.0, id, &error);
+                format!("{error:?}")
+            })
     }
 
     async fn transcript(&self, key: &str, session: &SessionId) -> Result<Vec<Value>, ReadError> {
@@ -3203,7 +3289,31 @@ impl Host for Opencode2Host {
         }
         match client.prompt(&session.0, body).await {
             Ok(_) => Ok(receipt),
+            // Its holder proved the prompt never reached the server: it can never land.
+            Err(thalamus_harness_opencode::http::ClientError::NotSent(not_sent)) => {
+                self.input_failed(
+                    &session.0,
+                    &message,
+                    &thalamus_harness_opencode::http::ClientError::NotSent(not_sent.clone()),
+                );
+                tracing::warn!(target: "opencode2", delivery = %id.0, blocking = ?not_sent.blocking,
+                    "a delivery's post never reached the server; it is recorded as not sent");
+                self.ledger
+                    .lock()
+                    .unwrap()
+                    .transition(
+                        &id,
+                        ReceiptState::NotSent {
+                            reason: NotSentReason::AdapterRefused {
+                                refusal: DeliverError::TransportUnavailable,
+                            },
+                        },
+                        crate::now(),
+                    )
+                    .map_err(|_| DeliverError::TransportUnavailable)
+            }
             Err(error) => {
+                self.input_failed(&session.0, &message, &error);
                 tracing::warn!(target: "opencode2", %error, delivery = %id.0, "a delivery's post had no answer; its message settles it");
                 self.ledger
                     .lock()

@@ -54,6 +54,36 @@ stage_digest_decision() {
     --holders "$holder_data/holders" --data "$data"
 }
 
+# Say what a stage-compatibility decision (its JSON on stdin) means for the turns in
+# flight, one line each to stdout, before it is placed. A host in `replaced` runs a plugin
+# the candidate doesn't serve: a restart placement stops that host alone and starts it
+# fresh, so its turns end at the restart while every other host's turns go on. A
+# terminal placement ends every turn.
+stage_explain_decision() {
+  python3 -c '
+import json, sys
+decision = json.load(sys.stdin)
+placement = decision.get("placement")
+if placement == "restart":
+    replaced = decision.get("replaced") or []
+    for reason in replaced:
+        print("restart replaces a host: " + reason + "; its turns end at the restart")
+    if replaced:
+        print("every other kept host and its turns go on across the restart")
+    else:
+        print("every kept host and its turns go on across the restart")
+    for reason in decision.get("flagged") or []:
+        print("kept with other launch settings until its next start: " + reason)
+elif placement == "terminal":
+    for reason in (decision.get("protocols") or []) + (decision.get("digests") or []):
+        print("terminal: " + reason)
+    print("a terminal placement ends every turn and every kept host")
+else:
+    print("refused: the candidate could not measure the held hosts it would be placed on")
+    raise SystemExit(1)
+'
+}
+
 stage_wait_idle() {
   local status_reader=$1 bound=${2:-120} start=$SECONDS
   while true; do

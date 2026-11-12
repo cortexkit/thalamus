@@ -78,6 +78,9 @@ impl StopLink for PiRpc {
                     method: "LINE".into(),
                     path: String::new(),
                     body: Some(body),
+                    // The key is the stored stop's own, sent again (by this instance or a
+                    // later one) until the module's store settles that stop, so the
+                    // holder must keep its record to answer each repeat from it.
                     once: false,
                     subject: None,
                 },

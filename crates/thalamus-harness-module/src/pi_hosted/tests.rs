@@ -1,6 +1,6 @@
 use super::supervise::{
-    anthropic_auth_package, commit_of, failures_after, launch_for, reconcile, restart_delay,
-    start_with, Change, Settings, ATTACH_WITHIN, MAX_RESTART_DELAY, STABLE_RUN,
+    anthropic_auth_package, commit_of, failures_after, launch_for, line_mutation, reconcile,
+    restart_delay, start_with, Change, Settings, ATTACH_WITHIN, MAX_RESTART_DELAY, STABLE_RUN,
 };
 use super::*;
 use crate::config::HostedHeadsConfig;
@@ -497,6 +497,7 @@ fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Settings {
         end_runs: None,
         session_files: Default::default(),
         test_hook: None,
+        stdin_unknown: None,
     }
 }
 
@@ -1369,6 +1370,158 @@ done
         }
     }
 
+    /// A start that is to replace one held head (its Pi runs an extension other than this
+    /// build's) stops that head's Pi alone through its holder, ends its runs
+    /// `plugin_replaced`, naming the session file it ran on, and starts a fresh Pi with this
+    /// build's extension, which it then keeps. Another held head is adopted as it runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_replaces_only_the_head_whose_extension_differs() {
+        use thalamus_harness::process_identity::proven_gone;
+        let (layout, bin, _home_dir, home) = head_with(SERVING_PI);
+        std::fs::write(bin.join("serve"), "").unwrap();
+        let other = layout
+            .root
+            .join("sessions/2026-05-02T10-00-00-000Z_other.jsonl");
+        std::fs::write(
+            &other,
+            format!(
+                "{}\n",
+                json!({"type": "session", "version": 3,
+                    "id": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a6c",
+                    "timestamp": "2026-05-02T10:00:00.000Z", "cwd": layout.root.join("work")})
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(layout.agent("other")).unwrap();
+        for file in ["settings.json", "auth.json"] {
+            std::fs::copy(
+                layout.agent("demo").join(file),
+                layout.agent("other").join(file),
+            )
+            .unwrap();
+        }
+        assert_eq!(layout.add("other", &other), 0);
+        let first = settings(&layout, &home, Some("012345678"));
+        let heads_config = json!({"pi": {"hosted_heads": {
+            "pi": first.hosted.pi,
+            "node": first.hosted.node,
+            "env": first.hosted.env,
+        }}});
+        let hosted = start_held(first);
+        until("both heads to start", || pids(&bin).len() == 2).await;
+        /// Head `name`'s holder record, once it records a Pi.
+        async fn recorded(data: &Path, name: &str) -> crate::holder::record::HolderRecord {
+            let mut found = None;
+            until("the head's holder to record its Pi", || {
+                found = crate::holder::record::read_record(&crate::holder::record::record_path(
+                    &crate::holder::holders_dir(data),
+                    &super::super::supervise::host_id(name),
+                ))
+                .ok()
+                .flatten()
+                .filter(|record| record.host.is_some());
+                found.is_some()
+            })
+            .await;
+            found.unwrap()
+        }
+        let demo = recorded(&layout.data, "demo").await;
+        let kept = recorded(&layout.data, "other").await;
+        hosted.release().await;
+
+        // The next build's extension differs; its start expects that extension of `demo`
+        // and has no expectation of `other`, which it adopts on its protocols alone.
+        std::fs::write(
+            layout.data.join("pi-extension-012345678/index.ts"),
+            "export default () => { /* the next build */ };\n",
+        )
+        .unwrap();
+        // The configuration the next build's digests are measured from, as its start reads
+        // it: the heads' Pi, Node and variables.
+        std::fs::write(layout.data.join("config.json"), heads_config.to_string()).unwrap();
+        let expected =
+            crate::holder::digest::expected_with(&layout.data, Some(&home), Some("012345678"))
+                .remove(&super::super::supervise::host_id("demo"))
+                .expect("the demo head's digests");
+        assert_ne!(expected.plugin, demo.plugin.digest);
+        let (end_runs, ended) = recording();
+        let mut second = settings(&layout, &home, Some("012345678"));
+        second.generation = 2;
+        second.end_runs = Some(end_runs);
+        let mut compat = crate::holder::compat::Compat::this_build();
+        compat.digests.insert(
+            super::super::supervise::host_id("demo"),
+            expected.clone().into(),
+        );
+        second.compat = std::sync::Arc::new(compat);
+        let hosted = start_held(second);
+        until("the replaced head's runs to end", || {
+            !ended.lock().unwrap().is_empty()
+        })
+        .await;
+        assert!(
+            proven_gone(&demo.host.clone().unwrap().identity),
+            "the runs ended before the replaced Pi was proven gone"
+        );
+        until("a fresh demo Pi to start", || pids(&bin).len() == 3).await;
+        let fresh = holder_of_pi(&layout.data, "demo", pids(&bin)[2]).await;
+        assert_eq!(fresh.plugin.digest, expected.plugin);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let kept_pi = kept.host.clone().unwrap().identity;
+        assert_eq!(
+            read_identity(kept_pi.pid).unwrap().as_ref(),
+            Some(&kept_pi),
+            "the head whose extension didn't change was stopped"
+        );
+        assert_eq!(pids(&bin).len(), 3, "a head was replaced more than once");
+        let ended = ended.lock().unwrap().clone();
+        hosted.shutdown().await;
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert_eq!(ended[0].1, "plugin_replaced");
+        assert_eq!(
+            std::fs::canonicalize(&ended[0].0).unwrap(),
+            std::fs::canonicalize(&layout.session_file).unwrap()
+        );
+    }
+
+    /// A held head whose stdin may hold a partly written command can't be sent another:
+    /// it is stopped through its holder, its runs end `host_stdin_broken`, naming the
+    /// session file Pi ran on, and a fresh Pi starts once the old one is proven gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_head_whose_stdin_may_be_partly_written_is_stopped_and_started_again() {
+        use thalamus_harness::process_identity::proven_gone;
+        let (layout, bin, _home_dir, home) = head_with(SERVING_PI);
+        std::fs::write(bin.join("serve"), "").unwrap();
+        let (end_runs, ended) = recording();
+        let unknown = std::sync::Arc::new(tokio::sync::Notify::new());
+        let mut settings = settings(&layout, &home, Some("012345678"));
+        settings.end_runs = Some(end_runs);
+        settings.stdin_unknown = Some(unknown.clone());
+        let hosted = start_held(settings);
+        until("the head to start", || pids(&bin).len() == 1).await;
+        let first = holder_of_pi(&layout.data, "demo", pids(&bin)[0]).await;
+        assert!(ended.lock().unwrap().is_empty());
+        unknown.notify_one();
+        until("host_stdin_broken", || {
+            ended
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, reason)| *reason == "host_stdin_broken")
+        })
+        .await;
+        assert!(
+            proven_gone(&first.host.clone().unwrap().identity),
+            "the runs ended before the old Pi was stopped"
+        );
+        until("the head to start again", || pids(&bin).len() == 2).await;
+        let file = std::fs::canonicalize(&layout.session_file).unwrap();
+        let ended = ended.lock().unwrap().clone();
+        hosted.shutdown().await;
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert_eq!(std::fs::canonicalize(&ended[0].0).unwrap(), file);
+    }
+
     /// A head task's stand-in for launches: notes where each head's task reaches, and
     /// stops every launch at its start, so no process starts.
     fn stopping_launches() -> (
@@ -1556,3 +1709,59 @@ while :; do /bin/sleep 1; done
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod real;
 mod reply_order;
+
+/// Every command line to a held Pi is sent once: the holder may drop its record when it is
+/// written. A line without a command id of its own takes an id no other pipe takes, even a
+/// later pipe at the same generation (made after a lost link), whose count starts again.
+#[test]
+fn held_command_lines_are_sent_once_under_ids_no_other_pipe_takes() {
+    let command = line_mutation(3, 0, 1, r#"{"id":"thalamus-g3-p0-7","type":"prompt"}"#).unwrap();
+    assert_eq!(
+        (command.op_id.as_str(), command.once, command.subject),
+        ("thalamus-g3-p0-7", true, None)
+    );
+    assert_eq!(command.conflict.as_deref(), Some("stdin"));
+    let first = line_mutation(3, 0, 1, r#"{"type":"extension_ui_response"}"#).unwrap();
+    let later = line_mutation(3, 1, 1, r#"{"type":"extension_ui_response"}"#).unwrap();
+    assert!(first.once && later.once);
+    assert_ne!(first.op_id, later.op_id);
+    assert!(line_mutation(3, 0, 2, "not json").is_none());
+}
+
+/// A command line whose op is `unknown`, or one the holder refused behind such a line,
+/// breaks a held Pi's stdin; a written line, a line not sent, and any other refusal or
+/// failure don't. An `unknown` stdin op handed over at an attach breaks it too.
+#[test]
+fn only_a_line_that_may_be_partly_written_breaks_a_held_pis_stdin() {
+    use super::supervise::{stdin_broken, stdin_broken_at_handover};
+    use crate::holder::attached::MutateError;
+    use crate::holder::protocol::{OpRecord, OpState};
+    let op = |state, result: serde_json::Value| OpRecord {
+        op_id: "thalamus-g1-p0-1".into(),
+        fingerprint: String::new(),
+        conflict: Some("stdin".into()),
+        state,
+        result: Some(result),
+        once: true,
+        subject: None,
+    };
+    assert!(stdin_broken(&Ok(op(OpState::Unknown, json!({"error": "lost"})))).is_some());
+    assert!(stdin_broken(&Err(MutateError::Refused {
+        code: "blocked_by_unknown_op".into(),
+        message: "resolve it first".into(),
+    }))
+    .is_some());
+    assert!(stdin_broken(&Ok(op(OpState::Done, json!({"written": true})))).is_none());
+    assert!(stdin_broken(&Ok(op(OpState::Done, json!({"error": "not_sent"})))).is_none());
+    assert!(stdin_broken(&Err(MutateError::Refused {
+        code: "stale_generation".into(),
+        message: "displaced".into(),
+    }))
+    .is_none());
+    assert!(stdin_broken(&Err(MutateError::Failed(
+        "the holder's connection ended".into()
+    )))
+    .is_none());
+    assert!(stdin_broken_at_handover(&[op(OpState::Unknown, json!({}))]).is_some());
+    assert!(stdin_broken_at_handover(&[op(OpState::Pending, json!({}))]).is_none());
+}

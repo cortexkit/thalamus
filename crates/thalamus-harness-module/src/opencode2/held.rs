@@ -26,7 +26,7 @@ pub(crate) struct Held {
     /// The server's client, through the holder's host-call listener.
     pub client: Arc<Client>,
     pub endpoint: HolderEndpoint,
-    attached: Attached,
+    attached: Arc<Attached>,
 }
 
 impl Held {
@@ -64,8 +64,14 @@ impl Held {
             record: attached.record.clone(),
             client,
             endpoint,
-            attached,
+            attached: Arc::new(attached),
         })
+    }
+
+    /// The attachment itself, for work that must not wait on the server's lock (reading
+    /// an op's outcome from the server and resolving it).
+    pub(crate) fn attachment(&self) -> Arc<Attached> {
+        self.attached.clone()
     }
 
     /// Why the attachment ended, once it has.

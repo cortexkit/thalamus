@@ -33,7 +33,7 @@
 //! The plugin digest is the content of the plugin folder: OpenCode 2's bridge plugin
 //! folder, or a Pi head's extension folder.
 
-use super::compat::{Digests, Expectation, Source, Verdict};
+use super::compat::{Digests, Expectation, Source};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io;
@@ -227,12 +227,19 @@ fn opencode2_expectation(root: &Path, relay: bool) -> Option<Expectation> {
     })
 }
 
-/// The held hosts in `root` this build must not keep across a restart into itself, each
-/// named with its verdict: a host to replace (its plugin digest differs) or to leave (this
-/// build's plugin digest can't be computed). A launch digest that differs keeps the host
-/// ([`Verdict::AdoptFlagged`]); a host this build's configuration doesn't name any more is
-/// left to the hosts' own reconcile. Records proven Gone, and records that can't be read,
-/// don't count.
+/// The held hosts in `root` this build must not keep across a restart into itself: only
+/// those the next start can neither adopt nor replace, which are those whose protocols this
+/// build doesn't serve. Every other host is kept for the next start to judge alone:
+/// - one to replace (its plugin digest differs, [`Verdict::Replace`]): the next start stops
+///   that host through its holder and launches it fresh, and every other host's turns go
+///   on;
+/// - one to leave (this build's plugin digest can't be computed, [`Verdict::Leave`]): it is
+///   already unadopted in this instance, by the same measurement, and stays so in the next
+///   until its plugin can be measured;
+/// - one launched with other settings ([`Verdict::AdoptFlagged`]) is adopted, and one this
+///   build's configuration doesn't name any more is left to the hosts' own reconcile.
+///
+/// Records proven Gone, and records that can't be read, don't count.
 pub fn not_adoptable(root: &Path) -> Vec<String> {
     let mut compat = super::compat::Compat::this_build();
     compat.digests = expectations(root);
@@ -254,11 +261,7 @@ pub fn not_adoptable(root: &Path) -> Vec<String> {
         if super::record::absence(&record) == super::record::Absence::Gone {
             continue;
         }
-        match compat.verdict(&record) {
-            Verdict::Replace(reason) => refused.push(format!("to be replaced: {reason}")),
-            Verdict::Leave(reason) => refused.push(format!("left unadopted: {reason}")),
-            Verdict::NotConfigured | Verdict::Adopt | Verdict::AdoptFlagged(_) => {}
-        }
+        refused.extend(compat.problems(&record));
     }
     refused
 }
@@ -281,8 +284,8 @@ pub const NEXT_BUILD_CHECK_BOUND: std::time::Duration = std::time::Duration::fro
 /// next, or why not. That instance runs the executable at this instance's placed path
 /// ([`note_placed_image`]), which a deploy may have replaced.
 /// - The same image as this instance runs: the next instance is this build, so the hosts
-///   are kept unless one of them is to be replaced or left by this build's own measurement
-///   now ([`not_adoptable`]).
+///   are kept unless one of them speaks a protocol this build doesn't serve
+///   ([`not_adoptable`]); a host to replace is replaced by the next start alone.
 /// - Another image: only that build can say whether it adopts them, so its
 ///   `stage-compatibility` judges the held records against the configuration it will start
 ///   with, within `bound`. Only an answer of `restart` keeps the hosts; a `terminal` or

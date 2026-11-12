@@ -64,6 +64,9 @@ pub(crate) struct Attached {
     /// The holder's host-call listener and this generation's token, for a host with a
     /// control listener of its own.
     pub proxy: Option<ProxyGrant>,
+    /// The op records not yet done that the holder handed over at this attach: ops earlier
+    /// instances sent, whose outcome this one may have to read from the host and resolve.
+    pub handed_ops: Vec<OpRecord>,
     writer: Arc<tokio::sync::Mutex<AttachmentWriter>>,
     replies: Arc<Mutex<Replies>>,
     ended: tokio::sync::watch::Receiver<Option<End>>,
@@ -94,6 +97,34 @@ impl Attached {
         plugin: Option<PluginAnswerer>,
         compat: &super::compat::Compat,
     ) -> Result<Self, String> {
+        Self::attach_for(dir, record, generation, wait, events, plugin, compat, false).await
+    }
+
+    /// [`Self::attach`] to a host this build is to replace
+    /// ([`super::client::to_replace`]), only to stop it: its events are dropped, and its
+    /// plugin's requests are answered `503 recovering`.
+    pub(crate) async fn attach_to_replace(
+        dir: &Path,
+        record: &HolderRecord,
+        generation: u64,
+        wait: std::time::Duration,
+        compat: &super::compat::Compat,
+    ) -> Result<Self, String> {
+        let (events, _dropped) = tokio::sync::mpsc::unbounded_channel();
+        Self::attach_for(dir, record, generation, wait, events, None, compat, true).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn attach_for(
+        dir: &Path,
+        record: &HolderRecord,
+        generation: u64,
+        wait: std::time::Duration,
+        events: tokio::sync::mpsc::UnboundedSender<HeldEvent>,
+        plugin: Option<PluginAnswerer>,
+        compat: &super::compat::Compat,
+        to_replace: bool,
+    ) -> Result<Self, String> {
         let credentials = Credentials::of(dir, record)
             .map_err(|error| format!("the holder's secret can't be read: {error}"))?;
         // The start's preflight already waited the hello bound on this holder, which didn't
@@ -104,21 +135,26 @@ impl Attached {
                 record.holder.identity.pid
             ));
         }
-        let attachment = tokio::time::timeout(
-            wait,
-            holders::hello_checked(&credentials, super::instance(), generation, compat),
-        )
-        .await
-        .map_err(|_| {
-            format!(
-                "holder {} didn't answer within {wait:?}",
-                record.holder.identity.pid
-            )
-        })?
-        .map_err(|error| format!("holder {}: {error}", record.holder.identity.pid))?;
+        let hello = async {
+            if to_replace {
+                holders::hello_to_replace(&credentials, super::instance(), generation, compat).await
+            } else {
+                holders::hello_checked(&credentials, super::instance(), generation, compat).await
+            }
+        };
+        let attachment = tokio::time::timeout(wait, hello)
+            .await
+            .map_err(|_| {
+                format!(
+                    "holder {} didn't answer within {wait:?}",
+                    record.holder.identity.pid
+                )
+            })?
+            .map_err(|error| format!("holder {}: {error}", record.holder.identity.pid))?;
         let proxy = attachment.proxy.clone();
         let generation = attachment.generation;
         let record = attachment.record.clone();
+        let handed_ops = attachment.ops.clone();
         let (reader, mut writer) = attachment.split();
         // Every event from a full catch-up on: a new attachment knows nothing yet.
         writer
@@ -140,6 +176,7 @@ impl Attached {
             record,
             generation,
             proxy,
+            handed_ops,
             writer,
             replies,
             ended,
@@ -176,6 +213,18 @@ impl Attached {
 
     /// The answer to request `id`, at most `within` from now.
     async fn answer(&self, id: u64, within: std::time::Duration) -> Result<Value, String> {
+        match self.answer_or_refusal(id, within).await? {
+            Ok(answer) => Ok(answer),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// [`Self::answer`], with a refusal kept apart from a failure to get any answer.
+    async fn answer_or_refusal(
+        &self,
+        id: u64,
+        within: std::time::Duration,
+    ) -> Result<Result<Value, ClientError>, String> {
         let (sender, answer) = tokio::sync::oneshot::channel();
         {
             let mut replies = self.replies.lock().unwrap_or_else(|p| p.into_inner());
@@ -189,10 +238,40 @@ impl Attached {
             }
         }
         match tokio::time::timeout(within, answer).await {
-            Ok(Ok(Ok(answer))) => Ok(answer),
-            Ok(Ok(Err(error))) => Err(error.to_string()),
+            Ok(Ok(answer)) => Ok(answer),
             Ok(Err(_)) => Err("the holder's connection ended".into()),
             Err(_) => Err("the holder didn't answer in time".into()),
+        }
+    }
+
+    /// Settle op `op_id`, whose outcome the holder couldn't confirm, with `outcome`, what
+    /// this instance read of it from the host, at this attachment's generation: the op is
+    /// done, and work the holder held back behind it may run. Answers the op's record as
+    /// it stands after (an op not yet `unknown` is left as it was), or `None` when the
+    /// holder holds no such op.
+    pub(crate) async fn resolve(
+        &self,
+        op_id: &str,
+        outcome: Value,
+    ) -> Result<Option<OpRecord>, String> {
+        let id = self
+            .writer
+            .lock()
+            .await
+            .resolve(op_id, outcome)
+            .await
+            .map_err(|error| error.to_string())?;
+        match self
+            .answer_or_refusal(id, std::time::Duration::from_secs(10))
+            .await?
+        {
+            Ok(answer) => serde_json::from_value(answer)
+                .map(Some)
+                .map_err(|error| error.to_string()),
+            Err(ClientError::Refused { code, .. }) if code == super::protocol::code::NO_SUCH_OP => {
+                Ok(None)
+            }
+            Err(error) => Err(error.to_string()),
         }
     }
 
@@ -212,21 +291,50 @@ impl Attached {
     }
 
     /// Send `mutation` at this attachment's generation, and its op record once it is done
-    /// or `unknown`, at most `within` from now.
+    /// or `unknown`, at most `within` from now. A refusal keeps the holder's code, so the
+    /// caller can tell work held back behind an `unknown` op from any other failure.
     pub(crate) async fn mutate(
         &self,
         mutation: Mutation,
         within: std::time::Duration,
-    ) -> Result<OpRecord, String> {
+    ) -> Result<OpRecord, MutateError> {
         let id = self
             .writer
             .lock()
             .await
             .mutate(mutation)
             .await
-            .map_err(|error| error.to_string())?;
-        let answer = self.answer(id, within).await?;
-        serde_json::from_value(answer).map_err(|error| error.to_string())
+            .map_err(|error| MutateError::Failed(error.to_string()))?;
+        match self
+            .answer_or_refusal(id, within)
+            .await
+            .map_err(MutateError::Failed)?
+        {
+            Ok(answer) => serde_json::from_value(answer)
+                .map_err(|error| MutateError::Failed(error.to_string())),
+            Err(ClientError::Refused { code, message }) => {
+                Err(MutateError::Refused { code, message })
+            }
+            Err(error) => Err(MutateError::Failed(error.to_string())),
+        }
+    }
+}
+
+/// Why [`Attached::mutate`] has no op record to answer.
+#[derive(Debug)]
+pub(crate) enum MutateError {
+    /// The holder refused the mutation, with its code.
+    Refused { code: String, message: String },
+    /// The mutation or its answer was lost on the way.
+    Failed(String),
+}
+
+impl std::fmt::Display for MutateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused { code, message } => write!(f, "refused {code}: {message}"),
+            Self::Failed(why) => f.write_str(why),
+        }
     }
 }
 

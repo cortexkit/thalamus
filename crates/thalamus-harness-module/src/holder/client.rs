@@ -535,7 +535,7 @@ pub async fn hello(
     instance: &str,
     generation: u64,
 ) -> Result<Attachment, ClientError> {
-    hello_inner(credentials, instance, generation, None).await
+    hello_inner(credentials, instance, generation, None, Purpose::Serve).await
 }
 
 /// [`hello`], attaching only if this build can serve the host as the holder records it
@@ -548,7 +548,71 @@ pub async fn hello_checked(
     generation: u64,
     compat: &super::compat::Compat,
 ) -> Result<Attachment, ClientError> {
-    hello_inner(credentials, instance, generation, Some(compat)).await
+    hello_inner(
+        credentials,
+        instance,
+        generation,
+        Some(compat),
+        Purpose::Serve,
+    )
+    .await
+}
+
+/// [`hello_checked`] for a host this build is to replace ([`to_replace`]), attaching only
+/// to stop it: this build serves every protocol the host and its holder speak, so it can
+/// stop it through its holder, but must not serve the host's plugin. A host this build
+/// would adopt or leave is left as it was, as a host it can't serve is.
+pub async fn hello_to_replace(
+    credentials: &Credentials,
+    instance: &str,
+    generation: u64,
+    compat: &super::compat::Compat,
+) -> Result<Attachment, ClientError> {
+    hello_inner(
+        credentials,
+        instance,
+        generation,
+        Some(compat),
+        Purpose::Replace,
+    )
+    .await
+}
+
+/// What an instance attaches to a holder for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Purpose {
+    /// To serve its host: the host's record must pass [`super::compat::Compat::check`].
+    Serve,
+    /// Only to stop its host, which this build is to replace ([`to_replace`]).
+    Replace,
+}
+
+/// Why this build is to replace the host `record` names: it serves every protocol the
+/// record names, so it can attach and stop the host, but the host's plugin isn't this
+/// build's ([`super::compat::Verdict::Replace`]). `None` for a host it can't serve at
+/// all, adopts, or leaves.
+pub(crate) fn to_replace(compat: &super::compat::Compat, record: &HolderRecord) -> Option<String> {
+    if !compat.problems(record).is_empty() {
+        return None;
+    }
+    match compat.verdict(record) {
+        super::compat::Verdict::Replace(reason) => Some(reason),
+        _ => None,
+    }
+}
+
+/// Whether an instance may attach to the host `record` names for `purpose`.
+fn admits(
+    compat: &super::compat::Compat,
+    record: &HolderRecord,
+    purpose: Purpose,
+) -> Result<(), String> {
+    match purpose {
+        Purpose::Serve => compat.check(record),
+        Purpose::Replace => to_replace(compat, record)
+            .map(drop)
+            .ok_or_else(|| "not a host this build replaces".to_owned()),
+    }
 }
 
 async fn hello_inner(
@@ -556,6 +620,7 @@ async fn hello_inner(
     instance: &str,
     generation: u64,
     compat: Option<&super::compat::Compat>,
+    purpose: Purpose,
 ) -> Result<Attachment, ClientError> {
     let (mut reader, mut writer, protocol, proof) = open(credentials).await?;
     protocol::send(
@@ -581,7 +646,7 @@ async fn hello_inner(
     let compat = again.as_ref().or(compat);
     if let (Some(compat), FromHolder::Offered { record, .. }) = (compat, &answer) {
         // Dropping the connection here leaves the holder exactly as it was.
-        compat.check(record).map_err(ClientError::Skew)?;
+        admits(compat, record, purpose).map_err(ClientError::Skew)?;
         protocol::send(&mut writer, &ToHolder::Confirm).await?;
         answer = expect(&mut reader).await?;
     }
@@ -597,7 +662,7 @@ async fn hello_inner(
             // A holder of a build without `offered` attached at once; this instance still
             // won't serve a host it can't, though the holder has recorded its generation.
             if let Some(compat) = compat {
-                compat.check(&record).map_err(ClientError::Skew)?;
+                admits(compat, &record, purpose).map_err(ClientError::Skew)?;
             }
             Ok(Attachment {
                 reader,
@@ -697,6 +762,25 @@ impl AttachmentWriter {
             body: base64::engine::general_purpose::STANDARD.encode(body),
         };
         Ok(protocol::send(&mut self.writer, &message).await?)
+    }
+
+    /// Settle `unknown` op `op_id` with what the host shows it did, at this attachment's
+    /// generation; answers the request's id, which the op's record comes back under.
+    pub async fn resolve(
+        &mut self,
+        op_id: &str,
+        outcome: serde_json::Value,
+    ) -> Result<u64, ClientError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let message = ToHolder::Resolve {
+            id,
+            generation: self.generation,
+            op_id: op_id.into(),
+            outcome,
+        };
+        protocol::send(&mut self.writer, &message).await?;
+        Ok(id)
     }
 }
 

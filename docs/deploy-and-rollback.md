@@ -83,16 +83,21 @@ THALAMUS_HARNESS_CONFIG=<configuration the staged build will start with> \
 It reads only the holders' records and the configuration; it never contacts a holder,
 opens the store or starts a host. It prints one JSON object whose `placement` is:
 
-- `restart`: the staged build adopts every kept host, so a restart keeps them and their
-  turns go on (§3.2). Hosts it would adopt with other launch settings than it would start
-  them with (a newer auth package or Node, say) are listed in `flagged`; they keep their
+- `restart`: the staged build serves every kept host's protocols, so a restart keeps the
+  hosts (§3.2). Hosts it would adopt with other launch settings than it would start them
+  with (a newer auth package or Node, say) are listed in `flagged`; they keep their
   settings until their next start, and the module names them in its health detail
-  without being degraded.
+  without being degraded. Hosts whose plugin (the OpenCode 2 plugin folder or a Pi
+  head's extension folder) differs from the staged build's are listed in `replaced`: at
+  the restart the staged build stops each of them alone, through its holder, and starts
+  it fresh with its own plugin. Those hosts' turns end at the restart (their runs end
+  `interrupted` with `plugin_replaced`); every other host's turns go on. So a card that
+  changes only the Pi extension restarts the module, replaces the Pi processes and keeps
+  the OpenCode 2 server and its turns.
 - `terminal`: the hosts must be stopped before the staged build starts (§3.3). The
   reasons are listed: in `protocols`, a protocol of a kept host that the staged build
-  doesn't serve; in `digests`, a host whose plugin (the OpenCode 2 plugin folder or the
-  Pi extension folder) differs from the staged build's, or that its configuration no
-  longer names.
+  doesn't serve, or a kept host whose record names no protocols; in `digests`, a host its
+  configuration no longer names.
 - `refused` (exit `1`): the staged build can't measure its own plugin folder for a kept
   host, usually because the host code isn't placed. Fix that and run the check again.
 

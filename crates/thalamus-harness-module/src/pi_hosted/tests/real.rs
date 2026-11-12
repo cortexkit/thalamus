@@ -396,6 +396,7 @@ impl Rig {
             )),
             session_files: Default::default(),
             test_hook: None,
+            stdin_unknown: None,
         }
     }
 

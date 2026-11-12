@@ -647,10 +647,10 @@ async fn held_digests_never_refuse_the_start_and_only_a_plugin_difference_ends_a
         "{classified:?}"
     );
     drop(classified);
-    let refused = crate::holder::digest::not_adoptable(data.path());
-    assert!(
-        refused.len() == 1 && refused[0].contains("plugin digest"),
-        "{refused:?}"
+    assert_eq!(
+        crate::holder::digest::not_adoptable(data.path()),
+        Vec::<String>::new(),
+        "a plugin difference ended a restart rather than leave the host for the next start to replace"
     );
     tokio::task::spawn_blocking(move || end(&mut replaced))
         .await
