@@ -1728,7 +1728,7 @@ impl Runner {
                     .await;
                 return Err(error.into());
             }
-            self.publish_billing(None)?;
+            self.publish_billing_change(None, &session)?;
             return Ok(json!({"started": true}));
         }
         self.accept(
@@ -2328,7 +2328,7 @@ impl Runner {
                     .0;
             }
         }
-        self.publish_billing(None)?;
+        self.publish_billing_change(base.as_deref().map(billing::declared_part), &session)?;
         // The conformance kit's Admitted and SendRecorded crash points both fire here:
         // after the transaction above has durably written the session, this send and its
         // run, and before the prompt is handed to the host. A crash here must leave the
@@ -2589,10 +2589,7 @@ impl Runner {
             .read(&session_ref, |tx| tx.adopt(&request.send_id))?;
         if let Some(earlier) = earlier {
             return match request.reused_field(&earlier.request) {
-                None => {
-                    self.publish_billing(None)?;
-                    Ok(serde_json::to_value(earlier.reply).expect("adopt reply is JSON"))
-                }
+                None => Ok(serde_json::to_value(earlier.reply).expect("adopt reply is JSON")),
                 Some(field) => Err(Refusal::new(
                     errors::SEND_ID_REUSE,
                     "send_id was used to adopt another plan",
@@ -2610,6 +2607,7 @@ impl Runner {
             )
         })?;
         let mut record = record.expect("a plan was applied, so the session exists");
+        let before = billing::declared_part(&record);
         let mut reply = AdoptReply::new(&sent);
         let catalog = self
             .store
@@ -2640,7 +2638,9 @@ impl Runner {
             tx.event(json!({"event": "adopted", "send_id": adoption.request.send_id}));
             Ok(())
         })?;
-        self.publish_billing(None)?;
+        if let Some(record) = &bound {
+            self.publish_billing_change(Some(before), record)?;
+        }
         Ok(serde_json::to_value(adoption.reply).expect("adopt reply is JSON"))
     }
 

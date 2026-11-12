@@ -14,6 +14,10 @@ use std::{
     time::Duration,
 };
 
+#[cfg(test)]
+#[path = "billing/tests.rs"]
+mod tests;
+
 const GRACE_MS: u64 = 60_000;
 const OVERDUE_MS: u64 = 24 * 60 * 60 * 1000;
 const REQUEST_BUDGET: Duration = Duration::from_secs(2);
@@ -130,9 +134,58 @@ pub(crate) struct Billing {
     module_root: PathBuf,
     directory: PathBuf,
     document: Mutex<Document>,
+    publication: Mutex<()>,
     transport: Option<Arc<dyn Transport>>,
     watermark: tokio::sync::Mutex<(Option<u64>, Option<u64>)>,
+    #[cfg(test)]
+    pub(super) publish_reads: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(super) after_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    pub(super) writer_hold: Mutex<Duration>,
 }
+
+/// Only these session facts affect a billing declaration. Keep entry construction
+/// and send's change detection on this projection so they cannot drift apart.
+#[derive(Debug, PartialEq)]
+pub(super) struct DeclaredPart {
+    harness: String,
+    native: Option<String>,
+    folder: Option<String>,
+    head: bool,
+    owner: Principal,
+}
+
+pub(super) fn declared_part(session: &SessionRecord) -> DeclaredPart {
+    let shared = session.harness == crate::opencode2::HARNESS;
+    DeclaredPart {
+        harness: session.harness.clone(),
+        native: shared
+            .then(|| session.host.as_ref().map(|host| host.native_id.0.clone()))
+            .flatten(),
+        folder: (!shared)
+            .then(|| session.host.as_ref().map(|host| host.host.id.0.clone()))
+            .flatten(),
+        head: shared && session.head,
+        owner: session.owner.principal.clone(),
+    }
+}
+
+impl DeclaredPart {
+    fn owner_principal(&self) -> Result<String, Error> {
+        match &self.owner {
+            Principal::Reserved { module_id } => Ok(module_id.clone()),
+            Principal::Direct => Ok(crate::MODULE_ID.to_owned()),
+            Principal::Unverified => Err("OpenCode billing owner is not attested".into()),
+        }
+    }
+}
+
+pub(crate) type BillingSnapshot = (
+    Vec<(String, SessionRecord)>,
+    Vec<ForkItem>,
+    Vec<super::store::scenario_copies::Copy>,
+);
 
 impl Billing {
     fn open(module_root: &Path, transport: Option<Arc<dyn Transport>>) -> Result<Self, Error> {
@@ -153,22 +206,52 @@ impl Billing {
             module_root: module_root.canonicalize()?,
             directory,
             document: Mutex::new(document),
+            publication: Mutex::new(()),
             transport,
             watermark: tokio::sync::Mutex::new((None, None)),
+            #[cfg(test)]
+            publish_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            after_read: Mutex::new(None),
+            #[cfg(test)]
+            writer_hold: Mutex::new(Duration::ZERO),
         })
     }
 
-    /// Called under the store's writer fence. The file remembers only publication
-    /// timestamps; membership and ownership always come from the runner's records.
+    /// Serialize publications before taking their read snapshots, so an earlier
+    /// picture cannot overwrite a later one. Readers of the last document never
+    /// take this lock. Only installing prepared bytes needs the store's writer fence.
     pub(crate) fn publish(
         &self,
-        sessions: Vec<(String, SessionRecord)>,
-        forks: Vec<ForkItem>,
-        copies: Vec<super::store::scenario_copies::Copy>,
+        read: impl FnOnce() -> Result<BillingSnapshot, Error>,
+        install: impl FnOnce(&Path) -> Result<(), Error>,
         done: Option<&str>,
         clock: &dyn Fn() -> u64,
     ) -> Result<Option<u64>, Error> {
-        let mut document = self.document.lock().unwrap_or_else(|p| p.into_inner());
+        let _publication = self.publication.lock().unwrap_or_else(|p| p.into_inner());
+        let (sessions, forks, copies) = read()?;
+        #[cfg(test)]
+        if let Some(hook) = self.after_read.lock().unwrap().take() {
+            hook();
+        }
+        let document = self
+            .document
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let previous_shared: BTreeMap<_, _> = document
+            .shared_sessions()
+            .map(|item| (item.session_ref.as_str(), item))
+            .collect();
+        let mut previous_folders: BTreeMap<&str, Vec<&Root>> = BTreeMap::new();
+        let mut previous_paths = BTreeMap::new();
+        for root in document.folders() {
+            previous_folders
+                .entry(&root.session_ref)
+                .or_default()
+                .push(root);
+            previous_paths.insert((root.path.as_path(), root.session_ref.as_str()), root);
+        }
         let mut roots = BTreeMap::new();
         let mut done_at = None;
         let mut shared: Vec<SharedSession> = Vec::new();
@@ -177,26 +260,23 @@ impl Billing {
             .map(|copy| (copy.session_ref.clone(), copy))
             .collect();
         for (reference, session) in sessions {
+            let session = declared_part(&session);
             if session.harness == crate::opencode2::HARNESS {
                 // OpenCode's own id: the live handle's, else the one published before
                 // (a host being relaunched has no handle until it is back).
                 let Some(native) = session
-                    .host
-                    .as_ref()
-                    .map(|host| host.native_id.0.clone())
+                    .native
+                    .clone()
                     .or_else(|| copies.get(&reference).map(|copy| copy.native.clone()))
                     .or_else(|| {
-                        document
-                            .shared_sessions()
-                            .find(|item| item.session_ref == reference)
+                        previous_shared
+                            .get(reference.as_str())
                             .map(|item| item.session.clone())
                     })
                 else {
                     continue;
                 };
-                let previous = document
-                    .shared_sessions()
-                    .find(|item| item.session_ref == reference);
+                let previous = previous_shared.get(reference.as_str());
                 // A head's session is the head's; it is never finished here.
                 let timestamp = previous
                     .filter(|_| !session.head)
@@ -207,7 +287,7 @@ impl Billing {
                 shared.push(SharedSession {
                     session: native,
                     session_ref: reference.clone(),
-                    owner_principal: owner_principal(&session)?,
+                    owner_principal: session.owner_principal()?,
                     state: if timestamp.is_some()
                         || (!session.head && done == Some(reference.as_str()))
                     {
@@ -223,15 +303,16 @@ impl Billing {
                 });
                 continue;
             }
-            let Some(host) = &session.host else {
+            let Some(name) = session.folder.as_deref() else {
                 // Restarting a host to apply a changed plan clears its handle until
                 // relaunch succeeds. Keep its last store-derived declaration meanwhile.
-                for previous in document
-                    .folders()
-                    .filter(|root| root.session_ref == reference)
+                for previous in previous_folders
+                    .get(reference.as_str())
+                    .into_iter()
+                    .flatten()
                 {
                     if previous.path.exists() {
-                        let mut root = previous.clone();
+                        let mut root = (*previous).clone();
                         let head = root
                             .path
                             .strip_prefix(&self.module_root)
@@ -253,7 +334,6 @@ impl Billing {
                 }
                 continue;
             };
-            let name = &host.host.id.0;
             if !name.starts_with("launch-") || Path::new(name).components().count() != 1 {
                 continue;
             }
@@ -283,9 +363,7 @@ impl Billing {
             if path != expected {
                 return Err("OpenCode billing folder contains a symlink".into());
             }
-            let previous = document
-                .folders()
-                .find(|root| root.path == path && root.session_ref == reference);
+            let previous = previous_paths.get(&(path.as_path(), reference.as_str()));
             let timestamp = if head {
                 None
             } else {
@@ -297,7 +375,7 @@ impl Billing {
             let root = Root {
                 path: path.clone(),
                 session_ref: reference.clone(),
-                owner_principal: owner_principal(&session)?,
+                owner_principal: session.owner_principal()?,
                 state: if timestamp.is_some() || (!head && done == Some(reference.as_str())) {
                     "done"
                 } else {
@@ -328,9 +406,8 @@ impl Billing {
         // A fork's child is done once the fork has finished; `done` naming a fork only
         // asks when it was first published done.
         for fork in forks {
-            let timestamp = document
-                .shared_sessions()
-                .find(|item| item.session_ref == fork.fork_id)
+            let timestamp = previous_shared
+                .get(fork.fork_id.as_str())
                 .and_then(|item| item.done_at_ms);
             if done == Some(fork.fork_id.as_str()) {
                 done_at = timestamp;
@@ -395,14 +472,18 @@ impl Billing {
                 }
             }
         }
-        if *document != next || !self.directory.join("roots.json").exists() {
-            self.write(&next)?;
-            *document = next;
+        if document != next || !self.directory.join("roots.json").exists() {
+            self.write(&serde_json::to_vec(&next)?, install)?;
+            *self.document.lock().unwrap_or_else(|p| p.into_inner()) = next;
         }
         Ok(done_at)
     }
 
-    fn write(&self, document: &Document) -> Result<(), Error> {
+    fn write(
+        &self,
+        bytes: &[u8],
+        install: impl FnOnce(&Path) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let temporary = self
             .directory
             .join(format!(".roots-{}.tmp", uuid::Uuid::new_v4()));
@@ -415,10 +496,9 @@ impl Billing {
                 options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
             }
             let mut file = options.open(&temporary)?;
-            file.write_all(&serde_json::to_vec(document)?)?;
+            file.write_all(bytes)?;
             file.sync_all()?;
-            std::fs::rename(&temporary, self.directory.join("roots.json"))?;
-            std::fs::File::open(&self.directory)?.sync_all()?;
+            install(&temporary)?;
             Ok(())
         })();
         if result.is_err() {
@@ -480,14 +560,24 @@ impl Billing {
 
 /// The module that started `session`, as the bare module id the roots file records.
 pub(super) fn owner_principal(session: &SessionRecord) -> Result<String, Error> {
-    match &session.owner.principal {
-        Principal::Reserved { module_id } => Ok(module_id.clone()),
-        Principal::Direct => Ok(crate::MODULE_ID.to_owned()),
-        Principal::Unverified => Err("OpenCode billing owner is not attested".into()),
-    }
+    declared_part(session).owner_principal()
 }
 
 impl Runner {
+    /// Publish after a write changes a declaration input; writes of any new input
+    /// must call this helper too. Retention sweeps reconcile missed write sites:
+    /// a missed change delays the declaration until the next sweep, never loses it.
+    pub(super) fn publish_billing_change(
+        &self,
+        before: Option<DeclaredPart>,
+        session: &SessionRecord,
+    ) -> Result<(), Error> {
+        if before != Some(declared_part(session)) {
+            self.publish_billing(None)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn enable_billing(
         &self,
         module_root: &Path,

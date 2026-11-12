@@ -710,6 +710,7 @@ impl Runner {
         if session.parked && self.quiescent(session_ref) {
             return Ok(());
         }
+        let declared_before = billing::declared_part(&session);
         self.store.write(session_ref, |tx| {
                 let sends: Vec<SendRecord> = tx.sends()?;
                 let runs: Vec<RunRecord> = tx.runs()?;
@@ -752,6 +753,7 @@ impl Runner {
         }
         self.store
             .write(session_ref, |tx| tx.put_session(&session, self.now()))?;
+        self.publish_billing_change(Some(declared_before), &session)?;
         if session.parked_recovery {
             self.store
                 .write(session_ref, |tx| tx.clear_parked_recovery())?
@@ -2506,8 +2508,10 @@ impl Runner {
                 .step_limit_refusals(&session.key, &host.id)
         };
         if changed {
+            let mut declared_before = Some(billing::declared_part(&original));
             self.store.write(session_ref, |tx| {
                 if let Some(stored) = tx.session::<SessionRecord>()? {
+                    declared_before = Some(billing::declared_part(&stored));
                     carry_concurrent_writes(&original, &stored, &mut session);
                 }
                 tx.put_session(&session, now)?;
@@ -2532,6 +2536,7 @@ impl Runner {
                 }
                 Ok(())
             })?;
+            self.publish_billing_change(declared_before, &session)?;
         }
         let stop_host = idle_abandoned && !session.head;
         if stop_host {
