@@ -753,6 +753,11 @@ impl Tx<'_> {
         self.tx.execute("UPDATE harness_runner_session SET record=json_remove(record,'$.restore_recovery') WHERE session_ref=?1", [self.session_ref])?;
         Ok(())
     }
+    /// The session's compaction provider must be sent Setup again before anything else
+    /// ([`crate::neutral::store::forget_setup`]).
+    pub(crate) fn forget_compaction_setup(&self) -> rusqlite::Result<()> {
+        crate::neutral::store::forget_setup(self.tx, self.session_ref)
+    }
     pub(crate) fn set_parking_flags(
         &self,
         parked: bool,

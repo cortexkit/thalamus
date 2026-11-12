@@ -15,6 +15,18 @@ pub(super) fn lineage_id(session_ref: &str, generation: u64) -> String {
     format!("lin_g{generation}_{hex}")
 }
 
+/// Why a session moves to a new history line ([`Runner::move_lineage`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LineMove {
+    /// After a restore of an older store: the move also marks the session's compaction
+    /// Setup unanswered.
+    Restore,
+    /// Any other move, which leaves the session's compaction state as it is. Only tests
+    /// move a line this way today.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Plain,
+}
+
 /// What the host's server says about an undo's candidate cut: the driver answers from the
 /// server's API, a test from its fixture. See [`Runner::undo_in_place`].
 #[async_trait::async_trait]
@@ -809,16 +821,25 @@ impl Runner {
             &lost.session,
             &mut session,
             lineage_id(&lost.session, generation),
+            LineMove::Restore,
         )
     }
 
     /// Move the session to a new history line id, keeping its stored entries. The
     /// store raises the session's history version with the move.
+    ///
+    /// A move after a store restore also marks the session's compaction Setup unanswered,
+    /// in the same write: the restored store's statements to the provider may carry
+    /// stamps below ones it already holds, and only a Setup may lower the provider's
+    /// stamp, so the session's next statement must be its Setup. Doing it in the same
+    /// write leaves no moment where the session is on its new line and still counts as
+    /// set up.
     pub(super) fn move_lineage(
         &self,
         session_ref: &str,
         session: &mut SessionRecord,
         lineage: String,
+        kind: LineMove,
     ) -> Result<(), Error> {
         let old = std::mem::replace(&mut session.lineage, lineage);
         let now = self.now();
@@ -830,6 +851,9 @@ impl Runner {
             // session gathered over its life.
             tx.retarget_lineage(&old, &new)?;
             tx.put_session(&*session, now)?;
+            if kind == LineMove::Restore {
+                tx.forget_compaction_setup()?;
+            }
             Ok(())
         })?;
         Ok(())
@@ -840,6 +864,7 @@ impl Runner {
     /// session that comes back under the same id never reuses one.
     pub(super) fn erase_compaction(&self, session_ref: &str, served: u64) -> bool {
         self.forget_step_waits(session_ref);
+        self.forget_requests(session_ref);
         if let Some(compaction) = self.compaction() {
             if let Err(error) = compaction.sessions.erase(session_ref, served) {
                 tracing::warn!(target: "runner", reason = "erase_failed", error = %error, "compaction records were not erased");
@@ -970,7 +995,7 @@ mod move_tests {
         let line = format!("{}-moved", session.lineage);
         crate::runner::store::records::take_cost();
         f.runner
-            .move_lineage(&key, &mut session, line.clone())
+            .move_lineage(&key, &mut session, line.clone(), LineMove::Plain)
             .unwrap();
         let cost = crate::runner::store::records::take_cost();
         assert_eq!(

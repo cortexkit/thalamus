@@ -69,6 +69,8 @@ LOCAL_HOST_BINARY = {
     # showed under that number, with the app's client_message_id.
     "thalamus-harness-module pi_head::open::tests::real_pi_tag_read_answers_a_person_message",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_applies_a_plan_change_at_the_next_run",
+    # session.plan_view isn't served on real Pi: the read is refused as an undeclared op.
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_refuses_plan_view",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_a_tool_change_strips_earlier_signed_reasoning",
     # The same Pi: a deferred plan change keeps the old surface on the same model and
     # applies at the run after the person switches Pi to another model.
@@ -154,6 +156,9 @@ LOCAL_HOST_BINARY = {
     # tools, and reads them back.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_runs_a_turn_and_stores_it",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_sessions_each_get_their_own_plan_tools",
+    # session.plan_view on real OpenCode 2: the view against what the model was sent, a
+    # pending change and its note, and the view after it applies.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_plan_view_is_what_the_model_was_sent",
     # Agent streams on each real host (OpenCode 2 in THALAMUS_OPENCODE2_BIN, Pi in PI_BIN,
     # Claude Code in THALAMUS_CLAUDE_CODE_BIN, each with python3): a head streamed to a
     # stand-in session door through turns with a tool call and an edit, its harness data
@@ -402,6 +407,7 @@ LOCAL_HOST_BINARY = {
     # resumes a session after a module restart, and serves the history Claude Code's
     # session file holds. No real account or quota.
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_runs_a_plan_tool_and_serves_what_the_model_was_sent",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_plan_view_is_what_the_model_was_sent",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_takes_a_steer_into_the_running_turn",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_stops_a_running_turn",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_resumes_after_a_module_restart",

@@ -88,6 +88,10 @@ pub(crate) struct StandInHost {
     /// (`Host::renders_compaction`), so plans may name a compaction provider, and lists a
     /// session's finished messages for that provider's entries. Off by default.
     pub compaction: std::sync::atomic::AtomicBool,
+    /// While set, the host installs the plan's tools itself (`Host::reinstalls_in_place`),
+    /// as the OpenCode 2, Pi and Claude Code hosts do: a plan change applies at a run's
+    /// start once the host confirms it. Off by default.
+    pub in_place: std::sync::atomic::AtomicBool,
     /// The runner session each runner key serves.
     references: Mutex<BTreeMap<String, String>>,
     runner: Mutex<Option<Weak<Runner>>>,
@@ -122,6 +126,7 @@ impl StandInHost {
             limits: Mutex::new(Some((200_000, Some(32_000)))),
             next: Mutex::new(0),
             compaction: std::sync::atomic::AtomicBool::new(false),
+            in_place: std::sync::atomic::AtomicBool::new(false),
             references: Mutex::default(),
             runner: Mutex::new(None),
             during_next_state: Mutex::new(None),
@@ -244,6 +249,9 @@ fn finished(row: &Value) -> bool {
 
 #[async_trait::async_trait]
 impl host::Host for StandInHost {
+    fn reinstalls_in_place(&self) -> bool {
+        self.in_place.load(Ordering::SeqCst)
+    }
     fn steer_handoff(&self) -> host::SteerHandoff {
         if self.delivered_steers.load(Ordering::SeqCst) {
             host::SteerHandoff::Delivered

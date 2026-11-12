@@ -470,13 +470,21 @@ impl Endpoint {
                 "a model step was refused: its turn notes could not be read");
             return Ok(json!({"refused": "tool_result_unrecorded"}));
         }
-        let senders = self
+        let session_record = self
             .runner
             .session(reference)
-            .map_err(|_| "shim_unavailable")?
+            .map_err(|_| "shim_unavailable")?;
+        let senders = session_record
+            .as_ref()
             .is_some_and(|session| !session.senders.is_empty());
         answer["per_request"] =
             json!(answer.get("plan").is_some() || answer.get("ride_plan").is_some() || senders);
+        // Pi confirms a change at its run's start, before any request, so the request goes
+        // out under the generation in force.
+        if let Some(session) = &session_record {
+            self.runner
+                .request_handed(reference, session.baseline.applied_generation);
+        }
         Ok(answer)
     }
 

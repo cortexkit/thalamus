@@ -43,6 +43,7 @@ mod notices;
 mod output_refs;
 pub mod plan;
 pub(crate) mod plan_notes;
+mod plan_view;
 pub(crate) mod read;
 mod record_patch;
 mod recovery;
@@ -486,6 +487,10 @@ fn note_taking_delivery_modes(cleared: bool) -> Vec<String> {
     .map(str::to_owned)
     .to_vec()
 }
+/// Pi's runner doesn't serve `session.plan_view`: Pi offers each of the plan's tools that
+/// shares a name with one of its built-ins at that built-in's place, and the others in
+/// the order they entered its registry over the life of the process, so the module can't
+/// state the order the model is offered them.
 pub const OPS_PI: &[&str] = &[
     ops::ROLE_DESCRIBE,
     ops::SESSION_BASELINE,
@@ -612,6 +617,10 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // Responses. The full plan applies at the next reconcile point
     // (`runner::plan_notes`).
     groups::PLAN_NOTES,
+    // The applied plan's system text and tools, as the plan built them, from what the
+    // runner holds (`runner::plan_view`). OpenCode 2 offers the plan's tools in the
+    // plan's order, and after an in-place change too.
+    groups::PLAN_VIEW,
     // A plan's `model` selects the model of later runs, as does a model a person picks in
     // the server's own interface; a send may name its run's model. OpenCode 2 keeps the
     // model on the session, so a run-starting delivery switches it first
@@ -672,6 +681,7 @@ pub const OPS_OPENCODE2: &[&str] = &[
     ops::SESSION_SEND_STATUS,
     ops::SEND_STATUS,
     ops::SESSION_READ,
+    ops::SESSION_PLAN_VIEW,
     ops::SESSION_HISTORY,
     ops::SESSION_HEAD,
     ops::RUN_RESULT,
@@ -795,6 +805,9 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // module's per-call gate from acceptance on.
     groups::SESSION_CHANGE,
     groups::PLAN_NOTES,
+    // The applied plan's system text and tools (`runner::plan_view`): the gateway forwards
+    // the plan's tools in the plan's order, under the plan's names.
+    groups::PLAN_VIEW,
     // A send that rode a tool result is served as a notice on the user message holding
     // that result, from the ride record the runner keeps, and announced live when it
     // lands. The gateway lands it before it forwards the request that first sends the
@@ -863,6 +876,7 @@ pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::SESSION_SEND_STATUS,
     ops::SEND_STATUS,
     ops::SESSION_READ,
+    ops::SESSION_PLAN_VIEW,
     ops::SESSION_HISTORY,
     ops::SESSION_HEAD,
     ops::RUN_RESULT,
@@ -1347,6 +1361,13 @@ pub(crate) struct SessionRecord {
     pub restore_recovery: bool,
     #[serde(default)]
     pub registrations: Vec<Registration>,
+    /// The plan generation `registrations` were written for: the tools' providers are
+    /// known for that plan only. Absent on records written before it was kept, and dropped
+    /// by an older build that rewrites the record, which both read as "not known": a
+    /// reader that states a tool's provider as fact (`session.plan_view`) serves it only
+    /// when this is the generation in force.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registrations_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_identity: Option<String>,
     #[serde(default)]
@@ -2460,6 +2481,7 @@ impl Runner {
             ops::RUN_TOOL_CALLS => text(self.tool_calls(binding, &params).await?),
             ops::SESSION_HEAD => text(self.head(binding, &params).await?),
             ops::SESSION_READ => self.read(binding, &params).await,
+            ops::SESSION_PLAN_VIEW => self.plan_view(binding, &params).await,
             ops::SESSION_HISTORY => self.history(binding, &params).await,
             HOST_START_EXTENSION => text(Box::pin(self.host_start(binding, &params)).await?),
             ops::SESSION_REFRESH => text(

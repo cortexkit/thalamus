@@ -42,6 +42,25 @@ const RENDERED_KEPT: usize = 16;
 /// How long the runner waits for a marker it asked its host for before asking again.
 const MARKER_RETRY_MS: u64 = 10 * 60_000;
 
+/// How many statement stamps one store write reserves for a session
+/// ([`Compaction::next_statement_seq`]). A restart skips what was left of the block.
+const STATEMENT_SEQ_BLOCK: u64 = 1_000;
+
+/// The largest statement stamp the wire carries: every JSON reader holds an integer up
+/// to this exactly.
+const STATEMENT_SEQ_MAX: u64 = (1 << 53) - 1;
+
+/// A session's statement stamps reserved in the store and not used yet: `next` up to and
+/// including `through`.
+#[derive(Clone, Copy, Debug)]
+struct StampRange {
+    next: u64,
+    through: u64,
+}
+
+/// When the daemon's catalog was read for a provider's capability, and whether it listed it.
+type Declared = (std::time::Instant, bool);
+
 use super::views::{
     checkpoint_through, cut_before_move, cut_through, Fit, InstallRefusal, Moved, WindowBase,
 };
@@ -318,9 +337,14 @@ pub struct Compaction {
     /// behind the prompt size a notice or ride reports ([`prompt_view`]).
     steps: prompt_view::RenderedSteps,
     pub(crate) plan_note_previews: crate::runner::plan_notes::Previews,
-    /// Whether each compaction provider declares separate note counts, by provider, and
-    /// when the daemon's catalog said so ([`Self::notes_declared`]).
-    notes_declared: Mutex<HashMap<String, (std::time::Instant, bool)>>,
+    /// Whether each compaction provider declares a capability read from the daemon's
+    /// catalog between Setups, by provider and capability, and when the catalog said so
+    /// ([`Self::declares`]).
+    declared: Mutex<HashMap<(String, &'static str), Declared>>,
+    /// Each session's statement stamps reserved and not used yet
+    /// ([`Self::next_statement_seq`]). Absent for a session this process hasn't stamped a
+    /// statement for: its range then starts above what the store reserved.
+    statement_seqs: Mutex<HashMap<String, StampRange>>,
     /// Set by tests that compare requests built from kept entries with requests built
     /// afresh, on the runner that builds them afresh: the view library's plan is then
     /// also run again rather than taken from the estimate.
@@ -340,7 +364,8 @@ impl Compaction {
             counts: super::counts::Cache::default(),
             steps: prompt_view::RenderedSteps::default(),
             plan_note_previews: Default::default(),
-            notes_declared: Mutex::new(HashMap::new()),
+            declared: Mutex::new(HashMap::new()),
+            statement_seqs: Mutex::new(HashMap::new()),
             #[cfg(test)]
             fresh: std::sync::atomic::AtomicBool::new(false),
         }
@@ -451,6 +476,10 @@ impl Compaction {
     pub fn erase(&self, session_ref: &str, served: u64) -> Result<(), String> {
         self.mapped.forget(session_ref);
         self.steps.forget(session_ref);
+        self.statement_seqs
+            .lock()
+            .expect("statement stamps")
+            .remove(session_ref);
         self.store.erase(session_ref).map_err(|e| e.to_string())?;
         self.store
             .raise_history_floor(session_ref, served.saturating_add(1))
@@ -512,6 +541,11 @@ impl Compaction {
     /// declares it; conditions follow the same answer until the next Setup.
     /// The separate note-count declaration is also read at each Setup and kept for
     /// notices until the next one; an unreadable catalog keeps the legacy combined count.
+    ///
+    /// A provider declaring `compaction-statement-seq/v1` gets the session's next
+    /// statement stamp in Setup, taken where the applied view Setup names is read. Setup
+    /// sets the provider's stamp even when lower, which is what lets a session restored
+    /// from an older store start again from the stamps that store kept.
     pub async fn setup(
         &self,
         session_ref: &str,
@@ -520,9 +554,14 @@ impl Compaction {
         newest: Option<Cursor>,
         now_ms: u64,
     ) -> Result<SetupOutcome, String> {
-        let applied = {
+        let seq_declared = self.statement_seq_declared(&facts.provider, route).await;
+        let (applied, statement_seq) = {
             let _guard = self.lock(session_ref).lock_owned().await;
-            self.read(session_ref)?.views.applied_name()
+            let applied = self.read(session_ref)?.views.applied_name();
+            let statement_seq = seq_declared
+                .then(|| self.next_statement_seq(session_ref))
+                .transpose()?;
+            (applied, statement_seq)
         };
         let signed_floor = route
             .provides(cortexkit_role_compaction::COMPACTION_SIGNED_FLOOR_PROVIDES)
@@ -532,8 +571,11 @@ impl Compaction {
                     "the catalog couldn't say whether the compaction provider takes the signed floor; it isn't sent until the next Setup");
                 false
             });
-        let request =
+        let mut request =
             super::setup::request(&facts.setup_session(signed_floor), applied, newest, now_ms);
+        if let Some(seq) = statement_seq {
+            request = request.with_statement_seq(seq, true);
+        }
         // Both calls leave the module with the session's lock released, as every call to
         // another module does here: that lock also orders the session's model steps. What
         // they answer is stored under the lock below.
@@ -964,29 +1006,122 @@ impl Compaction {
     /// next notice on. (Entry attribution changes entry bytes, so it stays fixed at Setup.)
     /// `None` when the catalog can't say now; the caller then keeps the Setup's answer.
     async fn notes_declared(&self, provider: &str, route: &dyn Route) -> Option<bool> {
+        let declared = self
+            .declares(
+                provider,
+                route,
+                cortexkit_role_compaction::COMPACTION_NOTES_TOKENS_PROVIDES,
+            )
+            .await;
+        if declared.is_none() {
+            tracing::debug!(target: "compaction", provider,
+                "the catalog couldn't say whether the provider takes separate note counts; the Setup's answer stands");
+        }
+        declared
+    }
+
+    /// Whether `provider` declares statement stamps
+    /// ([`cortexkit_role_compaction::COMPACTION_STATEMENT_SEQ_PROVIDES`]), read the way
+    /// [`Self::notes_declared`] reads its capability. A catalog that can't say counts as
+    /// no declaration: the statement then goes without a stamp, exactly as it went before
+    /// stamps existed, and the provider takes its runner state in arrival order.
+    async fn statement_seq_declared(&self, provider: &str, route: &dyn Route) -> bool {
+        let declared = self
+            .declares(
+                provider,
+                route,
+                cortexkit_role_compaction::COMPACTION_STATEMENT_SEQ_PROVIDES,
+            )
+            .await;
+        if declared.is_none() {
+            tracing::debug!(target: "compaction", provider,
+                "the catalog couldn't say whether the provider takes statement stamps; this statement goes without one");
+        }
+        declared.unwrap_or(false)
+    }
+
+    /// Whether `provider` lists `capability`, as the daemon's catalog says, read at most
+    /// once a minute per provider and capability. `None` when the catalog can't say now.
+    async fn declares(
+        &self,
+        provider: &str,
+        route: &dyn Route,
+        capability: &'static str,
+    ) -> Option<bool> {
         const READ_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
-        if let Some((read_at, declared)) = self.notes_declared.lock().unwrap().get(provider) {
+        let key = (provider.to_owned(), capability);
+        if let Some((read_at, declared)) = self.declared.lock().unwrap().get(&key) {
             if read_at.elapsed() < READ_AGAIN_AFTER {
                 return Some(*declared);
             }
         }
-        match route
-            .provides(cortexkit_role_compaction::COMPACTION_NOTES_TOKENS_PROVIDES)
-            .await
-        {
+        match route.provides(capability).await {
             Ok(declared) => {
-                self.notes_declared
+                self.declared
                     .lock()
                     .unwrap()
-                    .insert(provider.to_owned(), (std::time::Instant::now(), declared));
+                    .insert(key, (std::time::Instant::now(), declared));
                 Some(declared)
             }
             Err(error) => {
-                tracing::debug!(target: "compaction", provider, %error,
-                    "the catalog couldn't say whether the provider takes separate note counts; the Setup's answer stands");
+                tracing::debug!(target: "compaction", provider, capability, %error,
+                    "the catalog couldn't be read");
                 None
             }
         }
+    }
+
+    /// The session's next statement stamp (`statement_seq`, compaction contract W3.5).
+    /// Call it with the session's lock held, in the section that reads the state the
+    /// statement reports. The session's stamps then rise in the order their state was
+    /// read, so a notice built before a ride carries the lower stamp even when the
+    /// provider receives it after the ride, and the provider can tell it is older.
+    ///
+    /// Stamps never go down, across restarts too. They are reserved in blocks: before
+    /// the first stamp of a block is used, the session's reserved high-water in the store
+    /// is raised past the whole block, and a restarted process starts above it, skipping
+    /// what was left. The process-wide table is held only to read or update the session's
+    /// range, never across that store write, so the write holds back only this session,
+    /// whose lock the caller already holds.
+    fn next_statement_seq(&self, session_ref: &str) -> Result<u64, String> {
+        let held = self
+            .statement_seqs
+            .lock()
+            .expect("statement stamps")
+            .get(session_ref)
+            .copied();
+        let (next, mut through) = match held {
+            Some(range) => (range.next, range.through),
+            None => {
+                let reserved = self
+                    .store
+                    .statement_seq_reserved(session_ref)
+                    .map_err(|e| e.to_string())?;
+                (reserved.saturating_add(1), reserved)
+            }
+        };
+        if next > STATEMENT_SEQ_MAX {
+            return Err("the session's statement stamps are used up".into());
+        }
+        if next > through {
+            through = next
+                .saturating_add(STATEMENT_SEQ_BLOCK - 1)
+                .min(STATEMENT_SEQ_MAX);
+            self.store
+                .reserve_statement_seq(session_ref, through)
+                .map_err(|e| e.to_string())?;
+        }
+        self.statement_seqs
+            .lock()
+            .expect("statement stamps")
+            .insert(
+                session_ref.to_owned(),
+                StampRange {
+                    next: next + 1,
+                    through,
+                },
+            );
+        Ok(next)
     }
 
     async fn send_notices(
@@ -998,6 +1133,7 @@ impl Compaction {
         now_ms: u64,
     ) -> Result<(), String> {
         let notes_declared = self.notes_declared(&facts.provider, route).await;
+        let seq_declared = self.statement_seq_declared(&facts.provider, route).await;
         loop {
             let notice = {
                 let _guard = self.lock(session_ref).lock_owned().await;
@@ -1009,6 +1145,12 @@ impl Compaction {
                     // when a write came while Setup was answered ([`Self::take_set_up`]).
                     return Ok(());
                 }
+                // Taken before the outbox is changed below, so a stamp that can't be
+                // reserved leaves no notice marked in flight. A pass that finds nothing to
+                // send leaves a gap in the stamps, which the provider doesn't mind.
+                let statement_seq = seq_declared
+                    .then(|| self.next_statement_seq(session_ref))
+                    .transpose()?;
                 let applied = stored.views.applied_name();
                 let conditions = facts.notice_conditions(
                     entries,
@@ -1028,9 +1170,15 @@ impl Compaction {
                 if notice.is_some() || was_dirty != stored.outbox.dirty {
                     self.save(session_ref, &mut stored)?;
                 }
-                let Some(notice) = notice else {
+                let Some(mut notice) = notice else {
                     return Ok(());
                 };
+                // Put on the notice, not on the conditions the outbox keeps: the outbox
+                // compares those with the ones it sent last to find a notice with nothing
+                // new, and a stamp differs on every notice.
+                if let Some(seq) = statement_seq {
+                    notice.conditions.statement_seq = Some(seq);
+                }
                 notice
             };
             let started = std::time::Instant::now();
@@ -1126,6 +1274,7 @@ impl Compaction {
         notes: &(dyn Fn(&HostPlan) -> super::plan::NoteSize + Sync),
     ) -> Result<StepPlan, String> {
         let rules = facts.rules();
+        let seq_declared = self.statement_seq_declared(&facts.provider, route).await;
         // A pending view that still fits applies first: the request renders from it, so
         // whether the request fits is judged under it.
         let (
@@ -1137,6 +1286,7 @@ impl Compaction {
             moved,
             requests,
             floor_declared,
+            mut ride_seq,
         ) = {
             let _guard = self.lock(session_ref).lock_owned().await;
             let _span = span("step_state");
@@ -1153,6 +1303,11 @@ impl Compaction {
             }
             Views::rebase_shared(&mut stored.views, entries, window);
             self.save(session_ref, &mut stored)?;
+            // The stamp a ride from this step carries, taken with the state it reports
+            // (the applied view above), whether or not the step rides.
+            let ride_seq = seq_declared
+                .then(|| self.next_statement_seq(session_ref))
+                .transpose()?;
             (
                 stored.setup.ready,
                 stored.setup.failed_at_ms,
@@ -1162,6 +1317,7 @@ impl Compaction {
                 stored.views.moved.clone(),
                 stored.requests.clone(),
                 stored.setup.signed_floor,
+                ride_seq,
             )
         };
         // A failed Setup is called again at the next step, never twice in one.
@@ -1189,11 +1345,15 @@ impl Compaction {
                 .insert(session_ref.to_owned());
         }
         // Whether the provider takes the signed floor in conditions, as its latest Setup
-        // found: read again when this step may have just called Setup.
+        // found: read again when this step may have just called Setup. A Setup sets the
+        // provider's stamp, so a ride after it takes a stamp above the Setup's.
         let floor_declared = if ready {
             floor_declared
         } else {
             let _guard = self.lock(session_ref).lock_owned().await;
+            ride_seq = seq_declared
+                .then(|| self.next_statement_seq(session_ref))
+                .transpose()?;
             self.load(session_ref)?.setup.signed_floor
         };
         // The request sends the history the applied view renders, not the whole
@@ -1245,16 +1405,17 @@ impl Compaction {
                     request_tokens = before.request_tokens, usable_tokens = before.usable_tokens,
                     pass, estimate_view = ?estimate_view,
                     "asked the compaction provider for a view before a step");
-                let mut request = RideRequest::new(
-                    ride.causes.clone(),
-                    ride.deadline_ms,
-                    facts.conditions(
-                        entries,
-                        moved.as_ref(),
-                        &self.steps.of(session_ref),
-                        floor_declared,
-                    ),
+                let mut conditions = facts.conditions(
+                    entries,
+                    moved.as_ref(),
+                    &self.steps.of(session_ref),
+                    floor_declared,
                 );
+                if let Some(seq) = ride_seq {
+                    conditions = conditions.with_statement_seq(seq, true);
+                }
+                let mut request =
+                    RideRequest::new(ride.causes.clone(), ride.deadline_ms, conditions);
                 if let Some(applied) = applied.clone() {
                     request = request.with_applied_view(applied);
                 }
@@ -1802,5 +1963,7 @@ fn cursor(entry: &Entry) -> Cursor {
     Cursor::new(entry.ordinal, entry.mid.clone(), entry.digest.clone())
 }
 
+#[cfg(test)]
+mod statement_seq_tests;
 #[cfg(test)]
 mod tests;
