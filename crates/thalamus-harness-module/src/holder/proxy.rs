@@ -12,7 +12,8 @@
 //!   instance's reads still open are cancelled: their connection to the host closes, so the
 //!   host sees its caller gone, and their answers stop.
 //! - **Mutations** (every other method) carry an op id ([`OP_HEADER`]), and one without is
-//!   refused. Each is kept as an op record, as the control protocol's `mutate` keeps one:
+//!   refused. Each is kept as an op record, as the control protocol's `mutate` keeps one
+//!   (for as long as [`super::ops`] says):
 //!   `done` with the host's answer, `done` with `not_sent` when it never reached the host,
 //!   or `unknown` when it may have taken effect and its answer is lost. An op id already
 //!   taken is answered from its record and never sent again; work naming the conflict key
@@ -395,7 +396,7 @@ fn valid_subject(value: &[u8]) -> Option<String> {
 /// names that op (`op_id`, and its `subject` or null), so the instance can read from the
 /// host what it did and resolve it; `error` carries the code too, as every other refusal
 /// of this listener does.
-fn admission_refused(refusal: super::process::OpRefusal) -> Response<ProxyBody> {
+fn admission_refused(refusal: super::ops::OpRefusal) -> Response<ProxyBody> {
     let mut body = serde_json::json!({
         "error": refusal.code,
         "code": refusal.code,
@@ -571,12 +572,21 @@ pub(super) async fn handle(
         Ok(false) => {
             // Taken before: answered from its record once it settles, never sent again.
             drain(body).await;
-            Ok(from_record(holder.settled(&op_id).await))
+            Ok(match holder.settled(&op_id).await {
+                Some(op) => from_record(op),
+                None => json_answer(
+                    StatusCode::CONFLICT,
+                    &serde_json::json!({
+                        "error": code::NO_SUCH_OP,
+                        "message": format!("op {op_id} was sent once and is done; its record is gone"),
+                    }),
+                ),
+            })
         }
         Ok(true) => Ok(mutate(
             holder,
             control,
-            op_id,
+            (op_id, once),
             (generation, method, path),
             headers,
             body,
@@ -662,11 +672,12 @@ fn from_record(op: OpRecord) -> Response<ProxyBody> {
 }
 
 /// Send a new mutation on a task of its own, which records its outcome whatever becomes
-/// of the caller, and pass its answer to the caller as it arrives.
+/// of the caller, and pass its answer to the caller as it arrives. The record of a `once`
+/// op keeps no answer body: nobody can ask for it again.
 async fn mutate(
     holder: Arc<Holder>,
     control: HostControl,
-    op_id: String,
+    (op_id, once): (String, bool),
     mutation: (u64, String, String),
     headers: Vec<(header::HeaderName, header::HeaderValue)>,
     body: Incoming,
@@ -712,7 +723,9 @@ async fn mutate(
             while let Some(frame) = body.frame().await {
                 let frame = frame.map_err(|error| error.to_string())?;
                 if let Some(data) = frame.data_ref() {
-                    if kept.len() + data.len() <= OP_ANSWER_BYTES {
+                    if once {
+                        // Nothing to keep: the record goes once the op is done.
+                    } else if kept.len() + data.len() <= OP_ANSWER_BYTES {
                         kept.extend_from_slice(data);
                     } else {
                         too_long = true;
@@ -727,7 +740,9 @@ async fn mutate(
         .unwrap_or_else(|_| Err("no answer in time".into()));
         match drained {
             Ok(()) => {
-                let body = if too_long {
+                let body = if once {
+                    serde_json::Value::Null
+                } else if too_long {
                     serde_json::json!({"too_long": true})
                 } else {
                     serde_json::from_slice(&kept).unwrap_or_else(|_| {

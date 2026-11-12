@@ -48,6 +48,7 @@ pub mod digest;
 #[cfg(all(feature = "test-support", debug_assertions))]
 mod grant_witness;
 pub mod host_calls;
+mod ops;
 mod overrides;
 pub mod plugin;
 pub mod process;

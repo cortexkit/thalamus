@@ -31,7 +31,9 @@
 //!   (`accepted`, `pending`, `done` or `unknown`) under the instance's op id. A later instance asking for the same
 //!   op id gets the record's outcome, never a second send. An op whose outcome the holder
 //!   couldn't confirm is `unknown`, and later work naming the same conflict key is refused
-//!   until the instance `resolve`s it from what the host shows.
+//!   until the instance `resolve`s it from what the host shows. An op marked `once` is one
+//!   whose id is never sent again; its record is dropped once it is done
+//!   ([`super::ops`]).
 //!
 //! The holder also serves the host's plugin on a loopback listener of its own, with a bearer
 //! token, both stable for the host's life. It sends each plugin request to the attached
@@ -94,6 +96,13 @@ pub enum FromHolder {
         host_alive: bool,
         #[serde(default)]
         exit: Option<ExitNotice>,
+        /// How many op records the holder holds, of either kind.
+        #[serde(default)]
+        op_records: u64,
+        /// How many of them are keyed, kept for the holder's life because their sender
+        /// may name them again ([`OpRecord::once`]).
+        #[serde(default)]
+        kept_ops: u64,
     },
     /// The answer to a `hello` that asks to `confirm`: the record as it stands, before the
     /// holder changes anything.

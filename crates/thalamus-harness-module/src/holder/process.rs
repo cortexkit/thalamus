@@ -7,6 +7,7 @@
 //! the control listener, the plugin listener and the host's event stream.
 
 use super::host_calls::{ControlSpec, HostControl};
+use super::ops::{NewOp, OpRefusal, OpTable};
 use super::overrides;
 use super::plugin::{PluginAnswer, PluginLink};
 use super::protocol::{self, code, ExitNotice, FromHolder, OpRecord, OpState, ToHolder};
@@ -541,25 +542,6 @@ struct Attached {
     subscribed: bool,
 }
 
-/// Why a mutation was refused before it reached the host.
-pub(super) struct OpRefusal {
-    pub code: &'static str,
-    pub message: String,
-    /// For a refusal behind an `unknown` op: that op's id and subject, so the instance can
-    /// read from the host what it did and resolve it.
-    pub blocking: Option<(String, Option<String>)>,
-}
-
-impl OpRefusal {
-    fn plain(code: &'static str, message: String) -> Self {
-        Self {
-            code,
-            message,
-            blocking: None,
-        }
-    }
-}
-
 /// A plugin request waiting for the attached instance's answer.
 struct PendingPlugin {
     /// The generation it was last sent to; only that generation's answer is taken.
@@ -605,7 +587,7 @@ pub(super) struct Holder {
     proxy: Option<Arc<super::proxy::Proxy>>,
     /// The host's inventory record, for a launcher that keeps one.
     inventory: Option<InventorySpec>,
-    ops: Mutex<BTreeMap<String, OpRecord>>,
+    ops: Mutex<OpTable>,
     /// Signalled whenever an op record changes.
     ops_changed: tokio::sync::Notify,
 }
@@ -909,11 +891,9 @@ impl Holder {
         }
     }
 
-    /// Take op `op_id` for a mutation: `Ok(true)` when it is new and the caller must send
-    /// it, `Ok(false)` when it was taken before and is answered from its record. Refused
-    /// when the op id was taken for something else, or an earlier op with the same
-    /// conflict key is `unknown`; that refusal names the blocking op, so the instance can
-    /// resolve it.
+    /// Take op `op_id` for a mutation ([`OpTable::admit`]): `Ok(true)` when it is new and
+    /// the caller must send it, `Ok(false)` when it was taken before and is answered from
+    /// its record.
     pub(super) fn admit_op(
         &self,
         op_id: &str,
@@ -922,42 +902,17 @@ impl Holder {
         once: bool,
         subject: Option<String>,
     ) -> Result<bool, OpRefusal> {
-        let mut ops = self.ops.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(known) = ops.get(op_id) {
-            if known.fingerprint != fingerprint {
-                return Err(OpRefusal::plain(
-                    code::OP_CONFLICT,
-                    format!("op {op_id} was taken for something else"),
-                ));
-            }
-            return Ok(false);
-        }
-        if let Some(blocking) = conflict.as_ref().and_then(|key| {
-            ops.values()
-                .find(|op| op.state == OpState::Unknown && op.conflict.as_ref() == Some(key))
-        }) {
-            return Err(OpRefusal {
-                code: code::BLOCKED_BY_UNKNOWN,
-                message: format!(
-                    "op {} on the same work is unknown; resolve it first",
-                    blocking.op_id
-                ),
-                blocking: Some((blocking.op_id.clone(), blocking.subject.clone())),
-            });
-        }
-        ops.insert(
-            op_id.to_owned(),
-            OpRecord {
-                op_id: op_id.to_owned(),
-                fingerprint,
-                conflict,
-                state: OpState::Accepted,
-                result: None,
-                once,
-                subject,
-            },
-        );
-        Ok(true)
+        self.ops().admit(NewOp {
+            op_id: op_id.to_owned(),
+            fingerprint,
+            conflict,
+            once,
+            subject,
+        })
+    }
+
+    fn ops(&self) -> std::sync::MutexGuard<'_, OpTable> {
+        self.ops.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// A mutation as op `op_id`: a new one is sent to the host once, unless an earlier op
@@ -992,17 +947,22 @@ impl Holder {
             .admit_op(&op_id, fingerprint, conflict, once, subject)
             .map_err(|refusal| (refusal.code, refusal.message))?
         {
-            // Its own task: a handover never cancels a mutation in flight.
+            // Its own task: a handover never cancels a mutation in flight. Its outcome
+            // comes back from the task, since a `once` op's record is gone once it is done.
             let holder = self.clone();
             let op = op_id.clone();
-            tokio::spawn(async move { holder.send_line(&rpc, op, line).await });
+            let sent = tokio::spawn(async move { holder.send_line(&rpc, op, line).await });
+            if let Ok(Some(answer)) = sent.await {
+                return Ok(answer);
+            }
         }
-        Ok(self.settled(&op_id).await)
+        self.settled(&op_id).await.ok_or_else(|| gone(&op_id))
     }
 
     /// Write op `op_id`'s line to the host's stdin: `done` once written whole, `done` with
-    /// `not_sent` when none of it was, `unknown` when only part of it may have been.
-    async fn send_line(&self, rpc: &Rpc, op_id: String, line: String) {
+    /// `not_sent` when none of it was, `unknown` when only part of it may have been. The
+    /// op's record as it ended.
+    async fn send_line(&self, rpc: &Rpc, op_id: String, line: String) -> Option<OpRecord> {
         self.set_op(&op_id, OpState::Pending, None);
         match rpc.write_line(&line).await {
             Written::Done => self.set_op(
@@ -1024,35 +984,30 @@ impl Holder {
         }
     }
 
-    pub(super) fn set_op(&self, op_id: &str, state: OpState, result: Option<serde_json::Value>) {
-        if let Some(op) = self
-            .ops
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get_mut(op_id)
-        {
-            op.state = state;
-            if result.is_some() {
-                op.result = result;
-            }
-        }
+    /// Op `op_id` moves to `state` ([`OpTable::set`]): the record as it now stands, which
+    /// for a `once` op that is done is the only copy left.
+    pub(super) fn set_op(
+        &self,
+        op_id: &str,
+        state: OpState,
+        result: Option<serde_json::Value>,
+    ) -> Option<OpRecord> {
+        let answer = self.ops().set(op_id, state, result);
         self.ops_changed.notify_waiters();
+        answer
     }
 
-    /// Op `op_id` once it is `done` or `unknown`.
-    pub(super) async fn settled(&self, op_id: &str) -> OpRecord {
+    /// Op `op_id` once it is `done` or `unknown`; `None` when the holder holds no record of
+    /// it, or drops it meanwhile (a `once` op once it is done).
+    pub(super) async fn settled(&self, op_id: &str) -> Option<OpRecord> {
         loop {
             let changed = self.ops_changed.notified();
-            let found = self
-                .ops
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(op_id)
-                .cloned();
-            if let Some(op) =
-                found.filter(|op| matches!(op.state, OpState::Done | OpState::Unknown))
-            {
-                return op;
+            match self.ops().get(op_id) {
+                None => return None,
+                Some(op) if matches!(op.state, OpState::Done | OpState::Unknown) => {
+                    return Some(op.clone())
+                }
+                Some(_) => {}
             }
             changed.await;
         }
@@ -1060,13 +1015,7 @@ impl Holder {
 
     /// The ops not yet done, which pass to a newly attached instance.
     fn open_ops(&self) -> Vec<OpRecord> {
-        self.ops
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-            .filter(|op| op.state != OpState::Done)
-            .cloned()
-            .collect()
+        self.ops().open()
     }
 
     /// The instance confirmed what `unknown` op `op_id` did, from the host's own record:
@@ -1076,18 +1025,9 @@ impl Holder {
         op_id: &str,
         outcome: serde_json::Value,
     ) -> Result<OpRecord, (&'static str, String)> {
-        let mut ops = self.ops.lock().unwrap_or_else(|p| p.into_inner());
-        let op = ops
-            .get_mut(op_id)
-            .ok_or_else(|| (code::NO_SUCH_OP, format!("no op {op_id}")))?;
-        if op.state == OpState::Unknown {
-            op.state = OpState::Done;
-            op.result = Some(outcome);
-        }
-        let answer = op.clone();
-        drop(ops);
+        let answer = self.ops().resolve(op_id, outcome);
         self.ops_changed.notify_waiters();
-        Ok(answer)
+        answer
     }
 
     /// The keeper died on its own, so nothing parents the host any more and nothing would
@@ -1241,7 +1181,7 @@ async fn serve(
         rpc,
         #[cfg(target_os = "linux")]
         host_pin,
-        ops: Mutex::new(BTreeMap::new()),
+        ops: Mutex::new(OpTable::default()),
         ops_changed: tokio::sync::Notify::new(),
     });
     if let Some((listener, token)) = plugin {
@@ -1397,6 +1337,15 @@ fn event_message(position: u64, data: Option<String>) -> FromHolder {
     }
 }
 
+/// The refusal for an op the holder holds no record of any more: a `once` op that is done,
+/// whose answer went to the caller that sent it.
+fn gone(op_id: &str) -> (&'static str, String) {
+    (
+        code::NO_SUCH_OP,
+        format!("op {op_id} was sent once and is done; its record is gone"),
+    )
+}
+
 fn op_reply(id: u64, answer: Result<OpRecord, (&'static str, String)>) -> FromHolder {
     match answer {
         Ok(op) => FromHolder::Reply {
@@ -1460,11 +1409,17 @@ async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
     let chosen = chosen.to_owned();
     match first {
         ToHolder::Describe { .. } => {
+            let (op_records, kept_ops) = {
+                let ops = holder.ops();
+                (ops.len() as u64, ops.kept() as u64)
+            };
             let message = FromHolder::Described {
                 protocol: chosen,
                 record: Box::new(holder.writer.snapshot()),
                 host_alive: holder.host_alive(),
                 exit: holder.state().pending_exit.clone(),
+                op_records,
+                kept_ops,
             };
             answer_and_close(&mut write, message).await;
         }
@@ -1652,18 +1607,13 @@ fn on_attachment(
             None
         }
         ToHolder::Op { id, op_id } => {
-            let known = holder
-                .ops
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .contains_key(&op_id);
-            if !known {
+            if holder.ops().get(&op_id).is_none() {
                 return Some(refused_id(code::NO_SUCH_OP, format!("no op {op_id}"), id));
             }
             let (holder, replies) = (holder.clone(), replies.clone());
             tokio::spawn(async move {
-                let op = holder.settled(&op_id).await;
-                let _ = replies.send(op_reply(id, Ok(op)));
+                let answer = holder.settled(&op_id).await.ok_or_else(|| gone(&op_id));
+                let _ = replies.send(op_reply(id, answer));
             });
             None
         }

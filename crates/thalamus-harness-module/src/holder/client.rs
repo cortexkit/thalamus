@@ -358,6 +358,10 @@ pub struct Description {
     pub record: HolderRecord,
     pub host_alive: bool,
     pub exit: Option<ExitNotice>,
+    /// How many op records the holder holds, of either kind.
+    pub op_records: u64,
+    /// How many of them are keyed, kept for the holder's life.
+    pub kept_ops: u64,
 }
 
 /// The holder's record and whether its host lives. Needs the secret, changes nothing.
@@ -370,11 +374,15 @@ pub async fn describe(credentials: &Credentials) -> Result<Description, ClientEr
             record,
             host_alive,
             exit,
+            op_records,
+            kept_ops,
         } => Ok(Description {
             protocol,
             record: *record,
             host_alive,
             exit,
+            op_records,
+            kept_ops,
         }),
         other => Err(ClientError::Unexpected(format!("{other:?}"))),
     }

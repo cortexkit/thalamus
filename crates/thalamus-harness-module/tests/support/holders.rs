@@ -1899,6 +1899,24 @@ fn a_line_host_takes_each_line_once_and_its_questions_never_block() {
             .await
             .unwrap();
         assert_eq!(again.state, OpState::Done);
+        // A line marked once gets its answer, and leaves no record behind it.
+        let before = op_counts(&credentials).await;
+        let once = a
+            .mutate(Mutation {
+                once: true,
+                ..line("note-once", json!({"type": "note", "tag": "once"}))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                once.state,
+                once.once,
+                &once.result.as_ref().unwrap()["written"]
+            ),
+            (OpState::Done, true, &json!(true))
+        );
+        assert_eq!(op_counts(&credentials).await, before);
 
         // A question while `a` is attached is left to `a`.
         a.mutate(line("ask-1", json!({"type": "ask", "id": "q-attached"})))
@@ -2345,6 +2363,169 @@ fn an_unknown_proxied_mutation_blocks_conflicting_work_and_is_never_resent() {
         assert_eq!(status, 200);
     });
     assert_eq!(rig.mutations("after"), 1);
+}
+
+/// The holder's op record counts, as `describe` reports them: all, and the keyed ones.
+async fn op_counts(credentials: &client::Credentials) -> (u64, u64) {
+    let described = client::describe(credentials).await.unwrap();
+    (described.op_records, described.kept_ops)
+}
+
+/// Op records live as long as their op id can come back. A `once` op leaves no record
+/// when it is done, and keeps no answer body. A `once` op that ends `unknown` stays: it
+/// blocks its conflict key, is listed with its mark and subject to the next instance, and
+/// is dropped when that instance resolves it. An unmarked op is keyed: its record is kept,
+/// so a later instance sending its id again is answered from it and the host sees it once.
+#[test]
+fn op_records_are_kept_only_while_their_op_id_can_come_back() {
+    let rig = Rig::new("holder-op-records");
+    rig.launch(&rig.http_spec()).unwrap();
+    wait_for_host(&rig);
+    let credentials = rig.credentials();
+    runtime().block_on(async {
+        let a = client::hello(&credentials, "instance-a", 1).await.unwrap();
+        let call = |grant: &ProxyGrant,
+                    generation,
+                    path: &'static str,
+                    headers: &[(&'static str, &str)]| {
+            let grant = grant.clone();
+            let headers: Vec<(&'static str, String)> = headers
+                .iter()
+                .map(|(name, value)| (*name, (*value).to_owned()))
+                .collect();
+            tokio::task::spawn_blocking(move || {
+                let headers: Vec<_> = headers
+                    .iter()
+                    .map(|(name, value)| (*name, value.as_str()))
+                    .collect();
+                proxy_call(&grant, Some(generation), "POST", path, &headers)
+            })
+        };
+        let grant_a = a.proxy.clone().unwrap();
+        for n in 0..50 {
+            let op = format!("once-{n}");
+            let (status, _, _) = call(
+                &grant_a,
+                1,
+                "/mutate?name=once",
+                &[
+                    ("x-thalamus-op", &op),
+                    ("x-thalamus-op-once", "1"),
+                    ("x-thalamus-conflict", "s"),
+                ],
+            )
+            .await
+            .unwrap();
+            assert_eq!(status, 200);
+        }
+        assert_eq!(
+            op_counts(&credentials).await,
+            (0, 0),
+            "done once ops left records"
+        );
+
+        let (status, _, _) = call(
+            &grant_a,
+            1,
+            "/mutate?name=keyed",
+            &[("x-thalamus-op", "keyed-1")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200);
+        let (status, _, body) = call(
+            &grant_a,
+            1,
+            "/mutate?name=lost&mode=lost",
+            &[
+                ("x-thalamus-op", "once-lost"),
+                ("x-thalamus-op-once", "1"),
+                ("x-thalamus-op-subject", "msg_lost"),
+                ("x-thalamus-conflict", "s"),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (502, "outcome_unknown")
+        );
+        assert_eq!(op_counts(&credentials).await, (2, 1));
+        let (status, _, body) = call(
+            &grant_a,
+            1,
+            "/mutate?name=blocked",
+            &[
+                ("x-thalamus-op", "once-blocked"),
+                ("x-thalamus-op-once", "1"),
+                ("x-thalamus-conflict", "s"),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (409, "blocked_by_unknown_op")
+        );
+
+        let mut b = client::hello(&credentials, "instance-b", 2).await.unwrap();
+        let listed: Vec<_> = b
+            .ops
+            .iter()
+            .map(|op| (op.op_id.as_str(), op.state, op.once, op.subject.as_deref()))
+            .collect();
+        assert_eq!(
+            listed,
+            [("once-lost", OpState::Unknown, true, Some("msg_lost"))]
+        );
+        let grant_b = b.proxy.clone().unwrap();
+        let (status, head, body) = call(
+            &grant_b,
+            2,
+            "/mutate?name=keyed",
+            &[("x-thalamus-op", "keyed-1")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200);
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("x-thalamus-op-replayed: true"),
+            "{head}"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["done"],
+            "keyed"
+        );
+
+        b.resolve("once-lost", json!({"landed": false}))
+            .await
+            .unwrap();
+        assert_eq!(
+            op_counts(&credentials).await,
+            (1, 1),
+            "a resolved once op was kept"
+        );
+        let (status, _, _) = call(
+            &grant_b,
+            2,
+            "/mutate?name=blocked",
+            &[
+                ("x-thalamus-op", "once-blocked"),
+                ("x-thalamus-op-once", "1"),
+                ("x-thalamus-conflict", "s"),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(op_counts(&credentials).await, (1, 1));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+    assert_eq!(rig.mutations("once"), 50);
+    assert_eq!(rig.mutations("keyed"), 1, "a keyed op was sent again");
+    assert_eq!(rig.mutations("lost"), 1);
+    assert_eq!(rig.mutations("blocked"), 1);
 }
 
 /// A reader outside any module instance reads through a read-only grant: it can't change
