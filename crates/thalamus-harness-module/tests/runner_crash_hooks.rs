@@ -31,7 +31,8 @@ fn the_module_binary_holds_crash_hook_code_only_with_its_feature() {
 
 #[test]
 fn the_control_close_trigger_is_absent_without_debug_crash_hooks() {
-    let binary = std::fs::read(ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"))).unwrap();
+    let binary_path = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
+    let binary = std::fs::read(binary_path).unwrap();
     let needle = b"runner-close-control.trigger";
     let present = binary.windows(needle.len()).any(|bytes| bytes == needle);
     assert_eq!(

@@ -164,6 +164,10 @@ struct Rig {
     private_node: Option<pi_inventory::PrivateNode>,
 }
 
+fn staged_module_exe() -> PathBuf {
+    ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"))
+}
+
 impl Rig {
     /// Start the pinned daemon in a fresh data folder, running the module with
     /// `module_config` as its configuration plus `carry_containment: true`, and wait until
@@ -188,8 +192,7 @@ impl Rig {
         let root = std::fs::canonicalize(scratch::scratch(label)).unwrap();
         let hosts = Hosts::staged(&root.join("versions")).await;
         let daemon_exe = pinned_daemon_exe();
-        let staged =
-            binary.unwrap_or_else(|| ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness")));
+        let staged = binary.unwrap_or_else(staged_module_exe);
         for dir in [
             "bin",
             "home",

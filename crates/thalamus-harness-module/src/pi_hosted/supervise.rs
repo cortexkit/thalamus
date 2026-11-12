@@ -1086,6 +1086,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
             Ok(found) => found,
             Err(error) => {
                 let reason = format!("its holder record can't be read: {error}");
+                settings.host.pi_file_adoption_unknown(&record.session_file);
                 tracing::warn!(target: "pi_hosted", head = %name, %reason, "hosted Pi head is unknown");
                 unknown(&settings, &name, Some(reason));
                 if !pause(settings.reask, &mut stop).await {
@@ -1127,6 +1128,9 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                     });
                     Classification::Absent
                 } else {
+                    if matches!(classified, Classification::Unknown(_)) {
+                        settings.host.pi_adoption_unknown(&hash);
+                    }
                     classified
                 }
             }
@@ -1225,6 +1229,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
             // An adopted Pi counts only once it serves; until then it is Unknown, never
             // stopped, and asked again.
             if let Err(why) = serves(&rpc, settings.serve_wait).await {
+                settings.host.pi_adoption_unknown(&hash);
                 let reason = format!("its Pi doesn't answer through its holder: {why}");
                 tracing::warn!(target: "pi_hosted", head = %name, pid, %reason,
                     "hosted Pi head is unknown; no second Pi starts, and it is asked again");

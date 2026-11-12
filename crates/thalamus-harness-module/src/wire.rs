@@ -488,6 +488,10 @@ pub(crate) fn open_runner(
             connection_file_path.to_path_buf(),
         )),
     )?;
+    if let Some((host, _)) = &pi {
+        let rows = runner.seed_pi_session_files(host)?;
+        tracing::debug!(target: "pi_head", rows, "seeded held Pi session-file associations from stored session rows");
+    }
     runner.set_step_publisher(events.clone());
     // The relay's observations wait in the store's routing outbox until routing has them;
     // rows it parks degrade the module's health until they are sent.
