@@ -177,7 +177,11 @@ impl Endpoint {
 
     /// Take in the session's journal on a task of its own ([`Self::take_in`]): after an
     /// attach, so a module that was down catches up without holding the attach, which Pi
-    /// waits on.
+    /// waits on. Then the runner looks at the session's runs with the attached Pi's state,
+    /// even when the read stored nothing new: a run whose last reply was stored while no
+    /// Pi was attached (Pi stopped right after it) can only end from what the Pi attached
+    /// now reports, since a run on a Pi that may outlive the module is never ended by an
+    /// idle timer.
     fn take_in_later(&self, reference: &str) {
         let Some(this) = self.this.upgrade() else {
             return;
@@ -186,6 +190,7 @@ impl Endpoint {
         tokio::spawn(async move {
             // A failure is logged where it happens; the next read tries again.
             let _ = this.take_in(&reference, false).await;
+            this.stored_by_pi(&reference, false).await;
         });
     }
 
