@@ -482,6 +482,83 @@ fn overdue_and_retired_reports_go_out_as_leftovers() {
     assert_eq!(rig.queued("oc"), Vec::<String>::new());
 }
 
+impl Rig {
+    /// Record a run of `reference` in `state` that began at `started_at`, or move it to
+    /// `state`.
+    fn run(&self, reference: &str, run: &str, state: &str, started_at: u64) {
+        let summary = json!({"state": state, "started_at": started_at, "lineage": "l"});
+        self.store
+            .write(reference, |tx| {
+                tx.tx.execute(
+                    "INSERT OR REPLACE INTO harness_runner_run(session_ref,run_id,seq,record,summary)
+                     VALUES(?1,?2,1,'{}',?3)",
+                    rusqlite::params![reference, run, summary.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// The sessions a payer round would write to, with `cutoff` as its age limit.
+    fn due(&self, cutoff: u64) -> Vec<String> {
+        self.store.read("", |tx| tx.payer_due(cutoff)).unwrap()
+    }
+}
+
+/// A request whose run is still under way is not given up for its age. OpenCode 2 stores
+/// a reply as finished only when the reply's tool calls have ended, so a reply that ends
+/// in a long tool call gets its row long after the wait; given up before that, its call
+/// is billed with no payer. The request takes its row when the row comes, a session
+/// waiting only on such a request is not written to at each round, and once the run has
+/// ended age decides again. A request from before the run is given up as before.
+#[test]
+fn a_request_of_a_run_under_way_is_not_given_up_for_its_age() {
+    let rig = rig();
+    rig.session("oc", "opencode2", "ses_1");
+    rig.report(
+        "oc",
+        primary("earlier", 1, "completed", Some(json!({"input": 1}))),
+    );
+    rig.run("oc", "run_1", "active", 2_000);
+    rig.clock.store(3_000, Ordering::SeqCst);
+    rig.report(
+        "oc",
+        primary(
+            "in_run",
+            1,
+            "completed",
+            Some(json!({"input": 5, "output": 6})),
+        ),
+    );
+    // Both reports are past the age limit; only the one from before the run goes out.
+    assert_eq!(rig.due(10_000), ["oc"]);
+    rig.store
+        .write("oc", |tx| tx.payer_flush(Some(10_000)))
+        .unwrap();
+    assert_eq!(kinds_of(&rig.outbox()), owned(&[("earlier", "main", None)]));
+    assert_eq!(rig.queued("oc"), ["in_run"]);
+    assert_eq!(rig.due(10_000), Vec::<String>::new());
+    // The reply is stored when its tool call ends, and the request takes it.
+    rig.stored("oc", "msg_1", opencode2_row(5, 6));
+    assert_eq!(
+        kinds_of(&rig.outbox()),
+        owned(&[("earlier", "main", None), ("in_run", "main", Some("msg_1"))])
+    );
+    // A request whose row never comes is given up once its run has ended.
+    rig.report("oc", primary("lost", 1, "cut", Some(json!({"input": 9}))));
+    assert_eq!(rig.due(10_000), Vec::<String>::new());
+    rig.run("oc", "run_1", "completed", 2_000);
+    assert_eq!(rig.due(10_000), ["oc"]);
+    rig.store
+        .write("oc", |tx| tx.payer_flush(Some(10_000)))
+        .unwrap();
+    assert_eq!(rig.queued("oc"), Vec::<String>::new());
+    assert_eq!(
+        kinds_of(&rig.outbox())[2],
+        ("lost".to_owned(), "failed_before_row".to_owned(), None)
+    );
+}
+
 /// The gateway's report names the transcript entry by its `request-id`; a request the
 /// provider refused is a failed call with no counts.
 #[test]

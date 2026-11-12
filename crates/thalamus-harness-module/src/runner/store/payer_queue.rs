@@ -428,14 +428,27 @@ impl Tx<'_> {
     /// every one when `cutoff` is `None` (the session is done or retiring), otherwise
     /// those whose newest report arrived at or before `cutoff`. Pi rows still waiting for
     /// their report are forgotten the same way.
+    ///
+    /// A request is not given up for its age while the run that made it is under way,
+    /// because its row may still come: OpenCode 2 stores a reply as finished only when
+    /// the reply's tool calls have ended, and a tool call can run far longer than the
+    /// wait. Given up early, such a request went out unmatched and its call was billed
+    /// with no payer. Astrocyte's own wait for a payer row counts from the reply's
+    /// finish, so a row matched then is in time. A request older than every run under
+    /// way belongs to a run that has ended, and age decides for it as before.
     pub(crate) fn payer_flush(&self, cutoff: Option<u64>) -> rusqlite::Result<()> {
+        let under_way_since = match cutoff {
+            Some(_) => self.payer_run_under_way_since()?,
+            None => None,
+        };
         for members in matching::groups(self.payer_queued()?) {
             let newest = members
                 .iter()
                 .map(|item| item.received_at_ms)
                 .max()
                 .unwrap_or(0);
-            if cutoff.is_none_or(|cutoff| newest <= cutoff) {
+            let row_may_come = under_way_since.is_some_and(|since| newest >= since);
+            if cutoff.is_none_or(|cutoff| newest <= cutoff && !row_may_come) {
                 self.payer_resolve(&members, members.len() - 1, End::Leftover)?;
             }
         }
@@ -477,15 +490,33 @@ impl Tx<'_> {
             .collect()
     }
 
+    /// When the oldest run of this session that hasn't ended began, if one is under way.
+    fn payer_run_under_way_since(&self) -> rusqlite::Result<Option<u64>> {
+        let since: Option<i64> = self.tx.query_row(
+            "SELECT MIN(json_extract(summary,'$.started_at')) FROM harness_runner_run
+             WHERE session_ref=?1 AND json_extract(summary,'$.state') IN ('active','pending')",
+            [self.session_ref],
+            |r| r.get(0),
+        )?;
+        Ok(since.map(|since| since as u64))
+    }
+
     /// The sessions with queued reports or waiting Pi rows that may be due to go out:
-    /// one past `cutoff`, or a session that is done or no longer recorded.
+    /// those with a report or a waiting row older than `cutoff`, and those that are done
+    /// or no longer recorded. A report whose run is still under way is not due for its
+    /// age ([`Tx::payer_flush`]), so a session waiting only on such reports costs no
+    /// write at each round.
     fn payer_due(&self, cutoff: u64) -> rusqlite::Result<Vec<String>> {
         let mut query = self.tx.prepare(
             "SELECT DISTINCT q.session_ref FROM (
-                SELECT session_ref, received_at_ms AS at FROM harness_runner_payer_report
-                UNION ALL SELECT session_ref, stored_at_ms FROM harness_runner_payer_awaiting) q
+                SELECT p.session_ref, p.received_at_ms AS at, EXISTS(
+                    SELECT 1 FROM harness_runner_run r WHERE r.session_ref=p.session_ref
+                      AND json_extract(r.summary,'$.state') IN ('active','pending')
+                      AND json_extract(r.summary,'$.started_at')<=p.received_at_ms) AS row_may_come
+                FROM harness_runner_payer_report p
+                UNION ALL SELECT session_ref, stored_at_ms, 0 FROM harness_runner_payer_awaiting) q
              LEFT JOIN harness_runner_session s ON s.session_ref=q.session_ref
-             WHERE q.at<=?1 OR s.session_ref IS NULL
+             WHERE (q.at<=?1 AND NOT q.row_may_come) OR s.session_ref IS NULL
                 OR json_extract(s.record,'$.expired_at') IS NOT NULL
                 OR json_extract(s.record,'$.ended_reason') IS NOT NULL",
         )?;
