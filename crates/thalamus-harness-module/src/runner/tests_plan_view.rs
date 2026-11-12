@@ -446,3 +446,85 @@ fn a_reply_past_the_frame_limit_is_refused_too_large() {
     let refused = super::super::plan_view::within_frame(&sized(fitting + 1)).unwrap_err();
     assert_eq!(refused.code, errors::TOO_LARGE, "{refused:?}");
 }
+
+/// Published wire bodies must stay readable with the role version linked by the runner.
+#[test]
+fn committed_plan_view_samples_decode_with_the_pinned_role() {
+    use cortexkit_role_llm_runner::plan_view::{PlanView, PlanViewRequest};
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/session-plan-view-v1");
+    let cases = [
+        ("01-opencode2-in-force", None),
+        ("02-opencode2-pending", None),
+        ("03-opencode2-applied", None),
+        ("04-claude-code-in-force", None),
+        ("05-no-plan", Some("no_plan")),
+        ("06-awaiting-plan-applied", Some("transient")),
+    ];
+    let mut names = vec!["README.md".to_owned()];
+    for (case, refusal) in cases {
+        let params = format!("{case}.params.json");
+        let body = format!("{case}.reply.json");
+        let request = std::fs::read(root.join(&params)).unwrap();
+        serde_json::from_slice::<PlanViewRequest>(&request)
+            .unwrap_or_else(|error| panic!("{params}: {error}"));
+        let bytes = std::fs::read(root.join(&body)).unwrap();
+        if let Some(code) = refusal {
+            // The role crate supplies refusal codes but no public refusal-body decoder.
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            let object = value.as_object().expect("a refusal object");
+            assert!(
+                object
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "code" | "message" | "detail")),
+                "{body}: {value}"
+            );
+            assert_eq!(value["code"], code, "{body}");
+            assert!(!value["message"].as_str().unwrap().is_empty(), "{body}");
+            if code == "transient" {
+                assert_eq!(
+                    value["detail"],
+                    json!({"cause": "awaiting_plan_applied"}),
+                    "{body}"
+                );
+            } else {
+                assert!(value.get("detail").is_none(), "{body}");
+            }
+        } else {
+            let view = cortexkit_role_llm_runner::wire::read_reply::<PlanView>(&bytes)
+                .unwrap_or_else(|error| panic!("{body}: {error}"));
+            view.check()
+                .unwrap_or_else(|member| panic!("{body}: {member}"));
+        }
+        names.extend([params, body]);
+    }
+    names.sort();
+    let sums: String = names
+        .iter()
+        .map(|name| {
+            let bytes = std::fs::read(root.join(name)).unwrap();
+            format!(
+                "{}  {name}\n",
+                cortexkit_role_llm_runner::content_digest::sha256_hex(&bytes)
+            )
+        })
+        .collect();
+    assert_eq!(
+        std::fs::read_to_string(root.join("SHA256SUMS")).unwrap(),
+        sums
+    );
+    names.push("SHA256SUMS".into());
+    names.sort();
+    let mut present: Vec<String> = std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    present.sort();
+    assert_eq!(
+        present, names,
+        "the published set must not gain unpinned files"
+    );
+    eprintln!(
+        "decoded 6 requests, 4 PlanView replies and 2 refusal objects; verified 13 SHA-256 pins"
+    );
+}
