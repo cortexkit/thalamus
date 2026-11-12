@@ -449,8 +449,23 @@ async fn macos_disable_after_recovered_crash_seals_active_turn_before_stopping_h
     let module = rig.module().await;
     assert!(signal_process(&module, KILL).unwrap());
     rig.module_other_than(Some(&module)).await;
-    rig.session_call("terminal-disable", "run.status", json!({"run_id":run}))
+    let recovered = rig
+        .session_call("terminal-disable", "run.status", json!({"run_id":run}))
         .await;
+    assert_eq!(
+        recovered["state"], "active",
+        "the disable must cut an active recovered run: {recovered}"
+    );
+    let adopted = rig.opencode_record().await.1;
+    assert_eq!(adopted.holder.identity, before.holder.identity);
+    assert!(adopted.highest_generation > before.highest_generation);
+    for identity in held_processes(&before) {
+        assert_eq!(
+            read_identity(identity.pid).unwrap(),
+            Some(identity),
+            "the crash replaced a process before the terminal disable"
+        );
+    }
     rig.set_enabled(false).await;
     no_module(&rig, 60).await;
     for identity in held_processes(&before) {

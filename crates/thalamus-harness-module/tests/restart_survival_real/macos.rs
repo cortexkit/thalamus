@@ -3,6 +3,9 @@
 
 use super::*;
 
+#[path = "pi_census.rs"]
+mod pi_census;
+
 pub(super) fn processes_running(exe: &Path) -> Vec<(ProcessIdentity, u32)> {
     let output = Command::new("/bin/ps")
         .args(["-ww", "-axo", "pid=,ppid=,comm="])
@@ -27,68 +30,6 @@ pub(super) fn processes_running(exe: &Path) -> Vec<(ProcessIdentity, u32)> {
             Some((identity, parent))
         })
         .collect()
-}
-
-pub(super) fn pis(
-    name: &str,
-    module_exe: &Path,
-    pin: Option<&Path>,
-    expected: Option<&ProcessIdentity>,
-) -> Vec<u32> {
-    let output = Command::new("/bin/ps")
-        .args(["eww", "-axo", "pid=,command="])
-        .output()
-        .expect("ps head environment");
-    assert!(output.status.success(), "ps: {:?}", output.status);
-    let marker = format!("THALAMUS_MANAGED_HEAD={name}");
-    // Host-parent keeper processes inherit the host's marker but execute the recorded
-    // build pin, not Pi. Exclude those images without hiding another genuine Pi.
-    let mut helpers = processes_running(module_exe);
-    if let Some(pin) = pin {
-        helpers.extend(processes_running(pin));
-    }
-    let marker_pids: Vec<u32> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| {
-            if !line.split_whitespace().any(|field| field == marker) {
-                return None;
-            }
-            let pid = line.split_whitespace().next()?.parse().ok()?;
-            read_identity(pid).ok()??;
-            Some(pid)
-        })
-        .collect();
-    let pis: Vec<u32> = marker_pids
-        .iter()
-        .copied()
-        .filter(|pid| !helpers.iter().any(|(identity, _)| identity.pid == *pid))
-        .collect();
-    static SNAPSHOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if std::env::var_os("THALAMUS_S23_PI_TRACE").is_some()
-        && !SNAPSHOT.swap(true, std::sync::atomic::Ordering::SeqCst)
-    {
-        let kernel = expected.map(|identity| {
-            Command::new("/bin/ps")
-                .args([
-                    "-ww",
-                    "-p",
-                    &identity.pid.to_string(),
-                    "-o",
-                    "pid=,ppid=,state=,comm=",
-                ])
-                .output()
-                .unwrap()
-        });
-        // Print only the matched marker's presence, never process environments or tokens.
-        eprintln!(
-            "PI_SNAPSHOT {}",
-            json!({"head":name,"module":module_exe,"pin":pin,
-            "expected":expected,"identity":expected.map(|p|format!("{:?}",read_identity(p.pid))),
-            "kernel":kernel.map(|o|String::from_utf8_lossy(&o.stdout).into_owned()),
-            "marker_pids":marker_pids,"excluded_images":helpers,"counted":pis})
-        );
-    }
-    pis
 }
 
 /// Kill and reap only a fixture's own child, including when an assertion unwinds.

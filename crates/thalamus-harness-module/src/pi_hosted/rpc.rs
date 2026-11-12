@@ -177,6 +177,18 @@ impl PiRpc {
         self.observed.lock().unwrap().busy
     }
 
+    pub(crate) fn held_classification(&self) -> crate::runner::host::HeldClassification {
+        use crate::runner::host::HeldClassification;
+        let calls = self.calls.lock().unwrap();
+        if calls.closed {
+            HeldClassification::Unknown
+        } else if self.busy().is_some() {
+            HeldClassification::Attached
+        } else {
+            HeldClassification::NotClassified
+        }
+    }
+
     /// How many user and extension messages Pi has stored since it started.
     pub fn stored(&self) -> u64 {
         self.observed.lock().unwrap().stored

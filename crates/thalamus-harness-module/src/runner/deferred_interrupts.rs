@@ -26,7 +26,7 @@ impl Runner {
     ) -> Result<bool, Refusal> {
         let target = self.host_for(session)?;
         if !target.holder_managed(session.content.as_ref())
-            || (self.recovery_ready(reference).is_ok() && !target.held_unknown(&session.key))
+            || target.held_classification(&session.key) == host::HeldClassification::Attached
         {
             return Ok(false);
         }
@@ -106,7 +106,7 @@ impl Runner {
                 .as_ref()
                 .ok_or("a pending Stop has no native host")?;
             if host.id.0 != intent.native_session
-                || target.held_unknown(&session.key)
+                || target.held_classification(&session.key) != host::HeldClassification::Attached
                 || target.held_identity(session.content.as_ref()).as_ref()
                     != Some(&intent.expected_host)
                 || thalamus_harness::process_identity::read_identity(intent.expected_host.pid)

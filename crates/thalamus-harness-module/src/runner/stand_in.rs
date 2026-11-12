@@ -92,12 +92,19 @@ pub(crate) struct StandInHost {
     /// module restart, and its runs and deliveries settle from its own evidence. Off by
     /// default.
     pub held: std::sync::atomic::AtomicBool,
+    pub held_classification: Mutex<host::HeldClassification>,
     pub keyed_interrupts: Mutex<BTreeSet<String>>,
     /// The sessions, by native id, whose history the host can't list
     /// (`Host::history_ids`), as a held host its holder can't reach.
     pub history_unreadable: Mutex<BTreeSet<String>>,
     /// Pause one history listing while a restore test changes the session snapshot.
     pub pause_next_history: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+    pub pause_next_state: Mutex<
         Option<(
             tokio::sync::oneshot::Sender<()>,
             tokio::sync::oneshot::Receiver<()>,
@@ -140,9 +147,11 @@ impl StandInHost {
             next: Mutex::new(0),
             compaction: std::sync::atomic::AtomicBool::new(false),
             held: std::sync::atomic::AtomicBool::new(false),
+            held_classification: Mutex::default(),
             keyed_interrupts: Mutex::new(BTreeSet::new()),
             history_unreadable: Mutex::default(),
             pause_next_history: Mutex::default(),
+            pause_next_state: Mutex::default(),
             history_ids_listed: std::sync::atomic::AtomicUsize::new(0),
             references: Mutex::default(),
             runner: Mutex::new(None),
@@ -266,6 +275,10 @@ fn finished(row: &Value) -> bool {
 
 #[async_trait::async_trait]
 impl host::Host for StandInHost {
+    fn held_classification(&self, _key: &str) -> host::HeldClassification {
+        *self.held_classification.lock().unwrap()
+    }
+
     fn held_identity(
         &self,
         _content: Option<&crate::runner::store::harness_content::ContentLocator>,
@@ -679,6 +692,11 @@ impl host::Host for StandInHost {
         session: &SessionId,
     ) -> Result<(HostState, Option<Usage>), ReadError> {
         self.observations.fetch_add(1, Ordering::SeqCst);
+        let pause = self.pause_next_state.lock().unwrap().take();
+        if let Some((started, resume)) = pause {
+            let _ = started.send(());
+            let _ = resume.await;
+        }
         if self.keys.lock().unwrap().get(key) != Some(&session.0) {
             return Err(ReadError::NotAdmitted);
         }

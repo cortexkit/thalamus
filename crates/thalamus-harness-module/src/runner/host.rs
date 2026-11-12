@@ -107,6 +107,19 @@ pub enum HostState {
     Unknown,
 }
 
+/// What this module instance has learned about the session's held host.
+/// This is independent of taking that session's stored history in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HeldClassification {
+    /// The host answered this instance, or the session has no held host to adopt.
+    #[default]
+    Attached,
+    /// The host did not answer within its bounded adoption attempt.
+    Unknown,
+    /// This instance has not finished asking the host yet.
+    NotClassified,
+}
+
 /// How a host takes a steer for its running turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SteerHandoff {
@@ -522,9 +535,10 @@ pub trait Host: Send + Sync {
     ) -> Option<thalamus_harness::process_identity::ProcessIdentity> {
         None
     }
-    /// A cached unresolved holder state; never performs host I/O on the admission path.
-    fn held_unknown(&self, _key: &str) -> bool {
-        false
+    /// Read only this host's in-memory adoption result, without I/O or waiting for
+    /// another session's recovery. Hosts without holders need no adoption.
+    fn held_classification(&self, _key: &str) -> HeldClassification {
+        HeldClassification::Attached
     }
     /// Whether this host path can promise restart survival. Test or legacy RPC
     /// registrations may share the held-host API without an OS holder attachment.

@@ -97,7 +97,7 @@ pub(crate) struct Settings {
     pub serve_wait: Duration,
     /// What this build serves of a head an earlier instance left under its holder; a
     /// holder whose record fails it at `hello` stays Unknown and unattached.
-    pub compat: crate::holder::compat::Compat,
+    pub compat: Arc<crate::holder::compat::Compat>,
     /// Ends the runs on a head's Pi, by the session file Pi ran on, with a run-ending
     /// reason; whether they were ended. `None` ends nothing (no runner, as in a test).
     pub end_runs: Option<EndRuns>,
@@ -220,7 +220,7 @@ pub fn start(
     host: Arc<PiHeadHost>,
     vault_relay: Option<crate::vault_relay::HostVault>,
     generation: u64,
-    compat: crate::holder::compat::Compat,
+    compat: Arc<crate::holder::compat::Compat>,
     endpoint: std::sync::Weak<crate::pi_head::open::Endpoint>,
     health: Arc<crate::health::Health>,
     runner: std::sync::Weak<crate::runner::Runner>,
@@ -1086,6 +1086,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
             Ok(found) => found,
             Err(error) => {
                 let reason = format!("its holder record can't be read: {error}");
+                settings.host.pi_file_adoption_unknown(&record.session_file);
                 tracing::warn!(target: "pi_hosted", head = %name, %reason, "hosted Pi head is unknown");
                 unknown(&settings, &name, Some(reason));
                 if !pause(settings.reask, &mut stop).await {
@@ -1127,6 +1128,9 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                     });
                     Classification::Absent
                 } else {
+                    if matches!(classified, Classification::Unknown(_)) {
+                        settings.host.pi_adoption_unknown(&hash);
+                    }
                     classified
                 }
             }
@@ -1225,6 +1229,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
             // An adopted Pi counts only once it serves; until then it is Unknown, never
             // stopped, and asked again.
             if let Err(why) = serves(&rpc, settings.serve_wait).await {
+                settings.host.pi_adoption_unknown(&hash);
                 let reason = format!("its Pi doesn't answer through its holder: {why}");
                 tracing::warn!(target: "pi_hosted", head = %name, pid, %reason,
                     "hosted Pi head is unknown; no second Pi starts, and it is asked again");

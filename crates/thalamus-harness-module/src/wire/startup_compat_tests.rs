@@ -1,0 +1,246 @@
+//! Count the real startup computation and observe its consumers without a real host.
+use super::*;
+use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, Weak};
+use subc_transport::connection_file::{ConnectionInfo, Endpoint};
+use tokio::net::TcpListener;
+
+#[derive(Default)]
+struct Probe {
+    computations: AtomicUsize,
+    consumers: Mutex<Vec<(&'static str, Arc<crate::holder::compat::Compat>)>>,
+    changed: tokio::sync::Notify,
+}
+
+fn probes() -> &'static Mutex<BTreeMap<PathBuf, Weak<Probe>>> {
+    static PROBES: OnceLock<Mutex<BTreeMap<PathBuf, Weak<Probe>>>> = OnceLock::new();
+    PROBES.get_or_init(Default::default)
+}
+
+fn probe(root: &Path) -> Option<Arc<Probe>> {
+    probes().lock().unwrap().get(root).and_then(Weak::upgrade)
+}
+
+struct Registered {
+    root: PathBuf,
+    probe: Arc<Probe>,
+}
+
+impl Registered {
+    fn new(root: &Path) -> Self {
+        let probe = Arc::new(Probe::default());
+        assert!(probes()
+            .lock()
+            .unwrap()
+            .insert(root.to_path_buf(), Arc::downgrade(&probe))
+            .is_none());
+        Self {
+            root: root.to_path_buf(),
+            probe,
+        }
+    }
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        probes().lock().unwrap().remove(&self.root);
+    }
+}
+
+pub(super) fn computed(root: &Path) -> Option<crate::holder::compat::Compat> {
+    let probe = probe(root)?;
+    let count = probe.computations.fetch_add(1, Ordering::SeqCst) + 1;
+    // Different results expose a second computation even when no native binary is staged.
+    let mut compat = crate::holder::compat::Compat::this_build();
+    compat.digests.insert(
+        "snapshot-host".into(),
+        crate::holder::compat::Digests {
+            algorithm: crate::holder::digest::ALGORITHM.into(),
+            launch: format!("sha256:{count:064x}"),
+            plugin: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                .into(),
+        },
+    );
+    Some(compat)
+}
+
+pub(super) fn received(
+    root: &Path,
+    consumer: &'static str,
+    compat: &Arc<crate::holder::compat::Compat>,
+) {
+    if let Some(probe) = probe(root) {
+        probe
+            .consumers
+            .lock()
+            .unwrap()
+            .push((consumer, compat.clone()));
+        probe.changed.notify_one();
+    }
+}
+
+async fn one_start(
+    root: &Path,
+    probe: &Probe,
+) -> Vec<(&'static str, Arc<crate::holder::compat::Compat>)> {
+    // An ambient operator config must not redirect this test outside its private root.
+    assert!(std::env::var_os("THALAMUS_HARNESS_CONFIG").is_none());
+    std::fs::create_dir_all(root).unwrap();
+    std::fs::write(root.join("config.json"), br#"{"pi":{}}"#).unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let connection_path = root.join("connection.json");
+    let key = vec![7; 32];
+    let daemon_id = [9; 16];
+    let version = "snapshot-test";
+    subc_transport::connection_file::write_atomic(
+        &connection_path,
+        &ConnectionInfo {
+            schema: 1,
+            wire_version: Some(2),
+            endpoints: vec![Endpoint {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+            }],
+            key: key.clone(),
+            daemon_id,
+            pid: std::process::id(),
+            daemon_ver: version.into(),
+        },
+    )
+    .unwrap();
+    let task = tokio::spawn(run_inner(connection_path, |_| {}));
+    let (mut control, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    subc_transport::authenticate_server(
+        &mut control,
+        &key,
+        &daemon_id,
+        version,
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    let hello = read_frame(&mut control).await.unwrap().unwrap();
+    assert_eq!(hello.header.ty, FrameType::Hello);
+    let ack = ModuleHelloAckBody {
+        negotiated_ver: 2,
+        subc_ops: vec![],
+        subc_capabilities: vec![],
+        machine_id: None,
+        storage: Some(
+            serde_json::to_value(StorageDescriptor {
+                module_id: crate::MODULE_ID.into(),
+                storage_namespace: crate::MODULE_ID.into(),
+                isolation: Isolation::Module,
+                backend: StorageBackend::Sqlite {
+                    path: root.join("store.db").display().to_string(),
+                },
+            })
+            .unwrap(),
+        ),
+    };
+    write_frame(
+        &mut control,
+        &Frame::build(
+            FrameType::HelloAck,
+            flags(),
+            0,
+            0,
+            hello.header.corr,
+            serde_json::to_vec(&ack).unwrap(),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let changed = probe.changed.notified();
+            if probe
+                .consumers
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(name, _)| *name == "pi")
+            {
+                break;
+            }
+            tokio::select! {
+                _ = changed => {}
+                accepted = listener.accept() => {
+                    // Optional services are not part of startup's digest contract.
+                    // Refuse their own connections instead of leaving authentication pending.
+                    drop(accepted.unwrap().0);
+                }
+            }
+        }
+    })
+    .await
+    .expect("the module did not reach all three compatibility consumers");
+    drop(control);
+    drop(listener);
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the module did not finish after control EOF")
+        .unwrap()
+        .unwrap();
+    std::mem::take(&mut *probe.consumers.lock().unwrap())
+}
+
+#[test]
+fn a_module_start_computes_compatibility_once_and_each_later_start_computes_again() {
+    let root = tempfile::tempdir().unwrap();
+    let registered = Registered::new(root.path());
+    // A process restart drops its runtime, including process-lifetime background tasks.
+    // Keeping one runtime across both starts would not model that process boundary.
+    let start = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(one_start(root.path(), &registered.probe))
+    };
+    let first = start();
+    assert_eq!(
+        registered.probe.computations.load(Ordering::SeqCst),
+        1,
+        "one module start recomputed its compatibility snapshot"
+    );
+    crate::tests::await_lease(&root.path().join("store.db"), Duration::from_secs(5));
+    let second = start();
+    assert_eq!(
+        registered.probe.computations.load(Ordering::SeqCst),
+        2,
+        "a later module start must compute a fresh snapshot"
+    );
+    assert!(!Arc::ptr_eq(&first[0].1, &second[0].1));
+    assert_ne!(first[0].1.digests, second[0].1.digests);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preflight_runner_and_pi_receive_the_same_compatibility_snapshot() {
+    let root = tempfile::tempdir().unwrap();
+    let registered = Registered::new(root.path());
+    let consumers = one_start(root.path(), &registered.probe).await;
+    assert_eq!(
+        consumers.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        ["preflight", "runner", "pi"]
+    );
+    for (name, compat) in &consumers {
+        assert!(
+            Arc::ptr_eq(&consumers[0].1, compat),
+            "{name} did not receive the preflight's shared snapshot"
+        );
+        assert_eq!(
+            compat.digests["snapshot-host"].launch,
+            "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+        );
+        assert_eq!(compat.digests, consumers[0].1.digests);
+    }
+}

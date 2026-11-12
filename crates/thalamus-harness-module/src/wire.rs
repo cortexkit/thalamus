@@ -421,8 +421,10 @@ pub(crate) fn open_runner(
     health: &Arc<Health>,
     connection_file_path: &std::path::Path,
     nonce: Option<&subc_os::LaunchNonce>,
-    compat: &crate::holder::compat::Compat,
+    compat: &Arc<crate::holder::compat::Compat>,
 ) -> Result<OpenedRunner, Error> {
+    #[cfg(test)]
+    startup_compat_tests::received(root, "runner", compat);
     // Session events and step hints share one renewable bus credential.
     let bus = Arc::new(crate::session_events::live::LiveBus::new(
         connection_file_path.to_path_buf(),
@@ -485,6 +487,10 @@ pub(crate) fn open_runner(
             connection_file_path.to_path_buf(),
         )),
     )?;
+    if let Some((host, _)) = &pi {
+        let rows = runner.seed_pi_session_files(host)?;
+        tracing::debug!(target: "pi_head", rows, "seeded held Pi session-file associations from stored session rows");
+    }
     runner.set_step_publisher(events.clone());
     // The relay's observations wait in the store's routing outbox until routing has them;
     // rows it parks degrade the module's health until they are sent.
@@ -565,8 +571,10 @@ async fn start_pi(
     nonce: Option<&subc_os::LaunchNonce>,
     vault: Option<crate::vault_relay::HostVault>,
     generation: u64,
-    compat: crate::holder::compat::Compat,
+    compat: Arc<crate::holder::compat::Compat>,
 ) -> Result<Pi, Error> {
+    #[cfg(test)]
+    startup_compat_tests::received(root, "pi", &compat);
     let endpoint = crate::pi_head::open::Endpoint::new(
         runner.clone(),
         host.clone(),
@@ -607,6 +615,10 @@ async fn start_pi(
 /// host launched with other settings or another plugin isn't adopted
 /// ([`crate::holder::digest`]).
 pub(crate) fn start_compat(root: &std::path::Path) -> crate::holder::compat::Compat {
+    #[cfg(test)]
+    if let Some(compat) = startup_compat_tests::computed(root) {
+        return compat;
+    }
     let mut compat = crate::holder::compat::Compat::this_build();
     compat.digests = crate::holder::digest::expected(root);
     compat
@@ -639,6 +651,15 @@ async fn prepare_compat(
     blocking_compat(move || held_compat(&root, &silent)).await
 }
 
+/// One start's opened store and launch snapshot. Every host uses the same bytes the
+/// preflight judged, rather than re-reading potentially replaced launch files between phases.
+pub(crate) struct CompatibleStart {
+    pub store: Arc<SqliteStore>,
+    pub ledger: SharedLedger,
+    pub root: PathBuf,
+    pub compat: Arc<crate::holder::compat::Compat>,
+}
+
 /// Run the start's compatibility preflight ([`crate::preflight`]) until it passes, then open
 /// the store. While it refuses, the instance stays up and serves nothing: health names the
 /// refusal, a runner request is refused transient, and the preflight runs again every
@@ -651,7 +672,7 @@ async fn open_once_compatible(
     drain: &crate::drain::Drain,
     serving: &tokio::sync::watch::Sender<Serving>,
     silent: &crate::holder::compat::SilentHolders,
-) -> Option<Result<(Arc<SqliteStore>, SharedLedger, PathBuf), Error>> {
+) -> Option<Result<CompatibleStart, Error>> {
     open_compatible_within(
         ack,
         health,
@@ -675,7 +696,8 @@ pub(crate) async fn open_compatible_within(
     wait: Duration,
     reask: Duration,
     silent: &crate::holder::compat::SilentHolders,
-) -> Option<Result<(Arc<SqliteStore>, SharedLedger, PathBuf), Error>> {
+) -> Option<Result<CompatibleStart, Error>> {
+    let mut prepared: Option<Arc<crate::holder::compat::Compat>> = None;
     loop {
         if drain.notice().is_some() {
             return None;
@@ -687,10 +709,19 @@ pub(crate) async fn open_compatible_within(
         let checked = match &target {
             Ok((root, descriptor)) => {
                 silent.clear();
-                let compat = match prepare_compat(root, silent).await {
-                    Ok(compat) => compat,
-                    Err(error) => return Some(Err(error)),
+                let compat = match &prepared {
+                    Some(compat) => compat.clone(),
+                    None => match prepare_compat(root, silent).await {
+                        Ok(compat) => {
+                            let compat = Arc::new(compat);
+                            prepared = Some(compat.clone());
+                            compat
+                        }
+                        Err(error) => return Some(Err(error)),
+                    },
                 };
+                #[cfg(test)]
+                startup_compat_tests::received(root, "preflight", &compat);
                 crate::preflight::check(root, descriptor, &compat, wait).await
             }
             Err(_) => Ok(crate::preflight::StoreVersions::Missing),
@@ -712,7 +743,19 @@ pub(crate) async fn open_compatible_within(
                         Ok(refusal) => *refusal,
                         Err(error) => return Some(Err(error)),
                     },
-                    Ok(opened) => return Some(Ok(opened)),
+                    Ok((store, ledger, root)) => {
+                        let Some(compat) = prepared else {
+                            return Some(Err(
+                                "the opened start has no compatibility snapshot".into()
+                            ));
+                        };
+                        return Some(Ok(CompatibleStart {
+                            store,
+                            ledger,
+                            root,
+                            compat,
+                        }));
+                    }
                 }
             }
         };
@@ -733,6 +776,9 @@ pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
 
 #[cfg(all(feature = "runner-crash-hooks", debug_assertions, unix))]
 mod control_close_hook;
+
+#[cfg(test)]
+mod startup_compat_tests;
 
 /// Run the normal module with an adapter-observation seam for private-bus tests.
 /// The callback receives the configured publisher, never a substitute transport.
@@ -817,7 +863,12 @@ async fn run_inner(
         let mut agent_streams = None;
         let (ledger, runner, events, opencode2, claude_code, pi, _vault_relay, routing) =
             match opened {
-                Ok((store, ledger, root)) => {
+                Ok(CompatibleStart {
+                    store,
+                    ledger,
+                    root,
+                    compat,
+                }) => {
                     let high_water = ledger
                         .lock()
                         .map_err(|_| "ledger mutex poisoned")?
@@ -856,7 +907,6 @@ async fn run_inner(
                     carry_containment = crate::config::carry_containment(&root)?;
                     // The Claude Code host (when configured) is registered with the runner here;
                     // its gateway address and MCP server are wired in where those start, below.
-                    let compat = prepare_compat(&root, &silent).await?;
                     let OpenedRunner {
                         runner,
                         events,
@@ -924,7 +974,7 @@ async fn run_inner(
                             nonce.as_ref(),
                             vault_relay.as_ref().map(|opened| opened.hosts.clone()),
                             store.epoch(),
-                            prepare_compat(&root, &silent).await?,
+                            compat.clone(),
                         )
                         .await
                         {

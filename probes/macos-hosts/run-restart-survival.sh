@@ -84,7 +84,7 @@ case "$MODE" in
     export THALAMUS_PRE_SLICE_2_ROOT="$WORK/production"
     FILTER='test(staging_fleet::fleet_terminal) | test(staging_fleet::fleet_changed)'
     ;;
-  macos) FILTER='test(staging_fleet::cases::macos_) | test(a_start_leaves_paused_holders) | test(a_disable_leaves_no_held_process)' ;;
+  macos) FILTER='test(staging_fleet::cases::macos_) | test(a_start_leaves_paused_holders) | test(a_disable_leaves_no_held_process) | test(a_title_change_cannot_hide_a_real_pi_from_the_test_census) | test(pi_inventory::)' ;;
   *) echo 'usage: run-restart-survival.sh fleet|macos' >&2; exit 2 ;;
 esac
 FILTER=${MACOS_TEST_FILTER:-$FILTER}
@@ -108,5 +108,5 @@ cat > "$WORK/nextest.toml" <<'TOML'
 slow-timeout = { period = "90s", terminate-after = 2 }
 TOML
 nice -n 10 cargo nextest run --locked --offline --manifest-path "$WORK/current/Cargo.toml" -p thalamus-harness-module --features restart-survival-real,test-support,runner-crash-hooks \
-  --test restart_survival_real -E "$FILTER" --run-ignored only --test-threads 1 --no-fail-fast \
+  --test restart_survival_real -E "$FILTER" --run-ignored all --test-threads 1 --no-fail-fast \
   --config-file "$WORK/nextest.toml" --profile macos-restart

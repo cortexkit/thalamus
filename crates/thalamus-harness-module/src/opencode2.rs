@@ -343,7 +343,12 @@ pub async fn start(
                 tracing::warn!(target: "opencode2", %error, "the OpenCode 2 server isn't reachable; reads of its sessions are refused until it is");
             }
         }
-        Ok(_) => {}
+        Ok(_) => {
+            // No session or earlier holder needs adoption. The first send may
+            // therefore start the lazy server; it is not an unresolved old host.
+            let _server = host.server.lock().await;
+            host.mark_known();
+        }
         Err(error) => {
             tracing::warn!(target: "opencode2", %error, "could not tell whether OpenCode 2 sessions are recorded");
         }
@@ -354,6 +359,12 @@ pub async fn start(
         _driver: driver,
         _watcher: watcher,
     })
+}
+
+enum Adoption {
+    Attached,
+    Unknown(String),
+    NotClassified,
 }
 
 struct Server {
@@ -665,7 +676,7 @@ pub struct Opencode2Host {
     generation: std::sync::atomic::AtomicU64,
     /// What this build serves of a server an earlier instance left under its holder; a
     /// holder whose record fails it at `hello` stays Unknown and unattached.
-    compat: std::sync::Mutex<crate::holder::compat::Compat>,
+    compat: std::sync::Mutex<Arc<crate::holder::compat::Compat>>,
     /// The plugin endpoint, which answers the plugin's requests the holder passes on.
     plugin: OnceLock<std::sync::Weak<endpoint::Endpoint>>,
     /// This host, for the tasks that answer its plugin's requests; set by [`start`].
@@ -679,9 +690,10 @@ pub struct Opencode2Host {
         tokio::sync::mpsc::UnboundedSender<held::HeldEvent>,
         Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<held::HeldEvent>>>,
     ),
-    /// Why the server's state is unknown, while it is: its holder is recorded and not
-    /// proven gone, and didn't answer. No second server starts meanwhile.
-    unknown: Mutex<Option<String>>,
+    /// This instance's cached classification, changed under the server lock at
+    /// the same attachment, release and bounded-refusal points as the transport.
+    /// Admission never tries that async lock: a busy attached server stays attached.
+    adoption: Mutex<Adoption>,
     /// The holder this instance saw lost: its link closed and its pid and start time
     /// proven gone. Once that holder's record is Gone with no reason recorded, the server's
     /// runs end `holder_lost`.
@@ -1107,7 +1119,7 @@ impl Opencode2Host {
             // lease's epoch, which every start raises. It must exceed 0, the generation a
             // new holder starts from.
             generation: std::sync::atomic::AtomicU64::new(1),
-            compat: std::sync::Mutex::new(crate::holder::compat::Compat::this_build()),
+            compat: std::sync::Mutex::new(Arc::new(crate::holder::compat::Compat::this_build())),
             plugin: OnceLock::new(),
             this: OnceLock::new(),
             #[cfg(test)]
@@ -1116,7 +1128,7 @@ impl Opencode2Host {
                 let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
                 (sender, Mutex::new(Some(receiver)))
             },
-            unknown: Mutex::new(None),
+            adoption: Mutex::new(Adoption::NotClassified),
             lost_holder: Mutex::new(None),
             runs_ended_for: Mutex::new(None),
             waits: Mutex::new((crate::holder::hello_wait(), crate::holder::reask_every())),
@@ -1515,11 +1527,11 @@ impl Opencode2Host {
 
     /// What this build serves and the digests it gives the server, which a held server's
     /// record must pass before this instance attaches to its holder.
-    pub fn set_compat(&self, compat: crate::holder::compat::Compat) {
-        *self.compat.lock().unwrap_or_else(|p| p.into_inner()) = compat;
+    pub fn set_compat(&self, compat: impl Into<Arc<crate::holder::compat::Compat>>) {
+        *self.compat.lock().unwrap_or_else(|p| p.into_inner()) = compat.into();
     }
 
-    fn compat(&self) -> crate::holder::compat::Compat {
+    fn compat(&self) -> Arc<crate::holder::compat::Compat> {
         self.compat
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -1567,11 +1579,15 @@ impl Opencode2Host {
         self.wanted
             .store(false, std::sync::atomic::Ordering::SeqCst);
         server.take();
+        *self.adoption.lock().unwrap() = Adoption::NotClassified;
     }
 
     /// Why the server's state is unknown, while it is.
     pub(crate) fn unknown(&self) -> Option<String> {
-        self.unknown.lock().unwrap().clone()
+        match &*self.adoption.lock().unwrap() {
+            Adoption::Unknown(why) => Some(why.clone()),
+            _ => None,
+        }
     }
 
     /// The server's events, for the driver; `None` once taken.
@@ -1796,6 +1812,7 @@ impl Opencode2Host {
     /// detaches this instance and keeps the server.
     fn stop_server(&self, server: &mut Option<Server>) {
         server.take();
+        *self.adoption.lock().unwrap() = Adoption::NotClassified;
         publish_endpoint(&self.server_key(), None);
     }
 
@@ -1836,12 +1853,16 @@ impl Opencode2Host {
     fn mark_unknown(&self, why: String) -> Value {
         tracing::warn!(target: "opencode2", %why, "the OpenCode 2 server's state is unknown; no second server starts");
         self.health_for(Some(format!("OpenCode 2 server unknown: {why}")));
-        *self.unknown.lock().unwrap() = Some(why.clone());
+        *self.adoption.lock().unwrap() = Adoption::Unknown(why.clone());
         refusal("host_unknown", why)
     }
 
     fn mark_known(&self) {
-        if self.unknown.lock().unwrap().take().is_some() {
+        let was_unknown = matches!(
+            std::mem::replace(&mut *self.adoption.lock().unwrap(), Adoption::Attached),
+            Adoption::Unknown(_)
+        );
+        if was_unknown {
             self.health_for(None);
         }
     }
@@ -1928,7 +1949,6 @@ impl Opencode2Host {
                 self.mark_unknown(format!("the server its holder keeps isn't serving: {why}"))
             );
         }
-        self.mark_known();
         tracing::info!(target: "opencode2", holder,
             "adopted the OpenCode 2 server an earlier module instance left under its holder");
         Ok(Reached::Client(self.attached(server, attached)))
@@ -1946,6 +1966,7 @@ impl Opencode2Host {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) =
             launcher::recorded_login_outcomes(&self.state_dir).into();
+        self.mark_known();
         if let Some(runner) = self.runner.get().and_then(std::sync::Weak::upgrade) {
             runner.host_ready();
         }
@@ -2292,6 +2313,7 @@ impl Opencode2Host {
     /// of the module's containment ends it.
     pub async fn shutdown(&self) {
         let mut server = self.server.lock().await;
+        *self.adoption.lock().unwrap() = Adoption::NotClassified;
         self.shut_down
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.wanted
@@ -2511,8 +2533,13 @@ impl Host for Opencode2Host {
         })
     }
 
-    fn held_unknown(&self, _key: &str) -> bool {
-        self.unknown.lock().unwrap().is_some()
+    fn held_classification(&self, _key: &str) -> crate::runner::host::HeldClassification {
+        use crate::runner::host::HeldClassification;
+        match &*self.adoption.lock().unwrap() {
+            Adoption::Attached => HeldClassification::Attached,
+            Adoption::Unknown(_) => HeldClassification::Unknown,
+            Adoption::NotClassified => HeldClassification::NotClassified,
+        }
     }
 
     /// Every session runs on the shared server, which its holder keeps.
@@ -3331,6 +3358,53 @@ mod tests {
             json!({"logins":[{"provider":"a","method":"vault","plugin":"unknown"}]})
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn adoption_classification_follows_lifecycle_and_not_server_lock_contention() {
+        use crate::runner::host::{HeldClassification, Host};
+        let root = tempfile::tempdir().unwrap();
+        let (_, ledger) = crate::tests::open(&root.path().join("store.db"));
+        let host = Opencode2Host::new(
+            ledger,
+            Config {
+                executable: root.path().join("opencode"),
+                plugin: root.path().join("plugin"),
+                providers: json!({}),
+                hosts: Default::default(),
+            },
+            root.path(),
+        );
+        assert_eq!(
+            host.held_classification("s"),
+            HeldClassification::NotClassified
+        );
+        let mut server = host.server.lock().await;
+        host.mark_unknown("holder did not answer".into());
+        assert_eq!(host.held_classification("s"), HeldClassification::Unknown);
+        assert_eq!(host.unknown().as_deref(), Some("holder did not answer"));
+        // A proven absence permits lazy launch, just as an answering attachment does.
+        host.mark_known();
+        assert_eq!(host.held_classification("s"), HeldClassification::Attached);
+        assert_eq!(host.unknown(), None);
+        assert!(host.server.try_lock().is_err());
+        assert_eq!(
+            host.held_classification("another session"),
+            HeldClassification::Attached
+        );
+        host.stop_server(&mut server);
+        assert_eq!(
+            host.held_classification("s"),
+            HeldClassification::NotClassified
+        );
+        host.mark_known();
+        assert_eq!(host.held_classification("s"), HeldClassification::Attached);
+        drop(server);
+        host.release().await;
+        assert_eq!(
+            host.held_classification("s"),
+            HeldClassification::NotClassified
+        );
     }
 
     fn row(id: &str, text: &str) -> Value {

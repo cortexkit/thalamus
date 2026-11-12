@@ -100,6 +100,7 @@ pub enum AttachState {
 
 /// A Pi the module started, known by the launch token it was given.
 struct HostedPi {
+    classification: crate::runner::host::HeldClassification,
     identity: Option<thalamus_harness::process_identity::ProcessIdentity>,
     /// The Pi's RPC pipe; none while the module hasn't adopted the Pi's holder yet (the
     /// module just started, or the holder doesn't answer), when an attach is answered
@@ -220,6 +221,8 @@ pub struct PiHeadHost {
     // accepted Stop. Startup rebuilds these facts from the holder records.
     held_identities: Mutex<BTreeMap<PathBuf, thalamus_harness::process_identity::ProcessIdentity>>,
     held_keys: Mutex<BTreeMap<String, thalamus_harness::process_identity::ProcessIdentity>>,
+    /// Runner key to journal file; adoption verdicts remain on the hosted Pi.
+    session_files: Mutex<BTreeMap<String, PathBuf>>,
     signals: Mutex<BTreeMap<String, tokio::sync::watch::Sender<u64>>>,
     liveness: std::sync::RwLock<Option<Arc<dyn open::Liveness>>>,
     /// Told the runner session reference whose Pi changed state, so the runner looks
@@ -325,6 +328,7 @@ impl PiHeadHost {
             hosted: Mutex::new(BTreeMap::new()),
             held_identities: Mutex::new(BTreeMap::new()),
             held_keys: Mutex::new(BTreeMap::new()),
+            session_files: Mutex::new(BTreeMap::new()),
             signals: Mutex::new(BTreeMap::new()),
             liveness: std::sync::RwLock::new(None),
             listener: std::sync::RwLock::new(None),
@@ -357,6 +361,32 @@ impl PiHeadHost {
         let listener = self.listener.read().unwrap().clone();
         if let Some(listener) = listener {
             listener(reference);
+        }
+    }
+
+    /// Used by startup's session-row seed and by every new or rebound Pi session.
+    /// Only this association is cached here; the hosted Pi owns its verdict.
+    pub(crate) fn associate_session_file(&self, key: &str, file: PathBuf) {
+        let file = std::fs::canonicalize(&file).unwrap_or(file);
+        self.session_files.lock().unwrap().insert(key.into(), file);
+    }
+
+    pub(crate) fn pi_adoption_unknown(&self, hash: &str) {
+        if let Some(pi) = self.hosted.lock().unwrap().get_mut(hash) {
+            pi.classification = crate::runner::host::HeldClassification::Unknown;
+        }
+    }
+
+    pub(crate) fn pi_file_adoption_unknown(&self, file: &std::path::Path) {
+        let file = std::fs::canonicalize(file).unwrap_or_else(|_| file.into());
+        for pi in self
+            .hosted
+            .lock()
+            .unwrap()
+            .values_mut()
+            .filter(|pi| pi.session_file == file)
+        {
+            pi.classification = crate::runner::host::HeldClassification::Unknown;
         }
     }
 
@@ -455,6 +485,7 @@ impl PiHeadHost {
         rpc: Arc<PiRpc>,
         identity: Option<thalamus_harness::process_identity::ProcessIdentity>,
     ) -> tokio::sync::watch::Receiver<AttachState> {
+        let session_file = std::fs::canonicalize(&session_file).unwrap_or(session_file);
         if let Some(identity) = &identity {
             self.held_identities.lock().unwrap().insert(
                 std::fs::canonicalize(&session_file).unwrap_or_else(|_| session_file.clone()),
@@ -465,6 +496,7 @@ impl PiHeadHost {
         self.hosted.lock().unwrap().insert(
             hash.to_owned(),
             HostedPi {
+                classification: crate::runner::host::HeldClassification::NotClassified,
                 identity,
                 rpc: Some(rpc),
                 session_file,
@@ -500,6 +532,7 @@ impl PiHeadHost {
         session_file: PathBuf,
         identity: Option<thalamus_harness::process_identity::ProcessIdentity>,
     ) {
+        let session_file = std::fs::canonicalize(&session_file).unwrap_or(session_file);
         if let Some(identity) = &identity {
             self.held_identities.lock().unwrap().insert(
                 std::fs::canonicalize(&session_file).unwrap_or_else(|_| session_file.clone()),
@@ -510,6 +543,7 @@ impl PiHeadHost {
         self.hosted.lock().unwrap().insert(
             hash.to_owned(),
             HostedPi {
+                classification: crate::runner::host::HeldClassification::NotClassified,
                 identity,
                 rpc: None,
                 session_file,
@@ -1596,20 +1630,29 @@ impl Host for PiHeadHost {
         self.held_identities.lock().unwrap().get(&file).cloned()
     }
 
-    fn held_unknown(&self, key: &str) -> bool {
-        if !self.held_keys.lock().unwrap().contains_key(key) {
-            return false;
-        }
-        self.attached
+    fn held_classification(&self, key: &str) -> crate::runner::host::HeldClassification {
+        use crate::runner::host::HeldClassification;
+        if let Some(rpc) = self
+            .attached
             .lock()
             .unwrap()
             .get(key)
-            .is_some_and(|attached| {
-                attached
-                    .rpc
-                    .as_ref()
-                    .is_none_or(|(_, rpc)| rpc.busy().is_none())
-            })
+            .and_then(|attached| attached.rpc.as_ref().map(|(_, rpc)| rpc.clone()))
+        {
+            return rpc.held_classification();
+        }
+        let file = self.session_files.lock().unwrap().get(key).cloned();
+        let hosted = self.hosted.lock().unwrap();
+        let pi = file
+            .as_ref()
+            .and_then(|file| hosted.values().find(|pi| &pi.session_file == file));
+        match pi {
+            Some(pi) => pi
+                .rpc
+                .as_ref()
+                .map_or(pi.classification, |rpc| rpc.held_classification()),
+            None => HeldClassification::NotClassified,
+        }
     }
 
     fn restart_survives(

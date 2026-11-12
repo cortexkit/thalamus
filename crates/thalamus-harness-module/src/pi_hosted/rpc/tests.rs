@@ -278,9 +278,17 @@ async fn run_state_follows_get_state_and_pis_run_events() {
         count.fetch_add(1, Ordering::SeqCst);
     }));
     assert_eq!(pi.rpc.busy(), None);
+    assert_eq!(
+        pi.rpc.held_classification(),
+        crate::runner::host::HeldClassification::NotClassified
+    );
     let state = pi.rpc.get_state().await.unwrap();
     assert_eq!(state["isStreaming"], false);
     assert_eq!(pi.rpc.busy(), Some(false));
+    assert_eq!(
+        pi.rpc.held_classification(),
+        crate::runner::host::HeldClassification::Attached
+    );
     assert_eq!(
         pi.rpc.model(),
         Some(("test".to_owned(), "pi-model".to_owned()))
@@ -409,6 +417,10 @@ async fn messages_are_counted_questions_cancelled_and_the_end_of_stdout_fails_ca
     pi_out.shutdown().await.unwrap();
     assert_eq!(waiting.await.unwrap(), Err(RpcError::Closed));
     assert_eq!(rpc.busy(), None);
+    assert_eq!(
+        rpc.held_classification(),
+        crate::runner::host::HeldClassification::Unknown
+    );
     assert_eq!(
         rpc.call(json!({"type": "get_state"}), COMMAND_DEADLINE)
             .await,

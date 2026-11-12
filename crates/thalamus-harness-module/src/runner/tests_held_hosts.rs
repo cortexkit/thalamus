@@ -9,6 +9,9 @@ use crate::runner::stand_in::{fixture, owner, Fixture};
 use thalamus_harness::contract::DeliveryId;
 use thalamus_harness::ledger::{Receipt, ReceiptState};
 
+#[path = "tests_held_hosts/admission.rs"]
+mod admission;
+
 /// A turn running on the held host, then a second send the busy host takes into its inbox
 /// to run after that turn (as OpenCode 2 does): handed to the host, not stored yet, its run
 /// pending. Answers the second send's reply.
@@ -42,6 +45,28 @@ fn held_fixture() -> Fixture {
     f
 }
 
+#[test]
+fn recovery_reads_do_not_inline_the_send_future_into_every_dispatch() {
+    let f = held_fixture();
+    let binding = owner();
+    let params = json!({});
+    let recovery = f
+        .runner
+        .stored_during_recovery(&binding, "session.head", &params);
+    let dispatch = f
+        .runner
+        .dispatch(&binding, br#"{"method":"session.head","params":{}}"#);
+    // These futures were about 30 KiB each when recovery embedded send by value.
+    // A 16 KiB ceiling leaves space for the ordinary read arms without restoring
+    // that cost at every nested request await on a default-size worker stack.
+    for (name, bytes) in [
+        ("recovery", std::mem::size_of_val(&recovery)),
+        ("dispatch", std::mem::size_of_val(&dispatch)),
+    ] {
+        assert!(bytes < 16 * 1024, "{name} future is {bytes} bytes");
+    }
+}
+
 #[tokio::test]
 async fn a_recorded_send_replays_byte_for_byte_during_recovery_without_store_or_host_writes() {
     let f = held_fixture();
@@ -52,6 +77,14 @@ async fn a_recorded_send_replays_byte_for_byte_during_recovery_without_store_or_
     f.observe(&owner().session_ref().unwrap()).await;
     let wire = json!({"method":"session.send","params":params}).to_string();
     let expected = f.runner.dispatch(&owner(), wire.as_bytes()).await.unwrap();
+    // Normal replay awakens a parked session; recovery must answer from storage alone.
+    let reference = owner().session_ref().unwrap();
+    let mut parked = f.runner.session(&reference).unwrap().unwrap();
+    parked.parked = true;
+    f.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&parked, f.runner.now()))
+        .unwrap();
     let files =
         || ["store.db", "store.db-wal"].map(|path| std::fs::read(f._dir.path().join(path)).ok());
     let before = files();
@@ -67,6 +100,7 @@ async fn a_recorded_send_replays_byte_for_byte_during_recovery_without_store_or_
         )
     };
     let reads = host_reads();
+    *f.host.held_classification.lock().unwrap() = host::HeldClassification::Unknown;
     f.runner.expect_recovery();
     assert_eq!(
         f.runner.dispatch(&owner(), wire.as_bytes()).await.unwrap(),
@@ -199,6 +233,7 @@ async fn stopped_while_unknown() -> (Fixture, Value) {
         .unwrap();
     let reference = owner().session_ref().unwrap();
     f.observe(&reference).await;
+    *f.host.held_classification.lock().unwrap() = host::HeldClassification::Unknown;
     f.runner.expect_recovery();
     f.call(
         &owner(),
@@ -215,6 +250,7 @@ async fn the_watcher_drains_a_stop_even_after_its_run_and_send_are_terminal() {
     let (f, _) = stopped_while_unknown().await;
     let reference = owner().session_ref().unwrap();
     *f.runner.recovery.lock().unwrap() = Default::default();
+    *f.host.held_classification.lock().unwrap() = host::HeldClassification::Attached;
     f.runner.sweep().await;
     assert!(f
         .runner
@@ -258,6 +294,7 @@ async fn unknown_stop_is_durable_immediate_and_interrupts_only_its_session_after
         .unwrap_err();
     assert_eq!(refused.detail.unwrap()["reason"], "recovering");
     f.restart();
+    *f.host.held_classification.lock().unwrap() = host::HeldClassification::Attached;
     let mut guard = Some(f.runner.lock(&reference).await);
     f.runner
         .drain_deferred_interrupts(&reference, &mut guard)
@@ -299,6 +336,7 @@ async fn a_pending_stop_invalidated_by_restore_or_lineage_never_interrupts_a_nat
             })
             .unwrap();
         f.restart();
+        *f.host.held_classification.lock().unwrap() = host::HeldClassification::Attached;
         let mut guard = Some(f.runner.lock(&reference).await);
         f.runner
             .drain_deferred_interrupts(&reference, &mut guard)
@@ -337,6 +375,7 @@ async fn a_pending_stop_for_a_proven_gone_process_never_interrupts_its_replaceme
         })
         .unwrap();
     f.restart();
+    *f.host.held_classification.lock().unwrap() = host::HeldClassification::Attached;
     let mut guard = Some(f.runner.lock(&reference).await);
     f.runner
         .drain_deferred_interrupts(&reference, &mut guard)
@@ -362,6 +401,7 @@ async fn a_failed_unknown_stop_run_write_rolls_back_its_native_intent_too() {
     f.observe(&reference).await;
     let connection = rusqlite::Connection::open(f._dir.path().join("store.db")).unwrap();
     connection.execute_batch("CREATE TRIGGER refuse_stop_insert BEFORE INSERT ON harness_runner_run BEGIN SELECT RAISE(ABORT,'fixture rejects run write'); END; CREATE TRIGGER refuse_stop_update BEFORE UPDATE ON harness_runner_run BEGIN SELECT RAISE(ABORT,'fixture rejects run write'); END;").unwrap();
+    *f.host.held_classification.lock().unwrap() = host::HeldClassification::Unknown;
     f.runner.expect_recovery();
     assert!(f
         .call(
@@ -438,6 +478,7 @@ async fn held_recovery_serves_stored_metadata_and_refuses_mutations_without_writ
         })
     };
     let before = snapshot();
+    *f.host.held_classification.lock().unwrap() = host::HeldClassification::Unknown;
     f.runner.expect_recovery();
     let stored = tokio::time::timeout(
         std::time::Duration::from_secs(1),

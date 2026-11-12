@@ -2407,6 +2407,11 @@ impl Runner {
             return text(self.fork_dispatch(binding, method, &params).await?);
         }
         self.admit_session(binding, method)?;
+        // A send status is exactly the currently stored receipt and run records.
+        // It needs neither adoption nor native catch-up, even on an attached host.
+        if matches!(method, ops::SESSION_SEND_STATUS | ops::SEND_STATUS) {
+            return text(self.send_status(binding, &params).await?);
+        }
         let held_recovering = if method == ops::ROLE_DESCRIBE {
             false
         } else {
@@ -2416,19 +2421,14 @@ impl Runner {
                 .as_ref()
                 .map(|session| session.key.as_str())
                 .unwrap_or(&reference);
-            let unresolved = self.recovery_ready(&reference).is_err()
-                || self
-                    .hosts
-                    .get(binding.harness())
-                    .is_some_and(|host| host.held_unknown(key));
-            unresolved
-                && self.hosts.get(binding.harness()).is_some_and(|host| {
-                    host.holder_managed(
+            self.hosts.get(binding.harness()).is_some_and(|host| {
+                host.held_classification(key) != host::HeldClassification::Attached
+                    && host.holder_managed(
                         session
                             .as_ref()
                             .and_then(|session| session.content.as_ref()),
                     )
-                })
+            })
         };
         if held_recovering {
             if method == ops::SESSION_SEND && provider_notice.is_none() {

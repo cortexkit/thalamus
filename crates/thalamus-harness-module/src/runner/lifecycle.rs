@@ -39,6 +39,18 @@ impl Lifecycle {
 }
 
 impl Runner {
+    pub(crate) fn seed_pi_session_files(
+        &self,
+        host: &crate::pi_head::PiHeadHost,
+    ) -> Result<usize, Error> {
+        let sessions = self.store.pi_session_files()?;
+        let rows = sessions.len();
+        for (key, file) in sessions {
+            host.associate_session_file(&key, file);
+        }
+        Ok(rows)
+    }
+
     /// Snapshot only the index before host I/O. A changed lineage, incarnation or intake
     /// cursor invalidates the tail read rather than applying evidence to another session.
     pub(crate) async fn recover_pi_handoffs(
@@ -266,6 +278,13 @@ impl Runner {
                     step_items: spec.step_items.clone(),
                     imported_calls: Vec::new(),
                 };
+                // Publish the key/file association before a new session row can
+                // be seen by a concurrent admission. A failed insert publishes no session.
+                if let Some(super::store::harness_content::ContentLocator::Pi { file, .. }) =
+                    &record.content
+                {
+                    host.associate_session_file(&record.key, file.clone());
+                }
                 self.store.write(&reference, |tx| {
                     tx.activate_setup_lifetime(&record.lineage)?;
                     tx.put_session(&record, self.now())?;
@@ -280,6 +299,11 @@ impl Runner {
                 record
             }
         };
+        if let Some(super::store::harness_content::ContentLocator::Pi { file, .. }) =
+            &record.content
+        {
+            host.associate_session_file(&record.key, file.clone());
+        }
         drop(guard);
         let native = thalamus_harness::contract::SessionId(request.session_id.clone());
         host.attach(&record.key, &reference, native, request.model.clone())
