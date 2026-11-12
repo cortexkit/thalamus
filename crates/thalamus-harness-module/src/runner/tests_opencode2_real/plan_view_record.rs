@@ -87,14 +87,24 @@ pub(in crate::runner) async fn call(
         .map(|text| serde_json::from_str(&text).unwrap())
 }
 
-fn private(text: &str) -> Option<String> {
+/// What a published sample must not hold: a machine path, an email address, or the name
+/// of whoever is recording. `user` is that name, from the recording machine's own
+/// environment, so no person's name is written into this file.
+fn private(text: &str, user: Option<&str>) -> Option<String> {
     if let Some(found) = crate::runner::tests_claude_code_real::pages::private(text) {
         return Some(found);
     }
     let lower = text.to_ascii_lowercase();
-    for forbidden in ["/tmp/", "/run/", "-tmp-", "-run-", "ufuk", "altinok"] {
+    for forbidden in ["/tmp/", "/run/", "-tmp-", "-run-"] {
         if lower.contains(forbidden) {
             return Some(forbidden.to_owned());
+        }
+    }
+    // A two-letter account name would match ordinary words; such a name is left to the
+    // path checks above, which catch it wherever it appears as a home folder.
+    if let Some(user) = user.map(str::to_ascii_lowercase).filter(|u| u.len() >= 3) {
+        if lower.contains(&user) {
+            return Some("the recording user's name".to_owned());
         }
     }
     for (at, _) in text.match_indices('@') {
@@ -136,7 +146,10 @@ pub(super) fn finish() {
         .files
         .insert("README.md".into(), readme.into_bytes());
     for (name, bytes) in &recording.files {
-        if let Some(found) = private(std::str::from_utf8(bytes).unwrap()) {
+        let user = ["USER", "LOGNAME", "USERNAME"]
+            .iter()
+            .find_map(|name| std::env::var(name).ok());
+        if let Some(found) = private(std::str::from_utf8(bytes).unwrap(), user.as_deref()) {
             panic!("{name} holds {found:?}; no set written");
         }
     }
@@ -174,10 +187,13 @@ fn plan_view_recording_refuses_private_content() {
         "/run/x",
         "x@example.org",
         "@example.org",
-        "UFUK",
-        "Altinok",
+        "written by Recorder-One",
     ] {
-        assert!(private(text).is_some(), "{text}");
+        assert!(private(text, Some("recorder-one")).is_some(), "{text}");
     }
-    assert_eq!(private("You are a worker. read from aft"), None);
+    assert_eq!(
+        private("You are a worker. read from aft", Some("recorder-one")),
+        None
+    );
+    assert_eq!(private("written by Recorder-One", None), None);
 }
