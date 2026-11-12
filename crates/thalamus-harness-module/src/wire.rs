@@ -440,9 +440,9 @@ pub(crate) fn open_runner(
             config,
             root,
         ));
-        // The server's holder takes this instance at its store lease's epoch, which every
-        // start raises, so a later instance always displaces this one and never the reverse.
-        host.set_generation(store.epoch());
+        // The server's holder takes this instance at a generation above every earlier
+        // instance's, so a later instance always displaces this one and never the reverse.
+        host.set_generation(attach_generation(root, store.epoch()));
         // A held server's record must pass what this build serves before it attaches.
         host.set_compat(compat.clone());
         host.set_health(health.clone());
@@ -804,6 +804,71 @@ mod control_close_hook;
 #[cfg(test)]
 mod startup_compat_tests;
 
+/// The generation this instance attaches to holders at: its store lease's epoch `epoch`,
+/// or one more than the highest generation any holder record in `root` names, whichever
+/// is larger. A holder refuses a `hello` that doesn't exceed the highest generation it
+/// took, so an instance below it could adopt none of its hosts. The lease's epoch only
+/// grows while its lease file lives beside the store, which a restore of `store.db` alone
+/// keeps; but a store that arrives without its lease file (a lost or deleted lease file, a
+/// data folder put back by hand) starts a fresh lease just above the epoch its database
+/// last recorded, which can be below a generation a later instance attached its holders
+/// at. A record that can't be read names no generation.
+pub(crate) fn attach_generation(root: &std::path::Path, epoch: u64) -> u64 {
+    let dir = crate::holder::holders_dir(root);
+    let highest = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().is_some_and(|ext| ext == "json")
+                && path
+                    .file_name()
+                    .is_some_and(|name| !name.to_string_lossy().starts_with('.'))
+        })
+        .filter_map(|path| crate::holder::record::read_record(&path).ok().flatten())
+        .map(|record| record.highest_generation)
+        .max();
+    match highest {
+        Some(highest) => epoch.max(highest.saturating_add(1)),
+        None => epoch,
+    }
+}
+
+#[cfg(test)]
+mod generation_tests {
+    /// An instance attaches above every generation its holders took, even when its lease's
+    /// epoch is lower (a lease file lost), and at its epoch when that is higher.
+    #[test]
+    fn an_instance_attaches_above_every_holders_generation_and_its_lease_epoch() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(super::attach_generation(root.path(), 5), 5);
+        let dir = crate::holder::holders_dir(root.path());
+        crate::holder::record::private_dir(&dir).unwrap();
+        let identity = thalamus_harness::process_identity::read_identity(std::process::id())
+            .unwrap()
+            .unwrap();
+        for (host, highest) in [("opencode2", 7u64), ("pi-demo", 3)] {
+            let record: crate::holder::record::HolderRecord = serde_json::from_value(serde_json::json!({
+                "version": 1, "host_id": host,
+                "holder": {"identity": identity, "exe_digest": "image", "protocol": "thalamus-holder/1"},
+                "control_endpoint": "127.0.0.1:1", "pin": "pinned-image",
+                "launch_digest": "launch", "plugin": {"digest": "plugin"},
+                "highest_generation": highest,
+            }))
+            .unwrap();
+            crate::holder::record::write_record(
+                &crate::holder::record::record_path(&dir, host),
+                &record,
+            )
+            .unwrap();
+        }
+        std::fs::write(dir.join("unreadable.json"), "not a record").unwrap();
+        assert_eq!(super::attach_generation(root.path(), 5), 8);
+        assert_eq!(super::attach_generation(root.path(), 20), 20);
+    }
+}
+
 /// Run the normal module with an adapter-observation seam for private-bus tests.
 /// The callback receives the configured publisher, never a substitute transport.
 #[cfg(feature = "test-support")]
@@ -1000,7 +1065,7 @@ async fn run_inner(
                             &connection_file_path,
                             nonce.as_ref(),
                             vault_relay.as_ref().map(|opened| opened.hosts.clone()),
-                            store.epoch(),
+                            attach_generation(&root, store.epoch()),
                             compat.clone(),
                         )
                         .await
