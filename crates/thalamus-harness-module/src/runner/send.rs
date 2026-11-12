@@ -106,6 +106,10 @@ thread_local! {
 /// from the wire, so canonicalizing them does not fail in practice. If it ever does, the
 /// send is refused naming the member: replays are matched by these digests, and hashing
 /// some members another way would let one send take two identities.
+fn digest(name: &str, value: &Value) -> Result<String, Refusal> {
+    composition_digest(value).map_err(|_| Refusal::invalid(name.to_owned()))
+}
+
 /// The providers of a plan's tools as a host that installs them itself
 /// (`reinstalls_in_place`) runs them: the module calls each tool on the provider whose
 /// catalog answered it, so `tools`, each provider's names as the plan's fetch answered
@@ -126,10 +130,6 @@ pub(super) fn in_place_registrations(
             dropped: Vec::new(),
         })
         .collect()
-}
-
-fn digest(name: &str, value: &Value) -> Result<String, Refusal> {
-    composition_digest(value).map_err(|_| Refusal::invalid(name.to_owned()))
 }
 
 /// The send's optional `client_message_id`, checked against the contract's grammar: 1 to

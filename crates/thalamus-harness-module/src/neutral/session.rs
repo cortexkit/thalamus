@@ -58,8 +58,9 @@ struct StampRange {
     through: u64,
 }
 
-/// When the daemon's catalog was read for a provider's capability, and whether it listed it.
-type Declared = (std::time::Instant, bool);
+/// When the daemon's catalog was read for a provider's capability, and whether it listed
+/// it; `None` when that read failed.
+type Declared = (std::time::Instant, Option<bool>);
 
 use super::views::{
     checkpoint_through, cut_before_move, cut_through, Fit, InstallRefusal, Moved, WindowBase,
@@ -1042,6 +1043,11 @@ impl Compaction {
 
     /// Whether `provider` lists `capability`, as the daemon's catalog says, read at most
     /// once a minute per provider and capability. `None` when the catalog can't say now.
+    ///
+    /// A read that failed is remembered too, for a few seconds. A model step asks this
+    /// before it is answered, and each read waits out its own time limit on a daemon
+    /// that isn't answering; without the pause every step of every session would wait
+    /// that long again.
     async fn declares(
         &self,
         provider: &str,
@@ -1049,10 +1055,15 @@ impl Compaction {
         capability: &'static str,
     ) -> Option<bool> {
         const READ_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+        const READ_AGAIN_AFTER_FAILURE: std::time::Duration = std::time::Duration::from_secs(10);
         let key = (provider.to_owned(), capability);
         if let Some((read_at, declared)) = self.declared.lock().unwrap().get(&key) {
-            if read_at.elapsed() < READ_AGAIN_AFTER {
-                return Some(*declared);
+            let fresh_for = match declared {
+                Some(_) => READ_AGAIN_AFTER,
+                None => READ_AGAIN_AFTER_FAILURE,
+            };
+            if read_at.elapsed() < fresh_for {
+                return *declared;
             }
         }
         match route.provides(capability).await {
@@ -1060,12 +1071,16 @@ impl Compaction {
                 self.declared
                     .lock()
                     .unwrap()
-                    .insert(key, (std::time::Instant::now(), declared));
+                    .insert(key, (std::time::Instant::now(), Some(declared)));
                 Some(declared)
             }
             Err(error) => {
                 tracing::debug!(target: "compaction", provider, capability, %error,
                     "the catalog couldn't be read");
+                self.declared
+                    .lock()
+                    .unwrap()
+                    .insert(key, (std::time::Instant::now(), None));
                 None
             }
         }

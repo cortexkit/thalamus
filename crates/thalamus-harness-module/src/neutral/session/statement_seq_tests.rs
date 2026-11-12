@@ -412,3 +412,43 @@ async fn erasing_a_sessions_compaction_state_erases_its_reserved_stamps() {
     assert_eq!(compaction.store.statement_seq_reserved("s1").unwrap(), 0);
     assert_eq!(compaction.next_statement_seq("s1").unwrap(), 1);
 }
+
+/// A daemon catalog that can't be read is asked once, not once per step: the failure is
+/// remembered for a few seconds, and the statements in that time go without a stamp, as
+/// they do for a provider that declares none.
+#[tokio::test]
+async fn an_unreadable_catalog_is_not_read_again_at_once() {
+    #[derive(Default)]
+    struct Unreadable(std::sync::atomic::AtomicUsize);
+    #[async_trait]
+    impl Route for Unreadable {
+        async fn provides(&self, _: &str) -> Result<bool, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("the daemon's catalog is unreadable".into())
+        }
+        async fn call(&self, _: Vec<u8>, _: Duration) -> Result<Vec<u8>, CallError> {
+            unreachable!("the test makes no provider call")
+        }
+    }
+    let (_dir, store) = store();
+    let compaction = started(&store);
+    let route = Unreadable::default();
+    for _ in 0..3 {
+        assert!(
+            !compaction
+                .statement_seq_declared("magic-context", &route)
+                .await
+        );
+    }
+    assert_eq!(route.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // Each capability is remembered by itself: another one is still read.
+    assert_eq!(
+        compaction.notes_declared("magic-context", &route).await,
+        None
+    );
+    assert_eq!(
+        compaction.notes_declared("magic-context", &route).await,
+        None
+    );
+    assert_eq!(route.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+}

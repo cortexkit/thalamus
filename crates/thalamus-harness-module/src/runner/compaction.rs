@@ -1566,12 +1566,6 @@ impl Runner {
         Ok(())
     }
 
-    /// Record that the active run's step was refused for `reason`, so the run ends with
-    /// it once the host reports the step stopped.
-    ///
-    /// The run is the active one, or else the newest still `pending`: a host can refuse
-    /// a step before the runner has seen that run's prompt land (OpenCode 2 starts the
-    /// step as soon as it stores the prompt), and the run stays `pending` until then.
     /// A model request of the session goes out under plan `generation`: kept, with the
     /// runner's clock now, as the newest request the session's plan view names
     /// (`session.plan_view`'s `newest_step`). Memory only.
@@ -1615,6 +1609,12 @@ impl Runner {
         }
     }
 
+    /// Record that the active run's step was refused for `reason`, so the run ends with
+    /// it once the host reports the step stopped.
+    ///
+    /// The run is the active one, or else the newest still `pending`: a host can refuse
+    /// a step before the runner has seen that run's prompt land (OpenCode 2 starts the
+    /// step as soon as it stores the prompt), and the run stays `pending` until then.
     pub(crate) fn refuse_step(&self, session_ref: &str, reason: &str) {
         let run = self.store.read(session_ref, |tx| {
             let runs = tx.live_runs::<RunRecord>()?;
