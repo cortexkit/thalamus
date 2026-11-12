@@ -862,9 +862,11 @@ async fn watch_run(
                 match attach.borrow_and_update().clone() {
                     AttachState::Waiting => {}
                     AttachState::Attached => attached_once = true,
+                    // Nothing is stopped here: the Pi's extension shuts the Pi down on
+                    // a refused attach, and the exit that follows starts the head again.
                     AttachState::Refused(reason) => {
                         tracing::warn!(target: "pi_hosted", head = %name, %reason,
-                            "the module refused the held Pi head's attach; the head keeps running");
+                            "the module refused the held Pi head's attach; its extension shuts the Pi down");
                     }
                 }
             }

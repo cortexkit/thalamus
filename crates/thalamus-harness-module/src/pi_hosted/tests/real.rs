@@ -991,14 +991,18 @@ async fn real_hosted_pi_head_waits_for_its_module_before_its_next_model_request(
 }
 
 /// A Pi its holder marks as a managed head (`THALAMUS_MANAGED_HEAD`) runs nothing while
-/// it isn't attached: here its attach is refused, and a prompt sent to it over its RPC
-/// pipe starts no run that reaches the model. Pi itself keeps running.
+/// its attach is still unanswered: a prompt sent to it over its RPC pipe starts no run
+/// that reaches the model, and Pi itself keeps running. This is the state a Pi is in for
+/// as long as its module is away, which its extension waits out for minutes, so it is the
+/// window in which an unguarded Pi would answer with its own tools and system prompt.
+///
+/// The instance that launches the Pi never answers the open: its holder reaches no
+/// endpoint, so every request of the extension is answered `503 recovering`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
 async fn real_hosted_pi_head_unattached_runs_no_agent() {
     let rig = rig().await;
     let calls = open_tests::captures(rig.mock.1).len();
-    open_tests::refuse_plans(&rig.f);
     let host = open_tests::host(&rig.f);
     // A Pi this instance launched that never attaches is stopped once its attach deadline
     // (30 s by default) passes, a different rule from the one tested here. The deadline is
@@ -1006,21 +1010,26 @@ async fn real_hosted_pi_head_unattached_runs_no_agent() {
     // long Pi takes to start.
     let mut settings = rig.settings(host.clone());
     settings.attach_within = Duration::from_secs(120);
+    settings.endpoint = Some(std::sync::Weak::new());
     // The holder image is a cargo build of the module binary the first time a test asks
     // for it, which can take more than the wait below; it is built before the head starts.
     crate::holder::image().expect("the holder image");
     let hosted = start_with(settings);
-    until("the Pi's attach to be refused", 30, &rig.stderr, || {
-        host.attach_states()
-            .iter()
-            .any(|state| matches!(state, crate::pi_head::AttachState::Refused(_)))
+    until("the head's Pi to start", 30, &rig.stderr, || {
+        running_pid(&rig.data).is_some()
     })
     .await;
     let pi = running_pid(&rig.data).unwrap();
+    // Time for Pi to load the extension and send its first open, which nothing answers.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        !open_tests::attached(&rig.f, &rig.session),
+        "the head attached with no endpoint to answer it"
+    );
     let pipe = host
         .hosted_pipes_for_test()
         .pop()
-        .expect("the module holds the refused Pi's RPC pipe");
+        .expect("the module holds the unattached Pi's RPC pipe");
     let answer = pipe
         .call(
             json!({"type": "prompt", "message": "UNATTACHED_PROMPT"}),
@@ -1034,6 +1043,50 @@ async fn real_hosted_pi_head_unattached_runs_no_agent() {
         "an unattached managed head called the model (prompt answered {answer:?})"
     );
     assert!(read_identity(pi).unwrap().is_some(), "Pi stopped");
+    hosted.shutdown().await;
+}
+
+/// A Pi whose attach the module refuses calls no model and doesn't stay: its extension
+/// shuts it down, and the module starts the head again, which is how a refusal that can
+/// pass (here a tool provider that isn't answering) is tried again. A prompt sent to the
+/// refused Pi before it has gone starts no run that reaches the model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_refused_at_attach_runs_no_agent_and_is_started_again() {
+    let rig = rig().await;
+    let calls = open_tests::captures(rig.mock.1).len();
+    open_tests::refuse_plans(&rig.f);
+    let host = open_tests::host(&rig.f);
+    let mut settings = rig.settings(host.clone());
+    settings.attach_within = Duration::from_secs(120);
+    crate::holder::image().expect("the holder image");
+    let hosted = start_with(settings);
+    until("the Pi's attach to be refused", 30, &rig.stderr, || {
+        host.attach_states()
+            .iter()
+            .any(|state| matches!(state, crate::pi_head::AttachState::Refused(_)))
+    })
+    .await;
+    let first = running_pid(&rig.data);
+    // The refused Pi may already be shutting down, so the prompt's own answer says
+    // nothing: only the model's captures do.
+    if let Some(pipe) = host.hosted_pipes_for_test().pop() {
+        let _ = pipe
+            .call(
+                json!({"type": "prompt", "message": "REFUSED_PROMPT"}),
+                Duration::from_secs(10),
+            )
+            .await;
+    }
+    until("the head to be started again", 60, &rig.stderr, || {
+        running_pid(&rig.data).is_some_and(|pid| Some(pid) != first)
+    })
+    .await;
+    assert_eq!(
+        open_tests::captures(rig.mock.1).len(),
+        calls,
+        "a managed head whose attach was refused called the model"
+    );
     hosted.shutdown().await;
 }
 

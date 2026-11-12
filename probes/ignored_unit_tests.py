@@ -145,9 +145,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_held_tool_call_survives_a_module_restart",
     # The same setup: with the module away mid-run, the head holds the run's next model
     # request until a module instance has adopted it again; an unattached managed head
-    # runs no agent.
+    # runs no agent, whether its attach is still unanswered or was refused.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_waits_for_its_module_before_its_next_model_request",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_unattached_runs_no_agent",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_refused_at_attach_runs_no_agent_and_is_started_again",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_attaches_after_an_outage_at_its_start_and_offers_the_plans_tools",
     # The same setup: a steer Pi kept queued through an abort the module didn't make is
     # cleared once Pi settles and the next send completes; the live stream carries on
