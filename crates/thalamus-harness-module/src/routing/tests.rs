@@ -369,6 +369,60 @@ async fn an_exhausted_report_with_no_reset_is_dropped_where_limits_always_state_
     assert!(o[1].get("resets_at_ms").is_none(), "{o:?}");
 }
 
+/// An auth plugin's report that the provider refused an API key for good (a spent
+/// prepaid balance) reaches routing as `credential_refused` with the provider's code, on
+/// the admission routing chose. Nothing reaches routing for a sign-in that is not an API
+/// key, for a report with no structured code, for another account's key, or for a run
+/// that has ended.
+#[tokio::test]
+async fn a_plugins_credential_refusal_reaches_routing_for_an_api_key_only() {
+    for method in ["apikey", "oauth", "chatgpt"] {
+        let fake = Fake::new();
+        *fake.answer.lock().unwrap() =
+            Ok(json!({"account":{"account_id":"a","credential_id":"c","method":method}}));
+        let relay = Relay::new(fake.clone());
+        relay
+            .account_for("s", "r", "deepseek", "flash", None, || 100)
+            .await;
+        let refused = json!({"account_id":"a","credential_id":"c",
+            "outcome":"credential_refused","provider_code":"http_402"});
+        // No code, a code that is prose, and another account's key.
+        relay.report(
+            "s",
+            1,
+            &json!({"account_id":"a","outcome":"credential_refused"}),
+        );
+        relay.report(
+            "s",
+            2,
+            &json!({"account_id":"a","outcome":"credential_refused",
+                "provider_code":"Insufficient Balance"}),
+        );
+        relay.report(
+            "s",
+            3,
+            &json!({"account_id":"a","credential_id":"other",
+                "outcome":"credential_refused","provider_code":"openrouter_credits"}),
+        );
+        relay.report("s", 4, &refused);
+        relay.run_finished("s", "r");
+        relay.report("s", 5, &refused);
+        let expected = if method == "apikey" { 2 } else { 1 };
+        let o = fake.observations(expected).await;
+        assert_eq!(o.len(), expected, "{method}: {o:?}");
+        if method == "apikey" {
+            let admission = o[0]["admission_id"].as_str().unwrap();
+            assert_eq!(
+                o[0],
+                json!({"kind":"credential_refused", "admission_id":admission,
+                    "event_id":format!("{admission}:4:credential_refused"),
+                    "provider_code":"http_402"})
+            );
+        }
+        assert_eq!(o.last().unwrap()["kind"], "run_finished");
+    }
+}
+
 #[tokio::test]
 async fn exhausted_maps_all_windows_and_optional_reset() {
     let fake = Fake::new();
@@ -620,7 +674,7 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
         relay.snapshot(),
         json!({
             "account_for":{"total":0,"chosen":0,"hold":0,"no_router":0,"refused":0,"unavailable":0,"timeout":0,"malformed":0},
-            "reports":{"total":0,"served":0,"exhausted":0,"ignored_no_admission":0,"ignored_account_mismatch":0,"ignored_run_ended":0,"ignored_auth_failed":0},
+            "reports":{"total":0,"served":0,"exhausted":0,"credential_refused":0,"ignored_no_admission":0,"ignored_account_mismatch":0,"ignored_run_ended":0,"ignored_auth_failed":0},
             "observations":{"total":0,"sent":0,"duplicate":0,"refused":0,"away":0,"parked":0,"repeated":0,"unstored":0,"held":0},
         })
     );
@@ -736,7 +790,7 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
     assert_eq!(
         relay.snapshot()["reports"],
         json!({
-            "total":10,"served":2,"exhausted":2,"ignored_no_admission":1,"ignored_account_mismatch":2,"ignored_run_ended":1,"ignored_auth_failed":1,
+            "total":10,"served":2,"exhausted":2,"credential_refused":0,"ignored_no_admission":1,"ignored_account_mismatch":2,"ignored_run_ended":1,"ignored_auth_failed":1,
         })
     );
     assert_eq!(
@@ -782,7 +836,7 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
         relay.snapshot(),
         json!({
             "account_for":{"total":12,"chosen":2,"hold":3,"no_router":3,"refused":1,"unavailable":0,"timeout":1,"malformed":2},
-            "reports":{"total":141,"served":2,"exhausted":133,"ignored_no_admission":1,"ignored_account_mismatch":2,"ignored_run_ended":1,"ignored_auth_failed":1},
+            "reports":{"total":141,"served":2,"exhausted":133,"credential_refused":0,"ignored_no_admission":1,"ignored_account_mismatch":2,"ignored_run_ended":1,"ignored_auth_failed":1},
             "observations":{"total":136,"sent":135,"duplicate":130,"refused":1,"away":1,"parked":0,"repeated":0,"unstored":0,"held":0},
         })
     );

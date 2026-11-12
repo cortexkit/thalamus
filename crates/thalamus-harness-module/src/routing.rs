@@ -412,6 +412,7 @@ struct ReportCounters {
     total: AtomicU64,
     served: AtomicU64,
     exhausted: AtomicU64,
+    credential_refused: AtomicU64,
     ignored_no_admission: AtomicU64,
     ignored_account_mismatch: AtomicU64,
     ignored_run_ended: AtomicU64,
@@ -568,6 +569,7 @@ impl Relay {
                 "total": r.total.load(Ordering::Relaxed),
                 "served": r.served.load(Ordering::Relaxed),
                 "exhausted": r.exhausted.load(Ordering::Relaxed),
+                "credential_refused": r.credential_refused.load(Ordering::Relaxed),
                 "ignored_no_admission": r.ignored_no_admission.load(Ordering::Relaxed),
                 "ignored_account_mismatch": r.ignored_account_mismatch.load(Ordering::Relaxed),
                 "ignored_run_ended": r.ignored_run_ended.load(Ordering::Relaxed),
@@ -964,6 +966,42 @@ impl Relay {
                     fields["resets_at_source"] = json!("header");
                 }
                 self.observe(&admission, &seq, "account_limit_exhausted", fields);
+            }
+            // The provider refused the key itself for a reason that outlasts the request,
+            // such as a prepaid balance that is spent. That is a fact about the
+            // credential, not a usage window, so routing hears `credential_refused` with
+            // the provider's own code and parks the key for every runner.
+            Some("credential_refused") => {
+                // Only an API key is condemned this way. A subscription sign-in that is
+                // refused needs signing in again, and blocking it would take a working
+                // account from every runner.
+                if !admission
+                    .method
+                    .as_deref()
+                    .is_some_and(|method| REFUSABLE_METHODS.contains(&method))
+                {
+                    tracing::warn!(target: "routing", method = ?admission.method, "dropped a credential_refused report for an account that is not an API key");
+                    return;
+                }
+                // The code is the provider's structured one, which routing records and
+                // shows. A report without one could be a plugin's reading of an error
+                // message, and parking a key on that is the guess routing refuses.
+                let Some(code) = report["provider_code"].as_str().filter(|code| {
+                    (1..=64).contains(&code.len())
+                        && code.bytes().all(|b| {
+                            b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b)
+                        })
+                }) else {
+                    tracing::warn!(target: "routing", provider = %admission.provider, "dropped a credential_refused report naming no usable provider code");
+                    return;
+                };
+                counters.credential_refused.fetch_add(1, Ordering::Relaxed);
+                self.observe(
+                    &admission,
+                    &seq,
+                    "credential_refused",
+                    json!({"provider_code": code}),
+                );
             }
             _ => {}
         }
