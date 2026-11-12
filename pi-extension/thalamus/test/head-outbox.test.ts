@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { outboxDir } from "../head/bootstrap.ts";
-import { createHeadConnector } from "../head/connect.ts";
+import { createHeadConnector, OUTAGE_MS } from "../head/connect.ts";
 import { fileQueue } from "../head/outbox.ts";
 import type { QueuedReport } from "../head/outbox.ts";
 import type { OpenBody } from "../wire.ts";
@@ -161,4 +161,44 @@ test("a head with no place for a queue sends its reports to their routes and say
   assert.equal("outbox" in module.received[0].body, false);
   await connector.stepRefused({ reason: "surface_unconfirmed" });
   assert.deepEqual(module.received.map((seen) => seen.path), ["/pi/open", "/pi/step/refused"]);
+});
+
+// A transient store refusal leaves the plugin responsible for the report.
+test("a report whose acknowledgement could not be stored remains queued", (t) => {
+  const file = join(folder(t), "reports.jsonl");
+  const queue = fileQueue(file);
+  const entry: QueuedReport = { kind: "refused", key: { run_id: "run-1", step: 1, attempt: 0 }, made_at_ms: 1, reason: "plan_stale" };
+  queue.add(entry);
+  queue.settle([entry], [{ refused: "shim_unavailable" }]);
+  assert.deepEqual(fileQueue(file).entries(), [entry]);
+  queue.settle([entry], [{ acked: true }]);
+  assert.deepEqual(queue.entries(), []);
+});
+
+test("successful queue drains do not renew a recovering step request's outage deadline", async (t) => {
+  let clock = 0;
+  let drains = 0;
+  const steps: string[] = [];
+  const fetchImpl: typeof fetch = async (url, init) => {
+    const body = JSON.parse(String(init?.body));
+    if (String(url).endsWith("/pi/open")) return Response.json(opened(body));
+    if (String(url).endsWith("/pi/outbox")) {
+      drains += 1;
+      return Response.json(answered(body, { acks: [] }));
+    }
+    steps.push(String(init?.body));
+    return Response.json({ error: "recovering" }, { status: 503 });
+  };
+  const connector = createHeadConnector({ link: { origin: "http://127.0.0.1:1", token: HOLDER_TOKEN },
+    fetchImpl, outboxDir: folder(t), now: () => clock,
+    sleep: async (ms) => { clock += ms; assert(clock <= OUTAGE_MS * 2, "the request deadline kept restarting"); },
+  });
+  t.after(() => connector.close());
+  await connector.open(payload());
+  await assert.rejects(connector.step({ at_ms: 1 }), { code: "thalamus_unavailable" });
+  assert.equal(clock, OUTAGE_MS);
+  assert(drains > 1, "the healthy report route must answer between step failures");
+  assert.equal(new Set(steps).size, 1, "retries changed the logical request bytes");
+  assert(connector.inOutage(), "the failed step must still suspend the local step deadline");
+  assert(connector.outageMs() >= OUTAGE_MS, "tool deadlines must still exclude the outage time");
 });

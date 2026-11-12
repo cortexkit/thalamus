@@ -1038,9 +1038,8 @@ impl Runner {
         // to it starts a fresh lineage and never replays the expired content.
         if let Some(session) = &record {
             if self.expiry(&session_ref, session).is_some() || session.expired_at.is_some() {
-                drop(_guard.take());
-                self.expire(&session_ref, session.clone()).await?;
-                _guard = Some(self.lock(&session_ref).await);
+                self.expire(&session_ref, session.clone(), &mut _guard)
+                    .await?;
                 if !self.cleanup_complete(&session_ref, &session.lineage)? {
                     if let Some(done_at_ms) = self.billing_waiting(&session_ref, &session.lineage) {
                         tracing::info!(target: "runner", session = %session_ref, done_at_ms, "re-admission waits for Astrocyte billing watermark");

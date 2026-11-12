@@ -1550,25 +1550,42 @@ impl Runner {
     /// The run is the active one, or else the newest still `pending`: a host can refuse
     /// a step before the runner has seen that run's prompt land (OpenCode 2 starts the
     /// step as soon as it stores the prompt), and the run stays `pending` until then.
+    ///
+    /// When no run can be named, nothing is recorded, and the run ends as the host
+    /// reports the refused step: with the host's wording of the error, not the runner's
+    /// code. That is logged, since the caller then can't tell the refusal from a host
+    /// failure.
     pub(crate) fn refuse_step(&self, session_ref: &str, reason: &str) {
         let run = self.store.read(session_ref, |tx| {
             let runs = tx.live_runs::<RunRecord>()?;
-            let newest = |state: &str| {
+            let newest = |state: &'static str| {
                 runs.iter()
                     .rev()
                     .find(|run| run.state == state)
-                    .map(|run| run.run_id.clone())
+                    .map(|run| (run.run_id.clone(), state))
             };
             Ok(newest("active").or_else(|| newest("pending")))
         });
-        if let Ok(Some(run_id)) = run {
-            self.set_step_refusal(
-                session_ref,
-                Some(StepRefusal {
-                    run_id,
-                    reason: reason.to_owned(),
-                }),
-            );
+        match run {
+            Ok(Some((run_id, state))) => {
+                tracing::info!(target: "runner", session = session_ref, run = %run_id, state,
+                    reason, "a refused model step is recorded against its run");
+                self.set_step_refusal(
+                    session_ref,
+                    Some(StepRefusal {
+                        run_id,
+                        reason: reason.to_owned(),
+                    }),
+                );
+            }
+            Ok(None) => {
+                tracing::warn!(target: "runner", session = session_ref, reason,
+                    "a refused model step found no active or pending run to end; its run ends as the host reports");
+            }
+            Err(error) => {
+                tracing::warn!(target: "runner", session = session_ref, reason, %error,
+                    "a refused model step could not be recorded, the session's runs being unreadable; its run ends as the host reports");
+            }
         }
     }
 

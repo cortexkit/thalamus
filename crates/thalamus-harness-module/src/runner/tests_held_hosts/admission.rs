@@ -2,6 +2,7 @@
 use super::*;
 use crate::runner::host::{HeldClassification, Host};
 use crate::runner::stand_in::StandInHost;
+use std::future::Future;
 use tokio::sync::oneshot;
 
 fn pause_state(host: &StandInHost) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
@@ -277,5 +278,151 @@ async fn pi_startup_seeds_only_session_rows_and_classifies_before_bind() {
     assert!(
         files.iter().all(|file| !file.exists()),
         "the seed opened or created a journal"
+    );
+}
+
+/// Two native stand-ins let one attached host recover independently of four queued
+/// sessions on another host. No real socket or process participates in this rig.
+async fn queued_recovery_hosts() -> (Fixture, std::sync::Arc<StandInHost>, Vec<String>, String) {
+    let mut f = held_fixture();
+    active(&f).await;
+    let other = StandInHost::new(f.ledger.clone(), Some(f.provider.clone()));
+    other.held.store(true, std::sync::atomic::Ordering::SeqCst);
+    let clock = f.clock.clone();
+    let runner = Runner::with_hosts_and_clock(
+        f.store.clone(),
+        crate::high_water::test_handle(&f.store),
+        f.ledger.clone(),
+        std::collections::BTreeMap::from([
+            (
+                crate::opencode2::HARNESS.into(),
+                f.host.clone() as std::sync::Arc<dyn Host>,
+            ),
+            (
+                crate::pi_head::HARNESS.into(),
+                other.clone() as std::sync::Arc<dyn Host>,
+            ),
+        ]),
+        Some(std::sync::Arc::new(
+            crate::runner::test_fakes::ProviderHandle(f.provider.clone()),
+        )),
+        std::sync::Arc::new(move || clock.load(std::sync::atomic::Ordering::SeqCst)),
+    )
+    .unwrap();
+    crate::runner::test_providers::attach_to_runner(
+        &runner,
+        &f.store,
+        &std::sync::Arc::new(crate::runner::test_providers::Mc::default()),
+    );
+    f.host.serve(&runner);
+    other.serve(&runner);
+    f.runner = runner;
+    let mut queued = Vec::new();
+    for n in 0..4 {
+        let mut binding = owner();
+        binding.identity =
+            subc_protocol::BindIdentity::new(crate::pi_head::HARNESS, format!("queued-{n}"));
+        f.call(
+            &binding,
+            "session.send",
+            send("queued host", &format!("queued-{n}")),
+        )
+        .await
+        .unwrap();
+        let reference = binding.session_ref().unwrap();
+        f.observe(&reference).await;
+        f.runner.declare_outbox(&reference, true);
+        queued.push(reference);
+    }
+    let healthy = owner().session_ref().unwrap();
+    (f, other, queued, healthy)
+}
+
+async fn prioritize_queues(runner: &std::sync::Arc<Runner>, queued: &[String]) {
+    runner.expect_recovery();
+    for reference in queued {
+        let waiting = runner.wait_for_recovery(
+            reference,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        );
+        tokio::pin!(waiting);
+        std::future::poll_fn(|cx| match waiting.as_mut().poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Ready(()),
+            std::task::Poll::Ready(result) => panic!("recovery has not started yet: {result:?}"),
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn four_missing_report_queues_take_no_recovery_slots() {
+    let (f, _other, queued, healthy) = queued_recovery_hosts().await;
+    prioritize_queues(&f.runner, &queued).await;
+    let recovery = tokio::spawn(f.runner.background_recovery());
+    let result = f
+        .runner
+        .wait_for_recovery(
+            &healthy,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+        )
+        .await;
+    // Release all prerequisites even when the assertion will fail, so no job survives
+    // the test and the failure names the healthy session rather than a test timeout.
+    for reference in &queued {
+        f.runner
+            .drain_outbox(reference, &[], |_| async { Ok(()) })
+            .await;
+    }
+    recovery.await.unwrap();
+    assert!(
+        result.is_ok(),
+        "healthy recovery waited behind four missing queues: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn four_unknown_hosts_do_not_wait_for_queues_and_an_attached_host_recovers_at_once() {
+    let (f, other, queued, healthy) = queued_recovery_hosts().await;
+    *other.held_classification.lock().unwrap() = HeldClassification::Unknown;
+    prioritize_queues(&f.runner, &queued).await;
+    let recovery = tokio::spawn(f.runner.background_recovery());
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), recovery).await;
+    assert!(
+        result.is_ok(),
+        "unknown hosts waited for queues that cannot reach this instance"
+    );
+    result.unwrap().unwrap();
+    assert!(f.runner.recovery_ready(&healthy).is_ok());
+    assert_eq!(
+        other.launches.lock().unwrap().len(),
+        8,
+        "each of the four unknown sessions must have been attempted"
+    );
+    for reference in &queued {
+        assert!(f
+            .runner
+            .outbox_recovery_deadline(reference, super::super::outbox::DRAIN_BOUND)
+            .await
+            .is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_queue_wait_that_timed_out_is_not_started_again() {
+    let (f, _other, queued, _) = queued_recovery_hosts().await;
+    let reference = &queued[0];
+    f.runner
+        .await_outbox(reference, std::time::Duration::from_millis(20))
+        .await;
+    assert!(
+        f.runner.awaits_outbox(reference),
+        "the endpoint still requires its queue"
+    );
+    assert!(
+        f.runner
+            .outbox_recovery_deadline(reference, super::super::outbox::DRAIN_BOUND)
+            .await
+            .is_none(),
+        "a recovery retry restarted the queue wait budget"
     );
 }

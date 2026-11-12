@@ -686,56 +686,74 @@ impl Runner {
         let mut attempted = BTreeSet::new();
         let mut jobs = FuturesUnordered::new();
         loop {
+            let queues_changed = self.outbox_changed();
+            tokio::pin!(queues_changed);
+            queues_changed.as_mut().enable();
+            let mut queue_deadline = None;
             while jobs.len() < RECOVERY_CONCURRENCY {
-                let next = {
-                    let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
-                    let mut priority = None;
-                    for _ in 0..state.priority.len() {
-                        let queued = state.priority.pop_front().expect("priority length checked");
-                        if state.pending.contains(&queued)
-                            && !attempted.contains(&queued)
-                            && state.retries.get(&queued).is_none_or(|retry| {
+                let candidates = {
+                    let state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+                    let eligible = |key: &&String| {
+                        state.pending.contains(*key)
+                            && !attempted.contains(*key)
+                            && state.retries.get(*key).is_none_or(|retry| {
                                 retry.next_attempt <= tokio::time::Instant::now()
                             })
-                        {
-                            priority = Some(queued);
-                            break;
-                        } else if state.pending.contains(&queued) {
-                            state.priority.push_back(queued);
-                        }
-                    }
-                    let next = priority.or_else(|| {
-                        state
-                            .pending
-                            .iter()
-                            .find(|key| {
-                                !attempted.contains(*key)
-                                    && state.retries.get(*key).is_none_or(|retry| {
-                                        retry.next_attempt <= tokio::time::Instant::now()
-                                    })
-                            })
-                            .cloned()
-                    });
-                    if let Some(key) = &next {
-                        state.active.insert(key.clone());
-                    }
-                    next
+                    };
+                    state
+                        .priority
+                        .iter()
+                        .filter(eligible)
+                        .chain(
+                            state
+                                .pending
+                                .iter()
+                                .filter(eligible)
+                                .filter(|key| !state.priority.contains(key)),
+                        )
+                        .cloned()
+                        .collect::<Vec<_>>()
                 };
+                let mut next = None;
+                for candidate in candidates {
+                    if let Some(deadline) = self
+                        .outbox_recovery_deadline(&candidate, super::outbox::DRAIN_BOUND)
+                        .await
+                    {
+                        queue_deadline = Some(
+                            queue_deadline
+                                .map_or(deadline, |old: tokio::time::Instant| old.min(deadline)),
+                        );
+                    } else {
+                        next = Some(candidate);
+                        break;
+                    }
+                }
                 let Some(session_ref) = next else {
                     break;
                 };
+                {
+                    let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+                    let Recovery {
+                        priority, pending, ..
+                    } = &mut *state;
+                    priority.retain(|key| key != &session_ref && pending.contains(key));
+                    state.active.insert(session_ref.clone());
+                }
                 attempted.insert(session_ref.clone());
                 jobs.push(async move {
                     let result = self.recover_session(&session_ref).await;
                     (session_ref, result)
                 });
             }
-            if jobs.is_empty() {
+            if jobs.is_empty() && queue_deadline.is_none() {
                 break;
             }
             let (session_ref, result) = tokio::select! {
-                result = jobs.next() => result.expect("recovery jobs checked nonempty"),
+                result = jobs.next(), if !jobs.is_empty() => result.expect("recovery jobs checked nonempty"),
                 _ = self.recovery_priority.notified() => continue,
+                _ = queues_changed => continue,
+                _ = async { if let Some(deadline) = queue_deadline { tokio::time::sleep_until(deadline).await } }, if queue_deadline.is_some() => continue,
             };
             self.recovery
                 .lock()
@@ -759,15 +777,6 @@ impl Runner {
     /// lock. Start again from the new records before deferring to the watcher; a host
     /// that keeps changing, or any other failure, still uses the watcher's backoff.
     async fn recover_session(&self, session_ref: &str) -> Result<(), Error> {
-        // A plugin that keeps a report queue sends it before this instance decides
-        // anything about a run the outage cut through: no such run is sealed and nothing
-        // dispatched before the reports it holds are applied. A session with no run left
-        // has nothing a queued report could change, so it isn't held: its queue is
-        // applied at its next first request, each report to the run it names.
-        if self.has_live_run(session_ref) {
-            self.await_outbox(session_ref, super::outbox::DRAIN_BOUND)
-                .await;
-        }
         for attempt in 0..3 {
             match self.recover_session_once(session_ref).await {
                 Err(error) if super::io_phase::stale(&error) && attempt < 2 => continue,
@@ -793,7 +802,7 @@ impl Runner {
             .repair_restored(session_ref, session, &mut _guard)
             .await?;
         if session.expired_at.is_some() || self.expiry(session_ref, &session).is_some() {
-            self.expire(session_ref, session).await?;
+            self.expire(session_ref, session, &mut _guard).await?;
             return Ok(());
         }
         if session.ended_reason.is_some() {
@@ -1238,18 +1247,38 @@ impl Runner {
         };
         // A refused model step ends only the run it belonged to. A record whose run is no
         // longer waiting (it ended, or the lineage moved on) is dropped unused.
-        let refusal = self.step_refusal(session_ref);
+        let refusal = self.store.read(session_ref, |tx| tx.step_refusal())?;
+        let waiting = |run: &RunRecord| {
+            run.lineage == session.lineage && matches!(run.state.as_str(), "active" | "pending")
+        };
         let refusal_live = refusal.as_ref().is_some_and(|refusal| {
-            runs.iter().any(|r| {
-                r.run_id == refusal.run_id
-                    && r.lineage == session.lineage
-                    && matches!(r.state.as_str(), "active" | "pending")
-            })
+            runs.iter()
+                .any(|r| r.run_id == refusal.run_id && waiting(r))
         });
-        if refusal.is_some() && !refusal_live {
-            self.set_step_refusal(session_ref, None);
+        let mut refusal_stale = false;
+        if let Some(unused) = refusal.as_ref().filter(|_| !refusal_live) {
+            let known = runs.iter().find(|r| r.run_id == unused.run_id);
+            // This pass read the runs above and has since waited on the host with the
+            // session's lock released. A run it doesn't know may have started, and had its
+            // step refused, in that time: its record is kept for the pass that reads the
+            // run, which ends it. Only the store can tell that run from one long gone.
+            let started_since = known.is_none()
+                && self
+                    .store
+                    .read(session_ref, |tx| tx.run::<RunRecord>(&unused.run_id))?
+                    .is_some_and(|run| waiting(&run));
+            if !started_since {
+                // Said in the log because a run whose record is dropped ends as its host
+                // reports, without the refusal's code.
+                tracing::info!(target: "runner", session = session_ref, run = %unused.run_id,
+                    reason = %unused.reason,
+                    run_state = known.map(|r| r.state.as_str()),
+                    on_this_line = known.map(|r| r.lineage == session.lineage),
+                    "a refused step's record is dropped: its run is no longer waiting");
+                refusal_stale = true;
+            }
         }
-        let refusal_error = refusal.filter(|_| refusal_live).map(|refusal| {
+        let refusal_error = refusal.as_ref().filter(|_| refusal_live).map(|refusal| {
             // A step refused because the provider manages no view of the session ends
             // its run `error` with `compaction_unavailable`.
             let error = (refusal.reason == super::steps::COMPACTION_UNAVAILABLE)
@@ -1263,7 +1292,7 @@ impl Runner {
                     )
                     .with_reason(refusal.reason.clone())
                 });
-            (refusal.run_id, error)
+            (refusal.run_id.clone(), error)
         });
         let mut refusal_reported = false;
         // Receipt reconciliation reads only the message named by an uncertain handoff.
@@ -2600,6 +2629,7 @@ impl Runner {
         let changed = !changed_sends.is_empty()
             || !changed_runs.is_empty()
             || !events.is_empty()
+            || refusal_stale
             || store::session_parts::row_bytes(&session)
                 != store::session_parts::row_bytes(&*original);
         // The runs ending at their step limit with a Claude Code call still waiting for its
@@ -2634,6 +2664,11 @@ impl Runner {
                 for run in runs.iter().filter(|r| changed_runs.contains(&r.run_id)) {
                     tx.put_run_state(&run.run_id, run)?;
                 }
+                // Consume only the refusal this pass read, atomically with the run's
+                // end. A newer refusal recorded during host I/O belongs to a later pass.
+                if (refusal_reported || refusal_stale) && tx.step_refusal()? == refusal {
+                    tx.set_step_refusal(None, now)?;
+                }
                 // Each call such a run leaves waiting finishes ahead of the run's end.
                 for run in &cut_at_limit {
                     super::subscribe::finish_calls_cut_at_step_limit(tx, run, &refusals)?;
@@ -2660,10 +2695,6 @@ impl Runner {
             tracing::warn!(target: "runner", session = session_ref, run = %run.run_id,
                 cause = "idle_backstop", stall_ms = idle_stall_ms.unwrap_or(0), host_stopped = stop_host,
                 "idle host abandoned its run");
-        }
-        if refusal_reported {
-            // The refusal has ended its run; a later run must not end from it.
-            self.set_step_refusal(session_ref, None);
         }
         // This transaction is where ingested host rows become durable: a tool call's
         // result (on its finished row) and a run's terminal state. The runner observes
@@ -2723,6 +2754,7 @@ impl Runner {
         &self,
         session_ref: &str,
         mut session: SessionRecord,
+        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<(), Error> {
         self.forget_display(session_ref);
         self.forget_host_activity(session_ref);
@@ -2741,7 +2773,7 @@ impl Runner {
             #[cfg(feature = "runner-crash-hooks")]
             super::crash_hook::reached(cortexkit_role_llm_runner::points::RETENTION_TOMBSTONED);
         }
-        self.finish_cleanup(session_ref, &session).await?;
+        self.finish_cleanup(session_ref, &session, guard).await?;
         Ok(())
     }
 
@@ -2838,13 +2870,18 @@ impl Runner {
                 // first, and the session is read again under it: a send that held the
                 // gate meanwhile may have expired it and started a new lifetime.
                 let _gate = self.send_gate(&session_ref).await;
+                _guard = Some(self.lock(&session_ref).await);
                 let Ok(Some(session)) = self.session(&session_ref) else {
                     continue;
                 };
                 if session.expired_at.is_none() && self.expiry(&session_ref, &session).is_none() {
                     continue;
                 }
-                if self.expire(&session_ref, session).await.is_ok() {
+                if self
+                    .expire(&session_ref, session, &mut _guard)
+                    .await
+                    .is_ok()
+                {
                     let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
                     state.pending.remove(&session_ref);
                     state.retries.remove(&session_ref);

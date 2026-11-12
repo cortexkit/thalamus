@@ -1663,9 +1663,6 @@ pub struct Runner {
     /// model, from the host's system hook.
     #[allow(dead_code)] // Read through OpenCode 1's bridge only; see `crate::bridge`.
     model_limits: Mutex<BTreeMap<String, ModelLimits>>,
-    /// A model step the host refused before sending it, by session: the run it belonged
-    /// to ends with that refusal once the host goes idle without an answer.
-    step_refusals: Mutex<BTreeMap<String, StepRefusal>>,
     /// Each moved head whose first history intake is running, by session ([`Intake`]).
     intakes: Mutex<BTreeMap<String, Intake>>,
     live_events: Mutex<BTreeMap<String, subscribe::DisplayState>>,
@@ -1955,7 +1952,6 @@ impl Runner {
             restore_pending: Mutex::new(BTreeMap::new()),
             model_inputs: Mutex::new(BTreeMap::new()),
             model_limits: Mutex::new(BTreeMap::new()),
-            step_refusals: Mutex::new(BTreeMap::new()),
             intakes: Mutex::new(BTreeMap::new()),
             wake,
             clock,
@@ -2070,19 +2066,20 @@ impl Runner {
         self.plans.clone()
     }
 
+    /// The stored refusal whose named run must end with its reason once the host stops.
     pub(crate) fn step_refusal(&self, session_ref: &str) -> Option<StepRefusal> {
-        self.step_refusals
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(session_ref)
-            .cloned()
+        self.store
+            .read(session_ref, |tx| tx.step_refusal())
+            .ok()
+            .flatten()
     }
     pub(crate) fn set_step_refusal(&self, session_ref: &str, refusal: Option<StepRefusal>) {
-        let mut refusals = self.step_refusals.lock().unwrap_or_else(|p| p.into_inner());
-        match refusal {
-            Some(refusal) => refusals.insert(session_ref.to_owned(), refusal),
-            None => refusals.remove(session_ref),
-        };
+        if let Err(error) = self.store.write(session_ref, |tx| {
+            tx.set_step_refusal(refusal.as_ref(), self.now())
+        }) {
+            tracing::warn!(target: "runner", session = %session_ref, %error,
+                "a step refusal could not be stored");
+        }
     }
     /// Whether this runner implements the compaction contract (`compaction-runner/v1`
     /// toward the plan's provider) for sessions on `harness`: it holds provider state and

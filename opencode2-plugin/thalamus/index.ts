@@ -207,7 +207,6 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
   let pastOutages = 0;
   // Cancels the module couldn't be told during an outage, sent once it answers again.
   const cancels: { path: Route; text: string }[] = [];
-  const deadline = () => outage!.since + outageMs;
   function answered() {
     if (!outage) return;
     pastOutages += now() - outage.since;
@@ -244,18 +243,28 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
   }
   // `text` is sent as it is on every attempt: a request sent again is the same bytes.
   async function send(path: Route, text: string, ms: number, retry: Retry, session?: string): Promise<any> {
+    // Successful drains and other sessions' replies prove link reachability, not
+    // progress on these fixed request bytes. They cannot renew this request's budget.
+    let failedAt: number | undefined;
+    // A direct step report describes a request already finished or given up. Without
+    // a durable queue, it shares the link's remaining budget rather than holding the
+    // turn for another outage bound; past that bound it still makes one attempt.
+    const report = path === "/oc2/step/refused" || path === "/oc2/step/rendered";
+    const deadline = () => (report ? outage!.since : failedAt!) + outageMs;
     for (let pause = retryMs; ; pause = Math.min(pause * 2, RETRY_MAX_MS)) {
       // A session's report queue reaches the module before any other request of that
       // session after the plugin loads and after each outage, a request sent again
       // included.
       if (session !== undefined && !drained.has(session)) await drain(session).catch(() => {});
-      const left = outage ? deadline() - now() : Infinity;
+      const since = report ? outage?.since : failedAt;
+      const left = since === undefined ? Infinity : deadline() - now();
       try {
         // During an outage an attempt waits at most what is left of it; past its deadline
         // a request still makes one attempt, which is how the module's return is found.
         return await attempt(path, text, left > 0 ? Math.min(ms, left) : ms);
       } catch (error) {
         if (!isOutage(error)) throw error;
+        failedAt ??= now();
         if (!outage) {
           outage = { since: now() };
           // The module may be another instance once it answers again: each session's

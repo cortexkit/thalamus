@@ -76,6 +76,15 @@ pub(crate) struct StandInHost {
         )>,
     >,
     pub point_reads: std::sync::atomic::AtomicUsize,
+    /// Pause the next question about a prompt the host refused (`refused_prompt`), which
+    /// the runner asks with the session's lock released: the host says it was asked,
+    /// then waits, so a test can act on the session meanwhile.
+    pub pause_next_refused_prompt: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     /// Send steers through `deliver`, as OpenCode 2 does, rather than staging them for
     /// the model request to pick up.
     pub delivered_steers: std::sync::atomic::AtomicBool,
@@ -105,6 +114,13 @@ pub(crate) struct StandInHost {
         )>,
     >,
     pub pause_next_state: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+    /// Hold native deletion while a test checks access to the runner's session lock.
+    pub pause_next_delete: Mutex<
         Option<(
             tokio::sync::oneshot::Sender<()>,
             tokio::sync::oneshot::Receiver<()>,
@@ -140,6 +156,7 @@ impl StandInHost {
             hold_next_handoff: Mutex::new(false),
             park_next_delivery: Mutex::new(false),
             pause_next_message: Mutex::new(None),
+            pause_next_refused_prompt: Mutex::new(None),
             point_reads: std::sync::atomic::AtomicUsize::new(0),
             delivered_steers: std::sync::atomic::AtomicBool::new(false),
             observations: std::sync::atomic::AtomicUsize::new(0),
@@ -152,6 +169,7 @@ impl StandInHost {
             history_unreadable: Mutex::default(),
             pause_next_history: Mutex::default(),
             pause_next_state: Mutex::default(),
+            pause_next_delete: Mutex::default(),
             history_ids_listed: std::sync::atomic::AtomicUsize::new(0),
             references: Mutex::default(),
             runner: Mutex::new(None),
@@ -717,6 +735,11 @@ impl host::Host for StandInHost {
         Ok((state, None))
     }
     async fn delete(&self, _key: &str, session: &SessionId) -> bool {
+        let pause = self.pause_next_delete.lock().unwrap().take();
+        if let Some((entered, resume)) = pause {
+            let _ = entered.send(());
+            let _ = resume.await;
+        }
         if let Some(s) = self.sessions.lock().unwrap().get_mut(&session.0) {
             s.deleted = true;
             s.rows.clear();
@@ -751,6 +774,14 @@ impl host::Host for StandInHost {
         _model: &OpenModel,
     ) -> Result<Option<(u64, Option<u64>)>, crate::Error> {
         Ok(*self.limits.lock().unwrap())
+    }
+    async fn refused_prompt(&self, _key: &str, _session: &SessionId) -> Option<(String, Value)> {
+        let pause = self.pause_next_refused_prompt.lock().unwrap().take();
+        if let Some((asked, go_on)) = pause {
+            let _ = asked.send(());
+            let _ = go_on.await;
+        }
+        None
     }
 }
 

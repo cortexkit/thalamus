@@ -12,7 +12,9 @@ impl Runner {
         &self,
         session_ref: &str,
         session: &SessionRecord,
+        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<(), Error> {
+        self.cleanup_current(session_ref, session)?;
         let pending = self
             .store
             .snapshot(session_ref, |tx| tx.cleanup_pending(&session.lineage))?;
@@ -25,7 +27,13 @@ impl Runner {
         // all cleanup receipts pending; the watcher will try again.
         if pending[2] && !head {
             if let Some(host) = &session.host {
-                self.host_for(session)?.stop(&session.key, &host.id).await?;
+                self.session_io(
+                    session_ref,
+                    guard,
+                    self.host_for(session)?.stop(&session.key, &host.id),
+                )
+                .await??;
+                self.cleanup_current(session_ref, session)?;
             }
         }
         if pending[0] && self.erase_compaction(session_ref, session.history_version) {
@@ -56,14 +64,30 @@ impl Runner {
             // The session can no longer write: a private server has exited, and a shared
             // one no longer takes its prompts. Publish its final state before asking
             // whether Astrocyte committed a read covering that publication.
-            if !self.billing_permits_delete(session_ref, session).await? {
+            let permitted = self
+                .session_io(
+                    session_ref,
+                    guard,
+                    self.billing_permits_delete(session_ref, session),
+                )
+                .await??;
+            self.cleanup_current(session_ref, session)?;
+            if !permitted {
                 return Ok(());
             }
             let deleted = match &session.host {
-                Some(host) => self.host_for(session)?.delete(&session.key, &host.id).await,
+                Some(host) => {
+                    self.session_io(
+                        session_ref,
+                        guard,
+                        self.host_for(session)?.delete(&session.key, &host.id),
+                    )
+                    .await?
+                }
                 None => true,
             };
             if deleted {
+                self.cleanup_current(session_ref, session)?;
                 self.store.write(session_ref, |tx| {
                     tx.tombstone_deleted(&session.lineage)?;
                     tx.cleanup_done(&session.lineage, "host")
@@ -72,6 +96,22 @@ impl Runner {
             }
         }
         Ok(())
+    }
+
+    /// Only mark the expired lifetime whose host was called as cleaned up.
+    /// A new admission while external work was in flight must keep its own content.
+    fn cleanup_current(&self, session_ref: &str, expired: &SessionRecord) -> Result<(), Error> {
+        if self
+            .store
+            .read(session_ref, |tx| tx.session::<SessionRecord>())?
+            .is_some_and(|current| {
+                current.lineage == expired.lineage && current.expired_at.is_some()
+            })
+        {
+            Ok(())
+        } else {
+            Err(Box::new(super::io_phase::Stale))
+        }
     }
 }
 

@@ -11367,7 +11367,12 @@ async fn real_opencode2_worker_rows_wait_for_astrocyte_then_go() {
              "state": "active", "done_at_ms": null}]}]}),
         "the session is declared before Astrocyte could miss its calls"
     );
-    rig.runner.expire(&reference, session).await.unwrap();
+    let mut guard = Some(rig.runner.lock(&reference).await);
+    rig.runner
+        .expire(&reference, session, &mut guard)
+        .await
+        .unwrap();
+    drop(guard);
     rig.runner.sweep().await;
     let item = &roots()["roots"][0]["sessions"][0];
     assert_eq!(item["state"], "done", "{item}");

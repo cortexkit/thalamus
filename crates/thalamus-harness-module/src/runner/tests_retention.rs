@@ -134,3 +134,175 @@ async fn an_opencode2_session_takes_a_sends_retention() {
     let sends: Vec<Value> = f.runner.store.read(&key, |tx| tx.sends()).unwrap();
     assert_eq!(sends.len(), 1, "{sends:?}");
 }
+
+/// Retirement erases pending step refusals, queued-report acknowledgements and native
+/// Stop intents, and fences late writers off all three session-owned tables.
+#[tokio::test]
+async fn retiring_a_session_erases_refusals_report_acks_and_deferred_interrupts() {
+    let f = fixture();
+    f.call(
+        &owner(),
+        "session.send",
+        send("hello", "retire-restart-records"),
+    )
+    .await
+    .unwrap();
+    f.host.answer(&f.host.only(), "done");
+    let reference = owner().session_ref().unwrap();
+    f.observe(&reference).await;
+    let conn = rusqlite::Connection::open(f._dir.path().join("store.db")).unwrap();
+    let inserts = [
+        ("harness_runner_step_refusals", "INSERT INTO harness_runner_step_refusals(session_ref,run_id,reason,stored_at) VALUES (?1,'r','plan_stale',1)"),
+        ("harness_runner_report_acks", "INSERT INTO harness_runner_report_acks(session_ref,key,restore_epoch,stored_at) VALUES (?1,'k',NULL,1)"),
+        ("harness_runner_deferred_interrupts", "INSERT INTO harness_runner_deferred_interrupts(session_ref,run_id,intent) VALUES (?1,'r','{}')"),
+    ];
+    for (_, insert) in inserts {
+        conn.execute(insert, [&reference]).unwrap();
+    }
+    let mut session = f.runner.session(&reference).unwrap().unwrap();
+    f.runner
+        .retire(&reference, &mut session, f.runner.now())
+        .unwrap();
+    for (table, insert) in inserts {
+        let left: u64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE session_ref=?1"),
+                [&reference],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0, "retired session rows remain in {table}");
+        let error = conn
+            .execute(insert, [&reference])
+            .expect_err("a late writer entered a retired session");
+        assert!(
+            error.to_string().contains("retired session writer"),
+            "{table}: {error}"
+        );
+    }
+}
+
+/// The stand-in billing reader has already consumed every published done record.
+struct ReadEverything;
+
+#[async_trait::async_trait]
+impl crate::compaction::client::Transport for ReadEverything {
+    async fn request(
+        &self,
+        _body: Vec<u8>,
+        _budget: std::time::Duration,
+    ) -> Result<Vec<u8>, crate::compaction::client::Error> {
+        Ok(serde_json::to_vec(&json!({"result":{"watermark_ms":u64::MAX}})).unwrap())
+    }
+}
+
+async fn expired_with_delete_pause() -> (
+    crate::runner::stand_in::Fixture,
+    String,
+    String,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let mut f = fixture();
+    f.call(
+        &owner(),
+        "session.send",
+        send("hello", "expire-at-recovery"),
+    )
+    .await
+    .unwrap();
+    f.host.answer(&f.host.only(), "done");
+    let reference = owner().session_ref().unwrap();
+    f.observe(&reference).await;
+    let mut session = f.runner.session(&reference).unwrap().unwrap();
+    let lineage = session.lineage.clone();
+    let server = f._dir.path().join("opencode2-server");
+    std::fs::create_dir_all(server.join("data/opencode")).unwrap();
+    session.content = Some(store::harness_content::ContentLocator::Opencode2 {
+        server: server.to_string_lossy().into_owned(),
+        session: session.host.as_ref().unwrap().native_id.0.clone(),
+    });
+    session.retention = Some(1);
+    session.last_activity = f.runner.now() - 1_001;
+    f.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&session, f.runner.now()))
+        .unwrap();
+    f.restart();
+    f.runner
+        .enable_billing(f._dir.path(), Some(Arc::new(ReadEverything)))
+        .unwrap();
+    let (started, entered) = tokio::sync::oneshot::channel();
+    let (resume, resumed) = tokio::sync::oneshot::channel();
+    *f.host.pause_next_delete.lock().unwrap() = Some((started, resumed));
+    (f, reference, lineage, entered, resume)
+}
+
+#[tokio::test]
+async fn expired_start_recovery_releases_the_session_lock_while_native_delete_waits() {
+    let (f, reference, lineage, entered, resume) = expired_with_delete_pause().await;
+    let recovery = tokio::spawn(f.runner.background_recovery());
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered)
+        .await
+        .expect("expiry never reached native delete")
+        .unwrap();
+    let available = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        f.runner.lock(&reference),
+    )
+    .await
+    .map(drop)
+    .is_ok();
+    resume.send(()).unwrap();
+    recovery.await.unwrap();
+    assert!(available, "native deletion held the expired session's lock");
+    assert!(f.runner.cleanup_complete(&reference, &lineage).unwrap());
+    assert!(f
+        .runner
+        .store
+        .read(&reference, |tx| tx.tombstone_host_deleted(&lineage))
+        .unwrap());
+    assert!(f.host.session(|s| s.deleted));
+}
+
+#[tokio::test]
+async fn expiry_does_not_commit_a_delete_receipt_for_a_session_changed_during_native_io() {
+    let (f, reference, lineage, entered, resume) = expired_with_delete_pause().await;
+    let recovery = tokio::spawn(f.runner.background_recovery());
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered)
+        .await
+        .expect("expiry never reached native delete")
+        .unwrap();
+    let guard = tokio::time::timeout(std::time::Duration::from_secs(1), f.runner.lock(&reference))
+        .await
+        .expect("delete held the session lock");
+    let mut fresh = f.runner.session(&reference).unwrap().unwrap();
+    fresh.lineage = format!("{lineage}-fresh");
+    fresh.lineage_no += 1;
+    fresh.expired_at = None;
+    fresh.ended_reason = None;
+    fresh.retention = None;
+    f.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&fresh, f.runner.now()))
+        .unwrap();
+    drop(guard);
+    resume.send(()).unwrap();
+    recovery.await.unwrap();
+    let current = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(current.lineage, fresh.lineage);
+    assert_eq!(current.expired_at, None, "the changed session was retired");
+    assert!(
+        !f.runner
+            .store
+            .read(&reference, |tx| tx.tombstone_host_deleted(&lineage))
+            .unwrap(),
+        "the stale host answer committed a deletion receipt"
+    );
+    let conn = rusqlite::Connection::open(f._dir.path().join("store.db")).unwrap();
+    let tombstoned: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=?1 AND lineage=?2)", rusqlite::params![reference, fresh.lineage], |r| r.get(0)).unwrap();
+    assert!(
+        !tombstoned,
+        "cleanup wrote a tombstone for the changed lifetime"
+    );
+}

@@ -300,6 +300,7 @@ CREATE TABLE harness_runner_retired_source (session_ref TEXT NOT NULL, mid TEXT 
 CREATE INDEX harness_runner_cut_marker ON harness_runner_window(session_ref,json_extract(cut,'$.mid'));
 CREATE INDEX harness_runner_send_delivery ON harness_runner_send(session_ref,json_extract(record,'$.delivery_id'));
 CREATE INDEX harness_runner_event_lineage ON harness_runner_event(session_ref, json_extract(event,'$.lineage_id'), wal_seq, sub_index) WHERE json_valid(event) AND json_extract(event,'$.lineage_id') IS NOT NULL;
+CREATE TABLE harness_runner_history_rewrite (session_ref TEXT NOT NULL, history_version INTEGER NOT NULL, changed_from INTEGER, PRIMARY KEY(session_ref, history_version)) WITHOUT ROWID;
 CREATE TABLE runner_retention (session TEXT PRIMARY KEY, generation INTEGER NOT NULL, retired INTEGER NOT NULL);
 CREATE TABLE harness_runner_cleanup (session_ref TEXT NOT NULL, lineage TEXT NOT NULL, compaction INTEGER NOT NULL, shim INTEGER NOT NULL, host INTEGER NOT NULL, PRIMARY KEY(session_ref,lineage));
 CREATE TABLE harness_runner_retired_native (native_id TEXT PRIMARY KEY NOT NULL);
@@ -377,10 +378,79 @@ CREATE TRIGGER harness_runner_output_ref_id_delete
     END;
 CREATE TABLE harness_runner_display_rules (applied INTEGER NOT NULL);
 CREATE TABLE harness_runner_resealed_replies (session_ref TEXT PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE harness_runner_media_backfill (session_ref TEXT PRIMARY KEY, scanned_through INTEGER, scanned INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+CREATE TABLE harness_runner_media_backfill_candidate (session_ref TEXT NOT NULL, mid TEXT NOT NULL, PRIMARY KEY(session_ref,mid)) WITHOUT ROWID;
+CREATE TABLE harness_runner_media_backfill_staged (session_ref TEXT NOT NULL, lineage TEXT NOT NULL, ordinal INTEGER NOT NULL, mid TEXT NOT NULL, entry_digest TEXT NOT NULL, digest TEXT NOT NULL, parts TEXT NOT NULL, payloads TEXT NOT NULL, media TEXT NOT NULL, PRIMARY KEY(session_ref,lineage,ordinal)) WITHOUT ROWID;
+CREATE TABLE harness_runner_media_backfill_totals (finished INTEGER NOT NULL, sessions INTEGER NOT NULL, messages INTEGER NOT NULL, media INTEGER NOT NULL, unread INTEGER NOT NULL);
 CREATE TABLE harness_runner_session_part (
     digest TEXT PRIMARY KEY CHECK (length(digest) = 64),
     json TEXT NOT NULL
 ) WITHOUT ROWID;
+CREATE TABLE harness_runner_tool_call (session_ref TEXT NOT NULL, call_key TEXT NOT NULL CHECK(length(call_key)>0), tool_call_id TEXT NOT NULL, incarnation TEXT NOT NULL, provider TEXT NOT NULL, tool TEXT NOT NULL, schema_pin TEXT NOT NULL, args_digest TEXT NOT NULL, args TEXT, execution_mode TEXT, scope TEXT NOT NULL, deadline_at INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('dispatched','held','done','unknown','tombstone')), outcome TEXT, provider_key TEXT NOT NULL, dispatches INTEGER NOT NULL CHECK(dispatches>0), withdrawal TEXT, changed_at INTEGER NOT NULL, PRIMARY KEY(session_ref,call_key)) WITHOUT ROWID;
+CREATE INDEX harness_runner_tool_call_open ON harness_runner_tool_call(provider,provider_key) WHERE state IN ('dispatched','held');
+CREATE INDEX harness_runner_tool_call_model ON harness_runner_tool_call(session_ref,tool_call_id);
+CREATE TABLE harness_runner_yielded_call (session_ref TEXT NOT NULL, call_key TEXT NOT NULL CHECK(length(call_key)>0), provider TEXT NOT NULL, provider_key TEXT NOT NULL CHECK(length(provider_key)>0), carrier TEXT NOT NULL, tool TEXT NOT NULL, scope TEXT NOT NULL, yielded_at INTEGER NOT NULL, noticed_at INTEGER, PRIMARY KEY(session_ref,call_key)) WITHOUT ROWID;
+CREATE INDEX harness_runner_yielded_call_waiting ON harness_runner_yielded_call(provider,provider_key) WHERE noticed_at IS NULL;
+CREATE TABLE harness_runner_provider_notice_key (session_ref TEXT NOT NULL, provider TEXT NOT NULL, notice_key TEXT NOT NULL CHECK(length(notice_key)>0), PRIMARY KEY(session_ref,provider,notice_key)) WITHOUT ROWID;
+CREATE TABLE harness_runner_stop_all (session_ref TEXT NOT NULL, request_id TEXT NOT NULL CHECK(length(request_id) BETWEEN 1 AND 128), reply TEXT NOT NULL, stored_at INTEGER NOT NULL, PRIMARY KEY(session_ref,request_id)) WITHOUT ROWID;
+CREATE TABLE harness_runner_request_answers (session_ref TEXT NOT NULL, route TEXT NOT NULL, request_id TEXT NOT NULL CHECK(length(request_id) BETWEEN 1 AND 128), answer TEXT NOT NULL, restore_epoch TEXT, plan_identity TEXT, stored_at INTEGER NOT NULL, PRIMARY KEY(session_ref,route,request_id)) WITHOUT ROWID;
+CREATE TABLE harness_runner_report_acks (session_ref TEXT NOT NULL, key TEXT NOT NULL, restore_epoch TEXT, stored_at INTEGER NOT NULL, PRIMARY KEY(session_ref,key)) WITHOUT ROWID;
+CREATE TABLE harness_runner_step_refusals (session_ref TEXT PRIMARY KEY, run_id TEXT NOT NULL, reason TEXT NOT NULL, stored_at INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE harness_runner_deferred_interrupts (session_ref TEXT NOT NULL, run_id TEXT NOT NULL, intent TEXT NOT NULL, PRIMARY KEY(session_ref,run_id)) WITHOUT ROWID;
+CREATE TABLE harness_runner_restore_calls (session_ref TEXT NOT NULL, message_id TEXT NOT NULL CHECK(length(message_id) BETWEEN 1 AND 512), stored_at INTEGER NOT NULL, PRIMARY KEY(session_ref,message_id)) WITHOUT ROWID;
+CREATE TABLE harness_runner_fork (fork_id TEXT PRIMARY KEY, session_ref TEXT NOT NULL, child TEXT NOT NULL, record TEXT NOT NULL) WITHOUT ROWID;
+CREATE INDEX harness_runner_fork_session ON harness_runner_fork(session_ref);
+CREATE INDEX harness_runner_fork_child ON harness_runner_fork(child);
+CREATE TABLE harness_runner_fork_ask (fork_id TEXT NOT NULL, ask_id TEXT NOT NULL, record TEXT NOT NULL, PRIMARY KEY(fork_id, ask_id)) WITHOUT ROWID;
+CREATE TABLE harness_runner_fork_callers (session_ref TEXT PRIMARY KEY, callers TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE harness_runner_scenario_copy (native TEXT PRIMARY KEY, session_ref TEXT NOT NULL UNIQUE, imported_through_seq INTEGER NOT NULL CHECK(imported_through_seq >= 0), copied_at_ms INTEGER NOT NULL, caller_principal TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE harness_runner_payer_report (
+        session_ref TEXT NOT NULL, attempt_id TEXT NOT NULL, arrival INTEGER NOT NULL,
+        request_group INTEGER NOT NULL, harness TEXT NOT NULL, session TEXT NOT NULL,
+        report TEXT NOT NULL, received_at_ms INTEGER NOT NULL,
+        PRIMARY KEY(session_ref, attempt_id)) WITHOUT ROWID;
+CREATE TABLE harness_runner_payer_awaiting (
+        session_ref TEXT NOT NULL, response_id TEXT NOT NULL, step_ref TEXT NOT NULL,
+        stored_at_ms INTEGER NOT NULL,
+        PRIMARY KEY(session_ref, response_id)) WITHOUT ROWID;
+CREATE TABLE harness_runner_payer_outbox (
+        seq INTEGER PRIMARY KEY, attempt_id TEXT NOT NULL UNIQUE, row TEXT NOT NULL);
+CREATE TABLE harness_runner_signed_floor (session_ref TEXT PRIMARY KEY, through_mid TEXT NOT NULL CHECK(length(through_mid)>0), through_ordinal INTEGER NOT NULL CHECK(through_ordinal>=0), tools_digest TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE harness_runner_offered_tools (session_ref TEXT PRIMARY KEY, tools TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE harness_runner_routing_outbox (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_id TEXT NOT NULL UNIQUE,
+        module TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        params TEXT NOT NULL,
+        stored_at_ms INTEGER NOT NULL,
+        parked TEXT
+    );
+CREATE TABLE harness_runner_agent_stream (
+        session_ref TEXT PRIMARY KEY,
+        container TEXT NOT NULL,
+        harness TEXT NOT NULL,
+        native_session TEXT NOT NULL,
+        host_version TEXT NOT NULL,
+        stream_end INTEGER NOT NULL,
+        hash_state TEXT NOT NULL,
+        position TEXT NOT NULL,
+        unconfirmed TEXT NOT NULL,
+        partial TEXT,
+        retention TEXT,
+        cloud_end INTEGER NOT NULL,
+        covered INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+    ) WITHOUT ROWID;
+CREATE TABLE harness_runner_agent_stream_id (
+        session_ref TEXT NOT NULL,
+        record_id TEXT NOT NULL,
+        bytes INTEGER NOT NULL,
+        digest TEXT NOT NULL,
+        put_at INTEGER NOT NULL,
+        removed_at INTEGER,
+        PRIMARY KEY(session_ref, record_id)
+    ) WITHOUT ROWID;
 CREATE TABLE runner_compaction_session (
     session_ref TEXT PRIMARY KEY NOT NULL,
     views TEXT NOT NULL,
@@ -412,47 +482,64 @@ CREATE TABLE runner_compaction_progress (
     setup TEXT NOT NULL,
     requests TEXT NOT NULL
 );
-INSERT INTO "cortexkit_schema_version" VALUES ('high_water',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('harness_ledger',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('harness_ledger',2,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('harness_ledger',3,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('harness_ledger',4,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('harness_ledger',5,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('harness_delivery_message',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('harness_delivery_handed',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('harness_late_results',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('harness_events',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('harness_runner',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('harness_runner',2,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('harness_runner',3,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('harness_runner',4,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('harness_runner',5,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('harness_runner',6,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('harness_runner',7,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('harness_runner',8,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('runner_window',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('runner_window',2,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('runner_window',3,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('runner_event_lineage',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('runner_entry_indexes',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('runner_retention',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('harness_runner_cleanup',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('harness_shim',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('runner_user_commands',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('runner_media',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('runner_uploads',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('runner_session_usage',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('runner_model_digest',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('runner_call_identity',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('runner_output_refs',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('runner_output_ref_index',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('runner_display_rules',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('runner_session_parts',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('runner_compaction_session',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('runner_history_floor',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('runner_part_numbers',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('runner_reply_view',1,1793904162);
-INSERT INTO "cortexkit_schema_version" VALUES ('runner_compaction_progress',1,1793904162);
+INSERT INTO "cortexkit_schema_version" VALUES ('high_water',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('harness_ledger',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('harness_ledger',2,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('harness_ledger',3,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('harness_ledger',4,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('harness_ledger',5,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('harness_delivery_message',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('harness_delivery_handed',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('harness_late_results',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('harness_events',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('harness_runner',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('harness_runner',2,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('harness_runner',3,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('harness_runner',4,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('harness_runner',5,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('harness_runner',6,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('harness_runner',7,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('harness_runner',8,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_window',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_window',2,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_window',3,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_event_lineage',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_entry_indexes',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_history_rewrite',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_retention',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('harness_runner_cleanup',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('harness_shim',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_user_commands',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_media',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_uploads',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_session_usage',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_model_digest',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_call_identity',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_output_refs',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_output_ref_index',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_display_rules',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_media_backfill',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_session_parts',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_tool_calls',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_yielded_calls',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_provider_notice_keys',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_stop_all',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_request_answers',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_report_acks',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_step_refusals',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_deferred_interrupts',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_restore_calls',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_forks',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_scenario_copies',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_payer_queue',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_signed_floor',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_routing_outbox',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_agent_streams',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_compaction_session',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_history_floor',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_part_numbers',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_reply_view',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_compaction_progress',1,1794478480);
 INSERT INTO "high_water_clock" VALUES ('runner_tags',0);
 INSERT INTO "high_water_clock" VALUES ('compaction_notice',0);
 INSERT INTO "high_water_clock" VALUES ('session_event',0);
@@ -460,6 +547,7 @@ INSERT INTO "high_water_clock" VALUES ('receipt_outbox',0);
 INSERT INTO "high_water_clock" VALUES ('runner_lineage',0);
 INSERT INTO "high_water_clock" VALUES ('runner_event_log',0);
 INSERT INTO "high_water_clock" VALUES ('runner_renders',0);
-INSERT INTO "high_water_marker" VALUES (0,'2ea057415c6a00a015f2c4e2f3988d87',1793904162376,1);
+INSERT INTO "high_water_marker" VALUES (0,'3e09b76dce32d8d1dbc839d26f07a87c',1794478480535,1);
 INSERT INTO "harness_agent_swap" VALUES (0);
-INSERT INTO "harness_runner_display_rules" VALUES (3);
+INSERT INTO "harness_runner_display_rules" VALUES (5);
+INSERT INTO "harness_runner_media_backfill_totals" VALUES (1,0,0,0,0);

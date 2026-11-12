@@ -16,10 +16,6 @@ use std::collections::{BTreeSet, HashMap};
 /// session's request answers.
 const DECLARED: &str = "outbox.declared";
 
-/// Where each applied report's acknowledgement is kept, among the session's request
-/// answers, by the report's key.
-const ACKED: &str = "outbox.acked";
-
 /// How long a session's recovery waits for its plugin's report queue: the plugins' own
 /// bound on a module outage, past which they stop waiting and queue their reports.
 pub(crate) const DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(300);
@@ -31,6 +27,9 @@ pub(crate) struct Outboxes {
     declared: Mutex<HashMap<String, bool>>,
     /// Sessions whose plugin's queue has drained since this instance started.
     drained: Mutex<BTreeSet<String>>,
+    /// Each queue gets one wait budget per module instance, including recovery retries.
+    waits: Mutex<BTreeMap<String, tokio::time::Instant>>,
+    timed_out: Mutex<BTreeSet<String>>,
     changed: tokio::sync::Notify,
     /// Each report applied, by session and key, for a test that counts them, and every
     /// answer given to a queue, by session.
@@ -161,41 +160,89 @@ impl Runner {
                 .contains(session_ref)
     }
 
-    /// Until the plugin of `session_ref` has sent its report queue to this instance, when
-    /// that plugin said it keeps one, and at most `bound`.
+    /// The deadline of a queue still awaited before recovery may take an I/O slot.
+    /// An unattached holder cannot deliver its plugin's queue to this instance; its
+    /// runs stay open anyway, and the endpoint still requires a drain after attachment.
+    pub(crate) async fn outbox_recovery_deadline(
+        &self,
+        session_ref: &str,
+        bound: std::time::Duration,
+    ) -> Option<tokio::time::Instant> {
+        if !self.awaits_outbox(session_ref)
+            || !self.has_live_run(session_ref)
+            || self
+                .outbox
+                .timed_out
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(session_ref)
+        {
+            return None;
+        }
+        if self
+            .session(session_ref)
+            .ok()
+            .flatten()
+            .is_some_and(|session| {
+                self.host_for(&session).is_ok_and(|host| {
+                    host.held_classification(&session.key) != host::HeldClassification::Attached
+                })
+            })
+        {
+            return None;
+        }
+        let deadline = *self
+            .outbox
+            .waits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(session_ref.to_owned())
+            .or_insert_with(|| tokio::time::Instant::now() + bound);
+        // File metadata can block on a filesystem; it must not occupy an async worker.
+        let runner = self.self_ref.upgrade()?;
+        let reference = session_ref.to_owned();
+        if tokio::task::spawn_blocking(move || runner.opencode2_outbox_is_empty(&reference))
+            .await
+            .unwrap_or(false)
+        {
+            self.outbox
+                .drained
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(session_ref.to_owned());
+            self.outbox.changed.notify_waiters();
+            return None;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            if self
+                .outbox
+                .timed_out
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(session_ref.to_owned())
+            {
+                tracing::warn!(target: "runner", session = %session_ref,
+                    "a plugin that keeps a report queue didn't send it within the outage bound; the session is recovered without it");
+            }
+            return None;
+        }
+        Some(deadline)
+    }
+
+    pub(crate) fn outbox_changed(&self) -> tokio::sync::futures::Notified<'_> {
+        self.outbox.changed.notified()
+    }
+
+    #[cfg(test)]
     pub(crate) async fn await_outbox(&self, session_ref: &str, bound: std::time::Duration) {
-        let deadline = tokio::time::Instant::now() + bound;
         loop {
             let changed = self.outbox.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if !self.outbox_declared(session_ref)
-                || self
-                    .outbox
-                    .drained
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .contains(session_ref)
-            {
+            let Some(deadline) = self.outbox_recovery_deadline(session_ref, bound).await else {
                 return;
-            }
-            // An OpenCode 2 server can finish a model request it already sent without another
-            // plugin request. Its missing or empty report file proves there is no queued
-            // report to wait for; other hosts and unreadable files keep the usual fence.
-            if self.opencode2_outbox_is_empty(session_ref) {
-                self.outbox
-                    .drained
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(session_ref.to_owned());
-                self.outbox.changed.notify_waiters();
-                return;
-            }
-            if tokio::time::timeout_at(deadline, changed).await.is_err() {
-                tracing::warn!(target: "runner", session = %session_ref,
-                    "a plugin that keeps a report queue didn't send it within the outage bound; the session is recovered without it");
-                return;
-            }
+            };
+            tokio::select! { _ = changed => {}, _ = tokio::time::sleep_until(deadline) => {} }
         }
     }
 
@@ -233,8 +280,9 @@ impl Runner {
     /// Apply the plugin's queued reports for `session_ref`, in order, with `apply`, and
     /// answer one acknowledgement for each: `acked` once applied, now or before;
     /// `discarded`, never applied, for a report made against a store since restored;
-    /// `refused` for an entry that can't be read or applied, which the plugin drops. The
-    /// session's queue counts as drained from then on.
+    /// `refused` for an entry that can't be read or applied. The plugin drops permanent
+    /// refusals but retains `shim_unavailable` until responsibility can transfer to the
+    /// store. Recovery proceeds only when the queue has no transient refusals.
     pub(crate) async fn drain_outbox<F, Fut>(
         &self,
         session_ref: &str,
@@ -264,47 +312,59 @@ impl Runner {
             }
             let acked = self
                 .store
-                .read(session_ref, |tx| {
-                    tx.request_answer(ACKED, &key, epoch.as_deref(), None)
-                })
-                .ok()
-                .flatten()
-                .is_some();
+                .read(session_ref, |tx| tx.report_acked(&key, epoch.as_deref()))
+                .unwrap_or(false);
             if acked {
                 acks.push(json!({"acked": true}));
                 continue;
             }
-            match apply(entry.clone()).await {
+            // Refusals transfer responsibility to the store in the same write as their
+            // acknowledgement; no in-memory callback can make that transfer durable.
+            let refused = entry["kind"] == "refused";
+            let applied = if refused {
+                validate_refusal(entry)
+            } else {
+                apply(entry.clone()).await
+            };
+            match applied {
                 Ok(()) => {
+                    if let Err(error) = self.store.write(session_ref, |tx| {
+                        if refused {
+                            tx.refuse_queued_step(entry, self.now())?;
+                        }
+                        tx.keep_report_ack(&key, epoch.as_deref(), crate::now().0)
+                    }) {
+                        tracing::warn!(target: "runner", session = %session_ref, %key, %error,
+                            "a queued report's acknowledgement could not be kept");
+                        acks.push(json!({"refused": "shim_unavailable"}));
+                        continue;
+                    }
                     #[cfg(test)]
                     self.outbox
                         .applied
                         .lock()
                         .unwrap()
                         .push((session_ref.to_owned(), key.clone()));
-                    if let Err(error) = self.store.write(session_ref, |tx| {
-                        tx.keep_request_answer(
-                            ACKED,
-                            &key,
-                            &json!({"acked": true}),
-                            epoch.as_deref(),
-                            None,
-                            crate::now().0,
-                        )
-                    }) {
-                        tracing::warn!(target: "runner", session = %session_ref, %key, %error,
-                            "a queued report's acknowledgement could not be kept");
-                    }
                     acks.push(json!({"acked": true}));
                 }
                 Err(reason) => acks.push(json!({"refused": reason})),
             }
         }
-        self.outbox
-            .drained
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(session_ref.to_owned());
+        let queued = entries.iter().filter_map(key).collect();
+        if let Err(error) = self
+            .store
+            .write(session_ref, |tx| tx.retain_report_acks(&queued))
+        {
+            tracing::warn!(target: "runner", session = %session_ref, %error,
+                "acknowledgements absent from the plugin's queue could not be pruned");
+        }
+        if !acks.iter().any(|ack| ack["refused"] == "shim_unavailable") {
+            self.outbox
+                .drained
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(session_ref.to_owned());
+        }
         self.outbox.changed.notify_waiters();
         #[cfg(test)]
         self.outbox.answered.lock().unwrap().push((
@@ -383,56 +443,60 @@ impl Runner {
         session_ref: &str,
         entry: &Value,
     ) -> Result<(), &'static str> {
-        let reason = entry["reason"].as_str().ok_or("invalid_request")?;
-        if reason.is_empty()
-            || reason.len() > 64
-            || !reason.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-        {
-            return Err("invalid_request");
-        }
-        let named = entry["key"]["run_id"].as_str().ok_or("invalid_request")?;
+        validate_refusal(entry)?;
+        self.store
+            .write(session_ref, |tx| tx.refuse_queued_step(entry, self.now()))
+            .map_err(|_| "shim_unavailable")
+    }
+}
+
+fn validate_refusal(entry: &Value) -> Result<(), &'static str> {
+    let reason = entry["reason"].as_str().ok_or("invalid_request")?;
+    if reason.is_empty()
+        || reason.len() > 64
+        || !reason.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+    {
+        return Err("invalid_request");
+    }
+    entry["key"]["run_id"].as_str().ok_or("invalid_request")?;
+    Ok(())
+}
+
+impl store::Tx<'_> {
+    fn refuse_queued_step(&self, entry: &Value, now: u64) -> rusqlite::Result<()> {
+        let reason = entry["reason"].as_str().expect("validated refusal reason");
+        let named = entry["key"]["run_id"]
+            .as_str()
+            .expect("validated refusal run");
         let made_at = entry["made_at_ms"].as_u64();
-        let run = self
-            .store
-            .read(session_ref, |tx| {
-                let runs = tx.live_runs::<RunRecord>()?;
-                let live = |run: &&RunRecord| run.state == "active" || run.state == "pending";
-                Ok(if named.is_empty() {
-                    runs.iter()
-                        .rev()
-                        .filter(live)
-                        .find(|run| run.state == "active")
-                        .or_else(|| runs.iter().rev().find(live))
-                        .filter(|run| match (run.started_at, made_at) {
-                            (Some(started), Some(made)) => started <= made,
-                            (None, Some(_)) => false,
-                            (_, None) => true,
-                        })
-                        .map(|run| run.run_id.clone())
-                } else {
-                    runs.iter()
-                        .filter(live)
-                        .find(|run| run.run_id == named)
-                        .map(|run| run.run_id.clone())
+        let runs = self.live_runs::<RunRecord>()?;
+        let live = |run: &&RunRecord| run.state == "active" || run.state == "pending";
+        let run = if named.is_empty() {
+            runs.iter()
+                .rev()
+                .filter(live)
+                .find(|run| run.state == "active")
+                .or_else(|| runs.iter().rev().find(live))
+                .filter(|run| match (run.started_at, made_at) {
+                    (Some(started), Some(made)) => started <= made,
+                    (None, Some(_)) => false,
+                    (_, None) => true,
                 })
-            })
-            .map_err(|_| "shim_unavailable")?;
-        match run {
-            Some(run_id) => {
-                tracing::warn!(target: "runner", session = %session_ref, %run_id, %reason,
-                    "a step refusal the plugin queued ends its run with the reason");
-                self.set_step_refusal(
-                    session_ref,
-                    Some(super::StepRefusal {
-                        run_id,
-                        reason: reason.to_owned(),
-                    }),
-                );
-            }
-            None => {
-                tracing::info!(target: "runner", session = %session_ref, run_id = %named, %reason,
-                    "a step refusal the plugin queued names a run that has ended; that run keeps its end");
-            }
+                .map(|run| run.run_id.clone())
+        } else {
+            runs.iter()
+                .filter(live)
+                .find(|run| run.run_id == named)
+                .map(|run| run.run_id.clone())
+        };
+        if let Some(run_id) = run {
+            self.set_step_refusal(
+                Some(&super::StepRefusal {
+                    run_id,
+                    reason: reason.to_owned(),
+                }),
+                now,
+            )?;
         }
         Ok(())
     }
