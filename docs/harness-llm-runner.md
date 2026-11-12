@@ -151,6 +151,10 @@ prompt.
 
 ## Sends and runs
 
+- **`session_class`.** No host declares the group. A well-formed label is accepted and
+  ignored: nothing stores, freezes or compares it, and a retry with another label is the
+  same send. A malformed one (`null`, not a string, or outside `[a-z0-9_-]{1,32}`) is
+  refused `invalid_params` naming `session_class` before anything is written.
 - **Delivery modes.** `queue` (the default) waits in the module until the running turn
   ends. `steer` joins the running turn as the host's own steer, or starts a turn when
   none is running. On OpenCode 2, `interrupt` stops the running turn and starts the

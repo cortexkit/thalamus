@@ -64,6 +64,9 @@ const ACCEPTED_FIELDS: &[&str] = &[
     "tools",
     "generation",
     "stop_when",
+    // A storage label this runner, which doesn't declare `session_class`, accepts when
+    // well-formed and ignores (`delivery::request` refuses a malformed one).
+    "session_class",
     // A planless session's cache policy, on a runner declaring `cache_policy`; otherwise
     // refused with [`REFUSED_FIELDS`] first.
     "cache",
@@ -214,10 +217,12 @@ const DEADLINE_FIELD: &str = "expires_at_ms";
 /// with an absent value meaning `queue`.
 fn field_digests(object: &Map<String, Value>) -> Result<BTreeMap<String, String>, Refusal> {
     let mut fields = BTreeMap::new();
-    for (name, value) in object
-        .iter()
-        .filter(|(k, v)| !matches!(k.as_str(), "send_id" | DEADLINE_FIELD) && !v.is_null())
-    {
+    for (name, value) in object.iter().filter(|(k, v)| {
+        // A `session_class` label is ignored by this runner, which doesn't declare its
+        // group, so it is no part of the send's identity: a retry with another label is
+        // the same send, and nothing of the label is stored.
+        !matches!(k.as_str(), "send_id" | "session_class" | DEADLINE_FIELD) && !v.is_null()
+    }) {
         fields.insert(name.clone(), digest(name, value)?);
     }
     if !fields.contains_key("delivery") {

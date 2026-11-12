@@ -34,6 +34,8 @@ mod retention_tests;
 mod rollback_floor;
 #[path = "tests_session_change.rs"]
 mod session_change;
+#[path = "tests_session_class.rs"]
+mod session_class_tests;
 #[path = "tests_signed_floor.rs"]
 mod signed_floor_runner;
 #[path = "tests_statement_seq.rs"]
