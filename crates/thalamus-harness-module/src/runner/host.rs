@@ -195,6 +195,10 @@ pub trait Host: Send + Sync {
     fn holds_handed(&self, _key: &str, _delivery: &str) -> bool {
         true
     }
+    /// Whether a send can start a new session on this host, without a process attaching
+    /// first. The runner relies on this to choose where a compaction provider can create
+    /// its child sessions, such as summarizers.
+    fn starts_sessions(&self) -> bool;
     /// Whether this host installs a changed plan's tools and system text itself, in
     /// place, at the start of its next run, instead of being restarted on the new plan.
     /// Such a host asks for the surface each run must use (`run_start_surface`) and

@@ -1255,6 +1255,9 @@ impl ReportingHost {
 
 #[async_trait::async_trait]
 impl host::Host for ReportingHost {
+    fn starts_sessions(&self) -> bool {
+        true
+    }
     fn steer_handoff(&self) -> host::SteerHandoff {
         host::SteerHandoff::Delivered
     }

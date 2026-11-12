@@ -893,7 +893,7 @@ async fn real_claude_code_renders_each_request_from_its_view_across_a_marker_and
         "{setup}"
     );
     assert_eq!(setup["view_anchor"], true, "{setup}");
-    assert_eq!(setup["child_harness"], "opencode2", "{setup}");
+    assert!(setup.get("child_harness").is_none(), "{setup}");
 
     // Every request was rendered from a step: numbered, and each holds the one before it.
     let unviewed = bodies_from(&rig, first_request);

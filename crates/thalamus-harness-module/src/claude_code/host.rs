@@ -4161,6 +4161,9 @@ impl super::mcp::CallKeys for SessionKeys {
 
 #[async_trait]
 impl Host for ClaudeCodeHost {
+    fn starts_sessions(&self) -> bool {
+        true
+    }
     /// Claude Code names a message only when a model request carries it, so a steer's
     /// ids can't be reserved: it goes to Claude Code as a delivery, which lands with the
     /// request that carried it.

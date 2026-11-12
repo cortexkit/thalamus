@@ -207,6 +207,11 @@ pub(in crate::runner) struct Rig {
 
 impl Rig {
     pub async fn new(shape: Shape, rows: Vec<Value>) -> Self {
+        Self::with_hosts(shape, rows, &[shape]).await
+    }
+
+    pub async fn with_hosts(shape: Shape, rows: Vec<Value>, hosted: &[Shape]) -> Self {
+        assert!(hosted.contains(&shape));
         let f = fixture();
         let owner = owner();
         f.call(
@@ -240,7 +245,10 @@ impl Rig {
             .store
             .write(&key, |tx| tx.put_session(&session, 1_000_000))
             .unwrap();
-        let host = Arc::new(WindowHost::default());
+        let host = Arc::new(WindowHost {
+            starts_sessions: shape != Shape::Pi,
+            ..Default::default()
+        });
         *host.rows.lock().unwrap() = rows;
         host.serves_bodies
             .store(shape == Shape::ClaudeCode, Ordering::Relaxed);
@@ -249,10 +257,23 @@ impl Rig {
             f.store.clone(),
             crate::high_water::test_handle(&f.store),
             f.ledger.clone(),
-            BTreeMap::from([(
-                shape.harness().to_owned(),
-                host.clone() as Arc<dyn crate::runner::host::Host>,
-            )]),
+            hosted
+                .iter()
+                .map(|candidate| {
+                    let candidate_host = if *candidate == shape {
+                        host.clone()
+                    } else {
+                        Arc::new(WindowHost {
+                            starts_sessions: *candidate != Shape::Pi,
+                            ..Default::default()
+                        })
+                    };
+                    (
+                        candidate.harness().to_owned(),
+                        candidate_host as Arc<dyn crate::runner::host::Host>,
+                    )
+                })
+                .collect(),
             None,
             Arc::new(move || tick.load(Ordering::SeqCst)),
         )
@@ -685,6 +706,7 @@ async fn an_oversize_setup_ride_leaves_later_rides_unscripted() {
 /// what each read takes from it.
 #[derive(Default)]
 pub(in crate::runner) struct WindowHost {
+    starts_sessions: bool,
     pub rows: Mutex<Vec<Value>>,
     /// The rows the last read handed out. A row unchanged since is handed out again as
     /// the same shared row, as a host that keeps its rows does (the OpenCode 2 host's
@@ -717,6 +739,9 @@ impl WindowHost {
 
 #[async_trait::async_trait]
 impl crate::runner::host::Host for WindowHost {
+    fn starts_sessions(&self) -> bool {
+        self.starts_sessions
+    }
     fn renders_compaction(&self) -> bool {
         true
     }

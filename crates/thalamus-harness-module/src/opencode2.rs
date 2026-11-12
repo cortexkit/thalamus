@@ -1853,6 +1853,9 @@ pub(crate) fn land(ledger: &SharedLedger, id: &str, message: &str) -> Result<(),
 
 #[async_trait]
 impl Host for Opencode2Host {
+    fn starts_sessions(&self) -> bool {
+        true
+    }
     fn opencode2(&self) -> Option<&Opencode2Host> {
         Some(self)
     }

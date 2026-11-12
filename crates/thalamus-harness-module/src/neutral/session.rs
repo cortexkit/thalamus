@@ -112,6 +112,12 @@ impl Item {
 /// What the runner knows about a session that its compaction needs.
 #[derive(Clone, Debug)]
 pub struct Facts {
+    /// The session's harness, kept only in memory for diagnostics, never sent in Setup.
+    pub harness: String,
+    /// Whether a host this runner has can start the provider's child sessions: the
+    /// session's own host, or the one Setup names. Kept only in memory, never sent in
+    /// Setup or stored.
+    pub child_sessions_available: bool,
     /// The plan's compaction item: the provider module and the preset, the session's
     /// role (`head`, `worker`), passed to Setup unchanged.
     pub provider: String,
@@ -677,6 +683,10 @@ impl Compaction {
             super::setup::request(&facts.setup_session(signed_floor), applied, newest, now_ms);
         if let (Some(epoch), Some(seq)) = (&epoch, statement_seq) {
             request = request.with_statement_order(epoch.clone(), seq, true)?;
+        }
+        if !facts.child_sessions_available {
+            tracing::warn!(target: "runner", session = session_ref, harness = %facts.harness,
+                "no hosted harness can start a session from a send, so the compaction provider's child sessions (summarizers) cannot start");
         }
         // Both calls leave the module with the session's lock released, as every call to
         // another module does here: that lock also orders the session's model steps. What

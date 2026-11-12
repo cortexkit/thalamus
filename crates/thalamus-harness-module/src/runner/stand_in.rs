@@ -259,6 +259,9 @@ fn finished(row: &Value) -> bool {
 
 #[async_trait::async_trait]
 impl host::Host for StandInHost {
+    fn starts_sessions(&self) -> bool {
+        true
+    }
     fn reinstalls_in_place(&self) -> bool {
         self.in_place.load(Ordering::SeqCst)
     }

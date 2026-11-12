@@ -1207,6 +1207,9 @@ impl PiHeadHost {
 
 #[async_trait]
 impl Host for PiHeadHost {
+    fn starts_sessions(&self) -> bool {
+        false
+    }
     /// The extension renders each model request from the view's render plan.
     fn renders_compaction(&self) -> bool {
         true

@@ -113,6 +113,8 @@ fn opus() -> ModelRef {
 
 fn facts() -> Facts {
     Facts {
+        harness: crate::opencode2::HARNESS.into(),
+        child_sessions_available: true,
         provider: "magic-context".into(),
         preset: "head".into(),
         model: opus(),
