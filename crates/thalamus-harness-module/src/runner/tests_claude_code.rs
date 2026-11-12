@@ -698,6 +698,231 @@ fn says(role: &str, text: &str) -> Value {
     json!({"role": role, "content": [{"type": "text", "text": text}]})
 }
 
+/// An index row standing for the entry `mid` stored under `digest`, for the comparison of
+/// stored entries with the session file's.
+fn indexed_as(mid: &str, digest: String) -> store::entries::Entry {
+    store::entries::Entry {
+        ordinal: 0,
+        mid: mid.into(),
+        raw: String::new(),
+        written_at: 0,
+        role: String::new(),
+        parent_mid: None,
+        origin: "host".into(),
+        host_semantic_digest: String::new(),
+        entry_digest: digest,
+        run_id: None,
+        delivered_as: None,
+        anchor_mid: None,
+        tag_rendered: false,
+    }
+}
+
+/// The digest intake stores `message` under: that of its served form, cleaned of echoed
+/// tags when the session `cleans` its replies.
+fn intake_digest(message: &Value, cleans: bool) -> String {
+    store::harness_content::entry_digest(
+        &store::harness_content::served_message(
+            crate::compaction::ANTHROPIC_SERIALIZER_PROFILE,
+            cleans,
+            message,
+        )
+        .unwrap(),
+    )
+}
+
+/// A reply that echoed a tag number is stored under the digest of its cleaned form, while
+/// the session file keeps the bytes the model wrote. The comparison a pass makes of the
+/// runner's entries with the file's finds such a reply unchanged, as it does a reply
+/// stored before the session began cleaning replies; a reply with other words, or another
+/// message at the same position, still ends the agreement there.
+#[test]
+fn the_comparison_finds_a_cleaned_reply_unchanged_and_a_rewritten_one_changed() {
+    use crate::claude_code::host::agreed_prefix;
+    let user = says("user", "hello");
+    let reply = says("assistant", "§3§ Hello back.");
+    // Cleaning changes this reply, so its stored digest isn't that of the file's bytes.
+    assert_ne!(intake_digest(&reply, true), intake_digest(&reply, false));
+    let bodies = std::collections::HashMap::from([
+        ("u".to_owned(), user.clone()),
+        ("r".to_owned(), reply.clone()),
+    ]);
+    let stored = [
+        indexed_as("u", intake_digest(&user, true)),
+        indexed_as("r", intake_digest(&reply, true)),
+    ];
+    assert_eq!(agreed_prefix(&stored, ["u", "r"], &bodies, true), 2);
+    // A reply stored before the session served replies cleaned kept its raw form's digest.
+    let before_cleaning = [
+        indexed_as("u", intake_digest(&user, false)),
+        indexed_as("r", intake_digest(&reply, false)),
+    ];
+    assert_eq!(agreed_prefix(&before_cleaning, ["u", "r"], &bodies, true), 2);
+    // A session that doesn't clean its replies stores and compares the raw form.
+    assert_eq!(agreed_prefix(&before_cleaning, ["u", "r"], &bodies, false), 2);
+    // Claude Code rewrote the reply under the same id.
+    let rewritten = std::collections::HashMap::from([
+        ("u".to_owned(), user.clone()),
+        ("r".to_owned(), says("assistant", "§3§ Other words.")),
+    ]);
+    assert_eq!(agreed_prefix(&stored, ["u", "r"], &rewritten, true), 1);
+    // Another message stands where the reply stood.
+    let moved = std::collections::HashMap::from([
+        ("u".to_owned(), user.clone()),
+        ("x".to_owned(), reply.clone()),
+    ]);
+    assert_eq!(agreed_prefix(&stored, ["u", "x"], &moved, true), 1);
+    // The file holds fewer messages than the runner does.
+    assert_eq!(agreed_prefix(&stored, ["u"], &bodies, true), 1);
+}
+
+/// A tool-using turn whose replies echo the tag numbers the model was shown, in a session
+/// that serves its replies cleaned of them. A module start reads the runner's whole index
+/// against the unchanged file and changes nothing: no entry is stored again and the
+/// history version stays. A later turn that only extends the file doesn't rewrite either.
+/// When Claude Code then really rewrites the newest reply, the history is cut back to
+/// exactly the entries before it, the cleaned reply among them.
+#[tokio::test]
+async fn an_unchanged_file_with_cleaned_replies_is_read_again_without_a_rewrite() {
+    let user = says("user", "call echo please");
+    let call = json!({"type":"tool_use","id":"toolu_tagged","name":"echo","input":{"text":"hi"}});
+    let calling = json!({"role":"assistant","content":[{"type":"text","text":"§3§ Calling echo."}, call]});
+    let result = json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_tagged","content":"echo: hi"}]});
+    let answer = says("assistant", "§5§ Echo said hi.");
+    let answered = |mid: &str, message: &Value, second: u8, stop: &str, request: &str| {
+        let mut row: Value = serde_json::from_str(&facts_row(
+            mid,
+            message["content"].clone(),
+            second,
+            stop,
+            10,
+            2,
+        ))
+        .unwrap();
+        row["requestRef"] = json!(request);
+        row.to_string()
+    };
+    let text = [
+        json!({"type":"user","message":user}).to_string(),
+        request("tagged-1", None, 0, &[&user]),
+        answered("msg_tagged_call", &calling, 1, "tool_use", "tagged-1"),
+        json!({"type":"user","timestamp":"2026-01-01T00:00:02.000Z","message":result}).to_string(),
+        request("tagged-2", Some("tagged-1"), 1, &[&calling, &result]),
+        answered("msg_tagged_final", &answer, 3, "end_turn", "tagged-2"),
+    ]
+    .join("\n")
+        + "\n";
+    let mut rig = Rig::new(&text).await;
+    let reference = rig.reference();
+    // The session's requests render tag numbers, so its replies are served cleaned.
+    let mut session = rig.runner.session(&reference).unwrap().unwrap();
+    session.render_tags = true;
+    rig.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&session, 1_000_000))
+        .unwrap();
+    assert!(rig
+        .runner
+        .session(&reference)
+        .unwrap()
+        .unwrap()
+        .cleans_replies());
+    rig.catch_up().await;
+    rig.holds_the_journal("the first pass").await;
+    let index = |rig: &Rig| rig.runner.stored_entry_index(&rig.reference()).unwrap();
+    let first = index(&rig);
+    assert_eq!(first.len(), 4, "{first:?}");
+    // The replies are served cleaned, so their stored digests aren't those of the file's
+    // bytes: the case the comparison must get right.
+    let read = rig
+        .call("session.read", json!({"from_ordinal": 1, "limit": 50}))
+        .await;
+    assert_eq!(read["messages"][1]["message"]["content"][0]["text"], "Calling echo.");
+    assert_eq!(read["messages"][3]["message"]["content"][0]["text"], "Echo said hi.");
+    assert_eq!(first[1].entry_digest, intake_digest(&calling, true));
+    let version = rig.history_version().await;
+
+    // A module start: the new host knows nothing of what was handed over, so it compares
+    // the runner's whole index with the file, which hasn't changed.
+    rig.restart().await;
+    rig.catch_up().await;
+    assert_eq!(
+        rig.history_version().await,
+        version,
+        "reading the unchanged file again rewrote the history"
+    );
+    assert_eq!(index(&rig), first, "reading the unchanged file again stored entries again");
+    // And again: the read is no correction that settles after one go.
+    rig.restart().await;
+    rig.catch_up().await;
+    assert_eq!(rig.history_version().await, version);
+    assert_eq!(index(&rig), first);
+
+    // A turn that only extends the file.
+    let next = says("user", "once more");
+    let more = says("assistant", "§7§ Once more said.");
+    rig.append(&[
+        json!({"type":"user","message":next}).to_string(),
+        request("tagged-3", Some("tagged-2"), 3, &[&answer, &next]),
+        answered("msg_tagged_more", &more, 5, "end_turn", "tagged-3"),
+    ]);
+    rig.catch_up().await;
+    rig.holds_the_journal("after a turn that extends").await;
+    assert_eq!(rig.history_version().await, version, "a turn that only extends rewrote");
+    let extended = index(&rig);
+    assert_eq!(extended[..first.len()], first[..]);
+    assert_eq!(extended.len(), 6, "{extended:?}");
+
+    // A resumed process stores the newest reply again with other bytes under its id, as
+    // Claude Code does a reply it resumes from, and its next request carries those: the
+    // history keeps exactly the five entries before it, the cleaned replies among them,
+    // and stores the new reply.
+    let rewritten = says("assistant", "§7§ Said otherwise.");
+    // The restarts left the session parked, as a quiet module start does; a send to it
+    // would take it up again, and only then may its history be rewritten.
+    let mut session = rig.runner.session(&reference).unwrap().unwrap();
+    session.parked = false;
+    rig.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&session, 1_000_000))
+        .unwrap();
+    let before = [&user, &calling, &result, &answer, &next];
+    rig.append(&[
+        request("tagged-resume", None, 0, &before),
+        facts_row("msg_tagged_more", rewritten["content"].clone(), 6, "end_turn", 10, 2),
+        request("tagged-4", None, 0, &[&before[..], &[&rewritten]].concat()),
+    ]);
+    rig.catch_up().await;
+    rig.holds_the_journal("after the rewrite").await;
+    assert_eq!(rig.history_version().await, version + 1);
+    let changed_from: u64 = rig
+        ._f
+        .store
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT MIN(changed_from) FROM harness_runner_history_rewrite WHERE session_ref=?1 AND history_version>?2",
+                rusqlite::params![reference, version],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(changed_from, 6, "the rewrite starts at the rewritten reply");
+    let after = index(&rig);
+    assert_eq!(after[..5], extended[..5], "the entries before the rewrite are kept");
+    assert_eq!(after.len(), 6, "{after:?}");
+    assert_eq!(after[5].mid, "msg_tagged_more");
+    assert_eq!(after[5].entry_digest, intake_digest(&rewritten, true));
+    let read = rig
+        .call("session.read", json!({"from_ordinal": 6, "limit": 5}))
+        .await;
+    assert_eq!(read["messages"][0]["message"]["content"][0]["text"], "Said otherwise.");
+    // And reading the rewritten file again changes nothing more.
+    rig.restart().await;
+    rig.catch_up().await;
+    assert_eq!(rig.history_version().await, version + 1);
+    assert_eq!(index(&rig), after);
+}
+
 impl Rig {
     /// Add `lines` to the session file, as Claude Code appends to it.
     fn append(&self, lines: &[String]) {

@@ -456,6 +456,44 @@ impl Named {
     }
 }
 
+/// How many of the runner's stored entries `stored` (oldest first) the session file's
+/// entries still agree with, counted from the first: the entry at each position has the id
+/// `mids` names there, and the message `bodies` holds under that id is the one the runner
+/// stored under the entry's digest.
+///
+/// The runner stores each message under the digest of its served form, not of the bytes
+/// Claude Code wrote ([`served_if_unchanged`]). Under `cleans_replies` a model reply is
+/// served without the tag number the model echoed at the start of its text, so a reply
+/// that echoed one is stored under a digest its raw bytes never have. The file's message
+/// is therefore brought to its served form before the digests are compared; comparing
+/// the raw message's digest judged every such reply changed, so each read of an unchanged
+/// file cut the history back to just before the first one and stored the rest again.
+///
+/// [`served_if_unchanged`]: crate::runner::store::harness_content::served_if_unchanged
+pub(crate) fn agreed_prefix<'a>(
+    stored: &[crate::runner::store::entries::Entry],
+    mids: impl IntoIterator<Item = &'a str>,
+    bodies: &HashMap<String, Value>,
+    cleans_replies: bool,
+) -> usize {
+    stored
+        .iter()
+        .zip(mids)
+        .take_while(|(held, mid)| {
+            held.mid == *mid
+                && bodies.get(*mid).is_some_and(|body| {
+                    crate::runner::store::harness_content::served_if_unchanged(
+                        crate::compaction::ANTHROPIC_SERIALIZER_PROFILE,
+                        cleans_replies,
+                        body,
+                        &held.entry_digest,
+                    )
+                    .is_ok_and(|served| served.is_some())
+                })
+        })
+        .count()
+}
+
 /// The fingerprint of the entry at `at` of `history`, by its id and its message's hash.
 fn entry_print(history: &super::journal::HistoryView, named: Named, at: usize) -> u64 {
     fingerprint(&format!(
@@ -2238,17 +2276,23 @@ impl ClaudeCodeHost {
                     Ok(bodies) => bodies,
                     Err(error) => return self.hold_up(&runner, session, &error.to_string()),
                 };
-                let common = stored
-                    .iter()
-                    .zip(0..len)
-                    .take_while(|(held, at)| {
-                        let mid = named.mid(&history, *at);
-                        held.mid == mid
-                            && compared.get(mid).is_some_and(|body| {
-                                held.entry_digest == crate::runner::store::transcript::digest(body)
-                            })
-                    })
-                    .count();
+                // Whether the session serves its model replies cleaned decides the form
+                // each stored reply's digest was taken over.
+                let cleans_replies = match runner.session(&session.reference) {
+                    Ok(Some(record)) => record.cleans_replies(),
+                    // A session with no record holds no entries to compare.
+                    Ok(None) => false,
+                    Err(refusal) => {
+                        tracing::warn!(target: "claude_code", session = %session.reference, error = %refusal.message, "the session's record couldn't be read");
+                        return;
+                    }
+                };
+                let common = agreed_prefix(
+                    &stored,
+                    (0..len).map(|at| named.mid(&history, at)),
+                    &compared,
+                    cleans_replies,
+                );
                 (stored.len(), common)
             }
         };
