@@ -18,7 +18,6 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-#[cfg(not(target_os = "linux"))]
 use thalamus_harness::process_identity::signal_process;
 use thalamus_harness::process_identity::{
     current_uid, proven_gone, read_identity, ProcessIdentity, KILL, TERM,
@@ -286,10 +285,45 @@ struct LaunchedHost {
 }
 
 /// The host held by a pidfd opened while its keeper held it unreaped, verified against its
-/// recorded identity; or why it couldn't be. The only way the holder signals its host
+/// recorded identity, or why it couldn't be. The only way the holder signals its host
 /// itself on Linux, once its keeper has died ([`Holder::keeper_lost`]).
 #[cfg(target_os = "linux")]
-type HostPin = Result<thalamus_harness::process_identity::PinnedProcess, String>;
+type HostPin = Pin<thalamus_harness::process_identity::PinnedProcess>;
+
+/// How a host whose keeper died may be signalled, by what pinned it (`P`).
+///
+/// The two ways to have no pin differ in what the holder knows. A system that offers no
+/// pidfd at all is where macOS always is: no process can be pinned, and the identity
+/// re-check before a pid signal is the best there is, so the holder falls back to it. Were
+/// it to send nothing there, a keeper loss would leave a host nothing stops, and the
+/// module can't start another while it isn't proven gone. A handle that opened but didn't
+/// verify, or failed another way, says the pid may already name a different process, so
+/// the holder sends nothing at all.
+#[cfg(target_os = "linux")]
+enum Pin<P> {
+    Pinned(P),
+    /// This system has no handle to offer; the reason, for the log.
+    NoHandle(String),
+    /// No trustworthy handle; the reason, for the log.
+    Refused(String),
+}
+
+#[cfg(target_os = "linux")]
+impl HostPin {
+    fn open(host: &ProcessIdentity) -> Self {
+        use thalamus_harness::process_identity::{PinError, PinnedProcess};
+        match PinnedProcess::open(host) {
+            Ok(pinned) => Self::Pinned(pinned),
+            Err(error @ PinError::Unavailable(_)) => {
+                eprintln!(
+                    "holder_host_unpinned: {error}; after a keeper loss the host is signalled by its pid, re-checked"
+                );
+                Self::NoHandle(error.to_string())
+            }
+            Err(error) => Self::Refused(error.to_string()),
+        }
+    }
+}
 
 /// Launch the keeper, then the host under it, recording each before the next step: the
 /// keeper before it forks the host, the host before it runs. Runs on the main thread.
@@ -429,8 +463,7 @@ fn launch_host(
     // Opened now, while the keeper holds the host forked and unreaped, so its pid still
     // names it.
     #[cfg(target_os = "linux")]
-    let host_pin = thalamus_harness::process_identity::PinnedProcess::open(&host)
-        .map_err(|error| error.to_string());
+    let host_pin = HostPin::open(&host);
     #[cfg(all(feature = "test-support", debug_assertions))]
     let started = host.clone();
     overrides::pause("holder:after_host_capture");
@@ -577,23 +610,29 @@ pub(super) struct Holder {
     ops_changed: tokio::sync::Notify,
 }
 
-/// Send `signal` to a host whose keeper died, through `send` on `pin`, the host's verified
-/// descriptor: whether a signal could be sent. With no descriptor nothing is sent, by pid
-/// or otherwise, and the holder logs why.
+/// Send `signal` to a host whose keeper died, as `pin` allows ([`Pin`]): through `send` on
+/// a verified descriptor, by its re-checked pid through `by_pid` on a system with none,
+/// and not at all when the handle didn't verify. Whether a signal could be sent.
 #[cfg(target_os = "linux")]
 fn signal_pinned<P, E: std::fmt::Display>(
-    pin: &Result<P, String>,
+    pin: &Pin<P>,
     signal: i32,
     send: impl FnOnce(&P, i32) -> Result<bool, E>,
+    by_pid: impl FnOnce(i32),
 ) -> bool {
     match pin {
-        Ok(pin) => {
+        Pin::Pinned(pin) => {
             if let Err(error) = send(pin, signal) {
                 eprintln!("holder_keeper_lost_signal_failed: {error}");
             }
             true
         }
-        Err(why) => {
+        Pin::NoHandle(why) => {
+            eprintln!("holder_keeper_lost_by_pid: {why}");
+            by_pid(signal);
+            true
+        }
+        Pin::Refused(why) => {
             eprintln!("holder_keeper_lost_no_pin: the host has no verified descriptor: {why}");
             false
         }
@@ -1059,9 +1098,11 @@ impl Holder {
     ///
     /// No parent holds the host unreaped now, so its pid alone could name another process
     /// by the time a signal arrives: it can end, be reaped and its pid be reused between an
-    /// identity check and the signal. On Linux the holder signals only through the pidfd it
-    /// opened and verified when it recorded the host ([`HostPin`]); without one it sends
-    /// nothing, and the host is left to the holder's exit and the daemon's containment.
+    /// identity check and the signal. On Linux the holder signals through the pidfd it
+    /// opened and verified when it recorded the host ([`HostPin`]). On a Linux system with
+    /// no pidfds, as on macOS, it signals the pid after re-checking its identity. With a
+    /// handle that didn't verify it sends nothing, and the host is left to the holder's
+    /// exit and the daemon's containment (the process group it ends with its terminal kill).
     async fn keeper_lost(&self) {
         eprintln!("holder_keeper_lost: the keeper exited before its host");
         self.state().stopping = Some(ExitReason::KeeperLost);
@@ -1091,8 +1132,15 @@ impl Holder {
 
     /// Signal the host after its keeper died: whether this holder can signal it at all.
     #[cfg(target_os = "linux")]
-    fn signal_lost_host(&self, _host: &ProcessIdentity, signal: i32) -> bool {
-        signal_pinned(&self.host_pin, signal, |pin, signal| pin.signal(signal))
+    fn signal_lost_host(&self, host: &ProcessIdentity, signal: i32) -> bool {
+        signal_pinned(
+            &self.host_pin,
+            signal,
+            |pin, signal| pin.signal(signal),
+            |signal| {
+                let _ = signal_process(host, signal);
+            },
+        )
     }
 
     /// Signal the host after its keeper died: whether this holder can signal it at all.
@@ -1833,28 +1881,42 @@ mod tests {
         assert!(super::WATCH_POLL * 4 <= thalamus_host_supervisor::NOTICE_MARGIN);
     }
 
-    /// Keeper-loss cleanup signals the host through its verified descriptor, and with none
-    /// it sends nothing at all.
+    /// Keeper-loss cleanup signals the host through its verified descriptor; on a system
+    /// with no descriptors it falls back to the re-checked pid; with a descriptor that
+    /// didn't verify it sends nothing at all.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_lost_keepers_host_is_signalled_only_through_its_pin() {
-        use super::signal_pinned;
+        use super::{signal_pinned, Pin};
+        use std::cell::RefCell;
         use thalamus_harness::process_identity::{IdentityError, TERM};
-        let mut sent = Vec::new();
-        let pinned: Result<&str, String> = Ok("the host's descriptor");
-        assert!(signal_pinned(&pinned, TERM, |pin, signal| {
-            sent.push((*pin, signal));
+        let sent = RefCell::new(Vec::new());
+        let through = |pin: &&str, signal| {
+            sent.borrow_mut().push((format!("through {pin}"), signal));
             Ok::<_, IdentityError>(true)
-        }));
-        assert_eq!(sent, [("the host's descriptor", TERM)]);
+        };
+        let by_pid = |signal| sent.borrow_mut().push(("by pid".to_owned(), signal));
 
-        let unpinned: Result<&str, String> = Err("its pid was reused before the open".into());
-        assert!(!signal_pinned(
-            &unpinned,
+        assert!(signal_pinned(
+            &Pin::Pinned("the host's descriptor"),
             TERM,
-            |_, _| -> Result<bool, IdentityError> {
-                panic!("a host with no verified descriptor was signalled")
-            }
+            through,
+            by_pid
         ));
+        assert_eq!(
+            sent.take(),
+            [("through the host's descriptor".to_owned(), TERM)]
+        );
+
+        let none: Pin<&str> = Pin::NoHandle("pidfd_open: ENOSYS".into());
+        assert!(signal_pinned(&none, TERM, through, by_pid));
+        assert_eq!(sent.take(), [("by pid".to_owned(), TERM)]);
+
+        let refused: Pin<&str> = Pin::Refused("its pid was reused before the open".into());
+        assert!(!signal_pinned(&refused, TERM, through, by_pid));
+        assert!(
+            sent.take().is_empty(),
+            "a host with a descriptor that didn't verify was signalled"
+        );
     }
 }

@@ -491,7 +491,10 @@ fn an_unverified_pin_is_refused() {
         let refused =
             pinned::PinnedProcess::open_with(&recorded, uid, fake_pidfd, |_| Ok(found.clone()));
         assert!(
-            matches!(refused, Err(IdentityError::Mismatch(4400))),
+            matches!(
+                refused,
+                Err(pinned::PinError::Refused(IdentityError::Mismatch(4400)))
+            ),
             "{found:?} as {uid} was pinned: {refused:?}"
         );
     }
@@ -503,6 +506,44 @@ fn an_unverified_pin_is_refused() {
             |_| panic!("a descriptor was opened for {pid}"),
             |_| unreachable!(),
         );
-        assert!(matches!(refused, Err(IdentityError::Mismatch(_))), "{pid}");
+        assert!(
+            matches!(
+                refused,
+                Err(pinned::PinError::Refused(IdentityError::Mismatch(_)))
+            ),
+            "{pid}"
+        );
+    }
+}
+
+/// A system that refuses `pidfd_open` itself (no such call before Linux 5.3, or a seccomp
+/// profile that refuses it) offers no handle at all, which is told apart from a handle that
+/// opened and didn't verify, or one that failed for another reason.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_system_without_pidfds_is_told_apart_from_a_refused_pin() {
+    let recorded = task(4500, 4500, "boot:100");
+    let failing = |errno| {
+        pinned::PinnedProcess::open_with(
+            &recorded,
+            501,
+            move |_| Err(io::Error::from_raw_os_error(errno)),
+            |_| panic!("the identity was read without a descriptor"),
+        )
+    };
+    for errno in [libc::ENOSYS, libc::EPERM] {
+        assert!(
+            matches!(failing(errno), Err(pinned::PinError::Unavailable(_))),
+            "{errno}"
+        );
+    }
+    for errno in [libc::ESRCH, libc::EMFILE, libc::EINVAL] {
+        assert!(
+            matches!(
+                failing(errno),
+                Err(pinned::PinError::Refused(IdentityError::Io(_)))
+            ),
+            "{errno}"
+        );
     }
 }

@@ -23,13 +23,40 @@ pub struct PinnedProcess {
     identity: ProcessIdentity,
 }
 
+/// Why a process couldn't be pinned.
+#[derive(Debug)]
+pub enum PinError {
+    /// This system offers no pidfd at all: a kernel before 5.3 has no `pidfd_open`
+    /// (ENOSYS), and a seccomp profile may refuse it (ENOSYS or EPERM; the call itself has
+    /// no permission check). No process can be pinned here.
+    Unavailable(io::Error),
+    /// A handle was opened but doesn't provably name the recorded process, or the opening
+    /// failed for another reason (the process already gone, no descriptor left).
+    Refused(IdentityError),
+}
+
+impl std::fmt::Display for PinError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(error) => write!(f, "this system offers no pidfd: {error}"),
+            Self::Refused(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl From<IdentityError> for PinError {
+    fn from(error: IdentityError) -> Self {
+        Self::Refused(error)
+    }
+}
+
 impl PinnedProcess {
     /// Pin the process `recorded` names: open a pidfd for its pid, then read the identity
     /// at that pid again and compare it with `recorded`. A match proves the handle names
     /// the recorded process: a process that took the pid after the handle was opened would
     /// carry a later start time than one recorded before. A process gone by then, or
     /// another at its pid, refuses.
-    pub fn open(recorded: &ProcessIdentity) -> Result<Self, IdentityError> {
+    pub fn open(recorded: &ProcessIdentity) -> Result<Self, PinError> {
         Self::open_with(recorded, current_uid()?, open_pidfd, read_identity)
     }
 
@@ -40,11 +67,14 @@ impl PinnedProcess {
         uid: u32,
         open: impl FnOnce(i32) -> io::Result<OwnedFd>,
         read: impl FnOnce(u32) -> Result<Option<ProcessIdentity>, IdentityError>,
-    ) -> Result<Self, IdentityError> {
+    ) -> Result<Self, PinError> {
         let target = positive_target(recorded.pid)?;
-        let fd = open(target)?;
+        let fd = open(target).map_err(|error| match error.raw_os_error() {
+            Some(libc::ENOSYS | libc::EPERM) => PinError::Unavailable(error),
+            _ => PinError::Refused(error.into()),
+        })?;
         let Some(current) = read(recorded.pid)? else {
-            return Err(IdentityError::Mismatch(recorded.pid));
+            return Err(IdentityError::Mismatch(recorded.pid).into());
         };
         verify_recorded(recorded, &current, uid)?;
         Ok(Self {

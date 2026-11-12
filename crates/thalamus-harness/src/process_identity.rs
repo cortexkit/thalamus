@@ -57,7 +57,7 @@ mod pinned;
 mod recovery;
 pub use owned::{OwnedAsyncChild, OwnedChild, OwnedProcess, ProcessEvent};
 #[cfg(target_os = "linux")]
-pub use pinned::PinnedProcess;
+pub use pinned::{PinError, PinnedProcess};
 pub use recovery::{recovery_snapshot, report_recovery, RecoveryReport};
 pub use thalamus_host_supervisor::Environment as HostEnvironment;
 pub use thalamus_host_supervisor::{WatchOptions, KEEPER_GRACE, REAP_MARGIN};
