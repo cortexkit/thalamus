@@ -570,6 +570,15 @@ async fn hello_inner(
     )
     .await?;
     let mut answer = expect(&mut reader).await?;
+    // A host left unadopted because this build's plugin digest couldn't be computed is
+    // measured again at each ask; every other host keeps the measurement its start judged.
+    let again = match (compat, &answer) {
+        (Some(compat), FromHolder::Offered { record, .. } | FromHolder::Welcome { record, .. }) => {
+            compat.measured_again(record).await
+        }
+        _ => None,
+    };
+    let compat = again.as_ref().or(compat);
     if let (Some(compat), FromHolder::Offered { record, .. }) = (compat, &answer) {
         // Dropping the connection here leaves the holder exactly as it was.
         compat.check(record).map_err(ClientError::Skew)?;

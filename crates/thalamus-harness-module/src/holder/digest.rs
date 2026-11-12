@@ -1,13 +1,14 @@
 //! The launch and plugin digests a holder records for its host (design §1, `launch_digest`),
 //! so a later build can tell whether it would launch the host the same way.
 //!
-//! A held host is kept across a restart only while the incoming build would launch it
-//! exactly as it runs: same executable, arguments, environment, host settings, auth plugins
-//! and logins (the launch digest), and the same plugin content (the plugin digest). Each
-//! digest is computed from the build and its configuration alone, so a build computes it
-//! without launching anything: a start's preflight compares it with what each holder
-//! recorded ([`super::compat`]), a drain `restart` compares it with what is held now
-//! ([`differs_from_held`]), and `launch-digests` prints it for staging.
+//! The two digests are judged differently ([`Verdict`]). The plugin digest (the content of
+//! this build's plugin or Pi extension) must be the recorded one for this build to serve
+//! the host. The launch digest (executable, arguments, environment, host settings, auth
+//! plugins and logins) may differ: the host keeps running its settings, and takes this
+//! build's at its next launch. Each digest is computed from the build and its configuration
+//! alone, so a build computes it without launching anything: a start judges each held host
+//! by it ([`super::compat`]), a drain `restart` asks the next build whether it adopts the
+//! held hosts ([`next_instance_adopts`]), and `launch-digests` prints it for staging.
 //!
 //! What the launch digest covers, per host kind:
 //! - OpenCode 2 (`crate::opencode2::launch_facts`): the executable's content; the server's
@@ -32,7 +33,7 @@
 //! The plugin digest is the content of the plugin folder: OpenCode 2's bridge plugin
 //! folder, or a Pi head's extension folder.
 
-use super::compat::Digests;
+use super::compat::{Digests, Expectation, Source, Verdict};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io;
@@ -109,17 +110,40 @@ fn walk(
 
 /// The digests this build's configuration in the module data folder `root` gives each host
 /// it would hold, by host id: the shared OpenCode 2 server's, and each listed hosted Pi
-/// head's. A host whose launch can't be resolved now (its executable missing, no extension
-/// placed for this build) is left out: no record of it can then be judged by digest.
+/// head's. A configured host whose digests can't both be computed now (its executable
+/// missing, no extension placed for this build) is left out; [`expectations`] keeps it,
+/// with the reason.
 pub fn expected(root: &Path) -> BTreeMap<String, Digests> {
-    let home = std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from);
-    expected_with(
-        root,
-        home.as_deref(),
-        crate::pi_hosted::build_commit().as_deref(),
-    )
+    measured(expectations(root))
+}
+
+/// Where this build measures the expectations of the hosts in the module data folder
+/// `root`: the person's home folder its hosted heads run in (`HOME`, as the daemon started
+/// the module), and this build's commit.
+pub fn source(root: &Path) -> Source {
+    Source {
+        root: root.to_owned(),
+        home: std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from),
+        commit: crate::pi_hosted::build_commit(),
+    }
+}
+
+/// What this build's configuration in the module data folder `root` expects of each host it
+/// would hold, by host id ([`Expectation`]): each digest, or why it can't be computed. A
+/// host the configuration doesn't name is left out.
+pub fn expectations(root: &Path) -> BTreeMap<String, Expectation> {
+    let source = source(root);
+    expectations_with(root, source.home.as_deref(), source.commit.as_deref())
+}
+
+/// The hosts of `expectations` whose two digests could both be computed.
+fn measured(expectations: BTreeMap<String, Expectation>) -> BTreeMap<String, Digests> {
+    expectations
+        .into_iter()
+        .filter_map(|(host, expectation)| Some((host, expectation.measured()?)))
+        .collect()
 }
 
 /// [`expected`] for the hosted heads of a person whose home folder is `home`, run by a
@@ -129,39 +153,94 @@ pub fn expected_with(
     home: Option<&Path>,
     commit: Option<&str>,
 ) -> BTreeMap<String, Digests> {
-    let mut digests = BTreeMap::new();
-    let relay = crate::config::VaultRelayConfig::read(root)
-        .map(|config| config.enabled)
-        .unwrap_or(false);
-    match crate::opencode2::configured(root) {
-        Ok(Some(config)) => match crate::opencode2::launch_digests(&config, relay) {
-            Ok(found) => {
-                digests.insert(crate::opencode2::held::HOST_ID.to_owned(), found);
-            }
-            Err(error) => {
-                tracing::warn!(target: "lifecycle", %error, "the OpenCode 2 server's digests can't be computed");
-            }
-        },
-        Ok(None) => {}
-        Err(error) => {
-            tracing::warn!(target: "lifecycle", %error, "the OpenCode 2 configuration can't be read for its digests");
-        }
-    }
-    digests.extend(crate::pi_hosted::launch_digests(root, relay, home, commit));
-    digests
+    measured(expectations_with(root, home, commit))
 }
 
-/// The held hosts whose recorded digests differ from what `root`'s configuration gives
-/// them now, each named with the difference. A host this build's configuration doesn't name
-/// any more is left to the hosts' own reconcile. Records proven Gone don't count.
-pub fn differs_from_held(root: &Path) -> Vec<String> {
+/// [`expectations`] for the hosted heads of a person whose home folder is `home`, run by a
+/// build of `commit`. A configuration that can't be read leaves it unknown whether the
+/// host is configured, so it counts as configured with neither digest measurable.
+pub fn expectations_with(
+    root: &Path,
+    home: Option<&Path>,
+    commit: Option<&str>,
+) -> BTreeMap<String, Expectation> {
+    let relay = relay(root);
+    let mut expectations = BTreeMap::new();
+    if let Some(expectation) = opencode2_expectation(root, relay) {
+        expectations.insert(crate::opencode2::held::HOST_ID.to_owned(), expectation);
+    }
+    expectations.extend(crate::pi_hosted::launch_digests(
+        root, relay, home, commit, None,
+    ));
+    expectations
+}
+
+/// The expectation of the one host `host` that `source` names, measured now; `None` when
+/// the configuration doesn't name it.
+pub fn expectation_of(source: &Source, host: &str) -> Option<Expectation> {
+    let relay = relay(&source.root);
+    if host == crate::opencode2::held::HOST_ID {
+        return opencode2_expectation(&source.root, relay);
+    }
+    crate::pi_hosted::launch_digests(
+        &source.root,
+        relay,
+        source.home.as_deref(),
+        source.commit.as_deref(),
+        Some(host),
+    )
+    .remove(host)
+}
+
+fn relay(root: &Path) -> bool {
+    crate::config::VaultRelayConfig::read(root)
+        .map(|config| config.enabled)
+        .unwrap_or(false)
+}
+
+/// What the configuration in `root` expects of the shared OpenCode 2 server, each digest
+/// measured on its own; `None` when it configures none.
+fn opencode2_expectation(root: &Path, relay: bool) -> Option<Expectation> {
+    let config = match crate::opencode2::configured(root) {
+        Ok(Some(config)) => config,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::warn!(target: "lifecycle", %error, "the OpenCode 2 configuration can't be read for its digests");
+            return Some(Expectation::unmeasurable(format!(
+                "the OpenCode 2 configuration can't be read: {error}"
+            )));
+        }
+    };
+    let launch = crate::opencode2::launch_facts(&config, relay)
+        .map(|facts| launch_digest(&facts))
+        .map_err(|error| format!("the OpenCode 2 server's launch can't be read: {error}"));
+    let plugin = content_digest(&config.plugin).map_err(|error| {
+        format!(
+            "the OpenCode 2 plugin folder {}: {error}",
+            config.plugin.display()
+        )
+    });
+    Some(Expectation {
+        algorithm: ALGORITHM.into(),
+        launch,
+        plugin,
+    })
+}
+
+/// The held hosts in `root` this build must not keep across a restart into itself, each
+/// named with its verdict: a host to replace (its plugin digest differs) or to leave (this
+/// build's plugin digest can't be computed). A launch digest that differs keeps the host
+/// ([`Verdict::AdoptFlagged`]); a host this build's configuration doesn't name any more is
+/// left to the hosts' own reconcile. Records proven Gone, and records that can't be read,
+/// don't count.
+pub fn not_adoptable(root: &Path) -> Vec<String> {
     let mut compat = super::compat::Compat::this_build();
-    compat.digests = expected(root);
+    compat.digests = expectations(root);
     let dir = super::holders_dir(root);
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
-    let mut differs = Vec::new();
+    let mut refused = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().is_none_or(|ext| ext != "json")
@@ -175,22 +254,134 @@ pub fn differs_from_held(root: &Path) -> Vec<String> {
         if super::record::absence(&record) == super::record::Absence::Gone {
             continue;
         }
-        let Some(expected) = compat.digests.get(&record.host_id) else {
-            continue;
-        };
-        let recorded = Digests {
-            algorithm: record.digest_algorithm.clone().unwrap_or_default(),
-            launch: record.launch_digest.clone(),
-            plugin: record.plugin.digest.clone(),
-        };
-        if &recorded != expected {
-            differs.push(format!(
-                "{}: held as {recorded:?}, configured as {expected:?}",
-                record.host_id
-            ));
+        match compat.verdict(&record) {
+            Verdict::Replace(reason) => refused.push(format!("to be replaced: {reason}")),
+            Verdict::Leave(reason) => refused.push(format!("left unadopted: {reason}")),
+            Verdict::NotConfigured | Verdict::Adopt | Verdict::AdoptFlagged(_) => {}
         }
     }
-    differs
+    refused
+}
+
+/// The path the daemon launches this module from, as it was when this instance started:
+/// a deploy may put another build there while this one runs.
+static PLACED_IMAGE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
+/// Note the path this instance was launched from ([`PLACED_IMAGE`]). Call it early at start,
+/// before a deploy can have replaced the file.
+pub fn note_placed_image() {
+    PLACED_IMAGE.get_or_init(|| std::env::current_exe().ok());
+}
+
+/// How long the next build's `stage-compatibility` may take at a restart, at most: the
+/// restart's own stop still has to fit inside the drain deadline after it.
+pub const NEXT_BUILD_CHECK_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether a restart may keep the held hosts in `root` for the instance the daemon starts
+/// next, or why not. That instance runs the executable at this instance's placed path
+/// ([`note_placed_image`]), which a deploy may have replaced.
+/// - The same image as this instance runs: the next instance is this build, so the hosts
+///   are kept unless one of them is to be replaced or left by this build's own measurement
+///   now ([`not_adoptable`]).
+/// - Another image: only that build can say whether it adopts them, so its
+///   `stage-compatibility` judges the held records against the configuration it will start
+///   with, within `bound`. Only an answer of `restart` keeps the hosts; a `terminal` or
+///   `refused` answer, a failed or unparsable run, a build without the command, or no
+///   answer within `bound` stops them.
+///
+/// The hashing runs on the blocking pool, never on the task that polls the control loop.
+pub async fn next_instance_adopts(root: &Path, bound: std::time::Duration) -> Result<(), String> {
+    let placed = PLACED_IMAGE
+        .get()
+        .cloned()
+        .flatten()
+        .ok_or("the path this module was launched from isn't known")?;
+    let running = thalamus_host_supervisor::self_executable()
+        .map_err(|error| format!("this instance's own image can't be found: {error}"))?;
+    next_instance_adopts_with(root, &placed, &running, bound).await
+}
+
+/// [`next_instance_adopts`] with the next instance launched from `placed` and this instance
+/// running `running`.
+pub async fn next_instance_adopts_with(
+    root: &Path,
+    placed: &Path,
+    running: &Path,
+    bound: std::time::Duration,
+) -> Result<(), String> {
+    let same = {
+        let (placed, running) = (placed.to_owned(), running.to_owned());
+        tokio::task::spawn_blocking(move || same_image(&placed, &running))
+            .await
+            .map_err(|error| error.to_string())??
+    };
+    if same {
+        let root = root.to_owned();
+        let refused = tokio::task::spawn_blocking(move || not_adoptable(&root))
+            .await
+            .map_err(|error| error.to_string())?;
+        return if refused.is_empty() {
+            Ok(())
+        } else {
+            Err(refused.join("; "))
+        };
+    }
+    let mut command = tokio::process::Command::new(placed);
+    command
+        .arg("stage-compatibility")
+        .arg("--holders")
+        .arg(super::holders_dir(root))
+        .arg("--data")
+        .arg(root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = command
+        .spawn()
+        .map_err(|error| format!("the next build {} can't be run: {error}", placed.display()))?;
+    let output = tokio::time::timeout(bound, child.wait_with_output())
+        .await
+        .map_err(|_| format!("the next build gave no placement within {bound:?}"))?
+        .map_err(|error| format!("the next build's placement can't be read: {error}"))?;
+    let answer: Option<String> = serde_json::from_slice::<serde_json::Value>(&output.stdout)
+        .ok()
+        .and_then(|decision| decision["placement"].as_str().map(str::to_owned));
+    match (output.status.success(), answer.as_deref()) {
+        (true, Some("restart")) => Ok(()),
+        (_, Some(placement)) => Err(format!(
+            "the next build answers {placement}: {}",
+            String::from_utf8_lossy(&output.stdout).trim()
+        )),
+        (_, None) => Err(format!(
+            "the next build gave no placement ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+    }
+}
+
+/// Whether the files at `placed` and `running` are the same image: the same file, or the
+/// same content.
+fn same_image(placed: &Path, running: &Path) -> Result<bool, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (std::fs::metadata(placed), std::fs::metadata(running)) {
+            if (a.dev(), a.ino()) == (b.dev(), b.ino()) {
+                return Ok(true);
+            }
+        }
+    }
+    let placed = file_digest(placed).map_err(|error| {
+        format!(
+            "the placed executable {} can't be read: {error}",
+            placed.display()
+        )
+    })?;
+    let running = file_digest(running)
+        .map_err(|error| format!("this instance's own image can't be read: {error}"))?;
+    Ok(placed == running)
 }
 
 /// What `launch-digests --data <module data folder>` prints: the algorithm and each host's

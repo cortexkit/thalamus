@@ -148,7 +148,8 @@ impl Rig {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs the pinned daemon and real OpenCode 2, Pi and Claude Code"]
-async fn staging_refuses_protocol_skew_and_routes_changed_digests_without_changing_a_turn() {
+async fn staging_routes_protocol_skew_and_a_plugin_change_terminally_and_restarts_on_a_launch_change_without_changing_a_turn(
+) {
     let mock = Mock::start();
     let rig = Rig::start("stage-compatibility-real", config(&mock)).await;
     let sent = rig.session_call("staging-compatibility", "session.send", json!({
@@ -178,12 +179,22 @@ async fn staging_refuses_protocol_skew_and_routes_changed_digests_without_changi
             .await["state"],
         "active"
     );
-    let checker = |skew: bool, changed: bool| {
+    // The candidate as staged, with its launch settings changed (a provider's key), or its
+    // plugin folder another one (an empty folder here).
+    let checker = |skew: bool, change: &str| {
         let mut candidate: Value =
             serde_json::from_slice(&std::fs::read(rig.root.join("harness.json")).unwrap()).unwrap();
-        if changed {
-            candidate["opencode2"]["providers"]["provider"]["probe"]["options"]["apiKey"] =
-                json!("new");
+        match change {
+            "launch" => {
+                candidate["opencode2"]["providers"]["provider"]["probe"]["options"]["apiKey"] =
+                    json!("new")
+            }
+            "plugin" => {
+                let other = rig.root.join("another-plugin");
+                std::fs::create_dir_all(&other).unwrap();
+                candidate["opencode2"]["plugin"] = json!(other);
+            }
+            _ => {}
         }
         let path = rig.root.join("candidate.json");
         std::fs::write(&path, candidate.to_string()).unwrap();
@@ -200,34 +211,26 @@ async fn staging_refuses_protocol_skew_and_routes_changed_digests_without_changi
                 json!({"serves_plugin_protocols":[]}).to_string(),
             );
         }
-        command.output().unwrap()
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
     };
-    let compatible = checker(false, false);
-    assert!(
-        compatible.status.success(),
-        "{}",
-        String::from_utf8_lossy(&compatible.stderr)
-    );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&compatible.stdout).unwrap()["placement"],
-        "restart"
-    );
-    let refused = checker(true, true);
-    assert_eq!(
-        refused.status.code(),
-        Some(1),
-        "{}",
-        String::from_utf8_lossy(&refused.stderr)
-    );
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("terminal placement is required"));
-    let terminal = checker(false, true);
-    assert!(
-        terminal.status.success(),
-        "{}",
-        String::from_utf8_lossy(&terminal.stderr)
-    );
-    let decision: Value = serde_json::from_slice(&terminal.stdout).unwrap();
-    assert_eq!(decision["placement"], "terminal");
+    assert_eq!(checker(false, "none")["placement"], "restart");
+    // A protocol the candidate can't serve needs a terminal placement, which ends every
+    // holder first; it no longer refuses the card.
+    let skewed = checker(true, "launch");
+    assert_eq!(skewed["placement"], "terminal", "{skewed}");
+    assert_eq!(skewed["protocols"].as_array().unwrap().len(), 1, "{skewed}");
+    // Other launch settings: the candidate adopts the host flagged, so a restart keeps it.
+    let launch = checker(false, "launch");
+    assert_eq!(launch["placement"], "restart", "{launch}");
+    assert_eq!(launch["flagged"].as_array().unwrap().len(), 1, "{launch}");
+    let decision = checker(false, "plugin");
+    assert_eq!(decision["placement"], "terminal", "{decision}");
     assert_eq!(rig.opencode_record().await.1, before);
     assert_eq!(
         read_identity(before.host.as_ref().unwrap().identity.pid).unwrap(),

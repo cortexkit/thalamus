@@ -620,7 +620,13 @@ pub(crate) fn start_compat(root: &std::path::Path) -> crate::holder::compat::Com
         return compat;
     }
     let mut compat = crate::holder::compat::Compat::this_build();
-    compat.digests = crate::holder::digest::expected(root);
+    let source = crate::holder::digest::source(root);
+    compat.digests = crate::holder::digest::expectations_with(
+        root,
+        source.home.as_deref(),
+        source.commit.as_deref(),
+    );
+    compat.source = Some(source);
     compat
 }
 
@@ -633,6 +639,20 @@ fn held_compat(
     let mut compat = start_compat(root);
     compat.silent = silent.clone();
     compat
+}
+
+/// Name each held host the passing preflight adopts flagged (`flagged`, by host id, with
+/// what differs): once per start in the log, and in health's detail, which it doesn't
+/// degrade. Such a host is served as it runs, and takes this build's settings at its next
+/// launch.
+fn flag_held_settings(health: &Health, flagged: &std::collections::BTreeMap<String, String>) {
+    for (host, differs) in flagged {
+        tracing::warn!(target: "lifecycle", host, %differs,
+            "a held host runs settings this build wouldn't launch it with; it is adopted and gets them at its next launch");
+    }
+    health.held_settings(
+        (!flagged.is_empty()).then(|| flagged.values().cloned().collect::<Vec<_>>().join("; ")),
+    );
 }
 
 async fn blocking_compat(
@@ -722,6 +742,7 @@ pub(crate) async fn open_compatible_within(
                 };
                 #[cfg(test)]
                 startup_compat_tests::received(root, "preflight", &compat);
+                compat.judged.clear();
                 crate::preflight::check(root, descriptor, &compat, wait).await
             }
             Err(_) => Ok(crate::preflight::StoreVersions::Missing),
@@ -733,6 +754,9 @@ pub(crate) async fn open_compatible_within(
                     return None;
                 }
                 health.preflight(None);
+                if let Some(compat) = &prepared {
+                    flag_held_settings(health, &compat.judged.flagged());
+                }
                 serving.send_replace(Serving::Starting);
                 let ack = ack.clone();
                 let opened = tokio::task::spawn_blocking(move || open_ledger(&ack))
@@ -794,6 +818,9 @@ async fn run_inner(
     connection_file_path: PathBuf,
     observe: impl FnOnce(Arc<crate::session_events::Publisher>),
 ) -> Result<(), Error> {
+    // The path the daemon launches this module from, before a deploy can replace it: a
+    // restart's stop asks the build placed there whether it adopts the held hosts.
+    crate::holder::digest::note_placed_image();
     // Both module HELLO and SDK consumer authentication use subc_os::launch_nonce().
     // It caches the daemon's secret because the inherited pipe is readable only once.
     let nonce = subc_os::launch_nonce()?;
@@ -1105,24 +1132,32 @@ async fn run_inner(
     // decide whether this stop keeps the held hosts; either way it ends by the notice's
     // deadline, or `STOP_BOUND` from here when no notice came.
     let notice = drain.notice();
-    // A restart keeps the held hosts only while the configuration on disk still launches
-    // them as their holders recorded: the incoming instance can't adopt one it launches
-    // differently.
-    let row = crate::drain::row_checked(
-        notice.as_ref().map(|notice| &notice.reason),
-        carry_containment,
-        || {
-            storage_descriptor(&ack)
-                .and_then(|descriptor| module_data_root(&descriptor))
-                .map(|root| crate::holder::digest::differs_from_held(&root))
-                .unwrap_or_default()
-        },
-    );
     let stop_deadline = crate::drain::stop_deadline(
         notice.as_ref(),
         tokio::time::Instant::now(),
         std::time::SystemTime::now(),
     );
+    // A restart keeps the held hosts only while the instance the daemon starts next can
+    // adopt them: the build now at this module's placed path says so, by its own
+    // measurement when it is this build, and by its `stage-compatibility` answer when a
+    // deploy put another build there. The check is bounded to leave the stop its time.
+    let reason = notice.as_ref().map(|notice| &notice.reason);
+    let row = match crate::drain::row(reason, carry_containment) {
+        crate::drain::Row::KeepHosts => {
+            let bound = crate::holder::digest::NEXT_BUILD_CHECK_BOUND
+                .min(stop_deadline.saturating_duration_since(tokio::time::Instant::now()) / 2);
+            let adopts = match storage_descriptor(&ack)
+                .and_then(|descriptor| module_data_root(&descriptor))
+            {
+                Ok(root) => crate::holder::digest::next_instance_adopts(&root, bound).await,
+                Err(error) => Err(format!("the module data folder isn't known: {error}")),
+            };
+            crate::drain::row_checked(reason, carry_containment, || {
+                adopts.err().into_iter().collect()
+            })
+        }
+        crate::drain::Row::StopHosts => crate::drain::Row::StopHosts,
+    };
     tracing::info!(target: "lifecycle", ?row, reason = ?notice.as_ref().map(|notice| &notice.reason),
         "the control connection ended; stopping");
     if let Some(watcher) = watcher {

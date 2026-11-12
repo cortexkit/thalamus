@@ -62,7 +62,8 @@ pub(super) fn computed(root: &Path) -> Option<crate::holder::compat::Compat> {
             launch: format!("sha256:{count:064x}"),
             plugin: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 .into(),
-        },
+        }
+        .into(),
     );
     Some(compat)
 }
@@ -238,8 +239,8 @@ async fn preflight_runner_and_pi_receive_the_same_compatibility_snapshot() {
             "{name} did not receive the preflight's shared snapshot"
         );
         assert_eq!(
-            compat.digests["snapshot-host"].launch,
-            "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+            compat.digests["snapshot-host"].launch.as_deref(),
+            Ok("sha256:0000000000000000000000000000000000000000000000000000000000000001")
         );
         assert_eq!(compat.digests, consumers[0].1.digests);
     }

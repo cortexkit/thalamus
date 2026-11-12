@@ -6,6 +6,12 @@
 //! one of these messages, and that the restored store has no record of, is answered that
 //! the call may have run, and is never sent.
 //!
+//! The newest reply of the model's that the restored store does hold is kept with them when
+//! it holds tool calls: a backup taken after that reply was stored but before one of its
+//! calls was recorded leaves no record of a call the host may already have sent, and the
+//! host retries it after the restart (`Runner::restore_frontier`). A call with a record is
+//! answered from its record before any of this is asked.
+//!
 //! The ids are written in the transaction that settles the session's repair, so a restart
 //! at any point either repairs the session again or finds them. A session's ids go once
 //! it stores a reply of the model's that isn't among them, after all of them: that reply
@@ -68,6 +74,31 @@ impl Tx<'_> {
             params![self.session_ref, message],
             |r| r.get(0),
         )
+    }
+
+    /// The newest reply of the model's the host stored on `lineage` at or before its
+    /// stored message `through`, as its index row: its body is there only when the runner
+    /// holds it, and the caller reads the rest back from the harness after its
+    /// transaction. `None` when `through` isn't on the line or no reply precedes it.
+    pub(crate) fn newest_reply_through(
+        &self,
+        lineage: &str,
+        through: &str,
+    ) -> rusqlite::Result<Option<super::entries::Entry>> {
+        self.tx
+            .query_row(
+                &format!(
+                    "SELECT {} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2
+                     AND role='assistant' AND origin='host' AND ordinal<=(
+                       SELECT ordinal FROM harness_runner_entry
+                       WHERE session_ref=?1 AND lineage=?2 AND mid=?3)
+                     ORDER BY ordinal DESC LIMIT 1",
+                    super::entries::COLUMNS
+                ),
+                params![self.session_ref, lineage, through],
+                super::entries::extract,
+            )
+            .optional()
     }
 
     /// The session stored the model's reply `mid` at `ordinal`. Once a reply that isn't one

@@ -489,3 +489,109 @@ async fn the_guard_ends_once_a_later_reply_is_stored() {
         );
     }
 }
+
+/// A session sent with a plan that offers `bash` from the `aft` tool provider, so nothing
+/// but the restore's fence stops a call, whose host answered with a reply of the model's
+/// asking for tool calls `calls`, still running, stored before the store's copy is taken:
+/// its runner key, its native id and the reply's id.
+async fn calling(f: &Fixture, calls: &[&str]) -> (String, String, String) {
+    f.call(
+        &owner(),
+        "session.send",
+        json!({"prompt": "first turn", "send_id": "first",
+            "plan": crate::pi_head::open::tests::head_plan(false, false, false)}),
+    )
+    .await
+    .unwrap();
+    let key = owner().session_ref().unwrap();
+    let native = f.runner.session(&key).unwrap().unwrap().host.unwrap().id.0;
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "RAN"}]}),
+    );
+    f.host.reply(&native, running_calls(calls));
+    f.observe(&key).await;
+    let reply = newest_host_message(f);
+    assert_eq!(
+        f.runner.newest_stored_mid(&key).unwrap().as_deref(),
+        Some(reply.as_str()),
+        "the reply asking for the calls wasn't stored"
+    );
+    (key, native, reply)
+}
+
+/// The content of a reply of the model's asking for `bash` calls `calls`, none answered yet.
+fn running_calls(calls: &[&str]) -> serde_json::Value {
+    calls
+        .iter()
+        .map(|call| {
+            json!({"type": "tool", "id": call, "name": "bash", "state": {"status": "running",
+                "input": {"command": "echo x >> notes"}}})
+        })
+        .collect()
+}
+
+/// A backup taken after the model's reply was stored but before its call was recorded
+/// leaves the restored store and the held host agreeing on their newest message, so no
+/// message is missing from the store. The call may still have been sent before the restore,
+/// and the host retries its `execute` after the restart: it is answered that it may have
+/// run, and never sent.
+#[tokio::test]
+async fn a_call_in_the_newest_stored_reply_with_no_record_is_never_sent_after_a_restore() {
+    let mut f = held_fixture();
+    let (key, native, reply) = calling(&f, &["call_1"]).await;
+    list_restored(&f, &[&key]);
+    reopen(&mut f);
+    f.runner.recover().await.unwrap();
+    assert!(listed(&f).is_empty());
+    assert_eq!(
+        newest_host_message(&f),
+        reply,
+        "the host isn't in step with the store"
+    );
+
+    let answer = execute(&f, &key, &native, &format!("{reply}/call_1")).await;
+    assert_eq!(answer["result"]["outcome"], "outcome_unknown", "{answer}");
+    assert_eq!(answer["result"]["code"], "store_restored", "{answer}");
+    assert_eq!(bash_runs(&f), 0, "a call from before the restore was sent");
+}
+
+/// The fence on the newest stored reply stops only calls the restored store has no record
+/// of: a call of that reply with a record is answered from it, and a call in a later reply
+/// of the model's, written after the restore, is sent.
+#[tokio::test]
+async fn the_newest_stored_reply_fence_leaves_recorded_calls_and_later_replies_alone() {
+    let mut f = held_fixture();
+    let (key, native, reply) = calling(&f, &["call_1", "call_2"]).await;
+    let recorded = execute(&f, &key, &native, &format!("{reply}/call_2")).await;
+    assert_eq!(bash_runs(&f), 1, "{recorded}");
+    list_restored(&f, &[&key]);
+    reopen(&mut f);
+    f.runner.recover().await.unwrap();
+    assert!(listed(&f).is_empty());
+
+    let again = execute(&f, &key, &native, &format!("{reply}/call_2")).await;
+    assert_ne!(again["result"]["code"], "store_restored", "{again}");
+    assert_eq!(
+        again, recorded,
+        "a recorded call wasn't answered from its record"
+    );
+    assert_eq!(bash_runs(&f), 1, "a recorded call was sent again");
+
+    let unrecorded = execute(&f, &key, &native, &format!("{reply}/call_1")).await;
+    assert_eq!(
+        unrecorded["result"]["code"], "store_restored",
+        "{unrecorded}"
+    );
+    assert_eq!(bash_runs(&f), 1, "a call from before the restore was sent");
+
+    // The host session the session runs on now, which the restart may have relaunched.
+    f.host.reply(&f.host.only(), running_calls(&["call_3"]));
+    let later = newest_host_message(&f);
+    let sent = execute(&f, &key, &native, &format!("{later}/call_3")).await;
+    assert_eq!(
+        bash_runs(&f),
+        2,
+        "a call in a later reply wasn't sent: {sent}"
+    );
+}

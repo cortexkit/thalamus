@@ -24,7 +24,8 @@ fn fixture() -> (tempfile::TempDir, HolderRecord, Compat) {
             algorithm: crate::holder::digest::ALGORITHM.into(),
             launch: "launch".into(),
             plugin: "plugin".into(),
-        },
+        }
+        .into(),
     );
     (dir, record, compat)
 }
@@ -33,27 +34,37 @@ fn save(dir: &Path, record: &HolderRecord) {
     record::write_record(&record::record_path(dir, &record.host_id), record).unwrap();
 }
 
+/// A candidate that would replace the held host (another plugin digest or digest
+/// algorithm) needs a terminal placement; one that would adopt it with other launch
+/// settings allows a restart, naming it flagged, as the candidate's start adopts it; one
+/// that can't compute its own plugin digest refuses the card.
 #[test]
-fn staging_routes_plugin_launch_and_algorithm_changes_terminally() {
+fn staging_routes_plugin_and_algorithm_changes_terminally_and_restarts_on_a_launch_change() {
     let (dir, record, mut compat) = fixture();
     save(dir.path(), &record);
     assert_eq!(
         check(dir.path(), &compat).unwrap().placement,
         Placement::Restart
     );
-    for field in ["plugin", "launch", "algorithm"] {
+    for (field, placement) in [
+        ("plugin", Placement::Terminal),
+        ("algorithm", Placement::Terminal),
+        ("launch", Placement::Restart),
+        ("unmeasured plugin", Placement::Refused),
+    ] {
         let mut changed = compat.clone();
         let digests = changed.digests.get_mut("opencode2").unwrap();
         match field {
-            "plugin" => digests.plugin = "new-plugin".into(),
-            "launch" => digests.launch = "new-launch".into(),
-            _ => digests.algorithm = "new-algorithm".into(),
+            "plugin" => digests.plugin = Ok("new-plugin".into()),
+            "launch" => digests.launch = Ok("new-launch".into()),
+            "algorithm" => digests.algorithm = "new-algorithm".into(),
+            _ => digests.plugin = Err("no plugin folder".into()),
         }
-        assert_eq!(
-            check(dir.path(), &changed).unwrap().placement,
-            Placement::Terminal,
-            "{field}"
-        );
+        let decision = check(dir.path(), &changed).unwrap();
+        assert_eq!(decision.placement, placement, "{field}: {decision:?}");
+        if field == "launch" {
+            assert_eq!(decision.flagged.len(), 1, "{decision:?}");
+        }
     }
     compat.digests.clear();
     assert_eq!(
@@ -62,8 +73,10 @@ fn staging_routes_plugin_launch_and_algorithm_changes_terminally() {
     );
 }
 
+/// A protocol the candidate doesn't serve needs a terminal placement, which ends every
+/// holder before the candidate starts, rather than refusing the card.
 #[test]
-fn staging_refuses_each_unserved_protocol_even_when_the_plugin_also_changes() {
+fn staging_routes_each_unserved_protocol_terminally_even_when_the_plugin_also_changes() {
     let (dir, record, compat) = fixture();
     for field in ["holder", "keeper", "plugin"] {
         let mut changed = record.clone();
@@ -80,18 +93,18 @@ fn staging_refuses_each_unserved_protocol_even_when_the_plugin_also_changes() {
         changed.plugin.digest = "different".into();
         save(dir.path(), &changed);
         let decision = check(dir.path(), &compat).unwrap();
-        assert_eq!(decision.placement, Placement::Refused, "{field}");
+        assert_eq!(decision.placement, Placement::Terminal, "{field}");
         assert_eq!(decision.protocols.len(), 1, "{decision:?}");
     }
 }
 
 #[test]
-fn staging_refuses_an_unknown_plugin_protocol_inventory() {
+fn staging_routes_an_unknown_plugin_protocol_inventory_terminally() {
     let (dir, mut record, compat) = fixture();
     record.plugin.protocols_in_use.clear();
     save(dir.path(), &record);
     let decision = check(dir.path(), &compat).unwrap();
-    assert_eq!(decision.placement, Placement::Refused);
+    assert_eq!(decision.placement, Placement::Terminal);
     assert!(decision.protocols[0].contains("inventory is unknown"));
     assert!(decision.protocols[0].contains("terminal placement is required"));
 }

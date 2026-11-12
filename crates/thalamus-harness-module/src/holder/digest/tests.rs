@@ -221,3 +221,224 @@ fn a_folders_digest_covers_names_and_content() {
         "new content kept the digest"
     );
 }
+
+/// Configure the shared OpenCode 2 server in the module data folder `root`, its executable
+/// and plugin folder files there, and answer the plugin digest this build gives it.
+fn configured_opencode2(root: &Path) -> String {
+    for (path, content) in [
+        ("bin/opencode", "opencode 2.2.3"),
+        ("plugin/index.ts", "bridge"),
+    ] {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    std::fs::write(
+        root.join("config.json"),
+        json!({"opencode2": {
+            "executable": root.join("bin/opencode"),
+            "plugin": root.join("plugin"),
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    content_digest(&root.join("plugin")).unwrap()
+}
+
+/// A live holder's record for the shared OpenCode 2 server in the module data folder
+/// `root`, recording launch digest `launch` and plugin digest `plugin`, its holder this
+/// test's own process, so nothing proves it gone. Nothing answers at its control endpoint,
+/// so a start judges it from this record. Answers the holders folder and the record.
+fn live_opencode2_holder(
+    root: &Path,
+    launch: &str,
+    plugin: &str,
+) -> (PathBuf, crate::holder::record::HolderRecord) {
+    use crate::holder::record::{HolderEntry, HolderRecord, PluginEntry, RECORD_VERSION};
+    let dir = crate::holder::holders_dir(root);
+    crate::holder::record::private_dir(&dir).unwrap();
+    let identity = thalamus_harness::process_identity::read_identity(std::process::id())
+        .unwrap()
+        .expect("this process's identity");
+    let record = HolderRecord {
+        version: RECORD_VERSION,
+        host_id: crate::opencode2::held::HOST_ID.into(),
+        holder: HolderEntry {
+            identity,
+            exe_digest: String::new(),
+            protocol: crate::holder::protocol::HOLDER_PROTOCOL.into(),
+        },
+        keeper: None,
+        host: None,
+        control_endpoint: "127.0.0.1:1".into(),
+        launch_digest: launch.into(),
+        digest_algorithm: Some(ALGORITHM.into()),
+        plugin: PluginEntry {
+            path: None,
+            digest: plugin.into(),
+            protocols_in_use: [crate::opencode2::plugin_protocol()].into(),
+        },
+        highest_generation: 0,
+        instance: None,
+        pi: None,
+        pin: "/pin".into(),
+        stopped: false,
+        exit_reason: None,
+        exit_status: None,
+    };
+    crate::holder::record::write_record(
+        &crate::holder::record::record_path(&dir, &record.host_id),
+        &record,
+    )
+    .unwrap();
+    (dir, record)
+}
+
+/// A configured host whose own plugin digest this build can't compute (its plugin folder is
+/// missing) never refuses the start: it is left unadopted, named, and a restart into this
+/// build stops the hosts rather than keep one nobody serves. The next ask measures it
+/// again, and adopts it once the folder is back; a host judged adopted isn't measured
+/// again. A host the configuration doesn't name is judged on its protocols alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_whose_plugin_cant_be_measured_is_left_and_measured_again_at_the_next_ask() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path();
+    let plugin = configured_opencode2(root);
+    let (dir, record) = live_opencode2_holder(root, "sha256:launched-with-other-settings", &plugin);
+    std::fs::rename(root.join("plugin"), root.join("plugin-away")).unwrap();
+
+    let compat = crate::wire::start_compat(root);
+    assert_eq!(
+        crate::preflight::check_holders(&dir, &compat, std::time::Duration::from_millis(500)).await,
+        Vec::<String>::new(),
+        "an unmeasurable plugin refused the start"
+    );
+    let verdict = compat.verdict(&record);
+    assert!(
+        matches!(&verdict, Verdict::Leave(why) if why.contains("plugin folder")),
+        "{verdict:?}"
+    );
+    let refused = compat.check(&record).unwrap_err();
+    assert!(refused.contains("left unadopted"), "{refused}");
+    let restart = not_adoptable(root);
+    assert!(
+        restart.len() == 1 && restart[0].contains("left unadopted"),
+        "a restart would keep a host nobody serves: {restart:?}"
+    );
+
+    std::fs::rename(root.join("plugin-away"), root.join("plugin")).unwrap();
+    let again = compat
+        .measured_again(&record)
+        .await
+        .expect("a host left unadopted wasn't measured again");
+    assert!(
+        matches!(again.verdict(&record), Verdict::AdoptFlagged(_)),
+        "{:?}",
+        again.verdict(&record)
+    );
+    assert_eq!(again.check(&record), Ok(()));
+    assert!(
+        again.measured_again(&record).await.is_none(),
+        "an adopted host was measured again"
+    );
+
+    std::fs::write(root.join("config.json"), json!({}).to_string()).unwrap();
+    let compat = crate::wire::start_compat(root);
+    assert_eq!(compat.verdict(&record), Verdict::NotConfigured);
+    assert_eq!(compat.check(&record), Ok(()));
+    assert_eq!(not_adoptable(root), Vec::<String>::new());
+}
+
+/// A restart into this same build keeps a held host launched with other settings, and
+/// stops the hosts when a held host's plugin differs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_into_the_same_build_keeps_a_launch_difference_and_stops_a_plugin_difference() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path();
+    let plugin = configured_opencode2(root);
+    let image = root.join("image");
+    std::fs::write(&image, "this build").unwrap();
+    let bound = std::time::Duration::from_secs(5);
+    live_opencode2_holder(root, "sha256:launched-with-other-settings", &plugin);
+    assert_eq!(
+        next_instance_adopts_with(root, &image, &image, bound).await,
+        Ok(()),
+        "a launch difference stopped the hosts"
+    );
+    live_opencode2_holder(root, "sha256:launched-with-other-settings", "sha256:other");
+    let stopped = next_instance_adopts_with(root, &image, &image, bound).await;
+    assert!(
+        matches!(&stopped, Err(why) if why.contains("to be replaced")),
+        "a plugin difference kept the hosts: {stopped:?}"
+    );
+}
+
+/// A restart into another build keeps the held hosts only when that build's
+/// `stage-compatibility` answers `restart` in time: a `terminal` answer, output that isn't
+/// a placement, a failed run, and no answer within the bound all stop them.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_into_another_build_keeps_the_hosts_only_when_it_answers_restart() {
+    use std::os::unix::fs::PermissionsExt;
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path();
+    let plugin = configured_opencode2(root);
+    live_opencode2_holder(root, "sha256:launched-with-other-settings", &plugin);
+    let running = root.join("running");
+    std::fs::write(&running, "this build").unwrap();
+    let next = |name: &str, body: &str| {
+        let path = root.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    };
+    let asked = root.join("asked");
+    let restart = next(
+        "restart",
+        &format!(
+            "echo \"$@\" > '{}'; echo '{{\"placement\":\"restart\"}}'",
+            asked.display()
+        ),
+    );
+    let bound = std::time::Duration::from_secs(5);
+    assert_eq!(
+        next_instance_adopts_with(root, &restart, &running, bound).await,
+        Ok(())
+    );
+    assert_eq!(
+        std::fs::read_to_string(&asked).unwrap().trim(),
+        format!(
+            "stage-compatibility --holders {} --data {}",
+            crate::holder::holders_dir(root).display(),
+            root.display()
+        )
+    );
+    for (name, body) in [
+        (
+            "terminal",
+            "echo '{\"placement\":\"terminal\",\"digests\":[\"x\"]}'",
+        ),
+        ("garbage", "echo 'not a placement'"),
+        ("failed", "echo '{\"placement\":\"restart\"}'; exit 3"),
+        (
+            "unknown-command",
+            "echo 'usage: ck-thalamus-harness' >&2; exit 2",
+        ),
+    ] {
+        let answer = next_instance_adopts_with(root, &next(name, body), &running, bound).await;
+        assert!(answer.is_err(), "{name} kept the hosts");
+    }
+    let started = std::time::Instant::now();
+    let hang = next("hang", "sleep 30");
+    let answer =
+        next_instance_adopts_with(root, &hang, &running, std::time::Duration::from_millis(300))
+            .await;
+    assert!(
+        matches!(&answer, Err(why) if why.contains("within")),
+        "{answer:?}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "the bound didn't hold"
+    );
+}
