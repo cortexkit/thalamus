@@ -7017,8 +7017,18 @@ async fn turn_ends_that_wrote_nothing_do_not_read_the_transcript_or_owe_compacti
         )
         .await;
     assert!(step.get("refused").is_none(), "{step}");
+    // The step's own read of the journal starts a notice pass in the background, beside
+    // the step. It usually comes before the step's Setup is answered and sends nothing,
+    // and the pass asked for here sends the one notice. When it comes after, it sends the
+    // entries with the counts of the request before this step's (none, here), and the
+    // pass asked for here then sends this request's counts alone: two notices. Both are
+    // right, so the pass in the background is waited for, and what follows is counted
+    // from whatever the session had sent by then.
+    wait_for_notices(runner, &reference).await;
     runner.compaction_notify(&reference).await.unwrap();
-    assert_eq!(mc.calls_to("compaction.notice").len(), 1);
+    let sent = mc.calls_to("compaction.notice");
+    assert!((1..=2).contains(&sent.len()), "{sent:#?}");
+    let sent = sent.len();
     let before = runner.transcript_reads.load(Ordering::Relaxed);
     for _ in 0..80 {
         let (_, reply) = f
@@ -7038,14 +7048,14 @@ async fn turn_ends_that_wrote_nothing_do_not_read_the_transcript_or_owe_compacti
         0,
         "a turn end at which Pi wrote nothing must not trigger a compaction transcript read"
     );
-    assert_eq!(mc.calls_to("compaction.notice").len(), 1);
+    assert_eq!(mc.calls_to("compaction.notice").len(), sent);
 
     pi_turns(&mut lines, parent, 4, 1);
     std::fs::write(&file, lines.join("\n") + "\n").unwrap();
     let newest = serde_json::from_str(lines.last().unwrap()).unwrap();
     hand_over_entries(&f.endpoint, token, session, &lineage, &[newest]).await;
     wait_for_notices(runner, &reference).await;
-    assert_eq!(mc.calls_to("compaction.notice").len(), 2);
+    assert_eq!(mc.calls_to("compaction.notice").len(), sent + 1);
 }
 
 /// A provider that doesn't manage a session yet gets no notice, so the batches a Pi head
