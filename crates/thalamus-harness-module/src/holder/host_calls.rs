@@ -11,7 +11,6 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::header;
 use serde_json::Value;
-use std::io::{BufRead, Write};
 use std::time::Duration;
 
 /// How long a call waits for the host to announce its listener after the holder started it.
@@ -86,45 +85,30 @@ pub struct HostControl {
 
 impl HostControl {
     /// Follow `output`, the host's stdout, for the listener it announces, copying every line
-    /// to `log` with each of `secrets` (the host's password, its plugin's token) masked.
-    /// Answers the control, whose calls wait for the announcement.
+    /// to `log`, which masks the host's secrets ([`super::host_log`]). Answers the control,
+    /// whose calls wait for the announcement.
     pub fn follow(
         output: std::process::ChildStdout,
-        mut log: std::fs::File,
+        log: &super::host_log::HostLog,
         username: &str,
         password: &str,
-        secrets: Vec<String>,
-    ) -> Self {
+    ) -> std::io::Result<Self> {
         let (announce, address) = tokio::sync::watch::channel(None);
-        std::thread::spawn(move || {
-            let mut reader = std::io::BufReader::new(output);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) | Err(_) => return,
-                    Ok(_) => {}
-                }
-                let mut copied = line.clone();
-                for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
-                    copied = copied.replace(secret.as_str(), "[redacted]");
-                }
-                let _ = log.write_all(copied.as_bytes());
-                if announce.borrow().is_none() {
-                    if let Some(found) = announced(&line) {
-                        let _ = announce.send(Some(found));
-                    }
+        log.follow(output, "stdout", move |line| {
+            if announce.borrow().is_none() {
+                if let Some(found) = announced(&String::from_utf8_lossy(line)) {
+                    let _ = announce.send(Some(found));
                 }
             }
-        });
+        })?;
         use base64::Engine;
-        Self {
+        Ok(Self {
             address,
             authorization: format!(
                 "Basic {}",
                 base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"))
             ),
-        }
+        })
     }
 
     /// The announced port, once the host announced one.

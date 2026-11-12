@@ -7,6 +7,7 @@
 //! the control listener, the plugin listener and the host's event stream.
 
 use super::host_calls::{ControlSpec, HostControl};
+use super::host_log::{HostLog, HOST_LOG_BYTES};
 use super::ops::{NewOp, OpRefusal, OpTable};
 use super::overrides;
 use super::plugin::{PluginAnswer, PluginLink};
@@ -372,40 +373,42 @@ fn launch_host(
         password
     });
     secrets.extend(password.clone());
+    // The form a client sends it in, which a host may print when it logs a request.
+    if let (Some(control), Some(password)) = (&spec.control, &password) {
+        use base64::Engine;
+        secrets.push(format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD
+                .encode(format!("{}:{password}", control.username))
+        ));
+    }
     if let Some(cwd) = &spec.cwd {
         command.current_dir(cwd);
     }
     let log = {
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+        let path = record::host_log_path(&spec.dir, &spec.host_id);
+        let (file, kept) = record::open_launch_log(&path)?;
+        if let Some(error) = kept {
+            log_line!(
+                "holder_host_log_not_rotated: {}: {error}; appending to it",
+                path.display()
+            );
         }
-        options.open(record::host_log_path(&spec.dir, &spec.host_id))?
+        HostLog::new(file, HOST_LOG_BYTES, secrets)
     };
     // The host's own stdio: the holder's stdout and stderr are the module's pipe and log,
-    // which the host must never hold. A host with a control listener announces it on its
-    // stdout, a pipe the holder reads and copies to the log; a host that speaks line
-    // records has both its stdin and stdout piped to the holder.
-    let announced = spec.control.is_some();
+    // which the host must never hold. Both of the host's are pipes the holder reads: a host
+    // with a control listener announces it on its stdout, a host that speaks line records
+    // has both its stdin and stdout piped to the holder, and whatever else the host writes
+    // reaches its log only through the holder's masked, capped copy.
     command
         .stdin(if spec.rpc {
             std::process::Stdio::piped()
         } else {
             std::process::Stdio::null()
         })
-        .stdout(if announced || spec.rpc {
-            std::process::Stdio::piped()
-        } else {
-            log.try_clone()?.into()
-        })
-        .stderr(if spec.stderr.is_some() {
-            std::process::Stdio::piped()
-        } else {
-            log.try_clone()?.into()
-        });
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     let executable = thalamus_host_supervisor::self_executable()?;
     let identity = thalamus_host_supervisor::module_build_identity()?;
     let options = WatchOptions {
@@ -434,21 +437,27 @@ fn launch_host(
     drop(inherited);
     let output = keeper.stdout.take();
     let input = keeper.stdin.take();
-    if let (Some(stderr), Some(log)) = (keeper.stderr.take(), &spec.stderr) {
-        let file = {
-            let mut options = std::fs::OpenOptions::new();
-            options.create(true).write(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            options.open(&log.path)?
-        };
-        let limit = log.limit;
-        std::thread::Builder::new()
-            .name("holder-host-stderr".into())
-            .spawn(move || copy_capped(stderr, file, limit))?;
+    match (keeper.stderr.take(), &spec.stderr) {
+        (Some(stderr), Some(own)) => {
+            let file = {
+                let mut options = std::fs::OpenOptions::new();
+                options.create(true).write(true).truncate(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                options.open(&own.path)?
+            };
+            let limit = own.limit;
+            std::thread::Builder::new()
+                .name("holder-host-stderr".into())
+                .spawn(move || copy_capped(stderr, file, limit))?;
+        }
+        (Some(stderr), None) => {
+            log.follow(stderr, "stderr", |_| {})?;
+        }
+        (None, _) => {}
     }
     let mut watch = prepared.finish_keeper(keeper)?;
     let keeper = capture(
@@ -499,11 +508,14 @@ fn launch_host(
     let control = match (&spec.control, output, password) {
         (Some(control), Some(output), Some(password)) => Some(HostControl::follow(
             output,
-            log,
+            &log,
             &control.username,
             &password,
-            secrets,
-        )),
+        )?),
+        (_, Some(output), _) => {
+            log.follow(output, "stdout", |_| {})?;
+            None
+        }
         _ => None,
     };
     Ok(LaunchedHost {

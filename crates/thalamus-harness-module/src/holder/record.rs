@@ -167,6 +167,50 @@ pub fn host_log_path(dir: &Path, host_id: &str) -> PathBuf {
     dir.join(format!("{host_id}.host.log"))
 }
 
+/// Where the previous launch's copy of `log` is kept: its name with `.prev` appended.
+pub fn previous_log_path(log: &Path) -> PathBuf {
+    let mut name = log.as_os_str().to_owned();
+    name.push(".prev");
+    PathBuf::from(name)
+}
+
+/// Open `path`, readable by this user alone, as the log of a new launch. The previous
+/// launch's log is first moved to [`previous_log_path`], replacing an older one, so a host
+/// id keeps two generations of each log: nothing grows across launches, and the log of a
+/// launch that crashed survives the launch that replaces it a moment later.
+///
+/// A move that fails (the file held open elsewhere, a permission) must not stop a launch:
+/// the log is then opened for append, as before, and the error is answered beside it for
+/// the caller to log.
+pub fn open_launch_log(path: &Path) -> io::Result<(std::fs::File, Option<io::Error>)> {
+    let previous = previous_log_path(path);
+    let kept = match std::fs::rename(path, &previous) {
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&previous, std::fs::Permissions::from_mode(0o600));
+            }
+            None
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => Some(error),
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true);
+    if kept.is_none() {
+        options.write(true).truncate(true);
+    } else {
+        options.append(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    Ok((options.open(path)?, kept))
+}
+
 /// Create `dir` (and its parents) readable by this user alone.
 pub fn private_dir(dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;

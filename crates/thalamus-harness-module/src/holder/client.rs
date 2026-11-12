@@ -148,14 +148,13 @@ pub fn launch(
         }
     }
     let log = {
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+        let path = record::holder_log_path(&dir, &spec.host_id);
+        let (log, kept) = record::open_launch_log(&path)?;
+        if let Some(error) = kept {
+            tracing::warn!(target: "holder", path = %path.display(), %error,
+                "the previous launch's holder log couldn't be kept aside; appending to it");
         }
-        options.open(record::holder_log_path(&dir, &spec.host_id))?
+        log
     };
     // The holder stays in the module's process group (no setsid), and its stdio is its own:
     // the release channel, the announcement pipe and its log, never the module's stdout or

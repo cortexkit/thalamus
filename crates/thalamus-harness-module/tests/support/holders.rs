@@ -1385,6 +1385,9 @@ fn standin_http_host() {
         .unwrap();
     }
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    // What a host may print when it logs a request: its password, raw and in the form a
+    // client sends it. The holder's copy into the host log must mask both.
+    eprintln!("stand-in host password {password} authorization {expected}");
     {
         use std::io::Write;
         let mut out = std::io::stdout().lock();
@@ -2475,6 +2478,118 @@ fn a_hosts_end_is_kept_when_its_attachment_closes_in_the_same_instant() {
         "the holder's exit once its end was heard",
         || record::absence(&rig.record().unwrap()) == Absence::Gone,
     );
+}
+
+/// The host's stderr reaches its log only through the holder's copy, which masks the host's
+/// password both as it is and in the Basic form a client sends it in.
+#[test]
+fn a_hosts_password_never_reaches_its_log() {
+    let rig = Rig::new("holder-log-masked");
+    rig.launch(&rig.http_spec()).unwrap();
+    wait_for_host(&rig);
+    let host_log = record::host_log_path(&rig.dir(), HOST_ID);
+    wait_until(
+        Duration::from_secs(10),
+        "the host's line in its log",
+        || {
+            std::fs::read_to_string(&host_log)
+                .is_ok_and(|text| text.contains("stand-in host password"))
+        },
+    );
+    let text = std::fs::read_to_string(&host_log).unwrap();
+    let line = text
+        .lines()
+        .find(|line| line.contains("stand-in host password"))
+        .unwrap();
+    assert_eq!(
+        line,
+        "stand-in host password [redacted] authorization [redacted]"
+    );
+}
+
+/// Launch, under the case's host id, a host that writes `out-<n>` on its stdout and
+/// `err-<n>` on its stderr and exits; then hear its end, so its holder exits and the host
+/// id can launch again.
+fn launch_writer_and_end(rig: &Rig, n: u32) {
+    let spec = LaunchSpec {
+        program: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            format!("printf 'out-{n}\\n'; printf 'err-{n}\\n' >&2"),
+        ],
+        ..rig.spec(600)
+    };
+    rig.launch(&spec).unwrap();
+    wait_until(Duration::from_secs(10), "the host's end recorded", || {
+        rig.record()
+            .is_some_and(|record| record.exit_reason == Some(ExitReason::HostExited))
+    });
+    let credentials = rig.credentials();
+    runtime().block_on(async {
+        let attached = client::hello(&credentials, "instance", 1).await.unwrap();
+        assert!(attached.exit.is_some());
+    });
+    wait_until(stop_bound(), "the holder's exit", || {
+        record::absence(&rig.record().unwrap()) == Absence::Gone
+    });
+}
+
+/// Each launch keeps the previous launch's logs as `.prev` and starts its own fresh: the
+/// host's output and the holder's log hold one launch each, and a third launch drops the
+/// first's, so nothing grows across launches and a crashed launch's log survives the next.
+#[test]
+fn a_launch_keeps_one_previous_generation_of_each_log() {
+    let rig = Rig::new("holder-log-rotation");
+    let host_log = record::host_log_path(&rig.dir(), HOST_ID);
+    let holder_log = record::holder_log_path(&rig.dir(), HOST_ID);
+    let previous = record::previous_log_path;
+    let read = |path: &std::path::Path| std::fs::read_to_string(path).unwrap_or_default();
+    record::private_dir(&rig.dir()).unwrap();
+    std::fs::write(&holder_log, "before the first launch\n").unwrap();
+
+    launch_writer_and_end(&rig, 1);
+    let first = read(&host_log);
+    assert!(
+        first.contains("out-1") && first.contains("err-1"),
+        "{first}"
+    );
+    assert_eq!(read(&previous(&holder_log)), "before the first launch\n");
+    assert!(!read(&holder_log).contains("before the first launch"));
+
+    launch_writer_and_end(&rig, 2);
+    let second = read(&host_log);
+    assert!(
+        second.contains("out-2") && !second.contains("out-1"),
+        "{second}"
+    );
+    assert!(read(&previous(&host_log)).contains("out-1"));
+
+    launch_writer_and_end(&rig, 3);
+    assert!(read(&host_log).contains("out-3"));
+    let kept = read(&previous(&host_log));
+    assert!(kept.contains("out-2") && !kept.contains("out-1"), "{kept}");
+    #[cfg(unix)]
+    for path in [previous(&host_log), previous(&holder_log)] {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{}", path.display());
+    }
+}
+
+/// A previous log that can't be kept aside (here `.prev` is a directory with something in
+/// it, so the move fails) never stops a launch: the log is appended to, as before.
+#[test]
+fn a_log_that_cant_be_kept_aside_is_appended_to() {
+    let rig = Rig::new("holder-log-rotation-fails");
+    let host_log = record::host_log_path(&rig.dir(), HOST_ID);
+    record::private_dir(&rig.dir()).unwrap();
+    let blocked = record::previous_log_path(&host_log);
+    std::fs::create_dir_all(blocked.join("inside")).unwrap();
+    launch_writer_and_end(&rig, 1);
+    launch_writer_and_end(&rig, 2);
+    let text = std::fs::read_to_string(&host_log).unwrap();
+    assert!(text.contains("out-1") && text.contains("out-2"), "{text}");
+    assert!(blocked.join("inside").is_dir());
 }
 
 /// The holder's op record counts, as `describe` reports them: all, and the keyed ones.
