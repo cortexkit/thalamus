@@ -220,7 +220,9 @@ async fn a_send_relaunching_without_a_handle_publishes_the_appearing_native_id()
     let reference = owner().session_ref().unwrap();
     f.observe(&reference).await;
     let mut session = f.runner.session(&reference).unwrap().unwrap();
-    // A failed plan relaunch leaves the session parked without a host handle.
+    // The state a session is left in when its host was stopped to apply a changed plan
+    // and could not be started again: parked, with no host handle. The next send starts
+    // the host, and the handle it gets is what the declaration must then name.
     session.host = None;
     session.parked = true;
     f.host.forget();
