@@ -111,8 +111,9 @@ pub(crate) async fn admit(
 
 /// A provider that can't be reached, doesn't answer `transform.declare` in time, or
 /// answers something that isn't a declaration: the step item, a required plan item, could
-/// not be fetched. Refused with the code a tool item's missed catalog gets, which a caller
-/// retries; a provider that is restarting answers a moment later.
+/// not be fetched. Refused `fetch_unavailable`, the code for any plan item whose provider
+/// didn't answer at admission (a tool provider's catalog, say), which a caller retries: a
+/// provider that is restarting answers a moment later.
 fn unavailable(provider: &str) -> Refusal {
     Refusal::new(
         errors::FETCH_UNAVAILABLE,

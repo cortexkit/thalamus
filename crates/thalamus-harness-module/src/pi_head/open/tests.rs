@@ -7018,12 +7018,14 @@ async fn turn_ends_that_wrote_nothing_do_not_read_the_transcript_or_owe_compacti
         .await;
     assert!(step.get("refused").is_none(), "{step}");
     // The step's own read of the journal starts a notice pass in the background, beside
-    // the step. It usually comes before the step's Setup is answered and sends nothing,
-    // and the pass asked for here sends the one notice. When it comes after, it sends the
-    // entries with the counts of the request before this step's (none, here), and the
-    // pass asked for here then sends this request's counts alone: two notices. Both are
-    // right, so the pass in the background is waited for, and what follows is counted
-    // from whatever the session had sent by then.
+    // the step. The step is this session's first, so it calls the compaction provider's
+    // Setup, and no notice goes out before Setup is answered. The pass in the background
+    // usually comes before that and sends nothing, and the pass asked for here sends the
+    // one notice. When it comes after, it sends the entries with the counts of the
+    // request before this step's (none, here), and the pass asked for here then sends
+    // this request's counts alone: two notices. Both are right, so the pass in the
+    // background is waited for, and what follows is counted from whatever the session
+    // had sent by then.
     wait_for_notices(runner, &reference).await;
     runner.compaction_notify(&reference).await.unwrap();
     let sent = mc.calls_to("compaction.notice");
