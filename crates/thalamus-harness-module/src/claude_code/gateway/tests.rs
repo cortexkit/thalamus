@@ -153,6 +153,8 @@ fn chosen(account_id: &str, credential_id: &str) -> Admission {
     Admission::Chosen(crate::routing::Choice {
         account_id: account_id.to_owned(),
         credential_id: credential_id.to_owned(),
+        method: None,
+        provider: None,
     })
 }
 
@@ -1139,6 +1141,8 @@ async fn routing_holds_then_the_gateway_asks_again_and_sends_with_the_account_ad
             account: Some(crate::routing::Choice {
                 account_id: "acct-1".to_owned(),
                 credential_id: ONE.to_owned(),
+                method: None,
+                provider: None,
             }),
         },
         chosen("acct-2", TWO),
@@ -1294,6 +1298,8 @@ async fn a_spent_subscription_window_is_reported_to_routing() {
             account: crate::routing::Choice {
                 account_id: "acct-1".into(),
                 credential_id: ONE.into(),
+                method: None,
+                provider: None,
             },
             limit_window: Some("five_hour"),
             resets_at: Some((1_900_000_000_000, crate::routing::ResetSource::Header)),
@@ -2101,3 +2107,6 @@ async fn a_chosen_vault_record_without_a_plan_tier_writes_null_basis() {
 
 #[path = "upstream_tests.rs"]
 mod upstream_tests;
+
+#[path = "vault_upstream_tests.rs"]
+mod vault_upstream_tests;

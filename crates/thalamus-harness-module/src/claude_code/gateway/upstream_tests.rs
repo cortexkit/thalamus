@@ -246,7 +246,9 @@ mod gateways {
                     refused.2.account,
                     crate::routing::Choice {
                         account_id: "acct-1".into(),
-                        credential_id: ONE.into()
+                        credential_id: ONE.into(),
+                        method: None,
+                        provider: None,
                     }
                 );
                 assert_eq!(
@@ -296,6 +298,7 @@ mod gateways {
             credential_id: ONE.into(),
             account_id: "acct-1".into(),
             plan_tier: None,
+            routing: None,
         };
         let headers = HeaderMap::from_iter([(
             "retry-after".parse().unwrap(),
@@ -320,6 +323,7 @@ mod gateways {
             credential_id: ONE.into(),
             account_id: "acct-1".into(),
             plan_tier: None,
+            routing: None,
         };
         let lease = vault.lease(&account, false).await.unwrap();
         let gateway = Upstream::Gateway(metadata(
@@ -487,6 +491,11 @@ mod gateways {
             .unwrap_err()
             .contains("gateway_hosts_mismatch"));
         good.hosts = vec!["company.example".into(), "other.example".into()];
+        assert!(
+            good.validate().is_ok(),
+            "the endpoint host is in the credential's allowlist"
+        );
+        good.hosts.clear();
         assert!(good
             .validate()
             .unwrap_err()

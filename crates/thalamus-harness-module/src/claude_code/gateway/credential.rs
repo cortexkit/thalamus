@@ -1,8 +1,8 @@
 //! The account a request is sent with, and the token read for it.
 //!
-//! Claude Code holds only a placeholder key. Production reads only Claude subscriptions
-//! from the vault; the upstream source is the typed integration point for future company
-//! gateway records. Direct Anthropic API keys never qualify for this host.
+//! Claude Code holds only a placeholder key. The vault supplies subscriptions and,
+//! only when routing chose one, company gateway credentials. Direct Anthropic API keys
+//! never qualify for this host.
 //!
 //! Routing picks the account, as it does for the other hosts' auth plugins: the gateway
 //! asks the module (`account_for`) for the run the request belongs to, and reports back
@@ -58,6 +58,8 @@ pub(super) struct Account {
     pub account_id: String,
     /// The subscription plan stated by the vault for this exact credential record.
     pub plan_tier: Option<String>,
+    /// The exact routing answer; never set for an own subscription choice.
+    pub routing: Option<Choice>,
 }
 
 /// An access token. Never printed; its bytes are overwritten when it is dropped.
@@ -93,9 +95,8 @@ pub(super) struct Lease {
     expires_at_ms: Option<i64>,
 }
 
-/// Supplies endpoint and authentication metadata for the credential routing chose.
-/// The production source accepts subscriptions only until the vault publishes gateway
-/// records; the secret still comes from the same scoped credential read.
+/// Supplies subscription endpoint metadata. Company gateway metadata always comes
+/// from the same scoped vault read as its secret, never from this override.
 pub trait UpstreamSource: Send + Sync {
     fn for_credential(&self, credential_id: &str) -> Result<Upstream, String>;
 }
@@ -199,9 +200,53 @@ impl Vault {
         Ok(accounts)
     }
 
+    /// Verify the explicitly selected gateway in the module's scoped inventory.
+    /// This inventory is never used by the subscription-only own-account chooser.
+    async fn gateway_account(&self, choice: &Choice) -> Result<Account, Refusal> {
+        let listing = tokio::time::timeout(VAULT_BUDGET, self.resolver.list_scoped())
+            .await
+            .map_err(|_| Refusal::vault_unavailable("gateway_vault_unavailable"))?
+            .map_err(|_| Refusal::credential("gateway_listing_decode_refused"))?;
+        let row = listing
+            .credentials
+            .into_iter()
+            .find(|row| row.id == choice.credential_id)
+            .ok_or_else(|| Refusal::credential("gateway_credential_unavailable"))?;
+        let provider = choice
+            .provider
+            .as_deref()
+            .filter(|provider| !provider.is_empty())
+            .ok_or_else(|| Refusal::credential("gateway_provider_missing"))?;
+        let account_id = row
+            .account_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .unwrap_or(&row.id);
+        if row.auth_method.as_deref() != Some(crate::routing::GATEWAY_METHOD)
+            || !row.categories.iter().any(|c| c == "llm-gateway")
+            || row.state != "active"
+            || !row.operations.iter().any(|op| op == "read")
+            || !row.provider_ids.iter().any(|id| id == provider)
+            || !row.serves.iter().any(|id| id == "anthropic")
+            || account_id != choice.account_id
+        {
+            return Err(Refusal::credential("gateway_credential_ineligible"));
+        }
+        Ok(Account {
+            credential_id: row.id,
+            account_id: choice.account_id.clone(),
+            plan_tier: row.plan_tier.filter(|tier| !tier.trim().is_empty()),
+            routing: Some(choice.clone()),
+        })
+    }
+
     /// The token for `account`, reused when it was read less than a minute ago and
     /// `fresh` isn't asked for.
     pub(super) async fn lease(&self, account: &Account, fresh: bool) -> Result<Lease, Refusal> {
+        let gateway = account
+            .routing
+            .as_ref()
+            .is_some_and(|choice| choice.method.as_deref() == Some(crate::routing::GATEWAY_METHOD));
         let now_ms = now_ms();
         if !fresh {
             if let Some((read, lease)) = self
@@ -225,11 +270,23 @@ impl Vault {
         )
         .await
         .map_err(|_| Refusal::vault_unavailable("reading the account's token timed out"))?
-        .map_err(|error| vault_refusal(&error, "reading the account's token"))?;
-        if read.account_id.as_deref() != Some(account.account_id.as_str()) {
-            return Err(Refusal::credential(
-                "the vault's token belongs to another account than the one chosen",
-            ));
+        .map_err(|error| {
+            if gateway {
+                Refusal::credential("gateway_credential_decode_refused")
+            } else {
+                vault_refusal(&error, "reading the account's token")
+            }
+        })?;
+        let read_account = read
+            .account_id
+            .as_deref()
+            .or_else(|| gateway.then_some(account.credential_id.as_str()));
+        if read_account != Some(account.account_id.as_str()) {
+            return Err(Refusal::credential(if gateway {
+                "gateway_account_mismatch"
+            } else {
+                "the vault's token belongs to another account than the one chosen"
+            }));
         }
         let record_version = read
             .record_version
@@ -237,18 +294,23 @@ impl Vault {
             .map_err(|_| Refusal::credential("the vault's token record has no usable version"))?;
         let token = read.expose();
         if token.is_empty() || !token.iter().all(u8::is_ascii_graphic) {
-            return Err(Refusal::credential(
-                "the vault's token can't be sent in a header",
-            ));
+            return Err(Refusal::credential(if gateway {
+                "gateway_auth_secret_invalid"
+            } else {
+                "the vault's token can't be sent in a header"
+            }));
         }
         let lease = Lease {
             account: account.clone(),
             record_version,
             token: Token(token.into()),
-            upstream: self
-                .upstreams
-                .for_credential(&account.credential_id)
-                .map_err(|why| Refusal::credential(&why))?,
+            upstream: if gateway {
+                super::vault_upstream::from_read(&read).map_err(|why| Refusal::credential(&why))?
+            } else {
+                self.upstreams
+                    .for_credential(&account.credential_id)
+                    .map_err(|why| Refusal::credential(&why))?
+            },
             expires_at_ms: read.expires_at_ms,
         };
         self.leases
@@ -293,6 +355,7 @@ fn subscription(row: ListedCredential) -> Option<Account> {
         credential_id: row.id,
         account_id,
         plan_tier: row.plan_tier.filter(|tier| !tier.trim().is_empty()),
+        routing: None,
     })
 }
 
@@ -357,8 +420,15 @@ pub(super) async fn choose(
             .await;
         match admission {
             Admission::Chosen(choice) => {
+                if choice.method.as_deref() == Some(crate::routing::GATEWAY_METHOD) {
+                    let account = vault.gateway_account(&choice).await?;
+                    return Ok(Chosen {
+                        lease: vault.lease(&account, false).await?,
+                        by: ChosenBy::Routing,
+                    });
+                }
                 let roster = vault.roster().await?;
-                let account = roster
+                let mut account = roster
                     .iter()
                     .find(|account| {
                         account.account_id == choice.account_id
@@ -368,9 +438,10 @@ pub(super) async fn choose(
                         Refusal::credential(
                             "routing chose an account that isn't a Claude subscription the module can read",
                         )
-                    })?;
+                    })?.clone();
+                account.routing = Some(choice);
                 return Ok(Chosen {
-                    lease: vault.lease(account, false).await?,
+                    lease: vault.lease(&account, false).await?,
                     by: ChosenBy::Routing,
                 });
             }
@@ -529,10 +600,12 @@ pub(super) fn rate_limited(account: &Account, headers: &HeaderMap, now: SystemTi
         ),
     };
     RateLimited {
-        account: Choice {
+        account: account.routing.clone().unwrap_or_else(|| Choice {
             account_id: account.account_id.clone(),
             credential_id: account.credential_id.clone(),
-        },
+            method: None,
+            provider: None,
+        }),
         limit_window,
         resets_at,
         headers: kept,

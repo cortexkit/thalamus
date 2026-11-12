@@ -92,7 +92,7 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
         }))
         .role_declarations(routing_declarations(
             ROUTED_HARNESSES,
-            OPENCODE2_PAIRS,
+            RUNNER_PAIRS,
             Some(OPENCODE2_PROVIDERS),
             HARNESS_LIMITS,
         ))
@@ -129,6 +129,18 @@ const OPENCODE2_PAIRS: &[(&str, &str)] = &[
     ("google.code_assist", "antigravity"),
 ];
 
+// A harness entry can only narrow the runner-wide pairs, so Claude Code's gateway
+// pair must also appear here. Routing matches a gateway's provider limit by what it
+// serves; its own provider id is never listed in the provider limits below.
+const GATEWAY_PAIR: (&str, &str) = ("anthropic.messages", crate::routing::GATEWAY_METHOD);
+const RUNNER_PAIRS: &[(&str, &str)] = &[
+    OPENCODE2_PAIRS[0],
+    OPENCODE2_PAIRS[1],
+    OPENCODE2_PAIRS[2],
+    OPENCODE2_PAIRS[3],
+    GATEWAY_PAIR,
+];
+
 /// The providers the shared OpenCode 2 server signs in, by the model catalog's provider
 /// id (routing matches `standing_limits.explicit_providers` against it). The API-key
 /// pair alone would let routing pick any provider's key in the vault, including one the
@@ -146,11 +158,15 @@ const OPENCODE2_PROVIDERS: &[&str] = &[
     "ollama-cloud",
 ];
 
-/// The pair Pi heads and Claude Code sessions can drive, and its provider. A Pi head
-/// loads only anthropic-auth, which relays its account choices through the Pi extension;
-/// the Claude Code gateway asks routing for a Claude subscription itself.
-const ANTHROPIC_ONLY: HarnessLimit = HarnessLimit {
+/// Pi loads only anthropic-auth and relays its subscription choices through the extension.
+const PI_LIMIT: HarnessLimit = HarnessLimit {
     pairs: &[("anthropic.messages", "oauth")],
+    providers: &["anthropic"],
+};
+
+/// Claude Code's gateway can send with a subscription or the company key routing chose.
+const CLAUDE_CODE_LIMIT: HarnessLimit = HarnessLimit {
+    pairs: &[("anthropic.messages", "oauth"), GATEWAY_PAIR],
     providers: &["anthropic"],
 };
 
@@ -160,18 +176,23 @@ pub(crate) struct HarnessLimit {
     pub providers: &'static [&'static str],
 }
 
-/// Per-harness narrowing of the runner-wide pairs and providers (`harness_limits`), for
-/// the harnesses that can drive less than the shared OpenCode 2 server. Without it,
-/// routing could offer a Pi head or a Claude Code session an OpenAI or Google model
-/// that only the OpenCode 2 server's plugins can drive. OpenCode 2 is not listed, so it
-/// keeps the runner-wide values.
+/// Every harness has a limit: an unlisted harness would inherit the gateway pair,
+/// which only Claude Code can drive. OpenCode 2 retains its existing four pairs and
+/// providers, and Pi retains its subscription-only limit.
 const HARNESS_LIMITS: &[(&str, HarnessLimit)] = &[
-    (crate::pi_head::HARNESS, ANTHROPIC_ONLY),
-    (crate::claude_code::HARNESS, ANTHROPIC_ONLY),
+    (
+        crate::opencode2::HARNESS,
+        HarnessLimit {
+            pairs: OPENCODE2_PAIRS,
+            providers: OPENCODE2_PROVIDERS,
+        },
+    ),
+    (crate::pi_head::HARNESS, PI_LIMIT),
+    (crate::claude_code::HARNESS, CLAUDE_CODE_LIMIT),
 ];
 
 #[cfg(test)]
-pub(crate) const PI_PAIRS_FOR_TESTS: &[(&str, &str)] = ANTHROPIC_ONLY.pairs;
+pub(crate) const PI_PAIRS_FOR_TESTS: &[(&str, &str)] = PI_LIMIT.pairs;
 #[cfg(test)]
 pub(crate) const OPENCODE2_PAIRS_FOR_TESTS: &[(&str, &str)] = OPENCODE2_PAIRS;
 

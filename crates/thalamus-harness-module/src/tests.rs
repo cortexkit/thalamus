@@ -480,7 +480,7 @@ async fn runner_requests_are_routed_by_method_up_to_the_contract_frame_limit() {
 /// can drive, using values from that crate's `spellings` tables (the names every routing
 /// participant must use), and is published in the manifest. One runner entry lists the
 /// three harnesses that follow routing's account choice, OpenCode 2 first as the default,
-/// and narrows Pi and Claude Code to the one pair and provider they can drive.
+/// and narrows each harness to the pairs and providers it can drive.
 #[test]
 fn manifest_declares_this_runner_to_routing() {
     let manifest = serde_json::to_value(crate::wire::manifest(None)).unwrap();
@@ -507,18 +507,15 @@ fn manifest_declares_this_runner_to_routing() {
         .expect("harness limits within the runner-wide values");
     assert_eq!(
         limits.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["claude-code", "pi"]
+        ["claude-code", "opencode2", "pi"]
     );
-    for harness in ["claude-code", "pi"] {
-        assert_eq!(
-            serde_json::to_value(&limits[harness]).unwrap(),
-            serde_json::json!({
-                "pairs": [{"wire_api": "anthropic.messages", "auth_method": "oauth"}],
-                "explicit_providers": ["anthropic"],
-            }),
-            "{harness}"
-        );
-    }
+    assert_eq!(
+        serde_json::to_value(&limits["pi"]).unwrap(),
+        serde_json::json!({
+            "pairs": [{"wire_api": "anthropic.messages", "auth_method": "oauth"}],
+            "explicit_providers": ["anthropic"],
+        }),
+    );
     assert_eq!(
         runner.default_harness.as_deref(),
         Some(crate::opencode2::HARNESS)
@@ -541,6 +538,7 @@ fn manifest_declares_this_runner_to_routing() {
             ("openai.chatgpt_responses", "chatgpt"),
             ("openai.chat_completions", "apikey"),
             ("google.code_assist", "antigravity"),
+            ("anthropic.messages", "gateway"),
         ]
     );
     // Routing may use only the providers the server signs in, so the API-key pair never
@@ -564,6 +562,67 @@ fn manifest_declares_this_runner_to_routing() {
             .map(str::to_owned)
             .to_vec()
         )
+    );
+}
+
+#[test]
+fn routing_gateway_declaration_narrows_every_harness() {
+    assert_eq!(crate::routing::GATEWAY_METHOD, "gateway");
+    let manifest = serde_json::to_value(crate::wire::manifest(None)).unwrap();
+    let slot = &manifest["role_declarations"]["routing/v1"];
+    println!(
+        "ROUTING_SLOT_BEGIN\n{}\nROUTING_SLOT_END",
+        serde_json::to_string_pretty(slot).unwrap()
+    );
+    let runner = &slot["runner"];
+    let gateway = serde_json::json!({"wire_api":"anthropic.messages", "auth_method":"gateway"});
+    let old_pairs = serde_json::json!([
+        {"wire_api":"anthropic.messages", "auth_method":"oauth"},
+        {"wire_api":"openai.chatgpt_responses", "auth_method":"chatgpt"},
+        {"wire_api":"openai.chat_completions", "auth_method":"apikey"},
+        {"wire_api":"google.code_assist", "auth_method":"antigravity"},
+    ]);
+    let old_providers = serde_json::json!([
+        "anthropic",
+        "openai",
+        "google",
+        "deepseek",
+        "cerebras",
+        "openrouter",
+        "opencode-go",
+        "ollama-cloud"
+    ]);
+    assert!(runner["pairs"].as_array().unwrap().contains(&gateway));
+    let limits = runner["harness_limits"].as_object().unwrap();
+    for (name, limit) in limits {
+        assert_eq!(
+            limit["pairs"].as_array().unwrap().contains(&gateway),
+            name == "claude-code"
+        );
+        for pair in limit["pairs"].as_array().unwrap() {
+            assert!(
+                runner["pairs"].as_array().unwrap().contains(pair),
+                "{name}: {pair}"
+            );
+        }
+        for provider in limit["explicit_providers"].as_array().unwrap() {
+            assert!(runner["standing_limits"]["explicit_providers"]
+                .as_array()
+                .unwrap()
+                .contains(provider));
+        }
+    }
+    assert_eq!(
+        limits["opencode2"],
+        serde_json::json!({"pairs":old_pairs, "explicit_providers":old_providers})
+    );
+    assert_eq!(
+        limits["pi"],
+        serde_json::json!({"pairs":[{"wire_api":"anthropic.messages", "auth_method":"oauth"}], "explicit_providers":["anthropic"]})
+    );
+    assert_eq!(
+        limits["claude-code"],
+        serde_json::json!({"pairs":[{"wire_api":"anthropic.messages", "auth_method":"oauth"}, gateway], "explicit_providers":["anthropic"]})
     );
 }
 

@@ -616,6 +616,8 @@ impl Runner {
         let requested = crate::routing::Choice {
             account_id: account.account_id.clone(),
             credential_id: account.credential_id.clone(),
+            method: None,
+            provider: None,
         };
         let answer = relay
             .fork_account_for(crate::routing::ForkAccountRequest {

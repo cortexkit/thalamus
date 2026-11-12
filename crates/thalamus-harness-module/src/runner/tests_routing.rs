@@ -711,6 +711,8 @@ async fn a_gateway_limit_without_a_reset_builds_the_error_without_one() {
             account: crate::routing::Choice {
                 account_id: "a".into(),
                 credential_id: "c".into(),
+                method: None,
+                provider: None,
             },
             limit_window: None,
             resets_at: None,
@@ -786,6 +788,8 @@ async fn an_account_event_the_run_went_on_after_leaves_the_error_alone() {
                     account: crate::routing::Choice {
                         account_id: "a".into(),
                         credential_id: "c".into(),
+                        method: None,
+                        provider: None,
                     },
                     limit_window: None,
                     resets_at: Some((FAILED_AT, crate::routing::ResetSource::Header)),

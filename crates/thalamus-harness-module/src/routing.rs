@@ -172,6 +172,23 @@ impl CallFailure {
 pub struct Choice {
     pub account_id: String,
     pub credential_id: String,
+    /// Routing's `auth_method` spelling for how this credential signs in. Absent
+    /// means unknown, never a company gateway.
+    pub method: Option<String>,
+    /// The provider id in routing's answer: a gateway's own id, not what it serves.
+    pub provider: Option<String>,
+}
+
+/// The pinned routing contract's gateway auth-method table entry. A company
+/// gateway matches a harness's provider limit by what it serves, so its own provider
+/// id is never listed in that limit.
+pub(crate) const GATEWAY_METHOD: &str = cortexkit_role_routing::spellings::AUTH_METHODS[4];
+
+pub(crate) fn usable_provider_code(code: &str) -> bool {
+    (1..=64).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
 }
 
 /// Where a reset time came from, in routing's own words (`resets_at_source`). Routing
@@ -221,6 +238,8 @@ pub struct RateLimited {
 pub struct GatewayCredentialRefused {
     pub account: Choice,
     pub status: GatewayAuthRefusal,
+    /// The provider's structured code, never its free-form error message.
+    pub provider_code: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -376,16 +395,12 @@ struct Admitted {
     id: String,
     account: Choice,
     run: String,
-    /// The route the account was admitted for. An answer is reused only for this same
-    /// provider and model: another route's account may belong to another provider.
+    /// The provider asked about, not necessarily the provider id in the answer's
+    /// account. An answer is reused only for this same requested provider and model.
     provider: String,
     model: String,
     module: String,
     origin: Option<String>,
-    /// How the admitted credential signs in, as routing's answer names it
-    /// (`account.method`, routing's `auth_method` spelling); none when the answer named
-    /// no method, and then the credential's kind is unknown.
-    method: Option<String>,
 }
 
 #[derive(Default)]
@@ -999,6 +1014,8 @@ impl Relay {
                         let choice = Choice {
                             account_id: account_id.to_owned(),
                             credential_id: credential_id.to_owned(),
+                            method: account["method"].as_str().map(str::to_owned),
+                            provider: account["provider"].as_str().map(str::to_owned),
                         };
                         let admitted = Admitted {
                             id: id.clone(),
@@ -1008,7 +1025,6 @@ impl Relay {
                             model: model.into(),
                             module,
                             origin,
-                            method: account["method"].as_str().map(str::to_owned),
                         };
                         // Routing hears that the admission started now, as its account is
                         // handed on, not when the plugin reports the request served: that
@@ -1426,22 +1442,21 @@ impl Relay {
                 // refused needs signing in again, and blocking it would take a working
                 // account from every runner.
                 if !admission
+                    .account
                     .method
                     .as_deref()
                     .is_some_and(|method| REFUSABLE_METHODS.contains(&method))
                 {
-                    tracing::warn!(target: "routing", method = ?admission.method, "dropped a credential_refused report for an account that is not an API key");
+                    tracing::warn!(target: "routing", method = ?admission.account.method, "dropped a credential_refused report for an account that is not an API key");
                     return;
                 }
                 // The code is the provider's structured one, which routing records and
                 // shows. A report without one could be a plugin's reading of an error
                 // message, and parking a key on that is the guess routing refuses.
-                let Some(code) = report["provider_code"].as_str().filter(|code| {
-                    (1..=64).contains(&code.len())
-                        && code.bytes().all(|b| {
-                            b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b)
-                        })
-                }) else {
+                let Some(code) = report["provider_code"]
+                    .as_str()
+                    .filter(|code| usable_provider_code(code))
+                else {
                     tracing::warn!(target: "routing", provider = %admission.provider, "dropped a credential_refused report naming no usable provider code");
                     return;
                 };
@@ -1550,7 +1565,9 @@ impl Relay {
         else {
             return;
         };
-        if admission.account != refusal.account || admission.method.as_deref() != Some("gateway") {
+        if admission.account != refusal.account
+            || admission.account.method.as_deref() != Some(GATEWAY_METHOD)
+        {
             return;
         }
         let admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
@@ -1566,7 +1583,11 @@ impl Relay {
             &admission,
             &sequence.to_string(),
             "credential_refused",
-            json!({}),
+            refusal
+                .provider_code
+                .as_deref()
+                .filter(|code| usable_provider_code(code))
+                .map_or_else(|| json!({}), |code| json!({"provider_code":code})),
         );
     }
 
@@ -1612,7 +1633,7 @@ impl Relay {
                 tracing::info!(target: "routing", session_ref = session, run_id = run, provider = %last.provider, "a rate limit routing never heard of as account_limit_exhausted backs the account off instead");
                 ending = Some(("transient_backoff", json!({"retry_at_ms": retry_at_ms})));
             } else if end.credential_refused() {
-                match last.method.as_deref() {
+                match last.account.method.as_deref() {
                     Some(method) if REFUSABLE_METHODS.contains(&method) => {
                         ending = Some(("credential_refused", json!({})));
                     }
@@ -1982,6 +2003,8 @@ impl Relay {
                             account: Choice {
                                 account_id: account_id.to_owned(),
                                 credential_id: credential_id.to_owned(),
+                                method: account["method"].as_str().map(str::to_owned),
+                                provider: account["provider"].as_str().map(str::to_owned),
                             },
                             service_tier: answer["service_tier_chosen"].as_str().map(str::to_owned),
                         })
@@ -2014,13 +2037,14 @@ impl Relay {
             account: Choice {
                 account_id: String::new(),
                 credential_id: String::new(),
+                method: None,
+                provider: None,
             },
             run: run_id.to_owned(),
             provider: String::new(),
             model: String::new(),
             module: module.to_owned(),
             origin: None,
-            method: None,
         };
         self.store_starts();
         self.observe(&admitted, "end", "run_finished", json!({"run_id": run_id}));

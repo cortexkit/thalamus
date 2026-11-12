@@ -58,7 +58,8 @@ pub(super) fn answered(
         names::REQUEST_KIND: names::PRIMARY,
         names::CREDENTIAL_ID: chosen.lease.account.credential_id,
         names::ACCOUNT_ID: chosen.lease.account.account_id,
-        names::PROVIDER: PROVIDER,
+        names::PROVIDER: chosen.lease.account.routing.as_ref()
+            .and_then(|choice| choice.provider.as_deref()).unwrap_or(PROVIDER),
         names::MODEL: model,
         names::STATUS: status,
         names::ATTEMPT: 1,
@@ -71,7 +72,6 @@ pub(super) fn answered(
     if chosen.lease.account.plan_tier.is_some() {
         report[names::CHARGE_BASIS] = "subscription_included".into();
     } else if chosen.lease.upstream.gateway() {
-        // Pricing uses the catalog provider/model, not the company's gateway id.
         // The chosen credential_id becomes the payer row's auth_selection.
         report[names::CHARGE_BASIS] = "metered_api".into();
     }

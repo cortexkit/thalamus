@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""Refuse multiple versions of any subc package in Cargo.lock, without compiling.
+"""Refuse multiple subc package versions in the root Cargo.lock, without compiling.
 
 Wire types must have one identity across the workspace. In particular subc-os
 caches a launch nonce read from a pipe that can be consumed only once per process.
 Two versions would have separate caches and the second reader would fail.
+
+The standalone probe locks can join this check once their published test kits
+accept protocol 0.36 and client 0.38. Their `cargo tree --locked --depth 0` and
+`cargo nextest list --locked` checks remain required; checking this root lock
+does not certify those independent workspaces.
 """
 
 import sys
@@ -21,19 +26,19 @@ def versions(lock: dict) -> dict[str, set[str]]:
     return found
 
 
-def check(lock: dict) -> int:
+def check(lock: dict, label: str = "Cargo.lock") -> int:
     found = versions(lock)
     if not found:
-        print("no subc packages found; cannot verify a shared protocol line", file=sys.stderr)
+        print(f"{label}: no subc packages found; cannot verify a shared protocol line", file=sys.stderr)
         return 2
     duplicate = False
     for name, releases in sorted(found.items()):
         if len(releases) > 1:
-            print(f"refused: {name} has multiple versions: {', '.join(sorted(releases))}")
+            print(f"{label}: refused: {name} has multiple versions: {', '.join(sorted(releases))}")
             duplicate = True
     if duplicate:
         return 1
-    print(f"all {len(found)} subc packages have exactly one version")
+    print(f"{label}: all {len(found)} subc packages have exactly one version")
     return 0
 
 
