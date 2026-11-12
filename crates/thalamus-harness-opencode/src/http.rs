@@ -44,6 +44,12 @@ pub mod holder_headers {
     pub const GENERATION: &str = "x-thalamus-generation";
     pub const OP: &str = "x-thalamus-op";
     pub const CONFLICT: &str = "x-thalamus-conflict";
+    /// `1` on a mutation whose op id is never sent again, so the holder drops its record
+    /// once it is done.
+    pub const ONCE: &str = "x-thalamus-op-once";
+    /// What the mutation is about in the server's own terms (an input's message id), so
+    /// its outcome can be read from the server later.
+    pub const SUBJECT: &str = "x-thalamus-op-subject";
 }
 
 /// HTTP mutations with their own completion budgets. A session import restores an entire
@@ -127,10 +133,28 @@ fn conflict_of(method: &str, path: &str) -> Option<String> {
         .then(|| format!("session:{session}:input"))
 }
 
-fn op_id() -> String {
+/// The subject an input names: the message id the module chose for it, which the input's
+/// body carries as `id`. Only an id the holder takes as a subject (1 to 256 visible ASCII
+/// characters) is named; any other leaves the input without one.
+fn subject_of(method: &str, path: &str, body: Option<&Value>) -> Option<String> {
+    conflict_of(method, path)?;
+    let id = body?.get("id")?.as_str()?;
+    (!id.is_empty() && id.len() <= 256 && id.bytes().all(|byte| (0x21..=0x7e).contains(&byte)))
+        .then(|| id.to_owned())
+}
+
+/// The op id of a mutation, and whether it is sent only this once. A durable operation
+/// sent under its stored key may be sent again by this instance or a later one, so its
+/// record must outlive it; every other mutation takes a fresh random id and is never sent
+/// again.
+fn op_id() -> (String, bool) {
     if let Ok(key) = KEYED_OPERATION.try_with(Clone::clone) {
-        return key;
+        return (key, false);
     }
+    (random_op_id(), true)
+}
+
+fn random_op_id() -> String {
     use rand::RngCore;
     let mut bytes = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
@@ -173,12 +197,13 @@ impl Http {
         path: &str,
         body: Option<Value>,
     ) -> Result<Response<Incoming>, ClientError> {
+        let subject = subject_of(method, path, body.as_ref());
         let bytes = body
             .map(|body| serde_json::to_vec(&body))
             .transpose()
             .map_err(|_| ClientError::InvalidResponse)?
             .unwrap_or_default();
-        self.request_bytes(method, path, bytes).await
+        self.request_bytes(method, path, bytes, subject).await
     }
 
     async fn request_bytes(
@@ -186,6 +211,7 @@ impl Http {
         method: &str,
         path: &str,
         bytes: Vec<u8>,
+        subject: Option<String>,
     ) -> Result<Response<Incoming>, ClientError> {
         let mut request = Request::builder()
             .method(method)
@@ -197,9 +223,16 @@ impl Http {
                 request = request.header(holder_headers::GENERATION, generation);
             }
             if method != "GET" && method != "HEAD" {
-                request = request.header(holder_headers::OP, op_id());
+                let (op, once) = op_id();
+                request = request.header(holder_headers::OP, op);
+                if once {
+                    request = request.header(holder_headers::ONCE, "1");
+                }
                 if let Some(conflict) = conflict_of(method, path) {
                     request = request.header(holder_headers::CONFLICT, conflict);
+                }
+                if let Some(subject) = subject {
+                    request = request.header(holder_headers::SUBJECT, subject);
                 }
             }
         }
@@ -288,12 +321,14 @@ impl Http {
         budget: Duration,
         cap: usize,
     ) -> Result<Option<Value>, ClientError> {
+        let subject = subject_of(method, path, body.as_ref());
         let bytes = body
             .map(|body| serde_json::to_vec(&body))
             .transpose()
             .map_err(|_| ClientError::InvalidResponse)?
             .unwrap_or_default();
-        self.json_bytes(method, path, bytes, budget, cap).await
+        self.json_sent(method, path, bytes, budget, cap, subject)
+            .await
     }
 
     /// Send already-encoded JSON without changing its object key order, with the same
@@ -307,8 +342,21 @@ impl Http {
         budget: Duration,
         cap: usize,
     ) -> Result<Option<Value>, ClientError> {
+        self.json_sent(method, path, bytes, budget, cap, None).await
+    }
+
+    /// [`Self::json_bytes`] naming `subject` for the holder ([`subject_of`]).
+    async fn json_sent(
+        &self,
+        method: &str,
+        path: &str,
+        bytes: Vec<u8>,
+        budget: Duration,
+        cap: usize,
+        subject: Option<String>,
+    ) -> Result<Option<Value>, ClientError> {
         tokio::time::timeout(budget, async {
-            let response = self.request_bytes(method, path, bytes).await?;
+            let response = self.request_bytes(method, path, bytes, subject).await?;
             if response.status() == 404 {
                 return Ok(None);
             }
@@ -448,5 +496,103 @@ mod keyed_interrupt_tests {
         let keys = server.await.unwrap();
         assert_eq!(&keys[..2], &["durable-stop", "durable-stop"]);
         assert_ne!(keys[2], "durable-stop");
+    }
+
+    /// Accept `count` requests, answer each `{"data":{}}`, and hand back each request's
+    /// lowercased head.
+    async fn heads_of(
+        listener: tokio::net::TcpListener,
+        count: usize,
+        body: &'static [u8],
+    ) -> Vec<String> {
+        let mut heads = Vec::new();
+        for _ in 0..count {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let header_end = loop {
+                let mut chunk = [0; 512];
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0);
+                bytes.extend_from_slice(&chunk[..read]);
+                if let Some(at) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                    break at + 4;
+                }
+            };
+            let head = String::from_utf8(bytes[..header_end].to_vec())
+                .unwrap()
+                .to_lowercase();
+            let length: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .map_or(0, |length| length.parse().unwrap());
+            if bytes.len() < header_end + length {
+                let mut remaining = vec![0; header_end + length - bytes.len()];
+                socket.read_exact(&mut remaining).await.unwrap();
+            }
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
+            heads.push(head);
+        }
+        heads
+    }
+
+    fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+        head.lines()
+            .find_map(|line| line.strip_prefix(&format!("{name}: ")))
+    }
+
+    /// A mutation under a fresh op id is marked `once`, so its holder drops its record when
+    /// it is done; one under a stored key is not, since that key may be sent again. An
+    /// input names the message id the module chose as its subject; other mutations name
+    /// none.
+    #[tokio::test]
+    async fn fresh_mutations_are_marked_once_and_inputs_name_their_message() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(heads_of(listener, 4, br#"{"data":{},"interrupted":true}"#));
+        let client = crate::v2::Client::through_holder(HolderEndpoint {
+            base_url: format!("http://{address}"),
+            token: "fixture".into(),
+            generation: Some(1),
+        })
+        .unwrap();
+        client
+            .prompt(
+                "ses_1",
+                serde_json::json!({"id": "msg_chosen", "text": "hi"}),
+            )
+            .await
+            .unwrap();
+        client.compact("ses_1", "msg_compaction").await.unwrap();
+        client
+            .interrupt_keyed("ses_1", "durable-stop")
+            .await
+            .unwrap();
+        client.interrupt("ses_1").await.unwrap();
+        let heads = server.await.unwrap();
+        let marks = heads
+            .iter()
+            .map(|head| {
+                (
+                    header(head, holder_headers::ONCE),
+                    header(head, holder_headers::SUBJECT),
+                    header(head, holder_headers::CONFLICT),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            marks,
+            [
+                (Some("1"), Some("msg_chosen"), Some("session:ses_1:input")),
+                (
+                    Some("1"),
+                    Some("msg_compaction"),
+                    Some("session:ses_1:input")
+                ),
+                (None, None, None),
+                (Some("1"), None, None),
+            ]
+        );
     }
 }

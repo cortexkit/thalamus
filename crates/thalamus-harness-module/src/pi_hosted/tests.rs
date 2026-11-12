@@ -1,6 +1,6 @@
 use super::supervise::{
-    anthropic_auth_package, commit_of, failures_after, launch_for, reconcile, restart_delay,
-    start_with, Change, Settings, ATTACH_WITHIN, MAX_RESTART_DELAY, STABLE_RUN,
+    anthropic_auth_package, commit_of, failures_after, launch_for, line_mutation, reconcile,
+    restart_delay, start_with, Change, Settings, ATTACH_WITHIN, MAX_RESTART_DELAY, STABLE_RUN,
 };
 use super::*;
 use crate::config::HostedHeadsConfig;
@@ -1556,3 +1556,21 @@ while :; do /bin/sleep 1; done
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod real;
 mod reply_order;
+
+/// Every command line to a held Pi is sent once: the holder may drop its record when it is
+/// written. A line without a command id of its own takes an id no other pipe takes, even a
+/// later pipe at the same generation (made after a lost link), whose count starts again.
+#[test]
+fn held_command_lines_are_sent_once_under_ids_no_other_pipe_takes() {
+    let command = line_mutation(3, 0, 1, r#"{"id":"thalamus-g3-p0-7","type":"prompt"}"#).unwrap();
+    assert_eq!(
+        (command.op_id.as_str(), command.once, command.subject),
+        ("thalamus-g3-p0-7", true, None)
+    );
+    assert_eq!(command.conflict.as_deref(), Some("stdin"));
+    let first = line_mutation(3, 0, 1, r#"{"type":"extension_ui_response"}"#).unwrap();
+    let later = line_mutation(3, 1, 1, r#"{"type":"extension_ui_response"}"#).unwrap();
+    assert!(first.once && later.once);
+    assert_ne!(first.op_id, later.op_id);
+    assert!(line_mutation(3, 0, 2, "not json").is_none());
+}

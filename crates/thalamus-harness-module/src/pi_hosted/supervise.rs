@@ -874,26 +874,8 @@ fn held_rpc(
         let mut written = 0u64;
         while let Ok(Some(line)) = lines.next_line().await {
             written += 1;
-            let Ok(body) = serde_json::from_str::<Value>(&line) else {
+            let Some(mutation) = line_mutation(generation, pipe, written, &line) else {
                 continue;
-            };
-            let op_id = body["id"]
-                .as_str()
-                .filter(|id| id.starts_with("thalamus-"))
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("g{generation}-line-{written}"));
-            let mutation = Mutation {
-                op_id,
-                fingerprint: crate::pi_head::launch_hash(&line),
-                // A line only partly written corrupts the next one. The holder records such
-                // a write as `unknown`, and refuses every later line naming this conflict
-                // key, so nothing more is written after it.
-                conflict: Some("stdin".into()),
-                method: "LINE".into(),
-                path: String::new(),
-                body: Some(body),
-                once: false,
-                subject: None,
             };
             match attached
                 .mutate(mutation, super::rpc::COMMAND_DEADLINE)
@@ -912,6 +894,39 @@ fn held_rpc(
         }
     });
     rpc
+}
+
+/// The holder mutation that writes `line`, the `written`th line of pipe `pipe` made at
+/// `generation`, to the held Pi's stdin; `None` for a line that isn't JSON. Its op id is
+/// the command's own id, which the RPC client numbers per pipe, or else the pipe's own
+/// count of lines: either way no other line, from this pipe, a later pipe at the same
+/// generation or a later generation, takes it. So it is sent only this once, and the
+/// holder drops its record once the line is written.
+pub(super) fn line_mutation(
+    generation: u64,
+    pipe: u64,
+    written: u64,
+    line: &str,
+) -> Option<Mutation> {
+    let body = serde_json::from_str::<Value>(line).ok()?;
+    let op_id = body["id"]
+        .as_str()
+        .filter(|id| id.starts_with("thalamus-"))
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("g{generation}-p{pipe}-line-{written}"));
+    Some(Mutation {
+        op_id,
+        fingerprint: crate::pi_head::launch_hash(line),
+        // A line only partly written corrupts the next one. The holder records such a
+        // write as `unknown`, and refuses every later line naming this conflict key, so
+        // nothing more is written after it.
+        conflict: Some("stdin".into()),
+        method: "LINE".into(),
+        path: String::new(),
+        body: Some(body),
+        once: true,
+        subject: None,
+    })
 }
 
 /// How the extension's requests that reach the module through head `hash`'s holder are
