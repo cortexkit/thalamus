@@ -1,7 +1,20 @@
 //! Placement checks read records, never a holder secret or the store. Start-time preflight
 //! still authenticates each holder; staging must not attach, displace or change one.
+//!
+//! Each held record not proven Gone is judged as the candidate's start would judge it
+//! ([`Compat::problems`], [`Compat::verdict`]):
+//! - a protocol the candidate doesn't serve, or no protocols recorded, needs a terminal
+//!   placement, which ends every holder before the candidate starts;
+//! - a host the candidate would replace (its plugin digest or digest algorithm differs),
+//!   or doesn't configure, needs a terminal placement too;
+//! - a host the candidate would adopt, flagged or not, allows a restart;
+//! - a host whose plugin digest the candidate can't compute, or records that can't be
+//!   read, refuse the card: nothing could be measured to place it on.
 
-use crate::holder::{compat::Compat, record};
+use crate::holder::{
+    compat::{Compat, Verdict},
+    record,
+};
 use serde::Serialize;
 use std::path::Path;
 
@@ -16,25 +29,34 @@ pub enum Placement {
 #[derive(Debug, Serialize)]
 pub struct Decision {
     pub placement: Placement,
+    /// Protocols the candidate doesn't serve: each needs a terminal placement.
     pub protocols: Vec<String>,
+    /// Hosts the candidate would replace or doesn't configure: each needs a terminal
+    /// placement.
     pub digests: Vec<String>,
+    /// Hosts whose plugin digest the candidate can't compute: each refuses the card.
+    pub unmeasured: Vec<String>,
+    /// Hosts the candidate would adopt although they run settings it wouldn't launch them
+    /// with: they allow a restart, and get those settings at their next launch.
+    pub flagged: Vec<String>,
 }
 
 /// Read only the JSON records under `holders`. Unknown process identities remain in the
 /// comparison; only proof that every recorded process is gone permits ignoring a record.
 pub fn check(holders: &Path, candidate: &Compat) -> Result<Decision, String> {
-    let mut protocols = Vec::new();
-    let mut digests = Vec::new();
+    let mut decision = Decision {
+        placement: Placement::Restart,
+        protocols: Vec::new(),
+        digests: Vec::new(),
+        unmeasured: Vec::new(),
+        flagged: Vec::new(),
+    };
     let entries = match std::fs::read_dir(holders) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(decide(protocols, digests));
+            return Ok(decide(decision));
         }
         Err(error) => return Err(format!("holder records: {error}")),
-    };
-    let protocol_only = Compat {
-        digests: Default::default(),
-        ..candidate.clone()
     };
     for entry in entries {
         let path = entry.map_err(|error| error.to_string())?.path();
@@ -52,44 +74,39 @@ pub fn check(holders: &Path, candidate: &Compat) -> Result<Decision, String> {
             continue;
         }
         if found.plugin.protocols_in_use.is_empty() {
-            protocols.push(format!("{}: plugin protocol inventory is unknown (empty protocols_in_use); terminal placement is required", found.host_id));
+            decision.protocols.push(format!("{}: plugin protocol inventory is unknown (empty protocols_in_use); terminal placement is required", found.host_id));
         }
-        protocols.extend(protocol_only.problems(&found));
-        match candidate.digests.get(&found.host_id) {
-            Some(expected) => {
-                if found.digest_algorithm.as_deref() != Some(&expected.algorithm)
-                    || found.launch_digest != expected.launch
-                    || found.plugin.digest != expected.plugin
-                {
-                    digests.push(format!(
-                        "{}: launch, plugin or digest algorithm differs",
-                        found.host_id
-                    ));
-                }
-            }
-            None => digests.push(format!("{}: no candidate launch digest", found.host_id)),
+        decision.protocols.extend(candidate.problems(&found));
+        match candidate.verdict(&found) {
+            Verdict::Adopt => {}
+            Verdict::AdoptFlagged(reason) => decision.flagged.push(reason),
+            Verdict::Replace(reason) => decision.digests.push(reason),
+            Verdict::NotConfigured => decision
+                .digests
+                .push(format!("{}: no candidate launch digest", found.host_id)),
+            Verdict::Leave(reason) => decision.unmeasured.push(reason),
         }
     }
-    Ok(decide(protocols, digests))
+    Ok(decide(decision))
 }
 
-fn decide(protocols: Vec<String>, digests: Vec<String>) -> Decision {
-    let placement = if !protocols.is_empty() {
+fn decide(decision: Decision) -> Decision {
+    let placement = if !decision.unmeasured.is_empty() {
         Placement::Refused
-    } else if !digests.is_empty() {
+    } else if !decision.protocols.is_empty() || !decision.digests.is_empty() {
         Placement::Terminal
     } else {
         Placement::Restart
     };
     Decision {
         placement,
-        protocols,
-        digests,
+        ..decision
     }
 }
 
 /// Print a placement decision without opening a store, contacting a holder or launching a
-/// host. Exit 1 means protocol-incompatible; both restart and terminal decisions exit 0.
+/// host. Exit 1 means the candidate can't measure what it would place on, 2 that the held
+/// records can't be read; both restart and terminal decisions exit 0.
 pub fn run(args: Vec<std::ffi::OsString>) -> i32 {
     let [holders_flag, holders, data_flag, data] = args.as_slice() else {
         eprintln!(
@@ -101,7 +118,7 @@ pub fn run(args: Vec<std::ffi::OsString>) -> i32 {
         return 2;
     }
     let mut compat = Compat::this_build();
-    compat.digests = crate::holder::digest::expected(Path::new(data));
+    compat.digests = crate::holder::digest::expectations(Path::new(data));
     match check(Path::new(holders), &compat) {
         Ok(decision) => {
             println!(
@@ -109,7 +126,9 @@ pub fn run(args: Vec<std::ffi::OsString>) -> i32 {
                 serde_json::to_string(&decision).expect("decision is JSON")
             );
             if decision.placement == Placement::Refused {
-                eprintln!("refusing: incompatible protocols; terminal placement is required");
+                eprintln!(
+                    "refusing: the candidate can't compute its own plugin digest for a held host"
+                );
                 1
             } else {
                 0

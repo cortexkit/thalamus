@@ -42,6 +42,11 @@ struct Readiness {
     /// Which agent streams stopped and on what code, e.g. `agent stream stopped:
     /// <session_ref>: lease_held_elsewhere`. Cleared once none is stopped.
     agent_streams: Option<String>,
+    /// The held hosts this start adopted although they run settings this build wouldn't
+    /// launch them with, each with what differs (`crate::holder::compat::Verdict`). Reported
+    /// beside the other components but kept out of the aggregate verdict: each host is
+    /// served, and a degraded report could drive a restart that cuts its turns.
+    held_settings: Option<String>,
     host_errors: std::collections::BTreeMap<String, String>,
     bridge_errors: std::collections::BTreeMap<String, String>,
     native_tools_configured: bool,
@@ -79,6 +84,7 @@ impl Default for Health {
                 preflight: None,
                 routing_outbox: None,
                 agent_streams: None,
+                held_settings: None,
                 host_errors: Default::default(),
                 bridge_errors: Default::default(),
                 native_tools_configured: false,
@@ -284,6 +290,13 @@ impl Health {
         log_error_change("agent_streams", &r.agent_streams, &error);
         r.agent_streams = error;
     }
+    /// Record the held hosts adopted with settings this build wouldn't launch them with
+    /// (`Some` naming each and what differs), or that there is none (`None`).
+    pub(crate) fn held_settings(&self, flagged: Option<String>) {
+        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        // Not a failure: the start names each flagged host in its own log line.
+        r.held_settings = flagged;
+    }
     pub fn report(&self) -> (HealthStatus, Option<String>, Value) {
         let r = self.readiness.read().unwrap_or_else(|p| p.into_inner());
         let control = (!self.control.load(Ordering::Relaxed))
@@ -352,6 +365,7 @@ impl Health {
             "observation_quality":component(&r.observation),
             "routing_outbox":component(&r.routing_outbox),
             "agent_streams":component(&r.agent_streams),
+            "held_settings":component(&r.held_settings),
             "opencode_billing":component(&billing),
             "held_runs":component(&held_runs),
             "opencode_sign_in":component(&sign_in),

@@ -65,11 +65,11 @@ class Staging(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(events.read_text().splitlines(), ["status"] * 121 + ["place"])
 
-    def test_refused_protocol_never_reaches_placement(self):
+    def test_a_measurement_refusal_never_reaches_placement(self):
         placer = self.script("place", "exit 99\n")
         result = self.shell(f"stage_place refused false {placer} thalamus-harness /card")
         self.assertEqual(result.returncode, 1)
-        self.assertIn("terminal placement is required", result.stderr)
+        self.assertIn("could not measure", result.stderr)
 
     def test_status_requires_an_explicit_zero_count(self):
         ck = self.script("ck", 'printf "%s\\n" "$REPLY"\n')
@@ -135,6 +135,22 @@ class Staging(unittest.TestCase):
         refused = self.shell(command)
         self.assertEqual(refused.returncode, 1)
         self.assertIn("test-only instance grant witness", refused.stderr)
+
+    def test_staging_refuses_an_executable_a_test_feature_left_strings_in(self):
+        image = self.root / "image"
+        command = f"stage_refuse_test_hooks {shlex.quote(str(image))}"
+        for marker, name in [
+            (b"THALAMUS_TEST_HOLDER_OVERRIDE", "holder test override"),
+            (b"THALAMUS_RUNNER_CRASH_DIR", "runner crash points"),
+            (b"THALAMUS_RESTART_HANDOFF_DIR", "runner handoff barrier folder"),
+            (b"runner-model-inputs.jsonl", "runner model-input capture"),
+        ]:
+            image.write_bytes(b"production image")
+            self.assertEqual(self.shell(command).returncode, 0)
+            image.write_bytes(b"production image " + marker + b" more")
+            refused = self.shell(command)
+            self.assertEqual(refused.returncode, 1, marker)
+            self.assertIn("test-only " + name, refused.stderr)
 
 
 class ArchivedTree(unittest.TestCase):

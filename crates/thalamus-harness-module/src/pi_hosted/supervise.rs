@@ -101,6 +101,40 @@ pub(crate) struct Settings {
     /// Ends the runs on a head's Pi, by the session file Pi ran on, with a run-ending
     /// reason; whether they were ended. `None` ends nothing (no runner, as in a test).
     pub end_runs: Option<EndRuns>,
+    /// Which head holds each session file a Pi was launched on by this instance.
+    pub session_files: SessionFiles,
+    /// Called where a head's task reaches a launch or waits for its session file, so a
+    /// test can see and order them; an error stops that launch as a failed one.
+    #[cfg(test)]
+    pub test_hook: Option<TestHook>,
+}
+
+/// Where a head's task is, for [`Settings::test_hook`].
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HookPoint {
+    /// The named head starts a launch of its Pi.
+    Launch(String),
+    /// The named head waits: another head holds its session file.
+    Waits(String),
+}
+
+/// [`Settings::test_hook`].
+#[cfg(test)]
+pub(crate) type TestHook = Arc<dyn Fn(HookPoint) -> Result<(), String> + Send + Sync>;
+
+/// The session files heads hold in this instance, by canonical path. A head's task takes
+/// its file here, in one step with checking that no other head holds it, before it awaits
+/// a launch: the holder records on disk name a Pi's session file only once its holder
+/// runs, so two tasks checking only those could both launch a Pi on one file.
+#[derive(Clone, Default)]
+pub(crate) struct SessionFiles(Arc<std::sync::Mutex<BTreeMap<PathBuf, Reservation>>>);
+
+/// One head's hold on a session file: the head, and its task's liveness token, which the
+/// task holds for its whole life.
+struct Reservation {
+    head: String,
+    task: std::sync::Weak<()>,
 }
 
 /// How a head's runs are ended ([`Settings::end_runs`]).
@@ -255,6 +289,9 @@ pub fn start(
         serve_wait: crate::holder::hello_wait(),
         compat,
         end_runs: Some(runner_ends(runner)),
+        session_files: SessionFiles::default(),
+        #[cfg(test)]
+        test_hook: None,
     })
 }
 
@@ -290,6 +327,38 @@ pub(crate) fn reconcile(
         .filter(|(name, record)| running.get(*name) != Some(*record))
         .map(|(_, record)| Change::Start(record.clone()));
     stops.chain(starts).collect()
+}
+
+/// The canonical path of `file`, or `file` itself when it can't be resolved.
+fn canonical(file: &Path) -> PathBuf {
+    std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf())
+}
+
+/// `listed` with at most one head per session file: of the heads that name one file, only
+/// the one whose name sorts first, since two Pis on one session file would both write it.
+/// `pi-head add` refuses a second head on a file, but a listing written by other means can
+/// still hold two. Answers, for each head left out, a description naming both heads and
+/// the file.
+pub(crate) fn one_per_session_file(
+    listed: BTreeMap<String, HeadRecord>,
+) -> (BTreeMap<String, HeadRecord>, Vec<String>) {
+    let mut kept = BTreeMap::new();
+    let mut by_file: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let mut left_out = Vec::new();
+    // A map iterates in name order, so the first head seen on a file sorts first.
+    for (name, record) in listed {
+        let file = canonical(&record.session_file);
+        if let Some(first) = by_file.get(&file) {
+            left_out.push(format!(
+                "hosted Pi heads {first} and {name} both name the session file {}; only {first} starts",
+                file.display()
+            ));
+            continue;
+        }
+        by_file.insert(file, name.clone());
+        kept.insert(name, record);
+    }
+    (kept, left_out)
 }
 
 /// How long to wait before the next start, after `failures` starts in a row that failed
@@ -481,32 +550,68 @@ pub(crate) fn build_commit() -> Option<String> {
     )
 }
 
-/// The digests a build of `commit` gives each head listed in the module data folder `root`,
-/// by host id, with `home` the person's home folder the heads run in. A head whose launch
-/// can't be resolved now is left out.
+/// What a build of `commit` expects of each head listed in the module data folder `root`, by
+/// host id, with `home` the person's home folder the heads run in: each digest, or why it
+/// can't be computed now. Only the head with host id `only` is measured when one is named.
+/// Heads aren't configured when the configuration names no hosted heads; a configuration
+/// that can't be read, or no home folder, leaves every listed head unmeasurable.
 pub(crate) fn launch_digests(
     root: &Path,
     relay: bool,
     home: Option<&Path>,
     commit: Option<&str>,
-) -> BTreeMap<String, crate::holder::compat::Digests> {
+    only: Option<&str>,
+) -> BTreeMap<String, crate::holder::compat::Expectation> {
+    use crate::holder::compat::Expectation;
+    let listed = || {
+        read_records(&folder(root))
+            .0
+            .into_iter()
+            .filter(|(name, _)| only.is_none_or(|only| host_id(name) == only))
+    };
+    let unmeasurable = |reason: String| {
+        listed()
+            .map(|(name, _)| (host_id(&name), Expectation::unmeasurable(reason.clone())))
+            .collect()
+    };
+    let config = match crate::config::PiConfig::configured(root) {
+        Ok(Some(config)) => config,
+        Ok(None) => return BTreeMap::new(),
+        Err(error) => return unmeasurable(format!("the Pi configuration can't be read: {error}")),
+    };
+    let Some(hosted) = config.hosted_heads else {
+        return BTreeMap::new();
+    };
+    let Some(home) = home else {
+        return unmeasurable("no home folder is known for the hosted heads".into());
+    };
     let mut digests = BTreeMap::new();
-    let Ok(Some(config)) = crate::config::PiConfig::configured(root) else {
-        return digests;
-    };
-    let (Some(hosted), Some(home)) = (config.hosted_heads, home) else {
-        return digests;
-    };
-    let (records, _) = read_records(&folder(root));
-    for (name, record) in records {
-        match head_digests(&record, &hosted, home, relay, root, commit) {
-            Ok(found) => {
-                digests.insert(host_id(&name), found);
+    for (name, record) in listed() {
+        let launch = launch_facts(&record, &hosted, home, relay)
+            .map(|facts| crate::holder::digest::launch_digest(&facts));
+        let plugin = match commit {
+            None => Err("this build names no commit, so no extension folder belongs to it".into()),
+            Some(commit) => {
+                let extension = root.join(format!("pi-extension-{commit}"));
+                crate::holder::digest::content_digest(&extension).map_err(|error| {
+                    format!("the extension folder {}: {error}", extension.display())
+                })
             }
-            Err(error) => {
-                tracing::warn!(target: "pi_hosted", head = %name, %error, "a head's digests can't be computed");
-            }
+        };
+        for error in [&launch, &plugin]
+            .into_iter()
+            .filter_map(|digest| digest.as_ref().err())
+        {
+            tracing::warn!(target: "pi_hosted", head = %name, %error, "a head's digest can't be computed");
         }
+        digests.insert(
+            host_id(&name),
+            Expectation {
+                algorithm: crate::holder::digest::ALGORITHM.into(),
+                launch,
+                plugin,
+            },
+        );
     }
     digests
 }
@@ -554,6 +659,16 @@ struct Running {
     task: tokio::task::JoinHandle<()>,
 }
 
+/// One head's task outside a supervisor, for a test that orders heads itself.
+#[cfg(test)]
+pub(crate) fn spawn_head(
+    record: HeadRecord,
+    settings: Arc<Settings>,
+) -> (watch::Sender<Halt>, tokio::task::JoinHandle<()>) {
+    let running = Running::spawn(record, settings);
+    (running.stop, running.task)
+}
+
 impl Running {
     fn spawn(record: HeadRecord, settings: Arc<Settings>) -> Self {
         let (stop, stopped) = watch::channel(Halt::Run);
@@ -581,6 +696,7 @@ async fn supervise(settings: Arc<Settings>, mut stopped: watch::Receiver<Halt>) 
     // Heads an earlier instance left held and that are no longer listed: stopped through
     // their holders, as a removed head is.
     let (listed, _) = read_records(&records);
+    let (listed, _) = one_per_session_file(listed);
     let mut retiring = Vec::new();
     for found in held_records(&crate::holder::holders_dir(&settings.data)) {
         let name = found
@@ -593,11 +709,14 @@ async fn supervise(settings: Arc<Settings>, mut stopped: watch::Receiver<Halt>) 
         }
     }
     loop {
-        let (listed, problems) = read_records(&records);
-        // A record that can't be read is named once, not on every pass.
+        let (listed, mut problems) = read_records(&records);
+        let (listed, left_out) = one_per_session_file(listed);
+        problems.extend(left_out);
+        // A record that can't be read, or a head left out, is named once, not on every
+        // pass.
         let problems: BTreeSet<String> = problems.into_iter().collect();
         for problem in problems.difference(&reported) {
-            tracing::warn!(target: "pi_hosted", %problem, "a hosted Pi head record is unreadable");
+            tracing::warn!(target: "pi_hosted", %problem, "a hosted Pi head record is unreadable or left out");
         }
         reported = problems;
         let current: BTreeMap<String, HeadRecord> = running
@@ -773,6 +892,8 @@ fn held_rpc(
                 method: "LINE".into(),
                 path: String::new(),
                 body: Some(body),
+                once: false,
+                subject: None,
             };
             match attached
                 .mutate(mutation, super::rpc::COMMAND_DEADLINE)
@@ -848,6 +969,10 @@ async fn adopt(found: &HolderRecord, settings: &Settings) -> Result<HeldHead, St
 
 /// Launch `record`'s Pi through a new holder and attach to it.
 async fn launch(record: &HeadRecord, settings: &Settings) -> Result<HeldHead, String> {
+    #[cfg(test)]
+    if let Some(hook) = &settings.test_hook {
+        hook(HookPoint::Launch(record.name.clone()))?;
+    }
     let token = launch_token();
     let launch = launch_for(record, settings, &token)?;
     let held = host::prepare_held_head(launch)
@@ -979,20 +1104,77 @@ fn session_file_held(dir: &Path, record: &HeadRecord) -> Option<String> {
     })
 }
 
+/// Take `record`'s session file for its head, whose task holds `task`, unless another
+/// head holds it: answers that head. A hold lasts while its head's task runs, and after
+/// that until the holder the head last recorded is proven gone (or runs Pi on another
+/// file): a task that ends with its Pi not proven gone, as a stop that ran out of time
+/// leaves it, keeps the file held.
+fn reserve(settings: &Settings, dir: &Path, record: &HeadRecord, task: &Arc<()>) -> Option<String> {
+    let file = canonical(&record.session_file);
+    let mut held = settings
+        .session_files
+        .0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(other) = held.get(&file) {
+        if other.head != record.name && !released(dir, other, &file) {
+            return Some(other.head.clone());
+        }
+    }
+    held.insert(
+        file,
+        Reservation {
+            head: record.name.clone(),
+            task: Arc::downgrade(task),
+        },
+    );
+    None
+}
+
+/// Whether `reservation` no longer holds `file`: its head's task has ended, and the
+/// holder record of its head is gone, proven gone, or names another session file (a
+/// launch on that file replaced the record only once the old holder was proven gone).
+fn released(dir: &Path, reservation: &Reservation, file: &Path) -> bool {
+    if reservation.task.strong_count() > 0 {
+        return false;
+    }
+    match record::read_record(&record::record_path(dir, &host_id(&reservation.head))) {
+        Ok(None) => true,
+        Ok(Some(found)) => {
+            record::absence(&found) == Absence::Gone
+                || found
+                    .pi
+                    .as_ref()
+                    .is_some_and(|pi| canonical(&pi.session_file) != file)
+        }
+        Err(_) => false,
+    }
+}
+
 /// Launch `record`'s Pi through a new holder, unless another head's holder on its session
-/// file isn't proven gone. Answers the attachment to the new holder, or `None` to try again
-/// once the wait this took is over (or because the head stops meanwhile).
+/// file isn't proven gone or another head holds the file in [`Settings::session_files`].
+/// `task` is the liveness token of the head's task. Answers the attachment to the new
+/// holder, or `None` to try again once the wait this took is over (or because the head
+/// stops meanwhile).
 async fn launch_head(
     dir: &Path,
     record: &HeadRecord,
     settings: &Settings,
+    task: &Arc<()>,
     name: &str,
     failures: &mut u32,
     stop: &mut watch::Receiver<Halt>,
 ) -> Option<HeldHead> {
-    if let Some(other) = session_file_held(dir, record) {
+    // Both checks and the reservation run with no await between them and the launch's
+    // start, so no other head's task can pass them for this file meanwhile.
+    let held = session_file_held(dir, record).or_else(|| reserve(settings, dir, record, task));
+    if let Some(other) = held {
         tracing::info!(target: "pi_hosted", head = %name, %other,
             "hosted Pi head waits: another head's Pi on its session file isn't proven gone");
+        #[cfg(test)]
+        if let Some(hook) = &settings.test_hook {
+            let _ = hook(HookPoint::Waits(name.to_owned()));
+        }
         let _ = pause(settings.reask.min(Duration::from_secs(1)), stop).await;
         return None;
     }
@@ -1076,6 +1258,9 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
     let path = record::record_path(&dir, &host_id(&name));
     let mut failures = 0u32;
     let mut adopted: Option<HeldHead> = None;
+    // Held for this task's whole life: the session file it reserves stays its own while
+    // it runs ([`reserve`]).
+    let task = Arc::new(());
     // This task saw the head's holder lost before its Pi was proven gone.
     let mut lost_holder = false;
     loop {
@@ -1177,14 +1362,34 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                     continue;
                 }
                 lost_holder = false;
-                match launch_head(&dir, &record, &settings, &name, &mut failures, &mut stop).await {
+                match launch_head(
+                    &dir,
+                    &record,
+                    &settings,
+                    &task,
+                    &name,
+                    &mut failures,
+                    &mut stop,
+                )
+                .await
+                {
                     Some(held) => (held, true),
                     None if *stop.borrow() != Halt::Run => return,
                     None => continue,
                 }
             }
             (None, Classification::Absent | Classification::Live(_)) => {
-                match launch_head(&dir, &record, &settings, &name, &mut failures, &mut stop).await {
+                match launch_head(
+                    &dir,
+                    &record,
+                    &settings,
+                    &task,
+                    &name,
+                    &mut failures,
+                    &mut stop,
+                )
+                .await
+                {
                     Some(held) => (held, true),
                     None if *stop.borrow() != Halt::Run => return,
                     None => continue,

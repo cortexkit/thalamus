@@ -4,12 +4,13 @@
 //! A holder outlives the module build that launched it, so each record says what the host
 //! and its holder speak: the holder's control protocol, the keeper protocol it speaks with
 //! its keeper, every plugin protocol a plugin generation of the host has spoken
-//! (`protocols_in_use`), and the digests of the host's launch and plugin. A start adopts the
-//! host only if this build serves every one of those protocols, an older one it still
-//! supports included, and its own launch and plugin digests for that host are the recorded
-//! ones. Otherwise the start refuses before it displaces anything
-//! ([`crate::preflight`]), and a holder found skewed only at `hello` stays Unknown and
-//! unattached ([`super::client::hello`]).
+//! (`protocols_in_use`), and the digests of the host's launch and plugin. A start refuses
+//! before it displaces anything ([`crate::preflight`]) only when this build doesn't serve
+//! one of those protocols (an older one it still supports is served). The digests never
+//! refuse a start: each held host gets a [`Verdict`], which adopts it, adopts it flagged,
+//! or leaves it unattached and Unknown (to be replaced, or until its plugin can be
+//! measured). A holder found skewed at `hello` stays Unknown and unattached
+//! ([`super::client::hello`]).
 
 use super::record::HolderRecord;
 use std::collections::{BTreeMap, BTreeSet};
@@ -77,17 +78,132 @@ pub struct Digests {
     pub plugin: String,
 }
 
-/// What this build serves, and the digests it expects per host id.
+/// What this build's configuration expects of one host it names: each digest as this
+/// build computes it, or why it can't be computed now (an unreadable plugin folder, a
+/// missing executable, a configuration that can't be read). The launch and plugin digests
+/// are measured separately because they are judged differently ([`Verdict`]). A host the
+/// configuration doesn't name has no expectation at all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Expectation {
+    pub algorithm: String,
+    pub launch: Result<String, String>,
+    pub plugin: Result<String, String>,
+}
+
+impl From<Digests> for Expectation {
+    fn from(digests: Digests) -> Self {
+        Self {
+            algorithm: digests.algorithm,
+            launch: Ok(digests.launch),
+            plugin: Ok(digests.plugin),
+        }
+    }
+}
+
+impl Expectation {
+    /// A host the configuration names whose digests can't be computed at all, for `reason`.
+    pub fn unmeasurable(reason: String) -> Self {
+        Self {
+            algorithm: super::digest::ALGORITHM.into(),
+            launch: Err(reason.clone()),
+            plugin: Err(reason),
+        }
+    }
+
+    /// Both digests, when both could be computed.
+    pub fn measured(&self) -> Option<Digests> {
+        Some(Digests {
+            algorithm: self.algorithm.clone(),
+            launch: self.launch.clone().ok()?,
+            plugin: self.plugin.clone().ok()?,
+        })
+    }
+}
+
+/// What this build does with a held host whose protocols it serves, judged from the
+/// host's recorded digests against this build's [`Expectation`] of it. The plugin digest
+/// decides: this build's own plugin (or Pi extension) is what serves the host, so it must
+/// be the one the host loaded. A launch digest that differs only means the host runs
+/// settings this build wouldn't launch it with now (a newer auth package or Node, say); the
+/// host gets them at its next launch, and stopping it for that would cut every turn on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// This build's configuration doesn't name the host: it is judged on its protocols
+    /// alone, as any host was before digests were recorded.
+    NotConfigured,
+    /// Plugin and launch digests are the recorded ones.
+    Adopt,
+    /// The plugin digest is the recorded one, but the launch digest differs or can't be
+    /// computed, as the reason says: adopted and served all the same.
+    AdoptFlagged(String),
+    /// The plugin digest differs, or the digests were computed another way: this build
+    /// must not serve the host's plugin. The host is to be stopped and launched fresh.
+    Replace(String),
+    /// This build's own plugin digest can't be computed: the host is neither adopted nor
+    /// replaced, and stays Unknown until a later ask can measure it.
+    Leave(String),
+}
+
+/// The verdict the start's preflight reached for each held host, by host id, so the start
+/// can name the hosts it adopts flagged ([`Verdict::AdoptFlagged`]) once. Clones share one
+/// map.
+#[derive(Clone, Debug, Default)]
+pub struct JudgedHosts(Arc<Mutex<BTreeMap<String, Verdict>>>);
+
+impl JudgedHosts {
+    /// The preflight judged host `host` `verdict`.
+    pub fn note(&self, host: &str, verdict: Verdict) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(host.to_owned(), verdict);
+    }
+
+    /// Forget every verdict noted: a preflight that runs again notes afresh.
+    pub fn clear(&self) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
+
+    /// Each host noted [`Verdict::AdoptFlagged`], with what differs.
+    pub fn flagged(&self) -> BTreeMap<String, String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter_map(|(host, verdict)| match verdict {
+                Verdict::AdoptFlagged(reason) => Some((host.clone(), reason.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// Where a host's expectation is measured from, so a host left for a plugin that couldn't
+/// be measured ([`Verdict::Leave`]) is measured again when its holder is asked again: the
+/// module data folder, the home folder the hosted heads run in, and this build's commit.
+#[derive(Clone, Debug)]
+pub struct Source {
+    pub root: std::path::PathBuf,
+    pub home: Option<std::path::PathBuf>,
+    pub commit: Option<String>,
+}
+
+/// What this build serves, and what it expects of each host's digests.
 #[derive(Clone, Debug)]
 pub struct Compat {
     pub holder_protocols: BTreeSet<String>,
     pub keeper_protocols: BTreeSet<String>,
     pub plugin_protocols: BTreeSet<String>,
-    /// Per host id, the digests this build's configuration gives that host. A host id with
-    /// none (its host is no longer configured) is judged on its protocols alone.
-    pub digests: BTreeMap<String, Digests>,
+    /// Per host id, what this build's configuration expects of that host's digests. A host
+    /// id with none (its host is no longer configured) is judged on its protocols alone.
+    pub digests: BTreeMap<String, Expectation>,
+    /// Where [`Self::digests`] were measured, when a host's expectation may be measured
+    /// again ([`Self::measured_again`]).
+    pub source: Option<Source>,
     /// The holders the start's preflight found silent, shared with that preflight.
     pub silent: SilentHolders,
+    /// The verdicts the start's preflight reached, shared with that preflight.
+    pub judged: JudgedHosts,
 }
 
 impl Default for Compat {
@@ -118,13 +234,16 @@ impl Compat {
                 .into_iter()
                 .collect(),
             digests: BTreeMap::new(),
+            source: None,
             silent: SilentHolders::default(),
+            judged: JudgedHosts::default(),
         }
     }
 
-    /// Everything about `record` this build can't serve, each named for the operator; empty
-    /// when this build can adopt the host. A field the record doesn't carry yet (a keeper
-    /// not yet recorded) has nothing to judge.
+    /// Every protocol of `record`'s this build can't serve, each named for the operator;
+    /// empty when this build serves them all. Only these refuse a start: a digest
+    /// difference never does ([`Self::verdict`]). A field the record doesn't carry yet (a
+    /// keeper not yet recorded) has nothing to judge.
     pub fn problems(&self, record: &HolderRecord) -> Vec<String> {
         let host = &record.host_id;
         let mut problems = Vec::new();
@@ -154,43 +273,86 @@ impl Compat {
                 self.plugin_protocols
             ));
         }
-        if let Some(expected) = self.digests.get(host) {
-            let recorded = Digests {
-                algorithm: record.digest_algorithm.clone().unwrap_or_default(),
-                launch: record.launch_digest.clone(),
-                plugin: record.plugin.digest.clone(),
-            };
-            if recorded.algorithm != expected.algorithm {
-                problems.push(format!(
-                    "{host}: digest algorithm {:?} differs from this build's {:?}",
-                    recorded.algorithm, expected.algorithm
-                ));
-            } else {
-                if recorded.launch != expected.launch {
-                    problems.push(format!(
-                        "{host}: launch digest {} differs from this build's {}",
-                        recorded.launch, expected.launch
-                    ));
-                }
-                if recorded.plugin != expected.plugin {
-                    problems.push(format!(
-                        "{host}: plugin digest {} differs from this build's {}",
-                        recorded.plugin, expected.plugin
-                    ));
-                }
-            }
-        }
         problems
     }
 
-    /// [`Self::problems`] as one result, for a check that needs only a verdict.
+    /// What this build does with the host `record` names, judged from its digests
+    /// ([`Verdict`]).
+    pub fn verdict(&self, record: &HolderRecord) -> Verdict {
+        let host = &record.host_id;
+        let Some(expected) = self.digests.get(host) else {
+            return Verdict::NotConfigured;
+        };
+        let algorithm = record.digest_algorithm.clone().unwrap_or_default();
+        if algorithm != expected.algorithm {
+            return Verdict::Replace(format!(
+                "{host}: digest algorithm {algorithm:?} differs from this build's {:?}",
+                expected.algorithm
+            ));
+        }
+        match &expected.plugin {
+            Err(reason) => {
+                return Verdict::Leave(format!(
+                    "{host}: this build's plugin digest can't be computed ({reason})"
+                ))
+            }
+            Ok(plugin) if *plugin != record.plugin.digest => {
+                return Verdict::Replace(format!(
+                    "{host}: plugin digest {} differs from this build's {plugin}",
+                    record.plugin.digest
+                ))
+            }
+            Ok(_) => {}
+        }
+        match &expected.launch {
+            Ok(launch) if *launch == record.launch_digest => Verdict::Adopt,
+            Ok(launch) => Verdict::AdoptFlagged(format!(
+                "{host}: launch digest {} differs from this build's {launch}; the host keeps its settings until its next launch",
+                record.launch_digest
+            )),
+            Err(reason) => Verdict::AdoptFlagged(format!(
+                "{host}: this build's launch digest can't be computed ({reason}); the host keeps its settings until its next launch"
+            )),
+        }
+    }
+
+    /// Whether this instance may attach to the host `record` names and serve it: every
+    /// protocol served, and a verdict that adopts it. A host to replace or to leave is
+    /// refused with its verdict named, so it stays unattached and Unknown.
     pub fn check(&self, record: &HolderRecord) -> Result<(), String> {
         let problems = self.problems(record);
-        if problems.is_empty() {
-            Ok(())
-        } else {
-            Err(problems.join("; "))
+        if !problems.is_empty() {
+            return Err(problems.join("; "));
         }
+        match self.verdict(record) {
+            Verdict::NotConfigured | Verdict::Adopt | Verdict::AdoptFlagged(_) => Ok(()),
+            Verdict::Replace(reason) => Err(format!("to be replaced: {reason}")),
+            Verdict::Leave(reason) => Err(format!("left unadopted: {reason}")),
+        }
+    }
+
+    /// This compatibility with the host `record` names measured again, when its verdict is
+    /// [`Verdict::Leave`] and this compatibility knows where it was measured; `None`
+    /// otherwise, so every host judged adopted keeps the expectation its start judged. The
+    /// measurement hashes files, so it runs on the blocking pool.
+    pub async fn measured_again(&self, record: &HolderRecord) -> Option<Compat> {
+        let source = self.source.clone()?;
+        if !matches!(self.verdict(record), Verdict::Leave(_)) {
+            return None;
+        }
+        let host = record.host_id.clone();
+        let measured = {
+            let host = host.clone();
+            tokio::task::spawn_blocking(move || super::digest::expectation_of(&source, &host))
+                .await
+                .ok()?
+        };
+        let mut again = self.clone();
+        match measured {
+            Some(expectation) => again.digests.insert(host, expectation),
+            None => again.digests.remove(&host),
+        };
+        Some(again)
     }
 }
 
@@ -266,39 +428,87 @@ mod tests {
         assert!(Compat::this_build().problems(&plugin)[0].contains("pi-head/9"));
     }
 
-    /// Digests and their algorithm must equal what this build gives the host.
+    /// One verdict per host from its digests, never a refusal: equal digests adopt; a
+    /// launch digest that differs or can't be computed adopts flagged; a plugin digest or
+    /// algorithm that differs replaces; a plugin digest that can't be computed leaves the
+    /// host; a host not configured is judged on its protocols alone. Only the protocols
+    /// are problems.
     #[test]
-    fn digests_and_their_algorithm_must_be_equal() {
+    fn each_host_gets_one_verdict_from_its_digests() {
         let expected = Digests {
             algorithm: "algorithm/1".into(),
             launch: "sha256:launch".into(),
             plugin: "sha256:plugin".into(),
         };
         let mut compat = Compat::this_build();
-        compat.digests.insert("opencode2".into(), expected.clone());
-        assert!(compat.problems(&record()).is_empty());
-        for (field, change) in [
+        compat
+            .digests
+            .insert("opencode2".into(), expected.clone().into());
+        assert_eq!(compat.verdict(&record()), Verdict::Adopt);
+        assert_eq!(compat.check(&record()), Ok(()));
+        type Change = Box<dyn Fn(&mut HolderRecord, &mut Expectation)>;
+        let cases: Vec<(&str, Change, &str)> = vec![
             (
                 "launch digest",
-                Box::new(|r: &mut HolderRecord| r.launch_digest = "sha256:other".into())
-                    as Box<dyn Fn(&mut HolderRecord)>,
+                Box::new(|r: &mut HolderRecord, _: &mut Expectation| {
+                    r.launch_digest = "sha256:other".into()
+                }),
+                "flagged",
+            ),
+            (
+                "launch digest can't be computed",
+                Box::new(|_: &mut HolderRecord, e: &mut Expectation| {
+                    e.launch = Err("no executable".into())
+                }),
+                "flagged",
             ),
             (
                 "plugin digest",
-                Box::new(|r: &mut HolderRecord| r.plugin.digest = "sha256:other".into()),
+                Box::new(|r: &mut HolderRecord, _: &mut Expectation| {
+                    r.plugin.digest = "sha256:other".into()
+                }),
+                "replace",
             ),
             (
                 "digest algorithm",
-                Box::new(|r: &mut HolderRecord| r.digest_algorithm = Some("algorithm/2".into())),
+                Box::new(|r: &mut HolderRecord, _: &mut Expectation| {
+                    r.digest_algorithm = Some("algorithm/2".into())
+                }),
+                "replace",
             ),
-        ] {
+            (
+                "plugin digest can't be computed",
+                Box::new(|_: &mut HolderRecord, e: &mut Expectation| {
+                    e.plugin = Err("no plugin folder".into())
+                }),
+                "leave",
+            ),
+        ];
+        for (field, change, expect) in cases {
             let mut changed = record();
-            change(&mut changed);
-            let problems = compat.problems(&changed);
-            assert!(
-                problems.len() == 1 && problems[0].contains(field),
-                "{field}: {problems:?}"
-            );
+            let mut expectation: Expectation = expected.clone().into();
+            change(&mut changed, &mut expectation);
+            let mut compat = compat.clone();
+            compat.digests.insert("opencode2".into(), expectation);
+            assert!(compat.problems(&changed).is_empty(), "{field}");
+            let verdict = compat.verdict(&changed);
+            let matches = match (&verdict, expect) {
+                (Verdict::AdoptFlagged(why), "flagged") => {
+                    compat.check(&changed).is_ok() && why.contains("launch digest")
+                }
+                (Verdict::Replace(why), "replace") => {
+                    compat.check(&changed).is_err() && why.contains(field)
+                }
+                (Verdict::Leave(why), "leave") => {
+                    compat.check(&changed).is_err() && why.contains("no plugin folder")
+                }
+                _ => false,
+            };
+            assert!(matches, "{field}: {verdict:?}");
         }
+        let mut unconfigured = record();
+        unconfigured.host_id = "pi-elsewhere".into();
+        assert_eq!(compat.verdict(&unconfigured), Verdict::NotConfigured);
+        assert_eq!(compat.check(&unconfigured), Ok(()));
     }
 }

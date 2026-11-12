@@ -31,12 +31,16 @@ pub(crate) enum Standing {
 /// What the reconcile read: the standing, how many host ids it read, and the ids it read
 /// that the store doesn't hold, oldest first: the host's messages after the store's newest
 /// one it found (for ahead, the same ids), or, for a diverged session, after the store's
-/// last message it found.
+/// last message it found. `boundary` is the id of the message the store holds that the
+/// reading stopped at: the store's newest when in sync or ahead, the host's newest when
+/// behind, the last message both share when diverged, and `None` when the reading found
+/// none of the store's messages.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Reconciled {
     pub standing: Standing,
     pub read: usize,
     pub unstored: Vec<String>,
+    pub boundary: Option<String>,
 }
 
 /// One page of a host's history, newest first: its message ids, and the cursor the next
@@ -64,12 +68,13 @@ where
     let mut read = 0;
     let mut newer = Vec::new();
     let mut cursor: Option<String> = None;
-    let done = |standing: Standing, read: usize, mut newer: Vec<String>| {
+    let done = |standing: Standing, read: usize, mut newer: Vec<String>, boundary| {
         newer.reverse();
         Reconciled {
             standing,
             read,
             unstored: newer,
+            boundary,
         }
     };
     loop {
@@ -83,7 +88,7 @@ where
                 } else {
                     Standing::Ahead(newer.iter().rev().cloned().collect())
                 };
-                return Ok(done(standing, read, newer));
+                return Ok(done(standing, read, newer, Some(id)));
             }
             if store_newest.is_some() && stored(&id)? {
                 let standing = if newer.is_empty() {
@@ -91,7 +96,7 @@ where
                 } else {
                     Standing::Diverged
                 };
-                return Ok(done(standing, read, newer));
+                return Ok(done(standing, read, newer, Some(id)));
             }
             newer.push(id);
         }
@@ -102,7 +107,7 @@ where
                 None => Standing::Ahead(newer.iter().rev().cloned().collect()),
                 Some(_) => Standing::Diverged,
             };
-            return Ok(done(standing, read, newer));
+            return Ok(done(standing, read, newer, None));
         }
     }
 }
@@ -212,8 +217,10 @@ impl Runner {
         };
         let host = self.host_for(&session)?.clone();
         let native = session.host.as_ref().map(|host| host.id.0.clone());
-        // The host's messages the store doesn't hold: a call in one of them may have been
-        // sent before the restore, so it is never sent again (`store::restore_calls`).
+        // The host's messages the store doesn't hold, and the newest reply of the model's it
+        // does hold while one of its calls may still wait to run: a call in one of them may
+        // have been sent before the restore, so it is never sent again
+        // (`store::restore_calls`).
         let mut before_restore = Vec::new();
         let diverged = match native {
             Some(native) if host.holder_managed(session.content.as_ref()) => {
@@ -237,11 +244,19 @@ impl Runner {
                         standing,
                         read,
                         unstored,
+                        boundary,
                     }) => {
                         tracing::info!(target: "runner", session_ref, ?standing, read,
                             "a session of the restored store was checked against its held host's history");
                         before_restore = unstored;
-                        standing == Standing::Diverged
+                        let diverged = standing == Standing::Diverged;
+                        if let Some(boundary) = boundary.filter(|_| !diverged) {
+                            before_restore.extend(
+                                self.restore_frontier(session_ref, &session, &boundary, guard)
+                                    .await?,
+                            );
+                        }
+                        diverged
                     }
                     Err(reason) => {
                         if let Some(pending) =
@@ -269,6 +284,59 @@ impl Runner {
             .session(session_ref)
             .map_err(|e| e.message)?
             .unwrap_or(session))
+    }
+
+    /// The stored message of the model's whose calls may still wait to run, when a held
+    /// session keeps its history line after a restore: the newest reply of the model's the
+    /// store holds at or before `boundary`, the message where the reconcile found host and
+    /// store to agree, when it holds tool calls. A backup taken after that reply was stored
+    /// but before its calls were recorded leaves no record of a call the host may have sent
+    /// already, and the host retries it after the restart. Only the newest reply can hold
+    /// such a call: the model writes its next reply only once every earlier call has its
+    /// result. So a newest reply without calls leaves nothing to fence.
+    ///
+    /// Whether the reply holds calls is read from its body through the host's entry codec,
+    /// with the session's lock released while the host serves it. A body that can't be read
+    /// or decoded is fenced all the same: a reply with no calls has no call key to stop.
+    async fn restore_frontier(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        boundary: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<Option<String>, Error> {
+        let (newest, read) = self.store.snapshot(session_ref, |tx| {
+            let mut newest: Vec<_> = tx
+                .newest_reply_through(&session.lineage, boundary)?
+                .into_iter()
+                .collect();
+            let read = tx.body_read(&mut newest)?;
+            Ok((newest, read))
+        })?;
+        let Some(mid) = newest.first().map(|entry| entry.mid.clone()) else {
+            return Ok(None);
+        };
+        let calls = match self
+            .fill_bodies_unlocked(session_ref, guard, newest, read)
+            .await?
+        {
+            Ok(entries) => super::store::entry_codec::for_session(session)
+                .ok()
+                .zip(
+                    entries
+                        .first()
+                        .and_then(|entry| serde_json::from_str(&entry.raw).ok()),
+                )
+                .map(|(codec, body): (_, serde_json::Value)| {
+                    codec.tool_call_at(&body, 0).is_some()
+                }),
+            Err(error) => {
+                tracing::warn!(target: "runner", session_ref, %mid, %error,
+                    "the newest stored reply of a restored session can't be read; its calls are fenced");
+                None
+            }
+        };
+        Ok((calls != Some(false)).then_some(mid))
     }
 }
 

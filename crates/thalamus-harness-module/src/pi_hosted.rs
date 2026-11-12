@@ -233,6 +233,32 @@ pub fn read_records(folder: &Path) -> (BTreeMap<String, HeadRecord>, Vec<String>
     (records, problems)
 }
 
+/// The listing folder's lock file. Its name starts with a dot, so [`read_records`] never
+/// reads it as a head.
+const LISTING_LOCK: &str = ".listing.lock";
+
+/// Take the listing folder's exclusive lock, held until the answer is dropped. Each
+/// change to the listing reads, checks and writes it under this lock, so two `pi-head`
+/// commands at once can't both pass the check that no other head names their session
+/// file. The lock belongs to the open file, so it orders other processes and other
+/// threads of this one alike.
+fn lock_listing(folder: &Path) -> Result<std::fs::File, String> {
+    let path = folder.join(LISTING_LOCK);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|error| format!("opening {}: {error}", path.display()))?;
+    file.lock()
+        .map_err(|error| format!("locking {}: {error}", path.display()))?;
+    Ok(file)
+}
+
 /// Write `record` owner-only, replacing nothing: a head already listed under the name,
 /// or another head on the same session file, is refused, since two Pis on one session
 /// file would both write it.
@@ -247,6 +273,7 @@ fn put(folder: &Path, record: &HeadRecord) -> Result<PathBuf, String> {
         std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))
             .map_err(|error| error.to_string())?;
     }
+    let _listing = lock_listing(folder)?;
     if path.exists() {
         return Err(format!(
             "{} is already listed; remove it first to change it",
@@ -286,6 +313,8 @@ fn put(folder: &Path, record: &HeadRecord) -> Result<PathBuf, String> {
 
 fn remove(folder: &Path, name: &str) -> Result<(), String> {
     let path = record_path(folder, name)?;
+    // No folder lists no head; otherwise the removal waits out a change in progress.
+    let _listing = folder.is_dir().then(|| lock_listing(folder)).transpose()?;
     match std::fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

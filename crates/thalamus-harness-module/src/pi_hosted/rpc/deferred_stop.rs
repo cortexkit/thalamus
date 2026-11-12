@@ -78,6 +78,8 @@ impl StopLink for PiRpc {
                     method: "LINE".into(),
                     path: String::new(),
                     body: Some(body),
+                    once: false,
+                    subject: None,
                 },
                 COMMAND_DEADLINE,
             )

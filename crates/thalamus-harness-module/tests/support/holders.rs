@@ -1346,7 +1346,8 @@ fn standin_http_host() {
 /// its stderr, asks one question at once (`extension_ui_request`, method `confirm`, id
 /// `q-start`), and then appends each line it reads to `received`, acting on:
 /// - `{"type":"ask","id":..}`: asks that question;
-/// - `{"type":"emit","count":n}`: writes `n` records `{"type":"event","n":k}`.
+/// - `{"type":"emit","count":n}`: writes `n` records `{"type":"event","n":k}`;
+/// - `{"type":"deaf"}`: never reads its stdin again, and sleeps until it is killed.
 ///
 /// It ignores SIGTERM, and at the end of its stdin it appends `stdin closed` to `received`
 /// and exits 0: only a stop that closes its stdin first ends it with status 0.
@@ -1393,6 +1394,9 @@ fn standin_rpc_host() {
                     say(json!({"type": "event", "n": n}));
                 }
             }
+            Some("deaf") => loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            },
             _ => {}
         }
     }
@@ -1651,11 +1655,13 @@ fn plugin_requests_follow_the_attached_generation() {
             method,
             path,
             body,
+            resent,
             ..
         } = next_message(&mut a).await
         else {
             panic!("not a plugin request");
         };
+        assert!(!resent, "a request sent the first time was marked resent");
         assert_eq!(
             (generation, method.as_str(), path.as_str()),
             (1, "POST", "/plugin/ask")
@@ -1671,8 +1677,9 @@ fn plugin_requests_follow_the_attached_generation() {
             FromHolder::PluginRequest {
                 id: moved,
                 generation,
+                resent,
                 ..
-            } => assert_eq!((moved, generation), (id, 2)),
+            } => assert_eq!((moved, generation, resent), (id, 2, true)),
             other => panic!("the request didn't pass to the newer instance: {other:?}"),
         }
         match client::plugin_response_once(&credentials, 1, id, 200, br#"{"from":"a"}"#).await {
@@ -1795,6 +1802,8 @@ fn line(op_id: &str, record: Value) -> Mutation {
         method: "LINE".into(),
         path: String::new(),
         body: Some(record),
+        once: false,
+        subject: None,
     }
 }
 
@@ -1964,6 +1973,57 @@ fn a_line_host_takes_each_line_once_and_its_questions_never_block() {
         !inventory.exists(),
         "the inventory record outlived the host"
     );
+}
+
+/// A stop ends a line host that stopped reading its stdin while a line larger than the
+/// pipe holds is being written to it: the stop's grace starts when the stop is taken, and
+/// at its end the keeper's ladder runs whatever the write is doing. The line cut off
+/// partly written is reported lost, as any part-written line is.
+#[test]
+fn a_stop_ends_a_line_host_that_never_reads_its_stdin_within_the_grace() {
+    let rig = Rig::new("holder-rpc-deaf");
+    rig.launch(&rig.rpc_spec()).unwrap();
+    let host = wait_for_host(&rig).host.unwrap().identity;
+    wait_until(
+        Duration::from_secs(10),
+        "the detached question's answer",
+        || rig.received().iter().any(|line| line.contains("q-start")),
+    );
+    let credentials = rig.credentials();
+    runtime().block_on(async {
+        let mut a = client::hello(&credentials, "instance-a", 1).await.unwrap();
+        let deaf = a
+            .mutate(line("deaf-1", json!({"type": "deaf"})))
+            .await
+            .unwrap();
+        assert_eq!(deaf.state, OpState::Done);
+        wait_until(Duration::from_secs(10), "the host to stop reading", || {
+            rig.received().iter().any(|line| line.contains("deaf"))
+        });
+        // A pipe holds 64 KiB on Linux: this line's write blocks once the pipe is full.
+        let big = line("big-1", json!({"type": "note", "pad": "x".repeat(1 << 20)}));
+        let writer = credentials.clone();
+        let blocked = tokio::spawn(async move { client::mutate_once(&writer, 1, big).await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !blocked.is_finished(),
+            "a line its host doesn't read was answered: {:?}",
+            blocked.await
+        );
+        a.stop("test").await.unwrap();
+        wait_until(
+            thalamus_harness_module::holder::rpc::STDIN_GRACE + stop_bound(),
+            "the host's end within the stop's grace and the keeper's ladder",
+            || thalamus_harness::process_identity::proven_gone(&host),
+        );
+        let cut = tokio::time::timeout(Duration::from_secs(10), blocked)
+            .await
+            .expect("the cut-off line was never answered")
+            .unwrap()
+            .unwrap();
+        assert_eq!(cut.state, OpState::Unknown, "{cut:?}");
+        assert_eq!(cut.result.as_ref().unwrap()["error"], "lost", "{cut:?}");
+    });
 }
 
 /// One call to the holder's host-call listener under `grant`, made for `generation` (none
@@ -2193,7 +2253,8 @@ fn host_calls_go_through_the_holder_at_the_attached_generation() {
 
 /// A mutation whose answer is lost after it reached the host is `unknown`: its op id is
 /// answered from the record and never sent again, and work naming its conflict key is
-/// refused, never sent, until an instance resolves it.
+/// refused, never sent, until an instance resolves it. The refusal names the blocking op
+/// and the subject it was sent with, so the instance knows what to read from the host.
 #[test]
 fn an_unknown_proxied_mutation_blocks_conflicting_work_and_is_never_resent() {
     let rig = Rig::new("holder-proxy-ops");
@@ -2203,26 +2264,33 @@ fn an_unknown_proxied_mutation_blocks_conflicting_work_and_is_never_resent() {
     runtime().block_on(async {
         let mut a = client::hello(&credentials, "instance-a", 1).await.unwrap();
         let grant = a.proxy.clone().unwrap();
-        let call = move |path: &'static str, op: &'static str| {
+        let call_with = move |path: &'static str,
+                              op: &'static str,
+                              more: Vec<(&'static str, String)>| {
             let grant = grant.clone();
             tokio::task::spawn_blocking(move || {
-                proxy_call(
-                    &grant,
-                    Some(1),
-                    "POST",
-                    path,
-                    &[("x-thalamus-op", op), ("x-thalamus-conflict", "session-1")],
-                )
+                let mut headers = vec![("x-thalamus-op", op), ("x-thalamus-conflict", "session-1")];
+                headers.extend(more.iter().map(|(name, value)| (*name, value.as_str())));
+                proxy_call(&grant, Some(1), "POST", path, &headers)
             })
         };
-        let (status, _, body) = call("/mutate?name=lost&mode=lost", "op-lost")
-            .await
-            .unwrap();
+        let call = |path, op| call_with(path, op, Vec::new());
+        let (status, _, body) = call_with(
+            "/mutate?name=lost&mode=lost",
+            "op-lost",
+            vec![("x-thalamus-op-subject", "msg_lost".into())],
+        )
+        .await
+        .unwrap();
         assert_eq!(
             (status, error_code(&body).as_str()),
             (502, "outcome_unknown")
         );
-        assert_eq!(a.op("op-lost").await.unwrap().state, OpState::Unknown);
+        let lost = a.op("op-lost").await.unwrap();
+        assert_eq!(
+            (lost.state, lost.subject.as_deref(), lost.once),
+            (OpState::Unknown, Some("msg_lost"), false)
+        );
         let (status, _, body) = call("/mutate?name=lost&mode=lost", "op-lost")
             .await
             .unwrap();
@@ -2235,12 +2303,42 @@ fn an_unknown_proxied_mutation_blocks_conflicting_work_and_is_never_resent() {
             (status, error_code(&body).as_str()),
             (409, "blocked_by_unknown_op")
         );
+        let refusal: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            (&refusal["code"], &refusal["op_id"], &refusal["subject"]),
+            (
+                &json!("blocked_by_unknown_op"),
+                &json!("op-lost"),
+                &json!("msg_lost")
+            ),
+            "{refusal}"
+        );
+        assert!(refusal["message"].is_string(), "{refusal}");
+        for bad in [String::new(), "two words".into(), "x".repeat(257)] {
+            let (status, _, body) = call_with(
+                "/mutate?name=bad",
+                "op-bad",
+                vec![("x-thalamus-op-subject", bad.clone())],
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                (status, error_code(&body).as_str()),
+                (400, "bad_request"),
+                "{bad:?}"
+            );
+        }
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(rig.mutations("lost"), 1, "the unknown op was sent again");
         assert_eq!(
             rig.mutations("after"),
             0,
             "conflicting work ran behind an unknown op"
+        );
+        assert_eq!(
+            rig.mutations("bad"),
+            0,
+            "a mutation with a bad subject was sent"
         );
         a.resolve("op-lost", json!({"seen": true})).await.unwrap();
         let (status, _, _) = call("/mutate?name=after", "op-after").await.unwrap();

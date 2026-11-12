@@ -33,6 +33,7 @@ fn the_same_history_is_in_sync() {
             standing: Standing::InSync,
             read: 1,
             unstored: vec![],
+            boundary: Some("c".into()),
         }
     );
     assert_eq!(
@@ -41,6 +42,7 @@ fn the_same_history_is_in_sync() {
             standing: Standing::InSync,
             read: 0,
             unstored: vec![],
+            boundary: None,
         }
     );
 }
@@ -55,6 +57,7 @@ fn a_host_with_newer_messages_is_ahead_and_read_only_back_to_the_stores_newest()
             standing: Standing::Ahead(vec!["d".into()]),
             read: 2,
             unstored: vec!["d".into()],
+            boundary: Some("c".into()),
         }
     );
     assert_eq!(
@@ -63,6 +66,7 @@ fn a_host_with_newer_messages_is_ahead_and_read_only_back_to_the_stores_newest()
             standing: Standing::Ahead(vec!["d".into()]),
             read: 2,
             unstored: vec!["d".into()],
+            boundary: Some("c".into()),
         }
     );
     let long: Vec<String> = (0..1000).map(|n| format!("old{n}")).collect();
@@ -74,6 +78,7 @@ fn a_host_with_newer_messages_is_ahead_and_read_only_back_to_the_stores_newest()
             standing: Standing::Ahead(vec!["d".into(), "e".into()]),
             read: 3,
             unstored: vec!["d".into(), "e".into()],
+            boundary: Some("c".into()),
         },
         "the read went past the store's newest message"
     );
@@ -89,6 +94,7 @@ fn a_host_lacking_the_stores_newest_messages_is_behind() {
             standing: Standing::Behind,
             read: 1,
             unstored: vec![],
+            boundary: Some("b".into()),
         }
     );
 }
@@ -104,6 +110,7 @@ fn a_host_on_another_line_is_diverged() {
             standing: Standing::Diverged,
             read: 2,
             unstored: vec!["x".into()],
+            boundary: Some("b".into()),
         }
     );
     assert_eq!(
@@ -112,6 +119,7 @@ fn a_host_on_another_line_is_diverged() {
             standing: Standing::Diverged,
             read: 2,
             unstored: vec!["x".into(), "y".into()],
+            boundary: None,
         }
     );
 }
@@ -125,6 +133,7 @@ fn a_store_with_no_message_takes_the_hosts_whole_history_as_ahead() {
             standing: Standing::Ahead(vec!["a".into(), "b".into()]),
             read: 2,
             unstored: vec!["a".into(), "b".into()],
+            boundary: None,
         }
     );
 }

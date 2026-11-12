@@ -539,11 +539,13 @@ async fn of_two_instances_started_at_once_the_one_losing_the_lease_changes_nothi
         .unwrap();
 }
 
-/// A held host launched with other settings than this build's configuration gives it now
-/// refuses the start, and a drain `restart`'s check names it; neither stops it. A host
-/// launched as the configuration says passes both.
+/// A held host's digests never refuse the start. Of two held hosts whose plugin digests are
+/// this build's, one launched with other settings, both are adopted, that one flagged, and
+/// a restart into this build keeps them; neither check stops a host. A host whose plugin
+/// digest differs is to be replaced: it isn't adopted, and a restart into this build stops
+/// the hosts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_host_held_with_other_digests_refuses_the_start_and_ends_a_restart() {
+async fn held_digests_never_refuse_the_start_and_only_a_plugin_difference_ends_a_restart() {
     let data = tempfile::tempdir().unwrap();
     for (path, content) in [("bin/opencode", "opencode"), ("plugin/index.ts", "bridge")] {
         let path = data.path().join(path);
@@ -562,39 +564,95 @@ async fn a_host_held_with_other_digests_refuses_the_start_and_ends_a_restart() {
     let expected = crate::holder::digest::expected(data.path())
         .remove("opencode2")
         .expect("the server's digests");
-    let other = crate::holder::compat::Digests {
+    let other_launch = crate::holder::compat::Digests {
         launch: "sha256:launched-with-other-settings".into(),
         ..expected.clone()
     };
-    let mut launched = held_with(data.path(), "opencode2", &[], Some(other));
-    let dir = launched.dir.clone();
-    let compat = crate::wire::start_compat(data.path());
-    let problems = check_holders(&dir, &compat, Duration::from_secs(5)).await;
-    assert!(
-        problems.len() == 1 && problems[0].contains("launch digest"),
-        "{problems:?}"
-    );
-    let differs = crate::holder::digest::differs_from_held(data.path());
-    assert_eq!(differs.len(), 1, "{differs:?}");
-    let record =
-        crate::holder::record::read_record(&crate::holder::record::record_path(&dir, "opencode2"))
-            .unwrap()
-            .unwrap();
-    assert!(!record.stopped, "the check stopped the host");
-    assert!(matches!(record::absence(&record), Absence::NotProven(_)));
-    tokio::task::spawn_blocking(move || end(&mut launched))
-        .await
-        .unwrap();
-    let mut same = held_with(data.path(), "opencode2", &[], Some(expected));
+    let mut flagged = held_with(data.path(), "opencode2", &[], Some(other_launch));
+    let mut same = held_with(data.path(), "second", &[], Some(expected.clone()));
+    let dir = flagged.dir.clone();
+    let mut compat = crate::wire::start_compat(data.path());
+    // A second configured host, expected exactly as it was launched.
+    compat
+        .digests
+        .insert("second".into(), expected.clone().into());
     assert_eq!(
         check_holders(&dir, &compat, Duration::from_secs(5)).await,
-        Vec::<String>::new()
+        Vec::<String>::new(),
+        "a launch digest refused the start"
     );
     assert_eq!(
-        crate::holder::digest::differs_from_held(data.path()),
-        Vec::<String>::new()
+        compat.judged.flagged().into_keys().collect::<Vec<_>>(),
+        ["opencode2"]
     );
-    tokio::task::spawn_blocking(move || end(&mut same))
+    for host in ["opencode2", "second"] {
+        let classified = crate::holder::classify::classify(
+            &dir,
+            &crate::holder::record::record_path(&dir, host),
+            1,
+            Duration::from_secs(5),
+            tokio::sync::mpsc::unbounded_channel().0,
+            None,
+            &compat,
+        )
+        .await;
+        assert!(
+            matches!(classified, crate::holder::classify::Classification::Live(_)),
+            "{host}: {classified:?}"
+        );
+    }
+    assert_eq!(
+        crate::holder::digest::not_adoptable(data.path()),
+        Vec::<String>::new(),
+        "a launch digest ended a restart"
+    );
+    for host in ["opencode2", "second"] {
+        let record =
+            crate::holder::record::read_record(&crate::holder::record::record_path(&dir, host))
+                .unwrap()
+                .unwrap();
+        assert!(!record.stopped, "the check stopped {host}");
+        assert!(matches!(record::absence(&record), Absence::NotProven(_)));
+    }
+    tokio::task::spawn_blocking(move || {
+        end(&mut flagged);
+        end(&mut same);
+    })
+    .await
+    .unwrap();
+
+    let other_plugin = crate::holder::compat::Digests {
+        plugin: "sha256:another-plugin".into(),
+        ..expected
+    };
+    let mut replaced = held_with(data.path(), "opencode2", &[], Some(other_plugin));
+    let compat = crate::wire::start_compat(data.path());
+    assert_eq!(
+        check_holders(&dir, &compat, Duration::from_secs(5)).await,
+        Vec::<String>::new(),
+        "a plugin digest refused the start"
+    );
+    let classified = crate::holder::classify::classify(
+        &dir,
+        &crate::holder::record::record_path(&dir, "opencode2"),
+        2,
+        Duration::from_secs(5),
+        tokio::sync::mpsc::unbounded_channel().0,
+        None,
+        &compat,
+    )
+    .await;
+    assert!(
+        matches!(&classified, crate::holder::classify::Classification::Unknown(why) if why.contains("to be replaced")),
+        "{classified:?}"
+    );
+    drop(classified);
+    let refused = crate::holder::digest::not_adoptable(data.path());
+    assert!(
+        refused.len() == 1 && refused[0].contains("plugin digest"),
+        "{refused:?}"
+    );
+    tokio::task::spawn_blocking(move || end(&mut replaced))
         .await
         .unwrap();
 }

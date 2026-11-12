@@ -394,6 +394,8 @@ impl Rig {
             end_runs: Some(super::super::supervise::runner_ends(
                 std::sync::Arc::downgrade(&open_tests::runner(&self.f)),
             )),
+            session_files: Default::default(),
+            test_hook: None,
         }
     }
 

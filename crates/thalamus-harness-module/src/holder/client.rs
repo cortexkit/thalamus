@@ -430,6 +430,13 @@ pub struct Mutation {
     pub method: String,
     pub path: String,
     pub body: Option<serde_json::Value>,
+    /// This op id is never sent again, by this instance or a later one, so the holder
+    /// drops its record once the op is done. Leave it false for an op a stored intent may
+    /// send again: the holder then keeps its record and answers a repeat from it.
+    pub once: bool,
+    /// What the op is about in the host's own terms, so its outcome can be read from the
+    /// host later; the holder stores it and never interprets it.
+    pub subject: Option<String>,
 }
 
 impl Mutation {
@@ -446,6 +453,8 @@ impl Mutation {
             method: self.method,
             path: self.path,
             body: self.body,
+            once: self.once,
+            subject: self.subject,
         }
     }
 }
@@ -561,6 +570,15 @@ async fn hello_inner(
     )
     .await?;
     let mut answer = expect(&mut reader).await?;
+    // A host left unadopted because this build's plugin digest couldn't be computed is
+    // measured again at each ask; every other host keeps the measurement its start judged.
+    let again = match (compat, &answer) {
+        (Some(compat), FromHolder::Offered { record, .. } | FromHolder::Welcome { record, .. }) => {
+            compat.measured_again(record).await
+        }
+        _ => None,
+    };
+    let compat = again.as_ref().or(compat);
     if let (Some(compat), FromHolder::Offered { record, .. }) = (compat, &answer) {
         // Dropping the connection here leaves the holder exactly as it was.
         compat.check(record).map_err(ClientError::Skew)?;

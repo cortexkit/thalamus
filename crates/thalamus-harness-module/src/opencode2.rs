@@ -381,7 +381,50 @@ enum Reached {
         holder: thalamus_harness::process_identity::ProcessIdentity,
         reason: &'static str,
         then: Option<Value>,
+        /// This caller's claim on the ending ([`Opencode2Host::ending`]): held while it
+        /// ends the runs, dropped once it has recorded them ended, or failed, or was
+        /// cancelled, which lets the callers waiting on it go on.
+        claim: tokio::sync::watch::Sender<()>,
     },
+    /// Another caller is ending the runs of a dead holder: wait until `done` closes, then
+    /// reach the server again.
+    Wait(tokio::sync::watch::Receiver<()>),
+}
+
+/// A dead holder's runs being ended by the caller that claimed it ([`Reached::EndRuns`]).
+/// `done` closes when that caller drops its claim.
+struct Ending {
+    holder: thalamus_harness::process_identity::ProcessIdentity,
+    done: tokio::sync::watch::Receiver<()>,
+}
+
+impl Ending {
+    fn open(&self) -> bool {
+        // The receiver errs once the claim's sender is dropped.
+        self.done.has_changed().is_ok()
+    }
+}
+
+/// What a test puts in place of ending the server's runs and of launching a server, to
+/// order callers deterministically without a runner or an OpenCode 2 executable.
+#[cfg(test)]
+#[derive(Default)]
+struct TestSeams {
+    #[allow(clippy::type_complexity)]
+    end_runs: OnceLock<
+        Box<
+            dyn Fn(
+                    String,
+                )
+                    -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Value>> + Send>>
+                + Send
+                + Sync,
+        >,
+    >,
+    #[allow(clippy::type_complexity)]
+    launch: OnceLock<Box<dyn Fn() -> Result<Arc<Client>, Value> + Send + Sync>>,
+    /// How many times a caller started waiting for another caller's ending.
+    waits: std::sync::atomic::AtomicUsize,
 }
 
 /// How the watcher keeps the shared server up between operations ([`watch`]). Every
@@ -701,6 +744,13 @@ pub struct Opencode2Host {
     /// The holder whose server's runs this instance has ended. A record found Gone again
     /// after its runs ended starts a new server straight away.
     runs_ended_for: Mutex<Option<thalamus_harness::process_identity::ProcessIdentity>>,
+    /// The ending of a dead holder's runs that one caller has taken on, while it runs.
+    /// Opened under `server`'s lock, so exactly one caller ends a holder's runs; every
+    /// other caller waits for it, and no server starts until it is over.
+    ending: Mutex<Option<Ending>>,
+    /// Stand-ins a test puts in place of ending runs and launching a server.
+    #[cfg(test)]
+    seams: TestSeams,
     /// How long an attach waits for the holder's answer, and how often an Unknown
     /// server's holder is asked again ([`crate::holder::hello_wait`],
     /// [`crate::holder::reask_every`]); tests shorten them.
@@ -1131,6 +1181,9 @@ impl Opencode2Host {
             adoption: Mutex::new(Adoption::NotClassified),
             lost_holder: Mutex::new(None),
             runs_ended_for: Mutex::new(None),
+            ending: Mutex::new(None),
+            #[cfg(test)]
+            seams: TestSeams::default(),
             waits: Mutex::new((crate::holder::hello_wait(), crate::holder::reask_every())),
             health: OnceLock::new(),
             vault_relay: OnceLock::new(),
@@ -1718,14 +1771,29 @@ impl Opencode2Host {
                     holder,
                     reason,
                     then,
+                    claim,
                 } => {
                     // Outside the server's lock: ending a run takes its session's lock, and
                     // an operation holding a session's lock may be waiting for the server.
+                    // A failure drops the claim with the runs not recorded ended, so the
+                    // next caller claims the ending again.
                     self.end_runs(reason).await?;
+                    // Recorded before the claim is dropped: a caller the claim kept waiting
+                    // then finds the runs ended and goes on to a new server.
                     *self.runs_ended_for.lock().unwrap() = Some(holder);
+                    drop(claim);
                     if let Some(refusal) = then {
                         return Err(refusal);
                     }
+                }
+                Reached::Wait(mut done) => {
+                    #[cfg(test)]
+                    self.seams
+                        .waits
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    // Outside the server's lock, like the ending it waits for. It closes
+                    // however that ending turns out; the next reach tells which.
+                    let _ = done.changed().await;
                 }
             }
         }
@@ -1752,11 +1820,11 @@ impl Opencode2Host {
                         held::End::Exit(notice) => {
                             tracing::warn!(target: "opencode2", holder, reason = notice.reason.as_str(),
                                 "the held OpenCode 2 server ended; a new one starts once its holder has exited");
-                            return Ok(Reached::EndRuns {
-                                holder: record.holder.identity,
-                                reason: crate::runner::held_ends::reason_of(Some(notice.reason)),
-                                then: None,
-                            });
+                            return Ok(self.end_runs_once(
+                                record.holder.identity,
+                                crate::runner::held_ends::reason_of(Some(notice.reason)),
+                                None,
+                            ));
                         }
                         held::End::Lost(why) => {
                             tracing::warn!(target: "opencode2", holder, %why,
@@ -1775,6 +1843,10 @@ impl Opencode2Host {
     /// End the runs on the server `interrupted` with `reason`, from its holder's evidence
     /// (`crate::runner::held_ends`).
     async fn end_runs(&self, reason: &str) -> Result<(), Value> {
+        #[cfg(test)]
+        if let Some(seam) = self.seams.end_runs.get() {
+            return seam(reason.to_owned()).await;
+        }
         let Some(runner) = self.runner.get().and_then(std::sync::Weak::upgrade) else {
             return Ok(());
         };
@@ -1801,11 +1873,58 @@ impl Opencode2Host {
         use crate::holder::classify::{holder_lost, HOLDER_LOSS_BOUND};
         let gone = holder_lost(record, HOLDER_LOSS_BOUND).await?;
         *self.lost_holder.lock().unwrap() = Some(record.holder.identity.clone());
-        gone.then(|| Reached::EndRuns {
-            holder: record.holder.identity.clone(),
-            reason: crate::runner::held_ends::HOLDER_LOST,
-            then: None,
+        gone.then(|| {
+            self.end_runs_once(
+                record.holder.identity.clone(),
+                crate::runner::held_ends::HOLDER_LOST,
+                None,
+            )
         })
+    }
+
+    /// Under the server's lock: the duty to end `holder`'s runs with `reason` (then
+    /// answering `then`), claimed for this caller, or, while another caller has claimed an
+    /// ending, a wait for it. Two callers each ending the runs could otherwise end runs
+    /// that a new server took in between, since ending a held host's runs ends every live
+    /// OpenCode 2 run ([`crate::runner::held_ends::HeldHost::Opencode2`]).
+    fn end_runs_once(
+        &self,
+        holder: thalamus_harness::process_identity::ProcessIdentity,
+        reason: &'static str,
+        then: Option<Value>,
+    ) -> Reached {
+        let mut ending = self.ending.lock().unwrap();
+        if let Some(open) = ending.as_ref().filter(|ending| ending.open()) {
+            if open.holder != holder {
+                // Not expected: a new holder starts only once no ending is open.
+                tracing::warn!(target: "opencode2", ending = open.holder.pid, holder = holder.pid,
+                    "another holder's runs are being ended; this one's end once that is over");
+            }
+            return Reached::Wait(open.done.clone());
+        }
+        let (claim, done) = tokio::sync::watch::channel(());
+        *ending = Some(Ending {
+            holder: holder.clone(),
+            done,
+        });
+        Reached::EndRuns {
+            holder,
+            reason,
+            then,
+            claim,
+        }
+    }
+
+    /// Under the server's lock: a wait for the ending another caller has claimed, if one
+    /// is open. No server starts while one is, so the ending can't reach a new server's
+    /// runs.
+    fn ending_open(&self) -> Option<Reached> {
+        self.ending
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|ending| ending.open())
+            .map(|ending| Reached::Wait(ending.done.clone()))
     }
 
     /// Stop naming the server in `server`, if any, and drop its attachment: its holder
@@ -1894,20 +2013,23 @@ impl Opencode2Host {
                 let holder = attached.record.holder.identity.clone();
                 drop(attached);
                 self.mark_known();
-                return Ok(Reached::EndRuns {
+                return Ok(self.end_runs_once(
                     holder,
-                    reason: reason_of(Some(notice.reason)),
-                    then: Some(refusal(
+                    reason_of(Some(notice.reason)),
+                    Some(refusal(
                         "host_unavailable",
                         format!(
                             "the OpenCode 2 server ended ({}) while no module was attached; a new one starts once its holder has exited",
                             notice.reason.as_str()
                         ),
                     )),
-                });
+                ));
             }
             Classification::Gone(found) => {
-                // Its runs end before a new server starts.
+                // Its runs end before a new server starts. A new server starts only once
+                // `runs_ended_for` names this holder, which the one caller that claimed
+                // the ending sets when it has ended them; until then every caller here
+                // claims the ending or waits for it.
                 let holder = &found.holder.identity;
                 if self.runs_ended_for.lock().unwrap().as_ref() != Some(holder) {
                     let lost = self.lost_holder.lock().unwrap().as_ref() == Some(holder);
@@ -1916,16 +2038,18 @@ impl Opencode2Host {
                     } else {
                         reason_of(found.exit_reason)
                     };
-                    return Ok(Reached::EndRuns {
-                        holder: holder.clone(),
-                        reason,
-                        then: None,
-                    });
+                    return Ok(self.end_runs_once(holder.clone(), reason, None));
+                }
+                if let Some(wait) = self.ending_open() {
+                    return Ok(wait);
                 }
                 self.mark_known();
                 return self.launch(server, generation).await.map(Reached::Client);
             }
             Classification::Absent => {
+                if let Some(wait) = self.ending_open() {
+                    return Ok(wait);
+                }
                 self.mark_known();
                 return self.launch(server, generation).await.map(Reached::Client);
             }
@@ -1980,6 +2104,10 @@ impl Opencode2Host {
         server: &mut Option<Server>,
         generation: u64,
     ) -> Result<Arc<Client>, Value> {
+        #[cfg(test)]
+        if let Some(seam) = self.seams.launch.get() {
+            return seam();
+        }
         let unavailable = |error: &dyn std::fmt::Display| {
             tracing::warn!(target: "opencode2", %error, "the OpenCode 2 server did not start");
             refusal("host_unavailable", error)
@@ -3409,6 +3537,149 @@ mod tests {
 
     fn row(id: &str, text: &str) -> Value {
         json!({"id": id, "type": "user", "text": text})
+    }
+
+    /// A dead holder's runs end once, by the one caller that claimed the ending. A second
+    /// caller that finds the holder gone meanwhile waits for that ending rather than ending
+    /// the runs again, and no server starts until it is over: a second, late ending would
+    /// end the runs of the server started after the first, since ending a held host's runs
+    /// ends every live OpenCode 2 run.
+    #[tokio::test]
+    async fn a_dead_holders_runs_end_once_and_spare_the_next_servers_runs() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let root = tempfile::tempdir().unwrap();
+        let (_, ledger) = crate::tests::open(&root.path().join("store.db"));
+        let host = Arc::new(Opencode2Host::new(
+            ledger,
+            Config {
+                executable: root.path().join("opencode"),
+                plugin: root.path().join("plugin"),
+                providers: json!({}),
+                hosts: Default::default(),
+            },
+            root.path(),
+        ));
+        // The server's holder record names a holder that has exited: Gone.
+        let mut exited = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let identity = thalamus_harness::process_identity::read_identity(exited.id())
+            .unwrap()
+            .unwrap();
+        exited.kill().unwrap();
+        exited.wait().unwrap();
+        let record = crate::holder::record::HolderRecord {
+            version: crate::holder::record::RECORD_VERSION,
+            host_id: held::HOST_ID.into(),
+            holder: crate::holder::record::HolderEntry {
+                identity,
+                exe_digest: "sha256:aa".into(),
+                protocol: crate::holder::protocol::HOLDER_PROTOCOL.into(),
+            },
+            keeper: None,
+            host: None,
+            control_endpoint: "127.0.0.1:1".into(),
+            launch_digest: String::new(),
+            digest_algorithm: None,
+            plugin: crate::holder::record::PluginEntry::default(),
+            highest_generation: 0,
+            instance: None,
+            pi: None,
+            pin: "/proc/self/exe".into(),
+            stopped: false,
+            exit_reason: None,
+            exit_status: None,
+        };
+        std::fs::create_dir_all(&host.holders_dir).unwrap();
+        crate::holder::record::write_record(&host.record_path(), &record).unwrap();
+
+        // The runs on the server, by name: live or ended.
+        let runs = Arc::new(Mutex::new(BTreeMap::<&str, bool>::new()));
+        let ends = Arc::new(AtomicUsize::new(0));
+        let launches = Arc::new(AtomicUsize::new(0));
+        let (entered, entered_seen) = tokio::sync::oneshot::channel::<()>();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let first = Mutex::new(Some((entered, released)));
+        let seam_runs = runs.clone();
+        let seam_ends = ends.clone();
+        let set = host.seams.end_runs.set(Box::new(move |_reason| {
+            let runs = seam_runs.clone();
+            let ends = seam_ends.clone();
+            // The first ending is held at its start until the test lets it go.
+            let first = first.lock().unwrap().take();
+            Box::pin(async move {
+                ends.fetch_add(1, SeqCst);
+                if let Some((entered, released)) = first {
+                    let _ = entered.send(());
+                    let _ = released.await;
+                }
+                // As ending a held host's runs does: every run live now ends.
+                for live in runs.lock().unwrap().values_mut() {
+                    *live = false;
+                }
+                Ok(())
+            })
+        }));
+        assert!(set.is_ok());
+        let seam_runs = runs.clone();
+        let seam_launches = launches.clone();
+        let set = host.seams.launch.set(Box::new(move || {
+            // A new server starts, and a run begins on it straight away.
+            if seam_launches.fetch_add(1, SeqCst) == 0 {
+                seam_runs.lock().unwrap().insert("on the new server", true);
+            }
+            Ok(Arc::new(
+                Client::new(thalamus_harness_opencode::http::ServerEndpoint {
+                    base_url: "http://127.0.0.1:9/".into(),
+                    password: "unused".into(),
+                })
+                .unwrap(),
+            ))
+        }));
+        assert!(set.is_ok());
+
+        let reach = |host: &Arc<Opencode2Host>| {
+            let host = host.clone();
+            tokio::spawn(async move { host.client().await.map(|_| ()) })
+        };
+        let first_caller = reach(&host);
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered_seen)
+            .await
+            .expect("the first caller never began ending the runs")
+            .unwrap();
+        let second_caller = reach(&host);
+        // The second caller either waits for the first one's ending, or finishes without.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while host.seams.waits.load(SeqCst) == 0 && !second_caller.is_finished() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the second caller neither waited nor finished");
+        let second_waited = !second_caller.is_finished();
+        let launched_during_the_ending = launches.load(SeqCst);
+        release.send(()).unwrap();
+        first_caller.await.unwrap().unwrap();
+        second_caller.await.unwrap().unwrap();
+        // A later caller reaches a server again, and ends nothing either.
+        host.client().await.unwrap();
+
+        assert_eq!(
+            runs.lock().unwrap().get("on the new server"),
+            Some(&true),
+            "the run on the new server was ended by the dead holder's second ending"
+        );
+        assert_eq!(ends.load(SeqCst), 1, "the dead holder's runs ended twice");
+        assert!(
+            second_waited,
+            "the second caller didn't wait for the ending"
+        );
+        assert_eq!(
+            launched_during_the_ending, 0,
+            "a server started while the dead holder's runs were being ended"
+        );
+        assert!(launches.load(SeqCst) >= 1, "no new server started");
     }
 
     /// While the vault relay is switched on, the server and its logins load the vault
