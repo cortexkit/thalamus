@@ -1150,7 +1150,8 @@ async fn real_claude_code_runs_first_request_goes_out_on_the_account_routing_cho
 /// it chose (the gateway's own classification of the 429) is the account's usage limit:
 /// the run's error says so by code (`account_limit_exhausted`), `transient`, with the 429's
 /// status and the reset time the gateway worked out from the provider's `retry-after`. A
-/// refused sign-in needs one; a refused request fails the same way again.
+/// refused sign-in (401) is `auth_required`: the run needs a new sign-in. A refused
+/// request (400) is `permanent`: sent again, it fails the same way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_turns_ending_on_a_provider_refusal_carry_its_class() {
