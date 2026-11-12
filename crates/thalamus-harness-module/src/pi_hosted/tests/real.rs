@@ -1263,9 +1263,9 @@ async fn real_hosted_pi_heads_auth_plugin_reads_its_share_through_the_vault_rela
 }
 
 /// A Pi run whose provider answers that the account reached its usage limit (a 429) and
-/// whose auth plugin reports that limit through the extension's routing accessor, the way
-/// the Anthropic auth plugin's next release sends its `exhausted` report. On Pi nothing asks
-/// routing for an account (the auth plugin never calls `accountFor`), so the report
+/// whose auth plugin reports that limit through the extension's routing accessor as an
+/// `exhausted` report. On Pi nothing asks routing for an account (the auth plugin never
+/// calls `accountFor`), so the report
 /// belongs to no admission: the relay drops it, routing hears nothing, and the runner holds
 /// no typed sign that the account side ended the run. The run's error stays Pi's own
 /// provider error, with no account code. It can become an account wait only once a Pi

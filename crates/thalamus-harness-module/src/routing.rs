@@ -461,7 +461,7 @@ pub(crate) struct Selection {
     /// same as a float, `retry_after_secs`), else a hold's `until_ms` counted from the
     /// answer.
     pub retry_after_secs: Option<f64>,
-    /// When the walled account's own limit resets, in Unix milliseconds: routing's
+    /// When the refused account's own usage limit resets, in Unix milliseconds: routing's
     /// `reset_at_ms` (also read as `resets_at_ms`), and nothing else.
     pub resets_at_ms: Option<u64>,
 }
@@ -481,10 +481,10 @@ impl Selection {
 /// The times a routing refusal's `detail` names, as [`Selection`] keeps them, the answer
 /// having arrived at `now_ms`. The two members mean different things to a caller:
 /// `retry_after_secs` is when to ask again and takes precedence, while `resets_at_ms` is
-/// only the walled account's own reset. A hold's `until_ms` is routing saying when to ask
-/// again, so without a `retry_after_s` it becomes the wait from this answer to that time,
-/// in whole seconds rounded up and never below zero; it never stands for the account's
-/// reset. A value that isn't a finite, non-negative number is left out.
+/// only the refused account's own usage-limit reset. A hold's `until_ms` is routing
+/// saying when to ask again, so without a `retry_after_s` it becomes the wait from this
+/// answer to that time, in whole seconds rounded up and never below zero; it never stands
+/// for the account's reset. A value that isn't a finite, non-negative number is left out.
 fn refusal_timing(detail: &Value, now_ms: u64) -> (Option<f64>, Option<u64>) {
     let retry_after_secs = detail["retry_after_s"]
         .as_u64()
@@ -534,8 +534,9 @@ pub(crate) enum AccountEvent {
 }
 
 /// The run-error `provider_code` for routing's `route.account_for` refusal `code`: the
-/// llm-runner contract's reference mapping (§12.1). Every code the table doesn't name is
-/// final, never a wait: callers hold work for a wait code and ask again for as long as it
+/// reference mapping in the llm-runner contract (`cortexkit-role-llm-runner`'s
+/// CONTRACT.md, §12.1). Every code the table doesn't name is final, never a wait:
+/// callers hold work for a wait code and ask again for as long as it
 /// lasts, so a refusal waiting can't cure must never read as one. Routing's own retry
 /// classes agree (an unknown code is permanent there too).
 pub(crate) fn run_error_code(code: &str) -> &'static str {
@@ -648,7 +649,9 @@ pub(crate) struct Relay {
     /// never counts the same 429 twice.
     limited: Mutex<BTreeSet<String>>,
     /// The newest [`AccountEvent`] of each run, by session and run, until the run's
-    /// admissions are released. Never stored, and never locked while anything is stored.
+    /// admissions are released. Kept in memory only: nothing of it is written to the
+    /// store, and its lock is never held while the relay writes an observation to the
+    /// outbox.
     account_events: Mutex<BTreeMap<(String, String), AccountEvent>>,
 }
 

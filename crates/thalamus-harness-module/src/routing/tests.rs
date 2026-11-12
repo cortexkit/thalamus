@@ -1967,8 +1967,9 @@ async fn typed_gateway_credential_refusal_requires_the_matching_live_gateway_adm
 }
 
 /// The llm-runner contract's reference mapping from routing's `route.account_for` refusal
-/// codes to a run error's `provider_code` (§12.1), row by row, and every code the table
-/// doesn't name, routing's own `auth_required` among them, final rather than a wait.
+/// codes to a run error's `provider_code` (`cortexkit-role-llm-runner`'s CONTRACT.md,
+/// §12.1), row by row, and every code the table doesn't name, routing's own
+/// `auth_required` among them, final rather than a wait.
 #[test]
 fn routing_codes_map_to_run_error_codes_as_the_contract_table_says() {
     let rows: [(&[&str], &str); 3] = [
