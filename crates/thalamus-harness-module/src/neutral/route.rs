@@ -193,12 +193,15 @@ impl Route for ProviderRoute {
             )
             .await
             .map_err(open_error)?;
-        // An SDK-proven unsent request can be asked again. A stale handle is safe too:
-        // the SDK rejected the old handle locally, before writing any request bytes.
-        // This handle API drops error-frame origin flags, so route error codes alone
-        // do not prove the daemon refused before forwarding; that proof would require
-        // the managed-call API. Every other error keeps the ordinary refusal/no-answer
-        // behaviour, because the provider may already have acted on the request.
+        // Two errors prove the provider never saw the request, so it can be asked again:
+        // one the daemon client marks as never forwarded, and a handle the client had
+        // already retired, which it rejects before writing any request bytes. An error
+        // code alone proves nothing here: `request` on a route handle doesn't say whether
+        // the daemon or the provider wrote an error frame, so a daemon refusal can't be
+        // told from the provider's own. (The client's `call`, which opens the route
+        // itself, does report that; this path doesn't use it yet.) Every other error
+        // keeps the ordinary refusal or no-answer behaviour, because the provider may
+        // already have acted on the request.
         consumer
             .request(&route, body, options)
             .await

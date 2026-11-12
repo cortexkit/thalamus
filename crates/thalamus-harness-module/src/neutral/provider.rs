@@ -90,8 +90,11 @@ pub async fn notice(route: &dyn Route, request: &NoticeRequest) -> Option<Notice
     notice_observed(route, request).await.0
 }
 
-/// Also reports whether the absence clock can be cleared, even when the provider's
-/// answer is a refusal that leaves the notice owed.
+/// [`notice`], and whether the provider took the call at all. Any answer of its own
+/// counts, a refusal that leaves the notice owed included: the provider is back, so the
+/// caller ends the wait it keeps for a provider that is away
+/// ([`crate::absent::AwayClock`], which bounds how long a session's steps are asked
+/// again).
 pub(crate) async fn notice_observed(
     route: &dyn Route,
     request: &NoticeRequest,
