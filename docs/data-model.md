@@ -140,6 +140,12 @@ affected sessions onto new history lines and records a `store_restored` event, b
 anything is served. [The module README](../crates/thalamus-harness-module/README.md#operator-placing-a-restored-store)
 describes placing a restored store with `restore-install`.
 
+`restore-install` refuses before changing the data folder if any holder record names
+processes not proven gone (`hosts-may-be-alive`, exit `1`), or a record cannot be read.
+Kept hosts can outlive the module and carry runs and messages newer than the restored
+store. Stop the module with a terminal stop (`ck module stop thalamus-harness`), which
+ends its hosts, then run the restore again; a restart-mode stop is not enough.
+
 ## 5. The rollback floor
 
 Migrations are one-way. Once a new build raises a chain the previous build also
