@@ -58,7 +58,7 @@ async fn send(f: &super::super::stand_in::Fixture, binding: &Binding, session: &
 async fn admit(f: &super::super::stand_in::Fixture, session: &str) {
     let admission = f
         .runner
-        .admit_account(session, "anthropic", "opus", None)
+        .admit_account(session, "anthropic", "opus", None, false)
         .await;
     assert!(matches!(admission, Admission::Chosen(_)), "{admission:?}");
 }
@@ -321,4 +321,367 @@ async fn a_refused_key_on_a_run_routing_admitted_nothing_for_sends_nothing() {
     fail(&f, &session, refused_401()).await;
     let o = observed(&fake, 1).await;
     assert_eq!(kinds(&o), ["run_finished"], "{o:?}");
+}
+
+/// Routing's refusal of one of the run's model requests, asked as a host whose request is
+/// `withheld` (sent nothing) when routing gives it no account, or as one that sends anyway.
+async fn refuse(
+    f: &super::super::stand_in::Fixture,
+    fake: &Fake,
+    session: &str,
+    refusal: Value,
+    withheld: bool,
+) {
+    *fake.answer.lock().unwrap() = Err(refusal);
+    let admission = f
+        .runner
+        .admit_account(session, "anthropic", "opus", None, withheld)
+        .await;
+    assert!(
+        matches!(
+            admission,
+            Admission::Refused(_) | Admission::Unavailable(_) | Admission::Hold { .. }
+        ),
+        "{admission:?}"
+    );
+    *fake.answer.lock().unwrap() =
+        Ok(json!({"account": {"account_id": "a", "credential_id": "c"}}));
+}
+
+/// A connection the provider cut: no account's doing.
+fn cut_stream() -> Value {
+    json!({"type": "provider.transport", "message": "socket hang up: the stream was cut",
+        "status": 503, "retryAfterMs": 2_500})
+}
+
+/// How the run's end reads to a caller: `run.status`'s error and the head's
+/// `last_run_error`.
+async fn read_end(
+    f: &super::super::stand_in::Fixture,
+    binding: &Binding,
+    run: &str,
+) -> (Value, Value) {
+    let status = f
+        .call(binding, "run.status", json!({"run_id": run}))
+        .await
+        .unwrap();
+    let head = f.call(binding, "session.head", json!({})).await.unwrap();
+    (status, head)
+}
+
+/// A run whose request routing refused an account, and which the host then failed for
+/// want of one, ends with routing's answer as its error, never the host's text: the
+/// mapped code, routing's code verbatim and the times routing named. `run.status` and the
+/// head say the same, from the same record. Nothing of the host's error is left in it.
+#[tokio::test]
+async fn a_withheld_refusal_builds_the_runs_error_from_routings_answer() {
+    let (f, binding, session, fake) = started(false).await;
+    refuse(
+        &f,
+        &fake,
+        &session,
+        json!({"code": "account_pool_exhausted",
+            "detail": {"retry_after_s": 120, "reset_at_ms": 4_102_444_800_000u64}}),
+        true,
+    )
+    .await;
+    let ended = fail(
+        &f,
+        &session,
+        json!({"type": "provider.invalid-request", "message": "thalamus gateway: routing refused the session an account (account_pool_exhausted)", "status": 400}),
+    )
+    .await;
+    let error = ended.error.clone().unwrap();
+    assert_eq!(
+        error,
+        json!({"class": "transient",
+            "message": "the account's usage limit is reached; continue the work once it resets",
+            "provider_code": "account_limit_exhausted", "retry_after_secs": 120.0,
+            "resets_at_ms": 4_102_444_800_000u64, "routing_code": "account_pool_exhausted"})
+    );
+    let (status, head) = read_end(&f, &binding, &ended.run_id).await;
+    assert_eq!(status["error"], error, "{status}");
+    assert_eq!(
+        head["last_run_error"],
+        json!({"class": "transient", "retry_after_secs": 120.0,
+            "resets_at_ms": 4_102_444_800_000u64, "provider_code": "account_limit_exhausted"}),
+        "{head}"
+    );
+    // The run held no admission, so routing hears nothing of it.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, method, _)| method == "route.account_observe"),
+        "routing heard of a run it admitted nothing for"
+    );
+}
+
+/// Each routing code a withheld refusal names maps as the contract's table says, a code
+/// the table doesn't name to final; an unreachable router to a selection refused with no
+/// routing code. A refusal or unreachable router the request went out despite explains
+/// nothing that happened next, and the host's error stands.
+#[tokio::test]
+async fn refusals_and_unreachable_routing_build_errors_only_when_withheld() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cases = [
+        (
+            json!({"code": "account_selection_unavailable", "detail": {"retry_after_s": 30}}),
+            json!({"class": "transient", "provider_code": "account_selection_refused",
+                "routing_code": "account_selection_unavailable", "retry_after_secs": 30.0}),
+        ),
+        (
+            json!({"code": "account_not_authorized", "detail": {"account": "acct2"}}),
+            json!({"class": "permanent", "provider_code": "account_selection_final",
+                "routing_code": "account_not_authorized"}),
+        ),
+        (
+            json!({"code": "route_state_unavailable", "detail": {"retry_after_s": 60}}),
+            json!({"class": "permanent", "provider_code": "account_selection_final",
+                "routing_code": "route_state_unavailable", "retry_after_secs": 60.0}),
+        ),
+        (
+            json!({"code": "account_hold", "detail": {"until_ms": 4_102_444_800_000u64}}),
+            json!({"class": "transient", "provider_code": "account_limit_exhausted",
+                "routing_code": "account_hold", "resets_at_ms": 4_102_444_800_000u64}),
+        ),
+        // Unreachable: the fake answers a refusal naming no code as a call nothing answered.
+        (
+            Value::Null,
+            json!({"class": "transient", "provider_code": "account_selection_refused"}),
+        ),
+    ];
+    for (refusal, expected) in cases {
+        for withheld in [true, false] {
+            let (f, _binding, session, fake) = started(false).await;
+            if refusal.is_null() {
+                fake.unreachable.store(true, Relaxed);
+            }
+            refuse(&f, &fake, &session, refusal.clone(), withheld).await;
+            fake.unreachable.store(false, Relaxed);
+            let ended = fail(&f, &session, cut_stream()).await;
+            let error = ended.error.unwrap();
+            if !withheld {
+                assert_eq!(
+                    error["provider_code"], "provider.transport",
+                    "{refusal}: {error}"
+                );
+                assert_eq!(error["message"], "socket hang up: the stream was cut");
+                assert!(error.get("routing_code").is_none(), "{error}");
+                continue;
+            }
+            for (key, value) in expected.as_object().unwrap() {
+                assert_eq!(&error[key], value, "{refusal}: {key}: {error}");
+            }
+            for absent in ["status", "retry_after_secs", "resets_at_ms", "routing_code"] {
+                if expected.get(absent).is_none() {
+                    assert!(error.get(absent).is_none(), "{refusal}: {absent}: {error}");
+                }
+            }
+            assert!(
+                !error["message"].as_str().unwrap().contains("socket"),
+                "{error}"
+            );
+        }
+    }
+}
+
+/// A usage limit routing heard of from the auth plugin's `exhausted` report, for the run's
+/// held admission, builds the run's error with the report's reset time; routing still
+/// hears the run's end read from the host's 429, exactly as before: the limit once, then
+/// the release, and no backoff the rebuilt error (a transient class with no 429) would
+/// otherwise have asked for.
+#[tokio::test]
+async fn a_reported_limit_builds_the_error_and_routing_hears_what_it_heard_before() {
+    let (f, binding, session, fake) = started_as("apikey").await;
+    f.runner
+        .route_account(
+            &session,
+            &json!({"op": "report", "sequence": 1, "report": {"account_id": "a",
+                "credential_id": "c", "outcome": "exhausted", "window": "5h",
+                "resets_at": FAILED_AT + 30_000}}),
+        )
+        .await;
+    let ended = fail(
+        &f,
+        &session,
+        json!({"type": "provider.rate-limit", "message": "slow down", "status": 429,
+            "retryAfterMs": 30_000}),
+    )
+    .await;
+    let error = ended.error.clone().unwrap();
+    assert_eq!(
+        error,
+        json!({"class": "transient",
+            "message": "the account's usage limit is reached; continue the work once it resets",
+            "provider_code": "account_limit_exhausted", "resets_at_ms": FAILED_AT + 30_000})
+    );
+    let (_, head) = read_end(&f, &binding, &ended.run_id).await;
+    assert_eq!(
+        head["last_run_error"]["provider_code"], "account_limit_exhausted",
+        "{head}"
+    );
+    let o = observed(&fake, 2).await;
+    assert_eq!(
+        kinds(&o),
+        ["account_limit_exhausted", "run_finished"],
+        "{o:?}"
+    );
+}
+
+/// The module's own gateway classified the 429 (`Runner::rate_limited`), naming no reset:
+/// the run's error is the limit with the 429's status and no time.
+#[tokio::test]
+async fn a_gateway_limit_without_a_reset_builds_the_error_without_one() {
+    let (f, _binding, session, fake) = started(true).await;
+    f.runner.rate_limited(
+        &session,
+        1,
+        &crate::routing::RateLimited {
+            account: crate::routing::Choice {
+                account_id: "a".into(),
+                credential_id: "c".into(),
+            },
+            limit_window: None,
+            resets_at: None,
+            headers: Default::default(),
+        },
+    );
+    let ended = fail(
+        &f,
+        &session,
+        json!({"type": "provider.rate-limit", "message": "slow down", "status": 429}),
+    )
+    .await;
+    let error = ended.error.unwrap();
+    assert_eq!(error["provider_code"], "account_limit_exhausted", "{error}");
+    assert_eq!(error["status"], 429, "{error}");
+    assert!(error.get("resets_at_ms").is_none(), "{error}");
+    assert!(error.get("retry_after_secs").is_none(), "{error}");
+    let o = observed(&fake, 2).await;
+    assert_eq!(
+        kinds(&o),
+        ["account_limit_exhausted", "run_finished"],
+        "{o:?}"
+    );
+}
+
+/// A run admitted an account, then refused one (withheld), that ends on a transient
+/// failure is rebuilt as the refusal; routing still backs the admitted account off for
+/// the host's own wait (2.5 s), not routing's 5 s default that the rebuilt error, which
+/// names no wait, would give.
+#[tokio::test]
+async fn routing_hears_the_hosts_error_when_the_runs_error_is_rebuilt() {
+    let (f, _binding, session, fake) = started(true).await;
+    refuse(
+        &f,
+        &fake,
+        &session,
+        json!({"code": "account_selection_unavailable"}),
+        true,
+    )
+    .await;
+    let ended = fail(&f, &session, cut_stream()).await;
+    assert_eq!(
+        ended.error.as_ref().unwrap()["provider_code"],
+        "account_selection_refused"
+    );
+    let o = observed(&fake, 2).await;
+    assert_eq!(kinds(&o), ["transient_backoff", "run_finished"], "{o:?}");
+    assert_eq!(o[0]["retry_at_ms"], FAILED_AT + 2_500);
+}
+
+/// Anything showing the run went on after the account event leaves the host's error as
+/// it was: a later account routing chose, a `served` report (here one matching no
+/// admission, as when a plugin sent on an account of its own), or a model step of the
+/// run that was answered and stored (with no admission at all).
+#[tokio::test]
+async fn an_account_event_the_run_went_on_after_leaves_the_error_alone() {
+    for later in ["chosen", "served", "stored", "limit then stored"] {
+        let (f, _binding, session, fake) = started(false).await;
+        if later == "limit then stored" {
+            admit(&f, &session).await;
+            f.runner.rate_limited(
+                &session,
+                1,
+                &crate::routing::RateLimited {
+                    account: crate::routing::Choice {
+                        account_id: "a".into(),
+                        credential_id: "c".into(),
+                    },
+                    limit_window: None,
+                    resets_at: Some((FAILED_AT, crate::routing::ResetSource::Header)),
+                    headers: Default::default(),
+                },
+            );
+        } else {
+            refuse(
+                &f,
+                &fake,
+                &session,
+                json!({"code": "account_pool_exhausted"}),
+                true,
+            )
+            .await;
+        }
+        match later {
+            "chosen" => admit(&f, &session).await,
+            "served" => {
+                f.runner
+                    .route_account(
+                        &session,
+                        &json!({"op": "report", "sequence": 9, "report": {"account_id": "own",
+                            "outcome": "served"}}),
+                    )
+                    .await;
+            }
+            _ => {
+                f.host.push(json!({"id": "m_step", "type": "assistant",
+                    "time": {"created": 8_000, "completed": 8_001}, "finish": "tool-calls",
+                    "content": [{"type": "text", "text": "looking"}]}));
+                f.observe(&session).await;
+            }
+        }
+        let ended = fail(&f, &session, cut_stream()).await;
+        let error = ended.error.unwrap();
+        assert_eq!(
+            error["provider_code"], "provider.transport",
+            "{later}: {error}"
+        );
+        assert!(error.get("routing_code").is_none(), "{later}: {error}");
+    }
+}
+
+/// A run that completes after a refusal leaves no trace: no error, and nothing the relay
+/// keeps for it once it is released.
+#[tokio::test]
+async fn a_run_completing_after_a_refusal_leaves_no_trace() {
+    let (f, binding, session, fake) = started(false).await;
+    refuse(
+        &f,
+        &fake,
+        &session,
+        json!({"code": "account_pool_exhausted"}),
+        true,
+    )
+    .await;
+    let run = f
+        .runner
+        .store
+        .snapshot(&session, |tx| tx.live_runs::<RunRecord>())
+        .unwrap()
+        .pop()
+        .unwrap()
+        .run_id;
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&session).await;
+    let (status, head) = read_end(&f, &binding, &run).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(status.get("error").is_none(), "{status}");
+    assert!(head.get("last_run_error").is_none(), "{head}");
+    let relay = f.runner.store.routing.read().unwrap().clone().unwrap();
+    assert_eq!(relay.account_wait(&session, &run), None);
 }

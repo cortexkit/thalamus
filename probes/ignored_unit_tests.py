@@ -151,6 +151,10 @@ LOCAL_HOST_BINARY = {
     # head's stand-in auth plugin reads its share through the accessor the extension
     # installs, gets the vault's receipt field for field and not_found outside its share.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_heads_auth_plugin_reads_its_share_through_the_vault_relay",
+    # The same setup with a stand-in auth plugin that reports a 429 as `exhausted` through
+    # the extension's routing accessor: with no admission on Pi the relay drops the report,
+    # and the run keeps Pi's own error.
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_limit_report_without_an_admission_leaves_pis_error",
     # THALAMUS_OPENCODE2_BIN (2.2.3) and python3 (loopback model): the module starts the
     # shared OpenCode 2 server, creates sessions, runs turns with each session's own plan
     # tools, and reads them back.
@@ -313,6 +317,12 @@ LOCAL_HOST_BINARY = {
     # module's cache clock, a warm one counting as no step or spend.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_cache_policy_reaches_the_auth_plugin_and_its_touches_move_the_clock",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_billing_reports_match_their_stored_rows_in_the_payer_store",
+    # A stand-in auth plugin asking routing for each request's account: a refused request
+    # it sends anyway completes, or keeps the host's error when it fails; a limit it reports
+    # for the run's admission ends the run as an account wait.
+    "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_refused_request_sent_on_the_plugins_own_account_completes",
+    "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_refused_request_that_then_fails_keeps_the_hosts_error",
+    "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_run_ending_on_a_reported_limit_ends_as_an_account_wait",
     # The same server started with the module's vault relay switched on and a stand-in vault
     # behind it: a stand-in auth plugin reads its share through the accessor the bridge
     # plugin installs, gets the vault's receipt field for field and not_found outside it.
@@ -426,6 +436,10 @@ LOCAL_HOST_BINARY = {
     # routing for the account it chose.
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_runs_first_request_goes_out_on_the_account_routing_chose",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_turns_ending_on_a_provider_refusal_carry_its_class",
+    # The same gateway rig with routing refusing the account, or unreachable: the gateway
+    # forwards nothing and each run ends with routing's answer as its error.
+    "thalamus-harness-module runner::tests_claude_code_real::account_wait::real_claude_code_runs_refused_an_account_end_with_routings_answer",
+    "thalamus-harness-module runner::tests_claude_code_real::account_wait::real_claude_code_run_with_routing_unreachable_ends_as_a_selection_refused",
     # The same gateway rig: after a turn that ended on the provider's 429, which Claude Code
     # drops, the history keeps every message of each later turn's request (one Claude Code
     # sends again under an id the runner numbered before the drop included), and the

@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use subc_protocol::BindIdentity;
 
+mod account_wait;
 mod agent_streams;
 
 struct Kill(std::process::Child);

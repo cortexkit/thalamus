@@ -3454,8 +3454,11 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
     ) -> crate::routing::Admission {
         match self.runner() {
             Some(runner) => {
+                // The gateway forwards nothing when routing gives it no account: it
+                // answers Claude Code itself (`gateway::credential`), so a refusal here
+                // kept the request from being sent.
                 runner
-                    .admit_account(session_ref, provider, model, Some(hold_wait_max_s))
+                    .admit_account(session_ref, provider, model, Some(hold_wait_max_s), true)
                     .await
             }
             // Without the runner there is no relay to routing, and no run either.

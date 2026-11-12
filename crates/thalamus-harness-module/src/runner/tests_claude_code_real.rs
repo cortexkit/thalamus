@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use subc_protocol::BindIdentity;
 
+mod account_wait;
 mod agent_streams;
 mod compaction;
 mod compaction_live;
@@ -1145,9 +1146,11 @@ async fn real_claude_code_runs_first_request_goes_out_on_the_account_routing_cho
 }
 
 /// A turn that ends on the provider's refusal carries the runner contract's class for
-/// it, from the status Claude Code reports. A rate limit is `transient` with the wait the
-/// provider asked for, and routing hears it for the account it chose; a refused sign-in
-/// needs one; a refused request fails the same way again.
+/// it, from the status Claude Code reports. A rate limit routing heard of for the account
+/// it chose (the gateway's own classification of the 429) is the account's usage limit:
+/// the run's error says so by code (`account_limit_exhausted`), `transient`, with the 429's
+/// status and the reset time the gateway worked out from the provider's `retry-after`. A
+/// refused sign-in needs one; a refused request fails the same way again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_turns_ending_on_a_provider_refusal_carry_its_class() {
@@ -1167,13 +1170,24 @@ async fn real_claude_code_turns_ending_on_a_provider_refusal_carry_its_class() {
     };
 
     routed.answer([refusal(429, "rate_limit_error", &[("retry-after", "7")])]);
+    let asked_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
     let limited = turn("cc-429").await;
     assert_eq!(limited["state"], "error", "{limited}");
     let error = &limited["error"];
     assert_eq!(error["class"], "transient", "{limited}");
-    assert_eq!(error["provider_code"], "rate_limit", "{limited}");
+    assert_eq!(
+        error["provider_code"], "account_limit_exhausted",
+        "{limited}"
+    );
     assert_eq!(error["status"], 429, "{limited}");
-    assert_eq!(error["retry_after_secs"], 7.0, "{limited}");
+    let resets_at = error["resets_at_ms"].as_u64().unwrap();
+    assert!(
+        (asked_at + 7_000..asked_at + 120_000).contains(&resets_at),
+        "{limited}"
+    );
     let observed = routed.fake.observations(1).await;
     let walled = observed
         .iter()

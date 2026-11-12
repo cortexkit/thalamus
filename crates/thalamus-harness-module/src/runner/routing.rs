@@ -50,11 +50,15 @@ impl Runner {
                         parsed
                     }
                 };
+                // The auth plugins' bridges answer a plugin given no account with `null`,
+                // and the plugin then sends on an account of its own choosing: nothing
+                // here keeps the request from being sent.
                 self.admit_account(
                     session,
                     value["provider"].as_str().unwrap_or(""),
                     value["model"].as_str().unwrap_or(""),
                     hold_wait_max_s,
+                    false,
                 )
                 .await
                 .choice()
@@ -118,12 +122,16 @@ impl Runner {
     /// Routing's answer for one model request of `session` on `provider` and `model`,
     /// for the session's active run. Only `NoRouter` (no relay, or routing chooses no
     /// accounts here) and `NoRun` (no active run) leave the account to the host.
+    /// `withholds` says whether the caller sends nothing when the answer gives it no
+    /// account: the relay keeps it with the answer, since only a refusal that kept the
+    /// request from being sent can explain how the run ends.
     pub(crate) async fn admit_account(
         &self,
         session: &str,
         provider: &str,
         model: &str,
         hold_wait_max_s: Option<u64>,
+        withholds: bool,
     ) -> Admission {
         let relay = self
             .store
@@ -154,8 +162,8 @@ impl Runner {
             .route_decision_id
             .as_ref()
             .and_then(|_| relay.run_choice(session, &run.run_id, provider, model));
-        let admission = match reused {
-            Some(choice) => Admission::Chosen(choice),
+        let selection = match reused {
+            Some(choice) => crate::routing::Selection::of(Admission::Chosen(choice)),
             None => {
                 relay
                     .select(
@@ -168,9 +176,12 @@ impl Runner {
                         || self.now(),
                     )
                     .await
-                    .admission
             }
         };
+        // Noted before the run is read again below: a run that ended meanwhile is
+        // released there, which drops the note with it.
+        relay.note_selection(session, &run.run_id, &selection, withholds);
+        let admission = selection.admission;
         // A run may end while the provider answers. Never leave that late admission
         // pinned, or offer it to a host whose run has ended.
         match self
@@ -283,7 +294,7 @@ mod tests {
         let session = binding.session_ref().unwrap();
         let admit = || {
             f.runner
-                .admit_account(&session, "anthropic", "opus", Some(200))
+                .admit_account(&session, "anthropic", "opus", Some(200), false)
         };
         assert_eq!(admit().await, Admission::NoRouter);
         let fake = Fake::new();

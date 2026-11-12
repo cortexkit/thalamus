@@ -72,6 +72,13 @@ impl Tx<'_> {
         if self.tx.changes() == 0 {
             return Ok(());
         }
+        // A finished answer of the run: whatever the relay learned before about the run's
+        // account no longer explains how the run ends.
+        if facts.completed_step {
+            self.answered_runs
+                .borrow_mut()
+                .insert(step.run_id.to_owned());
+        }
         // Match before the hint is staged. On OpenCode 2 and on Pi a report already
         // queued is matched here, so the hint can carry its cache facts. A report that
         // arrives after this write is matched later (Pi, by the provider response id) or

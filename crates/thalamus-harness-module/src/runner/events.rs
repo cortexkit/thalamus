@@ -1863,6 +1863,11 @@ impl Runner {
         // model (`Host::ended_unsent`: Claude Code runs a line it takes for one of its
         // commands that way), by how that turn ended.
         let mut unsent_runs = BTreeMap::new();
+        // The runs this pass ends with an error their host reported, rather than one the
+        // runner made itself (a refused step, a failed relaunch): only such an error can
+        // be the host's account of a request that failed for want of an account, which is
+        // rebuilt from routing's answer below.
+        let mut host_failed = BTreeSet::new();
         if state == host::HostState::Idle {
             for run in runs
                 .iter()
@@ -1927,6 +1932,7 @@ impl Runner {
             let Some(error) = refused_runs.remove(&run.run_id) else {
                 continue;
             };
+            host_failed.insert(run.run_id.clone());
             run.state = "error".to_owned();
             run.error = Some(serde_json::to_value(error).expect("run error is JSON"));
             run.ended_at = Some(now);
@@ -1938,6 +1944,9 @@ impl Runner {
             let Some(ending) = unsent_runs.remove(&run.run_id) else {
                 continue;
             };
+            if matches!(ending, host::TurnEnding::Failed(_)) {
+                host_failed.insert(run.run_id.clone());
+            }
             let (terminal, error) = unsent_ending(ending);
             // A run its caller cancelled ends `cancelled`, as one whose turn started does.
             run.state = if run.cancel_requested {
@@ -2025,6 +2034,7 @@ impl Runner {
         {
             // No host offers `submit_result` (only OpenCode 1's plugin did, from the
             // launch's `submit` definition), so no run ends by a counted submission here.
+            let mut runner_made = false;
             let ended = if ceiling.is_some() {
                 Some(("context_ceiling".to_owned(), None))
             } else if state == host::HostState::Ended {
@@ -2144,6 +2154,7 @@ impl Runner {
                                 .is_some_and(|(run_id, _)| *run_id == run.run_id) =>
                         {
                             refusal_reported = true;
+                            runner_made = true;
                             Some((
                                 "error".to_owned(),
                                 refusal_error.as_ref().map(|(_, error)| error.clone()),
@@ -2191,6 +2202,7 @@ impl Runner {
                     }) =>
                 {
                     refusal_reported = true;
+                    runner_made = true;
                     Some((
                         "error".to_owned(),
                         refusal_error.as_ref().map(|(_, error)| error.clone()),
@@ -2216,6 +2228,7 @@ impl Runner {
                     if redelivers && !run.cancel_requested {
                         redeliver.push((run.run_id.clone(), run.send_id.clone()));
                     }
+                    runner_made = true;
                     Some((
                         "error".to_owned(),
                         Some(cortexkit_role_llm_runner::run::RunError::new(
@@ -2245,6 +2258,9 @@ impl Runner {
                     run.context_ceiling = ceiling.clone();
                 }
                 run.error = error.map(|e| serde_json::to_value(e).expect("run error is JSON"));
+                if run.state == "error" && run.error.is_some() && !runner_made {
+                    host_failed.insert(run.run_id.clone());
+                }
                 run.ended_at = Some(now);
                 changed_runs.insert(run.run_id.clone());
                 session.last_activity = now;
@@ -2254,6 +2270,42 @@ impl Runner {
                     event["detail"] = detail.clone();
                 }
                 events.push(event);
+            }
+        }
+        // A run that ended on its host's error after routing kept its request from being
+        // sent, or after its account reached its usage limit, with nothing of the run
+        // answered since: callers branch on the error's code, and the host's error only
+        // says that a request failed (a gateway's 400, a plugin's own text), which reads
+        // as a failed piece of work. The llm-runner contract has a runner that chooses an
+        // account per model request say instead what routing answered, so the caller
+        // holds the work for the account and continues it later, or knows that waiting
+        // won't help. Routing still hears the run's end read from the host's error
+        // (`Tx::end_for_routing`), so what it is told doesn't change.
+        let mut host_errors = BTreeMap::new();
+        let relay = self
+            .store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(relay) = relay.filter(|_| !host_failed.is_empty()) {
+            for run in runs
+                .iter_mut()
+                .filter(|run| run.state == "error" && host_failed.contains(&run.run_id))
+            {
+                let Some(event) = relay.account_wait(session_ref, &run.run_id) else {
+                    continue;
+                };
+                let Some(host_error) = run.error.take() else {
+                    continue;
+                };
+                let built = event.run_error();
+                run.error = Some(serde_json::to_value(&built).expect("run error is JSON"));
+                tracing::info!(target: "runner", session = session_ref, run = %run.run_id,
+                    provider_code = %built.provider_code, routing_code = ?built.routing_code,
+                    host_error = %host_error,
+                    "the run ended for want of an account; its error says so by routing's answer in place of the host's");
+                host_errors.insert(run.run_id.clone(), host_error);
             }
         }
         // An abort aimed at a run that is no longer starting or running (it ended some
@@ -2430,6 +2482,9 @@ impl Runner {
                 }
                 for run in runs.iter().filter(|r| changed_runs.contains(&r.run_id)) {
                     tx.put_run_state(&run.run_id, run)?;
+                    if let Some(error) = host_errors.get(&run.run_id) {
+                        tx.end_for_routing(&run.run_id, error.clone());
+                    }
                 }
                 // Each call such a run leaves waiting finishes ahead of the run's end.
                 for run in &cut_at_limit {
