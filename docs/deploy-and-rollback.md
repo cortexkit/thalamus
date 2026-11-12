@@ -194,6 +194,17 @@ is not a planned rollback: the store may be past what the copy can open, and wha
 happens to the hosts is left to the outgoing module's check as the restart begins
 (§3.2), which stops them all when the copy can't answer `restart`.
 
+Placing an older `store.db` is a separate operation from rolling back a build; use
+[`restore-install`](../crates/thalamus-harness-module/README.md#operator-placing-a-restored-store).
+It refuses while the module holds its store (`module-running`), and also while any
+holder record names processes not proven gone (`hosts-may-be-alive`, exit `1`), even
+if the module itself has stopped. An unreadable holder record, including one written
+by a newer build, also refuses the restore and is named by file. Nothing in the data
+folder changes on this refusal. Stop the module with a terminal stop
+(`ck module stop thalamus-harness`), which ends its hosts, then run the restore again;
+a restart-mode stop is not enough. There is no override: kept hosts may have runs and
+messages newer than the restored store.
+
 ## 6. Reclaim dead history lines
 
 A store written by builds that never deleted the history lines sessions left behind can

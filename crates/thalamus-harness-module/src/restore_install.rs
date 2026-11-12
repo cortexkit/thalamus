@@ -11,6 +11,8 @@ use thalamus_high_water::restore_install::{self, apply, Module, VerifyError};
 
 use crate::MODULE_ID;
 
+mod holders;
+
 /// The binary name printed on every line.
 pub const BINARY: &str = "ck-thalamus-harness";
 
@@ -145,8 +147,24 @@ pub(crate) fn module(default_dir: PathBuf) -> Module<'static> {
 /// Run `ck-thalamus-harness restore-install <args>` and return the exit code.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
     let default_dir = PathBuf::from(cortexkit_store_types::module_data_dir(MODULE_ID));
-    restore_install::command(&module(default_dir), args)
+    let module = module(default_dir);
+    let args: Vec<_> = args.into_iter().collect();
+    // Keep help and usage handling in the shared command, but check held hosts before
+    // it can take a lease or change the live directory: they can outlive the module.
+    if let Ok(restore_install::Parsed::Install(request)) =
+        restore_install::parse(args.iter().cloned(), &module.default_dir)
+    {
+        if let Err(refusal) = holders::check(&request.into) {
+            eprintln!("{BINARY} restore-install: refused: hosts-may-be-alive: {refusal}");
+            return 1;
+        }
+    }
+    restore_install::command(&module, args)
 }
+
+#[cfg(test)]
+#[path = "restore_install/holders_tests.rs"]
+mod holder_tests;
 
 #[cfg(test)]
 #[path = "restore_install_tests.rs"]
