@@ -328,6 +328,12 @@ async fn providers_recorded_for_another_plan_refuse_the_read_until_the_next_chan
     let refused = plan_view(&f).await.unwrap_err();
     assert_eq!(refused.code, errors::TRANSIENT, "{refused:?}");
     assert!(refused.message.contains("earlier plan"), "{refused:?}");
+    // The cause an app maps to "not ready for this agent yet", without reading prose.
+    assert_eq!(
+        refused.detail,
+        Some(json!({"cause": "awaiting_plan_applied"})),
+        "{refused:?}"
+    );
     applied(
         &f,
         changed_plan("read", "aft", "prefrontal-core", "plan_probe"),

@@ -56,12 +56,21 @@ fn no_plan() -> Refusal {
     Refusal::new(errors::NO_PLAN, "the session has no applied plan", None)
 }
 
+/// The cause a reader finds on the refusal for a view the runner can't vouch for yet
+/// (llm-runner §4.9): the read is served from the session's next `plan_applied` event on,
+/// so a reader reads again then or when its window next opens, never on a timer.
+pub(crate) const AWAITING_PLAN_APPLIED: &str = "awaiting_plan_applied";
+
 /// The refusal for a session whose recorded tool providers belong to an earlier plan
-/// than the one in force: a reader may try again, and the read is served once a plan
-/// change or a restart records them for the plan in force.
+/// than the one in force. The read is served once a plan change is applied, which
+/// records them for the plan in force. That can be hours away, so the refusal names its
+/// cause: an app shows "not ready for this agent yet", not a runner that can't be
+/// reached. The code stays `transient`, which is all a caller's retry rule reads.
 fn providers_unrecorded() -> Refusal {
-    Refusal::transient(
+    Refusal::new(
+        errors::TRANSIENT,
         "this session's tool providers were recorded for an earlier plan; the read is served after its next plan change",
+        Some(serde_json::json!({ "cause": AWAITING_PLAN_APPLIED })),
     )
 }
 

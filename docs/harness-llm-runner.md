@@ -486,8 +486,10 @@ the runner holds: it writes nothing and asks no host or provider.
   is offered them, which is sorted. `provider` is the module whose catalog answered the
   tool. The runner records that per plan generation; a session whose providers were
   recorded for an earlier plan (one stored by a build before this was kept) is refused
-  `transient` until its next plan change. `tokens` is the runner's own estimate, four
-  bytes of the definition's JSON a token, so it is never `exact`.
+  `transient` with `detail {cause: "awaiting_plan_applied"}` until its next plan change
+  is applied (its next `plan_applied` event). That can take hours, so a reader reads
+  again then or when its window next opens, not on a timer. `tokens` is the runner's
+  own estimate, four bytes of the definition's JSON a token, so it is never `exact`.
 - `applied_at_ms` is never served: no build records when a plan applied.
 - `newest_step` names the newest model request the runner handed over under the plan in
   force, `at_ms` being the runner's clock when it released the request to its host
