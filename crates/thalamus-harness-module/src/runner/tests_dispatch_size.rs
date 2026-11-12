@@ -11,10 +11,10 @@ fn future_size<A, B, C, F: std::future::Future>(_: impl FnOnce(A, B, C) -> F) ->
     size_of::<F>()
 }
 
-fn future_size4<A, B, C, D, F: std::future::Future>(_: impl FnOnce(A, B, C, D) -> F) -> usize {
-    size_of::<F>()
-}
-
+/// A read served from the store during a held host's recovery is not in this list: it
+/// runs its own send boxed, so its future is no larger than a request's and comparing
+/// the two says nothing. Its size has a ceiling of its own
+/// (`recovery_reads_do_not_inline_the_send_future_into_every_dispatch`).
 #[test]
 fn a_requests_future_is_smaller_than_its_largest_operations() {
     let dispatch = future_size(Runner::dispatch);
@@ -22,10 +22,6 @@ fn a_requests_future_is_smaller_than_its_largest_operations() {
         ("session.send", future_size(Runner::send)),
         (HOST_START_EXTENSION, future_size(Runner::host_start)),
         ("session.stop_all", future_size(Runner::stop_all)),
-        (
-            "a read served from the store during a held host's recovery",
-            future_size4(Runner::stored_during_recovery),
-        ),
     ] {
         assert!(
             dispatch < size,
