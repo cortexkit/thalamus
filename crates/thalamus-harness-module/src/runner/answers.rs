@@ -60,7 +60,13 @@ impl Runner {
         match self.store.read(session_ref, |tx| {
             tx.request_answer(route, request_id, epoch.as_deref(), plan.as_deref())
         }) {
-            Ok(Some(kept)) => return Ok(kept),
+            Ok(Some(kept)) => {
+                if let Err(error) = self.restore_run_request_facts(session_ref, route, &kept) {
+                    tracing::warn!(target: "runner", session = %session_ref, %route, %error,
+                        "a replayed request's run guards could not be restored");
+                }
+                return Ok(kept);
+            }
             Ok(None) => {}
             Err(error) => {
                 tracing::warn!(target: "runner", session = %session_ref, %route, %error,

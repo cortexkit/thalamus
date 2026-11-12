@@ -136,7 +136,7 @@ async fn an_opencode2_session_takes_a_sends_retention() {
 }
 
 /// Retirement erases pending step refusals, queued-report acknowledgements and native
-/// Stop intents, and fences late writers off all three session-owned tables.
+/// Stop intents and model-request guards, and fences their late writers.
 #[tokio::test]
 async fn retiring_a_session_erases_refusals_report_acks_and_deferred_interrupts() {
     let f = fixture();
@@ -154,6 +154,7 @@ async fn retiring_a_session_erases_refusals_report_acks_and_deferred_interrupts(
     let inserts = [
         ("harness_runner_step_refusals", "INSERT INTO harness_runner_step_refusals(session_ref,run_id,reason,stored_at) VALUES (?1,'r','plan_stale',1)"),
         ("harness_runner_report_acks", "INSERT INTO harness_runner_report_acks(session_ref,key,restore_epoch,stored_at) VALUES (?1,'k',NULL,1)"),
+        ("harness_runner_run_request_facts", "INSERT INTO harness_runner_run_request_facts(session_ref,run_id,first_request_seen,final_step,stored_at) VALUES (?1,'r',1,1,1)"),
         ("harness_runner_deferred_interrupts", "INSERT INTO harness_runner_deferred_interrupts(session_ref,run_id,intent) VALUES (?1,'r','{}')"),
     ];
     for (_, insert) in inserts {

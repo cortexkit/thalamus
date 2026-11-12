@@ -211,6 +211,10 @@ pub fn chain_versions() -> Vec<(&'static str, u32)> {
             crate::runner::store::request_answers::VERSION,
         ),
         (
+            crate::runner::store::run_request_facts::NAMESPACE,
+            crate::runner::store::run_request_facts::VERSION,
+        ),
+        (
             crate::runner::store::step_refusals::NAMESPACE,
             crate::runner::store::step_refusals::VERSION,
         ),
@@ -479,6 +483,7 @@ mod tests {
                     ("runner_provider_notice_keys", 1_u32),
                     ("runner_reply_view", 1_u32),
                     ("runner_request_answers", 1_u32),
+                    ("runner_run_request_facts", 1_u32),
                     ("runner_step_refusals", 1_u32),
                     ("runner_report_acks", 1_u32),
                     ("runner_restore_calls", 1_u32),

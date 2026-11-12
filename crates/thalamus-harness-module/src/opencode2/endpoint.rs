@@ -265,6 +265,45 @@ impl Endpoint {
         &self.token
     }
 
+    /// A restart need not coincide with a run boundary: both request guards belong
+    /// to the newest run that made a model request, even after that run has ended.
+    fn restore_request_guards(&self, reference: &str) -> Result<(), &'static str> {
+        let needs_first = !self
+            .stepped
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(reference);
+        let needs_final = !self
+            .final_steps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(reference);
+        if !needs_first && !needs_final {
+            return Ok(());
+        }
+        if let Some(facts) = self
+            .runner
+            .run_request_facts(reference)
+            .map_err(|_| "shim_unavailable")?
+        {
+            if needs_first && facts.first_request_seen {
+                self.stepped
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .entry(reference.to_owned())
+                    .or_insert(facts.run_id.clone());
+            }
+            if needs_final && facts.final_step {
+                self.final_steps
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .entry(reference.to_owned())
+                    .or_insert(facts.run_id);
+            }
+        }
+        Ok(())
+    }
+
     /// The session's compaction for one model request on `surface`: the plan the request
     /// renders from goes in `surface` (`plan`, `view_version`) and is answered, `None` for
     /// a session whose plan names no compaction provider; `Err(answer)` refuses the step.
@@ -451,6 +490,7 @@ impl Endpoint {
         // A route with effects answers a repeat of one request id (a retry after a lost
         // reply) with the answer it gave, rather than running again. The plugin's request
         // id is optional here.
+        let model_step = path == SURFACE && value["step"] == true;
         let result = match crate::runner::answers::request_id(&value)
             .filter(|_| answered_once(path))
             .map(str::to_owned)
@@ -462,8 +502,16 @@ impl Endpoint {
                     })
                     .await
             }
+            // Legacy id-less calls keep request facts and guards only in memory and
+            // lose them at restart; no current plugin uses this compatibility branch.
             None => self.request(&key, &reference, &session, path, value).await,
         };
+        let result = result.and_then(|answer| {
+            if model_step {
+                self.restore_request_guards(&reference)?;
+            }
+            Ok(answer)
+        });
         if let Err(reason) = &result {
             tracing::warn!(target: "opencode2", %session, %path, %reason, "OpenCode 2 plugin request refused");
         }
@@ -552,6 +600,9 @@ impl Endpoint {
                 // A plan change applies only at a run boundary: a model request is offered
                 // a pending change only when it is its run's first (or its run isn't
                 // recorded yet); later requests of the run get the surface in effect.
+                if step {
+                    self.restore_request_guards(reference)?;
+                }
                 let first = !step
                     || runs_first_request(
                         &mut self.stepped.lock().unwrap_or_else(|p| p.into_inner()),
@@ -756,6 +807,7 @@ impl Endpoint {
                 // `max_steps` once the step is stored, with this call failed unrun. A call
                 // already sent is answered from its record instead.
                 if path == TOOLS_EXECUTE && !self.tools.recorded(reference, &value) {
+                    self.restore_request_guards(reference)?;
                     let last = self
                         .final_steps
                         .lock()
@@ -1038,6 +1090,7 @@ impl Endpoint {
                 .step_limits(reference)
                 .map_err(|_| "shim_unavailable")?;
         }
+        self.restore_request_guards(reference)?;
         let mut finals = self.final_steps.lock().unwrap_or_else(|p| p.into_inner());
         if limits["reached"] == true {
             return Ok(Some(MAX_STEPS_REACHED));
@@ -1078,7 +1131,334 @@ impl Endpoint {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use super::{bring_in_failure, runs_first_request, BUSY_PASS};
+    use crate::runner::stand_in::{fixture, owner, Fixture};
+
+    fn endpoint_for(f: &Fixture) -> Arc<Endpoint> {
+        let reference = owner().session_ref().unwrap();
+        let record = f.runner.session(&reference).unwrap().unwrap();
+        let host = Arc::new(Opencode2Host::new(
+            f.ledger.clone(),
+            crate::opencode2::Config {
+                executable: "/not-executed/opencode".into(),
+                plugin: "/not-loaded/plugin".into(),
+                providers: json!({}),
+                hosts: Default::default(),
+            },
+            f._dir.path(),
+        ));
+        host.attached.lock().unwrap().insert(
+            record.key.clone(),
+            crate::opencode2::Attached {
+                session: thalamus_harness::contract::SessionId(
+                    record.host.as_ref().unwrap().id.0.clone(),
+                ),
+                reference,
+                directory: "/project".into(),
+            },
+        );
+        Endpoint::new(f.runner.clone(), host)
+    }
+
+    async fn request_fixture(fields: Value) -> Fixture {
+        let f = fixture();
+        f.provider
+            .texts
+            .lock()
+            .unwrap()
+            .insert("prefrontal-core".into(), "Original system".into());
+        f.provider.tool_replies.lock().unwrap().insert(
+            ("aft".into(), "bash".into()),
+            json!({"content":[{"type":"text","text":"RAN"}]}),
+        );
+        let mut send = json!({"prompt":"hello", "send_id":"request-guards",
+            "model":{"provider":"anthropic","model":"claude-opus-5"},
+            "plan":crate::pi_head::open::tests::head_plan(false, false, false)});
+        send.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        f.call(&owner(), "session.send", send).await.unwrap();
+        f.observe(&owner().session_ref().unwrap()).await;
+        f
+    }
+
+    async fn step(endpoint: &Endpoint, f: &Fixture) -> Value {
+        let (status, answer) = endpoint
+            .exchange(
+                endpoint.token(),
+                SURFACE,
+                json!({"session_id":f.host.only(),"request_id":uuid::Uuid::new_v4(),"step":true,
+                "provider":"anthropic","model":"claude-opus-5"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        answer
+    }
+
+    /// A minimal host-side model loop: only an admitted step can issue a model
+    /// request, and this model's answer asks the actual endpoint to execute bash.
+    async fn continuing_model(
+        endpoint: &Endpoint,
+        f: &Fixture,
+        model_requests: &mut usize,
+    ) -> Value {
+        let answer = step(endpoint, f).await;
+        if answer["managed"] == true
+            && answer.get("refused").is_none()
+            && answer["accepted"] != false
+        {
+            *model_requests += 1;
+            let _ = endpoint
+                .exchange(
+                    endpoint.token(),
+                    TOOLS_EXECUTE,
+                    json!({"session_id":f.host.only(),"request_id":uuid::Uuid::new_v4(),
+                    "call_id":"continuation-tool","tool":"bash","args":{"command":"true"}}),
+                )
+                .await;
+        }
+        answer
+    }
+
+    #[tokio::test]
+    async fn run_request_guards_keep_a_pending_plan_change_out_of_a_restarted_run() {
+        let mut f = request_fixture(json!({})).await;
+        let endpoint = endpoint_for(&f);
+        let first = step(&endpoint, &f).await;
+        assert_eq!(first["managed"], true, "{first}");
+        assert!(first.get("refused").is_none(), "{first}");
+        f.provider
+            .texts
+            .lock()
+            .unwrap()
+            .insert("prefrontal-core".into(), "Changed system".into());
+        f.call(
+            &owner(),
+            "session.refresh",
+            json!({"generation":1,"policy":"immediately",
+            "plan":crate::pi_head::open::tests::head_plan(false, false, false)}),
+        )
+        .await
+        .unwrap();
+        assert!(f
+            .runner
+            .session(&owner().session_ref().unwrap())
+            .unwrap()
+            .unwrap()
+            .change
+            .pending
+            .is_some());
+        drop(endpoint);
+        f.restart();
+        let answer = step(&endpoint_for(&f), &f).await;
+        assert_ne!(
+            answer["install"], true,
+            "a pending change was offered in the middle of the run: {answer}"
+        );
+        assert_eq!(answer["system_text"], "Original system", "{answer}");
+        assert!(f
+            .runner
+            .session(&owner().session_ref().unwrap())
+            .unwrap()
+            .unwrap()
+            .change
+            .pending
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn run_request_guards_refuse_a_tool_at_the_step_limit_after_restart() {
+        let mut f = request_fixture(json!({"stop_when":{"max_steps":1}})).await;
+        let endpoint = endpoint_for(&f);
+        let answer = step(&endpoint, &f).await;
+        assert_eq!(answer["limits"]["final_step"], true, "{answer}");
+        drop(endpoint);
+        f.restart();
+        f.provider.requests.lock().unwrap().clear();
+        let endpoint = endpoint_for(&f);
+        let (status, answer) = endpoint
+            .exchange(
+                endpoint.token(),
+                TOOLS_EXECUTE,
+                json!({"session_id":f.host.only(),"request_id":uuid::Uuid::new_v4(),
+                "call_id":"last-step-tool","tool":"bash","args":{"command":"true"}}),
+            )
+            .await;
+        assert!(
+            f.provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, body)| body["name"] != "bash"),
+            "a final-step tool reached its provider after restart"
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(answer["reason"], NOT_EXECUTED_AT_STEP_LIMIT, "{answer}");
+    }
+
+    async fn ended_at_output_cap() -> Fixture {
+        let f = request_fixture(json!({"generation":{"max_output_tokens":3}})).await;
+        let endpoint = endpoint_for(&f);
+        let answer = step(&endpoint, &f).await;
+        assert_eq!(answer["limits"]["max_output_tokens"], 3, "{answer}");
+        f.host.answer(&f.host.only(), "cut");
+        {
+            let native = f.host.only();
+            let mut sessions = f.host.sessions.lock().unwrap();
+            sessions.get_mut(&native).unwrap().rows.last_mut().unwrap()["finish"] = json!("length");
+        }
+        f.observe(&owner().session_ref().unwrap()).await;
+        assert_eq!(
+            f.runner.active_run_id(&owner().session_ref().unwrap()),
+            None
+        );
+        f
+    }
+
+    #[tokio::test]
+    async fn run_request_guards_stop_an_ended_output_capped_turn_after_restart() {
+        let mut f = ended_at_output_cap().await;
+        f.restart();
+        f.provider.requests.lock().unwrap().clear();
+        let mut model_requests = 1;
+        let answer = continuing_model(&endpoint_for(&f), &f, &mut model_requests).await;
+        assert_eq!(
+            model_requests, 1,
+            "the ended capped turn issued another model request: {answer}"
+        );
+        assert!(
+            f.provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, body)| body["name"] != "bash"),
+            "the ended capped turn called a tool"
+        );
+        assert_eq!(answer["refused"], OUTPUT_LIMIT_REACHED, "{answer}");
+    }
+
+    #[tokio::test]
+    async fn run_request_guards_clear_for_a_user_prompt_across_restart() {
+        let mut f = ended_at_output_cap().await;
+        let endpoint = endpoint_for(&f);
+        let (status, answer) = endpoint
+            .exchange(
+                endpoint.token(),
+                PRE_USER,
+                json!({"session_id":f.host.only(),"request_id":uuid::Uuid::new_v4(),
+                "blocks":["a new turn"],"deadline_ms":1000}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["blocks"], json!(["a new turn"]));
+        let facts = f
+            .runner
+            .run_request_facts(&owner().session_ref().unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(!facts.final_step);
+        drop(endpoint);
+        f.restart();
+        assert!(
+            !f.runner
+                .run_request_facts(&owner().session_ref().unwrap())
+                .unwrap()
+                .unwrap()
+                .final_step
+        );
+        f.call(
+            &owner(),
+            "session.send",
+            json!({"prompt":"a new turn","send_id":"after-cap"}),
+        )
+        .await
+        .unwrap();
+        f.observe(&owner().session_ref().unwrap()).await;
+        let answer = step(&endpoint_for(&f), &f).await;
+        assert!(answer.get("refused").is_none(), "{answer}");
+        assert_eq!(answer["managed"], true, "{answer}");
+    }
+
+    #[tokio::test]
+    async fn run_request_guards_are_restored_by_a_replayed_step_answer() {
+        let mut f = request_fixture(json!({"stop_when":{"max_steps":1}})).await;
+        let endpoint = endpoint_for(&f);
+        let body = json!({"session_id":f.host.only(),"request_id":uuid::Uuid::new_v4(),"step":true,
+            "provider":"anthropic","model":"claude-opus-5"});
+        let (_, first) = endpoint
+            .exchange(endpoint.token(), SURFACE, body.clone())
+            .await;
+        assert_eq!(first["limits"]["final_step"], true, "{first}");
+        // A kept answer written before this namespace existed also fills its missing row.
+        f.store
+            .with_conn_fenced(|tx| {
+                tx.execute("DELETE FROM harness_runner_run_request_facts", [])?;
+                Ok(())
+            })
+            .unwrap();
+        drop(endpoint);
+        f.restart();
+        let endpoint = endpoint_for(&f);
+        let (_, replayed) = endpoint.exchange(endpoint.token(), SURFACE, body).await;
+        assert_eq!(replayed, first);
+        let reference = owner().session_ref().unwrap();
+        let facts = f.runner.run_request_facts(&reference).unwrap().unwrap();
+        assert_eq!(facts.run_id, first["report"]["run_id"]);
+        assert!(facts.first_request_seen && facts.final_step);
+        assert_eq!(
+            endpoint.stepped.lock().unwrap().get(&reference),
+            Some(&facts.run_id)
+        );
+        assert_eq!(
+            endpoint.final_steps.lock().unwrap().get(&reference),
+            Some(&facts.run_id)
+        );
+    }
+
+    #[tokio::test]
+    async fn run_request_guards_and_the_step_answer_commit_together() {
+        let f = request_fixture(json!({})).await;
+        let reference = owner().session_ref().unwrap();
+        let run = f.runner.active_run_id(&reference).unwrap();
+        let answer = json!({"report":{"run_id":run},"limits":{"final_step":true}});
+        f.store.with_conn_fenced(|tx| {
+            tx.execute_batch("CREATE TRIGGER fail_step_answer BEFORE INSERT ON harness_runner_request_answers BEGIN SELECT RAISE(ABORT,'step answer refused'); END;")
+        }).unwrap();
+        let keep = || {
+            f.store.with_conn_fenced(|sql| {
+                crate::runner::store::Tx::detached(sql, &reference).keep_request_answer(
+                    SURFACE,
+                    "atomic-step",
+                    &answer,
+                    None,
+                    None,
+                    1,
+                )
+            })
+        };
+        assert!(keep().is_err());
+        assert!(
+            f.runner.run_request_facts(&reference).unwrap().is_none(),
+            "facts escaped a rolled-back step answer"
+        );
+        f.store
+            .with_conn_fenced(|tx| tx.execute_batch("DROP TRIGGER fail_step_answer"))
+            .unwrap();
+        keep().unwrap();
+        assert!(
+            f.runner
+                .run_request_facts(&reference)
+                .unwrap()
+                .unwrap()
+                .final_step
+        );
+        let conn = rusqlite::Connection::open(f._dir.path().join("store.db")).unwrap();
+        let kept: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_request_answers WHERE session_ref=?1 AND request_id='atomic-step')", [&reference], |r| r.get(0)).unwrap();
+        assert!(kept);
+    }
 
     /// An adopted native binding can precede its pending Stop's acknowledgement.
     /// Tool admission must consult the durable intent, not only that binding.

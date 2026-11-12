@@ -117,6 +117,7 @@ pub(crate) mod deferred_interrupts;
 pub(crate) mod report_acks;
 pub(crate) mod request_answers;
 pub(crate) mod restore_calls;
+pub(crate) mod run_request_facts;
 pub(crate) mod session_parts;
 pub(crate) mod session_usage;
 pub(crate) mod signed_floor;
@@ -1126,6 +1127,7 @@ impl Store {
         provider_notice_keys::enable(&store)?;
         stop_all_replies::enable(&store)?;
         request_answers::enable(&store)?;
+        run_request_facts::enable(&store)?;
         report_acks::enable(&store)?;
         step_refusals::enable(&store)?;
         deferred_interrupts::enable(&store)?;
