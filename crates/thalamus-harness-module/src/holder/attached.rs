@@ -381,11 +381,21 @@ async fn read(
                 method,
                 path,
                 body,
+                resent,
                 ..
             })) => {
                 let (writer, plugin) = (writer.clone(), plugin.clone());
                 tokio::spawn(async move {
-                    let (status, answer) = answer_plugin(plugin, &method, &path, &body).await;
+                    let (status, answer) = match resent
+                        .then(|| resent_answer(&method, &path, &body))
+                    {
+                        Some(Some(answer)) => {
+                            tracing::warn!(target: "holder", %path,
+                                "a tool call with no call key was sent again after a lost link; it is answered as one that may have run, and isn't run again");
+                            answer
+                        }
+                        _ => answer_plugin(plugin, &method, &path, &body).await,
+                    };
                     let _ = writer
                         .lock()
                         .await
@@ -421,6 +431,45 @@ async fn read(
     }
 }
 
+/// The answer to a plugin request the holder sent again (`resent`: an earlier attachment
+/// may already have run it) that must not reach the plugin's answerer a second time, or
+/// `None` for one that may. Only a tool call's `execute` with no call key is held back:
+/// with a key, the call's durable record answers a repeat; without one, nothing records
+/// that it ran, so running it again could run it twice. It is answered as a call that may
+/// have run, as a call whose result was lost is. Every other route answers a repeat from
+/// its answer cache or is a read or a report applied once by its own key.
+fn resent_answer(method: &str, path: &str, body: &str) -> Option<(u16, Value)> {
+    use base64::Engine;
+    let route = path.split('?').next().unwrap_or_default();
+    if method != "POST"
+        || !matches!(
+            route,
+            crate::opencode2::endpoint::TOOLS_EXECUTE | crate::bridge::shim_v4::PI_TOOLS_EXECUTE
+        )
+    {
+        return None;
+    }
+    let value = base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .unwrap_or(Value::Null);
+    if value["call_key"]
+        .as_str()
+        .is_some_and(|key| !key.is_empty())
+    {
+        return None;
+    }
+    Some((
+        200,
+        json!({"result": {
+            "outcome": "outcome_unknown",
+            "code": "request_resent",
+            "message": "this call may have run; check its effects before repeating it",
+        }}),
+    ))
+}
+
 /// The answer to one plugin request, answered by `plugin`, or `503 recovering` while this
 /// module has none: a `POST` whose body is JSON, by its path, or a `GET` (a long poll whose
 /// question is its query), by its path and query with a null body.
@@ -448,4 +497,41 @@ async fn answer_plugin(
     };
     let path = path.split('?').next().unwrap_or_default().to_owned();
     plugin(path, value).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resent_answer;
+    use base64::Engine;
+    use serde_json::json;
+
+    fn body(value: serde_json::Value) -> String {
+        base64::engine::general_purpose::STANDARD.encode(value.to_string())
+    }
+
+    /// A tool call's `execute` with no call key that the holder sends again is answered as
+    /// one that may have run and never reaches the answerer; one with a call key, a request
+    /// sent for the first time and every other route reach it as before.
+    #[test]
+    fn only_a_resent_execute_with_no_call_key_is_held_back() {
+        let keyless = body(json!({"call_id": "call_1", "tool": "bash", "args": {}}));
+        let keyed = body(json!({"call_id": "call_1", "call_key": "msg_1/call_1", "tool": "bash"}));
+        for route in ["/oc2/tools/execute", "/pi/tools/execute"] {
+            let (status, answer) = resent_answer("POST", route, &keyless).expect(route);
+            assert_eq!(status, 200);
+            assert_eq!(answer["result"]["outcome"], "outcome_unknown", "{answer}");
+            assert_eq!(answer["result"]["code"], "request_resent", "{answer}");
+            assert!(resent_answer("POST", route, &keyed).is_none(), "{route}");
+        }
+        for route in [
+            "/oc2/tools/wait",
+            "/oc2/tools/cancel",
+            "/oc2/surface",
+            "/pi/step",
+            "/pi/open",
+        ] {
+            assert!(resent_answer("POST", route, &keyless).is_none(), "{route}");
+        }
+        assert!(resent_answer("GET", "/oc2/tools/execute", "").is_none());
+    }
 }
