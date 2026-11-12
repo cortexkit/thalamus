@@ -127,6 +127,7 @@ fn rendering() -> Rendering {
         sends: Vec::new(),
         answers: Vec::new(),
         max_tokens: None,
+        generation: None,
     }
 }
 

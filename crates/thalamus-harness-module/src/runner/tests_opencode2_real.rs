@@ -13658,3 +13658,293 @@ async fn real_opencode2_a_tool_change_strips_earlier_signed_reasoning() {
 async fn real_opencode2_a_tool_change_strips_earlier_signed_reasoning_under_a_view() {
     signed_floor_on_opencode2(true).await;
 }
+
+/// The runner's clock, as a real module's.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// The raw text of every request the stand-in model received, as it wrote them down.
+fn raw_captures(rig: &Rig) -> String {
+    String::from_utf8(
+        std::process::Command::new("curl")
+            .args(["-s", &format!("http://127.0.0.1:{}/", rig.port)])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+}
+
+/// The tool names an Anthropic Messages request offered, in the order offered.
+fn claude_tools_in_order(request: &Value) -> Vec<String> {
+    request["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// A plan view's tool names, in its order.
+fn view_tools(view: &Value) -> Vec<String> {
+    view["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The texts of an Anthropic Messages request's `system` blocks, in order.
+fn claude_system_texts(request: &Value) -> Vec<String> {
+    match &request["system"] {
+        Value::String(text) => vec![text.clone()],
+        Value::Array(blocks) => blocks
+            .iter()
+            .map(|block| block["text"].as_str().unwrap_or_default().to_owned())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// `session.plan_view` on real OpenCode 2.2.3, to Claude Opus 5.5 over Anthropic
+/// Messages: after a turn, the view's system text is the system the model was sent and
+/// its tools are the tools it was offered, in that order, each schema's keys in the order
+/// the model got them; `newest_step` lies between the send and the run's end. A plan
+/// change under `notes_until_rebuild` is pending, and once a run has told the model of it,
+/// its notes are the texts the model got, each as its own message, in order. After the change
+/// applies, the view is the new plan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_plan_view_is_what_the_model_was_sent() {
+    // A module start always attaches the compaction state, which keeps what the view's
+    // `newest_step` names.
+    let rig = Rig::start_full(
+        "real-opencode2-plan-view",
+        Some(Arc::new(super::test_providers::Mc::default())),
+        Default::default(),
+        true,
+        None,
+    )
+    .await;
+    rig.provider.tool_schemas.lock().unwrap().insert(
+        ("aft".into(), "read".into()),
+        json!({"type": "object", "properties": {
+            "zeta_param": {"type": "string"}, "alpha_param": {"type": "integer"}}}),
+    );
+    let binding = rig.binding("ses_planview");
+    let claude = json!({"provider": "claude", "model": "claude-opus-5-5"});
+    let refused = rig
+        .runner
+        .dispatch(
+            &binding,
+            json!({"method": "session.plan_view", "params": {}})
+                .to_string()
+                .as_bytes(),
+        )
+        .await
+        .expect_err("a session without a plan has a plan view");
+    assert_eq!(refused.code, "no_plan", "{refused:?}");
+    eprintln!(
+        "PLAN_VIEW_NO_PLAN {}",
+        serde_json::to_string(&refused).unwrap()
+    );
+    let sent_at = now_ms();
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First turn.", "send_id": "first", "model": claude,
+                "plan": plan(&["aft", "prefrontal-core"])}),
+        )
+        .await;
+    let ended_at = now_ms();
+    assert_eq!(status["state"], "completed", "{status}");
+    let raw = rig
+        .runner
+        .dispatch(
+            &binding,
+            json!({"method": "session.plan_view", "params": {}})
+                .to_string()
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    eprintln!("PLAN_VIEW_OPENCODE2 {raw}");
+    let view: Value = serde_json::from_str(&raw).unwrap();
+    let first = claude_requests(&rig)
+        .last()
+        .cloned()
+        .expect("no Claude request");
+    // The plugin puts the plan's system text in the request's system blocks; whatever
+    // else goes in front (an auth plugin's header) is in blocks of its own.
+    let text = view["system"]["text"].as_str().unwrap();
+    assert!(text.contains("Frozen OpenCode 2 system"), "{view}");
+    assert!(
+        claude_system_texts(&first)
+            .iter()
+            .any(|block| block == text),
+        "no system block is the plan's text {text:?}: {:?}",
+        claude_system_texts(&first)
+    );
+    assert_eq!(view_tools(&view), claude_tools_in_order(&first), "{view}");
+    // The schema's keys go to the model, and come back in the view, in the same order.
+    let captured = raw_captures(&rig);
+    let model_order = captured.find("alpha_param").unwrap() < captured.find("zeta_param").unwrap();
+    let view_order = raw.find("alpha_param").unwrap() < raw.find("zeta_param").unwrap();
+    assert_eq!(
+        model_order, view_order,
+        "the schema's keys came back reordered"
+    );
+    let step = &view["newest_step"];
+    let at = step["at_ms"].as_u64().unwrap_or_else(|| panic!("{view}"));
+    assert!(
+        sent_at <= at && at <= ended_at,
+        "{sent_at} <= {at} <= {ended_at}"
+    );
+    assert!(view.get("pending").is_none(), "{view}");
+
+    // A change waiting as a note: pending, and told to the model by the next run.
+    rig.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "Changed OpenCode 2 system".into());
+    let changed = without_tool(plan(&["aft", "prefrontal-core"]), "bash");
+    rig.call(
+        &binding,
+        "session.refresh",
+        json!({"plan": changed, "policy": "notes_until_rebuild", "generation": 1,
+            "system_note": SYSTEM_NOTE}),
+    )
+    .await;
+    let view = rig.call(&binding, "session.plan_view", json!({})).await;
+    assert_eq!(view["pending"], json!({"generation": 1}), "{view}");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Second turn.", "send_id": "second"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let raw = rig
+        .runner
+        .dispatch(
+            &binding,
+            json!({"method": "session.plan_view", "params": {}})
+                .to_string()
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    eprintln!("PLAN_VIEW_OPENCODE2_PENDING {raw}");
+    let view: Value = serde_json::from_str(&raw).unwrap();
+    let removal = cortexkit_role_llm_runner::plan_notes::tool_removal("bash");
+    let texts = [SYSTEM_NOTE.to_owned(), removal.clone()];
+    assert_eq!(view["generation"], 0, "{view}");
+    assert_eq!(
+        view["pending"],
+        json!({"generation": 1, "notes": texts}),
+        "{view}"
+    );
+    let second = claude_requests(&rig)
+        .into_iter()
+        .rfind(|request| request.to_string().contains("Second turn."))
+        .unwrap();
+    let prompt = holding(&second, "Second turn.")[0];
+    // Each text is a system message of its own, in order, right after the prompt.
+    for (at, text) in texts.iter().enumerate() {
+        let placed: Vec<usize> = second["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| {
+                message["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|block| block["text"] == json!(text))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(placed, [prompt + 1 + at], "{text:?}: {second}");
+        assert_eq!(second["messages"][placed[0]]["role"], "system", "{second}");
+    }
+
+    // The flush applies the change; the next run is under it, and so is the view.
+    rig.call(
+        &binding,
+        "session.flush_prefix",
+        json!({"send_id": "flush"}),
+    )
+    .await;
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Third turn.", "send_id": "third"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let view = rig.call(&binding, "session.plan_view", json!({})).await;
+    let third = claude_requests(&rig)
+        .into_iter()
+        .rfind(|request| request.to_string().contains("Third turn."))
+        .unwrap();
+    assert_eq!(view["generation"], 1, "{view}");
+    assert!(view.get("pending").is_none(), "{view}");
+    assert!(view["newest_step"]["at_ms"].is_u64(), "{view}");
+    let text = view["system"]["text"].as_str().unwrap();
+    assert!(text.contains("Changed OpenCode 2 system"), "{view}");
+    assert!(claude_system_texts(&third)
+        .iter()
+        .any(|block| block == text));
+    assert_eq!(view_tools(&view), claude_tools_in_order(&third), "{view}");
+    assert!(!view_tools(&view).contains(&"bash".to_owned()));
+
+    // A change that adds a tool in the middle of the plan's order applies at the next
+    // run's start; that run's request offers the tools in the plan's order, not with the
+    // new one last.
+    let mut added = without_tool(plan(&["aft", "prefrontal-core"]), "bash");
+    for provider in added["composition"]["providers"].as_array_mut().unwrap() {
+        if provider["provider"] == "aft" {
+            let tools = provider["tools"].as_array_mut().unwrap();
+            tools.push(json!({"name": "glob_probe", "capabilities": []}));
+            tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        }
+    }
+    added["composition_digest"] = json!(cortexkit_role_tool_provider::catalog::composition_digest(
+        &added["composition"]
+    )
+    .unwrap());
+    rig.call(
+        &binding,
+        "session.refresh",
+        json!({"plan": added, "policy": "immediately", "generation": 2}),
+    )
+    .await;
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Fourth turn.", "send_id": "fourth"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let view = rig.call(&binding, "session.plan_view", json!({})).await;
+    let fourth = claude_requests(&rig)
+        .into_iter()
+        .rfind(|request| request.to_string().contains("Fourth turn."))
+        .unwrap();
+    assert_eq!(view["generation"], 2, "{view}");
+    let names = view_tools(&view);
+    let at = names.iter().position(|name| name == "glob_probe").unwrap();
+    assert!(
+        0 < at && at + 1 < names.len(),
+        "not in the middle: {names:?}"
+    );
+    assert_eq!(names, claude_tools_in_order(&fourth), "{view}");
+    rig.running.shutdown().await;
+}

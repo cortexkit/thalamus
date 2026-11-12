@@ -3671,6 +3671,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             sends,
             answers,
             max_tokens: limits.max_output_tokens,
+            generation: surface["generation"].as_u64(),
         })
     }
 
@@ -3801,6 +3802,12 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         kept.push_back((message.to_owned(), usage.reasoning_tokens));
         while kept.len() > REASONING_KEPT {
             kept.pop_front();
+        }
+    }
+
+    fn forwarded(&self, session_ref: &str, generation: u64) {
+        if let Some(runner) = self.runner() {
+            runner.request_handed(session_ref, generation);
         }
     }
 

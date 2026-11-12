@@ -24,6 +24,8 @@ mod host_start_tests;
 mod pi_fixtures;
 #[path = "tests_plan_notes.rs"]
 mod plan_notes_tests;
+#[path = "tests_plan_view.rs"]
+mod plan_view_tests;
 #[path = "tests_projections.rs"]
 mod projections;
 #[path = "tests_recovery.rs"]

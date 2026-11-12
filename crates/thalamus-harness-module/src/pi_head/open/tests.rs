@@ -3186,6 +3186,70 @@ fn changed_plan(mut plan: Value) -> Value {
     plan
 }
 
+/// `session.plan_view` isn't served on Pi: Pi offers the plan's tools that share a name
+/// with one of its built-ins at that built-in's place, and the others in the order they
+/// entered its registry, so the module can't state the order the model is offered them.
+/// On real Pi 1.5.0 the read is refused as an op Pi's runner doesn't declare.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_refuses_plan_view() {
+    let f = fixture();
+    let mut pi = start_real_pi(&f).await;
+    let session = pi.session.clone();
+    let core = crate::runner::Binding {
+        identity: subc_protocol::BindIdentity::new("pi", &session),
+        principal: Some(subc_protocol::Principal::Reserved {
+            module_id: "prefrontal-core".into(),
+        }),
+        stamp: Some(subc_protocol::scope::ScopeStamp::new(
+            subc_protocol::Principal::Reserved {
+                module_id: "core".into(),
+            },
+            "pi-head-test",
+            1,
+            subc_protocol::scope::ScopeKind::Head,
+        )),
+        role_versions: None,
+    };
+    let runner = f.endpoint.runner.clone();
+    let plan = head_plan(false, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap();
+    let mark = pi.events.len();
+    call_as(
+        &runner,
+        &core,
+        "session.send",
+        json!({"send_id": "first", "prompt": "FIRST_TURN"}),
+    )
+    .await
+    .unwrap();
+    let RealPi { rx, events, .. } = &mut pi;
+    wait(
+        events,
+        rx,
+        |e| e["type"] == "agent_settled",
+        "the first turn",
+        mark,
+    );
+    let refused = call_as(&runner, &core, "session.plan_view", json!({}))
+        .await
+        .expect_err("Pi served a plan view");
+    assert_eq!(refused.code, "invalid_params", "{refused:?}");
+    assert_eq!(
+        refused.detail,
+        Some(json!({"field": "method"})),
+        "{refused:?}"
+    );
+}
+
 /// Real Pi under core's plan, changed mid-session (llm-runner `session_change` with
 /// `refresh_relaunch`). Pi can't be restarted, so the extension installs the new tools
 /// and system text itself at the next run's start and reads them back: that run's model

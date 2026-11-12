@@ -24,6 +24,7 @@ const PROVIDER_OPS: &[&str] = &[
 const APP_READ_OPS: &[&str] = &[
     ops::SESSION_HEAD,
     ops::SESSION_READ,
+    ops::SESSION_PLAN_VIEW,
     ops::SESSION_HISTORY,
     ops::RUN_STATUS,
     ops::SESSION_SUBSCRIBE,
@@ -35,6 +36,7 @@ const READ_OPS: &[&str] = &[
     ops::SESSION_OUTPUT_REFS,
     ops::SESSION_OUTPUT_REF_READ,
     ops::SESSION_READ,
+    ops::SESSION_PLAN_VIEW,
     ops::SESSION_HISTORY,
     ops::SESSION_MEDIA_READ,
     ops::SESSION_HEAD,

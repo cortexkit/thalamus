@@ -3215,6 +3215,7 @@ pub(crate) fn carry_concurrent_writes(
         launch: _,
         frozen: _,
         registrations: _,
+        registrations_generation: _,
         host: _,
         content: _,
         host_model: _,
@@ -3282,6 +3283,7 @@ pub(crate) fn carry_concurrent_writes(
     carry!(launch);
     carry!(frozen);
     carry!(registrations);
+    carry!(registrations_generation);
     carry!(host);
     carry!(content);
     carry!(host_model);
