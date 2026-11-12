@@ -205,8 +205,8 @@ tokio-stream = "0.1"
 # before the containment change is placed.
 [workspace.metadata.subc-test-daemon]
 repository = "cortexkit/subconscious"
-rev = "3c102c3d81dc55d32223e5d08e376cfbc7b530d0"
-subc-daemon = "0.44.1"
+rev = "b83f5377caa1fd63590de70f1f4a595e55b9847c"
+subc-daemon = "0.44.12"
 
 # The production build this line's first card (a staged executable/configuration
 # deployment) rolls back to. Update when production moves; the ancestry boundary,
