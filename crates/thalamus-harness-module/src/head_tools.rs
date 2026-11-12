@@ -83,6 +83,7 @@ pub(crate) struct HeadTools {
     runner: Arc<Runner>,
     transport: Arc<Transport>,
     ledger: SharedLedger,
+    away: Arc<crate::absent::AwayClock>,
     /// The host whose sessions' keyed calls these are, when they have keys. A provider's
     /// notices about a call sent with no request of the host's behind it (a lost
     /// read-only call sent again when the module starts) go to the call's session on it.
@@ -130,6 +131,7 @@ impl HeadTools {
             runner,
             transport,
             ledger,
+            away: Arc::default(),
             host,
             lanes: Mutex::new(BTreeMap::new()),
             modes: Mutex::new(BTreeMap::new()),
@@ -211,6 +213,7 @@ impl HeadTools {
                 lanes.remove(&session).map(|frozen| frozen.lane)
             };
             if let Some(lane) = lane {
+                self.away.forget(&session);
                 lane.close().await;
             }
         }
@@ -308,15 +311,20 @@ impl HeadTools {
             .ok_or("session_missing")?;
         let provider = self.runner.plan_provider().ok_or("lane_disabled")?;
         let scope = record.launch.scope.clone().ok_or("lane_disabled")?;
-        let lane = Lane::freeze(
+        let lane = Lane::freeze_recovering(
             provider,
             self.ledger.clone(),
             scope,
             &record.launch.selections,
-            Some(record.session_bind()),
+            record.session_bind(),
+            self.away.clone(),
+            session,
         )
         .await
-        .map_err(|_| "tool_catalog_unavailable")?;
+        .map_err(|error| match error.away_module() {
+            Some(module) if self.away.waits(session, module) => "recovering",
+            _ => "tool_catalog_unavailable",
+        })?;
         let mut lanes = self.lanes.lock().unwrap();
         Ok(match lanes.entry(session.into()) {
             // Another request froze it meanwhile.
@@ -508,7 +516,13 @@ impl HeadTools {
         session: &str,
         value: &Value,
     ) -> Result<Admitted, &'static str> {
-        let lane = self.lane(reference, session).await?;
+        let lane = self.lane(reference, session).await.map_err(|reason| {
+            if reason == "recovering" && value["call_key"].as_str().is_none() {
+                "tool_catalog_unavailable"
+            } else {
+                reason
+            }
+        })?;
         let tool = value["tool"]
             .as_str()
             .filter(|tool| !tool.is_empty() && tool.len() <= 256)

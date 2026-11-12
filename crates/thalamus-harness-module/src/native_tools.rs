@@ -27,6 +27,9 @@ pub const RELAY_MARGIN_MS: u64 = 5_000;
 /// `submit_result`, which the plugin answers without calling any provider.
 pub const RUNNER_TOOL_MODULE: &str = "thalamus-harness";
 
+#[cfg(test)]
+pub(crate) mod open_test_support;
+
 /// A catalog with no tools, in the shape the plugin reads.
 pub fn empty_catalog() -> Value {
     json!({"tools":[],"fallback_ms":UNDECLARED_REPLY_MS,"relay_margin_ms":RELAY_MARGIN_MS,"held_calls":true})
@@ -147,6 +150,64 @@ pub struct OpenedRoute {
     pub route: Arc<dyn Route>,
     pub pushes: mpsc::Receiver<Value>,
 }
+
+/// A failed open, before any request could reach the provider. Keep the daemon's
+/// refusal separate from the outcome callers historically returned for that failure.
+#[derive(Debug, Clone)]
+pub struct RouteOpenError {
+    pub outcome: Outcome,
+    pub refusal: Option<Box<RouteRefusal>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RouteRefusal {
+    /// No code means the daemon itself could not be reached.
+    pub code: Option<String>,
+    pub detail: Value,
+}
+
+impl RouteRefusal {
+    fn away(&self) -> bool {
+        self.code.as_ref().is_none_or(|code| {
+            crate::absent::absence(code, &self.detail) == crate::absent::Absence::Away
+        })
+    }
+}
+
+impl From<Outcome> for RouteOpenError {
+    fn from(outcome: Outcome) -> Self {
+        Self {
+            outcome,
+            refusal: None,
+        }
+    }
+}
+
+/// A failed lane freeze, including a provider's route-open refusal when its catalog
+/// request could not be sent. HeadTools uses this evidence to let the host retry
+/// before a tool-call record is written.
+#[derive(Debug, Clone)]
+pub(crate) struct FreezeError {
+    reason: OpenSessionError,
+    unreached: Option<Box<(String, RouteRefusal)>>,
+}
+
+impl From<OpenSessionError> for FreezeError {
+    fn from(reason: OpenSessionError) -> Self {
+        Self {
+            reason,
+            unreached: None,
+        }
+    }
+}
+
+impl FreezeError {
+    pub(crate) fn away_module(&self) -> Option<&str> {
+        self.unreached
+            .as_deref()
+            .and_then(|(module, refusal)| refusal.away().then_some(module.as_str()))
+    }
+}
 #[async_trait]
 pub trait Provider: Send + Sync {
     async fn modules(&self) -> Result<Vec<String>, Outcome>;
@@ -179,6 +240,17 @@ pub trait Provider: Send + Sync {
         bind: Option<&subc_protocol::BindIdentity>,
         scope: Option<&crate::management::SessionScope>,
     ) -> Result<OpenedRoute, Outcome>;
+
+    /// Like `open`, retaining evidence that a failure happened before a request was
+    /// sent. Providers without that evidence keep their existing failure behaviour.
+    async fn open_detailed(
+        &self,
+        module_id: &str,
+        bind: Option<&subc_protocol::BindIdentity>,
+        scope: Option<&crate::management::SessionScope>,
+    ) -> Result<OpenedRoute, RouteOpenError> {
+        self.open(module_id, bind, scope).await.map_err(Into::into)
+    }
 }
 
 /// The harness name a tool route binds with when it is for no hosted session (a plan's
@@ -319,15 +391,26 @@ impl Provider for SubcProvider {
         bind: Option<&subc_protocol::BindIdentity>,
         scope: Option<&crate::management::SessionScope>,
     ) -> Result<OpenedRoute, Outcome> {
+        self.open_detailed(module_id, bind, scope)
+            .await
+            .map_err(|error| error.outcome)
+    }
+    async fn open_detailed(
+        &self,
+        module_id: &str,
+        bind: Option<&subc_protocol::BindIdentity>,
+        scope: Option<&crate::management::SessionScope>,
+    ) -> Result<OpenedRoute, RouteOpenError> {
         if scope.is_none() {
-            return Err(Outcome::SessionScopeMissing);
+            return Err(Outcome::SessionScopeMissing.into());
         }
         subc_route::open(
             &self.connection_file,
             module_id,
             bind,
             scope,
-            module_identity().map_err(|_| Outcome::unavailable_for(module_id))?,
+            module_identity()
+                .map_err(|_| RouteOpenError::from(Outcome::unavailable_for(module_id)))?,
         )
         .await
     }
@@ -621,15 +704,6 @@ fn catalog_cache_key(module_id: &str, request: &CatalogRequest) -> CatalogCacheK
         params_digest: format!("{:x}", Sha256::digest(params)),
     }
 }
-pub(crate) async fn fetch_catalog(
-    provider: &Arc<dyn Provider>,
-    module_id: &str,
-    scope: &crate::management::SessionScope,
-    request: CatalogRequest,
-) -> Result<CatalogAnswer, OpenSessionError> {
-    fetch_catalog_inner(provider, module_id, scope, request, false).await
-}
-
 pub(crate) async fn fetch_plan_catalog(
     provider: &Arc<dyn Provider>,
     module_id: &str,
@@ -708,6 +782,18 @@ async fn fetch_catalog_inner<T: serde::de::DeserializeOwned>(
                 }
                 _ => unavailable(),
             })?;
+    fetch_catalog_answer(opened, module_id, request, preserve_refusal).await
+}
+
+async fn fetch_catalog_answer<T: serde::de::DeserializeOwned>(
+    opened: OpenedRoute,
+    module_id: &str,
+    request: CatalogRequest,
+    preserve_refusal: bool,
+) -> Result<T, OpenSessionError> {
+    let unavailable = || OpenSessionError::NativeCatalogUnavailable {
+        module_id: module_id.into(),
+    };
     let answer = opened
         .route
         .request(
@@ -744,20 +830,32 @@ async fn cached_catalog(
     module_id: &str,
     scope: &crate::management::SessionScope,
     request: CatalogRequest,
-    cache: &mut HashMap<CatalogCacheKey, Result<Arc<CatalogAnswer>, OpenSessionError>>,
-) -> Result<Arc<CatalogAnswer>, OpenSessionError> {
+    cache: &mut HashMap<CatalogCacheKey, Result<Arc<CatalogAnswer>, FreezeError>>,
+) -> Result<Arc<CatalogAnswer>, FreezeError> {
     let key = catalog_cache_key(module_id, &request);
     if let Some(answer) = cache.get(&key) {
         return answer.clone();
     }
-    let answer = fetch_catalog(provider, module_id, scope, request)
-        .await
-        .map(Arc::new);
+    let answer = match provider.open_detailed(module_id, None, Some(scope)).await {
+        Ok(opened) => fetch_catalog_answer(opened, module_id, request, false)
+            .await
+            .map(Arc::new)
+            .map_err(Into::into),
+        Err(error) => Err(FreezeError {
+            reason: OpenSessionError::NativeCatalogUnavailable {
+                module_id: module_id.into(),
+            },
+            unreached: error
+                .refusal
+                .map(|refusal| Box::new((module_id.into(), *refusal))),
+        }),
+    };
     cache.insert(key, answer.clone());
     answer
 }
 #[derive(Clone)]
 struct OwnerContext {
+    away: Arc<crate::absent::AwayClock>,
     provider: Arc<dyn Provider>,
     ledger: SharedLedger,
     scope: crate::management::SessionScope,
@@ -1303,6 +1401,7 @@ pub(crate) fn late_waiter(
 }
 
 struct OwnerLane {
+    away: Arc<crate::absent::AwayClock>,
     held: std::sync::Mutex<
         std::collections::BTreeMap<String, cortexkit_role_llm_runner::run::HeldCall>,
     >,
@@ -1387,6 +1486,50 @@ impl Lane {
         selections: &[Selection],
         bind: Option<SessionBind>,
     ) -> Result<Arc<Self>, OpenSessionError> {
+        Self::freeze_inner(
+            carrier,
+            provider,
+            ledger,
+            scope,
+            selections,
+            bind,
+            (Arc::default(), None),
+        )
+        .await
+        .map_err(|error| error.reason)
+    }
+
+    pub(crate) async fn freeze_recovering(
+        provider: Arc<dyn Provider>,
+        ledger: SharedLedger,
+        scope: crate::management::SessionScope,
+        selections: &[Selection],
+        bind: SessionBind,
+        away: Arc<crate::absent::AwayClock>,
+        session: &str,
+    ) -> Result<Arc<Self>, FreezeError> {
+        Self::freeze_inner(
+            crate::MODULE_ID,
+            provider,
+            ledger,
+            scope,
+            selections,
+            Some(bind),
+            (away, Some(session)),
+        )
+        .await
+    }
+
+    async fn freeze_inner(
+        carrier: &str,
+        provider: Arc<dyn Provider>,
+        ledger: SharedLedger,
+        scope: crate::management::SessionScope,
+        selections: &[Selection],
+        bind: Option<SessionBind>,
+        recovery: (Arc<crate::absent::AwayClock>, Option<&str>),
+    ) -> Result<Arc<Self>, FreezeError> {
+        let (away, session) = recovery;
         let mut entries = Vec::new();
         let mut registrations = Vec::new();
         let mut names = HashSet::new();
@@ -1394,6 +1537,7 @@ impl Lane {
         let calls = Calls::default();
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let owner_context = OwnerContext {
+            away: away.clone(),
             provider: provider.clone(),
             ledger: ledger.clone(),
             scope: scope.clone(),
@@ -1404,8 +1548,6 @@ impl Lane {
         };
         for selection in selections {
             let module_id = selection.module_id.clone();
-            // A named module is fetched directly; any failure but a refused preset is
-            // reported as that module's catalog being unavailable.
             let catalog = cached_catalog(
                 &provider,
                 &module_id,
@@ -1413,20 +1555,27 @@ impl Lane {
                 catalog_request(selection),
                 &mut catalog_cache,
             )
-            .await
-            .map_err(|error| match error {
-                OpenSessionError::NativePresetInvalid { .. } => error,
-                _ => OpenSessionError::NativeCatalogUnavailable {
-                    module_id: module_id.clone(),
-                },
-            })?;
+            .await;
+            if catalog
+                .as_ref()
+                .err()
+                .and_then(FreezeError::away_module)
+                .is_none()
+            {
+                if let Some(session) = session {
+                    away.answered(session, &module_id);
+                }
+            }
+            let catalog = catalog?;
             let entry =
                 OwnerLane::freeze(owner_context.clone(), module_id.clone(), selection, catalog)
                     .await?;
             let selected: Vec<_> = entry.tools.iter().map(|t| t.name.clone()).collect();
             for name in &selected {
                 if !names.insert(name.clone()) {
-                    return Err(OpenSessionError::NativeToolNameCollision { name: name.clone() });
+                    return Err(
+                        OpenSessionError::NativeToolNameCollision { name: name.clone() }.into(),
+                    );
                 }
             }
             let dropped = match &selection.allow {
@@ -1477,7 +1626,10 @@ impl Lane {
             .iter()
             .find(|entry| entry.module_id == module_id && !entry.tools.is_empty())
             .ok_or_else(|| Outcome::unavailable_for(module_id))?;
-        let open = entry.open_route(runner, session).await?;
+        let open = entry
+            .open_route(runner, session)
+            .await
+            .map_err(|error| error.outcome)?;
         Ok(KeptRoute {
             route: Arc::downgrade(&open.route),
             ended: open.ended,
@@ -1800,6 +1952,7 @@ impl OwnerLane {
         }
         Ok(Arc::new(Self {
             tools,
+            away: context.away,
             held: Default::default(),
             module_id,
             preset: selection.preset.clone(),
@@ -1843,7 +1996,32 @@ impl OwnerLane {
         runner: NoticeTarget,
         session: SessionHandle,
     ) -> Result<Arc<dyn Route>, Outcome> {
-        Ok(self.open_route(runner, session).await?.route)
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            match self.open_route(runner.clone(), session.clone()).await {
+                Ok(open) => {
+                    self.away.answered(&session.native_id.0, &self.module_id);
+                    return Ok(open.route);
+                }
+                Err(error) => {
+                    if !error.refusal.as_ref().is_some_and(|refusal| refusal.away()) {
+                        self.away.answered(&session.native_id.0, &self.module_id);
+                        return Err(error.outcome);
+                    }
+                    if !self.away.waits(&session.native_id.0, &self.module_id) {
+                        return Err(error.outcome);
+                    }
+                    // Only an unopened route is retried. Once a request is sent its
+                    // outcome is final, because the provider may have acted on it.
+                    let remaining = self.away.remaining(&session.native_id.0, &self.module_id);
+                    tokio::time::sleep(backoff.min(remaining)).await;
+                    if !self.away.waits(&session.native_id.0, &self.module_id) {
+                        return Err(error.outcome);
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(5));
+                }
+            }
+        }
     }
     /// The lane's route to this module, opened if there is none or the one there closed:
     /// tool calls and kept notice routes ([`Lane::keep_route`]) share it, so one session
@@ -1852,17 +2030,21 @@ impl OwnerLane {
         &self,
         runner: NoticeTarget,
         session: SessionHandle,
-    ) -> Result<SlotRoute, Outcome> {
+    ) -> Result<SlotRoute, RouteOpenError> {
         let mut slot = self.route.lock().await;
         if self.closed.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(Outcome::Cancelled);
+            return Err(Outcome::Cancelled.into());
         }
         if let Some(open) = &*slot {
             if !open.closed() {
                 return Ok(open.clone());
             }
         }
-        let opened = self.open_for(&session).await?;
+        let bind = tool_bind(&session.native_id.0, self.bind.as_ref());
+        let opened = self
+            .provider
+            .open_detailed(&self.module_id, Some(&bind), Some(&self.scope))
+            .await?;
         let route = opened.route.clone();
         // A provider names the session a push is for by the identity the route was bound
         // with, which it echoes; for a session the runner started from a send, the host's

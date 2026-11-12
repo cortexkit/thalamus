@@ -409,8 +409,9 @@ impl HeadTools {
                 return Ok(Some(reply));
             }
             Err(reason) => {
-                let reply = json!({"accepted": false, "reason": reason});
-                self.unclaim_keyed(&map_key, settled, &answer, Some(reply));
+                let reply =
+                    (reason != "recovering").then(|| json!({"accepted": false, "reason": reason}));
+                self.unclaim_keyed(&map_key, settled, &answer, reply);
                 return Err(reason);
             }
         };

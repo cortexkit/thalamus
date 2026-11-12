@@ -512,6 +512,12 @@ impl Endpoint {
             }
             Ok(answer)
         });
+        if matches!(path, TOOLS_EXECUTE | TOOLS_WAIT) && result == Err("recovering") {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error":"recovering"}),
+            );
+        }
         if let Err(reason) = &result {
             tracing::warn!(target: "opencode2", %session, %path, %reason, "OpenCode 2 plugin request refused");
         }
@@ -1183,6 +1189,81 @@ mod tests {
         f.call(&owner(), "session.send", send).await.unwrap();
         f.observe(&owner().session_ref().unwrap()).await;
         f
+    }
+
+    #[tokio::test]
+    async fn a_keyed_tool_catalog_away_is_503_and_the_same_request_runs_once_afterward() {
+        use crate::native_tools::open_test_support::{refusal, Opening, Opens};
+        let mut f = request_fixture(json!({})).await;
+        let opens = Arc::new(Opens::default());
+        let clock = f.clock.clone();
+        f.runner = Runner::with_hosts_and_clock(
+            f.store.clone(),
+            crate::high_water::test_handle(&f.store),
+            f.ledger.clone(),
+            std::collections::BTreeMap::from([(
+                crate::opencode2::HARNESS.to_owned(),
+                f.host.clone() as Arc<dyn crate::runner::host::Host>,
+            )]),
+            Some(Arc::new(Opening(
+                crate::runner::test_fakes::ProviderHandle(f.provider.clone()),
+                opens.clone(),
+            ))),
+            Arc::new(move || clock.load(std::sync::atomic::Ordering::SeqCst)),
+        )
+        .unwrap();
+        f.host.serve(&f.runner);
+        let endpoint = endpoint_for(&f);
+        let reference = owner().session_ref().unwrap();
+        let run = f.runner.active_run_id(&reference);
+        *opens.catalog.lock().unwrap() = Some((
+            "prefrontal-core".into(),
+            refusal("module_warming", Value::Null),
+        ));
+        let call = json!({"session_id":f.host.only(), "request_id":uuid::Uuid::new_v4(),
+            "call_id":"away", "call_key":"message/away", "tool":"bash", "args":{"command":"true"}});
+        let (status, answer) = endpoint
+            .exchange(endpoint.token(), TOOLS_EXECUTE, call.clone())
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+        assert_eq!(answer, json!({"error":"recovering"}));
+        assert!(f
+            .runner
+            .tool_call_record(&reference, "message/away")
+            .unwrap()
+            .is_none());
+        assert_eq!(f.runner.plan_calls_out(&reference), 0);
+        assert_eq!(f.runner.active_run_id(&reference), run);
+        assert!(f
+            .provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, body)| body["name"] != "bash"));
+        *opens.catalog.lock().unwrap() = None;
+        let (status, answer) = endpoint
+            .exchange(endpoint.token(), TOOLS_EXECUTE, call.clone())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["result"]["outcome"], "completed", "{answer}");
+        assert_eq!(
+            endpoint
+                .exchange(endpoint.token(), TOOLS_EXECUTE, call)
+                .await
+                .1,
+            answer
+        );
+        assert_eq!(
+            f.provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, body)| body["name"] == "bash")
+                .count(),
+            1
+        );
     }
 
     async fn step(endpoint: &Endpoint, f: &Fixture) -> Value {
