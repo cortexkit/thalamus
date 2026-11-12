@@ -494,6 +494,95 @@ async fn refusals_and_unreachable_routing_build_errors_only_when_withheld() {
     }
 }
 
+/// An auth plugin's account question as the host plugins relay it, asking to be told of a
+/// refusal or not.
+fn question(refusals: bool) -> Value {
+    let mut question = json!({"op": "account_for", "provider": "anthropic", "model": "opus"});
+    if refusals {
+        question["refusals"] = json!(true);
+    }
+    question
+}
+
+/// An auth plugin that asks with `refusals: true` is told routing's refusal beside the
+/// null choice: the contract's code, routing's own code and the times it named. It sends
+/// nothing then, so the run it fails for want of an account ends on routing's answer.
+/// The same refusal to a plugin that didn't ask reads as null alone; that plugin sends on
+/// an account of its own, so whatever ends the run is the host's to say.
+#[tokio::test]
+async fn a_plugin_asking_for_refusals_is_told_one_and_the_run_ends_on_it() {
+    for asks in [true, false] {
+        let (f, _binding, session, fake) = started(false).await;
+        *fake.answer.lock().unwrap() = Err(json!({"code": "account_pool_exhausted",
+            "detail": {"retry_after_s": 120, "reset_at_ms": 4_102_444_800_000u64}}));
+        let reply = f
+            .runner
+            .route_account_reply(&session, &question(asks))
+            .await;
+        let told = json!({"choice": null, "refused": {"code": "account_limit_exhausted",
+            "routing_code": "account_pool_exhausted", "retry_after_secs": 120.0,
+            "resets_at_ms": 4_102_444_800_000u64}});
+        assert_eq!(
+            reply,
+            if asks { told } else { json!({"choice": null}) },
+            "asks: {asks}"
+        );
+        let error = fail(&f, &session, cut_stream()).await.error.unwrap();
+        if asks {
+            assert_eq!(error["provider_code"], "account_limit_exhausted", "{error}");
+            assert_eq!(error["routing_code"], "account_pool_exhausted", "{error}");
+            assert_eq!(error["retry_after_secs"], 120.0, "{error}");
+        } else {
+            assert_eq!(error["provider_code"], "provider.transport", "{error}");
+            assert!(error.get("routing_code").is_none(), "{error}");
+        }
+    }
+}
+
+/// A plugin that asks for refusals is told none where routing refused nothing it can act
+/// on: a router that couldn't be reached, `auth_required` (a sign-in is needed, which is
+/// no account wait), and a hold on the account the run already has, which it is given
+/// as its choice with the wait. In the first two the plugin may still send on an account
+/// of its own, so the run's end stays the host's to say.
+#[tokio::test]
+async fn a_plugin_asking_for_refusals_is_told_none_where_routing_refused_nothing() {
+    use std::sync::atomic::Ordering::Relaxed;
+    for refusal in [Value::Null, json!({"code": "auth_required"})] {
+        let (f, _binding, session, fake) = started(false).await;
+        if refusal.is_null() {
+            fake.unreachable.store(true, Relaxed);
+        } else {
+            *fake.answer.lock().unwrap() = Err(refusal.clone());
+        }
+        let reply = f
+            .runner
+            .route_account_reply(&session, &question(true))
+            .await;
+        assert_eq!(reply, json!({"choice": null}), "{refusal}");
+        fake.unreachable.store(false, Relaxed);
+        let error = fail(&f, &session, cut_stream()).await.error.unwrap();
+        assert_eq!(
+            error["provider_code"], "provider.transport",
+            "{refusal}: {error}"
+        );
+    }
+    // A hold on the account routing admitted earlier for this run.
+    let (f, _binding, session, fake) = started(true).await;
+    f.clock.store(FAILED_AT - 60_000, SeqCst);
+    *fake.answer.lock().unwrap() =
+        Err(json!({"code": "account_hold", "detail": {"until_ms": FAILED_AT - 29_500}}));
+    let reply = f
+        .runner
+        .route_account_reply(&session, &question(true))
+        .await;
+    assert_eq!(reply["choice"]["account_id"], "a", "{reply}");
+    assert!(
+        reply["choice"]["hold"]["retry_after_ms"].is_u64(),
+        "{reply}"
+    );
+    assert!(reply.get("refused").is_none(), "{reply}");
+}
+
 /// A usage limit routing heard of from the auth plugin's `exhausted` report, for the run's
 /// held admission, builds the run's error with the report's reset time; routing still
 /// hears the run's end read from the host's 429, exactly as before: the limit once, then

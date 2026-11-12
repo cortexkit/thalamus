@@ -24,7 +24,20 @@ impl Runner {
             .unwrap_or_else(|p| p.into_inner()) = Some(relay);
     }
 
+    /// An auth plugin's account question or report (`op`), answered with the account
+    /// routing chose alone: null when routing chose none, whatever the reason.
     pub(crate) async fn route_account(&self, session: &str, value: &Value) -> Value {
+        self.route_account_reply(session, value).await["choice"].take()
+    }
+
+    /// The whole answer to an auth plugin's account question or report, as the host
+    /// plugins hand it back: `choice`, the account routing chose or null, and, for a
+    /// plugin that asked with `refusals: true`, `refused` when routing refused the
+    /// request an account ([`crate::routing::Selection::refusal`]). A plugin that asks
+    /// that way sends nothing on a refusal, so the refusal is kept as what the run ends
+    /// on. Without the flag a refusal reads as null, and the plugin sends on an account
+    /// of its own choosing.
+    pub(crate) async fn route_account_reply(&self, session: &str, value: &Value) -> Value {
         // The auth plugin's turn-note reports come through the same accessor, but belong
         // to the runner (`turn_notes`), whether or not routing is reachable. So do its
         // cache reports, which move the session's cache clock (`cache_policy`), and its
@@ -34,9 +47,9 @@ impl Runner {
                 || self.take_billing_report(session, &value["report"])
                 || self.take_turn_note_report(session, &value["report"]).await)
         {
-            return Value::Null;
+            return json!({"choice": null});
         }
-        match value["op"].as_str() {
+        let choice = match value["op"].as_str() {
             Some("account_for") => {
                 // Seconds, as the auth plugin computed them. A value that isn't a
                 // whole number of seconds is left out, so routing keeps its default.
@@ -50,18 +63,25 @@ impl Runner {
                         parsed
                     }
                 };
-                // The auth plugins' bridges answer a plugin given no account with `null`,
-                // and the plugin then sends on an account of its own choosing: nothing
-                // here keeps the request from being sent.
-                self.admit_account(
-                    session,
-                    value["provider"].as_str().unwrap_or(""),
-                    value["model"].as_str().unwrap_or(""),
-                    hold_wait_max_s,
-                    false,
-                )
-                .await
-                .choice()
+                // Only a plugin that asked for refusals is told of one, and only it keeps
+                // the request from being sent. Any other plugin is answered null and
+                // sends on an account of its own choosing, as it does when routing
+                // couldn't be asked at all.
+                let refusals = value["refusals"] == json!(true);
+                let selection = self
+                    .admit_selection(
+                        session,
+                        value["provider"].as_str().unwrap_or(""),
+                        value["model"].as_str().unwrap_or(""),
+                        hold_wait_max_s,
+                        |selection| refusals && selection.refusal().is_some(),
+                    )
+                    .await;
+                let mut reply = json!({"choice": selection.admission.choice()});
+                if let Some(refused) = selection.refusal().filter(|_| refusals) {
+                    reply["refused"] = refused;
+                }
+                return reply;
             }
             Some("report") => {
                 let relay = self
@@ -78,7 +98,8 @@ impl Runner {
                 Value::Null
             }
             _ => Value::Null,
-        }
+        };
+        json!({"choice": choice})
     }
 
     /// The module's own gateway saw the provider refuse a request of `session`, sent on an
@@ -133,6 +154,23 @@ impl Runner {
         hold_wait_max_s: Option<u64>,
         withholds: bool,
     ) -> Admission {
+        self.admit_selection(session, provider, model, hold_wait_max_s, |_| withholds)
+            .await
+            .admission
+    }
+
+    /// [`Self::admit_account`] with the times and code of routing's refusal kept beside
+    /// the admission, for a caller that passes them on. `withholds` decides from routing's
+    /// answer whether the caller sends nothing on it.
+    async fn admit_selection(
+        &self,
+        session: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: Option<u64>,
+        withholds: impl FnOnce(&crate::routing::Selection) -> bool,
+    ) -> crate::routing::Selection {
+        use crate::routing::Selection;
         let relay = self
             .store
             .routing
@@ -140,19 +178,19 @@ impl Runner {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         let Some(relay) = relay else {
-            return Admission::NoRouter;
+            return Selection::of(Admission::NoRouter);
         };
         if provider.is_empty() || model.is_empty() {
-            return Admission::Refused("invalid_request".into());
+            return Selection::of(Admission::Refused("invalid_request".into()));
         }
         let run = match self.admitted_run(session) {
             Ok(Some(run)) => run,
-            Ok(None) => return Admission::NoRun,
+            Ok(None) => return Selection::of(Admission::NoRun),
             // The store couldn't say whether a run is active: that is no reason for the
             // host to choose an account itself.
             Err(error) => {
                 tracing::warn!(target: "routing", session_ref = session, %error, "account_for could not read the session's runs");
-                return Admission::Unavailable("store");
+                return Selection::of(Admission::Unavailable("store"));
             }
         };
         // A run started under the caller's routing decision checked it with routing at
@@ -163,7 +201,7 @@ impl Runner {
             .as_ref()
             .and_then(|_| relay.run_choice(session, &run.run_id, provider, model));
         let selection = match reused {
-            Some(choice) => crate::routing::Selection::of(Admission::Chosen(choice)),
+            Some(choice) => Selection::of(Admission::Chosen(choice)),
             None => {
                 relay
                     .select(
@@ -180,23 +218,23 @@ impl Runner {
         };
         // Noted before the run is read again below: a run that ended meanwhile is
         // released there, which drops the note with it.
-        relay.note_selection(session, &run.run_id, &selection, withholds);
-        let admission = selection.admission;
+        let withheld = withholds(&selection);
+        relay.note_selection(session, &run.run_id, &selection, withheld);
         // A run may end while the provider answers. Never leave that late admission
         // pinned, or offer it to a host whose run has ended.
         match self
             .store
             .snapshot(session, |tx| tx.run::<RunRecord>(&run.run_id))
         {
-            Ok(Some(current)) if !current.terminal() => admission,
+            Ok(Some(current)) if !current.terminal() => selection,
             Ok(_) => {
                 relay.run_finished(session, &run.run_id);
-                Admission::NoRun
+                Selection::of(Admission::NoRun)
             }
             Err(error) => {
                 relay.run_finished(session, &run.run_id);
                 tracing::warn!(target: "routing", session_ref = session, %error, "account_for could not read the run it asked for");
-                Admission::Unavailable("store")
+                Selection::of(Admission::Unavailable("store"))
             }
         }
     }

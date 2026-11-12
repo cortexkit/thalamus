@@ -43,6 +43,36 @@ test("an_attached_head_relays_account_for_and_returns_routings_choice", async ()
   assert.equal(r.requests[2].deadline, MAX_DEADLINE_MS, "no call waits past the cap");
 });
 
+test("a_plugin_that_asks_for_refusals_is_told_of_one_and_no_other_plugin_is", async () => {
+  let answer: unknown = { choice: null, refused: { code: "account_selection_refused", routing_code: "account_selection_unavailable", retry_after_secs: 30, extra: "dropped" } };
+  const r = rig(() => answer);
+  const handle = routing("attached")!;
+  const request = { provider: "anthropic", modelId: "m" };
+  assert.deepEqual(await handle.accountFor({ ...request, refusals: true }), {
+    refused: { code: "account_selection_refused", routing_code: "account_selection_unavailable", retry_after_secs: 30 },
+  });
+  assert.deepEqual(r.requests[0].payload, { op: "account_for", provider: "anthropic", model: "m", refusals: true });
+  // The same answer to a plugin that didn't ask reads as no account, and the question
+  // carries no flag.
+  assert.equal(await handle.accountFor(request), null);
+  assert.deepEqual(r.requests[1].payload, { op: "account_for", provider: "anthropic", model: "m" });
+  // Only exactly `true` asks.
+  assert.equal(await handle.accountFor({ ...request, refusals: 1 as unknown as boolean }), null);
+  assert.deepEqual(r.requests[2].payload, { op: "account_for", provider: "anthropic", model: "m" });
+  // A code outside the contract's three tells the plugin nothing; an account wins over a
+  // refusal beside it; routing that wasn't reached is null.
+  answer = { choice: null, refused: { code: "account_hold" } };
+  assert.equal(await handle.accountFor({ ...request, refusals: true }), null);
+  answer = { choice: { account_id: "acct-1" }, refused: { code: "account_selection_final" } };
+  assert.deepEqual(await handle.accountFor({ ...request, refusals: true }), { account_id: "acct-1" });
+  answer = { choice: null };
+  assert.equal(await handle.accountFor({ ...request, refusals: true }), null);
+  // A head that detached while the module answered tells the plugin nothing.
+  answer = { choice: null, refused: { code: "account_selection_final" } };
+  r.detach();
+  assert.equal(await handle.accountFor({ ...request, refusals: true }), null);
+});
+
 test("an_unattached_session_gets_no_handle_and_a_bad_or_failed_answer_is_null", async () => {
   rig(() => ({ choice: { account_id: 7 } }));
   assert.equal(routing("elsewhere"), null);

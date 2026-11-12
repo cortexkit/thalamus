@@ -155,6 +155,7 @@ LOCAL_HOST_BINARY = {
     # the extension's routing accessor: with no admission on Pi the relay drops the report,
     # and the run keeps Pi's own error.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_limit_report_without_an_admission_leaves_pis_error",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_a_refusal_told_to_the_plugin_ends_the_run_as_an_account_wait",
     # THALAMUS_OPENCODE2_BIN (2.2.3) and python3 (loopback model): the module starts the
     # shared OpenCode 2 server, creates sessions, runs turns with each session's own plan
     # tools, and reads them back.
@@ -323,6 +324,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_refused_request_sent_on_the_plugins_own_account_completes",
     "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_refused_request_that_then_fails_keeps_the_hosts_error",
     "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_run_ending_on_a_reported_limit_ends_as_an_account_wait",
+    "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_a_refusal_told_to_the_plugin_sends_nothing_and_ends_as_an_account_wait",
     # The same server started with the module's vault relay switched on and a stand-in vault
     # behind it: a stand-in auth plugin reads its share through the accessor the bridge
     # plugin installs, gets the vault's receipt field for field and not_found outside it.

@@ -2,9 +2,11 @@
 // chooses an account, the same accessor our OpenCode bridge plugin exposes. For a Pi
 // session attached to Thalamus as a head, the extension relays the plugin's request to
 // the module, which asks routing under the head's session scope. Anything else gets
-// `null`, and the plugin keeps its own choice. The same handle lists the session's turn
-// notes (`turn_notes()`), which the Anthropic auth plugin places in the request it
-// writes, and takes its reports about them.
+// `null`, and the plugin keeps its own choice. A plugin that asks with `refusals: true` is
+// also told when routing refused the request an account, as `{refused: {...}}`, and then
+// sends nothing; a router that couldn't be asked still answers `null`. The same handle
+// lists the session's turn notes (`turn_notes()`), which the Anthropic auth plugin places
+// in the request it writes, and takes its reports about them.
 //
 // A caller may pass a shorter deadline, `{ deadlineMs }`. No call waits longer than
 // MAX_DEADLINE_MS, because an account choice sits in front of the provider request.
@@ -16,10 +18,10 @@ export const MAX_DEADLINE_MS = 2000;
 
 // What an auth plugin passes when it asks for an account: the provider and model the
 // request goes to.
-export type AccountRequest = { provider?: string; modelId?: string };
+export type AccountRequest = { provider?: string; modelId?: string; refusals?: boolean };
 // The handle the routing accessor answers for one session.
 export type RoutingHandle = {
-  accountFor(request: AccountRequest | undefined, options?: { deadlineMs?: number }): Promise<RoutingChoice | null>;
+  accountFor(request: AccountRequest | undefined, options?: { deadlineMs?: number }): Promise<RoutingChoice | RoutingRefusal | null>;
   report(report: unknown): void;
   turn_notes(): TurnNote[];
 };
@@ -37,6 +39,31 @@ function valid(choice: RoutingChoice | null | undefined): choice is RoutingChoic
   return !!choice && typeof choice.account_id === "string"
     && (choice.credential_id === undefined || typeof choice.credential_id === "string")
     && (choice.hold === undefined || Number.isFinite(choice.hold?.retry_after_ms));
+}
+
+// Routing's refusal of an account request, for a plugin that asked with `refusals: true`.
+// `code` is one of the runner contract's three account codes; `routing_code` is routing's
+// own code; the times say when to ask again and when the account's limit resets.
+export type RoutingRefusal = {
+  refused: { code: string; routing_code?: string; retry_after_secs?: number; resets_at_ms?: number };
+};
+const REFUSAL_CODES = ["account_limit_exhausted", "account_selection_refused", "account_selection_final"];
+
+// The module's `refused` answer as the plugin gets it: only the members above, each
+// checked, and nothing at all unless it names one of the three codes.
+function refusal(refused: unknown): RoutingRefusal | null {
+  if (typeof refused !== "object" || refused === null) return null;
+  const { code, routing_code, retry_after_secs, resets_at_ms } = refused as Record<string, unknown>;
+  if (typeof code !== "string" || !REFUSAL_CODES.includes(code)) return null;
+  const told: RoutingRefusal["refused"] = { code };
+  if (typeof routing_code === "string") told.routing_code = routing_code;
+  if (typeof retry_after_secs === "number" && Number.isFinite(retry_after_secs) && retry_after_secs >= 0) {
+    told.retry_after_secs = retry_after_secs;
+  }
+  if (typeof resets_at_ms === "number" && Number.isSafeInteger(resets_at_ms) && resets_at_ms >= 0) {
+    told.resets_at_ms = resets_at_ms;
+  }
+  return { refused: told };
 }
 
 // The turn notes of a module answer worth keeping: each `{after_tool_use_id, text}` with a
@@ -70,12 +97,14 @@ export function installRouting({ session, turnNotes = () => [] }: {
         try {
           if (!served()) return null;
           const wait = deadline(options);
+          const asks = request?.refusals === true;
           const reply = await connection.routing(
-            { op: "account_for", provider: request?.provider, model: request?.modelId },
+            { op: "account_for", provider: request?.provider, model: request?.modelId, ...(asks ? { refusals: true as const } : {}) },
             wait,
           );
-          const choice = reply?.choice;
-          return served() && valid(choice) ? choice! : null;
+          if (!served()) return null;
+          if (valid(reply?.choice)) return reply!.choice!;
+          return asks ? refusal(reply?.refused) : null;
         } catch {
           return null;
         }

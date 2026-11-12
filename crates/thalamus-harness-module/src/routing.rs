@@ -256,8 +256,9 @@ pub enum Admission {
 
 impl Admission {
     /// The admission in the relay shape the auth plugins read: the chosen account, or
-    /// the account a hold is on with how long to wait, and null for everything else.
-    /// That shape has no refusal: a plugin given null keeps its own choice.
+    /// the account a hold is on with how long to wait, and null for everything else. A
+    /// plugin given null and nothing else keeps its own choice; a refusal travels beside
+    /// it, only to a plugin that asked for one ([`Selection::refusal`]).
     pub(crate) fn choice(&self) -> Value {
         match self {
             Admission::Chosen(account) => {
@@ -469,6 +470,37 @@ impl Selection {
             retry_after_secs: None,
             resets_at_ms: None,
         }
+    }
+
+    /// Routing's refusal of the request, for an auth plugin that asked to be told of one
+    /// (the shared `askRouting` helper's `refusals: true`): `{code, routing_code,
+    /// retry_after_secs?, resets_at_ms?}`. `code` is one of the runner contract's three
+    /// account codes ([`run_error_code`]), `routing_code` is routing's own code verbatim,
+    /// and the times are the ones the run's error would carry.
+    ///
+    /// None when routing gave the plugin something to act on (an account, or a hold on
+    /// the account it runs on), when routing wasn't reached or its answer couldn't be
+    /// read, and for `auth_required`, which asks for a new sign-in and is no account
+    /// wait. In none of those does the relay keep a refusal the request was withheld for
+    /// ([`Relay::note_selection`]), so a plugin is told of a refusal exactly when the run
+    /// can end on it.
+    pub(crate) fn refusal(&self) -> Option<Value> {
+        let code = self
+            .refused
+            .as_deref()
+            .filter(|code| *code != "auth_required")?;
+        match &self.admission {
+            Admission::Refused(_) | Admission::Hold { account: None, .. } => {}
+            _ => return None,
+        }
+        let mut refused = json!({"code": run_error_code(code), "routing_code": code});
+        if let Some(secs) = self.retry_after_secs {
+            refused["retry_after_secs"] = json!(secs);
+        }
+        if let Some(at_ms) = self.resets_at_ms {
+            refused["resets_at_ms"] = json!(at_ms);
+        }
+        Some(refused)
     }
 }
 

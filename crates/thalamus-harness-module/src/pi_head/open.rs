@@ -233,10 +233,10 @@ impl Endpoint {
     ) -> Result<Value, &'static str> {
         match path {
             // The same relay the OpenCode bridge serves: the account routing chose for
-            // the session's active run, or null for the plugin's own choice.
+            // the session's active run, or null for the plugin's own choice, and routing's
+            // refusal for a plugin that asked to be told of one.
             shim_v4::PI_ROUTING => {
-                let choice = self.runner.route_account(reference, &value).await;
-                return Ok(json!({"choice": choice}));
+                return Ok(self.runner.route_account_reply(reference, &value).await);
             }
             shim_v4::PI_SURFACE => {
                 // A pending change reaches its reconcile point at this run's start when the

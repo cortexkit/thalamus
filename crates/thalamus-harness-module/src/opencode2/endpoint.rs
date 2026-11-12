@@ -610,10 +610,7 @@ impl Endpoint {
                     .request(reference, shim_v4::PRE_USER, value)
                     .await
             }
-            ROUTING => {
-                let choice = self.runner.route_account(reference, &value).await;
-                Ok(json!({"choice": choice}))
-            }
+            ROUTING => Ok(self.runner.route_account_reply(reference, &value).await),
             // The host is writing a compaction marker: its text and checkpoint, when the
             // runner asked for one; otherwise an empty answer, and the plugin refuses it.
             MARKER => Ok(self
