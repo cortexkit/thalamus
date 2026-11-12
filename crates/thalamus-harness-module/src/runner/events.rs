@@ -1051,15 +1051,34 @@ impl Runner {
         // A refused model step ends only the run it belonged to. A record whose run is no
         // longer waiting (it ended, or the lineage moved on) is dropped unused.
         let refusal = self.step_refusal(session_ref);
+        let waiting = |run: &RunRecord| {
+            run.lineage == session.lineage && matches!(run.state.as_str(), "active" | "pending")
+        };
         let refusal_live = refusal.as_ref().is_some_and(|refusal| {
-            runs.iter().any(|r| {
-                r.run_id == refusal.run_id
-                    && r.lineage == session.lineage
-                    && matches!(r.state.as_str(), "active" | "pending")
-            })
+            runs.iter()
+                .any(|r| r.run_id == refusal.run_id && waiting(r))
         });
-        if refusal.is_some() && !refusal_live {
-            self.set_step_refusal(session_ref, None);
+        if let Some(unused) = refusal.as_ref().filter(|_| !refusal_live) {
+            let known = runs.iter().find(|r| r.run_id == unused.run_id);
+            // This pass read the runs above and has since waited on the host with the
+            // session's lock released. A run it doesn't know may have started, and had its
+            // step refused, in that time: its record is kept for the pass that reads the
+            // run, which ends it. Only the store can tell that run from one long gone.
+            let started_since = known.is_none()
+                && self
+                    .store
+                    .read(session_ref, |tx| tx.run::<RunRecord>(&unused.run_id))?
+                    .is_some_and(|run| waiting(&run));
+            if !started_since {
+                // Said in the log because a run whose record is dropped ends as its host
+                // reports, without the refusal's code.
+                tracing::info!(target: "runner", session = session_ref, run = %unused.run_id,
+                    reason = %unused.reason,
+                    run_state = known.map(|r| r.state.as_str()),
+                    on_this_line = known.map(|r| r.lineage == session.lineage),
+                    "a refused step's record is dropped: its run is no longer waiting");
+                self.set_step_refusal(session_ref, None);
+            }
         }
         let refusal_error = refusal.filter(|_| refusal_live).map(|refusal| {
             // A step refused because the provider manages no view of the session ends

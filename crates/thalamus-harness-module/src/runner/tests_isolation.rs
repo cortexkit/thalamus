@@ -416,3 +416,66 @@ fn window_landings_uses_both_send_index_terms() {
         "{plan:#?}"
     );
 }
+
+/// A run that starts, and has its model step refused, while an observation pass waits on
+/// the host with the session's lock released still ends with the refusal's code.
+///
+/// The pass read the session's runs before it asked the host, so it doesn't know the new
+/// run. It must not take the refusal for one whose run has ended and drop it: the run
+/// would then end as the host reports the refused step, in the host's words, and its
+/// caller could not tell a refusal from a host failure.
+#[tokio::test]
+async fn a_step_refused_while_a_pass_waits_on_the_host_ends_its_run_by_the_refusals_code() {
+    let rig = stand_in::fixture();
+    let owner = stand_in::owner();
+    let reference = owner.session_ref().unwrap();
+    // A first turn runs and ends, so the host is idle and a pass asks it about refused
+    // prompts.
+    rig.call(&owner, "session.send", tests::send("hello", "first"))
+        .await
+        .unwrap();
+    rig.observe(&reference).await;
+    rig.host.answer(&rig.host.only(), "done");
+    rig.observe(&reference).await;
+
+    // A pass reads the session's runs, then waits on the host.
+    let (asked, was_asked) = tokio::sync::oneshot::channel();
+    let (go_on, may_go_on) = tokio::sync::oneshot::channel();
+    *rig.host.pause_next_refused_prompt.lock().unwrap() = Some((asked, may_go_on));
+    let pass = tokio::spawn({
+        let runner = rig.runner.clone();
+        let reference = reference.clone();
+        async move { runner.observe(&reference).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), was_asked)
+        .await
+        .expect("the pass asks the host about refused prompts")
+        .unwrap();
+
+    // Meanwhile its owner sends again, the host starts the turn, and the runner refuses
+    // the turn's model step; the host stops the turn without an answer.
+    let sent = tokio::time::timeout(
+        Duration::from_secs(10),
+        rig.call(&owner, "session.send", tests::send("again", "second")),
+    )
+    .await
+    .expect("a send is taken while a pass waits on the host")
+    .unwrap();
+    let run_id = sent["run_id"].as_str().unwrap().to_owned();
+    rig.runner.refuse_step(&reference, "a_test_refusal");
+    assert_eq!(
+        rig.runner.step_refusal(&reference).map(|r| r.run_id),
+        Some(run_id.clone())
+    );
+    rig.host.stop_turn(&rig.host.only());
+
+    go_on.send(()).unwrap();
+    pass.await.unwrap();
+    rig.observe(&reference).await;
+    let status = rig
+        .call(&owner, "run.status", json!({"run_id": run_id}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "error", "{status}");
+    assert_eq!(status["error"]["provider_code"], "step_refused", "{status}");
+}
