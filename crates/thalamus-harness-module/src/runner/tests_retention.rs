@@ -134,3 +134,50 @@ async fn an_opencode2_session_takes_a_sends_retention() {
     let sends: Vec<Value> = f.runner.store.read(&key, |tx| tx.sends()).unwrap();
     assert_eq!(sends.len(), 1, "{sends:?}");
 }
+
+/// Retirement erases pending step refusals, queued-report acknowledgements and native
+/// Stop intents, and fences late writers off all three session-owned tables.
+#[tokio::test]
+async fn retiring_a_session_erases_refusals_report_acks_and_deferred_interrupts() {
+    let f = fixture();
+    f.call(
+        &owner(),
+        "session.send",
+        send("hello", "retire-restart-records"),
+    )
+    .await
+    .unwrap();
+    f.host.answer(&f.host.only(), "done");
+    let reference = owner().session_ref().unwrap();
+    f.observe(&reference).await;
+    let conn = rusqlite::Connection::open(f._dir.path().join("store.db")).unwrap();
+    let inserts = [
+        ("harness_runner_step_refusals", "INSERT INTO harness_runner_step_refusals(session_ref,run_id,reason,stored_at) VALUES (?1,'r','plan_stale',1)"),
+        ("harness_runner_report_acks", "INSERT INTO harness_runner_report_acks(session_ref,key,restore_epoch,stored_at) VALUES (?1,'k',NULL,1)"),
+        ("harness_runner_deferred_interrupts", "INSERT INTO harness_runner_deferred_interrupts(session_ref,run_id,intent) VALUES (?1,'r','{}')"),
+    ];
+    for (_, insert) in inserts {
+        conn.execute(insert, [&reference]).unwrap();
+    }
+    let mut session = f.runner.session(&reference).unwrap().unwrap();
+    f.runner
+        .retire(&reference, &mut session, f.runner.now())
+        .unwrap();
+    for (table, insert) in inserts {
+        let left: u64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE session_ref=?1"),
+                [&reference],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0, "retired session rows remain in {table}");
+        let error = conn
+            .execute(insert, [&reference])
+            .expect_err("a late writer entered a retired session");
+        assert!(
+            error.to_string().contains("retired session writer"),
+            "{table}: {error}"
+        );
+    }
+}
