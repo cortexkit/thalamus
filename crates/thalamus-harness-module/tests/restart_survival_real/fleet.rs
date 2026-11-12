@@ -533,7 +533,10 @@ async fn fleet_changed_opencode_plugin_replaces_only_the_server_and_a_pi_turn_go
     let after = opencode_after(&rig, &before).await;
     assert_ne!(after.host, before.host, "the server wasn't replaced");
     for identity in held_processes(&before) {
-        assert!(proven_gone(&identity), "the replaced server survived: {identity:?}");
+        assert!(
+            proven_gone(&identity),
+            "the replaced server survived: {identity:?}"
+        );
     }
     assert_eq!(
         after.plugin.digest,
@@ -555,7 +558,10 @@ async fn fleet_changed_opencode_plugin_replaces_only_the_server_and_a_pi_turn_go
         replaced[0].as_str().unwrap().starts_with("opencode2:"),
         "{decision}"
     );
-    assert!(decision["digests"].as_array().unwrap().is_empty(), "{decision}");
+    assert!(
+        decision["digests"].as_array().unwrap().is_empty(),
+        "{decision}"
+    );
 }
 
 /// A card whose Pi extension differs is placed with a restart: its staging answer is
@@ -613,7 +619,10 @@ async fn fleet_changed_pi_extension_replaces_only_the_pi_and_an_opencode_turn_go
         "active",
         "the OpenCode 2 turn didn't survive the restart"
     );
-    assert_eq!(kept.host, server.host, "the OpenCode 2 server was replaced too");
+    assert_eq!(
+        kept.host, server.host,
+        "the OpenCode 2 server was replaced too"
+    );
     assert_eq!(kept.holder.identity, server.holder.identity);
     // The head's Pi alone was replaced, with the new extension.
     let after = head
@@ -622,7 +631,10 @@ async fn fleet_changed_pi_extension_replaces_only_the_pi_and_an_opencode_turn_go
         })
         .await;
     for identity in held_processes(&before) {
-        assert!(proven_gone(&identity), "the replaced Pi survived: {identity:?}");
+        assert!(
+            proven_gone(&identity),
+            "the replaced Pi survived: {identity:?}"
+        );
     }
     assert_eq!(
         after.plugin.digest,
@@ -644,5 +656,8 @@ async fn fleet_changed_pi_extension_replaces_only_the_pi_and_an_opencode_turn_go
         replaced[0].as_str().unwrap().starts_with("pi-demo:"),
         "{decision}"
     );
-    assert!(decision["digests"].as_array().unwrap().is_empty(), "{decision}");
+    assert!(
+        decision["digests"].as_array().unwrap().is_empty(),
+        "{decision}"
+    );
 }
