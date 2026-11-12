@@ -1040,9 +1040,16 @@ pub(crate) fn delivery_describe_for(
 /// dialect's unknown-method reply. None is advertised until its group works.
 const UNSERVED_OPS: &[&str] = &[];
 
-/// Whether `method` belongs to this surface.
+/// Whether `method` belongs to this surface. The wire layer asks this before it looks at
+/// the route's harness, and answers "unknown management method" for anything it doesn't
+/// recognize. So every op a host's list declares has to be recognized here, whichever
+/// host it is: an op added to one host's list and not to [`OPS`] would otherwise be
+/// offered by `role.describe` and refused by the frame loop.
 pub fn serves(method: &str, _params: Option<&Value>) -> bool {
     OPS.contains(&method)
+        || OPS_OPENCODE2.contains(&method)
+        || OPS_CLAUDE_CODE.contains(&method)
+        || OPS_PI.contains(&method)
         || UNSERVED_OPS.contains(&method)
         || method == HOST_START_EXTENSION
         || method == export::SESSION_EXPORT
