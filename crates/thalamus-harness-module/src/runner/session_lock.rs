@@ -7,6 +7,13 @@ use std::time::{Duration, Instant};
 /// each further multiple.
 const LONG_WAIT: Duration = Duration::from_secs(10);
 
+/// The shortest hold of a session's lock worth a log line. Each place that takes the lock
+/// logs a hold that is its longest so far for the session; without a floor every place
+/// logs its first few holds of well under a millisecond after each start, which was close
+/// to half of the module's log. A model step is meant to add at most about 10 ms, so a
+/// hold below that delays nothing a person would look for.
+const LOGGED_HOLD: Duration = Duration::from_millis(10);
+
 #[derive(Clone, Copy)]
 struct Held {
     started: Instant,
@@ -146,7 +153,7 @@ impl Drop for SessionGuard {
         };
         // Logging must not extend the measured critical section or retain its lock.
         drop(self.guard.take());
-        if longest {
+        if longest && elapsed >= LOGGED_HOLD {
             tracing::info!(target:"thalamus-harness.session-lock", session=%self.mutex.session,
                 held_from=self.held.caller.file(), held_line=self.held.caller.line(),
                 hold_us=elapsed.as_micros() as u64, "SESSION_LOCK_HOLD");

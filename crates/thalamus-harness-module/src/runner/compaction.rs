@@ -1680,6 +1680,16 @@ impl Runner {
                 limit = %count(asked.limit),
                 "session.entries page served");
         }
+        // A provider reads the applied view back to learn what the runner renders from.
+        // A refused read is logged where it is refused; this line is the served one, so
+        // "the provider asked and was answered" can be told from "it never asked".
+        if method == cortexkit_role_compaction::ops::SESSION_APPLIED_VIEW {
+            tracing::info!(target: "compaction",
+                session = %binding.session_ref().unwrap_or_default(),
+                elapsed_ms = crate::logging::elapsed_ms(started),
+                version = answer["view"]["version"].as_u64(),
+                "session.applied_view served");
+        }
         Ok(answer)
     }
 

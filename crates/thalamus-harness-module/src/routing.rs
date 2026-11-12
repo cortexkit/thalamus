@@ -1001,7 +1001,7 @@ impl Relay {
                             credential_id: credential_id.to_owned(),
                         };
                         let admitted = Admitted {
-                            id,
+                            id: id.clone(),
                             account: choice.clone(),
                             run: run.into(),
                             provider: provider.into(),
@@ -1105,7 +1105,9 @@ impl Relay {
         counter.fetch_add(1, Ordering::Relaxed);
         // One line per answer, so a session's moves between accounts can be read back
         // from the log: which account routing gave each request, or why it gave none.
-        // The ids name a vault record; they are not credentials.
+        // The ids name a vault record; they are not credentials. The admission id is the
+        // first part of the event id of every observation sent for this request, so the
+        // "account observation delivered" lines below it in the log are this request's.
         let (account_id, credential_id) = match &admission {
             Admission::Chosen(choice) => (
                 Some(choice.account_id.as_str()),
@@ -1115,6 +1117,7 @@ impl Relay {
         };
         tracing::info!(target: "routing", session_ref = session, run_id = run, provider, model,
             outcome, account_id, credential_id, routing_code = refused.as_deref(),
+            admission_id = %id,
             "account request answered");
         if admission.choice().is_null()
             && self
@@ -1841,6 +1844,9 @@ async fn send_observations(
                 if duplicate {
                     counters.duplicate.fetch_add(1, Ordering::Relaxed);
                 }
+                // One line per observation routing took, so what routing was told about
+                // a request, and when, can be read here without asking routing's owner.
+                tracing::info!(target: "routing", event_id = %observation.event_id, kind = %observation.kind, duplicate, "account observation delivered");
                 outbox.remove(&row)
             }
             Sent::Refused { code, field } => {
