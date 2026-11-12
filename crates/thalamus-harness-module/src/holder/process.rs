@@ -38,15 +38,18 @@ pub const WATCH_POLL: Duration = Duration::from_millis(50);
 /// containment on every terminal stop, so this only matters when it doesn't.
 pub const ORPHAN_BOUND: Duration = Duration::from_secs(15 * 60);
 
-/// The largest event of a host with a control listener the holder forwards.
+/// The largest event text of a host with a control listener the holder forwards, in UTF-8
+/// bytes (`String::len`): 1 MiB.
 ///
 /// No single host event may overflow the control line it travels on
 /// ([`protocol::MAX_LINE`]). The events of a host with a control listener (OpenCode 2's
 /// server-sent events) have no bound of their own, so one larger than this is replaced by a
 /// break in the stream: the instance is sent a catch-up in its place and reads the host's
 /// state in full. A line-record host's lines (Pi's) need no such rule: they reach the
-/// holder already cut to [`super::rpc::RECORD_KEEP`], one byte more than the module's
-/// reader keeps whole, which is how that reader still sees an over-long line as one.
+/// holder already cut to [`super::rpc::RECORD_KEEP`] input bytes, one byte more than the
+/// module's reader keeps whole, which is how that reader still sees an over-long line as
+/// one. Lossy UTF-8 conversion may expand that prefix to three times as many text bytes;
+/// even its worst JSON encoding fits [`protocol::MAX_LINE`].
 pub const EVENT_BYTES: usize = 1 << 20;
 
 /// `event` as the holder forwards it: a break in its place when it is too large
@@ -75,13 +78,18 @@ fn orphan_bound() -> Duration {
         .map_or(ORPHAN_BOUND, Duration::from_millis)
 }
 
-/// How many of the host's events the holder keeps for an instance to resume from.
+/// At most this many host events are kept for an instance to resume from, also subject to
+/// [`EVENT_BUFFER_BYTES`]. The count bounds bookkeeping even for empty events and breaks.
 pub const EVENT_BUFFER: usize = 4096;
 
-/// [`EVENT_BUFFER`], or the test override's.
-fn event_buffer() -> usize {
-    overrides::get().event_buffer.unwrap_or(EVENT_BUFFER)
-}
+/// At most 32 MiB of event text is kept for an instance to resume from: the sum of the
+/// retained strings' UTF-8 byte lengths (`String::len`), with zero for a stream break.
+/// [`EVENT_BUFFER`] bounds bookkeeping; this limit bounds retained text memory. The newest
+/// event always stays, even if it alone exceeds the byte budget (possible in tests).
+/// An encoded control line can be several times longer because of JSON escaping: that
+/// per-line bound is [`protocol::MAX_LINE`]'s, kept by [`EVENT_BYTES`] for control-listener
+/// events and [`super::rpc::RECORD_KEEP`] for line-record hosts.
+pub const EVENT_BUFFER_BYTES: usize = 32 << 20;
 
 /// The launch spec the module hands its holder: one JSON line on the holder's stdin.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -111,7 +119,9 @@ pub struct HolderSpec {
     #[serde(default)]
     pub inventory: Option<InventorySpec>,
     /// The host speaks line records on its stdin and stdout (Pi in RPC mode): the holder
-    /// keeps both ([`super::rpc`]).
+    /// owns both pipes ([`super::rpc`]). Each stdout record is cut to
+    /// [`super::rpc::RECORD_KEEP`] input bytes before lossy UTF-8 conversion, then retained
+    /// under both [`EVENT_BUFFER`] and [`EVENT_BUFFER_BYTES`].
     #[serde(default)]
     pub rpc: bool,
     /// The hosted Pi head the host is: set in its environment as `THALAMUS_MANAGED_HEAD`,
@@ -607,12 +617,66 @@ struct State {
     /// Since when no instance is attached; `None` while one is.
     detached_since: Option<Instant>,
     next_connection: u64,
-    /// The host's latest events, by position; `None` marks a break in the holder's stream.
+    /// The host's latest events, by position, bounded by [`EVENT_BUFFER`] records and
+    /// [`EVENT_BUFFER_BYTES`] text bytes, except that the newest event always stays.
+    /// `None` marks a break in the holder's stream and costs no text bytes.
     events: VecDeque<(u64, Option<String>)>,
+    /// The sum of the retained event strings' UTF-8 byte lengths (`String::len`).
+    event_bytes: usize,
     /// The position the next event takes; positions start at 1.
     next_position: u64,
     plugin_pending: BTreeMap<u64, PendingPlugin>,
     next_plugin: u64,
+}
+
+impl State {
+    fn buffer_event(&mut self, data: Option<String>, limits: &overrides::Override) -> u64 {
+        let position = self.next_position;
+        self.next_position += 1;
+        self.event_bytes += data.as_ref().map_or(0, String::len);
+        self.events.push_back((position, data));
+        while self.events.len() > 1
+            && (self.events.len() > limits.event_buffer.unwrap_or(EVENT_BUFFER)
+                || self.event_bytes > limits.event_buffer_bytes.unwrap_or(EVENT_BUFFER_BYTES))
+        {
+            if let Some((_, data)) = self.events.pop_front() {
+                self.event_bytes -= data.as_ref().map_or(0, String::len);
+            }
+        }
+        position
+    }
+
+    fn resume_events(&self, from: Option<u64>) -> Vec<FromHolder> {
+        let oldest = self
+            .events
+            .front()
+            .map_or(self.next_position, |(position, _)| *position);
+        let mut messages = Vec::new();
+        let after = match from {
+            None => {
+                messages.push(FromHolder::CatchUp {
+                    next: oldest,
+                    reason: "fresh".into(),
+                });
+                0
+            }
+            Some(from) if from + 1 < oldest => {
+                messages.push(FromHolder::CatchUp {
+                    next: oldest,
+                    reason: "evicted".into(),
+                });
+                0
+            }
+            Some(from) => from,
+        };
+        messages.extend(
+            self.events
+                .iter()
+                .filter(|(position, _)| *position > after)
+                .map(|(position, data)| event_message(*position, data.clone())),
+        );
+        messages
+    }
 }
 
 pub(super) struct Holder {
@@ -746,8 +810,9 @@ impl Holder {
             .close_owner();
     }
 
-    /// One of the host's lines, for a host that speaks line records: an event, and a
-    /// question the holder answers cancelled itself while no instance is attached to.
+    /// One of the host's lines, cut to [`super::rpc::RECORD_KEEP`] input bytes before
+    /// lossy UTF-8 conversion: an event, and a question the holder answers cancelled itself
+    /// while no instance is attached to.
     fn host_line(self: &Arc<Self>, line: String) {
         let question = self.rpc.as_ref().and_then(|rpc| rpc.asked(&line));
         self.push_event(Some(line));
@@ -762,15 +827,11 @@ impl Holder {
     }
 
     /// A host event, or a break in the stream (`None`): keep it under the next position,
-    /// dropping the oldest beyond the buffer's size, and send it to a subscribed instance.
+    /// dropping the oldest beyond [`EVENT_BUFFER`] records or [`EVENT_BUFFER_BYTES`] text
+    /// bytes, always keeping the newest, and send it to a subscribed instance.
     fn push_event(&self, data: Option<String>) {
         let mut state = self.state();
-        let position = state.next_position;
-        state.next_position += 1;
-        state.events.push_back((position, data.clone()));
-        while state.events.len() > event_buffer() {
-            state.events.pop_front();
-        }
+        let position = state.buffer_event(data.clone(), overrides::get());
         if let Some(attached) = state.attached.as_ref().filter(|a| a.subscribed) {
             let _ = attached.sender.send(event_message(position, data));
         }
@@ -781,35 +842,7 @@ impl Holder {
     /// or none at all, starts with `catch_up`: the instance reads the host's state in full.
     fn subscribe(&self, connection: u64, from: Option<u64>) {
         let mut state = self.state();
-        let oldest = state
-            .events
-            .front()
-            .map_or(state.next_position, |(position, _)| *position);
-        let mut messages = Vec::new();
-        let after = match from {
-            None => {
-                messages.push(FromHolder::CatchUp {
-                    next: oldest,
-                    reason: "fresh".into(),
-                });
-                0
-            }
-            Some(from) if from + 1 < oldest => {
-                messages.push(FromHolder::CatchUp {
-                    next: oldest,
-                    reason: "evicted".into(),
-                });
-                0
-            }
-            Some(from) => from,
-        };
-        messages.extend(
-            state
-                .events
-                .iter()
-                .filter(|(position, _)| *position > after)
-                .map(|(position, data)| event_message(*position, data.clone())),
-        );
+        let messages = state.resume_events(from);
         let Some(attached) = state
             .attached
             .as_mut()
@@ -1951,6 +1984,9 @@ fn detach(holder: &Holder, connection: u64) {
         }
     }
 }
+
+#[cfg(test)]
+mod event_buffer_tests;
 
 #[cfg(test)]
 mod tests {
