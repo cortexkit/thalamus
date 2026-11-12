@@ -217,8 +217,9 @@ pub struct PiHeadHost {
     attached: Arc<Mutex<BTreeMap<String, Attached>>>,
     /// The Pis the module started, by launch token, until each is stopped or gone.
     hosted: Mutex<BTreeMap<String, HostedPi>>,
-    // A disconnected RPC pipe does not erase the process identity needed by an
-    // accepted Stop. Startup rebuilds these facts from the holder records.
+    /// Each held Pi's process identity, by its session file, kept until that process is
+    /// proven gone: a lost link doesn't end the process, and an accepted Stop for it is
+    /// recorded against this identity. Startup rebuilds these facts from the holder records.
     held_identities: Mutex<BTreeMap<PathBuf, thalamus_harness::process_identity::ProcessIdentity>>,
     held_keys: Mutex<BTreeMap<String, thalamus_harness::process_identity::ProcessIdentity>>,
     /// Runner key to journal file; adoption verdicts remain on the hosted Pi.
@@ -620,7 +621,22 @@ impl PiHeadHost {
     /// Unbind the Pi whose launch token hashes to `token`; with `abandon`, what was handed
     /// to it and never landed gets an unknown outcome.
     fn unbind_pi_hashed(&self, token: &str, abandon: bool) {
-        self.hosted.lock().unwrap().remove(token);
+        let unbound = self.hosted.lock().unwrap().remove(token);
+        // A Pi that is gone no longer holds its session file: its identity goes with it.
+        // One whose link only ended may still run, and keeps it.
+        if let Some(HostedPi {
+            identity: Some(identity),
+            session_file,
+            ..
+        }) = unbound
+        {
+            if thalamus_harness::process_identity::proven_gone(&identity) {
+                let mut held = self.held_identities.lock().unwrap();
+                if held.get(&session_file) == Some(&identity) {
+                    held.remove(&session_file);
+                }
+            }
+        }
         let released: Vec<(String, BTreeMap<String, Handed>)> = {
             let mut attached = self.attached.lock().unwrap();
             attached
@@ -1616,6 +1632,28 @@ impl PiHeadHost {
     }
 }
 
+/// The held Pi identity `held` keeps for session file `file`, unless `read` (the
+/// identity read) proves that process gone: then the entry is dropped and none is
+/// answered. Only that one entry is checked. A read that fails proves nothing, and keeps
+/// the entry.
+fn live_held_identity(
+    held: &mut BTreeMap<PathBuf, thalamus_harness::process_identity::ProcessIdentity>,
+    file: &Path,
+    read: impl FnOnce(
+        u32,
+    ) -> Result<
+        Option<thalamus_harness::process_identity::ProcessIdentity>,
+        thalamus_harness::process_identity::IdentityError,
+    >,
+) -> Option<thalamus_harness::process_identity::ProcessIdentity> {
+    let identity = held.get(file)?.clone();
+    if thalamus_harness::process_identity::proven_gone_with(&identity, read) {
+        held.remove(file);
+        return None;
+    }
+    Some(identity)
+}
+
 #[async_trait]
 impl Host for PiHeadHost {
     fn held_identity(
@@ -1627,7 +1665,11 @@ impl Host for PiHeadHost {
             return None;
         };
         let file = std::fs::canonicalize(file).unwrap_or_else(|_| file.clone());
-        self.held_identities.lock().unwrap().get(&file).cloned()
+        live_held_identity(
+            &mut self.held_identities.lock().unwrap(),
+            &file,
+            thalamus_harness::process_identity::read_identity,
+        )
     }
 
     fn held_classification(&self, key: &str) -> crate::runner::host::HeldClassification {
