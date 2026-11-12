@@ -171,7 +171,11 @@ fn with_no_view_everything_is_kept_and_an_empty_session_counts_from_the_checkpoi
     );
 }
 
-fn digest_of(entries: &[cortexkit_role_compaction::read::Entry], mid: &str, part: &str) -> String {
+fn digest_of(
+    entries: &[cortexkit_role_compaction::read::Entry],
+    mid: &str,
+    part: &str,
+) -> cortexkit_role_compaction::Digest {
     let entry = entries.iter().find(|entry| entry.mid == mid).unwrap();
     entry
         .parts
@@ -621,7 +625,7 @@ fn texts_with_rides(
                         return Some(text);
                     };
                     let delivered = match rides {
-                        ExpectedRides::Library => tool.delivered.clone(),
+                        ExpectedRides::Library => tool.delivered().unwrap_or_default().to_vec(),
                         ExpectedRides::AsBefore => entries
                             .iter()
                             .find(|entry| entry.mid == source)
@@ -629,7 +633,9 @@ fn texts_with_rides(
                                 entry.parts.iter().find(|stored| stored.id == part.id)
                             })
                             .map(|stored| match &stored.body {
-                                PartBody::Tool(stored) => stored.delivered.clone(),
+                                PartBody::Tool(stored) => {
+                                    stored.delivered().unwrap_or_default().to_vec()
+                                }
                                 _ => Vec::new(),
                             })
                             .unwrap_or_default(),

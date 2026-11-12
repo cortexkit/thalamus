@@ -56,7 +56,7 @@ impl Notes {
             .iter()
             .flat_map(|entry| &entry.parts)
             .filter_map(|part| match &part.body {
-                PartBody::Tool(tool) => Some(&tool.delivered),
+                PartBody::Tool(tool) => tool.delivered(),
                 _ => None,
             })
             .flatten()
@@ -147,16 +147,21 @@ impl Notes {
                 let PartBody::Tool(tool) = &part.body else {
                     continue;
                 };
-                if !tool.delivered.iter().any(|delivered| {
-                    delivered
-                        .send_id
-                        .as_ref()
-                        .is_some_and(|id| self.turns.contains_key(id))
-                }) || !kept(entry, Some(&part.id))
+                if !tool
+                    .delivered()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|delivered| {
+                        delivered
+                            .send_id
+                            .as_ref()
+                            .is_some_and(|id| self.turns.contains_key(id))
+                    })
+                    || !kept(entry, Some(&part.id))
                 {
                     continue;
                 }
-                for delivered in &tool.delivered {
+                for delivered in tool.delivered().unwrap_or_default() {
                     if delivered
                         .send_id
                         .as_ref()

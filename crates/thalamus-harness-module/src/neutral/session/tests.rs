@@ -370,7 +370,7 @@ fn rides(plan: &super::StepPlan) -> Vec<String> {
             _ => Vec::new(),
         })
         .flat_map(|part| part.rides)
-        .filter_map(|ride| ride.delivered.text)
+        .filter_map(|ride| ride.delivered.text.map(|text| text.to_string()))
         .collect()
 }
 

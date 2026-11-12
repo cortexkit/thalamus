@@ -137,7 +137,9 @@ fn parts_count_their_content_as_rendered() {
     );
     match &step.parts[2].body {
         PartBody::Tool(tool) => assert_eq!(
-            tool.delivered[0].tokens.map(|tokens| tokens.count),
+            tool.delivered().unwrap()[0]
+                .tokens
+                .map(|tokens| tokens.count),
             Some(count("Ride text."))
         ),
         other => panic!("{other:?}"),
