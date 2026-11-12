@@ -162,3 +162,15 @@ test("a head with no place for a queue sends its reports to their routes and say
   await connector.stepRefused({ reason: "surface_unconfirmed" });
   assert.deepEqual(module.received.map((seen) => seen.path), ["/pi/open", "/pi/step/refused"]);
 });
+
+// A transient store refusal leaves the plugin responsible for the report.
+test("a report whose acknowledgement could not be stored remains queued", (t) => {
+  const file = join(folder(t), "reports.jsonl");
+  const queue = fileQueue(file);
+  const entry: QueuedReport = { kind: "refused", key: { run_id: "run-1", step: 1, attempt: 0 }, made_at_ms: 1, reason: "plan_stale" };
+  queue.add(entry);
+  queue.settle([entry], [{ refused: "shim_unavailable" }]);
+  assert.deepEqual(fileQueue(file).entries(), [entry]);
+  queue.settle([entry], [{ acked: true }]);
+  assert.deepEqual(queue.entries(), []);
+});

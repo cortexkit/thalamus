@@ -1238,7 +1238,7 @@ impl Runner {
         };
         // A refused model step ends only the run it belonged to. A record whose run is no
         // longer waiting (it ended, or the lineage moved on) is dropped unused.
-        let refusal = self.step_refusal(session_ref);
+        let refusal = self.store.read(session_ref, |tx| tx.step_refusal())?;
         let waiting = |run: &RunRecord| {
             run.lineage == session.lineage && matches!(run.state.as_str(), "active" | "pending")
         };
@@ -1246,6 +1246,7 @@ impl Runner {
             runs.iter()
                 .any(|r| r.run_id == refusal.run_id && waiting(r))
         });
+        let mut refusal_stale = false;
         if let Some(unused) = refusal.as_ref().filter(|_| !refusal_live) {
             let known = runs.iter().find(|r| r.run_id == unused.run_id);
             // This pass read the runs above and has since waited on the host with the
@@ -1265,10 +1266,10 @@ impl Runner {
                     run_state = known.map(|r| r.state.as_str()),
                     on_this_line = known.map(|r| r.lineage == session.lineage),
                     "a refused step's record is dropped: its run is no longer waiting");
-                self.set_step_refusal(session_ref, None);
+                refusal_stale = true;
             }
         }
-        let refusal_error = refusal.filter(|_| refusal_live).map(|refusal| {
+        let refusal_error = refusal.as_ref().filter(|_| refusal_live).map(|refusal| {
             // A step refused because the provider manages no view of the session ends
             // its run `error` with `compaction_unavailable`.
             let error = (refusal.reason == super::steps::COMPACTION_UNAVAILABLE)
@@ -1282,7 +1283,7 @@ impl Runner {
                     )
                     .with_reason(refusal.reason.clone())
                 });
-            (refusal.run_id, error)
+            (refusal.run_id.clone(), error)
         });
         let mut refusal_reported = false;
         // Receipt reconciliation reads only the message named by an uncertain handoff.
@@ -2619,6 +2620,7 @@ impl Runner {
         let changed = !changed_sends.is_empty()
             || !changed_runs.is_empty()
             || !events.is_empty()
+            || refusal_stale
             || store::session_parts::row_bytes(&session)
                 != store::session_parts::row_bytes(&*original);
         // The runs ending at their step limit with a Claude Code call still waiting for its
@@ -2653,6 +2655,11 @@ impl Runner {
                 for run in runs.iter().filter(|r| changed_runs.contains(&r.run_id)) {
                     tx.put_run_state(&run.run_id, run)?;
                 }
+                // Consume only the refusal this pass read, atomically with the run's
+                // end. A newer refusal recorded during host I/O belongs to a later pass.
+                if (refusal_reported || refusal_stale) && tx.step_refusal()? == refusal {
+                    tx.set_step_refusal(None, now)?;
+                }
                 // Each call such a run leaves waiting finishes ahead of the run's end.
                 for run in &cut_at_limit {
                     super::subscribe::finish_calls_cut_at_step_limit(tx, run, &refusals)?;
@@ -2679,10 +2686,6 @@ impl Runner {
             tracing::warn!(target: "runner", session = session_ref, run = %run.run_id,
                 cause = "idle_backstop", stall_ms = idle_stall_ms.unwrap_or(0), host_stopped = stop_host,
                 "idle host abandoned its run");
-        }
-        if refusal_reported {
-            // The refusal has ended its run; a later run must not end from it.
-            self.set_step_refusal(session_ref, None);
         }
         // This transaction is where ingested host rows become durable: a tool call's
         // result (on its finished row) and a run's terminal state. The runner observes

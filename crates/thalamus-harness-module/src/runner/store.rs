@@ -119,6 +119,7 @@ pub(crate) mod restore_calls;
 pub(crate) mod session_parts;
 pub(crate) mod session_usage;
 pub(crate) mod signed_floor;
+pub(crate) mod step_refusals;
 pub(crate) mod stop_all_replies;
 pub(crate) mod tool_call_records;
 pub(crate) mod transcript;
@@ -1124,6 +1125,7 @@ impl Store {
         provider_notice_keys::enable(&store)?;
         stop_all_replies::enable(&store)?;
         request_answers::enable(&store)?;
+        step_refusals::enable(&store)?;
         deferred_interrupts::enable(&store)?;
         restore_calls::enable(&store)?;
         forks::enable(&store)?;

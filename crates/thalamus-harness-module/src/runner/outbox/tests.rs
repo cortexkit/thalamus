@@ -39,14 +39,15 @@ fn refusal(step: u64, token: &str) -> Value {
         "store_epoch": token, "reason": "thalamus_unavailable"})
 }
 
-/// Drain `entries` for session `session`, counting the entries applied in `applied`.
+/// Drain `entries` for session `session`, counting the reports durably accepted.
 async fn drain(runner: &Runner, session: &str, entries: &[Value], applied: &AtomicU32) -> Value {
-    runner
-        .drain_outbox(session, entries, |_| async {
-            applied.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        })
-        .await
+    let before = runner.outbox.applied.lock().unwrap().len();
+    let reply = runner
+        .drain_outbox(session, entries, |_| async { Ok(()) })
+        .await;
+    let after = runner.outbox.applied.lock().unwrap().len();
+    applied.fetch_add((after - before) as u32, Ordering::SeqCst);
+    reply
 }
 
 /// A session whose plugin said it keeps a report queue is recovered only once the plugin
@@ -320,4 +321,140 @@ async fn a_steps_render_report_and_its_refusal_are_two_reports() {
         2,
         "the refusal was taken for the render report"
     );
+}
+
+/// A refused step remains the reason for its named run's end after a new runner opens
+/// the same store, even when the host can report only that it went idle.
+#[tokio::test]
+async fn a_step_refusal_survives_a_runner_restart() {
+    let mut f = fixture();
+    let binding = owner();
+    let reference = binding.session_ref().unwrap();
+    f.call(&binding, "session.send", send("hello", "refused"))
+        .await
+        .unwrap();
+    f.observe(&reference).await;
+    let run_id = f.runner.active_run_id(&reference).unwrap();
+    f.runner.refuse_step(&reference, "plan_stale");
+    f.restart();
+    f.host.stop_turn(&f.host.only());
+    f.observe(&reference).await;
+    assert_refused_run(&f.runner, &reference, &run_id, "plan_stale");
+    assert_eq!(f.runner.step_refusal(&reference), None);
+}
+
+fn assert_refused_run(runner: &Runner, reference: &str, run_id: &str, reason: &str) {
+    let run = runner
+        .store
+        .read(reference, |tx| tx.run::<crate::runner::RunRecord>(run_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.state, "error", "{run:?}");
+    let error = run.error.unwrap();
+    assert_eq!(error["provider_code"], "step_refused", "{error}");
+    assert_eq!(error["reason"], reason, "{error}");
+}
+
+#[tokio::test]
+async fn a_queued_step_refusal_survives_a_restart_and_a_lost_ack() {
+    let mut f = fixture();
+    let binding = owner();
+    let reference = binding.session_ref().unwrap();
+    f.call(&binding, "session.send", send("hello", "queued-refusal"))
+        .await
+        .unwrap();
+    f.observe(&reference).await;
+    let run_id = f.runner.active_run_id(&reference).unwrap();
+    let entry = json!({"kind":"refused", "key":{"run_id":run_id,"step":1,"attempt":0},
+        "reason":"thalamus_unavailable", "store_epoch":f.runner.store_epoch_token()});
+    let reply = f
+        .runner
+        .drain_outbox(&reference, &[entry.clone()], |_| async {
+            panic!("refusals must commit with their acknowledgement")
+        })
+        .await;
+    assert_eq!(reply, json!({"acks":[{"acked":true}]}));
+    assert_eq!(f.runner.outbox.applied.lock().unwrap().len(), 1);
+    f.restart();
+    let reply = f
+        .runner
+        .drain_outbox(&reference, &[entry], |_| async {
+            panic!("an acknowledged refusal must not apply again")
+        })
+        .await;
+    assert_eq!(reply, json!({"acks":[{"acked":true}]}));
+    assert!(
+        f.runner.outbox.applied.lock().unwrap().is_empty(),
+        "the retry applied again"
+    );
+    f.host.stop_turn(&f.host.only());
+    f.observe(&reference).await;
+    assert_refused_run(&f.runner, &reference, &run_id, "thalamus_unavailable");
+    assert_eq!(f.runner.step_refusal(&reference), None);
+}
+
+#[tokio::test]
+async fn a_failed_refusal_ack_write_accepts_neither_the_refusal_nor_its_ack() {
+    let f = fixture();
+    let reference = owner().session_ref().unwrap();
+    f.call(&owner(), "session.send", send("hello", "failed-ack"))
+        .await
+        .unwrap();
+    f.observe(&reference).await;
+    let run_id = f.runner.active_run_id(&reference).unwrap();
+    let entry = json!({"kind":"refused", "key":{"run_id":run_id,"step":1,"attempt":0}, "reason":"plan_stale"});
+    let conn = rusqlite::Connection::open(f._dir.path().join("store.db")).unwrap();
+    conn.execute_batch("CREATE TRIGGER refuse_ack BEFORE INSERT ON harness_runner_request_answers WHEN NEW.route='outbox.acked' BEGIN SELECT RAISE(ABORT,'fixture rejects acknowledgement'); END;").unwrap();
+    let reply = f
+        .runner
+        .drain_outbox(&reference, &[entry.clone()], |_| async { Ok(()) })
+        .await;
+    assert_eq!(
+        reply,
+        json!({"acks":[{"refused":"shim_unavailable"}]}),
+        "a failed commit must not be acknowledged"
+    );
+    assert_eq!(
+        f.runner.step_refusal(&reference),
+        None,
+        "the refusal escaped its failed acknowledgement transaction"
+    );
+    conn.execute_batch("DROP TRIGGER refuse_ack;").unwrap();
+    let reply = f
+        .runner
+        .drain_outbox(&reference, &[entry], |_| async { Ok(()) })
+        .await;
+    assert_eq!(reply, json!({"acks":[{"acked":true}]}));
+    assert_eq!(f.runner.step_refusal(&reference).unwrap().run_id, run_id);
+}
+
+#[tokio::test]
+async fn a_refusals_deletion_and_its_run_end_commit_together() {
+    let f = fixture();
+    let reference = owner().session_ref().unwrap();
+    f.call(&owner(), "session.send", send("hello", "atomic-end"))
+        .await
+        .unwrap();
+    f.observe(&reference).await;
+    let run_id = f.runner.active_run_id(&reference).unwrap();
+    f.runner.refuse_step(&reference, "plan_stale");
+    f.host.stop_turn(&f.host.only());
+    let conn = rusqlite::Connection::open(f._dir.path().join("store.db")).unwrap();
+    conn.execute_batch("CREATE TRIGGER refuse_delete BEFORE DELETE ON harness_runner_step_refusals BEGIN SELECT RAISE(ABORT,'fixture rejects refusal deletion'); END;").unwrap();
+    f.observe(&reference).await;
+    let run = f
+        .runner
+        .store
+        .read(&reference, |tx| tx.run::<crate::runner::RunRecord>(&run_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        run.state, "active",
+        "the end committed without consuming its refusal"
+    );
+    assert!(f.runner.step_refusal(&reference).is_some());
+    conn.execute_batch("DROP TRIGGER refuse_delete;").unwrap();
+    f.observe(&reference).await;
+    assert_refused_run(&f.runner, &reference, &run_id, "plan_stale");
+    assert!(f.runner.step_refusal(&reference).is_none());
 }

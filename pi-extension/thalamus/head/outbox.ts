@@ -70,7 +70,8 @@ export function fileQueue(file: string): ReportQueue {
       const settled = new Set<string>();
       sent.forEach((entry, index) => {
         const ack = answers[index] as Record<string, unknown> | null | undefined;
-        if (ack && (ack.acked === true || ack.discarded === true || typeof ack.refused === "string")) {
+        if (ack && (ack.acked === true || ack.discarded === true ||
+          (typeof ack.refused === "string" && ack.refused !== "shim_unavailable"))) {
           settled.add(JSON.stringify(entry));
         }
       });

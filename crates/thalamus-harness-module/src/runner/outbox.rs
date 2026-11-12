@@ -233,8 +233,9 @@ impl Runner {
     /// Apply the plugin's queued reports for `session_ref`, in order, with `apply`, and
     /// answer one acknowledgement for each: `acked` once applied, now or before;
     /// `discarded`, never applied, for a report made against a store since restored;
-    /// `refused` for an entry that can't be read or applied, which the plugin drops. The
-    /// session's queue counts as drained from then on.
+    /// `refused` for an entry that can't be read or applied. The plugin drops permanent
+    /// refusals but retains `shim_unavailable` until responsibility can transfer to the
+    /// store. Recovery proceeds only when the queue has no transient refusals.
     pub(crate) async fn drain_outbox<F, Fut>(
         &self,
         session_ref: &str,
@@ -274,15 +275,20 @@ impl Runner {
                 acks.push(json!({"acked": true}));
                 continue;
             }
-            match apply(entry.clone()).await {
+            // Refusals transfer responsibility to the store in the same write as their
+            // acknowledgement; no in-memory callback can make that transfer durable.
+            let refused = entry["kind"] == "refused";
+            let applied = if refused {
+                validate_refusal(entry)
+            } else {
+                apply(entry.clone()).await
+            };
+            match applied {
                 Ok(()) => {
-                    #[cfg(test)]
-                    self.outbox
-                        .applied
-                        .lock()
-                        .unwrap()
-                        .push((session_ref.to_owned(), key.clone()));
                     if let Err(error) = self.store.write(session_ref, |tx| {
+                        if refused {
+                            tx.refuse_queued_step(entry, self.now())?;
+                        }
                         tx.keep_request_answer(
                             ACKED,
                             &key,
@@ -294,17 +300,27 @@ impl Runner {
                     }) {
                         tracing::warn!(target: "runner", session = %session_ref, %key, %error,
                             "a queued report's acknowledgement could not be kept");
+                        acks.push(json!({"refused": "shim_unavailable"}));
+                        continue;
                     }
+                    #[cfg(test)]
+                    self.outbox
+                        .applied
+                        .lock()
+                        .unwrap()
+                        .push((session_ref.to_owned(), key.clone()));
                     acks.push(json!({"acked": true}));
                 }
                 Err(reason) => acks.push(json!({"refused": reason})),
             }
         }
-        self.outbox
-            .drained
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(session_ref.to_owned());
+        if !acks.iter().any(|ack| ack["refused"] == "shim_unavailable") {
+            self.outbox
+                .drained
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(session_ref.to_owned());
+        }
         self.outbox.changed.notify_waiters();
         #[cfg(test)]
         self.outbox.answered.lock().unwrap().push((
@@ -383,56 +399,60 @@ impl Runner {
         session_ref: &str,
         entry: &Value,
     ) -> Result<(), &'static str> {
-        let reason = entry["reason"].as_str().ok_or("invalid_request")?;
-        if reason.is_empty()
-            || reason.len() > 64
-            || !reason.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-        {
-            return Err("invalid_request");
-        }
-        let named = entry["key"]["run_id"].as_str().ok_or("invalid_request")?;
+        validate_refusal(entry)?;
+        self.store
+            .write(session_ref, |tx| tx.refuse_queued_step(entry, self.now()))
+            .map_err(|_| "shim_unavailable")
+    }
+}
+
+fn validate_refusal(entry: &Value) -> Result<(), &'static str> {
+    let reason = entry["reason"].as_str().ok_or("invalid_request")?;
+    if reason.is_empty()
+        || reason.len() > 64
+        || !reason.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+    {
+        return Err("invalid_request");
+    }
+    entry["key"]["run_id"].as_str().ok_or("invalid_request")?;
+    Ok(())
+}
+
+impl store::Tx<'_> {
+    fn refuse_queued_step(&self, entry: &Value, now: u64) -> rusqlite::Result<()> {
+        let reason = entry["reason"].as_str().expect("validated refusal reason");
+        let named = entry["key"]["run_id"]
+            .as_str()
+            .expect("validated refusal run");
         let made_at = entry["made_at_ms"].as_u64();
-        let run = self
-            .store
-            .read(session_ref, |tx| {
-                let runs = tx.live_runs::<RunRecord>()?;
-                let live = |run: &&RunRecord| run.state == "active" || run.state == "pending";
-                Ok(if named.is_empty() {
-                    runs.iter()
-                        .rev()
-                        .filter(live)
-                        .find(|run| run.state == "active")
-                        .or_else(|| runs.iter().rev().find(live))
-                        .filter(|run| match (run.started_at, made_at) {
-                            (Some(started), Some(made)) => started <= made,
-                            (None, Some(_)) => false,
-                            (_, None) => true,
-                        })
-                        .map(|run| run.run_id.clone())
-                } else {
-                    runs.iter()
-                        .filter(live)
-                        .find(|run| run.run_id == named)
-                        .map(|run| run.run_id.clone())
+        let runs = self.live_runs::<RunRecord>()?;
+        let live = |run: &&RunRecord| run.state == "active" || run.state == "pending";
+        let run = if named.is_empty() {
+            runs.iter()
+                .rev()
+                .filter(live)
+                .find(|run| run.state == "active")
+                .or_else(|| runs.iter().rev().find(live))
+                .filter(|run| match (run.started_at, made_at) {
+                    (Some(started), Some(made)) => started <= made,
+                    (None, Some(_)) => false,
+                    (_, None) => true,
                 })
-            })
-            .map_err(|_| "shim_unavailable")?;
-        match run {
-            Some(run_id) => {
-                tracing::warn!(target: "runner", session = %session_ref, %run_id, %reason,
-                    "a step refusal the plugin queued ends its run with the reason");
-                self.set_step_refusal(
-                    session_ref,
-                    Some(super::StepRefusal {
-                        run_id,
-                        reason: reason.to_owned(),
-                    }),
-                );
-            }
-            None => {
-                tracing::info!(target: "runner", session = %session_ref, run_id = %named, %reason,
-                    "a step refusal the plugin queued names a run that has ended; that run keeps its end");
-            }
+                .map(|run| run.run_id.clone())
+        } else {
+            runs.iter()
+                .filter(live)
+                .find(|run| run.run_id == named)
+                .map(|run| run.run_id.clone())
+        };
+        if let Some(run_id) = run {
+            self.set_step_refusal(
+                Some(&super::StepRefusal {
+                    run_id,
+                    reason: reason.to_owned(),
+                }),
+                now,
+            )?;
         }
         Ok(())
     }
