@@ -449,7 +449,7 @@ pub fn restart_plan(
         {
             continue;
         }
-        match super::classify::read_held(&path) {
+        match super::record::read_record(&path) {
             Ok(Some(record)) if super::record::absence(&record) != super::record::Absence::Gone => {
                 held.push(record)
             }

@@ -663,7 +663,7 @@ pub(super) fn held_pi_records(dir: &Path) -> (Vec<HolderRecord>, Vec<(String, St
         else {
             continue;
         };
-        match crate::holder::classify::read_held(&record::record_path(dir, &host_id(head))) {
+        match record::read_record(&record::record_path(dir, &host_id(head))) {
             Ok(Some(found)) => {
                 if found.pi.is_some() && record::absence(&found) != Absence::Gone {
                     held.push(found);
@@ -1252,8 +1252,7 @@ fn released(dir: &Path, reservation: &Reservation, file: &Path) -> bool {
     if reservation.task.strong_count() > 0 {
         return false;
     }
-    match crate::holder::classify::read_held(&record::record_path(dir, &host_id(&reservation.head)))
-    {
+    match record::read_record(&record::record_path(dir, &host_id(&reservation.head))) {
         Ok(None) => true,
         Ok(Some(found)) => {
             record::absence(&found) == Absence::Gone
@@ -1446,7 +1445,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
         if *stop.borrow() != Halt::Run {
             return;
         }
-        let found = match crate::holder::classify::read_held(&path) {
+        let found = match record::read_record(&path) {
             Ok(found) => found,
             Err(error) => {
                 let reason = format!("its holder record can't be read: {error}");

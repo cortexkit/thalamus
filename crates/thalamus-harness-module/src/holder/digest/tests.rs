@@ -546,5 +546,11 @@ fn a_restart_names_what_becomes_of_each_held_host() {
         .find(|(host, ..)| host == "pi-later")
         .expect("pi-later");
     assert_eq!(named.1, "unaccounted", "{plan:?}");
-    assert!(named.2.contains("later build"), "{plan:?}");
+    assert!(
+        named.2.contains(&format!(
+            "version {}",
+            crate::holder::record::RECORD_VERSION + 1
+        )),
+        "{plan:?}"
+    );
 }

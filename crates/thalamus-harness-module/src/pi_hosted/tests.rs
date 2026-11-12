@@ -1511,9 +1511,12 @@ done
         settings.health = Some(health.clone());
         let hosted = start_held(settings);
         until("the later build's head to be named", || {
-            health
-                .host_error("pi-head:later")
-                .is_some_and(|reason| reason.contains("later build"))
+            health.host_error("pi-head:later").is_some_and(|reason| {
+                reason.contains(&format!(
+                    "version {}",
+                    crate::holder::record::RECORD_VERSION + 1
+                ))
+            })
         })
         .await;
         tokio::time::sleep(Duration::from_secs(3)).await;

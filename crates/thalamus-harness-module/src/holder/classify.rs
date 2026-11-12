@@ -49,24 +49,6 @@ impl std::fmt::Debug for Classification {
     }
 }
 
-/// The holder record at `path`, as [`record::read_record`] reads it, except that a record
-/// written by a later build (its `version` above this build's) is unreadable too: this
-/// build can't tell what it leaves out. Every reader treats an unreadable record as a host
-/// that may still run, which nothing here may adopt, replace or start beside.
-pub(crate) fn read_held(path: &Path) -> std::io::Result<Option<HolderRecord>> {
-    match record::read_record(path)? {
-        Some(found) if found.version > record::RECORD_VERSION => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "it was written by a later build (record version {}, this build reads {})",
-                found.version,
-                record::RECORD_VERSION
-            ),
-        )),
-        found => Ok(found),
-    }
-}
-
 /// Whether `recorded` runs now as recorded: a process with its pid and start time exists.
 /// An identity that can't be read is not running as far as this knows, and not gone.
 fn running(recorded: &ProcessIdentity) -> Result<bool, String> {
