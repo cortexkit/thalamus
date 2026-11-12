@@ -324,6 +324,18 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Routing hears how run `id` ended from `error`, the error its host reported, though
+    /// the run's record now carries the error the runner built from the run's account
+    /// event in its place. What routing is told at a run's end (a backoff after a
+    /// transient failure or an unreported rate limit, a refused API key) was always read
+    /// from the host's error, and building the caller's error from routing's own answer
+    /// must not change that. Call after the run's terminal record is written.
+    pub(crate) fn end_for_routing(&self, id: &str, error: Value) {
+        if let Some(end) = self.finished_runs.borrow_mut().get_mut(id) {
+            end.error = Some(error);
+        }
+    }
+
     pub(crate) fn put_run_state(
         &self,
         id: &str,

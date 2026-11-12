@@ -1261,3 +1261,89 @@ async fn real_hosted_pi_heads_auth_plugin_reads_its_share_through_the_vault_rela
     drop(relay);
     real_tests::check(&seen, &vault);
 }
+
+/// A Pi run whose provider answers that the account reached its usage limit (a 429) and
+/// whose auth plugin reports that limit through the extension's routing accessor as an
+/// `exhausted` report. On Pi nothing asks routing for an account (the auth plugin never
+/// calls `accountFor`), so the report
+/// belongs to no admission: the relay drops it, routing hears nothing, and the runner holds
+/// no typed sign that the account side ended the run. The run's error stays Pi's own
+/// provider error, with no account code. It can become an account wait only once a Pi
+/// login plugin asks routing for its account, or sends a typed sign that the request ended
+/// for the account's limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_limit_report_without_an_admission_leaves_pis_error() {
+    let rig = rig().await;
+    let package = rig
+        .home
+        .join("auth/node_modules/@cortexkit/pi-anthropic-auth");
+    std::fs::write(
+        package.join("index.js"),
+        r#"import { writeFileSync } from "node:fs";
+export default function anthropicAuthStandIn(pi) {
+  pi.on("message_end", (event, ctx) => {
+    const message = event?.message;
+    if (message?.role !== "assistant" || message?.stopReason !== "error") return;
+    const handle = globalThis[Symbol.for("cortexkit.routing")]?.(ctx.sessionManager.getSessionId());
+    if (!handle) return;
+    handle.report({ account_id: "acct-own", outcome: "exhausted", window: "5h",
+      resets_at: Date.now() + 3_600_000 });
+    writeFileSync(`${process.env.HOSTED_TEST_PROBE}.reported`, "exhausted");
+  });
+}
+"#,
+    )
+    .unwrap();
+    let runner = open_tests::runner(&rig.f);
+    runner.set_routing(crate::routing::Relay::new(
+        crate::routing::tests::Fake::new(),
+    ));
+    let hosted = rig.start().await;
+    let core = rig.core();
+    rig.adopt(&runner, false).await;
+    let turn = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "limited", "prompt": "LIMIT_429 please"}),
+    )
+    .await;
+    let status = ended(&runner, &core, &turn["run_id"], 60).await;
+    assert_eq!(status["state"], "error", "{status}");
+    let error = &status["error"];
+    assert!(
+        !error["provider_code"]
+            .as_str()
+            .unwrap()
+            .starts_with("account_"),
+        "{status}"
+    );
+    assert!(error.get("routing_code").is_none(), "{status}");
+    let reported = format!("{}.reported", rig.probe.display());
+    until(
+        "the auth plugin's exhausted report",
+        20,
+        &rig.stderr,
+        || Path::new(&reported).exists(),
+    )
+    .await;
+    // The report reached the relay and was dropped there: no admission to belong to.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let reports = loop {
+        let reports = runner.routing_relay_snapshot().unwrap()["reports"].clone();
+        if reports["ignored_no_admission"].as_u64() >= Some(1) || Instant::now() > deadline {
+            break reports;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(reports["ignored_no_admission"], 1, "{reports}");
+    assert_eq!(reports["exhausted"], 0, "{reports}");
+    let head = open_tests::call_as(&runner, &core, "session.head", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        head["last_run_error"]["provider_code"], error["provider_code"],
+        "{head}"
+    );
+    hosted.shutdown().await;
+}

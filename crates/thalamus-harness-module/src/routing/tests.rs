@@ -2019,3 +2019,333 @@ async fn typed_gateway_credential_refusal_requires_the_matching_live_gateway_adm
         assert_eq!(observations.last().unwrap()["kind"], "run_finished");
     }
 }
+
+/// The llm-runner contract's reference mapping from routing's `route.account_for` refusal
+/// codes to a run error's `provider_code` (`cortexkit-role-llm-runner`'s CONTRACT.md,
+/// §12.1), row by row, and every code the table doesn't name, routing's own
+/// `auth_required` among them, final rather than a wait.
+#[test]
+fn routing_codes_map_to_run_error_codes_as_the_contract_table_says() {
+    let rows: [(&[&str], &str); 3] = [
+        (
+            &[
+                "account_pool_exhausted",
+                "account_pool_reserve_limited",
+                "account_hold",
+                "account_quota_unknown",
+                "no_eligible_account",
+            ],
+            "account_limit_exhausted",
+        ),
+        (
+            &[
+                "account_selection_unavailable",
+                "pin_generation_conflict",
+                "store_error",
+                "internal_error",
+            ],
+            "account_selection_refused",
+        ),
+        (
+            &[
+                "account_not_authorized",
+                "invalid_request",
+                "admission_conflict",
+                "unknown_decision",
+                "unscoped_caller",
+                "account_selection_unsupported",
+            ],
+            "account_selection_final",
+        ),
+    ];
+    for (codes, expected) in rows {
+        for code in codes {
+            assert_eq!(run_error_code(code), expected, "{code}");
+        }
+    }
+    for unknown in [
+        "route_state_unavailable",
+        "auth_required",
+        "",
+        "ACCOUNT_HOLD",
+    ] {
+        assert_eq!(
+            run_error_code(unknown),
+            "account_selection_final",
+            "{unknown}"
+        );
+    }
+}
+
+/// The run error each account event builds: our own sentence, never another's text; the
+/// contract's class for its code; routing's code only for a refusal; each time routing or
+/// the limit named in its own member, and none it didn't name.
+#[test]
+fn each_account_event_builds_its_run_error() {
+    let error = |event: AccountEvent| serde_json::to_value(event.run_error()).unwrap();
+    assert_eq!(
+        error(AccountEvent::Refused {
+            code: "account_pool_exhausted".into(),
+            retry_after_secs: Some(120.0),
+            resets_at_ms: Some(4_102_444_800_000),
+            withheld: true,
+        }),
+        json!({"class": "transient",
+            "message": "the account's usage limit is reached; continue the work once it resets",
+            "provider_code": "account_limit_exhausted", "retry_after_secs": 120.0,
+            "resets_at_ms": 4_102_444_800_000u64, "routing_code": "account_pool_exhausted"})
+    );
+    assert_eq!(
+        error(AccountEvent::Refused {
+            code: "account_selection_unavailable".into(),
+            retry_after_secs: Some(30.0),
+            resets_at_ms: None,
+            withheld: true,
+        }),
+        json!({"class": "transient",
+            "message": "no account could be chosen for the run's model request; continue the work later",
+            "provider_code": "account_selection_refused", "retry_after_secs": 30.0,
+            "routing_code": "account_selection_unavailable"})
+    );
+    assert_eq!(
+        error(AccountEvent::Refused {
+            code: "route_state_unavailable".into(),
+            retry_after_secs: Some(60.0),
+            resets_at_ms: None,
+            withheld: true,
+        }),
+        json!({"class": "permanent",
+            "message": "routing refused an account for the run's model request, and waiting will not change that",
+            "provider_code": "account_selection_final", "retry_after_secs": 60.0,
+            "routing_code": "route_state_unavailable"})
+    );
+    assert_eq!(
+        error(AccountEvent::Unreachable { withheld: true }),
+        json!({"class": "transient",
+            "message": "no account could be chosen for the run's model request; continue the work later",
+            "provider_code": "account_selection_refused"})
+    );
+    assert_eq!(
+        error(AccountEvent::Limit {
+            resets_at_ms: Some(9_000),
+            status: Some(429),
+        }),
+        json!({"class": "transient",
+            "message": "the account's usage limit is reached; continue the work once it resets",
+            "provider_code": "account_limit_exhausted", "status": 429, "resets_at_ms": 9_000})
+    );
+    assert_eq!(
+        error(AccountEvent::Limit {
+            resets_at_ms: None,
+            status: None,
+        }),
+        json!({"class": "transient",
+            "message": "the account's usage limit is reached; continue the work once it resets",
+            "provider_code": "account_limit_exhausted"})
+    );
+}
+
+/// The times a refusal names are read under either spelling, each kept in its own member:
+/// when to ask again in seconds, the account's reset as a time of day. A hold's `until_ms`
+/// is when to ask again, counted in whole seconds from the answer and rounded up, never
+/// the account's reset; a `retry_after_s` beside it wins. Values that aren't finite,
+/// non-negative numbers are left out.
+#[test]
+fn refusal_timing_reads_each_spelling_into_its_own_member() {
+    assert_eq!(
+        refusal_timing(&json!({"retry_after_s": 120, "reset_at_ms": 9_000}), 100),
+        (Some(120.0), Some(9_000))
+    );
+    assert_eq!(
+        refusal_timing(
+            &json!({"retry_after_secs": 1.5, "resets_at_ms": 7_000}),
+            100
+        ),
+        (Some(1.5), Some(7_000))
+    );
+    // A hold naming `until_ms` only: 5_100 - 100 is 5 s; 5_101 rounds up to 6 s.
+    assert_eq!(
+        refusal_timing(&json!({"until_ms": 5_100}), 100),
+        (Some(5.0), None)
+    );
+    assert_eq!(
+        refusal_timing(&json!({"until_ms": 5_101}), 100),
+        (Some(6.0), None)
+    );
+    // A hold time already past means ask again at once, never a negative wait.
+    assert_eq!(
+        refusal_timing(&json!({"until_ms": 50}), 100),
+        (Some(0.0), None)
+    );
+    // A hold that names the account's reset too sets both members.
+    assert_eq!(
+        refusal_timing(&json!({"until_ms": 5_100, "reset_at_ms": 9_000}), 100),
+        (Some(5.0), Some(9_000))
+    );
+    assert_eq!(
+        refusal_timing(&json!({"until_ms": 5_100, "retry_after_s": 2}), 100),
+        (Some(2.0), None)
+    );
+    assert_eq!(
+        refusal_timing(&json!({"retry_after_secs": -1.0, "reset_at_ms": -5}), 100),
+        (None, None)
+    );
+    assert_eq!(refusal_timing(&json!({}), 100), (None, None));
+}
+
+/// What the relay keeps of a run's account answers, and when it builds a run's error from
+/// one: a refusal or an unreachable router only when the request was withheld; a usage
+/// limit always. A later account chosen, a `served` report for the session (even one that
+/// matches no admission), a stored answer or the run's release each clears it.
+#[tokio::test]
+async fn account_events_build_a_run_error_only_when_they_explain_its_end() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    let ask = |withheld: bool| {
+        let relay = relay.clone();
+        async move {
+            let selection = relay
+                .select("s", "r", "anthropic", "opus", None, None, || 100)
+                .await;
+            relay.note_selection("s", "r", &selection, withheld);
+            selection.admission
+        }
+    };
+    *fake.answer.lock().unwrap() = Err(
+        json!({"code": "account_pool_exhausted", "detail": {"reset_at_ms": 9_000, "retry_after_s": 30}}),
+    );
+    ask(false).await;
+    assert_eq!(
+        relay.account_wait("s", "r"),
+        None,
+        "a refusal the request went out despite"
+    );
+    ask(true).await;
+    assert_eq!(
+        relay.account_wait("s", "r"),
+        Some(AccountEvent::Refused {
+            code: "account_pool_exhausted".into(),
+            retry_after_secs: Some(30.0),
+            resets_at_ms: Some(9_000),
+            withheld: true,
+        })
+    );
+    // A hold names when to ask again, here 5 s after the answer that came at 100; routing's
+    // code for it maps like any refusal.
+    *fake.answer.lock().unwrap() =
+        Err(json!({"code": "account_hold", "detail": {"until_ms": 5_100}}));
+    ask(true).await;
+    assert_eq!(
+        relay.account_wait("s", "r"),
+        Some(AccountEvent::Refused {
+            code: "account_hold".into(),
+            retry_after_secs: Some(5.0),
+            resets_at_ms: None,
+            withheld: true,
+        })
+    );
+    // An account chosen later clears it.
+    *fake.answer.lock().unwrap() =
+        Ok(json!({"account": {"account_id": "a", "credential_id": "c"}}));
+    assert!(matches!(ask(true).await, Admission::Chosen(_)));
+    assert_eq!(relay.account_wait("s", "r"), None);
+    // Unreachable, withheld or not.
+    fake.unreachable.store(true, Relaxed);
+    ask(false).await;
+    assert_eq!(relay.account_wait("s", "r"), None);
+    ask(true).await;
+    assert_eq!(
+        relay.account_wait("s", "r"),
+        Some(AccountEvent::Unreachable { withheld: true })
+    );
+    fake.unreachable.store(false, Relaxed);
+    // A sign-in routing asks for is no account wait: it clears what came before.
+    *fake.answer.lock().unwrap() = Err(json!({"code": "auth_required"}));
+    ask(true).await;
+    assert_eq!(relay.account_wait("s", "r"), None);
+    // A `served` report clears the session's runs even when it matches no admission, as
+    // when a plugin sent on an account of its own.
+    *fake.answer.lock().unwrap() = Err(json!({"code": "account_selection_unavailable"}));
+    ask(true).await;
+    assert!(relay.account_wait("s", "r").is_some());
+    relay.report("s", 1, &json!({"account_id": "own", "outcome": "served"}));
+    assert_eq!(relay.account_wait("s", "r"), None);
+    // A stored answer clears it.
+    ask(true).await;
+    relay.answered("s", "r");
+    assert_eq!(relay.account_wait("s", "r"), None);
+    // No router, or no run, leaves the newest event as it was.
+    ask(true).await;
+    *fake.module.lock().unwrap() = None;
+    assert_eq!(ask(true).await, Admission::NoRouter);
+    assert!(relay.account_wait("s", "r").is_some());
+    // The run's release drops it.
+    relay.run_finished("s", "r");
+    assert_eq!(relay.account_wait("s", "r"), None);
+}
+
+/// A usage limit builds the run's error whether or not a refusal withheld anything: a
+/// plugin's `exhausted` report for the run's held admission, with or without a reset time
+/// and the status it names, or the gateway's own 429. A limit report the relay drops
+/// leaves nothing.
+#[tokio::test]
+async fn a_usage_limit_builds_the_run_error_with_the_time_it_carried() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    relay
+        .select("s", "r", "openai", "gpt", None, None, || 100)
+        .await;
+    relay.report(
+        "s",
+        1,
+        &json!({"account_id": "a", "credential_id": "c", "outcome": "exhausted", "window": "8h"}),
+    );
+    assert_eq!(relay.account_wait("s", "r"), None, "a dropped report");
+    relay.report(
+        "s",
+        2,
+        &json!({"account_id": "a", "credential_id": "c", "outcome": "exhausted", "window": "5h",
+            "resets_at": 9_000, "status": 429}),
+    );
+    assert_eq!(
+        relay.account_wait("s", "r"),
+        Some(AccountEvent::Limit {
+            resets_at_ms: Some(9_000),
+            status: Some(429),
+        })
+    );
+    relay.report(
+        "s",
+        3,
+        &json!({"account_id": "a", "credential_id": "c", "outcome": "exhausted", "window": "7d"}),
+    );
+    assert_eq!(
+        relay.account_wait("s", "r"),
+        Some(AccountEvent::Limit {
+            resets_at_ms: None,
+            status: None,
+        })
+    );
+    relay.answered("s", "r");
+    relay.rate_limited(
+        "s",
+        4,
+        &RateLimited {
+            account: Choice {
+                account_id: "a".into(),
+                credential_id: "c".into(),
+            },
+            limit_window: None,
+            resets_at: Some((7_000, ResetSource::Header)),
+            headers: BTreeMap::new(),
+        },
+    );
+    assert_eq!(
+        relay.account_wait("s", "r"),
+        Some(AccountEvent::Limit {
+            resets_at_ms: Some(7_000),
+            status: Some(429),
+        })
+    );
+}

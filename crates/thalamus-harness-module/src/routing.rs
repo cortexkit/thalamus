@@ -454,10 +454,166 @@ enum AccountForError {
 }
 
 /// What routing answered for one account request, and routing's refusal code when it
-/// refused (a hold's `account_hold` included).
+/// refused (a hold's `account_hold` included), with the times its refusal named.
 pub(crate) struct Selection {
     pub admission: Admission,
     pub refused: Option<String>,
+    /// When to ask again, in seconds after this answer: routing's `retry_after_s` (or the
+    /// same as a float, `retry_after_secs`), else a hold's `until_ms` counted from the
+    /// answer.
+    pub retry_after_secs: Option<f64>,
+    /// When the refused account's own usage limit resets, in Unix milliseconds: routing's
+    /// `reset_at_ms` (also read as `resets_at_ms`), and nothing else.
+    pub resets_at_ms: Option<u64>,
+}
+
+impl Selection {
+    /// A selection that refused nothing, such as an earlier answer reused.
+    pub(crate) fn of(admission: Admission) -> Self {
+        Self {
+            admission,
+            refused: None,
+            retry_after_secs: None,
+            resets_at_ms: None,
+        }
+    }
+}
+
+/// The times a routing refusal's `detail` names, as [`Selection`] keeps them, the answer
+/// having arrived at `now_ms`. The two members mean different things to a caller:
+/// `retry_after_secs` is when to ask again and takes precedence, while `resets_at_ms` is
+/// only the refused account's own usage-limit reset. A hold's `until_ms` is routing
+/// saying when to ask again, so without a `retry_after_s` it becomes the wait from this
+/// answer to that time, in whole seconds rounded up and never below zero; it never stands
+/// for the account's reset. A value that isn't a finite, non-negative number is left out.
+fn refusal_timing(detail: &Value, now_ms: u64) -> (Option<f64>, Option<u64>) {
+    let retry_after_secs = detail["retry_after_s"]
+        .as_u64()
+        .map(|secs| secs as f64)
+        .or_else(|| detail["retry_after_secs"].as_f64())
+        .filter(|secs| secs.is_finite() && *secs >= 0.0)
+        .or_else(|| {
+            let until = detail["until_ms"].as_u64()?;
+            Some(until.saturating_sub(now_ms).div_ceil(1000) as f64)
+        });
+    let resets_at_ms = ["reset_at_ms", "resets_at_ms"]
+        .iter()
+        .find_map(|name| detail[*name].as_u64());
+    (retry_after_secs, resets_at_ms)
+}
+
+/// What the relay last learned about the account side of one run: routing refused it an
+/// account, couldn't be asked, or the account it ran on reached its usage limit. Only the
+/// newest counts, and anything showing the run went on after it (a later account routing
+/// chose, a `served` report, a finished step) clears it. The runner reads it when the run
+/// ends in error, so that a run that failed for want of an account says so by routing's
+/// answer rather than by whatever text the host wrote ([`Relay::account_wait`]). Kept in
+/// memory only, until the run's admissions are released.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum AccountEvent {
+    /// Routing refused the request an account, with its code verbatim and the times
+    /// its refusal named.
+    Refused {
+        code: String,
+        retry_after_secs: Option<f64>,
+        resets_at_ms: Option<u64>,
+        /// The module kept the request from being sent. When it didn't (a host plugin
+        /// that, given no account, sends on one of its own), whatever ends the run
+        /// afterwards is not this refusal's doing.
+        withheld: bool,
+    },
+    /// Routing couldn't be reached, didn't answer in time, or answered something the
+    /// relay can't read, so the request got no account.
+    Unreachable { withheld: bool },
+    /// The account the run was admitted on reached its usage limit, as a plugin's
+    /// `exhausted` report or the module's own gateway said: the provider's own word on
+    /// that account, so it explains the run's end on every host.
+    Limit {
+        resets_at_ms: Option<u64>,
+        status: Option<u16>,
+    },
+}
+
+/// The run-error `provider_code` for routing's `route.account_for` refusal `code`: the
+/// reference mapping in the llm-runner contract (`cortexkit-role-llm-runner`'s
+/// CONTRACT.md, §12.1). Every code the table doesn't name is final, never a wait:
+/// callers hold work for a wait code and ask again for as long as it
+/// lasts, so a refusal waiting can't cure must never read as one. Routing's own retry
+/// classes agree (an unknown code is permanent there too).
+pub(crate) fn run_error_code(code: &str) -> &'static str {
+    use cortexkit_role_llm_runner::errors::provider_codes as codes;
+    match code {
+        "account_pool_exhausted"
+        | "account_pool_reserve_limited"
+        | "account_hold"
+        | "account_quota_unknown"
+        | "no_eligible_account" => codes::ACCOUNT_LIMIT_EXHAUSTED,
+        "account_selection_unavailable"
+        | "pin_generation_conflict"
+        | "store_error"
+        | "internal_error" => codes::ACCOUNT_SELECTION_REFUSED,
+        _ => codes::ACCOUNT_SELECTION_FINAL,
+    }
+}
+
+impl AccountEvent {
+    /// The run error a run that ended on this event reads. Its words are ours, one
+    /// sentence per code, never the host's or a plugin's text. The classes are the ones
+    /// the contract's shared account-selection detail names for these codes: the two
+    /// account waits are `transient` (they clear at the named time), the final refusal
+    /// is `permanent`. An unreachable router is cured by waiting, so it reads as a
+    /// selection refused, never as final.
+    pub(crate) fn run_error(&self) -> cortexkit_role_llm_runner::run::RunError {
+        use cortexkit_role_llm_runner::errors::provider_codes as codes;
+        use cortexkit_role_llm_runner::run::RunError;
+        let (provider_code, routing_code, retry_after_secs, resets_at_ms, status) = match self {
+            Self::Refused {
+                code,
+                retry_after_secs,
+                resets_at_ms,
+                ..
+            } => (
+                run_error_code(code),
+                Some(code.clone()),
+                *retry_after_secs,
+                *resets_at_ms,
+                None,
+            ),
+            Self::Unreachable { .. } => (codes::ACCOUNT_SELECTION_REFUSED, None, None, None, None),
+            Self::Limit {
+                resets_at_ms,
+                status,
+            } => (
+                codes::ACCOUNT_LIMIT_EXHAUSTED,
+                None,
+                None,
+                *resets_at_ms,
+                *status,
+            ),
+        };
+        let (class, message) = match provider_code {
+            codes::ACCOUNT_LIMIT_EXHAUSTED => (
+                "transient",
+                "the account's usage limit is reached; continue the work once it resets",
+            ),
+            codes::ACCOUNT_SELECTION_REFUSED => (
+                "transient",
+                "no account could be chosen for the run's model request; continue the work later",
+            ),
+            _ => (
+                "permanent",
+                "routing refused an account for the run's model request, and waiting will not change that",
+            ),
+        };
+        let mut error = RunError::new(class, message, provider_code);
+        error.retry_after_secs = retry_after_secs;
+        error.resets_at_ms = resets_at_ms;
+        error.status = status;
+        if let Some(code) = routing_code {
+            error = error.with_routing_code(code);
+        }
+        error
+    }
 }
 
 /// One `route.account_observe` to send: the routing module it goes to, its event id and
@@ -493,6 +649,11 @@ pub(crate) struct Relay {
     /// [`RunEnd::rate_limit_until`]); one it did hear of gets nothing more, so routing
     /// never counts the same 429 twice.
     limited: Mutex<BTreeSet<String>>,
+    /// The newest [`AccountEvent`] of each run, by session and run, until the run's
+    /// admissions are released. Kept in memory only: nothing of it is written to the
+    /// store, and its lock is never held while the relay writes an observation to the
+    /// outbox.
+    account_events: Mutex<BTreeMap<(String, String), AccountEvent>>,
 }
 
 impl Relay {
@@ -546,6 +707,7 @@ impl Relay {
             counters,
             no_choice_logged: Mutex::new(BTreeSet::new()),
             limited: Mutex::new(BTreeSet::new()),
+            account_events: Mutex::new(BTreeMap::new()),
         }))
     }
 
@@ -625,6 +787,80 @@ impl Relay {
             .map(|admitted| admitted.account.clone())
     }
 
+    /// Remembers what `selection` says about the account side of `run`, the answer to one
+    /// of its model requests. `withheld` says whether the caller sends nothing when it
+    /// gets no account (see [`AccountEvent::Refused`]). An account chosen means the run
+    /// went on, and clears what came before. `auth_required` is no account wait and no
+    /// final refusal (the run waits for a sign-in), so it clears too, leaving the run's
+    /// end to the host's own error. No router, or no run, says nothing of the run's
+    /// account.
+    pub(crate) fn note_selection(
+        &self,
+        session: &str,
+        run: &str,
+        selection: &Selection,
+        withheld: bool,
+    ) {
+        let event = match (&selection.admission, &selection.refused) {
+            (Admission::Chosen(_), _) => None,
+            (Admission::Hold { .. } | Admission::Refused(_), Some(code))
+                if code != "auth_required" =>
+            {
+                Some(AccountEvent::Refused {
+                    code: code.clone(),
+                    retry_after_secs: selection.retry_after_secs,
+                    resets_at_ms: selection.resets_at_ms,
+                    withheld,
+                })
+            }
+            (Admission::Hold { .. } | Admission::Refused(_), _) => None,
+            (Admission::Unavailable(_), _) => Some(AccountEvent::Unreachable { withheld }),
+            (Admission::NoRouter | Admission::NoRun, _) => return,
+        };
+        self.set_account_event(session, run, event);
+    }
+
+    /// A finished model step of `run` was stored: the run went on, so nothing the relay
+    /// learned before about its account explains how it ends.
+    pub(crate) fn answered(&self, session: &str, run: &str) {
+        self.set_account_event(session, run, None);
+    }
+
+    /// The account event `run`'s error is to be built from when the run ends in error:
+    /// a usage limit, or a refusal or unreachable router that kept the request from being
+    /// sent. A refusal the request went out despite explains nothing that happened next,
+    /// so it builds nothing.
+    pub(crate) fn account_wait(&self, session: &str, run: &str) -> Option<AccountEvent> {
+        let event = self
+            .account_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(session.to_owned(), run.to_owned()))
+            .cloned()?;
+        match &event {
+            AccountEvent::Refused { withheld, .. } | AccountEvent::Unreachable { withheld } => {
+                withheld.then_some(event)
+            }
+            AccountEvent::Limit { .. } => Some(event),
+        }
+    }
+
+    fn set_account_event(&self, session: &str, run: &str, event: Option<AccountEvent>) {
+        let mut events = self
+            .account_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let key = (session.to_owned(), run.to_owned());
+        match event {
+            Some(event) => {
+                events.insert(key, event);
+            }
+            None => {
+                events.remove(&key);
+            }
+        }
+    }
+
     /// Asks routing for the account of `run`, under the caller's routing decision when
     /// the run was started with one (`decision_id`, llm-runner's `route_decision_id`):
     /// routing then answers for that decision's provider and model, or refuses it by
@@ -679,6 +915,12 @@ impl Relay {
         let refused = match &result {
             Ok(Err(AccountForError::Refused(error))) => error["code"].as_str().map(str::to_owned),
             _ => None,
+        };
+        let (retry_after_secs, resets_at_ms) = match &result {
+            Ok(Err(AccountForError::Refused(error))) if refused.is_some() => {
+                refusal_timing(&error["detail"], now())
+            }
+            _ => (None, None),
         };
         let (outcome, counter, admission) = match result {
             Ok(Ok((module, answer))) => {
@@ -780,7 +1022,12 @@ impl Relay {
         {
             tracing::info!(target: "routing", session_ref = session, run_id = run, outcome, "account selection returned no choice");
         }
-        Selection { admission, refused }
+        Selection {
+            admission,
+            refused,
+            retry_after_secs,
+            resets_at_ms,
+        }
     }
 
     fn observe(&self, admission: &Admitted, sequence: &str, kind: &str, mut fields: Value) {
@@ -863,6 +1110,16 @@ impl Relay {
         if report["outcome"] == "auth_failed" {
             counters.ignored_auth_failed.fetch_add(1, Ordering::Relaxed);
             return;
+        }
+        // A request of this session was answered, on whatever account: a host plugin may
+        // send on an account of its own after routing gave it none, and its report then
+        // matches no admission. Either way the session's runs went on after anything the
+        // relay learned of their accounts before.
+        if report["outcome"] == "served" {
+            self.account_events
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|(of, _), _| of != session);
         }
         let Some(admission) = self
             .latest
@@ -965,6 +1222,16 @@ impl Relay {
                     fields["resets_at_ms"] = json!(reset);
                     fields["resets_at_source"] = json!("header");
                 }
+                self.set_account_event(
+                    session,
+                    &admission.run,
+                    Some(AccountEvent::Limit {
+                        resets_at_ms: report["resets_at"].as_u64(),
+                        status: report["status"]
+                            .as_u64()
+                            .and_then(|status| u16::try_from(status).ok()),
+                    }),
+                );
                 self.observe(&admission, &seq, "account_limit_exhausted", fields);
             }
             // The provider refused the key itself for a reason that outlasts the request,
@@ -1057,6 +1324,15 @@ impl Relay {
                 fields["upstream_origin"] = json!(origin);
             }
         }
+        // The gateway classifies a limit only from the provider's HTTP 429.
+        self.set_account_event(
+            session,
+            &admission.run,
+            Some(AccountEvent::Limit {
+                resets_at_ms: limit.resets_at.map(|(at_ms, _)| at_ms),
+                status: Some(429),
+            }),
+        );
         self.observe(
             &admission,
             &sequence.to_string(),
@@ -1162,6 +1438,7 @@ impl Relay {
         // can wait for the store's single writer, so `admissions` is released first:
         // otherwise one ending run behind a slow write stalls every session's selection.
         drop(admissions);
+        self.set_account_event(session, run, None);
         // Queued ahead of the `run_finished` observations below. The outbox delivers in
         // order, so routing applies the backoff or refusal while it still counts this run
         // against the account, before `run_finished` frees it.

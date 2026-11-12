@@ -309,6 +309,37 @@ prompt.
   Since every admission is the runner's own and routing hears each of these from it,
   OpenCode 2, Pi and Claude Code sessions declare `admission_reports` (llm-runner
   contract §9.3.3, in `cortexkit-role-llm-runner`'s CONTRACT.md), so the session's owner need not report them or wall the accounts off itself.
+- **A run that ended for want of an account.** A run that ends `error` because routing
+  gave its request no account, or because the account it ran on reached its usage limit,
+  is an account wait (llm-runner contract §12.1 and §12.2): its error is built from
+  routing's answer, never from the host's text, and the host's error is logged once at
+  INFO with the session and run. The error reads:
+
+  | What happened last for the run | `provider_code` | `class` | `routing_code` | Timing |
+  |---|---|---|---|---|
+  | Routing refused the request an account and the module sent nothing: `account_pool_exhausted`, `account_pool_reserve_limited`, `account_hold`, `account_quota_unknown`, `no_eligible_account` | `account_limit_exhausted` | `transient` | routing's code | as routing named it |
+  | The same, with `account_selection_unavailable`, `pin_generation_conflict`, `store_error`, `internal_error` | `account_selection_refused` | `transient` | routing's code | as routing named it |
+  | The same, with any other code, including one this module doesn't know | `account_selection_final` | `permanent` | routing's code | as routing named it |
+  | Routing couldn't be reached, didn't answer in time or answered something unreadable, and the module sent nothing | `account_selection_refused` | `transient` | absent | absent |
+  | The account the run was admitted on reached its usage limit: an auth plugin's `exhausted` report routing accepted for that admission, or the Claude Code gateway's own 429 | `account_limit_exhausted` | `transient` | absent | the reset time the report or the gateway carried |
+
+  Routing's `retry_after_s` (or `retry_after_secs`) becomes `retry_after_secs`, when to
+  ask again; without one, a hold's `until_ms` becomes `retry_after_secs` too, the whole
+  seconds from routing's answer to that time, rounded up. Its `reset_at_ms` (or
+  `resets_at_ms`), the account's own reset, becomes `resets_at_ms`. A
+  time routing didn't name is absent, never zero. `status` is absent, except for the
+  gateway's 429. The message is one fixed sentence per code. The error stays the host's
+  when anything shows the run went on after the account event: a later account routing
+  chose, an auth plugin's `served` report for the session, or a finished answer of the
+  run stored. Only Claude Code's gateway sends nothing when routing gives it no account.
+  On OpenCode 2 the auth plugin, given no account, sends on one of its own choosing, so a
+  refusal there never explains how the run ends, and the run keeps the host's error. On
+  Pi nothing asks routing for an account, so a Pi auth plugin's `exhausted` report
+  belongs to no admission and is dropped: a Pi run that ends on the provider's account
+  limit reads as Pi's own provider error. What routing hears at the run's end is still
+  read from the host's error, so it doesn't change. On Claude Code the run also counts
+  one step whose usage nobody reported: Claude Code writes its own error row for the
+  request the gateway answered itself.
 
 ## Session cache policy (`cache_policy`)
 
@@ -443,7 +474,11 @@ by count, bytes and the 4 MiB frame; a single message too large for one frame is
 anchored to an entry and the session's history version. A rewrite of history (a revert,
 a resync, a store restore) raises the history version, and a cursor whose anchor moved
 is `cursor_expired`. `session.head` carries the history identity, the latest run's
-state, usage and the caller's own sender grant.
+state, usage and the caller's own sender grant. A latest run that ended `error` has
+`last_run_error`: the `class`, `retry_after_secs`, `resets_at_ms` and `provider_code` of
+the error `run.status` serves for it, from the same record, so a reader can tell an
+account wait (`account_limit_exhausted`, `account_selection_refused`) from a failure on
+the head alone.
 
 A tool call is named by its `call_key` wherever it is served: display rows, display
 facts, notices, send receipts and live events. On OpenCode 2 it is

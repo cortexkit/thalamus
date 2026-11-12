@@ -27,6 +27,7 @@ sent, and answers from markers in the newest user text:
   schema requires a string must refuse rather than run.
 - `OVERFLOW`: a 400 whose message reads like a context-length overflow.
 - `FAIL`: a non-retryable 400.
+- `LIMIT_429`: a 429, as a provider answers a request whose account reached its usage limit.
 - otherwise `PROBE_DONE`.
 
 `Mock.hold_next` makes the next request wait for `Mock.release` before answering, which lets a
@@ -101,6 +102,8 @@ class Mock(BaseHTTPRequestHandler):
                                     "resulted in 99999 tokens. Please reduce the length of the messages.")
         if "FAIL" in newest_user and not has_tool_result:
             return self._error(400, "PROBE_FAILURE")
+        if "LIMIT_429" in newest_user and not has_tool_result:
+            return self._error(429, "PROBE_USAGE_LIMIT")
         delta: dict[str, object] = {"role": "assistant", "content": "PROBE_DONE"}
         finish = "stop"
         usage = {"prompt_tokens": 11, "completion_tokens": 2, "total_tokens": 13}
