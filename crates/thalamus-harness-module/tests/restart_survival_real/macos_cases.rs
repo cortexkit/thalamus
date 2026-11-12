@@ -744,6 +744,13 @@ async fn macos_compatible_swap_keeps_the_old_pin_until_its_keeper_stops_its_host
     assert!(before.pin.is_file());
     let run = active(&rig, &mock, "pi", &session, "compatible-swap-turn").await;
     let paused = PausedModel::new(&mock);
+    // The next build's Pi extension, unchanged, where a staged card places it. At the
+    // restart the outgoing instance asks the next build whether it can adopt each held
+    // host, and a build that can't measure its own extension answers no, which stops
+    // the hosts.
+    let data = rig.module_data().await;
+    let extension = extension_for(&data, &next, &rig.root.join("versions/next"));
+    copy_tree(&repo().join("pi-extension/thalamus"), &extension);
     rig.fleet_place(&next, "compatible", "none", "restart")
         .await;
     let after = head
@@ -769,7 +776,6 @@ async fn macos_compatible_swap_keeps_the_old_pin_until_its_keeper_stops_its_host
         settled(&rig, "pi", &session, &run).await["state"],
         "completed"
     );
-    let data = rig.module_data().await;
     let late = rig.add_head(&data, &mock, "new-build");
     let new = late.running().await;
     assert_ne!(new.pin, before.pin);
