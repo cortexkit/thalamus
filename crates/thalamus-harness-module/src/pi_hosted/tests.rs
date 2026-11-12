@@ -497,6 +497,7 @@ fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Settings {
         end_runs: None,
         session_files: Default::default(),
         test_hook: None,
+        stdin_unknown: None,
     }
 }
 
@@ -1369,6 +1370,44 @@ done
         }
     }
 
+    /// A held head whose stdin may hold a partly written command can't be sent another:
+    /// it is stopped through its holder, its runs end `host_stdin_broken`, naming the
+    /// session file Pi ran on, and a fresh Pi starts once the old one is proven gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_head_whose_stdin_may_be_partly_written_is_stopped_and_started_again() {
+        use thalamus_harness::process_identity::proven_gone;
+        let (layout, bin, _home_dir, home) = head_with(SERVING_PI);
+        std::fs::write(bin.join("serve"), "").unwrap();
+        let (end_runs, ended) = recording();
+        let unknown = std::sync::Arc::new(tokio::sync::Notify::new());
+        let mut settings = settings(&layout, &home, Some("012345678"));
+        settings.end_runs = Some(end_runs);
+        settings.stdin_unknown = Some(unknown.clone());
+        let hosted = start_held(settings);
+        until("the head to start", || pids(&bin).len() == 1).await;
+        let first = holder_of_pi(&layout.data, "demo", pids(&bin)[0]).await;
+        assert!(ended.lock().unwrap().is_empty());
+        unknown.notify_one();
+        until("host_stdin_broken", || {
+            ended
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, reason)| *reason == "host_stdin_broken")
+        })
+        .await;
+        assert!(
+            proven_gone(&first.host.clone().unwrap().identity),
+            "the runs ended before the old Pi was stopped"
+        );
+        until("the head to start again", || pids(&bin).len() == 2).await;
+        let file = std::fs::canonicalize(&layout.session_file).unwrap();
+        let ended = ended.lock().unwrap().clone();
+        hosted.shutdown().await;
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert_eq!(std::fs::canonicalize(&ended[0].0).unwrap(), file);
+    }
+
     /// A head task's stand-in for launches: notes where each head's task reaches, and
     /// stops every launch at its start, so no process starts.
     fn stopping_launches() -> (
@@ -1573,4 +1612,42 @@ fn held_command_lines_are_sent_once_under_ids_no_other_pipe_takes() {
     assert!(first.once && later.once);
     assert_ne!(first.op_id, later.op_id);
     assert!(line_mutation(3, 0, 2, "not json").is_none());
+}
+
+/// A command line whose op is `unknown`, or one the holder refused behind such a line,
+/// breaks a held Pi's stdin; a written line, a line not sent, and any other refusal or
+/// failure don't. An `unknown` stdin op handed over at an attach breaks it too.
+#[test]
+fn only_a_line_that_may_be_partly_written_breaks_a_held_pis_stdin() {
+    use super::supervise::{stdin_broken, stdin_broken_at_handover};
+    use crate::holder::attached::MutateError;
+    use crate::holder::protocol::{OpRecord, OpState};
+    let op = |state, result: serde_json::Value| OpRecord {
+        op_id: "thalamus-g1-p0-1".into(),
+        fingerprint: String::new(),
+        conflict: Some("stdin".into()),
+        state,
+        result: Some(result),
+        once: true,
+        subject: None,
+    };
+    assert!(stdin_broken(&Ok(op(OpState::Unknown, json!({"error": "lost"})))).is_some());
+    assert!(stdin_broken(&Err(MutateError::Refused {
+        code: "blocked_by_unknown_op".into(),
+        message: "resolve it first".into(),
+    }))
+    .is_some());
+    assert!(stdin_broken(&Ok(op(OpState::Done, json!({"written": true})))).is_none());
+    assert!(stdin_broken(&Ok(op(OpState::Done, json!({"error": "not_sent"})))).is_none());
+    assert!(stdin_broken(&Err(MutateError::Refused {
+        code: "stale_generation".into(),
+        message: "displaced".into(),
+    }))
+    .is_none());
+    assert!(stdin_broken(&Err(MutateError::Failed(
+        "the holder's connection ended".into()
+    )))
+    .is_none());
+    assert!(stdin_broken_at_handover(&[op(OpState::Unknown, json!({}))]).is_some());
+    assert!(stdin_broken_at_handover(&[op(OpState::Pending, json!({}))]).is_none());
 }

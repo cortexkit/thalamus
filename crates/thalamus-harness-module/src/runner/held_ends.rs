@@ -10,8 +10,8 @@
 //! same transaction.
 //!
 //! The reasons are llm-runner's open `reason` string (CONTRACT §6.5 allows a runner's own
-//! values): `host_exited` is llm-runner's own; `holder_lost`, `keeper_lost` and
-//! `host_gone_at_start` are this runner's.
+//! values): `host_exited` is llm-runner's own; `holder_lost`, `keeper_lost`,
+//! `host_gone_at_start` and `host_stdin_broken` are this runner's.
 use super::*;
 use crate::holder::record::ExitReason;
 use std::collections::BTreeSet;
@@ -21,6 +21,9 @@ use std::collections::BTreeSet;
 pub(crate) const HOLDER_LOST: &str = "holder_lost";
 /// The keeper died on its own; the holder stopped the host it no longer parents.
 pub(crate) const KEEPER_LOST: &str = "keeper_lost";
+/// A line to a held Pi's stdin may be partly written, so no other command could reach that
+/// Pi: the module stopped it through its holder, and starts a fresh one.
+pub(crate) const HOST_STDIN_BROKEN: &str = "host_stdin_broken";
 /// A module start found every process of the host's holder proven gone, with no recorded
 /// end that says more: the daemon's containment kill, or the holder's own orphan stop.
 pub(crate) const HOST_GONE_AT_START: &str = "host_gone_at_start";

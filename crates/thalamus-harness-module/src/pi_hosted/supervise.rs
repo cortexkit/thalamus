@@ -30,10 +30,10 @@ use super::rpc::PiRpc;
 use super::{folder, inventory, read_records, HeadRecord, LAUNCH_ENV};
 use crate::config::HostedHeadsConfig;
 use crate::holder::{
-    attached::{Attached, End, HeldEvent, PluginAnswerer},
+    attached::{Attached, End, HeldEvent, MutateError, PluginAnswerer},
     classify::{classify_found, Classification},
     client::Mutation,
-    protocol::ExitNotice,
+    protocol::{ExitNotice, OpRecord, OpState},
     record::{self, Absence, HolderRecord, PiEntry},
 };
 use crate::pi_head::{AttachState, PiHeadHost};
@@ -107,6 +107,10 @@ pub(crate) struct Settings {
     /// test can see and order them; an error stops that launch as a failed one.
     #[cfg(test)]
     pub test_hook: Option<TestHook>,
+    /// Notified by a test to have a running head's task act as if a line to its Pi's
+    /// stdin had come back `unknown`, which no stand-in Pi can make happen on purpose.
+    #[cfg(test)]
+    pub stdin_unknown: Option<Arc<tokio::sync::Notify>>,
 }
 
 /// Where a head's task is, for [`Settings::test_hook`].
@@ -292,6 +296,8 @@ pub fn start(
         session_files: SessionFiles::default(),
         #[cfg(test)]
         test_hook: None,
+        #[cfg(test)]
+        stdin_unknown: None,
     })
 }
 
@@ -770,6 +776,8 @@ enum RunEnd {
     Release,
     /// A Pi this instance launched hasn't attached within the attach deadline.
     Unmanaged(String),
+    /// A line to Pi's stdin may be partly written, so the pipe can carry no other line.
+    StdinBroken(String),
 }
 
 /// Waits for the first of the holder's report of Pi's end, the attachment's loss, a stop,
@@ -780,14 +788,26 @@ async fn watch_run(
     attached: &Attached,
     stop: &mut watch::Receiver<Halt>,
     attach: &mut watch::Receiver<AttachState>,
+    broken: &mut watch::Receiver<Option<String>>,
     attach_within: Option<Duration>,
     name: &str,
 ) -> RunEnd {
     let deadline = attach_within.map(|within| tokio::time::Instant::now() + within);
     let mut attached_once = false;
     let mut watching = true;
+    let mut writing = true;
     loop {
+        if let Some(why) = broken.borrow_and_update().clone() {
+            return RunEnd::StdinBroken(why);
+        }
         tokio::select! {
+            changed = broken.changed(), if writing => {
+                // The pipe's writer ended with nothing to report: the attachment ended,
+                // which the branch above reports.
+                if changed.is_err() {
+                    writing = false;
+                }
+            }
             end = attached.wait_end() => {
                 return match end {
                     End::Exit(notice) => RunEnd::Exited(notice),
@@ -827,11 +847,13 @@ async fn watch_run(
 
 /// A held head's RPC pipe, carried by its holder attachment: Pi's records come in as the
 /// holder's events, and each command goes out as one `mutate` line, its id carrying this
-/// instance's generation.
+/// instance's generation. Once a line may be partly written, or the holder refuses lines
+/// behind one that may be, no more lines are written and `broken` says why.
 fn held_rpc(
     name: &str,
     attached: Arc<Attached>,
     mut events: tokio::sync::mpsc::UnboundedReceiver<HeldEvent>,
+    broken: Arc<watch::Sender<Option<String>>>,
 ) -> Arc<PiRpc> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let generation = attached.generation;
@@ -877,10 +899,16 @@ fn held_rpc(
             let Some(mutation) = line_mutation(generation, pipe, written, &line) else {
                 continue;
             };
-            match attached
+            let written = attached
                 .mutate(mutation, super::rpc::COMMAND_DEADLINE)
-                .await
-            {
+                .await;
+            if let Some(why) = stdin_broken(&written) {
+                tracing::warn!(target: "pi_hosted", head = %head, %why,
+                    "the held Pi head's stdin can carry no more commands");
+                broken.send_replace(Some(why));
+                return;
+            }
+            match written {
                 Ok(op) if op.result.as_ref().is_some_and(|r| r["written"] == true) => {}
                 Ok(op) => {
                     tracing::warn!(target: "pi_hosted", head = %head, state = ?op.state, result = ?op.result,
@@ -927,6 +955,40 @@ pub(super) fn line_mutation(
         once: true,
         subject: None,
     })
+}
+
+/// Why Pi's stdin can carry no more lines after `written`, one line's outcome: the line
+/// may be partly written (its op is `unknown`), or the holder refused it behind an earlier
+/// line that may be. Pi would read the next line run together with the partial one, so
+/// nothing more can go down that pipe.
+pub(super) fn stdin_broken(written: &Result<OpRecord, MutateError>) -> Option<String> {
+    match written {
+        Ok(op) if op.state == OpState::Unknown => Some(format!(
+            "command {} to Pi's stdin may be partly written",
+            op.op_id
+        )),
+        Err(MutateError::Refused { code, message })
+            if code == crate::holder::protocol::code::BLOCKED_BY_UNKNOWN =>
+        {
+            Some(format!(
+                "Pi's stdin is held back behind a command that may be partly written: {message}"
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Why Pi's stdin can carry no more lines, from the ops its holder handed over at an
+/// attach: a line an earlier instance sent that may be partly written.
+pub(super) fn stdin_broken_at_handover(ops: &[OpRecord]) -> Option<String> {
+    ops.iter()
+        .find(|op| op.conflict.as_deref() == Some("stdin") && op.state == OpState::Unknown)
+        .map(|op| {
+            format!(
+                "command {} an earlier instance sent to Pi's stdin may be partly written",
+                op.op_id
+            )
+        })
 }
 
 /// How the extension's requests that reach the module through head `hash`'s holder are
@@ -1278,6 +1340,10 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
     let task = Arc::new(());
     // This task saw the head's holder lost before its Pi was proven gone.
     let mut lost_holder = false;
+    // The holder whose Pi's runs this task ended itself, by a reason of its own, when it
+    // stopped that Pi: its record, Gone afterwards, must not end them again by the reason
+    // the record carries.
+    let mut runs_ended_for: Option<thalamus_harness::process_identity::ProcessIdentity> = None;
     loop {
         if *stop.borrow() != Halt::Run {
             return;
@@ -1370,7 +1436,9 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                 } else {
                     crate::runner::held_ends::reason_of(found.exit_reason)
                 };
-                if !end_runs(&settings, &ran_on(&found, &record), reason).await {
+                if runs_ended_for.as_ref() != Some(&found.holder.identity)
+                    && !end_runs(&settings, &ran_on(&found, &record), reason).await
+                {
                     if !pause(settings.reask, &mut stop).await {
                         return;
                     }
@@ -1444,8 +1512,22 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
             tracing::info!(target: "pi_hosted", head = %name, pid, "hosted Pi head adopted from its holder");
         }
         let began = tokio::time::Instant::now();
-        let rpc = held_rpc(&name, attached.clone(), events);
-        if !launched {
+        let (broke, mut broken) = watch::channel(stdin_broken_at_handover(&attached.handed_ops));
+        let broke = Arc::new(broke);
+        #[cfg(test)]
+        if let Some(seam) = settings.stdin_unknown.clone() {
+            let broke = Arc::downgrade(&broke);
+            tokio::spawn(async move {
+                seam.notified().await;
+                if let Some(broke) = broke.upgrade() {
+                    broke.send_replace(Some("a test made a stdin line unknown".into()));
+                }
+            });
+        }
+        let rpc = held_rpc(&name, attached.clone(), events, broke.clone());
+        // A Pi whose stdin can't carry a line can't answer `get_state` either: it is
+        // stopped and started again below, never left Unknown.
+        if !launched && broken.borrow().is_none() {
             // An adopted Pi counts only once it serves; until then it is Unknown, never
             // stopped, and asked again.
             if let Err(why) = serves(&rpc, settings.serve_wait).await {
@@ -1479,10 +1561,12 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
             &attached,
             &mut stop,
             &mut attach,
+            &mut broken,
             launched.then_some(settings.attach_within),
             &name,
         )
         .await;
+        drop(broke);
         // A Pi let go runs on for the next instance, and what was handed to it may still
         // land there; from any other end, nothing handed to it lands.
         if matches!(end, RunEnd::Release) {
@@ -1565,6 +1649,35 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                 let gone = stop_held(&attached, "unattached").await;
                 tracing::warn!(target: "pi_hosted", head = %name, pid, %reason, gone,
                     "hosted Pi head stopped: nothing would control it");
+                failures = failures.saturating_add(1);
+            }
+            RunEnd::StdinBroken(why) => {
+                // No command can reach this Pi any more, so its turns can't be steered,
+                // stopped or followed by another: it is stopped through its holder, its
+                // runs end by that name, and a fresh Pi starts on its session file once
+                // the old one is proven gone.
+                let gone = stop_held(&attached, "stdin_broken").await;
+                tracing::warn!(target: "pi_hosted", head = %name, pid, %why, gone,
+                    "hosted Pi head stopped: its stdin can carry no more commands");
+                let file = ran_on(&attached.record, &record);
+                while !end_runs(
+                    &settings,
+                    &file,
+                    crate::runner::held_ends::HOST_STDIN_BROKEN,
+                )
+                .await
+                {
+                    if !pause(settings.reask, &mut stop).await {
+                        return;
+                    }
+                }
+                runs_ended_for = Some(attached.record.holder.identity.clone());
+                while !wait_gone(&attached.record, tokio::time::Instant::now() + STOP_BOUND).await {
+                    tracing::warn!(target: "pi_hosted", head = %name, "the stopped Pi head's holder isn't proven gone yet");
+                    if !pause(settings.reask, &mut stop).await {
+                        return;
+                    }
+                }
                 failures = failures.saturating_add(1);
             }
         }

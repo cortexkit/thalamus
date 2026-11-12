@@ -259,21 +259,50 @@ impl Attached {
     }
 
     /// Send `mutation` at this attachment's generation, and its op record once it is done
-    /// or `unknown`, at most `within` from now.
+    /// or `unknown`, at most `within` from now. A refusal keeps the holder's code, so the
+    /// caller can tell work held back behind an `unknown` op from any other failure.
     pub(crate) async fn mutate(
         &self,
         mutation: Mutation,
         within: std::time::Duration,
-    ) -> Result<OpRecord, String> {
+    ) -> Result<OpRecord, MutateError> {
         let id = self
             .writer
             .lock()
             .await
             .mutate(mutation)
             .await
-            .map_err(|error| error.to_string())?;
-        let answer = self.answer(id, within).await?;
-        serde_json::from_value(answer).map_err(|error| error.to_string())
+            .map_err(|error| MutateError::Failed(error.to_string()))?;
+        match self
+            .answer_or_refusal(id, within)
+            .await
+            .map_err(MutateError::Failed)?
+        {
+            Ok(answer) => serde_json::from_value(answer)
+                .map_err(|error| MutateError::Failed(error.to_string())),
+            Err(ClientError::Refused { code, message }) => {
+                Err(MutateError::Refused { code, message })
+            }
+            Err(error) => Err(MutateError::Failed(error.to_string())),
+        }
+    }
+}
+
+/// Why [`Attached::mutate`] has no op record to answer.
+#[derive(Debug)]
+pub(crate) enum MutateError {
+    /// The holder refused the mutation, with its code.
+    Refused { code: String, message: String },
+    /// The mutation or its answer was lost on the way.
+    Failed(String),
+}
+
+impl std::fmt::Display for MutateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused { code, message } => write!(f, "refused {code}: {message}"),
+            Self::Failed(why) => f.write_str(why),
+        }
     }
 }
 
