@@ -155,13 +155,20 @@ pub(crate) enum CallFailure {
 }
 
 impl CallFailure {
-    /// The refusal's body, routing's or the daemon's, or null when nothing refused: the
-    /// shape an account request reads, where a call that got no readable answer is
-    /// simply unavailable.
-    fn into_refusal(self) -> Value {
+    /// What an account request makes of a failed call. Only routing's own refusal is a
+    /// refusal: it weighed the request and its code decides what the run does. A refusal
+    /// by the daemon (routing reloading, warming, not connected, and every other code
+    /// [`daemon_refusal`] lists) means routing never saw the request, so it is `Away`
+    /// with the daemon's code, and reads like a router that didn't answer: a plugin is
+    /// told of no refusal and no run ends on it. A call that got no readable answer is
+    /// a refusal with no code, which the caller reads as unavailable too.
+    fn into_account_error(self) -> AccountForError {
         match self {
-            Self::Refused(body) | Self::Daemon(body) => body,
-            Self::Unreachable | Self::Unreadable => Value::Null,
+            Self::Refused(body) => AccountForError::Refused(body),
+            Self::Daemon(body) => {
+                AccountForError::Away(body["code"].as_str().unwrap_or("unknown").to_owned())
+            }
+            Self::Unreachable | Self::Unreadable => AccountForError::Refused(Value::Null),
         }
     }
 }
@@ -444,6 +451,9 @@ struct Counters {
 enum AccountForError {
     NoRouter,
     Unavailable,
+    /// The daemon refused the call before routing saw it, with this code.
+    Away(String),
+    /// Routing's own refusal body; null when the call got no readable answer.
     Refused(Value),
 }
 
@@ -958,7 +968,7 @@ impl Relay {
                 .provider
                 .call(&module, "route.account_for", params)
                 .await
-                .map_err(|failure| AccountForError::Refused(failure.into_refusal()))?;
+                .map_err(CallFailure::into_account_error)?;
             Ok::<_, AccountForError>((module, answer))
         })
         .await;
@@ -1096,6 +1106,16 @@ impl Relay {
                 &counters.unavailable,
                 Admission::Unavailable("unreachable"),
             ),
+            Ok(Err(AccountForError::Away(code))) => {
+                tracing::warn!(target: "routing", session_ref = session, run_id = run, provider, model,
+                    daemon_code = %code,
+                    "the daemon refused the account request before routing saw it; no account was weighed, and the plugin is told no refusal");
+                (
+                    "unavailable",
+                    &counters.unavailable,
+                    Admission::Unavailable("routing_away"),
+                )
+            }
             Err(_) => (
                 "timeout",
                 &counters.timeout,
@@ -1964,7 +1984,7 @@ impl Relay {
                 .provider
                 .call(&module, "route.account_for", params)
                 .await
-                .map_err(|failure| AccountForError::Refused(failure.into_refusal()))?;
+                .map_err(CallFailure::into_account_error)?;
             Ok::<_, AccountForError>((module, answer))
         })
         .await;
@@ -2000,6 +2020,7 @@ impl Relay {
             },
             Ok(Err(AccountForError::NoRouter)) => ForkAdmission::NoRouter,
             Ok(Err(AccountForError::Unavailable)) => ForkAdmission::Unavailable("unreachable"),
+            Ok(Err(AccountForError::Away(_))) => ForkAdmission::Unavailable("routing_away"),
             Err(_) => ForkAdmission::Unavailable("timeout"),
         }
     }

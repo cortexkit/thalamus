@@ -25,6 +25,9 @@ pub(crate) struct Fake {
     /// Discovery fails as when the daemon can't be reached.
     pub unreachable: std::sync::atomic::AtomicBool,
     account_pending: std::sync::atomic::AtomicBool,
+    /// The daemon refuses the next account calls itself with this code, as it does while
+    /// routing restarts: routing's handler never sees them.
+    account_daemon: Mutex<Option<String>>,
     observation_pending: std::sync::atomic::AtomicBool,
     /// How the next observations are answered, one each, before `observation_answer`.
     observation_replies: Mutex<VecDeque<Result<Value, CallFailure>>>,
@@ -41,6 +44,7 @@ impl Fake {
             module: Mutex::new(Some("router".into())),
             unreachable: std::sync::atomic::AtomicBool::new(false),
             account_pending: std::sync::atomic::AtomicBool::new(false),
+            account_daemon: Mutex::new(None),
             observation_pending: std::sync::atomic::AtomicBool::new(false),
             observation_replies: Mutex::new(VecDeque::new()),
             observation_answer: Mutex::new(Ok(json!({"observation":{"duplicate":false}}))),
@@ -98,6 +102,9 @@ impl Provider for Fake {
         } else {
             if self.account_pending.load(Ordering::Relaxed) {
                 return std::future::pending().await;
+            }
+            if let Some(code) = self.account_daemon.lock().unwrap().clone() {
+                return Err(CallFailure::Daemon(json!({"code": code, "detail": null})));
             }
             // A stored refusal naming a code is routing's; null is a call nothing answered.
             self.answer.lock().unwrap().clone().map_err(|refusal| {
@@ -291,6 +298,45 @@ async fn refusals_reach_the_plugins_as_null_but_never_as_no_router() {
     let admission = select().await.admission;
     assert_eq!(admission, Admission::NoRouter);
     assert_eq!(admission.choice(), Value::Null);
+}
+
+/// While routing restarts or reloads, the daemon refuses the account call itself, with
+/// codes of its own. Routing weighed nothing, so that is no refusal of the request: a
+/// plugin that asked to be told of refusals is told none, nothing is kept for a run to
+/// end on, and the answer reads like a router that didn't answer. A plugin on a
+/// subscription then keeps its own account, as it does when routing can't be reached.
+#[tokio::test]
+async fn a_daemon_refusal_of_the_account_call_is_routing_away_never_a_refusal() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    for code in [
+        "module_reloading",
+        "module_warming",
+        "target_unavailable",
+        "unknown_module",
+        "op_not_allowed",
+    ] {
+        *fake.account_daemon.lock().unwrap() = Some(code.into());
+        let selection = relay
+            .select("s", "r", "anthropic", "opus", None, None, || 100)
+            .await;
+        assert_eq!(
+            selection.admission,
+            Admission::Unavailable("routing_away"),
+            "{code}"
+        );
+        assert_eq!(selection.refused, None, "{code}");
+        assert_eq!(selection.refusal(), None, "{code}");
+        assert_eq!(selection.admission.choice(), Value::Null, "{code}");
+    }
+    // Routing's own refusal is still one, once it answers again.
+    *fake.account_daemon.lock().unwrap() = None;
+    *fake.answer.lock().unwrap() = Err(json!({"code":"account_pool_exhausted","detail":null}));
+    let selection = relay
+        .select("s", "r", "anthropic", "opus", None, None, || 100)
+        .await;
+    assert_eq!(selection.refused.as_deref(), Some("account_pool_exhausted"));
+    assert!(selection.refusal().is_some());
 }
 
 #[tokio::test(start_paused = true)]
