@@ -757,9 +757,15 @@ fn the_comparison_finds_a_cleaned_reply_unchanged_and_a_rewritten_one_changed() 
         indexed_as("u", intake_digest(&user, false)),
         indexed_as("r", intake_digest(&reply, false)),
     ];
-    assert_eq!(agreed_prefix(&before_cleaning, ["u", "r"], &bodies, true), 2);
+    assert_eq!(
+        agreed_prefix(&before_cleaning, ["u", "r"], &bodies, true),
+        2
+    );
     // A session that doesn't clean its replies stores and compares the raw form.
-    assert_eq!(agreed_prefix(&before_cleaning, ["u", "r"], &bodies, false), 2);
+    assert_eq!(
+        agreed_prefix(&before_cleaning, ["u", "r"], &bodies, false),
+        2
+    );
     // Claude Code rewrote the reply under the same id.
     let rewritten = std::collections::HashMap::from([
         ("u".to_owned(), user.clone()),
@@ -786,7 +792,8 @@ fn the_comparison_finds_a_cleaned_reply_unchanged_and_a_rewritten_one_changed() 
 async fn an_unchanged_file_with_cleaned_replies_is_read_again_without_a_rewrite() {
     let user = says("user", "call echo please");
     let call = json!({"type":"tool_use","id":"toolu_tagged","name":"echo","input":{"text":"hi"}});
-    let calling = json!({"role":"assistant","content":[{"type":"text","text":"§3§ Calling echo."}, call]});
+    let calling =
+        json!({"role":"assistant","content":[{"type":"text","text":"§3§ Calling echo."}, call]});
     let result = json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_tagged","content":"echo: hi"}]});
     let answer = says("assistant", "§5§ Echo said hi.");
     let answered = |mid: &str, message: &Value, second: u8, stop: &str, request: &str| {
@@ -837,8 +844,14 @@ async fn an_unchanged_file_with_cleaned_replies_is_read_again_without_a_rewrite(
     let read = rig
         .call("session.read", json!({"from_ordinal": 1, "limit": 50}))
         .await;
-    assert_eq!(read["messages"][1]["message"]["content"][0]["text"], "Calling echo.");
-    assert_eq!(read["messages"][3]["message"]["content"][0]["text"], "Echo said hi.");
+    assert_eq!(
+        read["messages"][1]["message"]["content"][0]["text"],
+        "Calling echo."
+    );
+    assert_eq!(
+        read["messages"][3]["message"]["content"][0]["text"],
+        "Echo said hi."
+    );
     assert_eq!(first[1].entry_digest, intake_digest(&calling, true));
     let version = rig.history_version().await;
 
@@ -851,7 +864,11 @@ async fn an_unchanged_file_with_cleaned_replies_is_read_again_without_a_rewrite(
         version,
         "reading the unchanged file again rewrote the history"
     );
-    assert_eq!(index(&rig), first, "reading the unchanged file again stored entries again");
+    assert_eq!(
+        index(&rig),
+        first,
+        "reading the unchanged file again stored entries again"
+    );
     // And again: the read is no correction that settles after one go.
     rig.restart().await;
     rig.catch_up().await;
@@ -868,7 +885,11 @@ async fn an_unchanged_file_with_cleaned_replies_is_read_again_without_a_rewrite(
     ]);
     rig.catch_up().await;
     rig.holds_the_journal("after a turn that extends").await;
-    assert_eq!(rig.history_version().await, version, "a turn that only extends rewrote");
+    assert_eq!(
+        rig.history_version().await,
+        version,
+        "a turn that only extends rewrote"
+    );
     let extended = index(&rig);
     assert_eq!(extended[..first.len()], first[..]);
     assert_eq!(extended.len(), 6, "{extended:?}");
@@ -889,7 +910,14 @@ async fn an_unchanged_file_with_cleaned_replies_is_read_again_without_a_rewrite(
     let before = [&user, &calling, &result, &answer, &next];
     rig.append(&[
         request("tagged-resume", None, 0, &before),
-        facts_row("msg_tagged_more", rewritten["content"].clone(), 6, "end_turn", 10, 2),
+        facts_row(
+            "msg_tagged_more",
+            rewritten["content"].clone(),
+            6,
+            "end_turn",
+            10,
+            2,
+        ),
         request("tagged-4", None, 0, &[&before[..], &[&rewritten]].concat()),
     ]);
     rig.catch_up().await;
@@ -908,14 +936,21 @@ async fn an_unchanged_file_with_cleaned_replies_is_read_again_without_a_rewrite(
         .unwrap();
     assert_eq!(changed_from, 6, "the rewrite starts at the rewritten reply");
     let after = index(&rig);
-    assert_eq!(after[..5], extended[..5], "the entries before the rewrite are kept");
+    assert_eq!(
+        after[..5],
+        extended[..5],
+        "the entries before the rewrite are kept"
+    );
     assert_eq!(after.len(), 6, "{after:?}");
     assert_eq!(after[5].mid, "msg_tagged_more");
     assert_eq!(after[5].entry_digest, intake_digest(&rewritten, true));
     let read = rig
         .call("session.read", json!({"from_ordinal": 6, "limit": 5}))
         .await;
-    assert_eq!(read["messages"][0]["message"]["content"][0]["text"], "Said otherwise.");
+    assert_eq!(
+        read["messages"][0]["message"]["content"][0]["text"],
+        "Said otherwise."
+    );
     // And reading the rewritten file again changes nothing more.
     rig.restart().await;
     rig.catch_up().await;

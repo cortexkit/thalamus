@@ -1420,7 +1420,10 @@ async fn real_claude_code_reads_its_unchanged_file_again_without_a_rewrite() {
         .await;
     assert_eq!(first["state"], "completed", "{first}");
     let session = rig.runner.session(&reference).unwrap().unwrap();
-    assert!(session.cleans_replies(), "the provider's plan cleans replies");
+    assert!(
+        session.cleans_replies(),
+        "the provider's plan cleans replies"
+    );
     let Some(crate::runner::store::harness_content::ContentLocator::ClaudeCode { file, .. }) =
         session.content.clone()
     else {
@@ -1467,7 +1470,11 @@ async fn real_claude_code_reads_its_unchanged_file_again_without_a_rewrite() {
         .await;
     assert_eq!(second["state"], "completed", "{second}");
     holds_the_file(&rig, &reference, &file).await;
-    assert_eq!(version(&rig), start, "a turn that only extends rewrote the history");
+    assert_eq!(
+        version(&rig),
+        start,
+        "a turn that only extends rewrote the history"
+    );
     let before_restart = index(&rig);
     assert_eq!(
         before_restart[..after_tools.len()],
