@@ -27,6 +27,9 @@ pub(crate) struct Outboxes {
     declared: Mutex<HashMap<String, bool>>,
     /// Sessions whose plugin's queue has drained since this instance started.
     drained: Mutex<BTreeSet<String>>,
+    /// Each queue gets one wait budget per module instance, including recovery retries.
+    waits: Mutex<BTreeMap<String, tokio::time::Instant>>,
+    timed_out: Mutex<BTreeSet<String>>,
     changed: tokio::sync::Notify,
     /// Each report applied, by session and key, for a test that counts them, and every
     /// answer given to a queue, by session.
@@ -157,41 +160,89 @@ impl Runner {
                 .contains(session_ref)
     }
 
-    /// Until the plugin of `session_ref` has sent its report queue to this instance, when
-    /// that plugin said it keeps one, and at most `bound`.
+    /// The deadline of a queue still awaited before recovery may take an I/O slot.
+    /// An unattached holder cannot deliver its plugin's queue to this instance; its
+    /// runs stay open anyway, and the endpoint still requires a drain after attachment.
+    pub(crate) async fn outbox_recovery_deadline(
+        &self,
+        session_ref: &str,
+        bound: std::time::Duration,
+    ) -> Option<tokio::time::Instant> {
+        if !self.awaits_outbox(session_ref)
+            || !self.has_live_run(session_ref)
+            || self
+                .outbox
+                .timed_out
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(session_ref)
+        {
+            return None;
+        }
+        if self
+            .session(session_ref)
+            .ok()
+            .flatten()
+            .is_some_and(|session| {
+                self.host_for(&session).is_ok_and(|host| {
+                    host.held_classification(&session.key) != host::HeldClassification::Attached
+                })
+            })
+        {
+            return None;
+        }
+        let deadline = *self
+            .outbox
+            .waits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(session_ref.to_owned())
+            .or_insert_with(|| tokio::time::Instant::now() + bound);
+        // File metadata can block on a filesystem; it must not occupy an async worker.
+        let runner = self.self_ref.upgrade()?;
+        let reference = session_ref.to_owned();
+        if tokio::task::spawn_blocking(move || runner.opencode2_outbox_is_empty(&reference))
+            .await
+            .unwrap_or(false)
+        {
+            self.outbox
+                .drained
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(session_ref.to_owned());
+            self.outbox.changed.notify_waiters();
+            return None;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            if self
+                .outbox
+                .timed_out
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(session_ref.to_owned())
+            {
+                tracing::warn!(target: "runner", session = %session_ref,
+                    "a plugin that keeps a report queue didn't send it within the outage bound; the session is recovered without it");
+            }
+            return None;
+        }
+        Some(deadline)
+    }
+
+    pub(crate) fn outbox_changed(&self) -> tokio::sync::futures::Notified<'_> {
+        self.outbox.changed.notified()
+    }
+
+    #[cfg(test)]
     pub(crate) async fn await_outbox(&self, session_ref: &str, bound: std::time::Duration) {
-        let deadline = tokio::time::Instant::now() + bound;
         loop {
             let changed = self.outbox.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if !self.outbox_declared(session_ref)
-                || self
-                    .outbox
-                    .drained
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .contains(session_ref)
-            {
+            let Some(deadline) = self.outbox_recovery_deadline(session_ref, bound).await else {
                 return;
-            }
-            // An OpenCode 2 server can finish a model request it already sent without another
-            // plugin request. Its missing or empty report file proves there is no queued
-            // report to wait for; other hosts and unreadable files keep the usual fence.
-            if self.opencode2_outbox_is_empty(session_ref) {
-                self.outbox
-                    .drained
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(session_ref.to_owned());
-                self.outbox.changed.notify_waiters();
-                return;
-            }
-            if tokio::time::timeout_at(deadline, changed).await.is_err() {
-                tracing::warn!(target: "runner", session = %session_ref,
-                    "a plugin that keeps a report queue didn't send it within the outage bound; the session is recovered without it");
-                return;
-            }
+            };
+            tokio::select! { _ = changed => {}, _ = tokio::time::sleep_until(deadline) => {} }
         }
     }
 

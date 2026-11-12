@@ -686,56 +686,74 @@ impl Runner {
         let mut attempted = BTreeSet::new();
         let mut jobs = FuturesUnordered::new();
         loop {
+            let queues_changed = self.outbox_changed();
+            tokio::pin!(queues_changed);
+            queues_changed.as_mut().enable();
+            let mut queue_deadline = None;
             while jobs.len() < RECOVERY_CONCURRENCY {
-                let next = {
-                    let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
-                    let mut priority = None;
-                    for _ in 0..state.priority.len() {
-                        let queued = state.priority.pop_front().expect("priority length checked");
-                        if state.pending.contains(&queued)
-                            && !attempted.contains(&queued)
-                            && state.retries.get(&queued).is_none_or(|retry| {
+                let candidates = {
+                    let state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+                    let eligible = |key: &&String| {
+                        state.pending.contains(*key)
+                            && !attempted.contains(*key)
+                            && state.retries.get(*key).is_none_or(|retry| {
                                 retry.next_attempt <= tokio::time::Instant::now()
                             })
-                        {
-                            priority = Some(queued);
-                            break;
-                        } else if state.pending.contains(&queued) {
-                            state.priority.push_back(queued);
-                        }
-                    }
-                    let next = priority.or_else(|| {
-                        state
-                            .pending
-                            .iter()
-                            .find(|key| {
-                                !attempted.contains(*key)
-                                    && state.retries.get(*key).is_none_or(|retry| {
-                                        retry.next_attempt <= tokio::time::Instant::now()
-                                    })
-                            })
-                            .cloned()
-                    });
-                    if let Some(key) = &next {
-                        state.active.insert(key.clone());
-                    }
-                    next
+                    };
+                    state
+                        .priority
+                        .iter()
+                        .filter(eligible)
+                        .chain(
+                            state
+                                .pending
+                                .iter()
+                                .filter(eligible)
+                                .filter(|key| !state.priority.contains(key)),
+                        )
+                        .cloned()
+                        .collect::<Vec<_>>()
                 };
+                let mut next = None;
+                for candidate in candidates {
+                    if let Some(deadline) = self
+                        .outbox_recovery_deadline(&candidate, super::outbox::DRAIN_BOUND)
+                        .await
+                    {
+                        queue_deadline = Some(
+                            queue_deadline
+                                .map_or(deadline, |old: tokio::time::Instant| old.min(deadline)),
+                        );
+                    } else {
+                        next = Some(candidate);
+                        break;
+                    }
+                }
                 let Some(session_ref) = next else {
                     break;
                 };
+                {
+                    let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+                    let Recovery {
+                        priority, pending, ..
+                    } = &mut *state;
+                    priority.retain(|key| key != &session_ref && pending.contains(key));
+                    state.active.insert(session_ref.clone());
+                }
                 attempted.insert(session_ref.clone());
                 jobs.push(async move {
                     let result = self.recover_session(&session_ref).await;
                     (session_ref, result)
                 });
             }
-            if jobs.is_empty() {
+            if jobs.is_empty() && queue_deadline.is_none() {
                 break;
             }
             let (session_ref, result) = tokio::select! {
-                result = jobs.next() => result.expect("recovery jobs checked nonempty"),
+                result = jobs.next(), if !jobs.is_empty() => result.expect("recovery jobs checked nonempty"),
                 _ = self.recovery_priority.notified() => continue,
+                _ = queues_changed => continue,
+                _ = async { if let Some(deadline) = queue_deadline { tokio::time::sleep_until(deadline).await } }, if queue_deadline.is_some() => continue,
             };
             self.recovery
                 .lock()
@@ -759,15 +777,6 @@ impl Runner {
     /// lock. Start again from the new records before deferring to the watcher; a host
     /// that keeps changing, or any other failure, still uses the watcher's backoff.
     async fn recover_session(&self, session_ref: &str) -> Result<(), Error> {
-        // A plugin that keeps a report queue sends it before this instance decides
-        // anything about a run the outage cut through: no such run is sealed and nothing
-        // dispatched before the reports it holds are applied. A session with no run left
-        // has nothing a queued report could change, so it isn't held: its queue is
-        // applied at its next first request, each report to the run it names.
-        if self.has_live_run(session_ref) {
-            self.await_outbox(session_ref, super::outbox::DRAIN_BOUND)
-                .await;
-        }
         for attempt in 0..3 {
             match self.recover_session_once(session_ref).await {
                 Err(error) if super::io_phase::stale(&error) && attempt < 2 => continue,
