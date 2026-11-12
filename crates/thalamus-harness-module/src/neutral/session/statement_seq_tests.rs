@@ -1,7 +1,10 @@
-//! Statement stamps (`statement_seq`, compaction contract W3.5): every Setup, notice and
-//! ride to a provider that declares `compaction-statement-seq/v1` carries a per-session
+//! Statement order (`statement_epoch` and `statement_seq`, compaction contract W3.5):
+//! every Setup to a provider that declares `compaction-statement-seq/v1` mints a new
+//! epoch, and every notice and ride after it carries that epoch beside a per-session
 //! stamp, taken when the statement's state is read, that never goes down across a
-//! restart. A provider that doesn't declare it gets the bytes it got before stamps.
+//! restart. A restart sets each session up again, so no statement goes under an epoch an
+//! earlier process minted. A provider that doesn't declare it gets the bytes it got
+//! before either member existed.
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,12 +20,15 @@ use crate::neutral::store::CompactionStore;
 use crate::neutral::{number, opencode2, Known};
 
 /// A provider that answers every call, records each request's bytes in the order they
-/// arrive, and declares statement stamps when `declares`. With `hold_notices`, a notice
-/// is held in transit until [`Self::release`], as a slow transport would hold it.
+/// arrive, and declares statement order when `declares`. With `hold_notices`, a notice
+/// is held in transit until [`Self::release`], as a slow transport would hold it. With
+/// `lost`, it answers every notice `setup_required`, as a provider does that doesn't
+/// hold the session.
 #[derive(Default)]
 struct Recorder {
     declares: bool,
     hold_notices: bool,
+    lost: bool,
     calls: Mutex<Vec<(String, Vec<u8>)>>,
     notice_in_transit: tokio::sync::Notify,
     released: tokio::sync::Notify,
@@ -81,6 +87,7 @@ impl Route for Recorder {
         self.calls.lock().unwrap().push((method.clone(), body));
         let answer = match method.as_str() {
             "compaction.setup" => json!({"answer": "ready"}),
+            "compaction.notice" if self.lost => json!({"answer": "setup_required"}),
             "compaction.notice" => json!({"answer": "received"}),
             "compaction.ride" => json!({"answer": "nothing"}),
             other => panic!("unexpected call {other}"),
@@ -156,6 +163,172 @@ fn stamp(params: &Value, method: &str) -> u64 {
     stamp
         .as_u64()
         .unwrap_or_else(|| panic!("{method} carries no stamp: {params}"))
+}
+
+fn epoch(params: &Value, method: &str) -> String {
+    let epoch = match method {
+        "compaction.setup" => &params["statement_epoch"],
+        _ => &params["conditions"]["statement_epoch"],
+    };
+    epoch
+        .as_str()
+        .unwrap_or_else(|| panic!("{method} carries no epoch: {params}"))
+        .to_owned()
+}
+
+/// A step of `s1` over `entries`; with `ride`, one that rides.
+async fn step(compaction: &Compaction, provider: &Recorder, entries: &[Entry], ride: bool) {
+    let model = opus();
+    compaction
+        .before_step(
+            "s1",
+            &facts(),
+            provider,
+            &before(&model, ride),
+            entries,
+            None,
+        )
+        .await
+        .unwrap();
+}
+
+/// Every notice and ride carries the epoch of the Setup before it, and each Setup mints
+/// an epoch of its own: 128 random bits in hex, which the contract's limits allow.
+#[tokio::test]
+async fn statements_carry_their_setups_epoch_and_each_setup_mints_a_new_one() {
+    let (_dir, store) = store();
+    let compaction = started(&store);
+    let provider = Recorder::declaring(true);
+    let entries = entries();
+    step(&compaction, &provider, &entries, false).await;
+    compaction
+        .wrote("s1", &facts(), &provider, &entries, None, 600_100)
+        .await
+        .unwrap();
+    step(&compaction, &provider, &entries, true).await;
+    // The session is set up again, as after a plan change that gave it its provider.
+    compaction.setup_again("s1").await.unwrap();
+    step(&compaction, &provider, &entries, true).await;
+
+    let calls = provider.calls();
+    let methods: Vec<&str> = calls.iter().map(|(method, _)| method.as_str()).collect();
+    assert_eq!(
+        methods,
+        [
+            "compaction.setup",
+            "compaction.notice",
+            "compaction.ride",
+            "compaction.setup",
+            "compaction.ride"
+        ]
+    );
+    let epochs: Vec<String> = calls
+        .iter()
+        .map(|(method, params)| epoch(params, method))
+        .collect();
+    assert!(
+        epochs[0].len() == 32 && epochs[0].bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "{epochs:?}"
+    );
+    assert_eq!(epochs[1], epochs[0], "the notice after the first Setup");
+    assert_eq!(epochs[2], epochs[0], "the ride after the first Setup");
+    assert_ne!(epochs[3], epochs[0], "the second Setup mints its own");
+    assert_eq!(epochs[4], epochs[3], "the ride after the second Setup");
+    // The first notice after Setup is a delta: Setup named both entries, and neither
+    // changed since.
+    let carried = calls[1].1["entries"].as_array().map_or(0, Vec::len);
+    assert_eq!(carried, 0, "{}", calls[1].1);
+
+    // A provider's author can check a new reader against these bodies before declaring
+    // the capability: run this test with the variable set and `--nocapture`.
+    if std::env::var_os("THALAMUS_PRINT_STATEMENT_SAMPLES").is_some() {
+        for (method, body) in provider.bodies() {
+            println!("STATEMENT_SAMPLE {method} {body}");
+        }
+    }
+}
+
+/// A process that starts over a store whose session an earlier process set up doesn't
+/// count that Setup: it knows neither the epoch the provider holds nor whether the
+/// provider is the same one. It sends no notice, and its first step sets the session up
+/// again before it rides (contract S1, F3).
+#[tokio::test]
+async fn a_restart_sets_the_session_up_again_before_any_other_statement() {
+    let (_dir, store) = store();
+    let entries = entries();
+    let first = Recorder::declaring(true);
+    let compaction = started(&store);
+    step(&compaction, &first, &entries, false).await;
+    compaction
+        .wrote("s1", &facts(), &first, &entries, None, 600_100)
+        .await
+        .unwrap();
+    let before_restart = epoch(&first.calls()[0].1, "compaction.setup");
+    drop(compaction);
+
+    let compaction = started(&store);
+    let provider = Recorder::declaring(true);
+    compaction
+        .wrote("s1", &facts(), &provider, &entries, None, 600_200)
+        .await
+        .unwrap();
+    assert!(
+        provider.calls().is_empty(),
+        "a notice went out before this process set the session up: {:?}",
+        provider.calls()
+    );
+    step(&compaction, &provider, &entries, true).await;
+    compaction
+        .wrote("s1", &facts(), &provider, &entries, None, 600_300)
+        .await
+        .unwrap();
+    let calls = provider.calls();
+    let methods: Vec<&str> = calls.iter().map(|(method, _)| method.as_str()).collect();
+    assert_eq!(
+        methods,
+        ["compaction.setup", "compaction.ride", "compaction.notice"]
+    );
+    let after_restart = epoch(&calls[0].1, "compaction.setup");
+    assert_ne!(after_restart, before_restart);
+    for (method, params) in &calls[1..] {
+        assert_eq!(epoch(params, method), after_restart, "{method}");
+    }
+}
+
+/// A provider that answers `setup_required` to a notice is set up again within the pass,
+/// once. If it answers the same to the next notice, the pass ends there, and the
+/// session's next step calls Setup: a provider that keeps losing the session is not
+/// called in a loop (contract W5.1).
+#[tokio::test]
+async fn a_notice_pass_asks_for_setup_at_most_once() {
+    let (_dir, store) = store();
+    let compaction = started(&store);
+    let provider = Recorder {
+        declares: true,
+        lost: true,
+        ..Recorder::default()
+    };
+    let entries = entries();
+    step(&compaction, &provider, &entries, false).await;
+    compaction
+        .wrote("s1", &facts(), &provider, &entries, None, 600_100)
+        .await
+        .unwrap();
+    let calls = provider.calls();
+    let methods: Vec<&str> = calls.iter().map(|(method, _)| method.as_str()).collect();
+    assert_eq!(
+        methods,
+        [
+            "compaction.setup",
+            "compaction.notice",
+            "compaction.setup",
+            "compaction.notice"
+        ]
+    );
+    // The session's next step sets it up again.
+    step(&compaction, &provider, &entries, false).await;
+    assert_eq!(provider.calls().len(), 5);
+    assert_eq!(provider.calls()[4].0, "compaction.setup");
 }
 
 /// A notice is built (its stamp taken) and then held in transit while the session's next
@@ -264,11 +437,11 @@ async fn stamps_never_go_down_across_a_restart_even_in_the_middle_of_a_block() {
     assert!(setup > *used.last().unwrap(), "{setup} after {used:?}");
 }
 
-/// The Setup, notice and ride a provider that doesn't declare stamps receives are the
-/// bytes it received before stamps existed: the same run against a declaring provider
-/// differs only by the stamp member.
+/// The Setup, notice and ride a provider that doesn't declare statement order receives
+/// are the bytes it received before the epoch and the stamp existed: the same run
+/// against a declaring provider differs only by those two members.
 #[tokio::test]
-async fn a_provider_that_does_not_declare_stamps_gets_the_same_bytes_as_before() {
+async fn a_provider_that_does_not_declare_statement_order_gets_the_same_bytes_as_before() {
     async fn run(declares: bool) -> Vec<(String, String)> {
         let (_dir, store) = store();
         let compaction = started(&store);
@@ -313,28 +486,34 @@ async fn a_provider_that_does_not_declare_stamps_gets_the_same_bytes_as_before()
     assert_eq!(plain.len(), stamped.len());
     for ((method, plain), (_, stamped)) in plain.iter().zip(&stamped) {
         assert!(
-            !plain.contains("statement_seq"),
-            "{method} to a provider that doesn't declare stamps carries one: {plain}"
+            !plain.contains("statement_seq") && !plain.contains("statement_epoch"),
+            "{method} to a provider that doesn't declare statement order carries it: {plain}"
         );
-        assert_eq!(
-            stamped.matches("\"statement_seq\":").count(),
-            1,
-            "{method} to a declaring provider carries one stamp: {stamped}"
-        );
-        assert_eq!(&without_stamp(stamped), plain, "{method}");
+        for key in ["\"statement_seq\":", "\"statement_epoch\":"] {
+            assert_eq!(
+                stamped.matches(key).count(),
+                1,
+                "{method} to a declaring provider carries one {key} {stamped}"
+            );
+        }
+        assert_eq!(&without_order(stamped), plain, "{method}");
     }
 }
 
-/// `body` without its one `"statement_seq":<digits>,` member.
-fn without_stamp(body: &str) -> String {
-    let key = "\"statement_seq\":";
-    let at = body.find(key).unwrap();
-    let digits = body[at + key.len()..]
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap();
-    let end = at + key.len() + digits;
-    assert_eq!(&body[end..end + 1], ",", "{body}");
-    format!("{}{}", &body[..at], &body[end + 1..])
+/// `body` without its one `"statement_epoch":"<hex>",` and its one
+/// `"statement_seq":<digits>,` member.
+fn without_order(body: &str) -> String {
+    let without = |body: &str, key: &str, in_value: fn(char) -> bool| {
+        let at = body.find(key).unwrap();
+        let value = body[at + key.len()..].find(|c: char| !in_value(c)).unwrap();
+        let end = at + key.len() + value;
+        assert_eq!(&body[end..end + 1], ",", "{body}");
+        format!("{}{}", &body[..at], &body[end + 1..])
+    };
+    let body = without(body, "\"statement_epoch\":", |c| {
+        c == '"' || c.is_ascii_hexdigit()
+    });
+    without(&body, "\"statement_seq\":", |c| c.is_ascii_digit())
 }
 
 /// An older build rewrites a session's compaction rows with only the members it knows.
@@ -388,13 +567,10 @@ async fn a_store_rewritten_by_an_older_build_keeps_the_stamps_high_water() {
 
     let compaction = started(&store);
     let provider = Recorder::declaring(true);
-    compaction
-        .wrote("s1", &facts(), &provider, &entries, Some(0), 600_200)
-        .await
-        .unwrap();
+    step(&compaction, &provider, &entries, false).await;
     let calls = provider.calls();
-    assert_eq!(calls[0].0, "compaction.notice", "{calls:?}");
-    let after = stamp(&calls[0].1, "compaction.notice");
+    assert_eq!(calls[0].0, "compaction.setup", "{calls:?}");
+    let after = stamp(&calls[0].1, "compaction.setup");
     assert!(
         after > sent,
         "stamp {after} after a rewrite, below {sent} sent before it"
@@ -414,8 +590,8 @@ async fn erasing_a_sessions_compaction_state_erases_its_reserved_stamps() {
 }
 
 /// A daemon catalog that can't be read is asked once, not once per step: the failure is
-/// remembered for a few seconds, and the statements in that time go without a stamp, as
-/// they do for a provider that declares none.
+/// remembered for a few seconds, and a Setup in that time goes without epoch and stamp,
+/// as it does for a provider that declares none.
 #[tokio::test]
 async fn an_unreadable_catalog_is_not_read_again_at_once() {
     #[derive(Default)]

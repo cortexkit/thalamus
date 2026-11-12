@@ -4,7 +4,7 @@ use cortexkit_role_compaction::setup::ModelRef;
 use cortexkit_role_compaction::view::AppliedView;
 use serde_json::json;
 
-use super::read;
+use super::{read, within_page_limits, PAGE_MAX_BYTES, PAGE_MAX_ENTRIES};
 use crate::neutral::counts::{carries_counts, Cache};
 use crate::neutral::{number, opencode2, Known};
 
@@ -98,6 +98,74 @@ fn a_page_after_an_ordinal_stops_within_its_budget_and_says_where_to_continue() 
         false,
     );
     assert_eq!((end.entries.len(), end.next_after), (2, None));
+}
+
+/// A read `after` an ordinal gets the runner's page ceilings whatever it asks for, and
+/// keeps a smaller count or size of its own. A named read is left as it is.
+#[test]
+fn an_after_read_gets_the_page_ceilings_and_keeps_its_own_smaller_bounds() {
+    let after = |limit, max_bytes| {
+        let asked = request(
+            Select::After {
+                after_ordinal: Some(3),
+                limit,
+            },
+            Detail::Compact,
+            max_bytes,
+        );
+        let bounded = within_page_limits(asked);
+        match bounded.select {
+            Select::After {
+                after_ordinal,
+                limit,
+            } => (after_ordinal, limit, bounded.max_bytes),
+            other => panic!("the selector changed: {other:?}"),
+        }
+    };
+    let ceilings = (Some(3), Some(PAGE_MAX_ENTRIES), Some(PAGE_MAX_BYTES));
+    assert_eq!(after(None, None), ceilings, "a read that asks for no bound");
+    assert_eq!(
+        after(Some(100_000), Some(64 << 20)),
+        ceilings,
+        "a read that asks for more"
+    );
+    assert_eq!(
+        after(Some(7), Some(900)),
+        (Some(3), Some(7), Some(900)),
+        "a read that asks for less"
+    );
+
+    let named = request(
+        Select::Mids {
+            mids: vec!["u1".into(), "a4".into()],
+        },
+        Detail::Full,
+        None,
+    );
+    assert_eq!(within_page_limits(named.clone()), named);
+
+    // A bounded read with no bound of its own still ends at the entry ceiling and says
+    // where to continue, over more entries than one page holds.
+    let first = entries().remove(0);
+    let many: Vec<Entry> = (0..PAGE_MAX_ENTRIES + 3)
+        .map(|n| {
+            let mut entry = first.clone();
+            entry.ordinal = n + 1;
+            entry.mid = format!("u{}", n + 1);
+            entry
+        })
+        .collect();
+    let all = request(
+        Select::After {
+            after_ordinal: None,
+            limit: None,
+        },
+        Detail::Compact,
+        None,
+    );
+    let page = read(&many, None, &within_page_limits(all), None, false);
+    assert_eq!(page.entries.len() as u64, PAGE_MAX_ENTRIES);
+    assert_eq!(page.next_after, Some(PAGE_MAX_ENTRIES));
 }
 
 #[test]
