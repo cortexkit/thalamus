@@ -52,7 +52,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: cortexkit/subconscious
-          ref: 3c102c3d81dc55d32223e5d08e376cfbc7b530d0
+          ref: 1baea4376032c747d0078a0a8850c25aa79812bf
           path: subconscious
 
       - uses: dtolnay/rust-toolchain@stable
@@ -181,6 +181,10 @@ jobs:
       - name: No path dependency outside the repository
         if: ${{ !cancelled() }}
         run: python3 probes/no_external_path_deps.py
+
+      - name: One version of each subc package
+        if: ${{ !cancelled() }}
+        run: python3 probes/no_duplicate_subc.py
 
       # The two test steps above have a gap between them exactly one thing wide: the
       # first skips ignored tests, the second runs them but only under tests/. A test
