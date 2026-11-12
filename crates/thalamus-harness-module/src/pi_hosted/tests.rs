@@ -242,6 +242,46 @@ fn add_list_and_remove_manage_owner_only_records() {
     assert_eq!(std::fs::read(&layout.session_file).unwrap(), session_bytes);
 }
 
+/// Two additions at once, with different names and one session file, never both list a
+/// head: each reads, checks and writes the listing under the listing's lock.
+#[test]
+fn concurrent_adds_on_one_session_file_list_one_head() {
+    let layout = Layout::new("demo");
+    let listing = folder(&layout.data);
+    for round in 0..200 {
+        let names = [format!("a{round}"), format!("b{round}")];
+        let start = std::sync::Barrier::new(names.len());
+        let listed: Vec<bool> = std::thread::scope(|scope| {
+            let adds: Vec<_> = names
+                .iter()
+                .map(|name| {
+                    let record = HeadRecord {
+                        name: name.clone(),
+                        session_file: layout.session_file.clone(),
+                        agent_dir: layout.agent(name),
+                    };
+                    let (start, listing) = (&start, &listing);
+                    scope.spawn(move || {
+                        start.wait();
+                        put(listing, &record).is_ok()
+                    })
+                })
+                .collect();
+            adds.into_iter().map(|add| add.join().unwrap()).collect()
+        });
+        assert_eq!(
+            listed.iter().filter(|listed| **listed).count(),
+            1,
+            "round {round}: two heads were listed on one session file, or none: {listed:?}"
+        );
+        let (records, _) = read_records(&listing);
+        assert_eq!(records.len(), 1, "round {round}: {records:?}");
+        for name in &names {
+            let _ = remove(&listing, name);
+        }
+    }
+}
+
 #[test]
 fn the_subcommand_parser_is_closed() {
     for bad in [
@@ -455,6 +495,8 @@ fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Settings {
         reask: Duration::from_secs(1),
         compat: Default::default(),
         end_runs: None,
+        session_files: Default::default(),
+        test_hook: None,
     }
 }
 
@@ -1325,6 +1367,133 @@ done
                 "{reason} named another session file"
             );
         }
+    }
+
+    /// A head task's stand-in for launches: notes where each head's task reaches, and
+    /// stops every launch at its start, so no process starts.
+    fn stopping_launches() -> (
+        super::super::supervise::TestHook,
+        std::sync::Arc<std::sync::Mutex<Vec<super::super::supervise::HookPoint>>>,
+    ) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let into = seen.clone();
+        let hook: super::super::supervise::TestHook = std::sync::Arc::new(move |point| {
+            into.lock().unwrap().push(point);
+            Err("the test stops every launch here".into())
+        });
+        (hook, seen)
+    }
+
+    /// A listing that names one session file for two heads, as one written by other means
+    /// than `pi-head add` can, starts only the head whose name sorts first, and the other
+    /// is named with both heads and the file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_listings_on_one_session_file_start_one_head() {
+        use super::super::supervise::{one_per_session_file, HookPoint};
+        let layout = Layout::new("alpha");
+        let listing = folder(&layout.data);
+        std::fs::create_dir_all(&listing).unwrap();
+        let other = layout.root.join("sessions/other.jsonl");
+        Layout::write_session(&other, &layout.root.join("work"));
+        let records = [
+            ("beta", &layout.session_file),
+            ("alpha", &layout.session_file),
+            ("gamma", &other),
+        ]
+        .map(|(name, file)| HeadRecord {
+            name: name.into(),
+            session_file: file.clone(),
+            agent_dir: layout.agent(name),
+        });
+        for record in &records {
+            std::fs::write(
+                listing.join(format!("{}.json", record.name)),
+                serde_json::to_vec(record).unwrap(),
+            )
+            .unwrap();
+        }
+        let (listed, problems) = read_records(&listing);
+        assert!(problems.is_empty(), "{problems:?}");
+        let (kept, left_out) = one_per_session_file(listed);
+        assert_eq!(kept.keys().collect::<Vec<_>>(), ["alpha", "gamma"]);
+        assert_eq!(
+            left_out,
+            [format!(
+                "hosted Pi heads alpha and beta both name the session file {}; only alpha starts",
+                layout.session_file.display()
+            )]
+        );
+
+        let (hook, seen) = stopping_launches();
+        let (_home_dir, home) = home_with(json!(["../../auth/@cortexkit/pi-anthropic-auth"]));
+        let mut settings = settings(&layout, &home, Some("012345678"));
+        settings.test_hook = Some(hook);
+        let hosted = start_with(settings);
+        // Each head's task reaches its first launch at once, and alpha's a second time a
+        // second later: by then beta, had its task started, would have been seen.
+        until("alpha's second launch", || {
+            let seen = seen.lock().unwrap();
+            seen.iter()
+                .filter(|point| **point == HookPoint::Launch("alpha".into()))
+                .count()
+                >= 2
+                && seen.contains(&HookPoint::Launch("gamma".into()))
+        })
+        .await;
+        hosted.shutdown().await;
+        let seen = seen.lock().unwrap().clone();
+        assert!(
+            !seen.iter().any(|point| matches!(point,
+                HookPoint::Launch(name) | HookPoint::Waits(name) if name == "beta")),
+            "a second head on one session file started: {seen:?}"
+        );
+    }
+
+    /// Two heads' tasks on one session file never both reach a launch: the first takes the
+    /// file before its launch, which a holder record names only once the holder runs, and
+    /// the second waits while the first's task runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_head_tasks_on_one_session_file_never_both_launch() {
+        use super::super::supervise::{spawn_head, Halt, HookPoint};
+        let layout = Layout::new("alpha");
+        let (hook, seen) = stopping_launches();
+        let (_home_dir, home) = home_with(json!(["../../auth/@cortexkit/pi-anthropic-auth"]));
+        let mut settings = settings(&layout, &home, Some("012345678"));
+        settings.test_hook = Some(hook);
+        let settings = std::sync::Arc::new(settings);
+        let head = |name: &str| HeadRecord {
+            name: name.into(),
+            session_file: layout.session_file.clone(),
+            agent_dir: layout.agent(name),
+        };
+        let saw = |point: HookPoint| seen.lock().unwrap().contains(&point);
+        let (stop_alpha, alpha) = spawn_head(head("alpha"), settings.clone());
+        until("alpha's launch", || saw(HookPoint::Launch("alpha".into()))).await;
+        let (stop_beta, beta) = spawn_head(head("beta"), settings.clone());
+        until("beta to wait or launch", || {
+            saw(HookPoint::Waits("beta".into())) || saw(HookPoint::Launch("beta".into()))
+        })
+        .await;
+        // Alpha's next launch, after its failed one's delay: beta still waits.
+        until("alpha's second launch", || {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|point| **point == HookPoint::Launch("alpha".into()))
+                .count()
+                >= 2
+        })
+        .await;
+        for stop in [&stop_alpha, &stop_beta] {
+            let _ = stop.send(Halt::Stop);
+        }
+        alpha.await.unwrap();
+        beta.await.unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert!(
+            !seen.contains(&HookPoint::Launch("beta".into())),
+            "two heads launched a Pi on one session file: {seen:?}"
+        );
     }
 
     /// A stand-in for Pi that lingers: once its stdin ends it notes that and keeps
