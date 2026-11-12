@@ -28,7 +28,9 @@
 //! - **Leftovers** (and groups still waiting after [`super::WAIT_MS`] or when the session
 //!   is done): a completed final report goes out as an unmatched `main` row, since its
 //!   reply was likely stored where the module couldn't tie it; any other is
-//!   `failed_before_row`, with its usage.
+//!   `failed_before_row`, with its usage. A group is not counted as waiting too long
+//!   while the run that made its request is under way: a reply that ends in a tool call
+//!   is stored only when the call ends, which can be much later than the wait.
 use super::report::{kinds, Report, Row};
 use serde_json::Value;
 

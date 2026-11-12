@@ -123,8 +123,19 @@ async fn account_for_sends_session_and_fresh_admissions_without_a_caller() {
             json!({"account_id":"a","credential_id":"c"})
         );
     }
-    let calls = fake.calls.lock().unwrap();
-    for (module, method, params) in calls.iter() {
+    flush_starts(&relay);
+    let starts = fake.observations(2).await;
+    assert_eq!(starts.len(), 2);
+    let calls: Vec<_> = fake
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, method, _)| method == "route.account_for")
+        .cloned()
+        .collect();
+    assert_eq!(calls.len(), 2);
+    for (index, (module, method, params)) in calls.iter().enumerate() {
         assert_eq!(module, "router");
         assert_eq!(method, "route.account_for");
         assert_eq!(params["provider"], "anthropic");
@@ -132,6 +143,7 @@ async fn account_for_sends_session_and_fresh_admissions_without_a_caller() {
         assert_eq!(params["conversation_key"], "session-ref");
         assert_eq!(params.as_object().unwrap().len(), 4);
         uuid::Uuid::parse_str(params["admission_id"].as_str().unwrap()).unwrap();
+        assert_start(&starts[index], &params["admission_id"], "run");
     }
     assert_ne!(calls[0].2["admission_id"], calls[1].2["admission_id"]);
 }
@@ -303,7 +315,7 @@ async fn a_router_that_never_answers_is_unavailable() {
 }
 
 #[tokio::test]
-async fn served_maps_both_observations_preserves_headers_and_repeat_event_ids() {
+async fn served_maps_one_attempt_preserves_headers_and_repeat_event_ids() {
     let fake = Fake::new();
     let relay = Relay::new(fake.clone());
     relay
@@ -311,16 +323,17 @@ async fn served_maps_both_observations_preserves_headers_and_repeat_event_ids() 
         .await;
     let report = json!({"account_id":"a","credential_id":"c","outcome":"served","headers":{"Anthropic-Ratelimit-Future":"  raw ","X-Unknown":"UNCHANGED"}});
     relay.report("s", 7, &report);
-    // The same report again before routing has the first: the outbox already holds both
-    // observations under the same event ids, so neither is stored or sent twice.
+    // The same report again before routing has the first: the outbox already holds
+    // the attempt under its event id, so it is not stored or sent twice.
     relay.report("s", 7, &report);
-    assert_eq!(relay.snapshot()["observations"]["repeated"], 2);
+    assert_eq!(relay.snapshot()["observations"]["repeated"], 1);
     fake.observations(2).await;
     holding(&relay, 0).await;
-    // Once routing has them, the same report is sent again under the same event ids, and
+    // Once routing has the attempt, the same report is sent again under its event id, and
     // routing answers it as a duplicate.
     relay.report("s", 7, &report);
-    let observations = fake.observations(4).await;
+    let observations = fake.observations(3).await;
+    assert_eq!(observations.len(), 3);
     assert_eq!(observations[0]["kind"], "admission_started");
     assert_eq!(observations[0]["run_id"], "r");
     assert_eq!(observations[1]["kind"], "attempt");
@@ -331,17 +344,106 @@ async fn served_maps_both_observations_preserves_headers_and_repeat_event_ids() 
         json!({"anthropic-ratelimit-future":"  raw ","x-unknown":"UNCHANGED"})
     );
     assert_ne!(observations[0]["event_id"], observations[1]["event_id"]);
-    assert_eq!(observations[0], observations[2]);
-    assert_eq!(observations[1], observations[3]);
+    assert_eq!(observations[1], observations[2]);
+    assert_eq!(observations[1]["served_account_id"], "a");
+    assert_eq!(observations[1]["credential_id"], "c");
     let calls = fake.calls.lock().unwrap();
     assert_eq!(observations[0]["admission_id"], calls[0].2["admission_id"]);
 }
 
-/// A limit report with no reset time, from a provider whose limits always state one, is the
-/// auth plugin's guess: nothing reaches routing for it. The same report with a reset time
-/// does, and so does one with none from a provider whose limits may come without.
+/// Routing's reservation is started at hand-over, before the plugin has reported
+/// any reply, and the start binds that reservation to the run.
 #[tokio::test]
-async fn an_exhausted_report_with_no_reset_is_dropped_where_limits_always_state_one() {
+async fn handing_on_an_account_queues_its_start_before_any_report() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    relay
+        .account_for("s", "run-before-reply", "anthropic", "opus", None, || 100)
+        .await;
+    flush_starts(&relay);
+    assert_eq!(
+        relay.snapshot()["observations"]["total"],
+        1,
+        "hand-over must queue a start without a report"
+    );
+    assert_eq!(relay.snapshot()["reports"]["total"], 0);
+    let o = fake.observations(1).await;
+    assert_eq!(o.len(), 1);
+    assert_start(&o[0], &json!(admission_id(&fake)), "run-before-reply");
+}
+
+#[tokio::test]
+async fn served_without_headers_still_queues_an_attempt_with_the_admitted_ids() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    relay
+        .account_for("s", "r", "anthropic", "opus", None, || 100)
+        .await;
+    relay.report("s", 7, &json!({"account_id":"a", "outcome":"served"}));
+    let o = fake.observations(2).await;
+    assert_eq!(o.len(), 2);
+    let admission = json!(admission_id(&fake));
+    assert_start(&o[0], &admission, "r");
+    assert_eq!(
+        o[1],
+        json!({"kind":"attempt", "admission_id":admission,
+        "event_id":format!("{}:7:attempt", admission.as_str().unwrap()),
+        "run_id":"r", "served_account_id":"a", "credential_id":"c"})
+    );
+    assert!(o[1].get("headers").is_none());
+    assert!(o[1].get("upstream_origin").is_none());
+}
+
+/// Another account's reply identifies which account the plugin actually used,
+/// but its quota headers must not be attributed to the admitted account. Limits
+/// and key refusals for that other account cannot be attached to this admission.
+#[tokio::test]
+async fn mismatched_served_is_forwarded_without_headers_but_other_reports_are_dropped() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    relay
+        .account_for("s", "r", "anthropic", "opus", None, || 100)
+        .await;
+    for (sequence, outcome) in [(1, "exhausted"), (2, "credential_refused"), (3, "served")] {
+        relay.report(
+            "s",
+            sequence,
+            &json!({"account_id":"other", "credential_id":"other-key",
+            "outcome":outcome, "window":"5h", "provider_code":"http_402",
+            "headers":{"Anthropic-Ratelimit-Unified-Status":"rejected"}}),
+        );
+    }
+    assert_eq!(
+        relay.snapshot()["observations"]["total"],
+        2,
+        "start plus the mismatched served attempt only"
+    );
+    let o = fake.observations(2).await;
+    assert_eq!(o.len(), 2);
+    let admission = json!(admission_id(&fake));
+    assert_start(&o[0], &admission, "r");
+    assert_eq!(
+        o[1],
+        json!({"kind":"attempt", "admission_id":admission,
+        "event_id":format!("{}:3:attempt", admission.as_str().unwrap()),
+        "run_id":"r", "served_account_id":"other", "credential_id":"other-key"})
+    );
+    assert!(o[1].get("headers").is_none());
+    assert!(o[1].get("upstream_origin").is_none());
+    assert_eq!(relay.snapshot()["reports"]["ignored_account_mismatch"], 3);
+    // A plugin need not report a credential id when it names another account.
+    relay.report("s", 4, &json!({"account_id":"another", "outcome":"served"}));
+    let o = fake.observations(3).await;
+    assert_eq!(o.len(), 3);
+    assert_eq!(o[2]["served_account_id"], "another");
+    assert!(o[2].get("credential_id").is_none());
+    assert_eq!(relay.snapshot()["reports"]["ignored_account_mismatch"], 4);
+}
+
+/// A limit report reaches routing whether or not it says when the limit ends, for every
+/// provider: one with a reset time carries it, and one without carries the window alone.
+#[tokio::test]
+async fn an_exhausted_report_reaches_routing_with_or_without_a_reset_time() {
     let fake = Fake::new();
     let relay = Relay::new(fake.clone());
     relay
@@ -350,23 +452,85 @@ async fn an_exhausted_report_with_no_reset_is_dropped_where_limits_always_state_
     relay
         .account_for("other", "r", "openai", "gpt", None, || 100)
         .await;
-    let guessed = json!({"account_id":"a","outcome":"exhausted","window":"7d"});
-    relay.report("s", 1, &guessed);
+    let no_reset = json!({"account_id":"a","outcome":"exhausted","window":"7d"});
+    relay.report("s", 1, &no_reset);
     relay.report(
         "s",
         2,
         &json!({"account_id":"a","outcome":"exhausted","window":"7d","resets_at":9000}),
     );
-    relay.report("other", 3, &guessed);
-    let o = fake.observations(2).await;
-    // Reports reach routing in the order they were made, so a forwarded guess would be
-    // the first of three.
-    assert_eq!(o.len(), 2, "{o:?}");
-    assert_eq!(o[0]["kind"], "account_limit_exhausted");
-    assert_eq!(o[0]["limit_window"], "seven_day");
-    assert_eq!(o[0]["resets_at_ms"], 9000);
-    assert_eq!(o[1]["kind"], "account_limit_exhausted");
-    assert!(o[1].get("resets_at_ms").is_none(), "{o:?}");
+    relay.report("other", 3, &no_reset);
+    // Reports reach routing in the order they were made.
+    let o = fake.observations(5).await;
+    assert_eq!(o.len(), 5, "{o:?}");
+    assert_start(&o[0], &o[0]["admission_id"], "r");
+    assert_start(&o[1], &o[1]["admission_id"], "r");
+    let o = &o[2..];
+    for observation in o {
+        assert_eq!(observation["kind"], "account_limit_exhausted");
+        assert_eq!(observation["limit_window"], "seven_day");
+    }
+    assert!(o[0].get("resets_at_ms").is_none(), "{o:?}");
+    assert!(o[0].get("resets_at_source").is_none(), "{o:?}");
+    assert_eq!(o[1]["resets_at_ms"], 9000);
+    assert_eq!(o[1]["resets_at_source"], "header");
+    assert!(o[2].get("resets_at_ms").is_none(), "{o:?}");
+}
+
+/// An auth plugin's report that the provider refused an API key for good (a spent
+/// prepaid balance) reaches routing as `credential_refused` with the provider's code, on
+/// the admission routing chose. Nothing reaches routing for a sign-in that is not an API
+/// key, for a report with no structured code, for another account's key, or for a run
+/// that has ended.
+#[tokio::test]
+async fn a_plugins_credential_refusal_reaches_routing_for_an_api_key_only() {
+    for method in ["apikey", "oauth", "chatgpt"] {
+        let fake = Fake::new();
+        *fake.answer.lock().unwrap() =
+            Ok(json!({"account":{"account_id":"a","credential_id":"c","method":method}}));
+        let relay = Relay::new(fake.clone());
+        relay
+            .account_for("s", "r", "deepseek", "flash", None, || 100)
+            .await;
+        let refused = json!({"account_id":"a","credential_id":"c",
+            "outcome":"credential_refused","provider_code":"http_402"});
+        // No code, a code that is prose, and another account's key.
+        relay.report(
+            "s",
+            1,
+            &json!({"account_id":"a","outcome":"credential_refused"}),
+        );
+        relay.report(
+            "s",
+            2,
+            &json!({"account_id":"a","outcome":"credential_refused",
+                "provider_code":"Insufficient Balance"}),
+        );
+        relay.report(
+            "s",
+            3,
+            &json!({"account_id":"a","credential_id":"other",
+                "outcome":"credential_refused","provider_code":"openrouter_credits"}),
+        );
+        relay.report("s", 4, &refused);
+        relay.run_finished("s", "r");
+        relay.report("s", 5, &refused);
+        let expected = if method == "apikey" { 3 } else { 2 };
+        let o = fake.observations(expected).await;
+        assert_eq!(o.len(), expected, "{method}: {o:?}");
+        assert_start(&o[0], &o[0]["admission_id"], "r");
+        let o = &o[1..];
+        if method == "apikey" {
+            let admission = o[0]["admission_id"].as_str().unwrap();
+            assert_eq!(
+                o[0],
+                json!({"kind":"credential_refused", "admission_id":admission,
+                    "event_id":format!("{admission}:4:credential_refused"),
+                    "provider_code":"http_402"})
+            );
+        }
+        assert_eq!(o.last().unwrap()["kind"], "run_finished");
+    }
 }
 
 #[tokio::test]
@@ -406,8 +570,11 @@ async fn exhausted_maps_all_windows_and_optional_reset() {
         6,
         &json!({"account_id":"a","outcome":"exhausted","window":"7d"}),
     );
-    let o = fake.observations(4).await;
-    for entry in &o {
+    let o = fake.observations(5).await;
+    assert_eq!(o.len(), 5);
+    assert_start(&o[0], &o[0]["admission_id"], "r");
+    let o = &o[1..];
+    for entry in o {
         assert_eq!(entry["kind"], "account_limit_exhausted");
         assert!(entry["admission_id"].is_string());
     }
@@ -473,7 +640,10 @@ async fn a_gateway_rate_limit_reaches_routing_as_account_limit_exhausted() {
             headers: BTreeMap::new(),
         },
     );
-    let o = fake.observations(2).await;
+    let o = fake.observations(3).await;
+    assert_eq!(o.len(), 3);
+    assert_start(&o[0], &o[0]["admission_id"], "r");
+    let o = &o[1..];
     assert_eq!(
         o[0],
         json!({"kind": "account_limit_exhausted", "admission_id": o[0]["admission_id"],
@@ -495,7 +665,7 @@ async fn a_gateway_rate_limit_reaches_routing_as_account_limit_exhausted() {
             headers,
         },
     );
-    let o = fake.observations(3).await;
+    let o = fake.observations(4).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     let kinds: Vec<Value> = fake
         .calls
@@ -508,6 +678,7 @@ async fn a_gateway_rate_limit_reaches_routing_as_account_limit_exhausted() {
     assert_eq!(
         kinds,
         [
+            "admission_started",
             "account_limit_exhausted",
             "account_limit_exhausted",
             "run_finished"
@@ -620,7 +791,7 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
         relay.snapshot(),
         json!({
             "account_for":{"total":0,"chosen":0,"hold":0,"no_router":0,"refused":0,"unavailable":0,"timeout":0,"malformed":0},
-            "reports":{"total":0,"served":0,"exhausted":0,"ignored_no_admission":0,"ignored_account_mismatch":0,"ignored_run_ended":0,"ignored_auth_failed":0},
+            "reports":{"total":0,"served":0,"exhausted":0,"credential_refused":0,"ignored_no_admission":0,"ignored_account_mismatch":0,"ignored_run_ended":0,"ignored_auth_failed":0},
             "observations":{"total":0,"sent":0,"duplicate":0,"refused":0,"away":0,"parked":0,"repeated":0,"unstored":0,"held":0},
         })
     );
@@ -731,17 +902,17 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
     relay.report("s", 9, &json!({"account_id":"a","outcome":"served"}));
     relay.run_finished("s", "r");
     relay.report("s", 10, &exhausted);
-    fake.observations(5).await;
+    fake.observations(7).await;
     holding(&relay, 0).await;
     assert_eq!(
         relay.snapshot()["reports"],
         json!({
-            "total":10,"served":2,"exhausted":2,"ignored_no_admission":1,"ignored_account_mismatch":2,"ignored_run_ended":1,"ignored_auth_failed":1,
+            "total":10,"served":2,"exhausted":2,"credential_refused":0,"ignored_no_admission":1,"ignored_account_mismatch":2,"ignored_run_ended":1,"ignored_auth_failed":1,
         })
     );
     assert_eq!(
         relay.snapshot()["observations"],
-        json!({"total":5,"sent":5,"duplicate":0,"refused":0,"away":0,"parked":0,"repeated":0,"unstored":0,"held":0})
+        json!({"total":7,"sent":7,"duplicate":0,"refused":0,"away":0,"parked":0,"repeated":0,"unstored":0,"held":0})
     );
 
     *fake.module.lock().unwrap() = Some("router".into());
@@ -749,41 +920,44 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
     relay
         .account_for("s", "r2", "anthropic", "opus", None, || 100)
         .await;
+    flush_starts(&relay);
+    fake.observations(8).await;
+    holding(&relay, 0).await;
     *fake.observation_answer.lock().unwrap() =
         Err(CallFailure::Refused(json!({"code":"unavailable"})));
     relay.report("s", 11, &exhausted);
-    fake.observations(6).await;
+    fake.observations(9).await;
     holding(&relay, 0).await;
     assert_eq!(
         relay.snapshot()["observations"],
-        json!({"total":6,"sent":5,"duplicate":0,"refused":1,"away":0,"parked":0,"repeated":0,"unstored":0,"held":0})
+        json!({"total":9,"sent":8,"duplicate":0,"refused":1,"away":0,"parked":0,"repeated":0,"unstored":0,"held":0})
     );
 
     // While one send waits on routing, every observation after it waits in the outbox,
     // well past the ones the relay holds in memory, and none is dropped.
     fake.observation_pending.store(true, Ordering::Relaxed);
     relay.report("s", 12, &exhausted);
-    fake.observations(7).await;
+    fake.observations(10).await;
     for sequence in 13..=141 {
         relay.report("s", sequence, &exhausted);
     }
     assert_eq!(
         relay.snapshot()["observations"],
-        json!({"total":136,"sent":5,"duplicate":0,"refused":1,"away":0,"parked":0,"repeated":0,"unstored":0,"held":130})
+        json!({"total":139,"sent":8,"duplicate":0,"refused":1,"away":0,"parked":0,"repeated":0,"unstored":0,"held":130})
     );
     // The waiting send times out, which is routing being away: the same observation is
     // sent again after a pause, and then every one behind it.
     fake.observation_pending.store(false, Ordering::Relaxed);
     *fake.observation_answer.lock().unwrap() =
         Ok(json!({"observation":{"id":"o","duplicate":true,"bound":true,"effects":[]}}));
-    fake.observations(137).await;
+    fake.observations(140).await;
     holding(&relay, 0).await;
     assert_eq!(
         relay.snapshot(),
         json!({
             "account_for":{"total":12,"chosen":2,"hold":3,"no_router":3,"refused":1,"unavailable":0,"timeout":1,"malformed":2},
-            "reports":{"total":141,"served":2,"exhausted":133,"ignored_no_admission":1,"ignored_account_mismatch":2,"ignored_run_ended":1,"ignored_auth_failed":1},
-            "observations":{"total":136,"sent":135,"duplicate":130,"refused":1,"away":1,"parked":0,"repeated":0,"unstored":0,"held":0},
+            "reports":{"total":141,"served":2,"exhausted":133,"credential_refused":0,"ignored_no_admission":1,"ignored_account_mismatch":2,"ignored_run_ended":1,"ignored_auth_failed":1},
+            "observations":{"total":139,"sent":138,"duplicate":130,"refused":1,"away":1,"parked":0,"repeated":0,"unstored":0,"held":0},
         })
     );
 }
@@ -853,6 +1027,25 @@ fn admission_id(fake: &Fake) -> String {
     params["admission_id"].as_str().unwrap().to_owned()
 }
 
+fn start_id(fake: &Fake) -> String {
+    format!("{}:handed:admission_started", admission_id(fake))
+}
+
+fn assert_start(observation: &Value, admission: &Value, run: &str) {
+    assert_eq!(
+        observation,
+        &json!({"kind": "admission_started",
+        "admission_id": admission, "run_id": run,
+        "event_id": format!("{}:handed:admission_started", admission.as_str().unwrap())})
+    );
+}
+
+/// Makes a selection's pending start available to assertions without waiting for
+/// the blocking flusher to be scheduled.
+pub(crate) fn flush_starts(relay: &Relay) {
+    relay.flush_starts();
+}
+
 /// Waits, on the test's clock, until `done` holds.
 async fn until(mut done: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(60), async {
@@ -898,6 +1091,7 @@ async fn admitted(
         .account_for("s", "r", "anthropic", "opus", None, || 100)
         .await;
     let admission = admission_id(fake);
+    flush_starts(&relay);
     (relay, move |sequence: u64| {
         format!("{admission}:{sequence}:account_limit_exhausted")
     })
@@ -961,6 +1155,231 @@ async fn an_ending_run_waiting_on_the_writer_does_not_block_another_selection() 
     );
 }
 
+/// A report may wait for persistence, but it must not keep the admission map
+/// locked: another session's model request still needs its account immediately.
+#[tokio::test]
+async fn a_report_waiting_on_the_writer_does_not_block_another_selection() {
+    let fake = Fake::new();
+    let store = scratch_store("report-writer-isolation");
+    let (relay, _) = admitted(&fake, &store, None).await;
+    let before = relay.counters.observations.total.load(Ordering::Relaxed);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        store
+            .with_conn(|_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+            .unwrap()
+    });
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let reporting = {
+        let relay = relay.clone();
+        std::thread::spawn(move || relay.report("s", 1, &exhausted()))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while relay.counters.observations.total.load(Ordering::Relaxed) == before {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "report never reached its observation"
+        );
+        std::thread::yield_now();
+    }
+    let (selected_tx, selected_rx) = std::sync::mpsc::channel();
+    let selecting = {
+        let relay = relay.clone();
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::spawn(move || {
+            let selected = runtime.block_on(relay.select(
+                "other",
+                "r2",
+                "anthropic",
+                "opus",
+                None,
+                None,
+                None,
+                || 100,
+            ));
+            selected_tx.send(selected.admission.choice()).unwrap();
+        })
+    };
+    let result = selected_rx.recv_timeout(Duration::from_millis(100));
+    release_tx.send(()).unwrap();
+    writer.join().unwrap();
+    reporting.join().unwrap();
+    selecting.join().unwrap();
+    assert_eq!(
+        result.expect("another session's selection waited for a report's writer"),
+        json!({"account_id":"a", "credential_id":"c"})
+    );
+    flush_starts(&relay);
+}
+
+/// Starts can wait for the writer while the plugin finishes its request. The
+/// attempt and release must follow the pending start, never overtake it.
+#[tokio::test]
+async fn a_pending_start_precedes_its_attempt_and_release_while_the_writer_is_held() {
+    let fake = Fake::new();
+    fake.observation_pending.store(true, Ordering::Relaxed);
+    let store = scratch_store("pending-start-order");
+    let relay = Relay::open(fake.clone(), store.clone(), None).unwrap();
+    // Stand in for a scheduled flusher that has not run yet. The report below
+    // will drain the start itself, while it owns the observation order lock.
+    relay.start_flusher_pending.store(true, Ordering::Relaxed);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let held_store = store.clone();
+    let writer = std::thread::spawn(move || {
+        held_store
+            .with_conn(|_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+            .unwrap()
+    });
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    relay
+        .account_for("s", "r", "anthropic", "opus", None, || 100)
+        .await;
+    assert_eq!(
+        relay.outbox.held(),
+        0,
+        "the start has not reached the writer"
+    );
+    let reporting = {
+        let relay = relay.clone();
+        std::thread::spawn(move || {
+            relay.report("s", 7, &json!({"account_id":"a", "outcome":"served"}))
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while relay.counters.observations.total.load(Ordering::Relaxed) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "report never tried to store the pending start"
+        );
+        std::thread::yield_now();
+    }
+    let (ending_tx, ending_rx) = std::sync::mpsc::channel();
+    let ending = {
+        let relay = relay.clone();
+        std::thread::spawn(move || {
+            ending_tx.send(()).unwrap();
+            relay.run_finished("s", "r");
+        })
+    };
+    ending_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    release_tx.send(()).unwrap();
+    writer.join().unwrap();
+    reporting.join().unwrap();
+    ending.join().unwrap();
+    let admission = admission_id(&fake);
+    assert_eq!(
+        stored(&store),
+        vec![
+            (format!("{admission}:handed:admission_started"), None),
+            (format!("{admission}:7:attempt"), None),
+            (format!("{admission}:end:run_finished"), None),
+        ]
+    );
+    let o = fake.observations(1).await;
+    assert_start(&o[0], &json!(admission), "r");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_stores_a_pending_start_before_draining_the_outbox() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    // A scheduled flusher has not run when the stop begins.
+    relay.start_flusher_pending.store(true, Ordering::Relaxed);
+    relay
+        .account_for("s", "r", "anthropic", "opus", None, || 100)
+        .await;
+    assert_eq!(relay.outbox.held(), 0);
+    relay
+        .drain(tokio::time::Instant::now() + DRAIN_BUDGET)
+        .await;
+    assert_eq!(
+        relay.snapshot()["observations"],
+        observations(json!({"total":1,"sent":1}))
+    );
+    let o = fake.observations(1).await;
+    assert_eq!(o.len(), 1);
+    assert_start(&o[0], &json!(admission_id(&fake)), "r");
+}
+
+/// A selection can publish an admission while a report already owns `order`.
+/// Draining only when the report takes that lock would miss the newly queued
+/// start, so the report must drain after it reads the admission it will use.
+#[tokio::test]
+async fn a_selection_published_during_a_report_stores_its_start_before_the_attempt() {
+    let fake = Fake::new();
+    let store = scratch_store("selection-during-report");
+    let relay = Relay::open(fake.clone(), store.clone(), None).unwrap();
+    // Keep a scheduled flusher from running: the report must store the start.
+    relay.start_flusher_pending.store(true, Ordering::Relaxed);
+    // A served report clears account events after taking `order`, but before
+    // reading `latest`. Holding this map pauses exactly there without a sleep.
+    let events = relay.account_events.lock().unwrap();
+    let reporting = {
+        let relay = relay.clone();
+        std::thread::spawn(move || {
+            relay.report("s", 7, &json!({"account_id":"a", "outcome":"served"}))
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while relay.counters.reports.total.load(Ordering::Relaxed) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "report never acquired the observation order lock"
+        );
+        std::thread::yield_now();
+    }
+    assert!(
+        relay.order.try_lock().is_err(),
+        "report must own the order lock"
+    );
+    // This admission becomes visible after the observer's original drain point.
+    let (selected_tx, selected_rx) = std::sync::mpsc::channel();
+    let selecting = {
+        let relay = relay.clone();
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::spawn(move || {
+            let selected = runtime.block_on(relay.select(
+                "s",
+                "r",
+                "anthropic",
+                "opus",
+                None,
+                None,
+                None,
+                || 100,
+            ));
+            selected_tx.send(selected.admission.choice()).unwrap();
+        })
+    };
+    let selected = selected_rx.recv_timeout(Duration::from_millis(100));
+    drop(events);
+    reporting.join().unwrap();
+    selecting.join().unwrap();
+    assert_eq!(
+        selected.expect("selection must finish while the observer is paused"),
+        json!({"account_id":"a", "credential_id":"c"})
+    );
+    flush_starts(&relay);
+    let admission = admission_id(&fake);
+    assert_eq!(
+        stored(&store),
+        vec![
+            (format!("{admission}:handed:admission_started"), None),
+            (format!("{admission}:7:attempt"), None),
+        ]
+    );
+}
+
 /// A health stand-in for the outbox's parked rows: everything it was told, in order.
 fn parked_sink() -> (ParkedSink, Arc<Mutex<Vec<Option<String>>>>) {
     let heard = Arc::new(Mutex::new(Vec::new()));
@@ -997,20 +1416,20 @@ async fn a_stop_sends_every_queued_observation_in_order_before_it_returns() {
         relay.report("s", sequence, &exhausted());
     }
     relay.run_finished("s", "r");
-    // The sending task hasn't run yet, so the stop finds all 101 still unsent.
+    // The sending task hasn't run yet: start, 100 reports and release are unsent.
     assert_eq!(sent_event_ids(&fake), Vec::<String>::new());
     let started = tokio::time::Instant::now();
     relay.drain(started + DRAIN_BUDGET).await;
     assert_eq!(started.elapsed(), Duration::ZERO);
     let admission = admission_id(&fake);
-    let expected: Vec<String> = (1..=100)
-        .map(&id)
+    let expected: Vec<String> = std::iter::once(start_id(&fake))
+        .chain((1..=100).map(&id))
         .chain([format!("{admission}:end:run_finished")])
         .collect();
     assert_eq!(sent_event_ids(&fake), expected);
     assert_eq!(
         relay.snapshot()["observations"],
-        observations(json!({"total":101,"sent":101}))
+        observations(json!({"total":102,"sent":102}))
     );
     assert_eq!(log.warnings("run_finished"), vec![]);
 
@@ -1026,7 +1445,7 @@ async fn a_stop_sends_every_queued_observation_in_order_before_it_returns() {
     );
     assert_eq!(log.warnings("run_finished"), vec![]);
     assert_eq!(relay.snapshot()["observations"]["held"], 1);
-    assert_eq!(sent_event_ids(&fake).len(), 101);
+    assert_eq!(sent_event_ids(&fake).len(), 102);
     drop(relay);
     let next = Fake::new();
     let _restarted = Relay::open(next.clone(), store, None).unwrap();
@@ -1054,17 +1473,22 @@ async fn a_stalled_router_ends_the_drain_at_its_bound_and_keeps_what_it_did_not_
     assert_eq!(started.elapsed(), DRAIN_BUDGET);
     // Sent at 0 s and timed out at 2 s; sent again after a quarter-second pause and timed
     // out at 4.25 s; sent a third time after half a second, and cut short at 5 s.
-    assert_eq!(sent_event_ids(&fake), vec![id(1), id(1), id(1)]);
+    assert_eq!(sent_event_ids(&fake), vec![start_id(&fake); 3]);
     assert_eq!(log.at(tracing::Level::WARN), vec![]);
     assert_eq!(
         relay.snapshot()["observations"],
-        observations(json!({"total":10,"away":2,"held":10}))
+        observations(json!({"total":11,"away":2,"held":11}))
     );
     drop(relay);
     let next = Fake::new();
     let restarted = Relay::open(next.clone(), store, None).unwrap();
     holding(&restarted, 0).await;
-    assert_eq!(sent_event_ids(&next), (1..=10).map(&id).collect::<Vec<_>>());
+    assert_eq!(
+        sent_event_ids(&next),
+        std::iter::once(start_id(&fake))
+            .chain((1..=10).map(&id))
+            .collect::<Vec<_>>()
+    );
 }
 
 /// A stop whose budget is already spent sends nothing more, and keeps every observation
@@ -1086,8 +1510,8 @@ async fn a_drain_deadline_already_past_sends_nothing_and_keeps_every_observation
     assert_eq!(log.at(tracing::Level::WARN), vec![]);
     assert_eq!(
         stored(&store),
-        (1..=3)
-            .map(|sequence| (id(sequence), None))
+        std::iter::once((start_id(&fake), None))
+            .chain((1..=3).map(|sequence| (id(sequence), None)))
             .collect::<Vec<_>>()
     );
 }
@@ -1109,7 +1533,7 @@ async fn the_outbox_keeps_every_observation_past_the_memory_queue_while_routing_
     for sequence in 2..=last {
         relay.report("s", sequence, &exhausted());
     }
-    assert_eq!(relay.snapshot()["observations"]["held"], last);
+    assert_eq!(relay.snapshot()["observations"]["held"], last + 1);
     assert_eq!(relay.outbox.in_memory(), QUEUE_CAPACITY);
     assert_eq!(log.at(tracing::Level::WARN), vec![]);
     fake.observation_pending.store(false, Ordering::Relaxed);
@@ -1117,7 +1541,12 @@ async fn the_outbox_keeps_every_observation_past_the_memory_queue_while_routing_
     let mut sent = sent_event_ids(&fake);
     // The first was sent again once its stalled send timed out.
     sent.dedup();
-    assert_eq!(sent, (1..=last).map(&id).collect::<Vec<_>>());
+    assert_eq!(
+        sent,
+        std::iter::once(start_id(&fake))
+            .chain((1..=last).map(&id))
+            .collect::<Vec<_>>()
+    );
 }
 
 /// The daemon's answers while routing restarts are routing being away, not a refusal:
@@ -1132,6 +1561,7 @@ async fn routing_away_mid_queue_keeps_every_observation_in_order_until_it_answer
     {
         let mut replies = fake.observation_replies.lock().unwrap();
         replies.extend([
+            Ok(json!({"observation":{"duplicate":false}})), // The hand-over start.
             Ok(json!({"observation":{"id":"o1","duplicate":false}})),
             Ok(json!({"observation":{"id":"o2","duplicate":false}})),
         ]);
@@ -1151,11 +1581,13 @@ async fn routing_away_mid_queue_keeps_every_observation_in_order_until_it_answer
     assert!(started.elapsed() < TIMEOUT, "{:?}", started.elapsed());
     assert_eq!(
         sent_event_ids(&fake),
-        [1, 2, 3, 3, 3, 3, 4, 5, 6].map(&id).to_vec()
+        std::iter::once(start_id(&fake))
+            .chain([1, 2, 3, 3, 3, 3, 4, 5, 6].map(&id))
+            .collect::<Vec<_>>()
     );
     assert_eq!(
         relay.snapshot()["observations"],
-        observations(json!({"total":6,"sent":6,"away":3}))
+        observations(json!({"total":7,"sent":7,"away":3}))
     );
     assert_eq!(log.at(tracing::Level::WARN), vec![]);
     let told: Vec<String> = log
@@ -1182,6 +1614,7 @@ async fn a_transport_failure_pauses_and_later_delivers_in_order() {
     let _capture = crate::test_tracing::enter(log.clone());
     let fake = Fake::new();
     fake.observation_replies.lock().unwrap().extend([
+        Ok(json!({"observation":{"duplicate":false}})), // The hand-over start.
         Ok(json!({"observation":{"id":"o1","duplicate":false}})),
         Err(CallFailure::Unreachable),
         Err(CallFailure::Unreachable),
@@ -1192,10 +1625,15 @@ async fn a_transport_failure_pauses_and_later_delivers_in_order() {
         relay.report("s", sequence, &exhausted());
     }
     holding(&relay, 0).await;
-    assert_eq!(sent_event_ids(&fake), [1, 2, 2, 2, 3].map(&id).to_vec());
+    assert_eq!(
+        sent_event_ids(&fake),
+        std::iter::once(start_id(&fake))
+            .chain([1, 2, 2, 2, 3].map(&id))
+            .collect::<Vec<_>>()
+    );
     assert_eq!(
         relay.snapshot()["observations"],
-        observations(json!({"total":3,"sent":3,"away":2}))
+        observations(json!({"total":4,"sent":4,"away":2}))
     );
     assert_eq!(log.at(tracing::Level::WARN), vec![]);
 }
@@ -1238,14 +1676,15 @@ async fn unknown_module_is_routing_away_and_the_retry_goes_to_routing_as_discove
     assert_eq!(
         sent,
         vec![
-            ("router".to_owned(), id(1)),
+            ("router".to_owned(), start_id(&fake)),
+            ("router-2".to_owned(), start_id(&fake)),
             ("router-2".to_owned(), id(1)),
             ("router-2".to_owned(), id(2)),
         ]
     );
     assert_eq!(
         relay.snapshot()["observations"],
-        observations(json!({"total":2,"sent":2,"away":1}))
+        observations(json!({"total":3,"sent":3,"away":1}))
     );
     assert_eq!(log.at(tracing::Level::WARN), vec![]);
 }
@@ -1265,10 +1704,13 @@ async fn a_daemon_code_nothing_classifies_is_routing_away() {
     let (relay, id) = admitted(&fake, &store, None).await;
     relay.report("s", 1, &exhausted());
     holding(&relay, 0).await;
-    assert_eq!(sent_event_ids(&fake), vec![id(1), id(1)]);
+    assert_eq!(
+        sent_event_ids(&fake),
+        vec![start_id(&fake), start_id(&fake), id(1)]
+    );
     assert_eq!(
         relay.snapshot()["observations"],
-        observations(json!({"total":1,"sent":1,"away":1}))
+        observations(json!({"total":2,"sent":2,"away":1}))
     );
 }
 
@@ -1286,12 +1728,13 @@ async fn a_daemon_permission_refusal_parks_every_row_and_health_names_it() {
     let (relay, id) = admitted(&fake, &store, Some(sink)).await;
     relay.report("s", 1, &exhausted());
     relay.report("s", 2, &exhausted());
-    until(|| relay.snapshot()["observations"]["parked"] == 2).await;
-    assert_eq!(sent_event_ids(&fake), vec![id(1), id(2)]);
+    until(|| relay.snapshot()["observations"]["parked"] == 3).await;
+    assert_eq!(sent_event_ids(&fake), vec![start_id(&fake), id(1), id(2)]);
     let reason = "daemon_refused:bad_consumer_identity";
     assert_eq!(
         stored(&store),
         vec![
+            (start_id(&fake), Some(reason.to_owned())),
             (id(1), Some(reason.to_owned())),
             (id(2), Some(reason.to_owned()))
         ]
@@ -1299,13 +1742,13 @@ async fn a_daemon_permission_refusal_parks_every_row_and_health_names_it() {
     assert_eq!(
         heard.lock().unwrap().last(),
         Some(&Some(format!(
-            "2 routing observations parked; first {} ({reason})",
-            id(1)
+            "3 routing observations parked; first {} ({reason})",
+            start_id(&fake)
         )))
     );
     assert_eq!(
         relay.snapshot()["observations"],
-        observations(json!({"total":2,"parked":2,"held":2}))
+        observations(json!({"total":3,"parked":3,"held":3}))
     );
 }
 
@@ -1376,16 +1819,16 @@ async fn a_crash_then_a_restart_resends_everything_outstanding() {
     drop(relay);
     let next = Fake::new();
     let restarted = Relay::open(next.clone(), store.clone(), None).unwrap();
-    assert_eq!(restarted.snapshot()["observations"]["held"], 6);
+    assert_eq!(restarted.snapshot()["observations"]["held"], 7);
     holding(&restarted, 0).await;
-    let expected: Vec<String> = (1..=5)
-        .map(&id)
+    let expected: Vec<String> = std::iter::once(start_id(&fake))
+        .chain((1..=5).map(&id))
         .chain([format!("{admission}:end:run_finished")])
         .collect();
     assert_eq!(sent_event_ids(&next), expected);
     assert_eq!(stored(&store), vec![]);
     // The crashed relay sent nothing after it was dropped.
-    assert_eq!(sent_event_ids(&fake), vec![id(1)]);
+    assert_eq!(sent_event_ids(&fake), vec![start_id(&fake)]);
 }
 
 /// Routing's answer that it already has an observation counts as delivered: the row is
@@ -1399,10 +1842,10 @@ async fn a_duplicate_answer_deletes_the_row() {
     let (relay, id) = admitted(&fake, &store, None).await;
     relay.report("s", 1, &exhausted());
     holding(&relay, 0).await;
-    assert_eq!(sent_event_ids(&fake), vec![id(1)]);
+    assert_eq!(sent_event_ids(&fake), vec![start_id(&fake), id(1)]);
     assert_eq!(
         relay.snapshot()["observations"],
-        observations(json!({"total":1,"sent":1,"duplicate":1}))
+        observations(json!({"total":2,"sent":2,"duplicate":2}))
     );
     assert_eq!(stored(&store), vec![]);
     drop(relay);
@@ -1419,18 +1862,18 @@ async fn a_real_refusal_deletes_and_logs_the_code() {
     let log = RoutingLog::default();
     let _capture = crate::test_tracing::enter(log.clone());
     let fake = Fake::new();
-    fake.observation_replies
-        .lock()
-        .unwrap()
-        .push_back(Err(CallFailure::Refused(
+    fake.observation_replies.lock().unwrap().extend([
+        Ok(json!({"observation":{"duplicate":false}})),
+        Err(CallFailure::Refused(
             json!({"code":"invalid_request","detail":{"field":"limit_window"}}),
-        )));
+        )),
+    ]);
     let store = scratch_store("routing-refused");
     let (relay, id) = admitted(&fake, &store, None).await;
     relay.report("s", 1, &exhausted());
     relay.report("s", 2, &exhausted());
     holding(&relay, 0).await;
-    assert_eq!(sent_event_ids(&fake), vec![id(1), id(2)]);
+    assert_eq!(sent_event_ids(&fake), vec![start_id(&fake), id(1), id(2)]);
     assert_eq!(
         log.warnings("account_limit_exhausted"),
         vec![("account observation failed; not retried".to_owned(), id(1))]
@@ -1440,7 +1883,7 @@ async fn a_real_refusal_deletes_and_logs_the_code() {
     assert_eq!(warning["field"], "limit_window");
     assert_eq!(
         relay.snapshot()["observations"],
-        observations(json!({"total":2,"sent":1,"refused":1}))
+        observations(json!({"total":3,"sent":2,"refused":1}))
     );
     assert_eq!(stored(&store), vec![]);
 }
@@ -1456,6 +1899,7 @@ async fn an_unreadable_answer_parks_its_row_while_the_rows_behind_it_are_deliver
     let _capture = crate::test_tracing::enter(log.clone());
     let fake = Fake::new();
     fake.observation_replies.lock().unwrap().extend([
+        Ok(json!({"observation":{"duplicate":false}})), // The hand-over start.
         Ok(json!({"observation":{"id":"o1","duplicate":false}})),
         Err(CallFailure::Unreadable),
     ]);
@@ -1466,7 +1910,12 @@ async fn an_unreadable_answer_parks_its_row_while_the_rows_behind_it_are_deliver
         relay.report("s", sequence, &exhausted());
     }
     holding(&relay, 1).await;
-    assert_eq!(sent_event_ids(&fake), [1, 2, 3, 4].map(&id).to_vec());
+    assert_eq!(
+        sent_event_ids(&fake),
+        std::iter::once(start_id(&fake))
+            .chain([1, 2, 3, 4].map(&id))
+            .collect::<Vec<_>>()
+    );
     assert_eq!(
         stored(&store),
         vec![(id(2), Some("unreadable_answer".to_owned()))]
@@ -1486,12 +1935,17 @@ async fn an_unreadable_answer_parks_its_row_while_the_rows_behind_it_are_deliver
     );
     assert_eq!(
         relay.snapshot()["observations"],
-        observations(json!({"total":4,"sent":3,"parked":1,"held":1}))
+        observations(json!({"total":5,"sent":4,"parked":1,"held":1}))
     );
     // This run never tries it again: a later observation is sent, the parked one isn't.
     relay.report("s", 5, &exhausted());
     holding(&relay, 1).await;
-    assert_eq!(sent_event_ids(&fake), [1, 2, 3, 4, 5].map(&id).to_vec());
+    assert_eq!(
+        sent_event_ids(&fake),
+        std::iter::once(start_id(&fake))
+            .chain([1, 2, 3, 4, 5].map(&id))
+            .collect::<Vec<_>>()
+    );
     drop(relay);
 
     // The next start tries it once more, and its answer is unreadable again.
@@ -1555,9 +2009,17 @@ async fn an_outbox_past_ten_thousand_rows_is_logged_with_its_count() {
     };
     let fake = Fake::new();
     fake.observation_pending.store(true, Ordering::Relaxed);
-    let (relay, _) = admitted(&fake, &store, None).await;
+    let relay = Relay::open(fake.clone(), store.clone(), None).unwrap();
     // Exactly 10,000 is not more than 10,000.
     assert_eq!(warned(), Vec::<String>::new());
+    // Stand in for a scheduled flusher so the explicit flush below captures the
+    // threshold warning on the test's tracing context, not a blocking worker's.
+    relay.start_flusher_pending.store(true, Ordering::Relaxed);
+    relay
+        .account_for("s", "r", "anthropic", "opus", None, || 100)
+        .await;
+    flush_starts(&relay);
+    assert_eq!(warned(), vec!["10001"]);
     relay.report("s", 1, &exhausted());
     assert_eq!(warned(), vec!["10001"]);
     relay.report("s", 2, &exhausted());
@@ -1566,8 +2028,8 @@ async fn an_outbox_past_ten_thousand_rows_is_logged_with_its_count() {
     let stalled = Fake::new();
     stalled.observation_pending.store(true, Ordering::Relaxed);
     let restarted = Relay::open(stalled, store, None).unwrap();
-    assert_eq!(warned(), vec!["10001", "10002"]);
-    assert_eq!(restarted.snapshot()["observations"]["held"], 10_002);
+    assert_eq!(warned(), vec!["10001", "10003"]);
+    assert_eq!(restarted.snapshot()["observations"]["held"], 10_003);
 }
 
 /// What storing an observation in the outbox adds to it, and what deleting it once
@@ -1949,13 +2411,15 @@ async fn typed_gateway_credential_refusal_requires_the_matching_live_gateway_adm
         relay.gateway_credential_refused("s", 3, &refused);
         relay.run_finished("s", "r");
         relay.gateway_credential_refused("s", 4, &refused);
-        let expected_count = if method == "gateway" { 2 } else { 1 };
+        let expected_count = if method == "gateway" { 3 } else { 2 };
         let observations = fake.observations(expected_count).await;
         assert_eq!(
             observations.len(),
             expected_count,
             "{method}: {observations:?}"
         );
+        assert_start(&observations[0], &observations[0]["admission_id"], "r");
+        let observations = &observations[1..];
         if method == "gateway" {
             let admission = observations[0]["admission_id"].as_str().unwrap();
             assert_eq!(
@@ -1965,4 +2429,334 @@ async fn typed_gateway_credential_refusal_requires_the_matching_live_gateway_adm
         }
         assert_eq!(observations.last().unwrap()["kind"], "run_finished");
     }
+}
+
+/// The llm-runner contract's reference mapping from routing's `route.account_for` refusal
+/// codes to a run error's `provider_code` (`cortexkit-role-llm-runner`'s CONTRACT.md,
+/// §12.1), row by row, and every code the table doesn't name, routing's own
+/// `auth_required` among them, final rather than a wait.
+#[test]
+fn routing_codes_map_to_run_error_codes_as_the_contract_table_says() {
+    let rows: [(&[&str], &str); 3] = [
+        (
+            &[
+                "account_pool_exhausted",
+                "account_pool_reserve_limited",
+                "account_hold",
+                "account_quota_unknown",
+                "no_eligible_account",
+            ],
+            "account_limit_exhausted",
+        ),
+        (
+            &[
+                "account_selection_unavailable",
+                "pin_generation_conflict",
+                "store_error",
+                "internal_error",
+            ],
+            "account_selection_refused",
+        ),
+        (
+            &[
+                "account_not_authorized",
+                "invalid_request",
+                "admission_conflict",
+                "unknown_decision",
+                "unscoped_caller",
+                "account_selection_unsupported",
+            ],
+            "account_selection_final",
+        ),
+    ];
+    for (codes, expected) in rows {
+        for code in codes {
+            assert_eq!(run_error_code(code), expected, "{code}");
+        }
+    }
+    for unknown in [
+        "route_state_unavailable",
+        "auth_required",
+        "",
+        "ACCOUNT_HOLD",
+    ] {
+        assert_eq!(
+            run_error_code(unknown),
+            "account_selection_final",
+            "{unknown}"
+        );
+    }
+}
+
+/// The run error each account event builds: our own sentence, never another's text; the
+/// contract's class for its code; routing's code only for a refusal; each time routing or
+/// the limit named in its own member, and none it didn't name.
+#[test]
+fn each_account_event_builds_its_run_error() {
+    let error = |event: AccountEvent| serde_json::to_value(event.run_error()).unwrap();
+    assert_eq!(
+        error(AccountEvent::Refused {
+            code: "account_pool_exhausted".into(),
+            retry_after_secs: Some(120.0),
+            resets_at_ms: Some(4_102_444_800_000),
+            withheld: true,
+        }),
+        json!({"class": "transient",
+            "message": "the account's usage limit is reached; continue the work once it resets",
+            "provider_code": "account_limit_exhausted", "retry_after_secs": 120.0,
+            "resets_at_ms": 4_102_444_800_000u64, "routing_code": "account_pool_exhausted"})
+    );
+    assert_eq!(
+        error(AccountEvent::Refused {
+            code: "account_selection_unavailable".into(),
+            retry_after_secs: Some(30.0),
+            resets_at_ms: None,
+            withheld: true,
+        }),
+        json!({"class": "transient",
+            "message": "no account could be chosen for the run's model request; continue the work later",
+            "provider_code": "account_selection_refused", "retry_after_secs": 30.0,
+            "routing_code": "account_selection_unavailable"})
+    );
+    assert_eq!(
+        error(AccountEvent::Refused {
+            code: "route_state_unavailable".into(),
+            retry_after_secs: Some(60.0),
+            resets_at_ms: None,
+            withheld: true,
+        }),
+        json!({"class": "permanent",
+            "message": "routing refused an account for the run's model request, and waiting will not change that",
+            "provider_code": "account_selection_final", "retry_after_secs": 60.0,
+            "routing_code": "route_state_unavailable"})
+    );
+    assert_eq!(
+        error(AccountEvent::Unreachable { withheld: true }),
+        json!({"class": "transient",
+            "message": "no account could be chosen for the run's model request; continue the work later",
+            "provider_code": "account_selection_refused"})
+    );
+    assert_eq!(
+        error(AccountEvent::Limit {
+            resets_at_ms: Some(9_000),
+            status: Some(429),
+        }),
+        json!({"class": "transient",
+            "message": "the account's usage limit is reached; continue the work once it resets",
+            "provider_code": "account_limit_exhausted", "status": 429, "resets_at_ms": 9_000})
+    );
+    assert_eq!(
+        error(AccountEvent::Limit {
+            resets_at_ms: None,
+            status: None,
+        }),
+        json!({"class": "transient",
+            "message": "the account's usage limit is reached; continue the work once it resets",
+            "provider_code": "account_limit_exhausted"})
+    );
+}
+
+/// The times a refusal names are read under either spelling, each kept in its own member:
+/// when to ask again in seconds, the account's reset as a time of day. A hold's `until_ms`
+/// is when to ask again, counted in whole seconds from the answer and rounded up, never
+/// the account's reset; a `retry_after_s` beside it wins. Values that aren't finite,
+/// non-negative numbers are left out.
+#[test]
+fn refusal_timing_reads_each_spelling_into_its_own_member() {
+    assert_eq!(
+        refusal_timing(&json!({"retry_after_s": 120, "reset_at_ms": 9_000}), 100),
+        (Some(120.0), Some(9_000))
+    );
+    assert_eq!(
+        refusal_timing(
+            &json!({"retry_after_secs": 1.5, "resets_at_ms": 7_000}),
+            100
+        ),
+        (Some(1.5), Some(7_000))
+    );
+    // A hold naming `until_ms` only: 5_100 - 100 is 5 s; 5_101 rounds up to 6 s.
+    assert_eq!(
+        refusal_timing(&json!({"until_ms": 5_100}), 100),
+        (Some(5.0), None)
+    );
+    assert_eq!(
+        refusal_timing(&json!({"until_ms": 5_101}), 100),
+        (Some(6.0), None)
+    );
+    // A hold time already past means ask again at once, never a negative wait.
+    assert_eq!(
+        refusal_timing(&json!({"until_ms": 50}), 100),
+        (Some(0.0), None)
+    );
+    // A hold that names the account's reset too sets both members.
+    assert_eq!(
+        refusal_timing(&json!({"until_ms": 5_100, "reset_at_ms": 9_000}), 100),
+        (Some(5.0), Some(9_000))
+    );
+    assert_eq!(
+        refusal_timing(&json!({"until_ms": 5_100, "retry_after_s": 2}), 100),
+        (Some(2.0), None)
+    );
+    assert_eq!(
+        refusal_timing(&json!({"retry_after_secs": -1.0, "reset_at_ms": -5}), 100),
+        (None, None)
+    );
+    assert_eq!(refusal_timing(&json!({}), 100), (None, None));
+}
+
+/// What the relay keeps of a run's account answers, and when it builds a run's error from
+/// one: a refusal or an unreachable router only when the request was withheld; a usage
+/// limit always. A later account chosen, a `served` report for the session (even one that
+/// matches no admission), a stored answer or the run's release each clears it.
+#[tokio::test]
+async fn account_events_build_a_run_error_only_when_they_explain_its_end() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    let ask = |withheld: bool| {
+        let relay = relay.clone();
+        async move {
+            let selection = relay
+                .select("s", "r", "anthropic", "opus", None, None, None, || 100)
+                .await;
+            relay.note_selection("s", "r", &selection, withheld);
+            selection.admission
+        }
+    };
+    *fake.answer.lock().unwrap() = Err(
+        json!({"code": "account_pool_exhausted", "detail": {"reset_at_ms": 9_000, "retry_after_s": 30}}),
+    );
+    ask(false).await;
+    assert_eq!(
+        relay.account_wait("s", "r"),
+        None,
+        "a refusal the request went out despite"
+    );
+    ask(true).await;
+    assert_eq!(
+        relay.account_wait("s", "r"),
+        Some(AccountEvent::Refused {
+            code: "account_pool_exhausted".into(),
+            retry_after_secs: Some(30.0),
+            resets_at_ms: Some(9_000),
+            withheld: true,
+        })
+    );
+    // A hold names when to ask again, here 5 s after the answer that came at 100; routing's
+    // code for it maps like any refusal.
+    *fake.answer.lock().unwrap() =
+        Err(json!({"code": "account_hold", "detail": {"until_ms": 5_100}}));
+    ask(true).await;
+    assert_eq!(
+        relay.account_wait("s", "r"),
+        Some(AccountEvent::Refused {
+            code: "account_hold".into(),
+            retry_after_secs: Some(5.0),
+            resets_at_ms: None,
+            withheld: true,
+        })
+    );
+    // An account chosen later clears it.
+    *fake.answer.lock().unwrap() =
+        Ok(json!({"account": {"account_id": "a", "credential_id": "c"}}));
+    assert!(matches!(ask(true).await, Admission::Chosen(_)));
+    assert_eq!(relay.account_wait("s", "r"), None);
+    // Unreachable, withheld or not.
+    fake.unreachable.store(true, Relaxed);
+    ask(false).await;
+    assert_eq!(relay.account_wait("s", "r"), None);
+    ask(true).await;
+    assert_eq!(
+        relay.account_wait("s", "r"),
+        Some(AccountEvent::Unreachable { withheld: true })
+    );
+    fake.unreachable.store(false, Relaxed);
+    // A sign-in routing asks for is no account wait: it clears what came before.
+    *fake.answer.lock().unwrap() = Err(json!({"code": "auth_required"}));
+    ask(true).await;
+    assert_eq!(relay.account_wait("s", "r"), None);
+    // A `served` report clears the session's runs even when it matches no admission, as
+    // when a plugin sent on an account of its own.
+    *fake.answer.lock().unwrap() = Err(json!({"code": "account_selection_unavailable"}));
+    ask(true).await;
+    assert!(relay.account_wait("s", "r").is_some());
+    relay.report("s", 1, &json!({"account_id": "own", "outcome": "served"}));
+    assert_eq!(relay.account_wait("s", "r"), None);
+    // A stored answer clears it.
+    ask(true).await;
+    relay.answered("s", "r");
+    assert_eq!(relay.account_wait("s", "r"), None);
+    // No router, or no run, leaves the newest event as it was.
+    ask(true).await;
+    *fake.module.lock().unwrap() = None;
+    assert_eq!(ask(true).await, Admission::NoRouter);
+    assert!(relay.account_wait("s", "r").is_some());
+    // The run's release drops it.
+    relay.run_finished("s", "r");
+    assert_eq!(relay.account_wait("s", "r"), None);
+}
+
+/// A usage limit builds the run's error whether or not a refusal withheld anything: a
+/// plugin's `exhausted` report for the run's held admission, with or without a reset time
+/// and the status it names, or the gateway's own 429. A limit report the relay drops
+/// leaves nothing.
+#[tokio::test]
+async fn a_usage_limit_builds_the_run_error_with_the_time_it_carried() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    relay
+        .select("s", "r", "openai", "gpt", None, None, None, || 100)
+        .await;
+    relay.report(
+        "s",
+        1,
+        &json!({"account_id": "a", "credential_id": "c", "outcome": "exhausted", "window": "8h"}),
+    );
+    assert_eq!(relay.account_wait("s", "r"), None, "a dropped report");
+    relay.report(
+        "s",
+        2,
+        &json!({"account_id": "a", "credential_id": "c", "outcome": "exhausted", "window": "5h",
+            "resets_at": 9_000, "status": 429}),
+    );
+    assert_eq!(
+        relay.account_wait("s", "r"),
+        Some(AccountEvent::Limit {
+            resets_at_ms: Some(9_000),
+            status: Some(429),
+        })
+    );
+    relay.report(
+        "s",
+        3,
+        &json!({"account_id": "a", "credential_id": "c", "outcome": "exhausted", "window": "7d"}),
+    );
+    assert_eq!(
+        relay.account_wait("s", "r"),
+        Some(AccountEvent::Limit {
+            resets_at_ms: None,
+            status: None,
+        })
+    );
+    relay.answered("s", "r");
+    relay.rate_limited(
+        "s",
+        4,
+        &RateLimited {
+            account: Choice {
+                account_id: "a".into(),
+                credential_id: "c".into(),
+            },
+            limit_window: None,
+            resets_at: Some((7_000, ResetSource::Header)),
+            headers: BTreeMap::new(),
+        },
+    );
+    assert_eq!(
+        relay.account_wait("s", "r"),
+        Some(AccountEvent::Limit {
+            resets_at_ms: Some(7_000),
+            status: Some(429),
+        })
+    );
 }

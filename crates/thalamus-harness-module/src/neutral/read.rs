@@ -12,6 +12,43 @@ use cortexkit_role_compaction::view::AppliedView;
 
 use super::counts::{carries_counts, Counting};
 
+/// The most entries one page read `after` an ordinal holds, whatever the read asks for.
+/// Setup states it to the provider with [`PAGE_MAX_BYTES`] ([`page_limits`]).
+pub const PAGE_MAX_ENTRIES: u64 = 512;
+
+/// The most bytes of entries one page read `after` an ordinal holds, whatever the read
+/// asks for; a single larger entry still goes alone. It leaves room for the rest of the
+/// reply inside one daemon frame.
+pub const PAGE_MAX_BYTES: u64 = 1 << 20;
+
+/// The page ceilings every Setup states (`limits.page`, contract W5.1). The runner owns
+/// them: they bound what one read costs it, however long the session's history is.
+pub fn page_limits() -> cortexkit_role_compaction::setup::Limits {
+    use cortexkit_role_compaction::setup::{Limits, PageLimits};
+    Limits::new().with_page(
+        PageLimits::new()
+            .with_max_entries(PAGE_MAX_ENTRIES)
+            .with_max_bytes(PAGE_MAX_BYTES),
+    )
+}
+
+/// `request` with the page ceilings applied (contract W5.4, "Page ceiling"): a read
+/// `after` an ordinal gets at most [`PAGE_MAX_ENTRIES`] entries and [`PAGE_MAX_BYTES`]
+/// bytes, and a smaller count or size it asks for itself stays. The provider continues
+/// from the page's `next_after`. A read of named messages or tags is returned unchanged:
+/// its caller chose what it holds.
+pub fn within_page_limits(mut request: ReadRequest) -> ReadRequest {
+    if let Select::After { limit, .. } = &mut request.select {
+        *limit = Some(limit.map_or(PAGE_MAX_ENTRIES, |asked| asked.min(PAGE_MAX_ENTRIES)));
+        request.max_bytes = Some(
+            request
+                .max_bytes
+                .map_or(PAGE_MAX_BYTES, |asked| asked.min(PAGE_MAX_BYTES)),
+        );
+    }
+    request
+}
+
 /// Answer `request` from `entries`, the session's entries on the active path in
 /// transcript order, numbered. `applied_view` is the view the runner renders with now.
 /// With `counting`, the page's entries get their token counts, and a page carrying any
@@ -23,6 +60,9 @@ use super::counts::{carries_counts, Counting};
 /// stays within it, and `next_after` says where to continue. The page always holds at
 /// least one entry when one matches, however large. A read of named messages or tags
 /// returns every match, since the caller chose them.
+///
+/// This function applies only the bounds `request` carries. The callers that answer a
+/// provider pass the request through [`within_page_limits`] first.
 pub fn read(
     entries: &[Entry],
     applied_view: Option<AppliedView>,

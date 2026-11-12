@@ -1,0 +1,248 @@
+//! `session.plan_view`: the session's applied plan as the plan built it (its system
+//! text and the tools it offers the model), the newer plan waiting to apply, and the
+//! newest model request handed over under the plan in force.
+//!
+//! It is a read of what the runner already holds: it writes nothing and asks no host
+//! or provider. A member the runner can't state truthfully is left out where the
+//! contract allows it (per-provider ranges of the system text, which only the joined
+//! text of is kept; the time a plan applied, which nothing records), and the read is
+//! refused where it doesn't (a tool's provider the runner can't state for the plan in
+//! force).
+use super::*;
+use cortexkit_role_llm_runner::plan_view::{
+    NewestStep, Pending, PlanView, PlanViewRequest, System, Tool, ToolTokens,
+};
+
+impl Runner {
+    pub(super) async fn plan_view(
+        &self,
+        binding: &Binding,
+        params: &Value,
+    ) -> Result<String, Refusal> {
+        serde_json::from_value::<PlanViewRequest>(params.clone())
+            .map_err(|_| Refusal::invalid(first_member(params)))?;
+        let session_ref = binding.session_ref()?;
+        // A session the runner has no record of has no applied plan either: the read
+        // answers that rather than an empty plan, as reads of an unknown session serve
+        // nothing of it.
+        let session = self.readable_snapshot(&session_ref)?.ok_or_else(no_plan)?;
+        within_frame(&plan_view_of(&session, self.handed_request(&session_ref))?)
+    }
+}
+
+/// `view` encoded as the reply, when the whole of it fits the daemon's frame: measured
+/// as the frame carries it, inside the reply envelope, with the frame's header. The
+/// reply never truncates the plan: one that wouldn't fit is refused whole.
+pub(super) fn within_frame(view: &PlanView) -> Result<String, Refusal> {
+    let encoded = serde_json::to_string(view).expect("a plan view is JSON");
+    let framed = crate::wire::runner_reply_body(&encoded)
+        .expect("an encoded plan view is JSON")
+        .len() as u64
+        + super::read::FRAME_HEADER;
+    if framed > super::read::FRAME_LIMIT {
+        return Err(Refusal::new(
+            errors::TOO_LARGE,
+            "the session's plan view is larger than one reply can carry",
+            None,
+        ));
+    }
+    Ok(encoded)
+}
+
+/// The name of the first member of a request that takes none, for its refusal.
+fn first_member(params: &Value) -> String {
+    params
+        .as_object()
+        .and_then(|members| members.keys().next().cloned())
+        .unwrap_or_else(|| "params".to_owned())
+}
+
+fn no_plan() -> Refusal {
+    Refusal::new(errors::NO_PLAN, "the session has no applied plan", None)
+}
+
+/// The cause a reader finds on the refusal for a view the runner can't vouch for yet
+/// (llm-runner §4.9): the read is served from the session's next `plan_applied` event on,
+/// so a reader reads again then or when its window next opens, never on a timer.
+pub(crate) const AWAITING_PLAN_APPLIED: &str = "awaiting_plan_applied";
+
+/// The refusal for a session whose tool providers the runner can't state for the plan in
+/// force ([`tool_providers`]). The read is served once a plan change is applied, which
+/// records them for the plan in force. That can be hours away, so the refusal names its
+/// cause: an app shows "not ready for this agent yet", not a runner that can't be
+/// reached. The code stays `transient`, which is all a caller's retry rule reads.
+fn providers_unrecorded() -> Refusal {
+    Refusal::new(
+        errors::TRANSIENT,
+        "this session's tool providers were recorded for an earlier plan; the read is served after its next plan change",
+        Some(serde_json::json!({ "cause": AWAITING_PLAN_APPLIED })),
+    )
+}
+
+/// `session`'s plan view. `handed` is the newest model request this process handed over
+/// for it.
+pub(super) fn plan_view_of(
+    session: &SessionRecord,
+    handed: Option<super::compaction::Handed>,
+) -> Result<PlanView, Refusal> {
+    if session.plan_identity.is_none() {
+        return Err(no_plan());
+    }
+    let generation = session.baseline.applied_generation;
+    // The joined system text as the plan's providers built it. Which bytes came from
+    // which provider isn't kept, so the view names no items.
+    let system = System::new(
+        session
+            .launch
+            .bootstrap
+            .system
+            .as_deref()
+            .unwrap_or_default(),
+    );
+    let mut view = PlanView::new(generation, system, plan_tools(session, generation)?);
+    if let Some(handed) = handed.filter(|handed| handed.generation == generation) {
+        view = view.with_newest_step(NewestStep::new(handed.at_ms));
+    }
+    if let Some(pending) = session
+        .change
+        .pending
+        .as_ref()
+        .filter(|pending| pending.generation > generation)
+    {
+        view = view.with_pending(pending_member(
+            pending.generation,
+            &told(&session.change.notes, pending.generation),
+        ));
+    }
+    view.check().map_err(|member| {
+        tracing::warn!(target: "runner", member, "a plan view failed its own check");
+        Refusal::transient("the session's plan view can't be served right now")
+    })?;
+    Ok(view)
+}
+
+/// The plan's tools in the order the plan offers them, with the names it offers them
+/// under: what a login plugin or gateway renames afterwards is not the plan's. Each
+/// tool's token count is the runner's own estimate for tool definitions in its request
+/// sizes, four bytes of their JSON a token, so it is never exact.
+fn plan_tools(session: &SessionRecord, generation: u64) -> Result<Vec<Tool>, Refusal> {
+    if session.launch.no_tools {
+        return Ok(Vec::new());
+    }
+    let Some(definitions) = session
+        .frozen
+        .get(super::session_change::HOST_TOOLS)
+        .and_then(Value::as_array)
+        .filter(|definitions| !definitions.is_empty())
+    else {
+        return Ok(Vec::new());
+    };
+    let providers = tool_providers(session, generation).ok_or_else(providers_unrecorded)?;
+    definitions
+        .iter()
+        .map(|definition| {
+            let name = definition["name"]
+                .as_str()
+                .ok_or_else(providers_unrecorded)?;
+            let provider = providers
+                .get(name)
+                .cloned()
+                .ok_or_else(providers_unrecorded)?;
+            let bytes = serde_json::to_string(definition)
+                .expect("a tool definition is JSON")
+                .len();
+            Ok(Tool::new(
+                name,
+                definition["description"].as_str().unwrap_or_default(),
+                definition["input_schema"].clone(),
+                provider,
+            )
+            .with_tokens(ToolTokens::estimate(
+                u64::try_from(bytes / 4).unwrap_or(u64::MAX),
+            )))
+        })
+        .collect()
+}
+
+/// Each offered tool's provider under the plan at `generation`, the one in force, or
+/// `None` when the session holds nothing that states it for that plan. The view states a
+/// provider as fact, so each source counts only where it is provably that plan's:
+///
+/// - The session's registrations, when they are stamped with this generation. A plan
+///   change applied by this build stamps them; so does admission.
+/// - Otherwise the plan's own composition, which lists every provider's tools and is
+///   kept with the session's compaction item. It is the plan in force's when its digest
+///   is the one that plan was applied with, which the session's baseline records. This
+///   is what serves a session stored by a build that did not stamp registrations: its
+///   registrations may date from admission and miss tools a later change added, while
+///   its composition was replaced at every change.
+///
+/// A session with neither (no compaction item, and registrations from another plan)
+/// has no provable answer until its next plan change.
+fn tool_providers(
+    session: &SessionRecord,
+    generation: u64,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    let mut providers = std::collections::BTreeMap::new();
+    if session.registrations_generation == Some(generation) {
+        for registration in &session.registrations {
+            for name in &registration.names {
+                // The first registration that lists a name runs it.
+                providers
+                    .entry(name.clone())
+                    .or_insert_with(|| registration.module_id.clone());
+            }
+        }
+        return Some(providers);
+    }
+    let composition = &session.compaction.as_ref()?.composition;
+    let digest = cortexkit_role_tool_provider::catalog::composition_digest(&Value::Object(
+        composition.clone(),
+    ))
+    .ok()?;
+    if session.baseline.composition_digest.as_deref() != Some(digest.as_str()) {
+        return None;
+    }
+    // A name two providers list has no single provider to state: it is left out, so a
+    // view that offers it is refused, and one that doesn't is unaffected.
+    let mut shared = Vec::new();
+    for (provider, tools) in super::plan::composed(composition).ok()? {
+        for (name, _) in tools {
+            if providers.insert(name.clone(), provider.clone()).is_some() {
+                shared.push(name);
+            }
+        }
+    }
+    for name in shared {
+        providers.remove(&name);
+    }
+    Some(providers)
+}
+
+/// What the model was told of the pending change at `generation`: the texts of the plan
+/// note the session's requests list for it, in the order the model is given them, each
+/// reaching the model as a message or block of its own. Empty when no request lists a
+/// note for that change.
+fn told(notes: &[super::plan_notes::PlanNote], generation: u64) -> Vec<String> {
+    notes
+        .iter()
+        .find(|note| note.generation == generation && note.lost_at_ms.is_none())
+        .map(|note| note.texts.clone())
+        .unwrap_or_default()
+}
+
+/// The reply's `pending` for the change at `generation`, with `texts` the model was told
+/// of it, each exactly as the model got it and in that order. None means the model wasn't
+/// told. An empty text tells the model nothing, so it isn't listed.
+fn pending_member(generation: u64, texts: &[String]) -> Pending {
+    let pending = Pending::new(generation);
+    let told: Vec<String> = texts
+        .iter()
+        .filter(|text| !text.is_empty())
+        .cloned()
+        .collect();
+    if told.is_empty() {
+        return pending;
+    }
+    pending.clone().with_notes(told).unwrap_or(pending)
+}

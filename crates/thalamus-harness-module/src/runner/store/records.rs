@@ -324,6 +324,18 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Routing hears how run `id` ended from `error`, the error its host reported, though
+    /// the run's record now carries the error the runner built from the run's account
+    /// event in its place. What routing is told at a run's end (a backoff after a
+    /// transient failure or an unreported rate limit, a refused API key) was always read
+    /// from the host's error, and building the caller's error from routing's own answer
+    /// must not change that. Call after the run's terminal record is written.
+    pub(crate) fn end_for_routing(&self, id: &str, error: Value) {
+        if let Some(end) = self.finished_runs.borrow_mut().get_mut(id) {
+            end.error = Some(error);
+        }
+    }
+
     pub(crate) fn put_run_state(
         &self,
         id: &str,
@@ -655,6 +667,7 @@ impl Tx<'_> {
             released,
             kept,
             changed,
+            retexted: 0,
         })
     }
 
@@ -752,6 +765,11 @@ impl Tx<'_> {
     pub(crate) fn clear_restore_recovery(&self) -> rusqlite::Result<()> {
         self.tx.execute("UPDATE harness_runner_session SET record=json_remove(record,'$.restore_recovery') WHERE session_ref=?1", [self.session_ref])?;
         Ok(())
+    }
+    /// The session's compaction provider must be sent Setup again before anything else
+    /// ([`crate::neutral::store::forget_setup`]).
+    pub(crate) fn forget_compaction_setup(&self) -> rusqlite::Result<()> {
+        crate::neutral::store::forget_setup(self.tx, self.session_ref)
     }
     pub(crate) fn set_parking_flags(
         &self,

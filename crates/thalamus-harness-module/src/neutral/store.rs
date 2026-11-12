@@ -94,6 +94,20 @@ CREATE TABLE runner_reply_view (
     PRIMARY KEY(session_ref, mid)
 ) WITHOUT ROWID;",
 }];
+/// The highest statement stamp each session has reserved (`statement_seq` in Setup and
+/// conditions, compaction contract W3.5). A table of its own, never a member of a JSON
+/// row: a build that doesn't know the stamp rewrites the progress row with only the
+/// members it knows, and a stamp kept there would start again from zero after a rollback
+/// and a roll-forward, below stamps the provider already holds.
+pub(crate) const STATEMENT_SEQ_NAMESPACE: &str = "runner_statement_seq";
+pub(crate) const STATEMENT_SEQ_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: "
+CREATE TABLE runner_statement_seq (
+    session_ref TEXT PRIMARY KEY NOT NULL,
+    reserved_through INTEGER NOT NULL
+);",
+}];
 pub(crate) const FLOOR_NAMESPACE: &str = "runner_history_floor";
 pub(crate) const FLOOR_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
@@ -299,6 +313,12 @@ impl CompactionStore {
             .store_ahead()
         {
             return Err("runner_compaction_progress_schema_ahead".into());
+        }
+        if store
+            .migrate(STATEMENT_SEQ_NAMESPACE, STATEMENT_SEQ_MIGRATIONS)?
+            .store_ahead()
+        {
+            return Err("runner_statement_seq_schema_ahead".into());
         }
         Ok(Self {
             store,
@@ -543,6 +563,7 @@ impl CompactionStore {
                     "runner_compaction_progress",
                     "runner_part_number",
                     "runner_reply_view",
+                    "runner_statement_seq",
                 ] {
                     tx.execute(
                         &format!("DELETE FROM {table} WHERE session_ref=?1"),
@@ -722,6 +743,41 @@ impl CompactionStore {
         })?)
     }
 
+    /// The highest statement stamp the session has reserved, 0 when none: every stamp
+    /// it ever sent is at most this.
+    pub fn statement_seq_reserved(&self, session_ref: &str) -> Result<u64, crate::Error> {
+        let reserved = self.store.with_read(|conn| {
+            conn.query_row(
+                "SELECT reserved_through FROM runner_statement_seq WHERE session_ref=?1",
+                params![session_ref],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+        })?;
+        Ok(reserved.map_or(0, |reserved| reserved.max(0) as u64))
+    }
+
+    /// Record that the session may use statement stamps up to `through`. The stored value
+    /// only rises, so a slower writer can never lower it.
+    pub fn reserve_statement_seq(
+        &self,
+        session_ref: &str,
+        through: u64,
+    ) -> Result<(), crate::Error> {
+        let through = i64::try_from(through).map_err(|_| "statement_seq_too_large")?;
+        // Refused, like [`Self::write`], for a process that another has since replaced as
+        // this store's writer: its reservation must not land beside the new writer's.
+        self.store.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO runner_statement_seq(session_ref,reserved_through) VALUES(?1,?2) \
+                 ON CONFLICT(session_ref) DO UPDATE SET reserved_through=MAX(reserved_through,excluded.reserved_through)",
+                params![session_ref, through],
+            )
+            .map(drop)
+        })?;
+        Ok(())
+    }
+
     /// The highest history version the session ever served, 0 when none.
     pub fn history_floor(&self, session_ref: &str) -> Result<u64, crate::Error> {
         let floor = self.store.with_read(|conn| {
@@ -753,6 +809,34 @@ impl CompactionStore {
 
 #[cfg(test)]
 mod tests;
+
+/// Record in `tx` that the provider no longer manages the session, so the session's next
+/// statement to it is a Setup. Only Setup's `ready` changes: the views, the outbox and the
+/// rest of the Setup status stay. Both places the answer is read from are cleared: the
+/// progress row, and the views' row whose older Setup column is read while a session has
+/// no progress row yet ([`CompactionStore::load`]). A store without these tables has no
+/// Setup to forget.
+pub(crate) fn forget_setup(
+    tx: &rusqlite::Transaction<'_>,
+    session_ref: &str,
+) -> rusqlite::Result<()> {
+    for table in ["runner_compaction_progress", "runner_compaction_session"] {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table],
+            |row| row.get(0),
+        )?;
+        if exists {
+            tx.execute(
+                &format!(
+                    "UPDATE {table} SET setup=json_set(setup,'$.ready',json('false')) WHERE session_ref=?1"
+                ),
+                [session_ref],
+            )?;
+        }
+    }
+    Ok(())
+}
 
 /// Record in `tx` that each `(number, mid, part)` of `numbers` was shown at `at_ms`, as
 /// [`CompactionStore::record_numbers`] says.
@@ -802,6 +886,7 @@ mod superseded_writer {
             "runner_part_number",
             "runner_reply_view",
             "runner_history_floor",
+            "runner_statement_seq",
         ] {
             let mut query = conn
                 .prepare(&format!("SELECT * FROM {table} ORDER BY 1, 2"))
@@ -843,6 +928,7 @@ mod superseded_writer {
             .put_reply_views("s1", &[("m1".into(), AppliedView::new(1, "c"))])
             .unwrap();
         compaction.raise_history_floor("s1", 3).unwrap();
+        compaction.reserve_statement_seq("s1", 1_000).unwrap();
 
         let newer = rusqlite::Connection::open(&path).unwrap();
         newer
@@ -865,7 +951,7 @@ mod superseded_writer {
         changed.setup.ready = true;
         let mut saved = compaction.load_to_change("s1").unwrap();
         saved.stored.setup.ready = true;
-        let writes: [(&str, Result<(), crate::Error>); 6] = [
+        let writes: [(&str, Result<(), crate::Error>); 7] = [
             ("put", compaction.put("s1", &changed)),
             ("save", compaction.save("s1", &mut saved)),
             (
@@ -879,6 +965,10 @@ mod superseded_writer {
             (
                 "raise_history_floor",
                 compaction.raise_history_floor("s1", 7),
+            ),
+            (
+                "reserve_statement_seq",
+                compaction.reserve_statement_seq("s1", 2_000),
             ),
             ("erase", compaction.erase("s1")),
         ];

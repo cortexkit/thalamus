@@ -1,8 +1,8 @@
 //! The Setup a runner sends its compaction provider when it starts serving a session
 //! (contract S1-S3): no content, only the session's model and limits, the rules its
 //! route imposes, the ride causes it can detect (the events that make a step ask the
-//! provider for a view before its request: see `rides`), the view it applies and the
-//! newest entry.
+//! provider for a view before its request: see `rides`), the page ceilings its reads
+//! get, the view it applies and the newest entry.
 //!
 //! Rule ids such as W5.4 or RD2 name rules of the compaction contract; the `neutral`
 //! module's doc says where they are defined.
@@ -66,6 +66,10 @@ pub fn request(
     if let Some(floor) = &session.signed_floor {
         request = request.with_signed_floor(floor.clone(), true);
     }
+    // The page ceilings a read `after` an ordinal gets, stated so the provider knows a
+    // page may end early and continues from `next_after`. No cap on named reads and no
+    // window budget is stated: this runner applies neither.
+    request = request.with_limits(super::read::page_limits());
     // Opt in to anchored views (`view_anchor`): a provider then puts `built_through`
     // and `new_signed` in its views and their checksums only for a runner that says it
     // can verify them. This runner can: a view's checksum is checked with both members

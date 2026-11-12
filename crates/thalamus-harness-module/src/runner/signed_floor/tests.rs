@@ -100,7 +100,7 @@ fn thinking(id: &str) -> Part {
     Part::new(
         id,
         PartBody::Reasoning {
-            text: Some(format!("thought {id}")),
+            text: Some(format!("thought {id}").into()),
             text_bytes: None,
         },
     )
@@ -111,7 +111,7 @@ fn text(id: &str) -> Part {
     Part::new(
         id,
         PartBody::Text {
-            text: format!("text {id}"),
+            text: format!("text {id}").into(),
         },
     )
 }

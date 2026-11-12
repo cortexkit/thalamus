@@ -9,6 +9,7 @@
 use super::Refusal;
 use crate::compaction::client::Client;
 use crate::neutral::provider::Route;
+use cortexkit_role_llm_runner::errors;
 use cortexkit_role_step_transform_provider::{
     answer::{apply_ops, check_answer, HookAnswer},
     hook::{HookCall, Subject},
@@ -108,11 +109,16 @@ pub(crate) async fn admit(
     Ok(())
 }
 
+/// A provider that can't be reached, doesn't answer `transform.declare` in time, or
+/// answers something that isn't a declaration: the step item, a required plan item, could
+/// not be fetched. Refused `fetch_unavailable`, the code for any plan item whose provider
+/// didn't answer at admission (a tool provider's catalog, say), which a caller retries: a
+/// provider that is restarting answers a moment later.
 fn unavailable(provider: &str) -> Refusal {
     Refusal::new(
-        "provider_unavailable",
+        errors::FETCH_UNAVAILABLE,
         "a step-transform provider did not answer its declaration",
-        Some(json!({"provider": provider})),
+        Some(json!({"provider": provider, "reason": "timeout"})),
     )
 }
 
@@ -399,6 +405,22 @@ mod tests {
         assert_eq!(seen[0]["params"]["preset"], "head");
         assert_eq!(seen[0]["params"]["delivery"], "queue");
         assert_eq!(seen[0]["params"]["at_ms"], 1_700_000_000_000u64);
+    }
+
+    /// A send that would freeze a plan while a step-transform provider is away is
+    /// refused with a code its caller retries, as for any other plan item that missed
+    /// admission.
+    #[tokio::test]
+    async fn a_provider_that_is_away_at_admission_refuses_retryably() {
+        let refusal = admit(&[item("pass")], |_| None, &Map::new(), None)
+            .await
+            .unwrap_err();
+        assert!(errors::is_retryable(&refusal.code), "{refusal:?}");
+        assert_eq!(refusal.code, errors::FETCH_UNAVAILABLE);
+        assert_eq!(
+            refusal.detail,
+            Some(json!({"provider": "magic-context", "reason": "timeout"}))
+        );
     }
 
     #[tokio::test]

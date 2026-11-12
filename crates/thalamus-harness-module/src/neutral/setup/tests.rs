@@ -58,6 +58,11 @@ fn setup_carries_limits_rules_detected_causes_view_and_newest_entry() {
         (setup.context_window, setup.output_reserve),
         (1_000_000, 32_000)
     );
+    // The page ceilings the runner's reads apply, and no bound it doesn't apply.
+    assert_eq!(
+        serde_json::to_value(&setup).unwrap()["limits"],
+        serde_json::json!({"page": {"max_entries": 512, "max_bytes": 1_048_576}})
+    );
     assert_eq!(setup.rules.signed_parts, SignedParts::Bound);
     assert_eq!(setup.detects, DETECTS);
     assert_eq!(

@@ -217,14 +217,24 @@ Magic Context is the compaction provider a plan names in its `compaction_item`. 
 each such session the runner:
 
 - sends **Setup** when it starts serving the session, including when a plan change
-  gives a session already under way its provider: the model and its limits, the
-  route's rules, the newest entry and the applied view, with no content. A Pi or Claude
+  gives a session already under way its provider, and again at the session's first step
+  after every module start: the model and its limits, the route's rules, the newest
+  entry, the applied view and the most one page of a read holds (512 entries, 1 MiB),
+  with no content. A Pi or Claude
   Code session's Setup also names `child_harness: "opencode2"`: Pi's host can't create
   sessions, and a Claude Code session always runs as a full Claude Code launch with
   the plan's tools, never as the one-off, tool-free request a summarizer needs, so the
   provider's child sessions (its summarizers) run on OpenCode 2, which the module hosts
   beside them;
-- sends a **notice** after each durable change to the transcript, one at a time;
+- sends a **notice** after each durable change to the transcript, one at a time, with
+  the entries written or changed since the last one. The first notice after a Setup
+  carries only what is newer than the entry Setup named or changed since: the provider
+  reads the rest itself, a page at a time;
+- marks every Setup, notice and ride, for a provider that declares it, with a statement
+  **epoch** and **stamp**. Each Setup mints a new epoch, kept in memory only, and the
+  statements after it carry that epoch with a stamp that only rises. The provider drops
+  a statement from an earlier epoch, such as one built before a restart or a store
+  restore, and among the rest takes the runner's state from the highest stamp;
 - asks the provider for a new view before a model request that would rewrite the
   prompt cache anyway or would not fit the model's window (a **ride**), and waits up to
   a deadline for it;

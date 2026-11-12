@@ -319,6 +319,10 @@ pub fn chain_versions() -> Vec<(&'static str, u32)> {
             last(crate::neutral::store::PROGRESS_MIGRATIONS),
         ),
         (
+            crate::neutral::store::STATEMENT_SEQ_NAMESPACE,
+            last(crate::neutral::store::STATEMENT_SEQ_MIGRATIONS),
+        ),
+        (
             crate::session_events::store::NAMESPACE,
             last(crate::session_events::store::MIGRATIONS),
         ),
@@ -493,6 +497,7 @@ mod tests {
                     ("runner_session_parts", 1_u32),
                     ("runner_session_usage", 1_u32),
                     ("runner_signed_floor", 1_u32),
+                    ("runner_statement_seq", 1_u32),
                     ("runner_stop_all", 1_u32),
                     ("runner_tool_calls", 1_u32),
                     ("runner_uploads", 1_u32),

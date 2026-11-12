@@ -36,6 +36,36 @@ test("a malformed answer or a failed call leaves the plugin's own choice", async
   assert.equal(accessor()(""), null);
 });
 
+test("a plugin that asks for refusals is told of one, and no other plugin is", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  let answer: unknown = { choice: null, refused: { code: "account_limit_exhausted", routing_code: "account_pool_exhausted", retry_after_secs: 120, resets_at_ms: 4_102_444_800_000, extra: "dropped" } };
+  installRouting(fake<ModuleCall>(async (_path: string, body: Record<string, unknown>) => { bodies.push(body); return answer; }));
+  const handle = handleFor("ses_a");
+  const request = { provider: "anthropic", modelId: "m" };
+  assert.deepEqual(await handle.accountFor({ ...request, refusals: true }), {
+    refused: { code: "account_limit_exhausted", routing_code: "account_pool_exhausted", retry_after_secs: 120, resets_at_ms: 4_102_444_800_000 },
+  });
+  assert.equal(bodies[0]!.refusals, true, "the module is told the plugin asked");
+  // The same answer to a plugin that didn't ask reads as no account, and the question
+  // carries no flag.
+  assert.equal(await handle.accountFor(request), null);
+  assert.equal("refusals" in bodies[1]!, false);
+  // Only exactly `true` asks.
+  assert.equal(await handle.accountFor({ ...request, refusals: 1 as unknown as boolean }), null);
+  assert.equal("refusals" in bodies[2]!, false);
+  // A code outside the contract's three, or times that aren't numbers, tell the plugin
+  // nothing it could act on.
+  answer = { choice: null, refused: { code: "account_pool_exhausted" } };
+  assert.equal(await handle.accountFor({ ...request, refusals: true }), null);
+  answer = { choice: null, refused: { code: "account_selection_final", retry_after_secs: "soon", resets_at_ms: -1 } };
+  assert.deepEqual(await handle.accountFor({ ...request, refusals: true }), { refused: { code: "account_selection_final" } });
+  // An account wins over a refusal beside it, and routing that wasn't reached is null.
+  answer = { choice: { account_id: "acct_1" }, refused: { code: "account_selection_final" } };
+  assert.deepEqual(await handle.accountFor({ ...request, refusals: true }), { account_id: "acct_1" });
+  answer = { choice: null };
+  assert.equal(await handle.accountFor({ ...request, refusals: true }), null);
+});
+
 test("reports are numbered per session in the order they were made", async () => {
   const bodies: Record<string, unknown>[] = [];
   installRouting(fake<ModuleCall>(async (_path: string, body: Record<string, unknown>) => { bodies.push(body); return {}; }));

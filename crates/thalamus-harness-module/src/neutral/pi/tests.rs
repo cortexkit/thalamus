@@ -101,7 +101,7 @@ fn a_tool_call_carries_its_result_from_the_later_row_and_waits_while_there_is_no
     assert_eq!(tool.1.status, ToolStatus::Completed);
     assert_eq!(tool.1.output.as_deref(), Some("a\nb"));
     assert_eq!(tool.1.input, json!({"command": "ls"}));
-    assert_eq!(tool.1.attachments.len(), 1);
+    assert_eq!(tool.1.attachments().len(), 1);
     let PartBody::Tool(waiting) = &entries[5].parts[0].body else {
         unreachable!()
     };
@@ -237,7 +237,7 @@ fn assert_no_result(tool: &ToolPart) {
     assert_eq!(tool.status, ToolStatus::Error, "{tool:?}");
     assert_eq!(tool.output.as_deref(), Some("No result provided"));
     assert_eq!(tool.output_bytes, Some("No result provided".len() as u64));
-    assert!(tool.attachments.is_empty());
+    assert!(tool.attachments().is_empty());
 }
 
 /// Pi answers a call with `No result provided`, as an error, once a user message follows

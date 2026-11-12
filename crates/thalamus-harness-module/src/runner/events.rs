@@ -423,6 +423,24 @@ impl Runner {
             .await
             .map_err(|_| super::recovery::Failure::transient("recovery_shutdown"))?;
         let mut launch = session.launch.clone();
+        // The launch record names the model the session started on, and a host that
+        // already holds the session puts it on the launch's model. A session selected to
+        // run under another model since would be moved back to its first one, and the
+        // next send would read that as a model picked in the host itself and make it
+        // the selection. So a relaunch names the selection: the host stays where it is.
+        let selection = &session.head_selection;
+        if let Some(selected) = selection
+            .current
+            .as_ref()
+            .map(super::head_selection::Choice::run_model)
+            .or_else(|| selection.asked.clone())
+        {
+            launch.model = Some(crate::management::OpenModel {
+                provider: selected.provider,
+                id: selected.model,
+            });
+            launch.variant = selected.variant;
+        }
         frozen_selections(launch.selections.make_mut(), &session.registrations);
         launch.open_id = relaunch_open_id(
             session_ref,
@@ -2071,6 +2089,11 @@ impl Runner {
         // model (`Host::ended_unsent`: Claude Code runs a line it takes for one of its
         // commands that way), by how that turn ended.
         let mut unsent_runs = BTreeMap::new();
+        // The runs this pass ends with an error their host reported, rather than one the
+        // runner made itself (a refused step, a failed relaunch): only such an error can
+        // be the host's account of a request that failed for want of an account, which is
+        // rebuilt from routing's answer below.
+        let mut host_failed = BTreeSet::new();
         if state == host::HostState::Idle {
             for run in runs
                 .iter()
@@ -2135,6 +2158,7 @@ impl Runner {
             let Some(error) = refused_runs.remove(&run.run_id) else {
                 continue;
             };
+            host_failed.insert(run.run_id.clone());
             run.state = "error".to_owned();
             run.error = Some(serde_json::to_value(error).expect("run error is JSON"));
             run.ended_at = Some(now);
@@ -2146,6 +2170,9 @@ impl Runner {
             let Some(ending) = unsent_runs.remove(&run.run_id) else {
                 continue;
             };
+            if matches!(ending, host::TurnEnding::Failed(_)) {
+                host_failed.insert(run.run_id.clone());
+            }
             let (terminal, error) = unsent_ending(ending);
             // A run its caller cancelled ends `cancelled`, as one whose turn started does.
             run.state = if run.cancel_requested {
@@ -2233,6 +2260,7 @@ impl Runner {
         {
             // No host offers `submit_result` (only OpenCode 1's plugin did, from the
             // launch's `submit` definition), so no run ends by a counted submission here.
+            let mut runner_made = false;
             let ended = if ceiling.is_some() {
                 Some(("context_ceiling".to_owned(), None))
             } else if state == host::HostState::Ended {
@@ -2352,6 +2380,7 @@ impl Runner {
                                 .is_some_and(|(run_id, _)| *run_id == run.run_id) =>
                         {
                             refusal_reported = true;
+                            runner_made = true;
                             Some((
                                 "error".to_owned(),
                                 refusal_error.as_ref().map(|(_, error)| error.clone()),
@@ -2406,6 +2435,7 @@ impl Runner {
                     }) =>
                 {
                     refusal_reported = true;
+                    runner_made = true;
                     Some((
                         "error".to_owned(),
                         refusal_error.as_ref().map(|(_, error)| error.clone()),
@@ -2431,6 +2461,7 @@ impl Runner {
                     if redelivers && !run.cancel_requested {
                         redeliver.push((run.run_id.clone(), run.send_id.clone()));
                     }
+                    runner_made = true;
                     Some((
                         "error".to_owned(),
                         Some(cortexkit_role_llm_runner::run::RunError::new(
@@ -2460,6 +2491,9 @@ impl Runner {
                     run.context_ceiling = ceiling.clone();
                 }
                 run.error = error.map(|e| serde_json::to_value(e).expect("run error is JSON"));
+                if run.state == "error" && run.error.is_some() && !runner_made {
+                    host_failed.insert(run.run_id.clone());
+                }
                 run.ended_at = Some(now);
                 changed_runs.insert(run.run_id.clone());
                 session.last_activity = now;
@@ -2469,6 +2503,42 @@ impl Runner {
                     event["detail"] = detail.clone();
                 }
                 events.push(event);
+            }
+        }
+        // A run that ended on its host's error after routing kept its request from being
+        // sent, or after its account reached its usage limit, with nothing of the run
+        // answered since: callers branch on the error's code, and the host's error only
+        // says that a request failed (a gateway's 400, a plugin's own text), which reads
+        // as a failed piece of work. The llm-runner contract has a runner that chooses an
+        // account per model request say instead what routing answered, so the caller
+        // holds the work for the account and continues it later, or knows that waiting
+        // won't help. Routing still hears the run's end read from the host's error
+        // (`Tx::end_for_routing`), so what it is told doesn't change.
+        let mut host_errors = BTreeMap::new();
+        let relay = self
+            .store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(relay) = relay.filter(|_| !host_failed.is_empty()) {
+            for run in runs
+                .iter_mut()
+                .filter(|run| run.state == "error" && host_failed.contains(&run.run_id))
+            {
+                let Some(event) = relay.account_wait(session_ref, &run.run_id) else {
+                    continue;
+                };
+                let Some(host_error) = run.error.take() else {
+                    continue;
+                };
+                let built = event.run_error();
+                run.error = Some(serde_json::to_value(&built).expect("run error is JSON"));
+                tracing::info!(target: "runner", session = session_ref, run = %run.run_id,
+                    provider_code = %built.provider_code, routing_code = ?built.routing_code,
+                    host_error = %host_error,
+                    "the run ended for want of an account; its error says so by routing's answer in place of the host's");
+                host_errors.insert(run.run_id.clone(), host_error);
             }
         }
         // An abort aimed at a run that is no longer starting or running (it ended some
@@ -2647,6 +2717,9 @@ impl Runner {
                 }
                 for run in runs.iter().filter(|r| changed_runs.contains(&r.run_id)) {
                     tx.put_run_state(&run.run_id, run)?;
+                    if let Some(error) = host_errors.get(&run.run_id) {
+                        tx.end_for_routing(&run.run_id, error.clone());
+                    }
                 }
                 // Consume only the refusal this pass read, atomically with the run's
                 // end. A newer refusal recorded during host I/O belongs to a later pass.
@@ -2912,6 +2985,7 @@ impl Runner {
             }
             self.release_held(&session_ref, &session).await;
             self.reseal_replies(&session_ref, &session).await;
+            self.reseal_found(&session_ref, &session).await;
             self.backfill_media(&session_ref, &session).await;
             if self.cut_work_pending(&session_ref).unwrap_or(false) {
                 drop(_guard.take());
@@ -2954,7 +3028,7 @@ impl Runner {
         // session with thousands of replies is moved a batch at a time, not in one burst.
         let batch = match self
             .store
-            .reseal_replies_later(session_ref, codec, after.clone(), RESEAL_BATCH)
+            .reseal_replies_later(session_ref, codec, after.clone(), RESEAL_BATCH, self.now())
             .await
         {
             Ok(batch) => batch,
@@ -3019,6 +3093,46 @@ impl Runner {
             return;
         }
         tracing::info!(target: "runner", session = session_ref, "every stored reply is on the digest of its cleaned form");
+    }
+
+    /// Move the replies reads found still served in their earlier text
+    /// ([`store::harness_content::EarlierSeals`]) to the current form's digest, and raise
+    /// the session's history version in the same write ([`store::Tx::reseal_replies`]):
+    /// from that write on they are served in their new text, under the new version.
+    ///
+    /// A change to how replies are cleaned changes the text of the few stored replies
+    /// the old and new rules clean differently. Which sessions hold one is known only by
+    /// reading their replies back, so no pass looks for them: a read that serves one
+    /// notes it, and this moves what was noted. A batch that fails, or in which a row
+    /// changed while the harness was read, drops its notes; the next read of such a
+    /// reply notes it again.
+    pub(crate) async fn reseal_found(&self, session_ref: &str, session: &SessionRecord) {
+        if !self.store.content.earlier.any(session_ref) {
+            return;
+        }
+        let mids = self.store.content.earlier.take(session_ref);
+        if !session.cleans_replies() {
+            return;
+        }
+        let Ok(codec) = store::entry_codec::for_session(session) else {
+            return;
+        };
+        let found = mids.len();
+        match self
+            .store
+            .reseal_named_later(session_ref, codec, mids, self.now())
+            .await
+        {
+            Ok(batch) => {
+                tracing::info!(target: "runner", session = session_ref, found,
+                    moved = batch.released, retexted = batch.retexted, kept = batch.kept,
+                    "replies read on the digest of an earlier served form are moved to the form served now");
+            }
+            Err(error) => {
+                tracing::warn!(target: "runner", session = session_ref, found, %error,
+                    "moving replies to the digest of the form served now failed; the next read of each finds it again");
+            }
+        }
     }
 
     /// One step of the media backfill for an OpenCode 2 session that may hold tool-result
@@ -3456,6 +3570,7 @@ pub(crate) fn carry_concurrent_writes(
         launch: _,
         frozen: _,
         registrations: _,
+        registrations_generation: _,
         host: _,
         content: _,
         host_model: _,
@@ -3523,6 +3638,7 @@ pub(crate) fn carry_concurrent_writes(
     carry!(launch);
     carry!(frozen);
     carry!(registrations);
+    carry!(registrations_generation);
     carry!(host);
     carry!(content);
     carry!(host_model);

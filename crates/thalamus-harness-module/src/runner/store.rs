@@ -370,6 +370,9 @@ pub(crate) struct Tx<'a> {
     /// Runs this transaction wrote in a terminal state, with how each ended: routing
     /// hears of them once the transaction commits.
     finished_runs: std::cell::RefCell<std::collections::BTreeMap<String, crate::routing::RunEnd>>,
+    /// Runs this transaction stored a finished, error-free model step for: once it
+    /// commits, routing's relay hears that each went on ([`crate::routing::Relay::answered`]).
+    answered_runs: std::cell::RefCell<std::collections::BTreeSet<String>>,
     high_water: Option<&'a thalamus_high_water::HighWater>,
     /// Where host message bodies are read back from; `None` only for the removals
     /// journal's replay, which reads no message.
@@ -429,6 +432,7 @@ impl<'a> Tx<'a> {
             events: Vec::new(),
             step_hints: None,
             finished_runs: Default::default(),
+            answered_runs: Default::default(),
             high_water: None,
             lifetime_changed: Default::default(),
             line_changed: Default::default(),
@@ -1095,6 +1099,7 @@ impl Store {
                     events: Vec::new(),
                     step_hints: None,
                     finished_runs: Default::default(),
+                    answered_runs: Default::default(),
                     high_water: None,
                     lifetime_changed: Default::default(),
                     line_changed: Default::default(),
@@ -1304,6 +1309,7 @@ impl Store {
                         claude_code_step_key: self.claude_code_step_key.load(Ordering::Relaxed),
                     }),
                     finished_runs: Default::default(),
+                    answered_runs: Default::default(),
                     high_water: self.high_water.as_deref(),
                     lifetime_changed: Default::default(),
                     line_changed: Default::default(),
@@ -1316,6 +1322,7 @@ impl Store {
                 line_changed.set(handle.line_changed.get());
                 let lifetime = handle.lifetime_changed.get();
                 let finished = handle.finished_runs.take();
+                let answered = handle.answered_runs.take();
                 let hints = handle.step_hints.as_ref().map(|hints| hints.pending.take());
                 let turns = match &hints {
                     Some(_) => handle.turn_notices()?,
@@ -1333,11 +1340,18 @@ impl Store {
                         next,
                     )
                 });
-                Ok((value, appended || lifetime, finished, hints, turns, native))
+                Ok((
+                    value,
+                    appended || lifetime,
+                    (answered, finished),
+                    hints,
+                    turns,
+                    native,
+                ))
             })
             .map_err(|error| typed_store_error(changed.into_inner(), error));
         drop(timing);
-        let (value, appended, finished, hints, turns, native) = result?;
+        let (value, appended, (answered, finished), hints, turns, native) = result?;
         if let Some((mut index, next)) = native {
             index.update(session_ref, next);
         }
@@ -1359,7 +1373,7 @@ impl Store {
                 }
             }
         }
-        self.finish_routing(session_ref, finished);
+        self.finish_routing(session_ref, answered, finished);
         if let Some(payer) = &payer {
             payer.committed();
         }
@@ -1410,6 +1424,7 @@ impl Store {
                     events: Vec::new(),
                     step_hints: None,
                     finished_runs: Default::default(),
+                    answered_runs: Default::default(),
                     high_water: self.high_water.as_deref(),
                     lifetime_changed: Default::default(),
                     line_changed: Default::default(),
@@ -1422,6 +1437,7 @@ impl Store {
                 line_changed.set(handle.line_changed.get());
                 let lifetime = handle.lifetime_changed.get();
                 let finished = handle.finished_runs.take();
+                let answered = handle.answered_runs.take();
                 let native = handle.native_session.take();
                 let appended = handle.flush()? || lifetime;
                 let native = native.map(|next| {
@@ -1432,7 +1448,7 @@ impl Store {
                         next,
                     )
                 });
-                out = Some((value, appended, finished, native));
+                out = Some((value, appended, (answered, finished), native));
                 Ok(())
             })
             .map_err(|error| crate::removals::describe(&error));
@@ -1441,12 +1457,12 @@ impl Store {
         if line_changed.get() {
             self.lines_changed.raise(session_ref);
         }
-        let (value, appended, finished, native) =
+        let (value, appended, (answered, finished), native) =
             out.expect("a removal that committed ran its erase");
         if let Some((mut index, next)) = native {
             index.update(session_ref, next);
         }
-        self.finish_routing(session_ref, finished);
+        self.finish_routing(session_ref, answered, finished);
         if let Some(payer) = &payer {
             payer.committed();
         }
@@ -1488,13 +1504,34 @@ impl Store {
         codec: &'static dyn entry_codec::EntryCodec,
         after: Option<(String, u64)>,
         limit: usize,
+        now: u64,
     ) -> Result<entries::Released, Error> {
         let batch = self.snapshot(session_ref, |tx| tx.pick_replies(after, limit))?;
         let store = self.clone();
         let session_ref = session_ref.to_owned();
         tokio::task::spawn_blocking(move || {
             let batch = batch.read(false)?;
-            store.write(&session_ref, |tx| tx.reseal_replies(codec, batch))
+            store.write(&session_ref, |tx| tx.reseal_replies(codec, batch, now))
+        })
+        .await?
+    }
+
+    /// As [`Self::reseal_replies_later`], for the replies named `mids` alone: the ones
+    /// reads found on the digest of an earlier served form
+    /// ([`harness_content::EarlierSeals`]).
+    pub(crate) async fn reseal_named_later(
+        &self,
+        session_ref: &str,
+        codec: &'static dyn entry_codec::EntryCodec,
+        mids: Vec<String>,
+        now: u64,
+    ) -> Result<entries::Released, Error> {
+        let batch = self.snapshot(session_ref, |tx| tx.pick_replies_named(&mids))?;
+        let store = self.clone();
+        let session_ref = session_ref.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let batch = batch.read(false)?;
+            store.write(&session_ref, |tx| tx.reseal_replies(codec, batch, now))
         })
         .await?
     }
@@ -1678,6 +1715,7 @@ impl Store {
             events: Vec::new(),
             step_hints: None,
             finished_runs: Default::default(),
+            answered_runs: Default::default(),
             high_water: None,
             lifetime_changed: Default::default(),
             line_changed: Default::default(),
@@ -1690,6 +1728,7 @@ impl Store {
     fn finish_routing(
         &self,
         session: &str,
+        answered: std::collections::BTreeSet<String>,
         finished: std::collections::BTreeMap<String, crate::routing::RunEnd>,
     ) {
         if let Some(relay) = self
@@ -1698,6 +1737,9 @@ impl Store {
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
         {
+            for run in answered {
+                relay.answered(session, &run);
+            }
             for (run, end) in finished {
                 relay.run_ended(session, &run, &end);
             }

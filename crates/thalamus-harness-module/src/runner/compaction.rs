@@ -55,10 +55,32 @@ struct LastRequest {
     counted: Option<[u8; 32]>,
 }
 
-/// The previous model request of each session, and what each session's step in flight
-/// has waited on its provider so far ([`waits::StepWaitSlots`]).
+/// What the runner remembers of each session's model requests ([`Requests`]), and what
+/// each session's step in flight has waited on its provider so far
+/// ([`waits::StepWaitSlots`]).
 #[derive(Default)]
-pub(crate) struct LastRequests(Mutex<HashMap<String, LastRequest>>, waits::StepWaitSlots);
+pub(crate) struct LastRequests(Mutex<HashMap<String, Requests>>, waits::StepWaitSlots);
+
+/// One session's model requests as the runner remembers them, in memory only.
+#[derive(Clone, Default)]
+pub(crate) struct Requests {
+    /// The previous request's model, surface and counts, for a session the runner
+    /// compacts ([`LastRequest`]).
+    last: Option<LastRequest>,
+    /// The newest request the runner handed its plan to: the session's step answered it
+    /// (OpenCode 2, Pi) or the gateway forwarded it (Claude Code). Lost at a restart, so
+    /// it never names a request from before one.
+    handed: Option<Handed>,
+}
+
+/// A model request the runner handed over: the plan generation the request was built
+/// under, and the runner's clock when it released the request to its host or forwarded
+/// it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Handed {
+    pub generation: u64,
+    pub at_ms: u64,
+}
 
 /// The sessions whose notice is being prepared or sent, each with whether its
 /// transcript changed again since that notice began. A session has one notice at a time:
@@ -930,6 +952,7 @@ impl Runner {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .get(session_ref)
+                .and_then(|requests| requests.last.as_ref())
                 .and_then(|last| last.counts)
         });
         let compaction = self
@@ -1298,7 +1321,7 @@ impl Runner {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(session_ref)
-            .cloned();
+            .and_then(|requests| requests.last.clone());
         // The system text and tools; `before_step` adds the history the view renders.
         let request_tokens = surface_text.map_or(0, |(system, tools)| {
             u64::try_from((system.len() + tools.len()) / 4).unwrap_or(u64::MAX)
@@ -1434,15 +1457,14 @@ impl Runner {
             .0
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(
-                session_ref.to_owned(),
-                LastRequest {
-                    model: facts.model.clone(),
-                    surface: surface.to_owned(),
-                    counts,
-                    counted,
-                },
-            );
+            .entry(session_ref.to_owned())
+            .or_default()
+            .last = Some(LastRequest {
+            model: facts.model.clone(),
+            surface: surface.to_owned(),
+            counts,
+            counted,
+        });
         Ok(Some(step))
     }
 
@@ -1544,6 +1566,49 @@ impl Runner {
         Ok(())
     }
 
+    /// A model request of the session goes out under plan `generation`: kept, with the
+    /// runner's clock now, as the newest request the session's plan view names
+    /// (`session.plan_view`'s `newest_step`). Memory only.
+    pub(crate) fn request_handed(&self, session_ref: &str, generation: u64) {
+        let Some(compaction) = self.compaction() else {
+            return;
+        };
+        let at_ms = self.now();
+        compaction
+            .last_requests
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(session_ref.to_owned())
+            .or_default()
+            .handed = Some(Handed { generation, at_ms });
+    }
+
+    /// The newest model request of the session this process handed over
+    /// ([`Self::request_handed`]).
+    pub(crate) fn handed_request(&self, session_ref: &str) -> Option<Handed> {
+        self.compaction()?
+            .last_requests
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session_ref)?
+            .handed
+    }
+
+    /// Forget what this process remembers of the session's model requests, for a session
+    /// whose content is erased: a session that comes back under the same id starts over.
+    pub(crate) fn forget_requests(&self, session_ref: &str) {
+        if let Some(compaction) = self.compaction() {
+            compaction
+                .last_requests
+                .0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(session_ref);
+        }
+    }
+
     /// Record that the active run's step was refused for `reason`, so the run ends with
     /// it once the host reports the step stopped.
     ///
@@ -1614,6 +1679,16 @@ impl Runner {
                 named = %count(asked.named.map(|n| n as u64)),
                 limit = %count(asked.limit),
                 "session.entries page served");
+        }
+        // A provider reads the applied view back to learn what the runner renders from.
+        // A refused read is logged where it is refused; this line is the served one, so
+        // "the provider asked and was answered" can be told from "it never asked".
+        if method == cortexkit_role_compaction::ops::SESSION_APPLIED_VIEW {
+            tracing::info!(target: "compaction",
+                session = %binding.session_ref().unwrap_or_default(),
+                elapsed_ms = crate::logging::elapsed_ms(started),
+                version = answer["view"]["version"].as_u64(),
+                "session.applied_view served");
         }
         Ok(answer)
     }

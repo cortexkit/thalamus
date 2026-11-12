@@ -471,6 +471,10 @@ impl Driver {
         let mut older: Vec<String> = Vec::new();
         let mut older_next: Option<String> = None;
         let mut cursor: Option<String> = None;
+        // Where a pass that hands something over spent its time, logged once at its end. A
+        // model request waits on such a pass whenever its newest message isn't stored yet,
+        // so these are the parts of a step's `bring_in_ms`.
+        let started = std::time::Instant::now();
         'pages: loop {
             let size = if cursor.is_none() { FIRST_PAGE } else { PAGE };
             let (rows, cursors) = client
@@ -511,6 +515,7 @@ impl Driver {
             }
         }
         fresh.reverse();
+        let listed = started.elapsed();
         // OpenCode removes a session's newest messages when a person undoes turns, and
         // then the first stored message met walking the server's list isn't the newest
         // one the runner stored (or none is met at all). A message the runner stored in
@@ -553,6 +558,8 @@ impl Driver {
         if quiet && unchanged && !removed {
             return Ok((Activity::Unknown, false));
         }
+        let kept = started.elapsed();
+        let rows = fresh.len();
         #[cfg(test)]
         {
             PASS_COUNTS
@@ -623,11 +630,21 @@ impl Driver {
             // The provider hears of the removal even when nothing new was written.
             runner.compaction_wrote(&reference);
         }
+        let stored_at = started.elapsed();
         let activity = match client.active(native).await {
             Ok(true) => Activity::Busy,
             Ok(false) => Activity::Idle,
             Err(_) => Activity::Unknown,
         };
+        let ms = |from: std::time::Duration, to: std::time::Duration| {
+            to.saturating_sub(from).as_millis() as u64
+        };
+        tracing::info!(target: "opencode2", session = %native, rows, removed,
+            list_ms = ms(std::time::Duration::ZERO, listed),
+            keep_ms = ms(listed, kept),
+            store_ms = ms(kept, stored_at),
+            active_ms = ms(stored_at, started.elapsed()),
+            "a pass handed the runner messages");
         // The session's agent stream, if it has one, follows what this pass handed over:
         // a note never blocks, and the stream is written by its own task.
         if removed {

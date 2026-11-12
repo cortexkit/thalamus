@@ -233,9 +233,11 @@ fn text_part(id: &str, text: &str, role: &Role) -> Option<Part> {
             id,
             PartBody::Text {
                 text: if *role == Role::Assistant {
-                    cortexkit_compaction_view::clean::clean_reply(text).text
+                    cortexkit_compaction_view::clean::clean_reply(text)
+                        .text
+                        .into()
                 } else {
-                    text.to_owned()
+                    text.into()
                 },
             },
         )
@@ -261,7 +263,7 @@ fn part(
             (
                 if signed { Seal::Signed } else { Seal::None },
                 PartBody::Reasoning {
-                    text: (!visible.is_empty()).then(|| visible.to_owned()),
+                    text: (!visible.is_empty()).then(|| visible.into()),
                     text_bytes: Some(visible.len() as u64),
                 },
             )

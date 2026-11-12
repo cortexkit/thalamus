@@ -169,6 +169,7 @@ async fn notice_passes_parse_views_once_and_see_an_applied_view() {
     initial.store.put("s1", &stored).unwrap();
     drop(initial);
     let compaction = Compaction::new(CompactionStore::open(store.clone()).unwrap());
+    compaction.count_set_up_for_test("s1");
     writes(&store);
     let provider =
         Provider::default().answer("compaction.notice", vec![json!({"answer": "received"})]);
@@ -286,6 +287,7 @@ async fn large_views_notice_pass_cpu() {
     stored.setup.ready = true;
     stored.views = views.into();
     compaction.store.put("s1", &stored).unwrap();
+    compaction.count_set_up_for_test("s1");
     let provider =
         Provider::default().answer("compaction.notice", vec![json!({"answer": "received"})]);
     let entries = entries();
@@ -368,7 +370,7 @@ fn rides(plan: &super::StepPlan) -> Vec<String> {
             _ => Vec::new(),
         })
         .flat_map(|part| part.rides)
-        .filter_map(|ride| ride.delivered.text)
+        .filter_map(|ride| ride.delivered.text.map(|text| text.to_string()))
         .collect()
 }
 
@@ -601,7 +603,13 @@ async fn setup_comes_before_the_first_step_and_a_write_then_sends_its_notice() {
         notices[0]
     );
     assert_eq!(notices[0]["newest"]["mid"], "u2");
-    assert_eq!(notices[0]["entries"].as_array().unwrap().len(), 3);
+    // Setup named `u2` and nothing was written since: the provider reads the entries
+    // itself, and the notice brings the runner's conditions with none of them.
+    assert!(
+        notices[0]["entries"].as_array().is_none_or(Vec::is_empty),
+        "the first notice after Setup replayed entries: {}",
+        notices[0]
+    );
 }
 
 #[tokio::test]
@@ -693,7 +701,7 @@ async fn a_view_handed_over_applies_from_the_next_step() {
 }
 
 #[tokio::test]
-async fn a_provider_that_lost_the_session_gets_setup_again_and_the_whole_transcript() {
+async fn a_provider_that_lost_the_session_gets_setup_again_and_no_replay_of_the_window() {
     let (_dir, compaction) = compaction();
     let provider = Provider::default()
         .answer("compaction.setup", vec![json!({"answer": "ready"})])
@@ -729,11 +737,12 @@ async fn a_provider_that_lost_the_session_gets_setup_again_and_the_whole_transcr
     );
     let notices = provider.calls("compaction.notice");
     assert_eq!(notices.len(), 3);
-    assert_eq!(
-        notices[2]["entries"].as_array().unwrap().len(),
-        3,
-        "after a new Setup the provider is told the whole transcript again"
+    assert!(
+        notices[2]["entries"].as_array().is_none_or(Vec::is_empty),
+        "after a new Setup the provider reads the entries itself; the notice replayed them: {}",
+        notices[2]
     );
+    assert_eq!(notices[2]["newest"]["mid"], "u2");
 }
 
 #[tokio::test]
@@ -758,10 +767,22 @@ async fn a_notice_in_flight_when_the_process_stopped_goes_again_with_its_events(
     }
     let (store, _ledger) = crate::tests::open(&path);
     let compaction = Compaction::new(CompactionStore::open(store).unwrap());
-    let provider =
-        Provider::default().answer("compaction.notice", vec![json!({"answer": "received"})]);
+    let provider = Provider::default()
+        .answer("compaction.setup", vec![json!({"answer": "ready"})])
+        .answer("compaction.notice", vec![json!({"answer": "received"})]);
+    // The restarted process sends no notice before it has set the session up itself.
     compaction
         .wrote("s1", &facts(), &provider, &entries(), None, 1)
+        .await
+        .unwrap();
+    assert!(provider.calls("compaction.notice").is_empty());
+    let model = opus();
+    compaction
+        .before_step("s1", &facts(), &provider, &warm(&model), &entries(), None)
+        .await
+        .unwrap();
+    compaction
+        .wrote("s1", &facts(), &provider, &entries(), None, 600_100)
         .await
         .unwrap();
     let notices = provider.calls("compaction.notice");
@@ -816,10 +837,17 @@ async fn a_notice_left_in_flight_is_released_even_when_nothing_is_saved_first() 
         .await
         .unwrap();
     assert!(applied.is_some());
-    let provider =
-        Provider::default().answer("compaction.notice", vec![json!({"answer": "received"})]);
+    let provider = Provider::default()
+        .answer("compaction.setup", vec![json!({"answer": "ready"})])
+        .answer("compaction.notice", vec![json!({"answer": "received"})]);
+    // The restarted process sets the session up at its first step; the notice follows.
+    let model = opus();
     compaction
-        .wrote("s1", &facts(), &provider, &entries(), None, 2)
+        .before_step("s1", &facts(), &provider, &warm(&model), &entries(), None)
+        .await
+        .unwrap();
+    compaction
+        .wrote("s1", &facts(), &provider, &entries(), None, 600_100)
         .await
         .unwrap();
     assert_eq!(
@@ -1483,7 +1511,10 @@ async fn a_reading_from_before_a_restart_names_no_view() {
     );
     drop(first);
 
+    // The reply to that request is stored, the module restarts, and the session's next
+    // step sets it up again; the notice after it reports the reply's reading.
     let restarted = Compaction::new(CompactionStore::open(store).unwrap());
+    step_over(&restarted, &provider, &warm(&model), &measured(1)).await;
     let notice = notice_of(&restarted, &provider, &measured(1)).await;
     assert_eq!(notice["applied_view"]["version"], 1, "{notice}");
     assert_eq!(

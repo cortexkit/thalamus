@@ -415,6 +415,10 @@ pub trait GatewaySessions: Send + Sync {
     /// whole: told just after [`Self::response_complete`].
     fn response_usage(&self, _session_ref: &str, _message: &str, _usage: &Usage) {}
 
+    /// A main-thread request of the session rendered from its plan at `generation` is
+    /// being forwarded to the provider now.
+    fn forwarded(&self, _session_ref: &str, _generation: u64) {}
+
     /// Timing of a request as it passes, without waiting for publication. A provider
     /// refusal has no message id; the host joins it to Claude Code's API-error row.
     fn model_step(
@@ -714,9 +718,13 @@ async fn serve(
     let written = request.body.clone();
     // Whether Claude Code's image notes are already out of the request.
     let mut notes_out = false;
+    // The plan generation the request was rendered from, noted as handed over once the
+    // request is forwarded.
+    let mut handed = None;
     let sent = match plan {
         RenderPlan::AsWritten => request.body,
         RenderPlan::Render(rendering) => {
+            handed = rendering.generation;
             // A session whose plan names a compaction provider has its messages rendered
             // from its view first, from the request as Claude Code sent it; the rendering
             // below then places its plan text and output cap, and Claude Code's image notes
@@ -863,6 +871,9 @@ async fn serve(
         .map_or("/v1/messages", |path| path.as_str());
     let outbound = Bytes::from(sent);
     let started_at_ms = step_now_ms();
+    if let Some(generation) = handed {
+        state.sessions.forwarded(&hosted.session_ref, generation);
+    }
     // A live test's gateway sends the request with Claude Code's own credential, read from
     // no vault and chosen by no routing; the checks above have run all the same.
     #[cfg(feature = "test-support")]

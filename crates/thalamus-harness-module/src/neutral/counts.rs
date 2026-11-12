@@ -77,9 +77,9 @@ pub struct Cache {
 
 #[derive(Debug, Default)]
 struct Kept {
-    counted: HashMap<(String, String), Arc<Counted>>,
+    counted: HashMap<(String, cortexkit_role_compaction::Digest), Arc<Counted>>,
     /// Keys in the order they were counted, the oldest dropped first.
-    order: VecDeque<(String, String)>,
+    order: VecDeque<(String, cortexkit_role_compaction::Digest)>,
 }
 
 impl Cache {
@@ -130,7 +130,7 @@ impl Counting<'_> {
         for (part, counts) in formed.parts.iter_mut().zip(&counted.parts) {
             part.tokens = counts.tokens;
             if let PartBody::Tool(tool) = &mut part.body {
-                for (delivered, count) in tool.delivered.iter_mut().zip(&counts.delivered) {
+                for (delivered, count) in tool.delivered_mut().iter_mut().zip(&counts.delivered) {
                     delivered.tokens = count.map(TokenCount::new);
                 }
             }
@@ -145,7 +145,7 @@ pub fn carries_counts(entry: &Entry) -> bool {
         || entry.parts.iter().any(|part| {
             part.tokens.is_some()
                 || matches!(&part.body, PartBody::Tool(tool)
-                    if tool.delivered.iter().any(|delivered| delivered.tokens.is_some()))
+                    if tool.delivered().is_some_and(|sent| sent.iter().any(|delivered| delivered.tokens.is_some())))
         })
 }
 
@@ -156,7 +156,7 @@ pub fn strip_counts(entry: &mut Entry) {
     for part in &mut entry.parts {
         part.tokens = None;
         if let PartBody::Tool(tool) = &mut part.body {
-            for delivered in &mut tool.delivered {
+            for delivered in tool.delivered_mut() {
                 delivered.tokens = None;
             }
         }
@@ -211,7 +211,8 @@ fn part_counts(family: &TokenFamily, part: &Part) -> PartCounts {
         },
         PartBody::Tool(tool) => {
             let delivered: Vec<Option<u64>> = tool
-                .delivered
+                .delivered()
+                .unwrap_or_default()
                 .iter()
                 .map(|delivered| family.count(delivered.text.as_deref()?))
                 .collect();
@@ -235,7 +236,7 @@ fn tool_tokens(
         tool.status,
         ToolStatus::Completed | ToolStatus::Error | ToolStatus::Denied
     );
-    if !finished || !tool.attachments.is_empty() {
+    if !finished || !tool.attachments().is_empty() {
         return None;
     }
     let output = tool.output.as_deref()?;

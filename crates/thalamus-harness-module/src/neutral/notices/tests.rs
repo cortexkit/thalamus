@@ -9,7 +9,7 @@ use cortexkit_role_compaction::tokens::SurfaceTokens;
 use cortexkit_role_compaction::view::ViewRefusal;
 use serde_json::json;
 
-use super::{After, Outbox};
+use super::{After, Named, Outbox};
 use crate::neutral::counts::{carries_counts, Cache, Counting};
 use crate::neutral::{compact, number, opencode2, Known};
 
@@ -129,9 +129,109 @@ fn a_repeated_event_is_not_a_redundant_write() {
 fn setup_resends_even_an_empty_transcript_with_unchanged_conditions() {
     let mut outbox = Outbox::default();
     for _ in 0..2 {
-        outbox.set_up();
+        outbox.set_up(Named::of(&[]));
         outbox.next(&[], None, conditions(), None, false).unwrap();
         outbox.answered(Some(NoticeAnswer::Received));
+    }
+}
+
+/// The first notice after a Setup is a delta (contract N6): the provider read the
+/// session's entries when it was set up, so the notice carries the conditions and only
+/// the entries newer than the one Setup named.
+#[test]
+fn the_first_notice_after_setup_carries_only_entries_newer_than_the_one_setup_named() {
+    // Nothing new since Setup: the notice still goes, for its conditions, with no entry.
+    let mut outbox = Outbox::default();
+    outbox.set_up(Named::of(&entries(3, "x")));
+    let notice = outbox
+        .next(&entries(3, "x"), None, conditions(), None, false)
+        .expect("a Setup leaves a notice owed");
+    assert_eq!(ordinals(&notice), Vec::<u64>::new());
+    assert_eq!(notice.newest.as_ref().map(|newest| newest.ordinal), Some(3));
+    assert_eq!(outbox.answered(Some(NoticeAnswer::Received)), After::Idle);
+
+    // Two entries written after Setup named the third.
+    let mut outbox = Outbox::default();
+    outbox.set_up(Named::of(&entries(3, "x")));
+    let notice = outbox
+        .next(&entries(5, "x"), None, conditions(), None, false)
+        .unwrap();
+    assert_eq!(ordinals(&notice), [4, 5]);
+
+    // A session set up before, with every entry acknowledged, is set up again: the same.
+    let mut outbox = Outbox::default();
+    outbox.wrote();
+    outbox
+        .next(&entries(3, "x"), None, conditions(), None, false)
+        .unwrap();
+    outbox.answered(Some(NoticeAnswer::Received));
+    outbox.set_up(Named::of(&entries(3, "x")));
+    let notice = outbox
+        .next(&entries(4, "x"), None, conditions(), None, false)
+        .unwrap();
+    assert_eq!(ordinals(&notice), [4]);
+}
+
+/// The provider must not keep a call without its result: the entry Setup named is sent
+/// again when it changes afterwards, and so is an older entry whose call was still
+/// running when Setup was built.
+#[test]
+fn an_entry_that_changes_after_setup_is_sent_again() {
+    // The named entry's call gets its result after Setup.
+    let mut outbox = Outbox::default();
+    outbox.set_up(Named::of(&entries(3, "running")));
+    let notice = outbox
+        .next(&entries(3, "the result"), None, conditions(), None, false)
+        .unwrap();
+    assert_eq!(ordinals(&notice), [3]);
+
+    // An older call, running at Setup, finishes later: the notice starts at its entry.
+    let mut outbox = Outbox::default();
+    outbox.set_up(Named::of(&running_steps(4, &[1, 3, 4])));
+    assert_eq!(
+        outbox
+            .sent_running
+            .iter()
+            .map(|sent| sent.ordinal)
+            .collect::<Vec<_>>(),
+        [2]
+    );
+    let notice = outbox
+        .next(
+            &running_steps(4, &[1, 2, 3, 4]),
+            None,
+            conditions(),
+            None,
+            false,
+        )
+        .unwrap();
+    assert_eq!(ordinals(&notice), [2, 3, 4]);
+}
+
+/// A notice can be unanswered while a step sets the session up again. Its answer then
+/// says nothing about what the provider holds since that Setup: it neither makes the
+/// next notice replay the window nor asks for another Setup.
+#[test]
+fn the_answer_to_a_notice_built_before_a_setup_changes_nothing_that_setup_recorded() {
+    for answer in [
+        Some(NoticeAnswer::Received),
+        Some(NoticeAnswer::SetupRequired),
+        None,
+    ] {
+        let mut outbox = Outbox::default();
+        outbox.wrote();
+        outbox
+            .next(&entries(2, "x"), None, conditions(), None, false)
+            .unwrap();
+        outbox.set_up(Named::of(&entries(3, "x")));
+        // Loaded again for each attempt, as the session's state is.
+        let mut outbox: Outbox =
+            serde_json::from_value(serde_json::to_value(outbox).unwrap()).unwrap();
+        assert_ne!(outbox.answered(answer.clone()), After::Setup, "{answer:?}");
+        let notice = outbox
+            .next(&entries(4, "x"), None, conditions(), None, false)
+            .unwrap_or_else(|| panic!("the Setup's notice is still owed after {answer:?}"));
+        assert_eq!(ordinals(&notice), [4], "{answer:?}");
     }
 }
 
@@ -212,6 +312,47 @@ fn a_revert_is_reported_once_and_its_entries_sent_again() {
     );
     assert_eq!(ordinals(&notice), [3]);
     assert_eq!(notice.newest.as_ref().map(|newest| newest.ordinal), Some(3));
+}
+
+/// A revert the provider wasn't told of before a Setup is still reported after it, once,
+/// but the entries from there on aren't sent again: the provider read them at Setup.
+/// The same holds when the notice reporting it was in flight during the Setup and lost.
+#[test]
+fn a_revert_not_yet_reported_at_a_setup_is_reported_after_it_without_its_entries() {
+    let reverted = [Event::TranscriptChanged { from_ordinal: 2 }];
+
+    let mut outbox = Outbox::default();
+    outbox.wrote();
+    outbox
+        .next(&entries(4, "a"), None, conditions(), None, false)
+        .unwrap();
+    outbox.answered(Some(NoticeAnswer::Received));
+    outbox.changed_from(2);
+    outbox.set_up(Named::of(&entries(3, "x")));
+    let notice = outbox
+        .next(&entries(3, "x"), None, conditions(), None, false)
+        .unwrap();
+    assert_eq!(notice.events, reverted);
+    assert_eq!(ordinals(&notice), Vec::<u64>::new());
+    outbox.answered(Some(NoticeAnswer::Received));
+    outbox.wrote();
+    let next = outbox
+        .next(&entries(4, "x"), None, conditions(), None, false)
+        .unwrap();
+    assert_eq!((next.events.len(), ordinals(&next)), (0, vec![4]));
+
+    let mut outbox = Outbox::default();
+    outbox.changed_from(2);
+    outbox
+        .next(&entries(3, "x"), None, conditions(), None, false)
+        .unwrap();
+    outbox.set_up(Named::of(&entries(3, "x")));
+    assert_eq!(outbox.answered(None), After::Idle);
+    let notice = outbox
+        .next(&entries(3, "x"), None, conditions(), None, false)
+        .unwrap();
+    assert_eq!(notice.events, reverted);
+    assert_eq!(ordinals(&notice), Vec::<u64>::new());
 }
 
 /// A revert that empties the transcript is still reported, with no `newest`.
@@ -726,6 +867,13 @@ fn the_stored_outbox_is_unchanged_without_running_entries_and_readable_by_older_
     assert_eq!(
         serde_json::to_string(&Outbox::default()).unwrap(),
         r#"{"seq":0}"#
+    );
+    // A Setup with no notice in flight and no running call adds no member either.
+    let mut set_up = Outbox::default();
+    set_up.set_up(Named::of(&[]));
+    assert_eq!(
+        serde_json::to_string(&set_up).unwrap(),
+        r#"{"seq":0,"dirty":true}"#
     );
 
     // The outbox's shape in a build from before running entries were kept.

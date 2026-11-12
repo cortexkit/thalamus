@@ -1355,3 +1355,176 @@ async fn real_claude_code_without_a_compaction_provider_forwards_as_before() {
         assert_eq!(now, was, "request {at} differs from the capture");
     }
 }
+
+/// The stand-in's plans for [`real_claude_code_reads_its_unchanged_file_again_without_a_rewrite`]:
+/// a tool-using turn and a plain one whose replies start with a tag number, as a model that
+/// is shown numbered parts echoes one at the start of its reply.
+fn tagged_plans() -> Value {
+    json!({
+        "cc-tagged-echo": [
+            {"text": "§7§ Calling echo.", "tools": [{"name": "mcp__thalamus__echo", "input": {"text": "hi"}}]},
+            {"text": "§9§ Echo said hi."},
+        ],
+        "cc-tagged-plain": [{"text": "§11§ Plainly answered."}],
+    })
+}
+
+/// Wait up to a minute until the runner holds every entry `file`, the session's file,
+/// names: a run ends on Claude Code's own report of its turn's end, which can come before
+/// the host has taken the newest messages in.
+async fn holds_the_file(rig: &Rig, reference: &str, file: &Path) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut journal = crate::claude_code::journal::Journal::new(file);
+        journal.refresh().unwrap();
+        let named: Vec<String> = journal
+            .entries(true)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.mid)
+            .collect();
+        let held = rig.runner.stored_mids(reference).unwrap();
+        if held == named {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the runner holds {held:?}, the file names {named:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A session with a compaction provider serves its model replies cleaned of the tag number
+/// the model echoed, and stores each under its cleaned form's digest, while Claude Code's
+/// file keeps the bytes the model wrote. Reading that file again, unchanged, changes
+/// nothing: not at each step of a tool-using turn, not at a module start (which compares
+/// the runner's whole index with the file), and not at the resumed turn after it. Nothing
+/// is cut or stored again, and the history version stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_reads_its_unchanged_file_again_without_a_rewrite() {
+    let mut rig = Rig::start_with("real-claude-code-cleaned-replies", None, &tagged_plans()).await;
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(&rig.runner, &rig.store, &mc);
+    let binding = rig.binding("cc-cleaned-replies");
+    let reference = binding.session_ref().unwrap();
+    let mut managed = plan();
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-tagged-echo]] call echo", "send_id": "tagged-0",
+                "model": model(), "plan": managed}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    assert!(
+        session.cleans_replies(),
+        "the provider's plan cleans replies"
+    );
+    let Some(crate::runner::store::harness_content::ContentLocator::ClaudeCode { file, .. }) =
+        session.content.clone()
+    else {
+        panic!("a Claude Code session names its session file");
+    };
+    holds_the_file(&rig, &reference, &file).await;
+    let version = |rig: &Rig| {
+        rig.runner
+            .session(&reference)
+            .unwrap()
+            .unwrap()
+            .history_version
+    };
+    let index = |rig: &Rig| rig.runner.stored_entry_index(&reference).unwrap();
+    let start = version(&rig);
+    let after_tools = index(&rig);
+    // The file holds the replies as the model wrote them, and the runner serves them
+    // cleaned: the stored digests aren't those of the file's bytes.
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        text.contains("§7§ Calling echo.") && text.contains("§9§ Echo said hi."),
+        "{text}"
+    );
+    let read = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 100}),
+        )
+        .await;
+    let replies: Vec<String> = entries(&read)
+        .iter()
+        .filter(|entry| entry["message"]["role"] == "assistant")
+        .flat_map(|entry| texts_of(&entry["message"]))
+        .collect();
+    assert_eq!(replies, ["Calling echo.", "Echo said hi."], "{read}");
+
+    // A plain turn only extends the file.
+    let second = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-tagged-plain]] again", "send_id": "tagged-1"}),
+        )
+        .await;
+    assert_eq!(second["state"], "completed", "{second}");
+    holds_the_file(&rig, &reference, &file).await;
+    assert_eq!(
+        version(&rig),
+        start,
+        "a turn that only extends rewrote the history"
+    );
+    let before_restart = index(&rig);
+    assert_eq!(
+        before_restart[..after_tools.len()],
+        after_tools[..],
+        "a turn that only extends stored earlier entries again"
+    );
+
+    // A module start: the new host compares the runner's whole index with the file, which
+    // nothing has changed since.
+    rig.restart().await;
+    attach_to_runner(&rig.runner, &rig.store, &mc);
+    super::follow_again(&rig, &reference).await;
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    let handle = session.host.clone().unwrap();
+    let id: uuid::Uuid = handle.id.0.parse().unwrap();
+    let reads = || {
+        crate::claude_code::host::INDEX_READS
+            .lock()
+            .unwrap()
+            .get(&id)
+            .copied()
+            .unwrap_or_default()
+    };
+    super::super::host::Host::catch_up(&*rig.host, &session.key, &handle.id)
+        .await
+        .unwrap();
+    holds_the_file(&rig, &reference, &file).await;
+    assert!(reads() >= 1, "the module start compared the whole index");
+    assert_eq!(
+        version(&rig),
+        start,
+        "reading the unchanged file at a module start rewrote the history"
+    );
+    assert_eq!(
+        index(&rig),
+        before_restart,
+        "reading the unchanged file at a module start stored entries again"
+    );
+
+    // The resumed process's turn only extends the file too.
+    let third = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-tagged-plain]] after the restart", "send_id": "tagged-2"}),
+        )
+        .await;
+    assert_eq!(third["state"], "completed", "{third}");
+    holds_the_file(&rig, &reference, &file).await;
+    assert_eq!(version(&rig), start, "the resumed turn rewrote the history");
+    let resumed = index(&rig);
+    assert_eq!(resumed[..before_restart.len()], before_restart[..]);
+    assert!(resumed.len() > before_restart.len(), "{resumed:?}");
+}

@@ -112,6 +112,21 @@ class Mock(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'{"error":{"message":"PROBE_PROVIDER_REFUSED","type":"invalid_request_error"}}')
             return
+        if "LIMIT_TURN" in asked:
+            # A provider answering that the request's account reached its usage limit.
+            self.send_response(429)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("retry-after", "1")
+            self.end_headers()
+            self.wfile.write(b'{"error":{"message":"PROBE_USAGE_LIMIT","type":"rate_limit_error"}}')
+            return
+        if "BREAK_TURN" in asked:
+            # A provider failing on its side: nothing to do with the request's account.
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":{"message":"PROBE_SERVER_BROKE","type":"server_error"}}')
+            return
         if "STALL_TURN" in asked:
             # An answer that takes a long time, so a run can be stopped, or the module
             # restarted, while its step is in flight.

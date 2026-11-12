@@ -102,6 +102,9 @@ pub struct Rendering {
     /// the request's `max_tokens` carries in place of Claude Code's own; `None` leaves it
     /// as Claude Code wrote it.
     pub max_tokens: Option<u64>,
+    /// The plan generation `system` and `tools` belong to, when the host knows it: the
+    /// module notes the request as handed over under it when the gateway forwards it.
+    pub generation: Option<u64>,
 }
 
 /// A rendered request.
@@ -805,6 +808,7 @@ mod tests {
             sends: Vec::new(),
             answers: Vec::new(),
             max_tokens: None,
+            generation: None,
         }
     }
 

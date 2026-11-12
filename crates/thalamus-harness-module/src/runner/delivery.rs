@@ -110,6 +110,21 @@ pub(super) fn request(
     // Decode delivery separately so even a malformed list gets its own field name.
     let mut base = object.clone();
     base.remove("delivery");
+    // `session_class` too: a malformed label is refused naming `session_class`, not the
+    // whole send. This runner doesn't declare the `session_class` group, so a
+    // well-formed label is accepted and then ignored: nothing stores, freezes or checks
+    // it against an earlier send's (llm-runner 0.8.38).
+    if let Some(label) = base.remove("session_class") {
+        let valid = label.as_str().is_some_and(|label| {
+            SendRequest::new("", "")
+                .with_session_class(label)
+                .check_session_class(false, None)
+                .is_ok()
+        });
+        if !valid {
+            return Err(Refusal::invalid("session_class"));
+        }
+    }
     let mut request: SendRequest =
         serde_json::from_value(Value::Object(base)).map_err(|_| Refusal::invalid("template"))?;
     if let Some(delivery) = object.get("delivery").filter(|v| !v.is_null()) {

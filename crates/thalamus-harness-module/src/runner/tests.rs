@@ -26,6 +26,8 @@ mod host_start_tests;
 mod pi_fixtures;
 #[path = "tests_plan_notes.rs"]
 mod plan_notes_tests;
+#[path = "tests_plan_view.rs"]
+mod plan_view_tests;
 #[path = "tests_projections.rs"]
 mod projections;
 #[path = "tests_recovery.rs"]
@@ -36,8 +38,12 @@ mod retention_tests;
 mod rollback_floor;
 #[path = "tests_session_change.rs"]
 mod session_change;
+#[path = "tests_session_class.rs"]
+mod session_class_tests;
 #[path = "tests_signed_floor.rs"]
 mod signed_floor_runner;
+#[path = "tests_statement_seq.rs"]
+mod statement_seq_runner;
 #[path = "tests_subscribe.rs"]
 mod subscribe;
 #[path = "tests_undo.rs"]
