@@ -420,6 +420,8 @@ pub struct HostAtRestart {
     pub host: String,
     /// `kept`: the next instance adopts it as it runs. `replaced`: the next instance stops
     /// it alone and launches it fresh. `stopped`: this stop ends it, with every other host.
+    /// `unaccounted`: its record can't be read (damaged, or written by a later build), so
+    /// neither this instance nor the next can adopt, replace or stop it; it may still run.
     pub fate: &'static str,
     pub why: String,
 }
@@ -437,18 +439,31 @@ pub fn restart_plan(
     let Ok(entries) = std::fs::read_dir(super::holders_dir(root)) else {
         return Vec::new();
     };
-    let mut held: Vec<super::record::HolderRecord> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension().is_some_and(|ext| ext == "json")
-                && path
-                    .file_name()
-                    .is_some_and(|name| !name.to_string_lossy().starts_with('.'))
-        })
-        .filter_map(|path| super::record::read_record(&path).ok().flatten())
-        .filter(|record| super::record::absence(record) != super::record::Absence::Gone)
-        .collect();
+    let mut held: Vec<super::record::HolderRecord> = Vec::new();
+    let mut unaccounted = Vec::new();
+    for path in entries.flatten().map(|entry| entry.path()) {
+        if path.extension().is_none_or(|ext| ext != "json")
+            || path
+                .file_name()
+                .is_none_or(|name| name.to_string_lossy().starts_with('.'))
+        {
+            continue;
+        }
+        match super::classify::read_held(&path) {
+            Ok(Some(record)) if super::record::absence(&record) != super::record::Absence::Gone => {
+                held.push(record)
+            }
+            Ok(_) => {}
+            Err(error) => unaccounted.push(HostAtRestart {
+                host: path
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                fate: "unaccounted",
+                why: format!("its holder record can't be read: {error}"),
+            }),
+        }
+    }
     held.sort_by(|a, b| a.host_id.cmp(&b.host_id));
     let compat = decision.is_none().then(|| {
         let mut compat = super::compat::Compat::this_build();
@@ -464,7 +479,8 @@ pub fn restart_plan(
             .find(|reason| reason.starts_with(&format!("{host}:")))
             .map(str::to_owned)
     };
-    held.into_iter()
+    let mut plan: Vec<HostAtRestart> = held
+        .into_iter()
         .map(|record| {
             let host = record.host_id.clone();
             let (verdict, own) = match &compat {
@@ -507,7 +523,10 @@ pub fn restart_plan(
                 },
             }
         })
-        .collect()
+        .collect();
+    plan.extend(unaccounted);
+    plan.sort_by(|a, b| a.host.cmp(&b.host));
+    plan
 }
 
 /// Whether the files at `placed` and `running` are the same image: the same file, or the

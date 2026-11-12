@@ -531,4 +531,20 @@ fn a_restart_names_what_becomes_of_each_held_host() {
         ("opencode2", "replaced"),
         "{same:?}"
     );
+    // A record a later build wrote is no host this restart can account for: it is named.
+    let mut later = serde_json::to_value(&pi).unwrap();
+    later["version"] = json!(crate::holder::record::RECORD_VERSION + 1);
+    later["host_id"] = json!("pi-later");
+    std::fs::write(
+        crate::holder::record::record_path(&dir, "pi-later"),
+        later.to_string(),
+    )
+    .unwrap();
+    let plan = fates(restart_plan(root, &Ok(()), None));
+    let named = plan
+        .iter()
+        .find(|(host, ..)| host == "pi-later")
+        .expect("pi-later");
+    assert_eq!(named.1, "unaccounted", "{plan:?}");
+    assert!(named.2.contains("later build"), "{plan:?}");
 }

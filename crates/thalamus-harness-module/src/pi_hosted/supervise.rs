@@ -643,20 +643,37 @@ pub fn recovering(data: &Path, host: &PiHeadHost) {
 
 /// Every Pi head holder record in `dir` that isn't proven gone.
 fn held_records(dir: &Path) -> Vec<HolderRecord> {
+    held_pi_records(dir).0
+}
+
+/// Every Pi head holder record in `dir` that isn't proven gone, and every one that can't
+/// be read (a damaged file, or one a later build wrote), by head name with why. An
+/// unreadable record may name a Pi that still runs: it is reported, never taken for none.
+pub(super) fn held_pi_records(dir: &Path) -> (Vec<HolderRecord>, Vec<(String, String)>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
+        return Default::default();
     };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let id = name.strip_prefix("pi-")?.strip_suffix(".json")?.to_owned();
-            record::read_record(&record::record_path(dir, &format!("pi-{id}")))
-                .ok()
-                .flatten()
-        })
-        .filter(|found| found.pi.is_some() && record::absence(found) != Absence::Gone)
-        .collect()
+    let mut held = Vec::new();
+    let mut unreadable = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(head) = name
+            .strip_prefix("pi-")
+            .and_then(|rest| rest.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        match crate::holder::classify::read_held(&record::record_path(dir, &host_id(head))) {
+            Ok(Some(found)) => {
+                if found.pi.is_some() && record::absence(&found) != Absence::Gone {
+                    held.push(found);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => unreadable.push((head.to_owned(), error.to_string())),
+        }
+    }
+    (held, unreadable)
 }
 
 struct Running {
@@ -704,7 +721,17 @@ async fn supervise(settings: Arc<Settings>, mut stopped: watch::Receiver<Halt>) 
     let (listed, _) = read_records(&records);
     let (listed, _) = one_per_session_file(listed);
     let mut retiring = Vec::new();
-    for found in held_records(&crate::holder::holders_dir(&settings.data)) {
+    let (held, unreadable) = held_pi_records(&crate::holder::holders_dir(&settings.data));
+    // A held head whose record can't be read can be neither adopted nor stopped: it may
+    // still run, so it is named on health. A listed head's own task names it too, and asks
+    // again.
+    for (name, why) in unreadable {
+        let reason = format!("its holder record can't be read: {why}");
+        tracing::warn!(target: "pi_hosted", head = %name, %reason,
+            "a held Pi head can't be adopted or stopped; it may still run");
+        unknown(&settings, &name, Some(reason));
+    }
+    for found in held {
         let name = found
             .pi
             .as_ref()
@@ -1173,12 +1200,22 @@ async fn retire(found: HolderRecord, settings: Arc<Settings>) {
     }
 }
 
-/// Another head's holder, not proven gone, on `record`'s session file.
+/// Another head's holder, not proven gone, on `record`'s session file. Another head's
+/// record that can't be read may name this file, so it counts as holding it.
 fn session_file_held(dir: &Path, record: &HeadRecord) -> Option<String> {
-    held_records(dir).into_iter().find_map(|found| {
-        let pi = found.pi.as_ref()?;
-        (pi.head != record.name && pi.session_file == record.session_file).then(|| pi.head.clone())
-    })
+    let (held, unreadable) = held_pi_records(dir);
+    held.into_iter()
+        .find_map(|found| {
+            let pi = found.pi.as_ref()?;
+            (pi.head != record.name && pi.session_file == record.session_file)
+                .then(|| pi.head.clone())
+        })
+        .or_else(|| {
+            unreadable
+                .into_iter()
+                .find(|(head, _)| *head != record.name)
+                .map(|(head, _)| head)
+        })
 }
 
 /// Take `record`'s session file for its head, whose task holds `task`, unless another
@@ -1215,7 +1252,8 @@ fn released(dir: &Path, reservation: &Reservation, file: &Path) -> bool {
     if reservation.task.strong_count() > 0 {
         return false;
     }
-    match record::read_record(&record::record_path(dir, &host_id(&reservation.head))) {
+    match crate::holder::classify::read_held(&record::record_path(dir, &host_id(&reservation.head)))
+    {
         Ok(None) => true,
         Ok(Some(found)) => {
             record::absence(&found) == Absence::Gone
@@ -1408,7 +1446,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
         if *stop.borrow() != Halt::Run {
             return;
         }
-        let found = match record::read_record(&path) {
+        let found = match crate::holder::classify::read_held(&path) {
             Ok(found) => found,
             Err(error) => {
                 let reason = format!("its holder record can't be read: {error}");

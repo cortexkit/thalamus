@@ -1484,6 +1484,46 @@ done
         );
     }
 
+    /// A held head's record a later build wrote can't be read by this one: the head is
+    /// named on health as one that can't be adopted, and no Pi of another head starts
+    /// while that record may name its session file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_heads_record_from_a_later_build_is_named_and_never_started_beside() {
+        let (layout, bin, _home_dir, home) = head_with(SERVING_PI);
+        let dir = crate::holder::holders_dir(&layout.data);
+        crate::holder::record::private_dir(&dir).unwrap();
+        let identity = read_identity(std::process::id()).unwrap().unwrap();
+        std::fs::write(
+            crate::holder::record::record_path(&dir, &super::super::supervise::host_id("later")),
+            json!({
+                "version": crate::holder::record::RECORD_VERSION + 1,
+                "host_id": "pi-later",
+                "holder": {"identity": identity, "exe_digest": "image", "protocol": "thalamus-holder/2"},
+                "control_endpoint": "127.0.0.1:1", "pin": "pinned-image",
+                "launch_digest": "launch", "plugin": {"digest": "plugin"},
+                "pi": {"head": "later", "session_file": layout.session_file, "launch_token_hash": "0".repeat(64)},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let health = std::sync::Arc::new(crate::health::Health::default());
+        let mut settings = settings(&layout, &home, Some("012345678"));
+        settings.health = Some(health.clone());
+        let hosted = start_held(settings);
+        until("the later build's head to be named", || {
+            health
+                .host_error("pi-head:later")
+                .is_some_and(|reason| reason.contains("later build"))
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            pids(&bin).is_empty(),
+            "a Pi started beside a record that may name its session file"
+        );
+        hosted.shutdown().await;
+    }
+
     /// A held head whose stdin may hold a partly written command can't be sent another:
     /// it is stopped through its holder, its runs end `host_stdin_broken`, naming the
     /// session file Pi ran on, and a fresh Pi starts once the old one is proven gone.
