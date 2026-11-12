@@ -2,13 +2,32 @@
 
 import contextlib
 import io
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from probes import ckdev_test_names, ignored_unit_tests, no_duplicate_subc, no_external_path_deps
 
 
 class ScanControls(unittest.TestCase):
+    def test_subc_probe_refuses_duplicate_in_standalone_probe_lock(self):
+        with tempfile.TemporaryDirectory(prefix="subc-lock-control-") as scratch:
+            root = Path(scratch)
+            good = '[[package]]\nname="subc-os"\nversion="0.1.30"\n'
+            (root / "Cargo.lock").write_text(good)
+            probe = root / "probes" / "planted"
+            probe.mkdir(parents=True)
+            (probe / "Cargo.lock").write_text(
+                good + '[[package]]\nname="subc-os"\nversion="0.2.0"\n'
+            )
+            output = io.StringIO()
+            with patch.object(no_duplicate_subc, "ROOT", root):
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(no_duplicate_subc.main(), 1)
+            self.assertIn("Cargo.lock: all 1 subc packages", output.getvalue())
+            self.assertIn("probes/planted/Cargo.lock: refused: subc-os", output.getvalue())
+
     def test_subc_probe_refuses_planted_duplicate_versions(self):
         planted = {"package": [
             {"name": "subc-os", "version": "0.1.30"},
