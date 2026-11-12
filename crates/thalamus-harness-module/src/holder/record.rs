@@ -6,8 +6,11 @@
 //! the whole file under a temporary name, synced and renamed into place, readable by this
 //! user alone, so a reader sees one whole record or the one before it.
 //!
-//! The record is read by later builds than the one that wrote it, so unknown fields are
-//! ignored when it is read and new fields are optional.
+//! The record is read by other builds than the one that wrote it, earlier ones too after a
+//! rollback, so unknown fields are ignored when it is read (in every type it embeds) and
+//! new fields are optional. A record whose `version` is above [`RECORD_VERSION`] is
+//! unreadable: a later build changed what its fields mean, so this build can't know what
+//! the record says, and every reader treats an unreadable record as held, never as gone.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -258,16 +261,26 @@ pub fn write_record(path: &Path, record: &HolderRecord) -> io::Result<()> {
     write_private_atomically(path, &bytes)
 }
 
-/// The record at `path`; `None` when there is none. A record that can't be read or parsed is
-/// an error, never taken for none: its processes may still run.
+/// The record at `path`; `None` when there is none. A record that can't be read or parsed,
+/// or that a later build wrote in a version this one doesn't know, is an error, never taken
+/// for none: its processes may still run.
 pub fn read_record(path: &Path) -> io::Result<Option<HolderRecord>> {
-    match std::fs::read(path) {
+    let record: HolderRecord = match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if record.version > RECORD_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the record is version {}, newer than this build's {RECORD_VERSION}",
+                record.version
+            ),
+        ));
     }
+    Ok(Some(record))
 }
 
 /// The one writer of a record once the holder is released. Every change goes through
@@ -481,10 +494,30 @@ mod tests {
         }
         let mut later: serde_json::Value = serde_json::to_value(record()).unwrap();
         later["a_later_field"] = serde_json::json!({"x": 1});
+        // Every identity the record embeds tolerates a field a later build adds too.
+        later["holder"]["identity"]["boot"] = serde_json::json!("b-1");
+        later["holder"]["a_later_field"] = serde_json::json!(true);
         std::fs::write(&path, later.to_string()).unwrap();
         assert_eq!(read_record(&path).unwrap(), Some(record()));
         std::fs::write(&path, b"{\"version\":1").unwrap();
         assert!(read_record(&path).is_err());
+    }
+
+    /// A record a later build wrote in a version this build doesn't know is unreadable,
+    /// never read as if it said what this build's fields mean.
+    #[test]
+    fn a_record_of_a_later_version_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = record_path(dir.path(), "opencode2");
+        let mut later: serde_json::Value = serde_json::to_value(record()).unwrap();
+        later["version"] = serde_json::json!(RECORD_VERSION + 1);
+        std::fs::write(&path, later.to_string()).unwrap();
+        let error = read_record(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            error.to_string().contains("newer than this build's"),
+            "{error}"
+        );
     }
 
     /// The holder is the record's only writer, and it serializes its changes: many changes

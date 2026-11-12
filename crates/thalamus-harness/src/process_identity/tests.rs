@@ -547,3 +547,14 @@ fn a_system_without_pidfds_is_told_apart_from_a_refused_pin() {
         );
     }
 }
+
+/// An identity a later build wrote with a field this build doesn't know reads as the same
+/// identity: records other builds read embed it.
+#[test]
+fn an_identity_ignores_a_field_a_later_build_adds() {
+    let read: ProcessIdentity = serde_json::from_value(serde_json::json!({
+        "pid": 4600, "start": "boot:100", "group": 4600, "uid": 501, "boot": "b-1"
+    }))
+    .unwrap();
+    assert_eq!(read, task(4600, 4600, "boot:100"));
+}
