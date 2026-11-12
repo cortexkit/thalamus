@@ -23,7 +23,10 @@
 //! - `<host id>.stop-report` (JSON), the keeper's stop report: the host's direct children
 //!   before each signal of a stop, which nothing signals;
 //! - `<host id>.holder.log` and `<host id>.host.log`, the stderr of the holder and keeper
-//!   and the output of the host.
+//!   and the output of the host (masked and capped at [`host_log::HOST_LOG_BYTES`] per
+//!   launch), each with a `.prev` beside it, the previous launch's: a launch moves the log
+//!   to `.prev` and starts it fresh ([`record::open_launch_log`]), so a host id never holds
+//!   more than two generations of either log.
 //!
 //! The launch, in order ([`launch`] on the module's side, [`process`] on the holder's):
 //! 1. The module spawns the holder and hands it the launch spec on its stdin.
@@ -40,6 +43,16 @@
 //! instance can adopt. A missing keeper identity means no keeper or host ran; a missing host
 //! identity means no host ran.
 
+/// Write one line to the holder's stderr, which is its log file. A write that fails, on a
+/// full disk say, is ignored: `eprintln!` panics when its write fails, and a panic would end
+/// whatever task logged, the holder's watcher included, leaving a host nothing watches.
+macro_rules! log_line {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 pub(crate) mod attached;
 pub(crate) mod classify;
 pub mod client;
@@ -48,6 +61,8 @@ pub mod digest;
 #[cfg(all(feature = "test-support", debug_assertions))]
 mod grant_witness;
 pub mod host_calls;
+pub mod host_log;
+mod ops;
 mod overrides;
 pub mod plugin;
 pub mod process;
@@ -178,7 +193,7 @@ pub fn holder_entry() -> Option<i32> {
         return None;
     }
     if args.next().as_deref() != Some(std::ffi::OsStr::new(&crate::supervisor_build_identity())) {
-        eprintln!("holder_version_skew");
+        log_line!("holder_version_skew");
         return Some(thalamus_host_supervisor::VERSION_SKEW_EXIT_CODE);
     }
     Some(process::run())

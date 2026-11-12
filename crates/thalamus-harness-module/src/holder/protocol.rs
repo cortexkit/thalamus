@@ -9,7 +9,7 @@
 //! - `hello`: attach this module instance at a generation. The generation must exceed every
 //!   generation attached before, except a reconnect of the same instance at the same
 //!   generation. The holder revokes the instance attached before (its connection is closed)
-//!   and answers `welcome` with any exit it is still holding for the next instance. The
+//!   and answers `welcome`, with the host's end when it has ended. The
 //!   connection then stays open as the attachment, and the holder sends the attached
 //!   instance its `exit` notice when the host ends. A `hello` that asks to `confirm` is
 //!   first answered `offered`, the holder's record as it stands, and the holder changes
@@ -31,7 +31,9 @@
 //!   (`accepted`, `pending`, `done` or `unknown`) under the instance's op id. A later instance asking for the same
 //!   op id gets the record's outcome, never a second send. An op whose outcome the holder
 //!   couldn't confirm is `unknown`, and later work naming the same conflict key is refused
-//!   until the instance `resolve`s it from what the host shows.
+//!   until the instance `resolve`s it from what the host shows. An op marked `once` is one
+//!   whose id is never sent again; its record is dropped once it is done
+//!   ([`super::ops`]).
 //!
 //! The holder also serves the host's plugin on a loopback listener of its own, with a bearer
 //! token, both stable for the host's life. It sends each plugin request to the attached
@@ -94,6 +96,13 @@ pub enum FromHolder {
         host_alive: bool,
         #[serde(default)]
         exit: Option<ExitNotice>,
+        /// How many op records the holder holds, of either kind.
+        #[serde(default)]
+        op_records: u64,
+        /// How many of them are keyed, kept for the holder's life because their sender
+        /// may name them again ([`OpRecord::once`]).
+        #[serde(default)]
+        kept_ops: u64,
     },
     /// The answer to a `hello` that asks to `confirm`: the record as it stands, before the
     /// holder changes anything.
@@ -105,8 +114,8 @@ pub enum FromHolder {
         protocol: String,
         generation: u64,
         record: Box<HolderRecord>,
-        /// The exit the holder kept while no instance was attached, which this instance
-        /// now receives; the holder exits once it has delivered it.
+        /// The host's end, once it has ended, whether or not an earlier attachment was
+        /// sent it; the holder exits once it has delivered it.
         #[serde(default)]
         exit: Option<ExitNotice>,
         /// Op records not yet done, which pass to this instance.
@@ -372,15 +381,24 @@ pub async fn send<W: tokio::io::AsyncWrite + Unpin, M: Serialize>(
 pub async fn receive<R: tokio::io::AsyncBufRead + Unpin, M: serde::de::DeserializeOwned>(
     reader: &mut R,
 ) -> std::io::Result<Option<M>> {
+    receive_limited(reader, MAX_LINE).await
+}
+
+/// [`receive`] with a line no longer than `limit`: no more than `limit` bytes are buffered
+/// before the line is refused.
+pub async fn receive_limited<R: tokio::io::AsyncBufRead + Unpin, M: serde::de::DeserializeOwned>(
+    reader: &mut R,
+    limit: usize,
+) -> std::io::Result<Option<M>> {
     let mut line = Vec::new();
     let read = (&mut *reader)
-        .take(MAX_LINE as u64 + 1)
+        .take(limit as u64 + 1)
         .read_until(b'\n', &mut line)
         .await?;
     if read == 0 {
         return Ok(None);
     }
-    if line.len() > MAX_LINE {
+    if line.len() > limit {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "control line too long",

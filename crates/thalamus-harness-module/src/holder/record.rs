@@ -6,8 +6,11 @@
 //! the whole file under a temporary name, synced and renamed into place, readable by this
 //! user alone, so a reader sees one whole record or the one before it.
 //!
-//! The record is read by later builds than the one that wrote it, so unknown fields are
-//! ignored when it is read and new fields are optional.
+//! The record is read by other builds than the one that wrote it, earlier ones too after a
+//! rollback, so unknown fields are ignored when it is read (in every type it embeds) and
+//! new fields are optional. A record whose `version` is above [`RECORD_VERSION`] is
+//! unreadable: a later build changed what its fields mean, so this build can't know what
+//! the record says, and every reader treats an unreadable record as held, never as gone.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -167,6 +170,50 @@ pub fn host_log_path(dir: &Path, host_id: &str) -> PathBuf {
     dir.join(format!("{host_id}.host.log"))
 }
 
+/// Where the previous launch's copy of `log` is kept: its name with `.prev` appended.
+pub fn previous_log_path(log: &Path) -> PathBuf {
+    let mut name = log.as_os_str().to_owned();
+    name.push(".prev");
+    PathBuf::from(name)
+}
+
+/// Open `path`, readable by this user alone, as the log of a new launch. The previous
+/// launch's log is first moved to [`previous_log_path`], replacing an older one, so a host
+/// id keeps two generations of each log: nothing grows across launches, and the log of a
+/// launch that crashed survives the launch that replaces it a moment later.
+///
+/// A move that fails (the file held open elsewhere, a permission) must not stop a launch:
+/// the log is then opened for append, as before, and the error is answered beside it for
+/// the caller to log.
+pub fn open_launch_log(path: &Path) -> io::Result<(std::fs::File, Option<io::Error>)> {
+    let previous = previous_log_path(path);
+    let kept = match std::fs::rename(path, &previous) {
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&previous, std::fs::Permissions::from_mode(0o600));
+            }
+            None
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => Some(error),
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true);
+    if kept.is_none() {
+        options.write(true).truncate(true);
+    } else {
+        options.append(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    Ok((options.open(path)?, kept))
+}
+
 /// Create `dir` (and its parents) readable by this user alone.
 pub fn private_dir(dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
@@ -214,16 +261,26 @@ pub fn write_record(path: &Path, record: &HolderRecord) -> io::Result<()> {
     write_private_atomically(path, &bytes)
 }
 
-/// The record at `path`; `None` when there is none. A record that can't be read or parsed is
-/// an error, never taken for none: its processes may still run.
+/// The record at `path`; `None` when there is none. A record that can't be read or parsed,
+/// or that a later build wrote in a version this one doesn't know, is an error, never taken
+/// for none: its processes may still run.
 pub fn read_record(path: &Path) -> io::Result<Option<HolderRecord>> {
-    match std::fs::read(path) {
+    let record: HolderRecord = match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if record.version > RECORD_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the record is version {}, newer than this build's {RECORD_VERSION}",
+                record.version
+            ),
+        ));
     }
+    Ok(Some(record))
 }
 
 /// The one writer of a record once the holder is released. Every change goes through
@@ -437,10 +494,30 @@ mod tests {
         }
         let mut later: serde_json::Value = serde_json::to_value(record()).unwrap();
         later["a_later_field"] = serde_json::json!({"x": 1});
+        // Every identity the record embeds tolerates a field a later build adds too.
+        later["holder"]["identity"]["boot"] = serde_json::json!("b-1");
+        later["holder"]["a_later_field"] = serde_json::json!(true);
         std::fs::write(&path, later.to_string()).unwrap();
         assert_eq!(read_record(&path).unwrap(), Some(record()));
         std::fs::write(&path, b"{\"version\":1").unwrap();
         assert!(read_record(&path).is_err());
+    }
+
+    /// A record a later build wrote in a version this build doesn't know is unreadable,
+    /// never read as if it said what this build's fields mean.
+    #[test]
+    fn a_record_of_a_later_version_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = record_path(dir.path(), "opencode2");
+        let mut later: serde_json::Value = serde_json::to_value(record()).unwrap();
+        later["version"] = serde_json::json!(RECORD_VERSION + 1);
+        std::fs::write(&path, later.to_string()).unwrap();
+        let error = read_record(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            error.to_string().contains("newer than this build's"),
+            "{error}"
+        );
     }
 
     /// The holder is the record's only writer, and it serializes its changes: many changes

@@ -11,7 +11,9 @@
 //!   `holder:after_host_capture` (the host forked and waiting, unrecorded),
 //!   `holder:after_host_record` (recorded, not yet let go to run), `holder:after_start`
 //!   (the host let go to run; the holder not yet serving, so no instance can attach and
-//!   the orphan bound hasn't started).
+//!   the orphan bound hasn't started), `holder:attachment_closing` (an attachment's
+//!   connection has closed; the holder hasn't yet written it what was queued for it, nor
+//!   detached it).
 //! - `marker_dir`: where pause markers go, and where the test resumes a paused process.
 //! - `orphan_ms`: the orphan bound in place of [`super::process::ORPHAN_BOUND`].
 //! - `event_buffer`: how many host events the holder keeps, in place of
@@ -26,6 +28,8 @@
 //! - `serves_holder_protocols`, `serves_keeper_protocols` and `serves_plugin_protocols`:
 //!   the protocols the module serves, in place of this build's, so a test can run a module
 //!   that can't serve what its holders speak (read by the module).
+//! - `watcher_panics`: the holder's watcher panics on its first pass, as an unexpected
+//!   fault would (read by the holder).
 //!
 //! Only builds with debug assertions or the `test-support` feature read it; a release build
 //! has none of this code, so production never honours the variable.
@@ -68,6 +72,8 @@ pub struct Override {
     pub serves_keeper_protocols: Option<Vec<String>>,
     #[serde(default)]
     pub serves_plugin_protocols: Option<Vec<String>>,
+    #[serde(default)]
+    pub watcher_panics: bool,
 }
 
 /// The override this process runs under, read once.
@@ -100,6 +106,7 @@ pub fn get() -> &'static Override {
         serves_holder_protocols: None,
         serves_keeper_protocols: None,
         serves_plugin_protocols: None,
+        watcher_panics: false,
     };
     &NONE
 }

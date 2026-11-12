@@ -213,7 +213,7 @@ impl Rpc {
         let answer =
             serde_json::json!({"type": "extension_ui_response", "id": id, "cancelled": true});
         if let Written::Done = self.write_line(&answer.to_string()).await {
-            eprintln!("holder_question_cancelled: id={id}");
+            log_line!("holder_question_cancelled: id={id}");
         }
     }
 

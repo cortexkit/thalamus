@@ -12,7 +12,8 @@
 //!   instance's reads still open are cancelled: their connection to the host closes, so the
 //!   host sees its caller gone, and their answers stop.
 //! - **Mutations** (every other method) carry an op id ([`OP_HEADER`]), and one without is
-//!   refused. Each is kept as an op record, as the control protocol's `mutate` keeps one:
+//!   refused. Each is kept as an op record, as the control protocol's `mutate` keeps one
+//!   (for as long as [`super::ops`] says):
 //!   `done` with the host's answer, `done` with `not_sent` when it never reached the host,
 //!   or `unknown` when it may have taken effect and its answer is lost. An op id already
 //!   taken is answered from its record and never sent again; work naming the conflict key
@@ -21,7 +22,8 @@
 //!   that is displaced, never cuts an op short.
 //! - A request from a displaced generation, or with a token the holder never issued, is
 //!   refused before the host sees anything. Every refusal reads the request's body first, so
-//!   the connection is never reset under a caller still writing.
+//!   the connection is never reset under a caller still writing; for a request that shows
+//!   no grant, only the body's first 4 KiB, and the connection then closes.
 //!
 //! A reader outside any module instance (an offline command) asks for a read-only grant on
 //! the control protocol (`read_grant`); it may read, never mutate, and its grant and its
@@ -68,6 +70,10 @@ pub const OP_ANSWER_BYTES: usize = 1 << 20;
 /// How much of a refused request's body is read, and for how long, before the refusal.
 const REFUSED_BODY_BYTES: usize = 16 << 20;
 const REFUSED_BODY_WITHIN: Duration = Duration::from_secs(10);
+/// The same for a request that hasn't shown a grant: anyone on this machine can send one,
+/// so the holder reads only a little of it, and closes the connection after answering.
+const UNPROVEN_BODY_BYTES: usize = 4 << 10;
+const UNPROVEN_BODY_WITHIN: Duration = Duration::from_secs(1);
 
 /// How many displaced generations' tokens the holder remembers, so a request carrying one
 /// is told its generation is stale rather than that it was never admitted.
@@ -374,6 +380,24 @@ async fn refuse(body: Incoming, refusal: Refusal) -> Response<ProxyBody> {
     refusal.answer()
 }
 
+/// Refuse a request that hasn't shown a grant. Its body is read only to its first
+/// [`UNPROVEN_BODY_BYTES`], so a client still writing a small upload sees the answer rather
+/// than a reset (as macOS shows it), and the connection is closed after the answer, so the
+/// rest of a large one is never read or kept.
+async fn refuse_unproven(body: Incoming, refusal: Refusal) -> Response<ProxyBody> {
+    let _ = tokio::time::timeout(
+        UNPROVEN_BODY_WITHIN,
+        Limited::new(body, UNPROVEN_BODY_BYTES).collect(),
+    )
+    .await;
+    let mut answer = refusal.answer();
+    answer.headers_mut().insert(
+        header::CONNECTION,
+        header::HeaderValue::from_static("close"),
+    );
+    answer
+}
+
 /// Read a request's body that won't be sent, bounded, so the caller isn't reset while
 /// it is still writing.
 async fn drain(body: Incoming) {
@@ -395,7 +419,7 @@ fn valid_subject(value: &[u8]) -> Option<String> {
 /// names that op (`op_id`, and its `subject` or null), so the instance can read from the
 /// host what it did and resolve it; `error` carries the code too, as every other refusal
 /// of this listener does.
-fn admission_refused(refusal: super::process::OpRefusal) -> Response<ProxyBody> {
+fn admission_refused(refusal: super::ops::OpRefusal) -> Response<ProxyBody> {
     let mut body = serde_json::json!({
         "error": refusal.code,
         "code": refusal.code,
@@ -466,7 +490,7 @@ pub(super) async fn handle(
         Some(text) => match text.parse::<u64>() {
             Ok(generation) => Some(generation),
             Err(_) => {
-                return Ok(refuse(
+                return Ok(refuse_unproven(
                     body,
                     Refusal {
                         status: StatusCode::BAD_REQUEST,
@@ -480,6 +504,9 @@ pub(super) async fn handle(
     };
     let caller = match proxy.caller(token, generation) {
         Ok(caller) => caller,
+        Err(refusal) if refusal.status == StatusCode::UNAUTHORIZED => {
+            return Ok(refuse_unproven(body, refusal).await)
+        }
         Err(refusal) => return Ok(refuse(body, refusal).await),
     };
     let Some(control) = holder.control().cloned() else {
@@ -571,12 +598,21 @@ pub(super) async fn handle(
         Ok(false) => {
             // Taken before: answered from its record once it settles, never sent again.
             drain(body).await;
-            Ok(from_record(holder.settled(&op_id).await))
+            Ok(match holder.settled(&op_id).await {
+                Some(op) => from_record(op),
+                None => json_answer(
+                    StatusCode::CONFLICT,
+                    &serde_json::json!({
+                        "error": code::NO_SUCH_OP,
+                        "message": format!("op {op_id} was sent once and is done; its record is gone"),
+                    }),
+                ),
+            })
         }
         Ok(true) => Ok(mutate(
             holder,
             control,
-            op_id,
+            (op_id, once),
             (generation, method, path),
             headers,
             body,
@@ -662,11 +698,12 @@ fn from_record(op: OpRecord) -> Response<ProxyBody> {
 }
 
 /// Send a new mutation on a task of its own, which records its outcome whatever becomes
-/// of the caller, and pass its answer to the caller as it arrives.
+/// of the caller, and pass its answer to the caller as it arrives. The record of a `once`
+/// op keeps no answer body: nobody can ask for it again.
 async fn mutate(
     holder: Arc<Holder>,
     control: HostControl,
-    op_id: String,
+    (op_id, once): (String, bool),
     mutation: (u64, String, String),
     headers: Vec<(header::HeaderName, header::HeaderValue)>,
     body: Incoming,
@@ -712,7 +749,9 @@ async fn mutate(
             while let Some(frame) = body.frame().await {
                 let frame = frame.map_err(|error| error.to_string())?;
                 if let Some(data) = frame.data_ref() {
-                    if kept.len() + data.len() <= OP_ANSWER_BYTES {
+                    if once {
+                        // Nothing to keep: the record goes once the op is done.
+                    } else if kept.len() + data.len() <= OP_ANSWER_BYTES {
                         kept.extend_from_slice(data);
                     } else {
                         too_long = true;
@@ -727,7 +766,9 @@ async fn mutate(
         .unwrap_or_else(|_| Err("no answer in time".into()));
         match drained {
             Ok(()) => {
-                let body = if too_long {
+                let body = if once {
+                    serde_json::Value::Null
+                } else if too_long {
                     serde_json::json!({"too_long": true})
                 } else {
                     serde_json::from_slice(&kept).unwrap_or_else(|_| {

@@ -491,7 +491,10 @@ fn an_unverified_pin_is_refused() {
         let refused =
             pinned::PinnedProcess::open_with(&recorded, uid, fake_pidfd, |_| Ok(found.clone()));
         assert!(
-            matches!(refused, Err(IdentityError::Mismatch(4400))),
+            matches!(
+                refused,
+                Err(pinned::PinError::Refused(IdentityError::Mismatch(4400)))
+            ),
             "{found:?} as {uid} was pinned: {refused:?}"
         );
     }
@@ -503,6 +506,55 @@ fn an_unverified_pin_is_refused() {
             |_| panic!("a descriptor was opened for {pid}"),
             |_| unreachable!(),
         );
-        assert!(matches!(refused, Err(IdentityError::Mismatch(_))), "{pid}");
+        assert!(
+            matches!(
+                refused,
+                Err(pinned::PinError::Refused(IdentityError::Mismatch(_)))
+            ),
+            "{pid}"
+        );
     }
+}
+
+/// A system that refuses `pidfd_open` itself (no such call before Linux 5.3, or a seccomp
+/// profile that refuses it) offers no handle at all, which is told apart from a handle that
+/// opened and didn't verify, or one that failed for another reason.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_system_without_pidfds_is_told_apart_from_a_refused_pin() {
+    let recorded = task(4500, 4500, "boot:100");
+    let failing = |errno| {
+        pinned::PinnedProcess::open_with(
+            &recorded,
+            501,
+            move |_| Err(io::Error::from_raw_os_error(errno)),
+            |_| panic!("the identity was read without a descriptor"),
+        )
+    };
+    for errno in [libc::ENOSYS, libc::EPERM] {
+        assert!(
+            matches!(failing(errno), Err(pinned::PinError::Unavailable(_))),
+            "{errno}"
+        );
+    }
+    for errno in [libc::ESRCH, libc::EMFILE, libc::EINVAL] {
+        assert!(
+            matches!(
+                failing(errno),
+                Err(pinned::PinError::Refused(IdentityError::Io(_)))
+            ),
+            "{errno}"
+        );
+    }
+}
+
+/// An identity a later build wrote with a field this build doesn't know reads as the same
+/// identity: records other builds read embed it.
+#[test]
+fn an_identity_ignores_a_field_a_later_build_adds() {
+    let read: ProcessIdentity = serde_json::from_value(serde_json::json!({
+        "pid": 4600, "start": "boot:100", "group": 4600, "uid": 501, "boot": "b-1"
+    }))
+    .unwrap();
+    assert_eq!(read, task(4600, 4600, "boot:100"));
 }

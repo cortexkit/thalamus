@@ -7,6 +7,16 @@ pub const SUPERVISOR_ARGUMENT: &str = "--internal-thalamus-host-supervisor";
 pub const SUPERVISOR_PROTOCOL: &str = "thalamus-host-supervisor/3";
 pub const VERSION_SKEW_EXIT_CODE: i32 = 78;
 
+/// Write one line to the supervisor's stderr. A write that fails, on a full disk say, is
+/// ignored: `eprintln!` panics when its write fails, and a keeper that panicked would leave
+/// its host without the stop ladder it exists to run.
+macro_rules! log_line {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 /// The supervisor's stop ladder: SIGTERM to the host's PID, then SIGKILL this long after,
 /// then reap. The grace is when SIGKILL is sent, not a bound on the host's disappearance.
 /// A keeper stops its host with the same ladder.
@@ -234,7 +244,7 @@ pub fn supervisor_entry(own_identity: &str) -> Option<i32> {
     }
     let expected_identity = args.next();
     if expected_identity.as_deref() != Some(std::ffi::OsStr::new(own_identity)) {
-        eprintln!("host_supervisor_version_skew");
+        log_line!("host_supervisor_version_skew");
         return Some(VERSION_SKEW_EXIT_CODE);
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]

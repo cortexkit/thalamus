@@ -376,8 +376,13 @@ impl Rig {
 impl Drop for Rig {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            // What the case's own processes wrote, for a failure that happened in them.
+            // What the case's own processes wrote, for a failure that happened in them. Only
+            // a plain file is read: a log a case points at a device (`/dev/full` reads as
+            // endless zeros) is named, not read.
             let tail = |path: PathBuf| {
+                if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+                    return format!("--- {}: not a plain file", path.display());
+                }
                 let text = std::fs::read_to_string(&path).unwrap_or_default();
                 let start = text.len().saturating_sub(4096);
                 let start = (start..=text.len())
@@ -1073,6 +1078,65 @@ fn a_paused_keeper_leaves_its_host_running_and_unreplaced() {
     });
 }
 
+/// A holder whose log can't be written (a full disk; here its log is `/dev/full`) still
+/// does its work: a log line it can't write is dropped, never a panic that ends the task
+/// that logged. When its keeper dies the holder still stops the host, records
+/// `keeper_lost`, and exits once the next instance has heard it; the keeper's own logging
+/// to the same file can't panic either.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_holder_with_a_full_log_still_stops_its_host_when_its_keeper_dies() {
+    let rig = Rig::new("holder-full-log");
+    record::private_dir(&rig.dir()).unwrap();
+    std::os::unix::fs::symlink("/dev/full", record::holder_log_path(&rig.dir(), HOST_ID)).unwrap();
+    rig.launch(&rig.spec(600)).unwrap();
+    let record = wait_for_host(&rig);
+    let host = record.host.clone().unwrap().identity;
+    let keeper = record.keeper.clone().unwrap().identity;
+    wait_until(Duration::from_secs(10), "the host to run", || {
+        std::fs::read_link(format!("/proc/{}/exe", host.pid)).is_ok_and(|exe| exe == rig.host)
+    });
+    assert!(signal_process(&keeper, KILL).unwrap());
+    wait_until(
+        thalamus_host_supervisor::NOTICE_MARGIN
+            + thalamus_host_supervisor::KEEPER_GRACE
+            + thalamus_host_supervisor::REAP_MARGIN
+            + Duration::from_secs(1),
+        "the host proven gone after its keeper's death",
+        || thalamus_harness::process_identity::proven_gone(&host),
+    );
+    // The end waits for the next instance, which hears it; the holder then exits.
+    wait_until(Duration::from_secs(10), "the recorded end", || {
+        rig.record()
+            .is_some_and(|record| record.exit_reason == Some(ExitReason::KeeperLost))
+    });
+    let credentials = rig.credentials();
+    runtime().block_on(async {
+        let attached = client::hello(&credentials, "instance-a", 1).await.unwrap();
+        assert_eq!(
+            attached.exit.map(|exit| exit.reason),
+            Some(ExitReason::KeeperLost)
+        );
+    });
+    wait_until(stop_bound(), "the holder's exit", || {
+        record::absence(&rig.record().unwrap()) == Absence::Gone
+    });
+}
+
+/// A holder whose watcher panics leaves at once: nothing else would notice its host's end
+/// or its keeper's loss. Its keeper then sees it gone and stops the host.
+#[test]
+fn a_holder_whose_watcher_panics_exits_and_its_keeper_stops_the_host() {
+    let mut rig = Rig::new("holder-watcher-panic");
+    let spec = rig.spec(600);
+    rig.standin_spec(json!({"watcher_panics": true}), &spec);
+    let host = wait_for_host(&rig).host.unwrap().identity;
+    wait_until(stop_bound(), "holder, keeper and host gone", || {
+        record::absence(&rig.record().unwrap()) == Absence::Gone
+    });
+    assert!(thalamus_harness::process_identity::proven_gone(&host));
+}
+
 /// The time in nanoseconds since the epoch, as `date +%s%N` prints it.
 fn now_nanos() -> u128 {
     std::time::SystemTime::now()
@@ -1321,6 +1385,9 @@ fn standin_http_host() {
         .unwrap();
     }
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    // What a host may print when it logs a request: its password, raw and in the form a
+    // client sends it. The holder's copy into the host log must mask both.
+    eprintln!("stand-in host password {password} authorization {expected}");
     {
         use std::io::Write;
         let mut out = std::io::stdout().lock();
@@ -1347,6 +1414,7 @@ fn standin_http_host() {
 /// `q-start`), and then appends each line it reads to `received`, acting on:
 /// - `{"type":"ask","id":..}`: asks that question;
 /// - `{"type":"emit","count":n}`: writes `n` records `{"type":"event","n":k}`;
+/// - `{"type":"long","bytes":n}`: writes one record at least `n` bytes long;
 /// - `{"type":"deaf"}`: never reads its stdin again, and sleeps until it is killed.
 ///
 /// It ignores SIGTERM, and at the end of its stdin it appends `stdin closed` to `received`
@@ -1393,6 +1461,10 @@ fn standin_rpc_host() {
                 for n in 1..=record["count"].as_u64().unwrap_or(0) {
                     say(json!({"type": "event", "n": n}));
                 }
+            }
+            Some("long") => {
+                let bytes = record["bytes"].as_u64().unwrap_or(0) as usize;
+                say(json!({"type": "long", "pad": "x".repeat(bytes)}));
             }
             Some("deaf") => loop {
                 std::thread::sleep(Duration::from_secs(3600));
@@ -1497,9 +1569,14 @@ fn serve_http(
             }
             let mut guard = streams.lock().unwrap();
             let (next, open) = &mut *guard;
+            let pad = "x".repeat(param("pad").parse::<usize>().unwrap_or(0));
             for _ in 0..request["count"].as_u64().unwrap_or(0) {
                 *next += 1;
-                let event = format!("data: {}\n\n", json!({"n": *next}));
+                let event = if pad.is_empty() {
+                    format!("data: {}\n\n", json!({"n": *next}))
+                } else {
+                    format!("data: {}\n\n", json!({"n": *next, "pad": pad}))
+                };
                 open.retain_mut(|open| open.write_all(event.as_bytes()).is_ok());
             }
             if request["close"].as_bool() == Some(true) {
@@ -1622,6 +1699,80 @@ fn emit(attachment: &Attachment, count: u64, op_id: &str, close: bool) {
         &[("x-thalamus-op", op_id)],
     );
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+}
+
+/// The next line longer than 1 MiB that `attachment` takes from the stand-in line host, as
+/// the holder forwarded it. A catch-up on the way fails.
+async fn long_line(attachment: &mut Attachment) -> String {
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(10), attachment.next())
+            .await
+            .unwrap_or_else(|_| panic!("no long line"))
+            .unwrap()
+            .expect("the holder closed the connection");
+        match message {
+            FromHolder::Event { data, .. } if data.len() > 1 << 20 => return data,
+            FromHolder::CatchUp { reason, .. } if reason != "fresh" => {
+                panic!("a catch-up ({reason}) in place of a line")
+            }
+            _ => {}
+        }
+    }
+}
+
+/// No single host event may overflow the control line. A host with a control listener
+/// has an event larger than 1 MiB replaced by a break, so the instance catches up; the
+/// events around it arrive as usual.
+#[test]
+fn a_control_hosts_event_too_large_to_forward_becomes_a_catch_up() {
+    let rig = Rig::new("holder-event-too-large");
+    rig.launch(&rig.http_spec()).unwrap();
+    wait_for_host(&rig);
+    wait_until(Duration::from_secs(10), "the holder's event stream", || {
+        rig.event_streams() == 1
+    });
+    let credentials = rig.credentials();
+    runtime().block_on(async {
+        let mut a = client::hello(&credentials, "instance-a", 1).await.unwrap();
+        a.subscribe(None).await.unwrap();
+        assert_eq!(stream_of(&mut a, 1).await, ["catch_up fresh 1"]);
+        emit(&a, 1, "emit-small", false);
+        let grant = a.proxy.clone().unwrap();
+        let (status, _, _) = tokio::task::spawn_blocking(move || {
+            proxy_call(
+                &grant,
+                Some(1),
+                "POST",
+                &format!("/emit?count=1&pad={}", 2 << 20),
+                &[("x-thalamus-op", "emit-big")],
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, 200);
+        emit(&a, 1, "emit-after", false);
+        assert_eq!(stream_of(&mut a, 3).await, ["1:1", "catch_up gap 3", "3:3"]);
+    });
+}
+
+/// A line-record host's line longer than 1 MiB is not turned into a catch-up: it reaches
+/// the instance cut to `RECORD_KEEP` bytes, one more than the module's reader keeps whole,
+/// so that reader still sees an over-long line.
+#[test]
+fn a_line_hosts_long_line_arrives_cut_not_as_a_catch_up() {
+    let rig = Rig::new("holder-rpc-long");
+    rig.launch(&rig.rpc_spec()).unwrap();
+    wait_for_host(&rig);
+    let credentials = rig.credentials();
+    runtime().block_on(async {
+        let mut a = client::hello(&credentials, "instance-a", 1).await.unwrap();
+        a.subscribe(None).await.unwrap();
+        a.mutate(line("long-1", json!({"type": "long", "bytes": 2 << 20})))
+            .await
+            .unwrap();
+        let cut = long_line(&mut a).await;
+        assert_eq!(cut.len(), thalamus_harness_module::holder::rpc::RECORD_KEEP);
+    });
 }
 
 /// The plugin reaches the module only through the holder's plugin listener and token: a
@@ -1899,6 +2050,24 @@ fn a_line_host_takes_each_line_once_and_its_questions_never_block() {
             .await
             .unwrap();
         assert_eq!(again.state, OpState::Done);
+        // A line marked once gets its answer, and leaves no record behind it.
+        let before = op_counts(&credentials).await;
+        let once = a
+            .mutate(Mutation {
+                once: true,
+                ..line("note-once", json!({"type": "note", "tag": "once"}))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                once.state,
+                once.once,
+                &once.result.as_ref().unwrap()["written"]
+            ),
+            (OpState::Done, true, &json!(true))
+        );
+        assert_eq!(op_counts(&credentials).await, before);
 
         // A question while `a` is attached is left to `a`.
         a.mutate(line("ask-1", json!({"type": "ask", "id": "q-attached"})))
@@ -2002,25 +2171,27 @@ fn a_stop_ends_a_line_host_that_never_reads_its_stdin_within_the_grace() {
         });
         // A pipe holds 64 KiB on Linux: this line's write blocks once the pipe is full.
         let big = line("big-1", json!({"type": "note", "pad": "x".repeat(1 << 20)}));
-        let writer = credentials.clone();
-        let blocked = tokio::spawn(async move { client::mutate_once(&writer, 1, big).await });
+        let blocked = tokio::spawn(async move {
+            let answer = a.mutate(big).await;
+            (a, answer)
+        });
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(
             !blocked.is_finished(),
             "a line its host doesn't read was answered: {:?}",
-            blocked.await
+            blocked.await.map(|(_, answer)| answer)
         );
-        a.stop("test").await.unwrap();
+        client::stop_once(&credentials, 1, "test").await.unwrap();
         wait_until(
             thalamus_harness_module::holder::rpc::STDIN_GRACE + stop_bound(),
             "the host's end within the stop's grace and the keeper's ladder",
             || thalamus_harness::process_identity::proven_gone(&host),
         );
-        let cut = tokio::time::timeout(Duration::from_secs(10), blocked)
+        let (_, cut) = tokio::time::timeout(Duration::from_secs(10), blocked)
             .await
             .expect("the cut-off line was never answered")
-            .unwrap()
             .unwrap();
+        let cut = cut.unwrap();
         assert_eq!(cut.state, OpState::Unknown, "{cut:?}");
         assert_eq!(cut.result.as_ref().unwrap()["error"], "lost", "{cut:?}");
     });
@@ -2345,6 +2516,437 @@ fn an_unknown_proxied_mutation_blocks_conflicting_work_and_is_never_resent() {
         assert_eq!(status, 200);
     });
     assert_eq!(rig.mutations("after"), 1);
+}
+
+/// A host that exits in the same instant its attachment closes still has its end heard.
+/// The end is holder state, not a message in the closing connection's queue, so the next
+/// `hello` is welcomed with it and the holder then exits, rather than living on with a host
+/// that no longer runs and that no instance can be told has ended.
+#[test]
+fn a_hosts_end_is_kept_when_its_attachment_closes_in_the_same_instant() {
+    let mut rig = Rig::new("holder-exit-kept");
+    let spec = rig.http_spec();
+    let point = "holder:attachment_closing";
+    let overrides = json!({"pause_at": point, "marker_dir": rig.markers});
+    rig.standin_spec(overrides, &spec);
+    let host = wait_for_host(&rig).host.unwrap().identity;
+    let credentials = rig.credentials();
+    runtime().block_on(async {
+        let a = client::hello(&credentials, "instance-a", 1).await.unwrap();
+        drop(a);
+    });
+    let paused = rig.markers.join("paused-holder-attachment_closing");
+    wait_until(
+        Duration::from_secs(10),
+        "the closed attachment held",
+        || paused.exists(),
+    );
+    // The host ends while the closed connection still holds the holder's queue for it.
+    rig.kill(&host);
+    wait_until(Duration::from_secs(10), "the host's end recorded", || {
+        rig.record()
+            .is_some_and(|record| record.exit_reason == Some(ExitReason::HostExited))
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    rig.resume(point);
+    runtime().block_on(async {
+        let b = client::hello(&credentials, "instance-b", 2).await.unwrap();
+        assert_eq!(
+            b.exit.as_ref().map(|exit| exit.reason),
+            Some(ExitReason::HostExited),
+            "the next instance wasn't told the host ended"
+        );
+    });
+    wait_until(
+        Duration::from_secs(10),
+        "the holder's exit once its end was heard",
+        || record::absence(&rig.record().unwrap()) == Absence::Gone,
+    );
+}
+
+/// The host's stderr reaches its log only through the holder's copy, which masks the host's
+/// password both as it is and in the Basic form a client sends it in.
+#[test]
+fn a_hosts_password_never_reaches_its_log() {
+    let rig = Rig::new("holder-log-masked");
+    rig.launch(&rig.http_spec()).unwrap();
+    wait_for_host(&rig);
+    let host_log = record::host_log_path(&rig.dir(), HOST_ID);
+    wait_until(
+        Duration::from_secs(10),
+        "the host's line in its log",
+        || {
+            std::fs::read_to_string(&host_log)
+                .is_ok_and(|text| text.contains("stand-in host password"))
+        },
+    );
+    let text = std::fs::read_to_string(&host_log).unwrap();
+    let line = text
+        .lines()
+        .find(|line| line.contains("stand-in host password"))
+        .unwrap();
+    assert_eq!(
+        line,
+        "stand-in host password [redacted] authorization [redacted]"
+    );
+}
+
+/// Launch, under the case's host id, a host that writes `out-<n>` on its stdout and
+/// `err-<n>` on its stderr and exits; then hear its end, so its holder exits and the host
+/// id can launch again.
+fn launch_writer_and_end(rig: &Rig, n: u32) {
+    let spec = LaunchSpec {
+        program: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            format!("printf 'out-{n}\\n'; printf 'err-{n}\\n' >&2"),
+        ],
+        ..rig.spec(600)
+    };
+    rig.launch(&spec).unwrap();
+    wait_until(Duration::from_secs(10), "the host's end recorded", || {
+        rig.record()
+            .is_some_and(|record| record.exit_reason == Some(ExitReason::HostExited))
+    });
+    let credentials = rig.credentials();
+    runtime().block_on(async {
+        let attached = client::hello(&credentials, "instance", 1).await.unwrap();
+        assert!(attached.exit.is_some());
+    });
+    wait_until(stop_bound(), "the holder's exit", || {
+        record::absence(&rig.record().unwrap()) == Absence::Gone
+    });
+}
+
+/// Each launch keeps the previous launch's logs as `.prev` and starts its own fresh: the
+/// host's output and the holder's log hold one launch each, and a third launch drops the
+/// first's, so nothing grows across launches and a crashed launch's log survives the next.
+#[test]
+fn a_launch_keeps_one_previous_generation_of_each_log() {
+    let rig = Rig::new("holder-log-rotation");
+    let host_log = record::host_log_path(&rig.dir(), HOST_ID);
+    let holder_log = record::holder_log_path(&rig.dir(), HOST_ID);
+    let previous = record::previous_log_path;
+    let read = |path: &std::path::Path| std::fs::read_to_string(path).unwrap_or_default();
+    record::private_dir(&rig.dir()).unwrap();
+    std::fs::write(&holder_log, "before the first launch\n").unwrap();
+
+    launch_writer_and_end(&rig, 1);
+    let first = read(&host_log);
+    assert!(
+        first.contains("out-1") && first.contains("err-1"),
+        "{first}"
+    );
+    assert_eq!(read(&previous(&holder_log)), "before the first launch\n");
+    assert!(!read(&holder_log).contains("before the first launch"));
+
+    launch_writer_and_end(&rig, 2);
+    let second = read(&host_log);
+    assert!(
+        second.contains("out-2") && !second.contains("out-1"),
+        "{second}"
+    );
+    assert!(read(&previous(&host_log)).contains("out-1"));
+
+    launch_writer_and_end(&rig, 3);
+    assert!(read(&host_log).contains("out-3"));
+    let kept = read(&previous(&host_log));
+    assert!(kept.contains("out-2") && !kept.contains("out-1"), "{kept}");
+    #[cfg(unix)]
+    for path in [previous(&host_log), previous(&holder_log)] {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{}", path.display());
+    }
+}
+
+/// A previous log that can't be kept aside (here `.prev` is a directory with something in
+/// it, so the move fails) never stops a launch: the log is appended to, as before.
+#[test]
+fn a_log_that_cant_be_kept_aside_is_appended_to() {
+    let rig = Rig::new("holder-log-rotation-fails");
+    let host_log = record::host_log_path(&rig.dir(), HOST_ID);
+    record::private_dir(&rig.dir()).unwrap();
+    let blocked = record::previous_log_path(&host_log);
+    std::fs::create_dir_all(blocked.join("inside")).unwrap();
+    launch_writer_and_end(&rig, 1);
+    launch_writer_and_end(&rig, 2);
+    let text = std::fs::read_to_string(&host_log).unwrap();
+    assert!(text.contains("out-1") && text.contains("out-2"), "{text}");
+    assert!(blocked.join("inside").is_dir());
+}
+
+/// The holder's op record counts, as `describe` reports them: all, and the keyed ones.
+async fn op_counts(credentials: &client::Credentials) -> (u64, u64) {
+    let described = client::describe(credentials).await.unwrap();
+    (described.op_records, described.kept_ops)
+}
+
+/// Op records live as long as their op id can come back. A `once` op leaves no record
+/// when it is done, and keeps no answer body. A `once` op that ends `unknown` stays: it
+/// blocks its conflict key, is listed with its mark and subject to the next instance, and
+/// is dropped when that instance resolves it. An unmarked op is keyed: its record is kept,
+/// so a later instance sending its id again is answered from it and the host sees it once.
+#[test]
+fn op_records_are_kept_only_while_their_op_id_can_come_back() {
+    let rig = Rig::new("holder-op-records");
+    rig.launch(&rig.http_spec()).unwrap();
+    wait_for_host(&rig);
+    let credentials = rig.credentials();
+    runtime().block_on(async {
+        let a = client::hello(&credentials, "instance-a", 1).await.unwrap();
+        let call = |grant: &ProxyGrant,
+                    generation,
+                    path: &'static str,
+                    headers: &[(&'static str, &str)]| {
+            let grant = grant.clone();
+            let headers: Vec<(&'static str, String)> = headers
+                .iter()
+                .map(|(name, value)| (*name, (*value).to_owned()))
+                .collect();
+            tokio::task::spawn_blocking(move || {
+                let headers: Vec<_> = headers
+                    .iter()
+                    .map(|(name, value)| (*name, value.as_str()))
+                    .collect();
+                proxy_call(&grant, Some(generation), "POST", path, &headers)
+            })
+        };
+        let grant_a = a.proxy.clone().unwrap();
+        for n in 0..50 {
+            let op = format!("once-{n}");
+            let (status, _, _) = call(
+                &grant_a,
+                1,
+                "/mutate?name=once",
+                &[
+                    ("x-thalamus-op", &op),
+                    ("x-thalamus-op-once", "1"),
+                    ("x-thalamus-conflict", "s"),
+                ],
+            )
+            .await
+            .unwrap();
+            assert_eq!(status, 200);
+        }
+        assert_eq!(
+            op_counts(&credentials).await,
+            (0, 0),
+            "done once ops left records"
+        );
+
+        let (status, _, _) = call(
+            &grant_a,
+            1,
+            "/mutate?name=keyed",
+            &[("x-thalamus-op", "keyed-1")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200);
+        let (status, _, body) = call(
+            &grant_a,
+            1,
+            "/mutate?name=lost&mode=lost",
+            &[
+                ("x-thalamus-op", "once-lost"),
+                ("x-thalamus-op-once", "1"),
+                ("x-thalamus-op-subject", "msg_lost"),
+                ("x-thalamus-conflict", "s"),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (502, "outcome_unknown")
+        );
+        assert_eq!(op_counts(&credentials).await, (2, 1));
+        let (status, _, body) = call(
+            &grant_a,
+            1,
+            "/mutate?name=blocked",
+            &[
+                ("x-thalamus-op", "once-blocked"),
+                ("x-thalamus-op-once", "1"),
+                ("x-thalamus-conflict", "s"),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (409, "blocked_by_unknown_op")
+        );
+
+        let mut b = client::hello(&credentials, "instance-b", 2).await.unwrap();
+        let listed: Vec<_> = b
+            .ops
+            .iter()
+            .map(|op| (op.op_id.as_str(), op.state, op.once, op.subject.as_deref()))
+            .collect();
+        assert_eq!(
+            listed,
+            [("once-lost", OpState::Unknown, true, Some("msg_lost"))]
+        );
+        let grant_b = b.proxy.clone().unwrap();
+        let (status, head, body) = call(
+            &grant_b,
+            2,
+            "/mutate?name=keyed",
+            &[("x-thalamus-op", "keyed-1")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200);
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("x-thalamus-op-replayed: true"),
+            "{head}"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["done"],
+            "keyed"
+        );
+
+        b.resolve("once-lost", json!({"landed": false}))
+            .await
+            .unwrap();
+        assert_eq!(
+            op_counts(&credentials).await,
+            (1, 1),
+            "a resolved once op was kept"
+        );
+        let (status, _, _) = call(
+            &grant_b,
+            2,
+            "/mutate?name=blocked",
+            &[
+                ("x-thalamus-op", "once-blocked"),
+                ("x-thalamus-op-once", "1"),
+                ("x-thalamus-conflict", "s"),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(op_counts(&credentials).await, (1, 1));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+    assert_eq!(rig.mutations("once"), 50);
+    assert_eq!(rig.mutations("keyed"), 1, "a keyed op was sent again");
+    assert_eq!(rig.mutations("lost"), 1);
+    assert_eq!(rig.mutations("blocked"), 1);
+}
+
+/// A raw connection to the holder's control listener that has read the challenge, with a
+/// read timeout so a test never waits for ever.
+fn control_connection(credentials: &Credentials) -> std::io::BufReader<std::net::TcpStream> {
+    use std::io::BufRead;
+    let stream = std::net::TcpStream::connect(&credentials.endpoint).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let mut reader = std::io::BufReader::new(stream);
+    let mut challenge = String::new();
+    reader.read_line(&mut challenge).unwrap();
+    assert!(challenge.contains("challenge"), "{challenge}");
+    reader
+}
+
+/// What the holder writes next on `connection` until it closes it: its lines, or the read
+/// error that ended them.
+fn until_closed(
+    connection: &mut std::io::BufReader<std::net::TcpStream>,
+) -> Result<String, std::io::Error> {
+    use std::io::Read;
+    let mut rest = String::new();
+    connection.read_to_string(&mut rest).map(|_| rest)
+}
+
+/// Before a control connection proves it holds the secret, the holder reads no more than
+/// a short first message, waits a short while for it, and keeps only a few such
+/// connections: a long line is refused without being read on, a silent connection is
+/// refused once its wait is up, and a new connection past the limit closes the oldest.
+/// A connection that proves itself is served as before.
+#[test]
+fn a_control_connection_is_bounded_until_it_proves_the_secret() {
+    use std::io::Write;
+    let rig = Rig::new("holder-unproven");
+    rig.launch(&rig.spec(600)).unwrap();
+    wait_for_host(&rig);
+    let credentials = rig.credentials();
+
+    let mut long = control_connection(&credentials);
+    long.get_mut().write_all(&[b'x'; 5 << 10]).unwrap();
+    let answer = until_closed(&mut long).expect("a long first line was read on");
+    assert!(answer.contains("bad_request"), "{answer}");
+
+    let mut silent = control_connection(&credentials);
+    let asked = Instant::now();
+    let answer = until_closed(&mut silent).expect("a silent connection was kept open");
+    assert!(answer.contains("bad_request"), "{answer}");
+    assert!(
+        asked.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        asked.elapsed()
+    );
+
+    let mut oldest = control_connection(&credentials);
+    let mut others: Vec<_> = (0..16).map(|_| control_connection(&credentials)).collect();
+    assert_eq!(
+        until_closed(&mut oldest).expect("the oldest unproven connection was kept"),
+        "",
+        "the displaced connection was answered"
+    );
+    runtime().block_on(async {
+        let described = client::describe(&credentials).await.unwrap();
+        assert!(described.host_alive);
+    });
+    others.clear();
+}
+
+/// A host call that shows no grant is answered once the holder has read at most 4 KiB of
+/// its body, and its connection is closed: a caller declaring a huge upload and then
+/// stalling gets its refusal at once, and the holder never collects the rest.
+#[test]
+fn an_unauthorized_host_call_is_answered_without_its_body() {
+    use std::io::{Read, Write};
+    let rig = Rig::new("holder-proxy-unauthorized");
+    rig.launch(&rig.http_spec()).unwrap();
+    wait_for_host(&rig);
+    let credentials = rig.credentials();
+    let grant = runtime().block_on(async {
+        client::hello(&credentials, "instance-a", 1)
+            .await
+            .unwrap()
+            .proxy
+            .unwrap()
+    });
+    let address = grant.endpoint.strip_prefix("http://").unwrap();
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let head = format!(
+        "POST /mutate?name=forged HTTP/1.1\r\nhost: {address}\r\nauthorization: Bearer {}\r\nx-thalamus-generation: 1\r\nx-thalamus-op: forged\r\ncontent-length: {}\r\n\r\n",
+        "0".repeat(64),
+        64 << 20
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(&[b'x'; 4 << 10]).unwrap();
+    let asked = Instant::now();
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    let answered = asked.elapsed();
+    let answer = String::from_utf8_lossy(&answer);
+    assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
+    assert!(answer.contains("unauthorized"), "{answer}");
+    assert!(
+        answered < Duration::from_secs(3),
+        "the refusal waited for the rest of the upload: {answered:?}"
+    );
+    assert_eq!(rig.mutations("forged"), 0);
 }
 
 /// A reader outside any module instance reads through a read-only grant: it can't change

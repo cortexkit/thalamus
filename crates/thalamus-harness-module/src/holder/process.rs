@@ -7,6 +7,8 @@
 //! the control listener, the plugin listener and the host's event stream.
 
 use super::host_calls::{ControlSpec, HostControl};
+use super::host_log::{HostLog, HOST_LOG_BYTES};
+use super::ops::{NewOp, OpRefusal, OpTable};
 use super::overrides;
 use super::plugin::{PluginAnswer, PluginLink};
 use super::protocol::{self, code, ExitNotice, FromHolder, OpRecord, OpState, ToHolder};
@@ -18,7 +20,6 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-#[cfg(not(target_os = "linux"))]
 use thalamus_harness::process_identity::signal_process;
 use thalamus_harness::process_identity::{
     current_uid, proven_gone, read_identity, ProcessIdentity, KILL, TERM,
@@ -36,6 +37,36 @@ pub const WATCH_POLL: Duration = Duration::from_millis(50);
 /// the backstop for a restart whose new instance never attaches. The daemon ends the whole
 /// containment on every terminal stop, so this only matters when it doesn't.
 pub const ORPHAN_BOUND: Duration = Duration::from_secs(15 * 60);
+
+/// The largest event of a host with a control listener the holder forwards.
+///
+/// No single host event may overflow the control line it travels on
+/// ([`protocol::MAX_LINE`]). The events of a host with a control listener (OpenCode 2's
+/// server-sent events) have no bound of their own, so one larger than this is replaced by a
+/// break in the stream: the instance is sent a catch-up in its place and reads the host's
+/// state in full. A line-record host's lines (Pi's) need no such rule: they reach the
+/// holder already cut to [`super::rpc::RECORD_KEEP`], one byte more than the module's
+/// reader keeps whole, which is how that reader still sees an over-long line as one.
+pub const EVENT_BYTES: usize = 1 << 20;
+
+/// `event` as the holder forwards it: a break in its place when it is too large
+/// ([`EVENT_BYTES`]).
+fn forwardable(event: Option<String>) -> Option<String> {
+    match event {
+        Some(data) if data.len() > EVENT_BYTES => {
+            log_line!(
+                "holder_event_too_large: {} bytes; sent as a catch-up",
+                data.len()
+            );
+            None
+        }
+        event => event,
+    }
+}
+
+/// The holder's exit status when its watcher ended by a panic: 70, the usual status for
+/// an internal software error (`EX_SOFTWARE` in `sysexits.h`).
+const WATCHER_LOST_EXIT: i32 = 70;
 
 /// [`ORPHAN_BOUND`], or the test override's.
 fn orphan_bound() -> Duration {
@@ -157,7 +188,7 @@ pub fn run() -> i32 {
     match run_inner() {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("holder_failed: {error}");
+            log_line!("holder_failed: {error}");
             1
         }
     }
@@ -194,7 +225,7 @@ fn run_inner() -> io::Result<i32> {
     );
     drop(lines);
     if !released {
-        eprintln!("holder_not_released: the module's release never came");
+        log_line!("holder_not_released: the module's release never came");
         return Ok(0);
     }
     let path = record::record_path(&spec.dir, &spec.host_id);
@@ -286,10 +317,45 @@ struct LaunchedHost {
 }
 
 /// The host held by a pidfd opened while its keeper held it unreaped, verified against its
-/// recorded identity; or why it couldn't be. The only way the holder signals its host
+/// recorded identity, or why it couldn't be. The only way the holder signals its host
 /// itself on Linux, once its keeper has died ([`Holder::keeper_lost`]).
 #[cfg(target_os = "linux")]
-type HostPin = Result<thalamus_harness::process_identity::PinnedProcess, String>;
+type HostPin = Pin<thalamus_harness::process_identity::PinnedProcess>;
+
+/// How a host whose keeper died may be signalled, by what pinned it (`P`).
+///
+/// The two ways to have no pin differ in what the holder knows. A system that offers no
+/// pidfd at all is where macOS always is: no process can be pinned, and the identity
+/// re-check before a pid signal is the best there is, so the holder falls back to it. Were
+/// it to send nothing there, a keeper loss would leave a host nothing stops, and the
+/// module can't start another while it isn't proven gone. A handle that opened but didn't
+/// verify, or failed another way, says the pid may already name a different process, so
+/// the holder sends nothing at all.
+#[cfg(target_os = "linux")]
+enum Pin<P> {
+    Pinned(P),
+    /// This system has no handle to offer; the reason, for the log.
+    NoHandle(String),
+    /// No trustworthy handle; the reason, for the log.
+    Refused(String),
+}
+
+#[cfg(target_os = "linux")]
+impl HostPin {
+    fn open(host: &ProcessIdentity) -> Self {
+        use thalamus_harness::process_identity::{PinError, PinnedProcess};
+        match PinnedProcess::open(host) {
+            Ok(pinned) => Self::Pinned(pinned),
+            Err(error @ PinError::Unavailable(_)) => {
+                log_line!(
+                    "holder_host_unpinned: {error}; after a keeper loss the host is signalled by its pid, re-checked"
+                );
+                Self::NoHandle(error.to_string())
+            }
+            Err(error) => Self::Refused(error.to_string()),
+        }
+    }
+}
 
 /// Launch the keeper, then the host under it, recording each before the next step: the
 /// keeper before it forks the host, the host before it runs. Runs on the main thread.
@@ -333,40 +399,42 @@ fn launch_host(
         password
     });
     secrets.extend(password.clone());
+    // The form a client sends it in, which a host may print when it logs a request.
+    if let (Some(control), Some(password)) = (&spec.control, &password) {
+        use base64::Engine;
+        secrets.push(format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD
+                .encode(format!("{}:{password}", control.username))
+        ));
+    }
     if let Some(cwd) = &spec.cwd {
         command.current_dir(cwd);
     }
     let log = {
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+        let path = record::host_log_path(&spec.dir, &spec.host_id);
+        let (file, kept) = record::open_launch_log(&path)?;
+        if let Some(error) = kept {
+            log_line!(
+                "holder_host_log_not_rotated: {}: {error}; appending to it",
+                path.display()
+            );
         }
-        options.open(record::host_log_path(&spec.dir, &spec.host_id))?
+        HostLog::new(file, HOST_LOG_BYTES, secrets)
     };
     // The host's own stdio: the holder's stdout and stderr are the module's pipe and log,
-    // which the host must never hold. A host with a control listener announces it on its
-    // stdout, a pipe the holder reads and copies to the log; a host that speaks line
-    // records has both its stdin and stdout piped to the holder.
-    let announced = spec.control.is_some();
+    // which the host must never hold. Both of the host's are pipes the holder reads: a host
+    // with a control listener announces it on its stdout, a host that speaks line records
+    // has both its stdin and stdout piped to the holder, and whatever else the host writes
+    // reaches its log only through the holder's masked, capped copy.
     command
         .stdin(if spec.rpc {
             std::process::Stdio::piped()
         } else {
             std::process::Stdio::null()
         })
-        .stdout(if announced || spec.rpc {
-            std::process::Stdio::piped()
-        } else {
-            log.try_clone()?.into()
-        })
-        .stderr(if spec.stderr.is_some() {
-            std::process::Stdio::piped()
-        } else {
-            log.try_clone()?.into()
-        });
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     let executable = thalamus_host_supervisor::self_executable()?;
     let identity = thalamus_host_supervisor::module_build_identity()?;
     let options = WatchOptions {
@@ -395,21 +463,27 @@ fn launch_host(
     drop(inherited);
     let output = keeper.stdout.take();
     let input = keeper.stdin.take();
-    if let (Some(stderr), Some(log)) = (keeper.stderr.take(), &spec.stderr) {
-        let file = {
-            let mut options = std::fs::OpenOptions::new();
-            options.create(true).write(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            options.open(&log.path)?
-        };
-        let limit = log.limit;
-        std::thread::Builder::new()
-            .name("holder-host-stderr".into())
-            .spawn(move || copy_capped(stderr, file, limit))?;
+    match (keeper.stderr.take(), &spec.stderr) {
+        (Some(stderr), Some(own)) => {
+            let file = {
+                let mut options = std::fs::OpenOptions::new();
+                options.create(true).write(true).truncate(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                options.open(&own.path)?
+            };
+            let limit = own.limit;
+            std::thread::Builder::new()
+                .name("holder-host-stderr".into())
+                .spawn(move || copy_capped(stderr, file, limit))?;
+        }
+        (Some(stderr), None) => {
+            log.follow(stderr, "stderr", |_| {})?;
+        }
+        (None, _) => {}
     }
     let mut watch = prepared.finish_keeper(keeper)?;
     let keeper = capture(
@@ -429,8 +503,7 @@ fn launch_host(
     // Opened now, while the keeper holds the host forked and unreaped, so its pid still
     // names it.
     #[cfg(target_os = "linux")]
-    let host_pin = thalamus_harness::process_identity::PinnedProcess::open(&host)
-        .map_err(|error| error.to_string());
+    let host_pin = HostPin::open(&host);
     #[cfg(all(feature = "test-support", debug_assertions))]
     let started = host.clone();
     overrides::pause("holder:after_host_capture");
@@ -461,11 +534,14 @@ fn launch_host(
     let control = match (&spec.control, output, password) {
         (Some(control), Some(output), Some(password)) => Some(HostControl::follow(
             output,
-            log,
+            &log,
             &control.username,
             &password,
-            secrets,
-        )),
+        )?),
+        (_, Some(output), _) => {
+            log.follow(output, "stdout", |_| {})?;
+            None
+        }
         _ => None,
     };
     Ok(LaunchedHost {
@@ -508,25 +584,6 @@ struct Attached {
     subscribed: bool,
 }
 
-/// Why a mutation was refused before it reached the host.
-pub(super) struct OpRefusal {
-    pub code: &'static str,
-    pub message: String,
-    /// For a refusal behind an `unknown` op: that op's id and subject, so the instance can
-    /// read from the host what it did and resolve it.
-    pub blocking: Option<(String, Option<String>)>,
-}
-
-impl OpRefusal {
-    fn plain(code: &'static str, message: String) -> Self {
-        Self {
-            code,
-            message,
-            blocking: None,
-        }
-    }
-}
-
 /// A plugin request waiting for the attached instance's answer.
 struct PendingPlugin {
     /// The generation it was last sent to; only that generation's answer is taken.
@@ -538,8 +595,11 @@ struct PendingPlugin {
 #[derive(Default)]
 struct State {
     attached: Option<Attached>,
-    /// The host's end, kept for the next instance while none is attached.
-    pending_exit: Option<ExitNotice>,
+    /// The host's end, from the moment it ended. It is holder state, not a message in one
+    /// connection's queue: a connection that closes with the notice still queued loses
+    /// nothing, every later `welcome` and `describe` carries it, and the holder exits once
+    /// an attachment has been written it.
+    exit: Option<ExitNotice>,
     /// Why the holder is ending its host, once it decided to.
     stopping: Option<ExitReason>,
     /// The host has ended; the holder exits once its notice is delivered.
@@ -572,29 +632,37 @@ pub(super) struct Holder {
     proxy: Option<Arc<super::proxy::Proxy>>,
     /// The host's inventory record, for a launcher that keeps one.
     inventory: Option<InventorySpec>,
-    ops: Mutex<BTreeMap<String, OpRecord>>,
+    ops: Mutex<OpTable>,
+    /// Control connections that haven't yet proven they hold the secret.
+    unproven: Mutex<UnprovenConnections>,
     /// Signalled whenever an op record changes.
     ops_changed: tokio::sync::Notify,
 }
 
-/// Send `signal` to a host whose keeper died, through `send` on `pin`, the host's verified
-/// descriptor: whether a signal could be sent. With no descriptor nothing is sent, by pid
-/// or otherwise, and the holder logs why.
+/// Send `signal` to a host whose keeper died, as `pin` allows ([`Pin`]): through `send` on
+/// a verified descriptor, by its re-checked pid through `by_pid` on a system with none,
+/// and not at all when the handle didn't verify. Whether a signal could be sent.
 #[cfg(target_os = "linux")]
 fn signal_pinned<P, E: std::fmt::Display>(
-    pin: &Result<P, String>,
+    pin: &Pin<P>,
     signal: i32,
     send: impl FnOnce(&P, i32) -> Result<bool, E>,
+    by_pid: impl FnOnce(i32),
 ) -> bool {
     match pin {
-        Ok(pin) => {
+        Pin::Pinned(pin) => {
             if let Err(error) = send(pin, signal) {
-                eprintln!("holder_keeper_lost_signal_failed: {error}");
+                log_line!("holder_keeper_lost_signal_failed: {error}");
             }
             true
         }
-        Err(why) => {
-            eprintln!("holder_keeper_lost_no_pin: the host has no verified descriptor: {why}");
+        Pin::NoHandle(why) => {
+            log_line!("holder_keeper_lost_by_pid: {why}");
+            by_pid(signal);
+            true
+        }
+        Pin::Refused(why) => {
+            log_line!("holder_keeper_lost_no_pin: the host has no verified descriptor: {why}");
             false
         }
     }
@@ -812,7 +880,7 @@ impl Holder {
             .get(&id)
             .is_some_and(|pending| pending.generation == generation && generation == current);
         if !current_request {
-            eprintln!("holder_plugin_response_dropped: id={id} generation={generation}");
+            log_line!("holder_plugin_response_dropped: id={id} generation={generation}");
             return false;
         }
         let Some(pending) = state.plugin_pending.remove(&id) else {
@@ -854,7 +922,7 @@ impl Holder {
             return;
         }
         if let Err(error) = record::write_private_atomically(&spec.path, &bytes) {
-            eprintln!("holder_inventory_write_failed: {error}");
+            log_line!("holder_inventory_write_failed: {error}");
         }
         drop(state);
     }
@@ -865,16 +933,14 @@ impl Holder {
             match std::fs::remove_file(&spec.path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => eprintln!("holder_inventory_remove_failed: {error}"),
+                Err(error) => log_line!("holder_inventory_remove_failed: {error}"),
             }
         }
     }
 
-    /// Take op `op_id` for a mutation: `Ok(true)` when it is new and the caller must send
-    /// it, `Ok(false)` when it was taken before and is answered from its record. Refused
-    /// when the op id was taken for something else, or an earlier op with the same
-    /// conflict key is `unknown`; that refusal names the blocking op, so the instance can
-    /// resolve it.
+    /// Take op `op_id` for a mutation ([`OpTable::admit`]): `Ok(true)` when it is new and
+    /// the caller must send it, `Ok(false)` when it was taken before and is answered from
+    /// its record.
     pub(super) fn admit_op(
         &self,
         op_id: &str,
@@ -883,42 +949,17 @@ impl Holder {
         once: bool,
         subject: Option<String>,
     ) -> Result<bool, OpRefusal> {
-        let mut ops = self.ops.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(known) = ops.get(op_id) {
-            if known.fingerprint != fingerprint {
-                return Err(OpRefusal::plain(
-                    code::OP_CONFLICT,
-                    format!("op {op_id} was taken for something else"),
-                ));
-            }
-            return Ok(false);
-        }
-        if let Some(blocking) = conflict.as_ref().and_then(|key| {
-            ops.values()
-                .find(|op| op.state == OpState::Unknown && op.conflict.as_ref() == Some(key))
-        }) {
-            return Err(OpRefusal {
-                code: code::BLOCKED_BY_UNKNOWN,
-                message: format!(
-                    "op {} on the same work is unknown; resolve it first",
-                    blocking.op_id
-                ),
-                blocking: Some((blocking.op_id.clone(), blocking.subject.clone())),
-            });
-        }
-        ops.insert(
-            op_id.to_owned(),
-            OpRecord {
-                op_id: op_id.to_owned(),
-                fingerprint,
-                conflict,
-                state: OpState::Accepted,
-                result: None,
-                once,
-                subject,
-            },
-        );
-        Ok(true)
+        self.ops().admit(NewOp {
+            op_id: op_id.to_owned(),
+            fingerprint,
+            conflict,
+            once,
+            subject,
+        })
+    }
+
+    fn ops(&self) -> std::sync::MutexGuard<'_, OpTable> {
+        self.ops.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// A mutation as op `op_id`: a new one is sent to the host once, unless an earlier op
@@ -953,17 +994,22 @@ impl Holder {
             .admit_op(&op_id, fingerprint, conflict, once, subject)
             .map_err(|refusal| (refusal.code, refusal.message))?
         {
-            // Its own task: a handover never cancels a mutation in flight.
+            // Its own task: a handover never cancels a mutation in flight. Its outcome
+            // comes back from the task, since a `once` op's record is gone once it is done.
             let holder = self.clone();
             let op = op_id.clone();
-            tokio::spawn(async move { holder.send_line(&rpc, op, line).await });
+            let sent = tokio::spawn(async move { holder.send_line(&rpc, op, line).await });
+            if let Ok(Some(answer)) = sent.await {
+                return Ok(answer);
+            }
         }
-        Ok(self.settled(&op_id).await)
+        self.settled(&op_id).await.ok_or_else(|| gone(&op_id))
     }
 
     /// Write op `op_id`'s line to the host's stdin: `done` once written whole, `done` with
-    /// `not_sent` when none of it was, `unknown` when only part of it may have been.
-    async fn send_line(&self, rpc: &Rpc, op_id: String, line: String) {
+    /// `not_sent` when none of it was, `unknown` when only part of it may have been. The
+    /// op's record as it ended.
+    async fn send_line(&self, rpc: &Rpc, op_id: String, line: String) -> Option<OpRecord> {
         self.set_op(&op_id, OpState::Pending, None);
         match rpc.write_line(&line).await {
             Written::Done => self.set_op(
@@ -985,35 +1031,30 @@ impl Holder {
         }
     }
 
-    pub(super) fn set_op(&self, op_id: &str, state: OpState, result: Option<serde_json::Value>) {
-        if let Some(op) = self
-            .ops
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get_mut(op_id)
-        {
-            op.state = state;
-            if result.is_some() {
-                op.result = result;
-            }
-        }
+    /// Op `op_id` moves to `state` ([`OpTable::set`]): the record as it now stands, which
+    /// for a `once` op that is done is the only copy left.
+    pub(super) fn set_op(
+        &self,
+        op_id: &str,
+        state: OpState,
+        result: Option<serde_json::Value>,
+    ) -> Option<OpRecord> {
+        let answer = self.ops().set(op_id, state, result);
         self.ops_changed.notify_waiters();
+        answer
     }
 
-    /// Op `op_id` once it is `done` or `unknown`.
-    pub(super) async fn settled(&self, op_id: &str) -> OpRecord {
+    /// Op `op_id` once it is `done` or `unknown`; `None` when the holder holds no record of
+    /// it, or drops it meanwhile (a `once` op once it is done).
+    pub(super) async fn settled(&self, op_id: &str) -> Option<OpRecord> {
         loop {
             let changed = self.ops_changed.notified();
-            let found = self
-                .ops
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(op_id)
-                .cloned();
-            if let Some(op) =
-                found.filter(|op| matches!(op.state, OpState::Done | OpState::Unknown))
-            {
-                return op;
+            match self.ops().get(op_id) {
+                None => return None,
+                Some(op) if matches!(op.state, OpState::Done | OpState::Unknown) => {
+                    return Some(op.clone())
+                }
+                Some(_) => {}
             }
             changed.await;
         }
@@ -1021,13 +1062,7 @@ impl Holder {
 
     /// The ops not yet done, which pass to a newly attached instance.
     fn open_ops(&self) -> Vec<OpRecord> {
-        self.ops
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-            .filter(|op| op.state != OpState::Done)
-            .cloned()
-            .collect()
+        self.ops().open()
     }
 
     /// The instance confirmed what `unknown` op `op_id` did, from the host's own record:
@@ -1037,18 +1072,9 @@ impl Holder {
         op_id: &str,
         outcome: serde_json::Value,
     ) -> Result<OpRecord, (&'static str, String)> {
-        let mut ops = self.ops.lock().unwrap_or_else(|p| p.into_inner());
-        let op = ops
-            .get_mut(op_id)
-            .ok_or_else(|| (code::NO_SUCH_OP, format!("no op {op_id}")))?;
-        if op.state == OpState::Unknown {
-            op.state = OpState::Done;
-            op.result = Some(outcome);
-        }
-        let answer = op.clone();
-        drop(ops);
+        let answer = self.ops().resolve(op_id, outcome);
         self.ops_changed.notify_waiters();
-        Ok(answer)
+        answer
     }
 
     /// The keeper died on its own, so nothing parents the host any more and nothing would
@@ -1059,11 +1085,13 @@ impl Holder {
     ///
     /// No parent holds the host unreaped now, so its pid alone could name another process
     /// by the time a signal arrives: it can end, be reaped and its pid be reused between an
-    /// identity check and the signal. On Linux the holder signals only through the pidfd it
-    /// opened and verified when it recorded the host ([`HostPin`]); without one it sends
-    /// nothing, and the host is left to the holder's exit and the daemon's containment.
+    /// identity check and the signal. On Linux the holder signals through the pidfd it
+    /// opened and verified when it recorded the host ([`HostPin`]). On a Linux system with
+    /// no pidfds, as on macOS, it signals the pid after re-checking its identity. With a
+    /// handle that didn't verify it sends nothing, and the host is left to the holder's
+    /// exit and the daemon's containment (the process group it ends with its terminal kill).
     async fn keeper_lost(&self) {
-        eprintln!("holder_keeper_lost: the keeper exited before its host");
+        log_line!("holder_keeper_lost: the keeper exited before its host");
         self.state().stopping = Some(ExitReason::KeeperLost);
         if let Some(host) = self.writer.snapshot().host.map(|host| host.identity) {
             if self.signal_lost_host(&host, TERM) {
@@ -1075,7 +1103,7 @@ impl Holder {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             } else {
-                eprintln!(
+                log_line!(
                     "holder_keeper_lost_unsignalled: host {} is {}",
                     host.pid,
                     if proven_gone(&host) {
@@ -1091,8 +1119,15 @@ impl Holder {
 
     /// Signal the host after its keeper died: whether this holder can signal it at all.
     #[cfg(target_os = "linux")]
-    fn signal_lost_host(&self, _host: &ProcessIdentity, signal: i32) -> bool {
-        signal_pinned(&self.host_pin, signal, |pin, signal| pin.signal(signal))
+    fn signal_lost_host(&self, host: &ProcessIdentity, signal: i32) -> bool {
+        signal_pinned(
+            &self.host_pin,
+            signal,
+            |pin, signal| pin.signal(signal),
+            |signal| {
+                let _ = signal_process(host, signal);
+            },
+        )
     }
 
     /// Signal the host after its keeper died: whether this holder can signal it at all.
@@ -1118,7 +1153,7 @@ impl Holder {
             record.exit_reason = Some(reason);
             record.exit_status = status;
         }) {
-            eprintln!("holder_record_write_failed: {error}");
+            log_line!("holder_record_write_failed: {error}");
         }
         let mut state = self.state();
         state.ended = true;
@@ -1127,15 +1162,11 @@ impl Holder {
         // can't write it again.
         self.remove_inventory();
         // The attached instance's connection writes the notice and then lets the holder
-        // exit; with none attached the notice waits for the next `hello`.
-        let handed = state.attached.as_ref().is_some_and(|attached| {
-            attached
-                .sender
-                .send(FromHolder::Exit(notice.clone()))
-                .is_ok()
-        });
-        if !handed {
-            state.pending_exit = Some(notice);
+        // exit. Kept in the state whether or not it is handed on, so a connection that
+        // closes before writing it, or no connection at all, leaves it for the next `hello`.
+        state.exit = Some(notice.clone());
+        if let Some(attached) = &state.attached {
+            let _ = attached.sender.send(FromHolder::Exit(notice));
         }
     }
 }
@@ -1193,7 +1224,8 @@ async fn serve(
         rpc,
         #[cfg(target_os = "linux")]
         host_pin,
-        ops: Mutex::new(BTreeMap::new()),
+        ops: Mutex::new(OpTable::default()),
+        unproven: Mutex::new(UnprovenConnections::default()),
         ops_changed: tokio::sync::Notify::new(),
     });
     if let Some((listener, token)) = plugin {
@@ -1225,12 +1257,12 @@ async fn serve(
         tokio::spawn(async move {
             if let Some(control) = &holder.control {
                 control
-                    .follow_events(&path, |event| holder.push_event(event))
+                    .follow_events(&path, |event| holder.push_event(forwardable(event)))
                     .await;
             }
         });
     }
-    let watcher = tokio::spawn(watch_host(holder.clone()));
+    let mut watcher = tokio::spawn(watch_host(holder.clone()));
     let accepter = {
         let holder = holder.clone();
         tokio::spawn(async move {
@@ -1239,7 +1271,20 @@ async fn serve(
             }
         })
     };
-    holder.done.notified().await;
+    tokio::select! {
+        () = holder.done.notified() => {}
+        watched = &mut watcher => {
+            if let Err(error) = watched {
+                // Nothing else notices the host's end or the keeper's loss, or keeps the
+                // orphan bound. Leave at once, so the keeper sees its holder gone and stops
+                // the host with its ladder, rather than live on with a host nobody watches.
+                log_line!("holder_watcher_ended: {error}");
+                std::process::exit(WATCHER_LOST_EXIT);
+            }
+            // The watcher returns only once it has let the holder go.
+            holder.done.notified().await;
+        }
+    }
     // Give the delivered notice a moment to leave, then wait for the keeper to finish its
     // ladder and exit, so the holder never leaves before its keeper.
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1269,6 +1314,9 @@ async fn watch_host(holder: Arc<Holder>) {
     let mut host_done = false;
     loop {
         tokio::time::sleep(WATCH_POLL).await;
+        if overrides::get().watcher_panics {
+            panic!("the test override makes the holder's watcher panic");
+        }
         if !host_done {
             let (exit, keeper_exit) = {
                 let mut watch = holder.watch.lock().unwrap_or_else(|p| p.into_inner());
@@ -1280,7 +1328,7 @@ async fn watch_host(holder: Arc<Holder>) {
             let exit = match exit {
                 Ok(exit) => exit,
                 Err(error) => {
-                    eprintln!("holder_keeper_notice_failed: {error}");
+                    log_line!("holder_keeper_notice_failed: {error}");
                     None
                 }
             };
@@ -1310,7 +1358,7 @@ async fn watch_host(holder: Arc<Holder>) {
                 holder.done.notify_one();
                 return;
             }
-            eprintln!("holder_orphan_stop: no module instance attached within the orphan bound");
+            log_line!("holder_orphan_stop: no module instance attached within the orphan bound");
             holder.stop_host(ExitReason::OrphanStop);
         }
     }
@@ -1349,6 +1397,15 @@ fn event_message(position: u64, data: Option<String>) -> FromHolder {
     }
 }
 
+/// The refusal for an op the holder holds no record of any more: a `once` op that is done,
+/// whose answer went to the caller that sent it.
+fn gone(op_id: &str) -> (&'static str, String) {
+    (
+        code::NO_SUCH_OP,
+        format!("op {op_id} was sent once and is done; its record is gone"),
+    )
+}
+
 fn op_reply(id: u64, answer: Result<OpRecord, (&'static str, String)>) -> FromHolder {
     match answer {
         Ok(op) => FromHolder::Reply {
@@ -1359,9 +1416,65 @@ fn op_reply(id: u64, answer: Result<OpRecord, (&'static str, String)>) -> FromHo
     }
 }
 
+/// How long a control connection may take to send its first message, and how large that
+/// message may be: until it proves it holds the secret, the holder neither waits nor
+/// buffers more for it.
+const FIRST_MESSAGE_WITHIN: Duration = Duration::from_secs(5);
+const FIRST_MESSAGE_BYTES: usize = 4 << 10;
+/// How many control connections may be waiting to prove themselves at once; a new one
+/// closes the oldest, so connections that never prove anything can't pile up.
+const UNPROVEN_CONNECTIONS: usize = 16;
+
+/// The control connections not yet proven, oldest first, each with the way to close it.
+#[derive(Default)]
+struct UnprovenConnections {
+    next: u64,
+    waiting: VecDeque<(u64, tokio::sync::oneshot::Sender<()>)>,
+}
+
+/// One connection's place among the unproven ones, given up when it is dropped: once the
+/// connection has proven itself, or ended.
+struct Unproven<'a> {
+    holder: &'a Holder,
+    id: u64,
+    /// Resolves when a newer connection took this one's place.
+    closed: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl<'a> Unproven<'a> {
+    fn admit(holder: &'a Holder) -> Self {
+        let (close, closed) = tokio::sync::oneshot::channel();
+        let mut unproven = holder.unproven.lock().unwrap_or_else(|p| p.into_inner());
+        unproven.next += 1;
+        let id = unproven.next;
+        while unproven.waiting.len() >= UNPROVEN_CONNECTIONS {
+            if let Some((_, oldest)) = unproven.waiting.pop_front() {
+                let _ = oldest.send(());
+            }
+        }
+        unproven.waiting.push_back((id, close));
+        Self { holder, id, closed }
+    }
+}
+
+impl Drop for Unproven<'_> {
+    fn drop(&mut self) {
+        self.holder
+            .unproven
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .waiting
+            .retain(|(id, _)| *id != self.id);
+    }
+}
+
 async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read);
+    // Any local user can connect. Until a connection proves it holds the secret it is held
+    // to a short first message, a short wait, and a place among a few such connections, so
+    // nobody without the secret can make the holder buffer or wait without bound.
+    let mut unproven = Unproven::admit(&holder);
     let nonce = super::secret::random_hex(16);
     let challenge = FromHolder::Challenge {
         nonce: nonce.clone(),
@@ -1374,11 +1487,26 @@ async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
     if protocol::send(&mut write, &challenge).await.is_err() {
         return;
     }
-    let first: ToHolder = match protocol::receive(&mut reader).await {
-        Ok(Some(first)) => first,
-        Ok(None) => return,
-        Err(error) => {
+    let received = tokio::select! {
+        _ = &mut unproven.closed => return,
+        received = tokio::time::timeout(
+            FIRST_MESSAGE_WITHIN,
+            protocol::receive_limited::<_, ToHolder>(&mut reader, FIRST_MESSAGE_BYTES),
+        ) => received,
+    };
+    let first: ToHolder = match received {
+        Ok(Ok(Some(first))) => first,
+        Ok(Ok(None)) => return,
+        Ok(Err(error)) => {
             answer_and_close(&mut write, refused(code::BAD_REQUEST, error.to_string())).await;
+            return;
+        }
+        Err(_) => {
+            answer_and_close(
+                &mut write,
+                refused(code::BAD_REQUEST, "no first message in time"),
+            )
+            .await;
             return;
         }
     };
@@ -1409,14 +1537,21 @@ async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
         .await;
         return;
     }
+    drop(unproven);
     let chosen = chosen.to_owned();
     match first {
         ToHolder::Describe { .. } => {
+            let (op_records, kept_ops) = {
+                let ops = holder.ops();
+                (ops.len() as u64, ops.kept() as u64)
+            };
             let message = FromHolder::Described {
                 protocol: chosen,
                 record: Box::new(holder.writer.snapshot()),
                 host_alive: holder.host_alive(),
-                exit: holder.state().pending_exit.clone(),
+                exit: holder.state().exit.clone(),
+                op_records,
+                kept_ops,
             };
             answer_and_close(&mut write, message).await;
         }
@@ -1604,18 +1739,13 @@ fn on_attachment(
             None
         }
         ToHolder::Op { id, op_id } => {
-            let known = holder
-                .ops
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .contains_key(&op_id);
-            if !known {
+            if holder.ops().get(&op_id).is_none() {
                 return Some(refused_id(code::NO_SUCH_OP, format!("no op {op_id}"), id));
             }
             let (holder, replies) = (holder.clone(), replies.clone());
             tokio::spawn(async move {
-                let op = holder.settled(&op_id).await;
-                let _ = replies.send(op_reply(id, Ok(op)));
+                let answer = holder.settled(&op_id).await.ok_or_else(|| gone(&op_id));
+                let _ = replies.send(op_reply(id, answer));
             });
             None
         }
@@ -1650,7 +1780,7 @@ fn stop(holder: &Arc<Holder>, id: Option<u64>, reason: &str, generation: u64) ->
     if let Err((code, message)) = holder.fence(generation) {
         return refused(code, message);
     }
-    eprintln!("holder_stop: reason={reason} generation={generation}");
+    log_line!("holder_stop: reason={reason} generation={generation}");
     #[cfg(all(feature = "test-support", debug_assertions))]
     super::request_recorder::lifecycle(
         "CONTROL_STOP",
@@ -1739,7 +1869,7 @@ async fn attach(
             subscribed: false,
         });
         state.detached_since = None;
-        let exit = state.pending_exit.take();
+        let exit = state.exit.clone();
         (
             connection,
             FromHolder::Welcome {
@@ -1760,7 +1890,7 @@ async fn attach(
         return;
     }
     if delivers_exit {
-        // The host ended while no instance was attached; this one has now heard it.
+        // The host has ended, and this instance has now heard it.
         holder.done.notify_one();
     }
     loop {
@@ -1770,15 +1900,9 @@ async fn attach(
                 let revoked = matches!(message, FromHolder::Revoked { .. });
                 let exit = matches!(message, FromHolder::Exit(_));
                 let sent = protocol::send(&mut write, &message).await;
-                if exit {
-                    if sent.is_ok() {
-                        holder.done.notify_one();
-                    } else {
-                        // Not delivered: keep it for the next instance.
-                        if let FromHolder::Exit(notice) = message {
-                            holder.state().pending_exit = Some(notice);
-                        }
-                    }
+                // Not written, the end stays in the holder's state for the next `hello`.
+                if exit && sent.is_ok() {
+                    holder.done.notify_one();
                 }
                 if sent.is_err() || revoked {
                     break;
@@ -1787,7 +1911,12 @@ async fn attach(
             request = protocol::receive::<_, ToHolder>(&mut reader) => {
                 let request = match request {
                     Ok(Some(request)) => request,
-                    Ok(None) | Err(_) => break,
+                    Ok(None) | Err(_) => {
+                        // A test can hold the holder here, with the connection closed and
+                        // anything already queued for it unsent.
+                        tokio::task::block_in_place(|| overrides::pause("holder:attachment_closing"));
+                        break;
+                    }
                 };
                 if let Some(answer) = on_attachment(&holder, connection, request, &sender) {
                     if protocol::send(&mut write, &answer).await.is_err() {
@@ -1833,28 +1962,88 @@ mod tests {
         assert!(super::WATCH_POLL * 4 <= thalamus_host_supervisor::NOTICE_MARGIN);
     }
 
-    /// Keeper-loss cleanup signals the host through its verified descriptor, and with none
-    /// it sends nothing at all.
+    /// A control-listener host's event larger than the bound is sent as a break in the
+    /// stream (a catch-up), one at the bound is sent as it is.
+    #[test]
+    fn an_event_too_large_for_the_control_line_is_sent_as_a_break() {
+        use super::{forwardable, EVENT_BYTES};
+        let at = "x".repeat(EVENT_BYTES);
+        assert_eq!(forwardable(Some(at.clone())), Some(at));
+        assert_eq!(forwardable(Some("x".repeat(EVENT_BYTES + 1))), None);
+        assert_eq!(forwardable(None), None);
+    }
+
+    /// The largest plugin request the holder takes fits one control line once encoded,
+    /// even with as many headers as the plugin listener takes, each needing escapes.
+    #[test]
+    fn the_largest_plugin_request_fits_a_control_line() {
+        use super::super::{
+            plugin::PLUGIN_BODY_BYTES,
+            protocol::{FromHolder, MAX_LINE},
+        };
+        use base64::Engine;
+        // hyper's default limit on a request's head is 400 KiB; every byte a quote.
+        let request = FromHolder::PluginRequest {
+            id: u64::MAX,
+            generation: u64::MAX,
+            method: "POST".into(),
+            path: "/plugin/execute".into(),
+            headers: vec![("x-big".into(), "\"".repeat(400 << 10))],
+            body: base64::engine::general_purpose::STANDARD.encode(vec![0xff; PLUGIN_BODY_BYTES]),
+            resent: true,
+        };
+        let line = serde_json::to_vec(&request).unwrap().len() + 1;
+        assert!(line <= MAX_LINE, "{line} bytes against {MAX_LINE}");
+    }
+
+    /// A line-record host's longest event, a line cut to `RECORD_KEEP` bytes that each need
+    /// the longest JSON escape there is (`\u0001`, six bytes), stays far inside the control
+    /// line: about six times `RECORD_KEEP`, 6 MiB against 16.
+    #[test]
+    fn the_longest_line_record_event_fits_a_control_line() {
+        use super::super::{protocol::MAX_LINE, rpc::RECORD_KEEP};
+        let worst = super::event_message(u64::MAX, Some("\u{1}".repeat(RECORD_KEEP)));
+        let line = serde_json::to_vec(&worst).unwrap().len() + 1;
+        assert!(line <= 6 * RECORD_KEEP + 64, "{line}");
+        assert!(line <= MAX_LINE, "{line} bytes against {MAX_LINE}");
+    }
+
+    /// Keeper-loss cleanup signals the host through its verified descriptor; on a system
+    /// with no descriptors it falls back to the re-checked pid; with a descriptor that
+    /// didn't verify it sends nothing at all.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_lost_keepers_host_is_signalled_only_through_its_pin() {
-        use super::signal_pinned;
+        use super::{signal_pinned, Pin};
+        use std::cell::RefCell;
         use thalamus_harness::process_identity::{IdentityError, TERM};
-        let mut sent = Vec::new();
-        let pinned: Result<&str, String> = Ok("the host's descriptor");
-        assert!(signal_pinned(&pinned, TERM, |pin, signal| {
-            sent.push((*pin, signal));
+        let sent = RefCell::new(Vec::new());
+        let through = |pin: &&str, signal| {
+            sent.borrow_mut().push((format!("through {pin}"), signal));
             Ok::<_, IdentityError>(true)
-        }));
-        assert_eq!(sent, [("the host's descriptor", TERM)]);
+        };
+        let by_pid = |signal| sent.borrow_mut().push(("by pid".to_owned(), signal));
 
-        let unpinned: Result<&str, String> = Err("its pid was reused before the open".into());
-        assert!(!signal_pinned(
-            &unpinned,
+        assert!(signal_pinned(
+            &Pin::Pinned("the host's descriptor"),
             TERM,
-            |_, _| -> Result<bool, IdentityError> {
-                panic!("a host with no verified descriptor was signalled")
-            }
+            through,
+            by_pid
         ));
+        assert_eq!(
+            sent.take(),
+            [("through the host's descriptor".to_owned(), TERM)]
+        );
+
+        let none: Pin<&str> = Pin::NoHandle("pidfd_open: ENOSYS".into());
+        assert!(signal_pinned(&none, TERM, through, by_pid));
+        assert_eq!(sent.take(), [("by pid".to_owned(), TERM)]);
+
+        let refused: Pin<&str> = Pin::Refused("its pid was reused before the open".into());
+        assert!(!signal_pinned(&refused, TERM, through, by_pid));
+        assert!(
+            sent.take().is_empty(),
+            "a host with a descriptor that didn't verify was signalled"
+        );
     }
 }

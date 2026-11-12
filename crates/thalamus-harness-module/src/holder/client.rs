@@ -148,14 +148,13 @@ pub fn launch(
         }
     }
     let log = {
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+        let path = record::holder_log_path(&dir, &spec.host_id);
+        let (log, kept) = record::open_launch_log(&path)?;
+        if let Some(error) = kept {
+            tracing::warn!(target: "holder", path = %path.display(), %error,
+                "the previous launch's holder log couldn't be kept aside; appending to it");
         }
-        options.open(record::holder_log_path(&dir, &spec.host_id))?
+        log
     };
     // The holder stays in the module's process group (no setsid), and its stdio is its own:
     // the release channel, the announcement pipe and its log, never the module's stdout or
@@ -358,6 +357,10 @@ pub struct Description {
     pub record: HolderRecord,
     pub host_alive: bool,
     pub exit: Option<ExitNotice>,
+    /// How many op records the holder holds, of either kind.
+    pub op_records: u64,
+    /// How many of them are keyed, kept for the holder's life.
+    pub kept_ops: u64,
 }
 
 /// The holder's record and whether its host lives. Needs the secret, changes nothing.
@@ -370,11 +373,15 @@ pub async fn describe(credentials: &Credentials) -> Result<Description, ClientEr
             record,
             host_alive,
             exit,
+            op_records,
+            kept_ops,
         } => Ok(Description {
             protocol,
             record: *record,
             host_alive,
             exit,
+            op_records,
+            kept_ops,
         }),
         other => Err(ClientError::Unexpected(format!("{other:?}"))),
     }

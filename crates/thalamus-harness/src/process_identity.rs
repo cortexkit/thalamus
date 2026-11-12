@@ -41,8 +41,12 @@ use std::io;
 #[cfg(any(target_os = "linux", test))]
 mod procfs;
 
+/// A process's identity. Records that other builds read embed it (a holder's record, an
+/// inventory record), so it ignores fields it doesn't know: a later build may add one, a
+/// boot id say, and an earlier build rolled back to must still read what the later wrote.
+/// Nothing an unknown field says can grant authority; every check compares the four fields
+/// below.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProcessIdentity {
     pub pid: u32,
     /// Linux boot UUID plus start ticks, or macOS kernel start seconds and microseconds.
@@ -57,7 +61,7 @@ mod pinned;
 mod recovery;
 pub use owned::{OwnedAsyncChild, OwnedChild, OwnedProcess, ProcessEvent};
 #[cfg(target_os = "linux")]
-pub use pinned::PinnedProcess;
+pub use pinned::{PinError, PinnedProcess};
 pub use recovery::{recovery_snapshot, report_recovery, RecoveryReport};
 pub use thalamus_host_supervisor::Environment as HostEnvironment;
 pub use thalamus_host_supervisor::{WatchOptions, KEEPER_GRACE, REAP_MARGIN};
