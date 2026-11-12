@@ -45,17 +45,38 @@ async fn a_pi_only_sessions_setup_names_no_child_harness() {
     assert!(setup.get("child_harness").is_none(), "{setup}");
 }
 
-#[derive(Clone)]
-struct LogWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+#[derive(Debug)]
+struct SetupWarning {
+    level: tracing::Level,
+    target: String,
+    fields: std::collections::BTreeMap<String, String>,
+}
 
-impl std::io::Write for LogWriter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
+#[derive(Clone, Default)]
+struct SetupWarnings(std::sync::Arc<std::sync::Mutex<Vec<SetupWarning>>>);
 
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+impl crate::test_tracing::Capture for SetupWarnings {
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Fields(std::collections::BTreeMap<String, String>);
+        impl tracing::field::Visit for Fields {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.insert(field.name().into(), value.into());
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name().into(), format!("{value:?}"));
+            }
+        }
+        let mut fields = Fields(Default::default());
+        event.record(&mut fields);
+        if fields.0.get("message").is_some_and(|message| {
+            message.contains("no hosted harness can start a session from a send")
+        }) {
+            self.0.lock().unwrap().push(SetupWarning {
+                level: *event.metadata().level(),
+                target: event.metadata().target().into(),
+                fields: fields.0,
+            });
+        }
     }
 }
 
@@ -63,64 +84,59 @@ impl std::io::Write for LogWriter {
 /// the same session's facts must not repeat that warning.
 #[tokio::test]
 async fn setup_warns_once_when_no_host_can_start_its_providers_children() {
-    use tracing::instrument::WithSubscriber;
-    let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let writer = LogWriter(output.clone());
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .with_writer(move || writer.clone())
-        .finish();
-    let reference = async {
-        let mut reference = String::new();
-        for (shape, hosted) in [
-            (Shape::Pi, vec![Shape::Pi]),
-            (Shape::Pi, vec![Shape::Pi, Shape::ClaudeCode]),
-            (Shape::ClaudeCode, vec![Shape::ClaudeCode]),
-            (Shape::Opencode2, vec![Shape::Opencode2]),
-        ] {
-            let rig = Rig::with_hosts(shape, shape.turns(0, 2, 1, 1_000), &hosted).await;
-            rig.mc
-                .unrecorded
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-            let session = rig.runner.session(&rig.key).unwrap().unwrap();
-            let facts = rig
-                .runner
-                .compaction_facts(&session)
+    let log = SetupWarnings::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    let count = || log.0.lock().unwrap().len();
+    let mut reference = String::new();
+    for (shape, hosted) in [
+        (Shape::Pi, vec![Shape::Pi]),
+        (Shape::Pi, vec![Shape::Pi, Shape::ClaudeCode]),
+        (Shape::ClaudeCode, vec![Shape::ClaudeCode]),
+        (Shape::Opencode2, vec![Shape::Opencode2]),
+    ] {
+        let rig = Rig::with_hosts(shape, shape.turns(0, 2, 1, 1_000), &hosted).await;
+        rig.mc
+            .unrecorded
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let session = rig.runner.session(&rig.key).unwrap().unwrap();
+        let before_facts = count();
+        let facts = rig
+            .runner
+            .compaction_facts(&session)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(count(), before_facts, "facts warned for {hosted:?}");
+        let route = rig.runner.compaction_route(&session, &facts).unwrap();
+        let warnings_per_setup = usize::from(hosted == [Shape::Pi]);
+        // Call Setup directly on this current-thread runtime so the observer sees it.
+        for _ in 0..2 {
+            let before_setup = count();
+            rig.compaction()
+                .sessions
+                .setup(&rig.key, &facts, route.as_ref(), &[], rig.at_ms)
                 .await
-                .unwrap()
                 .unwrap();
-            let route = rig.runner.compaction_route(&session, &facts).unwrap();
-            // Call Setup directly to check each emission and the reads between them.
-            for _ in 0..2 {
-                rig.compaction()
-                    .sessions
-                    .setup(&rig.key, &facts, route.as_ref(), &[], rig.at_ms)
-                    .await
-                    .unwrap();
-                rig.runner.compaction_facts(&session).await.unwrap();
-            }
-            assert_eq!(rig.mc.calls_to("compaction.setup").len(), 2);
-            if hosted == [Shape::Pi] {
-                reference = rig.key.clone();
-            }
+            assert_eq!(count(), before_setup + warnings_per_setup, "{hosted:?}");
+            rig.runner.compaction_facts(&session).await.unwrap();
+            assert_eq!(count(), before_setup + warnings_per_setup, "facts warned");
         }
-        reference
+        assert_eq!(rig.mc.calls_to("compaction.setup").len(), 2);
+        if hosted == [Shape::Pi] {
+            reference = rig.key.clone();
+        }
     }
-    .with_subscriber(subscriber)
-    .await;
-    let log = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-    let warnings: Vec<_> = log
-        .lines()
-        .filter(|line| line.contains("no hosted harness can start a session from a send"))
-        .collect();
-    assert_eq!(warnings.len(), 2, "{log}");
-    for warning in warnings {
-        assert!(warning.contains("WARN runner:"), "{log}");
-        assert!(warning.contains(&reference), "{log}");
-        assert!(warning.contains("harness=pi"), "{log}");
-        assert!(warning.contains("summarizers) cannot start"), "{log}");
+    let warnings = log.0.lock().unwrap();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    for warning in warnings.iter() {
+        assert_eq!(warning.level, tracing::Level::WARN);
+        assert_eq!(warning.target, "runner");
+        assert_eq!(warning.fields["session"], reference);
+        assert_eq!(warning.fields["harness"], "pi");
+        assert_eq!(
+            warning.fields["message"],
+            "no hosted harness can start a session from a send, so the compaction provider's child sessions (summarizers) cannot start"
+        );
     }
 }
 
