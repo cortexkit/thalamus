@@ -1,4 +1,9 @@
-//! Counts describe the offered surface, independently of stored registration facts.
+//! A request's tool and system token counts cover what the model is offered: the system
+//! text, and for each tool its name, description and input schema. A session stores more
+//! about each tool than that (its provider, digests of its schema, when it was
+//! registered), and none of it may be counted. These tests pin that for the three places
+//! that use the counts: the compaction notice, the plan view's rows, and the estimate of
+//! whether a request fits the model's window.
 
 use cortexkit_role_compaction::setup::ModelRef;
 use serde_json::{json, Value};
