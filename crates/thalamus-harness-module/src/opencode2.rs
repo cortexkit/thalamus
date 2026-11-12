@@ -432,6 +432,18 @@ struct TestSeams {
     launch: OnceLock<Box<dyn Fn() -> Result<Arc<Client>, Value> + Send + Sync>>,
     /// How many times a caller started waiting for another caller's ending.
     waits: std::sync::atomic::AtomicUsize,
+    /// How long a stop waits for the server to be proven gone, in place of [`STOP_WITHIN`].
+    stop_within: OnceLock<std::time::Duration>,
+    /// Run once a server to be replaced has been stopped and its attachment dropped,
+    /// before the wait for it to be proven gone.
+    #[allow(clippy::type_complexity)]
+    after_replace_stop: OnceLock<
+        Box<
+            dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+                + Send
+                + Sync,
+        >,
+    >,
 }
 
 /// How the watcher keeps the shared server up between operations ([`watch`]). Every
@@ -2157,18 +2169,31 @@ impl Opencode2Host {
             let _ = attached.end(STOP_WITHIN).await;
         }
         drop(attached);
+        #[cfg(test)]
+        if let Some(seam) = self.seams.after_replace_stop.get() {
+            seam().await;
+        }
         let path = self.record_path();
-        let deadline = tokio::time::Instant::now() + STOP_WITHIN;
+        let deadline = tokio::time::Instant::now() + self.stop_within();
         loop {
-            match crate::holder::record::read_record(&path) {
+            // Only a record proven Gone, or none at all, lets a fresh server start. A record
+            // that can't be read proves nothing about the server it names, so the wait goes
+            // on. No record is gone: a holder never removes its record, and a launch with no
+            // record is what a start with none does anyway.
+            let unproven = match crate::holder::record::read_record(&path) {
                 Ok(Some(record))
                     if crate::holder::record::absence(&record)
-                        != crate::holder::record::Absence::Gone => {}
-                _ => break,
-            }
+                        == crate::holder::record::Absence::Gone =>
+                {
+                    break
+                }
+                Ok(None) => break,
+                Ok(Some(_)) => "isn't proven gone".to_owned(),
+                Err(error) => format!("can't be proven gone: its record can't be read ({error})"),
+            };
             if tokio::time::Instant::now() >= deadline {
                 return Err(self.mark_unknown(format!(
-                    "its server, to be replaced ({why}), isn't proven gone after its stop"
+                    "its server, to be replaced ({why}), {unproven} after its stop"
                 )));
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -2564,18 +2589,35 @@ impl Opencode2Host {
             }
             let _ = current.held.end(STOP_WITHIN).await;
         }
-        // The holder exits once it delivered its notice, and its keeper with it.
+        // The holder exits once it delivered its notice, and its keeper with it. A record
+        // that can't be read proves nothing, so the wait goes on for it as for one not yet
+        // Gone; none at all is gone, since a holder never removes its record.
         let path = self.record_path();
-        let deadline = tokio::time::Instant::now() + STOP_WITHIN;
-        while tokio::time::Instant::now() < deadline {
+        let deadline = tokio::time::Instant::now() + self.stop_within();
+        loop {
             match crate::holder::record::read_record(&path) {
                 Ok(Some(record))
                     if crate::holder::record::absence(&record)
                         != crate::holder::record::Absence::Gone => {}
-                _ => break,
+                Ok(_) => return,
+                Err(_) => {}
+            }
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!(target: "opencode2",
+                    "the stopped OpenCode 2 server isn't proven gone within the stop's wait");
+                return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+    }
+
+    /// How long a stop waits for the server to be proven gone ([`STOP_WITHIN`]).
+    fn stop_within(&self) -> std::time::Duration {
+        #[cfg(test)]
+        if let Some(within) = self.seams.stop_within.get() {
+            return *within;
+        }
+        STOP_WITHIN
     }
 }
 
