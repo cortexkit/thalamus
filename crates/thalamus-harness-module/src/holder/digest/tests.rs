@@ -457,3 +457,94 @@ async fn a_restart_into_another_build_keeps_the_hosts_only_when_it_answers_resta
         "the bound didn't hold"
     );
 }
+
+/// A restart names what becomes of each held host: from another build's decision, kept,
+/// replaced, or, when the restart stops the hosts, stopped with its own reason or the
+/// restart's; from this build's own judgement when the next instance is this build.
+#[test]
+fn a_restart_names_what_becomes_of_each_held_host() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path();
+    let plugin = configured_opencode2(root);
+    let (dir, record) = live_opencode2_holder(root, "sha256:launched-with-other-settings", &plugin);
+    let mut pi = record.clone();
+    pi.host_id = "pi-demo".into();
+    crate::holder::record::write_record(&crate::holder::record::record_path(&dir, "pi-demo"), &pi)
+        .unwrap();
+    let fates = |plan: Vec<HostAtRestart>| {
+        plan.into_iter()
+            .map(|host| (host.host, host.fate, host.why))
+            .collect::<Vec<_>>()
+    };
+    let replaced = "pi-demo: plugin digest sha256:a differs from this build's sha256:b";
+    let restart = json!({"placement": "restart", "replaced": [replaced], "flagged": [],
+        "protocols": [], "digests": [], "unmeasured": []});
+    assert_eq!(
+        fates(restart_plan(root, &Ok(()), Some(&restart))),
+        [
+            (
+                "opencode2".to_owned(),
+                "kept",
+                "adopted as it runs".to_owned()
+            ),
+            ("pi-demo".to_owned(), "replaced", replaced.to_owned()),
+        ]
+    );
+    let unmeasured = "opencode2: this build's plugin digest can't be computed (denied)";
+    let refused =
+        json!({"placement": "refused", "unmeasured": [unmeasured], "replaced": [replaced]});
+    let stopped = Err("the next build answers refused".to_owned());
+    assert_eq!(
+        fates(restart_plan(root, &stopped, Some(&refused))),
+        [
+            ("opencode2".to_owned(), "stopped", unmeasured.to_owned()),
+            (
+                "pi-demo".to_owned(),
+                "stopped",
+                "the restart stops every host: the next build answers refused".to_owned()
+            ),
+        ]
+    );
+    // The next instance is this build: the server records another launch, and this
+    // configuration names no `pi-demo` host.
+    let same = fates(restart_plan(root, &Ok(()), None));
+    assert_eq!((same[0].0.as_str(), same[0].1), ("opencode2", "kept"));
+    assert!(same[0].2.contains("launch digest"), "{same:?}");
+    assert_eq!(
+        same[1],
+        (
+            "pi-demo".to_owned(),
+            "kept",
+            "adopted as it runs".to_owned()
+        )
+    );
+    let mut other = record;
+    other.plugin.digest = "sha256:another".into();
+    crate::holder::record::write_record(
+        &crate::holder::record::record_path(&dir, "opencode2"),
+        &other,
+    )
+    .unwrap();
+    let same = fates(restart_plan(root, &Ok(()), None));
+    assert_eq!(
+        (same[0].0.as_str(), same[0].1),
+        ("opencode2", "replaced"),
+        "{same:?}"
+    );
+    // A record a later build wrote is no host this restart can account for: it is named.
+    let mut later = serde_json::to_value(&pi).unwrap();
+    later["version"] = json!(crate::holder::record::RECORD_VERSION + 1);
+    later["host_id"] = json!("pi-later");
+    std::fs::write(
+        crate::holder::record::record_path(&dir, "pi-later"),
+        later.to_string(),
+    )
+    .unwrap();
+    let plan = fates(restart_plan(root, &Ok(()), None));
+    let named = plan
+        .iter()
+        .find(|(host, ..)| host == "pi-later")
+        .expect("pi-later");
+    assert_eq!(named.1, "unaccounted", "{plan:?}");
+    assert!(named.2.contains("later build"), "{plan:?}");
+}

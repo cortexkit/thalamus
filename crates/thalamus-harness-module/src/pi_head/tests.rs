@@ -76,6 +76,74 @@ async fn restart_survival_requires_a_recorded_held_pi_identity_not_just_a_regist
         "a lost pipe must not erase the pending Stop's identity fence"
     );
 }
+/// A held Pi that exited no longer counts: once its process is proven gone, the session
+/// no longer survives a restart on it and no identity is answered for it, whether it was
+/// unbound first or not.
+#[tokio::test]
+async fn a_held_pi_that_exited_no_longer_counts_for_its_session() {
+    let f = fixture().await;
+    let file = PathBuf::from(SESSION_FILE);
+    let content = crate::runner::store::harness_content::ContentLocator::Pi {
+        file: file.clone(),
+        session: f.session.0.clone(),
+    };
+    let mut exited = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let identity = thalamus_harness::process_identity::read_identity(exited.id())
+        .unwrap()
+        .unwrap();
+    let hash = launch_hash(LAUNCH);
+    f.host.host_pi_hashed_identity(
+        &hash,
+        file.clone(),
+        f.pi.rpc.clone(),
+        Some(identity.clone()),
+    );
+    assert!(f.host.restart_survives(Some(&content)));
+    exited.kill().unwrap();
+    exited.wait().unwrap();
+    assert!(
+        !f.host.restart_survives(Some(&content)),
+        "a Pi that exited still counted as held"
+    );
+    assert_eq!(f.host.held_identity(Some(&content)), None);
+    assert!(f.host.held_identities.lock().unwrap().get(&file).is_none());
+
+    // Unbound once it is gone: the entry goes at the unbind itself.
+    let mut gone = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let identity = thalamus_harness::process_identity::read_identity(gone.id())
+        .unwrap()
+        .unwrap();
+    f.host
+        .host_pi_hashed_identity(&hash, file.clone(), f.pi.rpc.clone(), Some(identity));
+    gone.kill().unwrap();
+    gone.wait().unwrap();
+    f.host.release_pi_hashed(&hash);
+    assert!(f.host.held_identities.lock().unwrap().get(&file).is_none());
+}
+
+/// An identity read that fails proves nothing: the held Pi's entry is kept and answered.
+#[test]
+fn a_failed_identity_read_keeps_a_held_pi() {
+    let identity = thalamus_harness::process_identity::read_identity(std::process::id())
+        .unwrap()
+        .unwrap();
+    let file = PathBuf::from(SESSION_FILE);
+    let mut held = BTreeMap::from([(file.clone(), identity.clone())]);
+    let failed = |_| {
+        Err(thalamus_harness::process_identity::IdentityError::InvalidRecord("unreadable".into()))
+    };
+    assert_eq!(live_held_identity(&mut held, &file, failed), Some(identity));
+    assert_eq!(held.len(), 1);
+    assert_eq!(live_held_identity(&mut held, &file, |_| Ok(None)), None);
+    assert!(held.is_empty());
+}
+
 fn request(session: &SessionId, id: &str) -> DeliveryRequest {
     DeliveryRequest {
         delivery_id: DeliveryId(id.into()),

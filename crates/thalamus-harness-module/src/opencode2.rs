@@ -54,6 +54,8 @@ pub(crate) mod held;
 #[cfg(test)]
 mod replace_tests;
 pub(crate) mod stored_media;
+#[cfg(test)]
+mod unknown_tests;
 mod unresolved;
 
 /// The harness name OpenCode 2 sessions carry on the wire and in the store.
@@ -594,7 +596,7 @@ async fn watch(host: std::sync::Weak<Opencode2Host>) {
                 if !retry.due(now) {
                     continue;
                 }
-                match host.client().await {
+                match host.reclassify().await {
                     Ok(_) => {
                         tracing::info!(target: "opencode2", "the OpenCode 2 server is reachable again");
                         retry = Retry::default();
@@ -1779,8 +1781,18 @@ impl Opencode2Host {
     /// is Unknown, and no second server starts while its holder, keeper or server isn't
     /// proven gone.
     async fn client(&self) -> Result<Arc<Client>, Value> {
+        self.client_for(false).await
+    }
+
+    /// [`Self::client`] for the watcher, which alone asks an Unknown server's holder again,
+    /// on its own timer.
+    async fn reclassify(&self) -> Result<Arc<Client>, Value> {
+        self.client_for(true).await
+    }
+
+    async fn client_for(&self, reclassify: bool) -> Result<Arc<Client>, Value> {
         loop {
-            match self.reach().await? {
+            match self.reach(reclassify).await? {
                 Reached::Client(client) => return Ok(client),
                 Reached::EndRuns {
                     holder,
@@ -1815,7 +1827,15 @@ impl Opencode2Host {
     }
 
     /// [`Self::client`] under the server's lock: the server, or the runs to end first.
-    async fn reach(&self) -> Result<Reached, Value> {
+    /// While the server is Unknown, an operation is refused at once with `host_unknown`:
+    /// asking its holder again can take ten seconds or more, and an operation may hold
+    /// its session's lock while it waits, so only the watcher asks again (`reclassify`).
+    async fn reach(&self, reclassify: bool) -> Result<Reached, Value> {
+        if !reclassify {
+            if let Some(why) = self.unknown() {
+                return Err(refusal("host_unknown", why));
+            }
+        }
         let mut server = self.server.lock().await;
         if self.shut_down.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(refusal(

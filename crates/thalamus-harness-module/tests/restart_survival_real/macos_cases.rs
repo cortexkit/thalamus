@@ -25,7 +25,7 @@ async fn saw_model(mock: &Mock, marker: &str) {
     }
 }
 
-fn release_model(mock: &Mock) {
+pub(super) fn release_model(mock: &Mock) {
     assert!(Command::new("/usr/bin/curl")
         .args([
             "-fsS",
@@ -38,7 +38,7 @@ fn release_model(mock: &Mock) {
         .success());
 }
 
-async fn settled(rig: &Rig, harness: &str, session: &str, run: &str) -> Value {
+pub(super) async fn settled(rig: &Rig, harness: &str, session: &str, run: &str) -> Value {
     let deadline = Instant::now() + MODULE_START;
     loop {
         let result = rig
@@ -56,7 +56,7 @@ async fn settled(rig: &Rig, harness: &str, session: &str, run: &str) -> Value {
     }
 }
 
-async fn hosted_pi(rig: &Rig, mock: &Mock, name: &str) -> (Head, HolderRecord, String) {
+pub(super) async fn hosted_pi(rig: &Rig, mock: &Mock, name: &str) -> (Head, HolderRecord, String) {
     let data = rig.module_data().await;
     let head = rig.add_head(&data, mock, name);
     let before = head.running().await;
