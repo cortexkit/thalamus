@@ -704,8 +704,9 @@ impl Tx<'_> {
     /// `tag_rendered`. A row that changed is skipped and `changed` is set, so the caller
     /// runs the batch again.
     ///
-    /// A reply is moved from either earlier served form: the strip list's form alone, or
-    /// the form the earlier cleaning rule gave. When a moved reply's text differs from
+    /// A reply is moved from either earlier served form: the uncleaned one (the stored
+    /// message without the members its harness adds for its own bookkeeping, tags and
+    /// all), or the one the earlier cleaning rule gave. When a moved reply's text differs from
     /// the one the earlier cleaning rule served, readers may hold that earlier text, so
     /// the session's history version rises by one in this same write (once for the
     /// batch) and they read the session again.

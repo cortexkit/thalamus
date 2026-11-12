@@ -289,8 +289,9 @@ pub(crate) enum Sealed {
 ///
 /// A reply's digest is taken over its served form when it is taken in, so a reply taken
 /// in before a change to how replies are served carries the digest of an earlier form:
-/// the strip list's form alone, from before replies were served cleaned, or the form
-/// the earlier cleaning rule gave. It is still the same message when one of those
+/// the uncleaned form, from before replies were served cleaned (the stored message
+/// without the members its harness adds for its own bookkeeping, tags and all), or the
+/// form the earlier cleaning rule gave. It is still the same message when one of those
 /// matches, and it is served in the current form all the same.
 pub(crate) fn served_with_seal(
     profile: &str,

@@ -17,7 +17,10 @@ the module sends list the same parts and rides the library plans (`plan_at`).
 - Check: all 242 of view library 0.4.0's vectors (`vectors/cases.json`, sha256
   `416ff553322e31b2a6cc1321fec85c876f2efd5561556477e73a2f36fa84faa7`, the sum the crate's
   `vectors/SHA256SUMS` lists) answer as listed through this build. Of the 139 that the
-  previous build can also answer, 123 give byte-identical raw answers through both; the
+  build this one replaced can also answer (0.1.2, sha256
+  `8801071ebfd1063a7cfd713d84aa4f0f54d8fedadeeac39324c8cc7f430ccba6`; it has no
+  `clean_reply_for_plan`, so those 103 cases are left out), 123 give byte-identical raw
+  answers through both; the
   16 that differ are the library's version number and 15 reply-cleaning cases, which is
   the change above and nothing else.
 - `compaction_view.wasm`: sha256 `f915af3dcd3e246353cd86dc3288fb89a6f57ef61daa6ddd2d6fd128ef7d2e75`,
