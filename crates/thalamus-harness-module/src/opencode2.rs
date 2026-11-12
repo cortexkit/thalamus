@@ -51,6 +51,8 @@ pub mod driver;
 pub mod endpoint;
 pub(crate) use endpoint::plugin_protocol;
 pub(crate) mod held;
+#[cfg(test)]
+mod replace_tests;
 pub(crate) mod stored_media;
 mod unresolved;
 
@@ -2008,6 +2010,16 @@ impl Opencode2Host {
         use crate::holder::classify::{classify, Classification};
         use crate::runner::held_ends::{reason_of, HOLDER_LOST};
         let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        // A server whose plugin isn't this build's is stopped through its holder and
+        // launched fresh with this build's plugin. Only it: no other host is touched.
+        if let Ok(Some(found)) = crate::holder::record::read_record(&self.record_path()) {
+            if let (crate::holder::record::Absence::NotProven(_), Some(why)) = (
+                crate::holder::record::absence(&found),
+                crate::holder::client::to_replace(&self.compat(), &found),
+            ) {
+                return self.replace(found, why, generation).await;
+            }
+        }
         let found = classify(
             &self.holders_dir,
             &self.record_path(),
@@ -2089,6 +2101,60 @@ impl Opencode2Host {
         tracing::info!(target: "opencode2", holder,
             "adopted the OpenCode 2 server an earlier module instance left under its holder");
         Ok(Reached::Client(self.attached(server, attached)))
+    }
+
+    /// Stop the server `found` names, whose plugin isn't this build's (`why`), through its
+    /// holder, attached at `generation` only for that; then its runs end `plugin_replaced`,
+    /// and the next reach launches a fresh server once the record reads Gone. A holder that
+    /// can't be reached, or a server not proven gone after its stop, leaves the server
+    /// Unknown, its runs open, and the watcher asks again.
+    async fn replace(
+        &self,
+        found: crate::holder::record::HolderRecord,
+        why: String,
+        generation: u64,
+    ) -> Result<Reached, Value> {
+        let holder = found.holder.identity.clone();
+        let attached = crate::holder::attached::Attached::attach_to_replace(
+            &self.holders_dir,
+            &found,
+            generation,
+            self.waits().0,
+            &self.compat(),
+        )
+        .await
+        .map_err(|error| {
+            self.mark_unknown(format!(
+                "its server is to be replaced ({why}), but its holder can't be reached to stop it: {error}"
+            ))
+        })?;
+        tracing::warn!(target: "opencode2", holder = holder.pid, %why,
+            "the OpenCode 2 server runs a plugin this build doesn't serve; it alone is stopped through its holder and started fresh");
+        if attached.ended().is_none() {
+            if let Err(error) = attached.stop("replaced").await {
+                tracing::warn!(target: "opencode2", %error, "the replaced OpenCode 2 server's holder refused its stop");
+            }
+            let _ = attached.end(STOP_WITHIN).await;
+        }
+        drop(attached);
+        let path = self.record_path();
+        let deadline = tokio::time::Instant::now() + STOP_WITHIN;
+        loop {
+            match crate::holder::record::read_record(&path) {
+                Ok(Some(record))
+                    if crate::holder::record::absence(&record)
+                        != crate::holder::record::Absence::Gone => {}
+                _ => break,
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(self.mark_unknown(format!(
+                    "its server, to be replaced ({why}), isn't proven gone after its stop"
+                )));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        self.mark_known();
+        Ok(self.end_runs_once(holder, crate::runner::held_ends::PLUGIN_REPLACED, None))
     }
 
     /// Keep `held` as the attached server.

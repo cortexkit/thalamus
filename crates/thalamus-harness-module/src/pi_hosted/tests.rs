@@ -1370,6 +1370,120 @@ done
         }
     }
 
+    /// A start that is to replace one held head (its Pi runs an extension other than this
+    /// build's) stops that head's Pi alone through its holder, ends its runs
+    /// `plugin_replaced`, naming the session file it ran on, and starts a fresh Pi with this
+    /// build's extension, which it then keeps. Another held head is adopted as it runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_replaces_only_the_head_whose_extension_differs() {
+        use thalamus_harness::process_identity::proven_gone;
+        let (layout, bin, _home_dir, home) = head_with(SERVING_PI);
+        std::fs::write(bin.join("serve"), "").unwrap();
+        let other = layout
+            .root
+            .join("sessions/2026-05-02T10-00-00-000Z_other.jsonl");
+        std::fs::write(
+            &other,
+            format!(
+                "{}\n",
+                json!({"type": "session", "version": 3,
+                    "id": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a6c",
+                    "timestamp": "2026-05-02T10:00:00.000Z", "cwd": layout.root.join("work")})
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(layout.agent("other")).unwrap();
+        for file in ["settings.json", "auth.json"] {
+            std::fs::copy(
+                layout.agent("demo").join(file),
+                layout.agent("other").join(file),
+            )
+            .unwrap();
+        }
+        assert_eq!(layout.add("other", &other), 0);
+        let first = settings(&layout, &home, Some("012345678"));
+        let heads_config = json!({"pi": {"hosted_heads": {
+            "pi": first.hosted.pi,
+            "node": first.hosted.node,
+            "env": first.hosted.env,
+        }}});
+        let hosted = start_held(first);
+        until("both heads to start", || pids(&bin).len() == 2).await;
+        /// Head `name`'s holder record, once it records a Pi.
+        async fn recorded(data: &Path, name: &str) -> crate::holder::record::HolderRecord {
+            let mut found = None;
+            until("the head's holder to record its Pi", || {
+                found = crate::holder::record::read_record(&crate::holder::record::record_path(
+                    &crate::holder::holders_dir(data),
+                    &super::super::supervise::host_id(name),
+                ))
+                .ok()
+                .flatten()
+                .filter(|record| record.host.is_some());
+                found.is_some()
+            })
+            .await;
+            found.unwrap()
+        }
+        let demo = recorded(&layout.data, "demo").await;
+        let kept = recorded(&layout.data, "other").await;
+        hosted.release().await;
+
+        // The next build's extension differs; its start expects that extension of `demo`
+        // and has no expectation of `other`, which it adopts on its protocols alone.
+        std::fs::write(
+            layout.data.join("pi-extension-012345678/index.ts"),
+            "export default () => { /* the next build */ };\n",
+        )
+        .unwrap();
+        // The configuration the next build's digests are measured from, as its start reads
+        // it: the heads' Pi, Node and variables.
+        std::fs::write(layout.data.join("config.json"), heads_config.to_string()).unwrap();
+        let expected =
+            crate::holder::digest::expected_with(&layout.data, Some(&home), Some("012345678"))
+                .remove(&super::super::supervise::host_id("demo"))
+                .expect("the demo head's digests");
+        assert_ne!(expected.plugin, demo.plugin.digest);
+        let (end_runs, ended) = recording();
+        let mut second = settings(&layout, &home, Some("012345678"));
+        second.generation = 2;
+        second.end_runs = Some(end_runs);
+        let mut compat = crate::holder::compat::Compat::this_build();
+        compat.digests.insert(
+            super::super::supervise::host_id("demo"),
+            expected.clone().into(),
+        );
+        second.compat = std::sync::Arc::new(compat);
+        let hosted = start_held(second);
+        until("the replaced head's runs to end", || {
+            !ended.lock().unwrap().is_empty()
+        })
+        .await;
+        assert!(
+            proven_gone(&demo.host.clone().unwrap().identity),
+            "the runs ended before the replaced Pi was proven gone"
+        );
+        until("a fresh demo Pi to start", || pids(&bin).len() == 3).await;
+        let fresh = holder_of_pi(&layout.data, "demo", pids(&bin)[2]).await;
+        assert_eq!(fresh.plugin.digest, expected.plugin);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let kept_pi = kept.host.clone().unwrap().identity;
+        assert_eq!(
+            read_identity(kept_pi.pid).unwrap().as_ref(),
+            Some(&kept_pi),
+            "the head whose extension didn't change was stopped"
+        );
+        assert_eq!(pids(&bin).len(), 3, "a head was replaced more than once");
+        let ended = ended.lock().unwrap().clone();
+        hosted.shutdown().await;
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert_eq!(ended[0].1, "plugin_replaced");
+        assert_eq!(
+            std::fs::canonicalize(&ended[0].0).unwrap(),
+            std::fs::canonicalize(&layout.session_file).unwrap()
+        );
+    }
+
     /// A held head whose stdin may hold a partly written command can't be sent another:
     /// it is stopped through its holder, its runs end `host_stdin_broken`, naming the
     /// session file Pi ran on, and a fresh Pi starts once the old one is proven gone.

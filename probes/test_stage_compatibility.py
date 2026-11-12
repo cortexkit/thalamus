@@ -92,6 +92,26 @@ class Staging(unittest.TestCase):
             "/card/config.json", "stage-compatibility", "--holders", "/incumbent/holders", "--data", "/candidate",
         ])
 
+    def test_a_replaced_host_ends_only_its_own_turns_at_a_restart(self):
+        def explain(decision):
+            return subprocess.run(
+                ["bash", "-c", f"set -euo pipefail; source {shlex.quote(str(HELPER))}; stage_explain_decision"],
+                input=json.dumps(decision), text=True, capture_output=True, cwd=self.root,
+            )
+        replaced = explain({"placement": "restart", "replaced": ["pi-head-demo: plugin digest a differs from this build's b"],
+                            "flagged": [], "protocols": [], "digests": [], "unmeasured": []})
+        self.assertEqual(replaced.returncode, 0, replaced.stderr)
+        self.assertEqual(replaced.stdout.splitlines(), [
+            "restart replaces a host: pi-head-demo: plugin digest a differs from this build's b; its turns end at the restart",
+            "every other kept host and its turns go on across the restart",
+        ])
+        kept = explain({"placement": "restart", "replaced": [], "flagged": []})
+        self.assertEqual(kept.stdout.splitlines(), ["every kept host and its turns go on across the restart"])
+        terminal = explain({"placement": "terminal", "protocols": ["opencode2: holder protocol x isn't served"], "digests": []})
+        self.assertEqual(terminal.returncode, 0, terminal.stderr)
+        self.assertIn("a terminal placement ends every turn and every kept host", terminal.stdout)
+        self.assertEqual(explain({"placement": "refused"}).returncode, 1)
+
     def test_boundary_is_ancestry_based_and_crossings_are_terminal_in_both_directions(self):
         def git(*args):
             return subprocess.check_output(["git", *args], cwd=self.root, text=True).strip()

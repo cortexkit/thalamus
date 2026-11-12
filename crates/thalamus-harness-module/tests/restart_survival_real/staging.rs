@@ -148,7 +148,7 @@ impl Rig {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs the pinned daemon and real OpenCode 2, Pi and Claude Code"]
-async fn staging_routes_protocol_skew_and_a_plugin_change_terminally_and_restarts_on_a_launch_change_without_changing_a_turn(
+async fn staging_routes_protocol_skew_terminally_and_restarts_on_a_launch_or_plugin_change_without_changing_a_turn(
 ) {
     let mock = Mock::start();
     let rig = Rig::start("stage-compatibility-real", config(&mock)).await;
@@ -229,8 +229,19 @@ async fn staging_routes_protocol_skew_and_a_plugin_change_terminally_and_restart
     let launch = checker(false, "launch");
     assert_eq!(launch["placement"], "restart", "{launch}");
     assert_eq!(launch["flagged"].as_array().unwrap().len(), 1, "{launch}");
+    // Another plugin: the candidate's start replaces that host alone, so a restart keeps
+    // every other host, and the decision names the one it replaces.
     let decision = checker(false, "plugin");
-    assert_eq!(decision["placement"], "terminal", "{decision}");
+    assert_eq!(decision["placement"], "restart", "{decision}");
+    assert_eq!(
+        decision["replaced"].as_array().unwrap().len(),
+        1,
+        "{decision}"
+    );
+    assert!(
+        decision["digests"].as_array().unwrap().is_empty(),
+        "{decision}"
+    );
     assert_eq!(rig.opencode_record().await.1, before);
     assert_eq!(
         read_identity(before.host.as_ref().unwrap().identity.pid).unwrap(),

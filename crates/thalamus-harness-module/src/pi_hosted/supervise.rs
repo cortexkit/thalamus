@@ -1316,6 +1316,66 @@ async fn serves(rpc: &PiRpc, wait: Duration) -> Result<(), String> {
     }
 }
 
+/// Replace head `record`'s Pi, which holder record `found` names and whose extension isn't
+/// this build's (`why`): attach to its holder only to stop it, stop it, and once it is
+/// proven gone end its runs `plugin_replaced`, noting in `runs_ended_for` that they are
+/// ended. Whether it was replaced; the next pass then finds the record Gone and starts a
+/// fresh Pi. A holder that can't be reached, or a Pi not proven gone after its stop,
+/// leaves the head Unknown with its runs open, and it is asked again.
+async fn replace_head(
+    found: &HolderRecord,
+    record: &HeadRecord,
+    settings: &Settings,
+    why: &str,
+    runs_ended_for: &mut Option<thalamus_harness::process_identity::ProcessIdentity>,
+    stop: &mut watch::Receiver<Halt>,
+) -> bool {
+    let name = &record.name;
+    let hash = found.pi.as_ref().map(|pi| pi.launch_token_hash.clone());
+    let attached = match Attached::attach_to_replace(
+        &crate::holder::holders_dir(&settings.data),
+        found,
+        settings.generation,
+        settings.hello_wait,
+        &settings.compat,
+    )
+    .await
+    {
+        Ok(attached) => attached,
+        Err(error) => {
+            let reason = format!(
+                "its Pi is to be replaced ({why}), but its holder can't be reached to stop it: {error}"
+            );
+            tracing::warn!(target: "pi_hosted", head = %name, %reason, "hosted Pi head is unknown");
+            if let Some(hash) = &hash {
+                settings.host.pi_adoption_unknown(hash);
+            }
+            unknown(settings, name, Some(reason));
+            return false;
+        }
+    };
+    tracing::warn!(target: "pi_hosted", head = %name, %why,
+        "hosted Pi head runs an extension this build doesn't serve; it alone is stopped through its holder and started fresh");
+    if let Some(hash) = &hash {
+        settings.host.release_pi_hashed(hash);
+    }
+    if !stop_held(&attached, "replaced").await {
+        let reason = format!("its Pi, to be replaced ({why}), isn't proven gone after its stop");
+        tracing::warn!(target: "pi_hosted", head = %name, %reason, "hosted Pi head is unknown");
+        unknown(settings, name, Some(reason));
+        return false;
+    }
+    let file = ran_on(found, record);
+    while !end_runs(settings, &file, crate::runner::held_ends::PLUGIN_REPLACED).await {
+        if !pause(settings.reask, stop).await {
+            return false;
+        }
+    }
+    *runs_ended_for = Some(found.holder.identity.clone());
+    unknown(settings, name, None);
+    true
+}
+
 /// Wait `delay`, or until a stop: whether to go on.
 async fn pause(delay: Duration, stop: &mut watch::Receiver<Halt>) -> bool {
     tokio::select! {
@@ -1361,6 +1421,28 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                 continue;
             }
         };
+        // A Pi whose extension isn't this build's is stopped through its holder and started
+        // fresh with this build's extension. Only this head: no other host is touched.
+        if let Some(found) = found.as_ref() {
+            if let (Absence::NotProven(_), Some(why)) = (
+                record::absence(found),
+                crate::holder::client::to_replace(&settings.compat, found),
+            ) {
+                let replaced = replace_head(
+                    found,
+                    &record,
+                    &settings,
+                    &why,
+                    &mut runs_ended_for,
+                    &mut stop,
+                )
+                .await;
+                if !replaced && !pause(settings.reask, &mut stop).await {
+                    return;
+                }
+                continue;
+            }
+        }
         let classified = match found {
             None => Classification::Absent,
             Some(found) => {

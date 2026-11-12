@@ -97,6 +97,34 @@ impl Attached {
         plugin: Option<PluginAnswerer>,
         compat: &super::compat::Compat,
     ) -> Result<Self, String> {
+        Self::attach_for(dir, record, generation, wait, events, plugin, compat, false).await
+    }
+
+    /// [`Self::attach`] to a host this build is to replace
+    /// ([`super::client::to_replace`]), only to stop it: its events are dropped, and its
+    /// plugin's requests are answered `503 recovering`.
+    pub(crate) async fn attach_to_replace(
+        dir: &Path,
+        record: &HolderRecord,
+        generation: u64,
+        wait: std::time::Duration,
+        compat: &super::compat::Compat,
+    ) -> Result<Self, String> {
+        let (events, _dropped) = tokio::sync::mpsc::unbounded_channel();
+        Self::attach_for(dir, record, generation, wait, events, None, compat, true).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn attach_for(
+        dir: &Path,
+        record: &HolderRecord,
+        generation: u64,
+        wait: std::time::Duration,
+        events: tokio::sync::mpsc::UnboundedSender<HeldEvent>,
+        plugin: Option<PluginAnswerer>,
+        compat: &super::compat::Compat,
+        to_replace: bool,
+    ) -> Result<Self, String> {
         let credentials = Credentials::of(dir, record)
             .map_err(|error| format!("the holder's secret can't be read: {error}"))?;
         // The start's preflight already waited the hello bound on this holder, which didn't
@@ -107,18 +135,22 @@ impl Attached {
                 record.holder.identity.pid
             ));
         }
-        let attachment = tokio::time::timeout(
-            wait,
-            holders::hello_checked(&credentials, super::instance(), generation, compat),
-        )
-        .await
-        .map_err(|_| {
-            format!(
-                "holder {} didn't answer within {wait:?}",
-                record.holder.identity.pid
-            )
-        })?
-        .map_err(|error| format!("holder {}: {error}", record.holder.identity.pid))?;
+        let hello = async {
+            if to_replace {
+                holders::hello_to_replace(&credentials, super::instance(), generation, compat).await
+            } else {
+                holders::hello_checked(&credentials, super::instance(), generation, compat).await
+            }
+        };
+        let attachment = tokio::time::timeout(wait, hello)
+            .await
+            .map_err(|_| {
+                format!(
+                    "holder {} didn't answer within {wait:?}",
+                    record.holder.identity.pid
+                )
+            })?
+            .map_err(|error| format!("holder {}: {error}", record.holder.identity.pid))?;
         let proxy = attachment.proxy.clone();
         let generation = attachment.generation;
         let record = attachment.record.clone();

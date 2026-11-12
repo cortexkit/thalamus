@@ -35,11 +35,12 @@ fn save(dir: &Path, record: &HolderRecord) {
 }
 
 /// A candidate that would replace the held host (another plugin digest or digest
-/// algorithm) needs a terminal placement; one that would adopt it with other launch
-/// settings allows a restart, naming it flagged, as the candidate's start adopts it; one
-/// that can't compute its own plugin digest refuses the card.
+/// algorithm) allows a restart, naming the host replaced: its start replaces that host
+/// alone, and every other host is kept. One that would adopt it with other launch settings
+/// allows a restart too, naming it flagged; one that can't compute its own plugin digest
+/// refuses the card; one that doesn't configure the host needs a terminal placement.
 #[test]
-fn staging_routes_plugin_and_algorithm_changes_terminally_and_restarts_on_a_launch_change() {
+fn staging_restarts_on_a_plugin_algorithm_or_launch_change_naming_what_it_replaces() {
     let (dir, record, mut compat) = fixture();
     save(dir.path(), &record);
     assert_eq!(
@@ -47,8 +48,8 @@ fn staging_routes_plugin_and_algorithm_changes_terminally_and_restarts_on_a_laun
         Placement::Restart
     );
     for (field, placement) in [
-        ("plugin", Placement::Terminal),
-        ("algorithm", Placement::Terminal),
+        ("plugin", Placement::Restart),
+        ("algorithm", Placement::Restart),
         ("launch", Placement::Restart),
         ("unmeasured plugin", Placement::Refused),
     ] {
@@ -62,15 +63,20 @@ fn staging_routes_plugin_and_algorithm_changes_terminally_and_restarts_on_a_laun
         }
         let decision = check(dir.path(), &changed).unwrap();
         assert_eq!(decision.placement, placement, "{field}: {decision:?}");
+        let replaced = usize::from(matches!(field, "plugin" | "algorithm"));
+        assert_eq!(decision.replaced.len(), replaced, "{field}: {decision:?}");
+        assert!(decision.digests.is_empty(), "{field}: {decision:?}");
+        if replaced == 1 {
+            assert!(decision.replaced[0].contains(field), "{decision:?}");
+        }
         if field == "launch" {
             assert_eq!(decision.flagged.len(), 1, "{decision:?}");
         }
     }
     compat.digests.clear();
-    assert_eq!(
-        check(dir.path(), &compat).unwrap().placement,
-        Placement::Terminal
-    );
+    let unconfigured = check(dir.path(), &compat).unwrap();
+    assert_eq!(unconfigured.placement, Placement::Terminal);
+    assert!(unconfigured.replaced.is_empty(), "{unconfigured:?}");
 }
 
 /// A protocol the candidate doesn't serve needs a terminal placement, which ends every

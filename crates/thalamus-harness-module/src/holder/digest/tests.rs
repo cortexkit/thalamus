@@ -1,6 +1,7 @@
 //! The digest rule: what changes a host's launch or plugin digest, and what never does.
 
 use super::*;
+use crate::holder::compat::Verdict;
 use serde_json::json;
 
 /// An OpenCode 2 configuration whose executable, plugin and auth plugin are files in
@@ -295,8 +296,9 @@ fn live_opencode2_holder(
 }
 
 /// A configured host whose own plugin digest this build can't compute (its plugin folder is
-/// missing) never refuses the start: it is left unadopted, named, and a restart into this
-/// build stops the hosts rather than keep one nobody serves. The next ask measures it
+/// missing) never refuses the start: it is left unadopted and named. A restart into this
+/// build keeps the hosts: the next start leaves that host unadopted by the same
+/// measurement, and every other host goes on. The next ask measures it
 /// again, and adopts it once the folder is back; a host judged adopted isn't measured
 /// again. A host the configuration doesn't name is judged on its protocols alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -320,10 +322,10 @@ async fn a_host_whose_plugin_cant_be_measured_is_left_and_measured_again_at_the_
     );
     let refused = compat.check(&record).unwrap_err();
     assert!(refused.contains("left unadopted"), "{refused}");
-    let restart = not_adoptable(root);
-    assert!(
-        restart.len() == 1 && restart[0].contains("left unadopted"),
-        "a restart would keep a host nobody serves: {restart:?}"
+    assert_eq!(
+        not_adoptable(root),
+        Vec::<String>::new(),
+        "a host left unadopted stopped every host at a restart"
     );
 
     std::fs::rename(root.join("plugin-away"), root.join("plugin")).unwrap();
@@ -349,10 +351,11 @@ async fn a_host_whose_plugin_cant_be_measured_is_left_and_measured_again_at_the_
     assert_eq!(not_adoptable(root), Vec::<String>::new());
 }
 
-/// A restart into this same build keeps a held host launched with other settings, and
-/// stops the hosts when a held host's plugin differs.
+/// A restart into this same build keeps a held host launched with other settings, and one
+/// whose plugin differs too: the next start replaces that host alone. Only a host speaking
+/// a protocol this build doesn't serve stops the hosts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_restart_into_the_same_build_keeps_a_launch_difference_and_stops_a_plugin_difference() {
+async fn a_restart_into_the_same_build_keeps_the_hosts_unless_one_speaks_an_unserved_protocol() {
     let data = tempfile::tempdir().unwrap();
     let root = data.path();
     let plugin = configured_opencode2(root);
@@ -365,11 +368,23 @@ async fn a_restart_into_the_same_build_keeps_a_launch_difference_and_stops_a_plu
         Ok(()),
         "a launch difference stopped the hosts"
     );
-    live_opencode2_holder(root, "sha256:launched-with-other-settings", "sha256:other");
+    let (dir, mut record) =
+        live_opencode2_holder(root, "sha256:launched-with-other-settings", "sha256:other");
+    assert_eq!(
+        next_instance_adopts_with(root, &image, &image, bound).await,
+        Ok(()),
+        "a plugin difference stopped every host"
+    );
+    record.holder.protocol = "thalamus-holder/9".into();
+    crate::holder::record::write_record(
+        &crate::holder::record::record_path(&dir, &record.host_id),
+        &record,
+    )
+    .unwrap();
     let stopped = next_instance_adopts_with(root, &image, &image, bound).await;
     assert!(
-        matches!(&stopped, Err(why) if why.contains("to be replaced")),
-        "a plugin difference kept the hosts: {stopped:?}"
+        matches!(&stopped, Err(why) if why.contains("thalamus-holder/9")),
+        "a protocol this build doesn't serve kept the hosts: {stopped:?}"
     );
 }
 

@@ -5,8 +5,11 @@
 //! ([`Compat::problems`], [`Compat::verdict`]):
 //! - a protocol the candidate doesn't serve, or no protocols recorded, needs a terminal
 //!   placement, which ends every holder before the candidate starts;
-//! - a host the candidate would replace (its plugin digest or digest algorithm differs),
-//!   or doesn't configure, needs a terminal placement too;
+//! - a host the candidate doesn't configure needs a terminal placement too;
+//! - a host the candidate would replace (its plugin digest or digest algorithm differs)
+//!   allows a restart: the candidate's start stops that host alone through its holder and
+//!   launches it fresh, so that host's turns end at the restart and every other host's go
+//!   on (`replaced`);
 //! - a host the candidate would adopt, flagged or not, allows a restart;
 //! - a host whose plugin digest the candidate can't compute, or records that can't be
 //!   read, refuse the card: nothing could be measured to place it on.
@@ -31,9 +34,12 @@ pub struct Decision {
     pub placement: Placement,
     /// Protocols the candidate doesn't serve: each needs a terminal placement.
     pub protocols: Vec<String>,
-    /// Hosts the candidate would replace or doesn't configure: each needs a terminal
-    /// placement.
+    /// Hosts the candidate doesn't configure: each needs a terminal placement.
     pub digests: Vec<String>,
+    /// Hosts the candidate would replace (another plugin, or digests computed another
+    /// way): they allow a restart, at which the candidate's start stops each of them alone
+    /// and launches it fresh. Their turns end at the restart; every other host's go on.
+    pub replaced: Vec<String>,
     /// Hosts whose plugin digest the candidate can't compute: each refuses the card.
     pub unmeasured: Vec<String>,
     /// Hosts the candidate would adopt although they run settings it wouldn't launch them
@@ -48,6 +54,7 @@ pub fn check(holders: &Path, candidate: &Compat) -> Result<Decision, String> {
         placement: Placement::Restart,
         protocols: Vec::new(),
         digests: Vec::new(),
+        replaced: Vec::new(),
         unmeasured: Vec::new(),
         flagged: Vec::new(),
     };
@@ -80,7 +87,7 @@ pub fn check(holders: &Path, candidate: &Compat) -> Result<Decision, String> {
         match candidate.verdict(&found) {
             Verdict::Adopt => {}
             Verdict::AdoptFlagged(reason) => decision.flagged.push(reason),
-            Verdict::Replace(reason) => decision.digests.push(reason),
+            Verdict::Replace(reason) => decision.replaced.push(reason),
             Verdict::NotConfigured => decision
                 .digests
                 .push(format!("{}: no candidate launch digest", found.host_id)),
