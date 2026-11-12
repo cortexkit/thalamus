@@ -309,7 +309,7 @@ async fn an_install_reports_answer_is_kept_with_what_it_recorded() {
             .compaction_step(
                 &reference,
                 "surface",
-                Some(("system", "[]")),
+                Some(("system", &json!([]))),
                 Some(at),
                 Some(1),
             )
