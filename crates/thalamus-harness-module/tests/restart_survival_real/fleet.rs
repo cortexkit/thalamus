@@ -417,9 +417,61 @@ fn extension_for(data: &Path, binary: &Path, home: &Path) -> PathBuf {
     data.join(format!("pi-extension-{}", &revision(binary, home)[..9]))
 }
 
+/// A finite send on `session` of `harness` as `send_id`, answered by the model at once:
+/// its run, once it completed.
+async fn finite_send(rig: &Rig, harness: &str, session: &str, send_id: &str) -> Value {
+    let mut params = json!({
+        "prompt": "READY", "send_id": send_id,
+        "model": {"provider": "probe", "model": "probe"},
+    });
+    if harness == "opencode2" {
+        params["plan"] = no_tools_plan();
+    }
+    let sent = rig
+        .session_call_for(harness, session, "session.send", params)
+        .await;
+    let run = sent["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{send_id} started no run: {sent}"))
+        .to_owned();
+    let settled = cases::settled(rig, harness, session, &run).await;
+    assert_eq!(settled["state"], "completed", "{send_id}: {settled}");
+    settled
+}
+
+/// The run's result once it has ended.
+async fn ended(rig: &Rig, harness: &str, session: &str, run: &str) -> Value {
+    cases::settled(rig, harness, session, run).await;
+    rig.session_call_for(harness, session, "run.result", json!({"run_id": run}))
+        .await
+}
+
+/// The OpenCode 2 server's holder record once a module instance after `before`'s has
+/// attached to it.
+async fn opencode_after(rig: &Rig, before: &HolderRecord) -> HolderRecord {
+    let deadline = Instant::now() + MODULE_START;
+    loop {
+        let (_, record) = rig.opencode_record().await;
+        if record.highest_generation > before.highest_generation {
+            return record;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no later instance attached to the OpenCode 2 server: {}",
+            logs(&rig.root)
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A card whose OpenCode 2 plugin differs is placed with a restart, not a terminal stop:
+/// its staging answer is `restart` and names the server in `replaced`. The new build's
+/// start replaces the server alone (its process changes; the Pi head's doesn't), the
+/// server's turn ends `plugin_replaced` and its next send works, and a Pi turn in flight
+/// across the restart goes on and completes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs two signed holder-era release cards, the pinned daemon/ck and real macOS hosts"]
-async fn fleet_changed_opencode_plugin_is_terminal_after_the_idle_wait() {
+async fn fleet_changed_opencode_plugin_replaces_only_the_server_and_a_pi_turn_goes_on() {
     let current = staged("THALAMUS_STAGING_MODULE_BIN", "signed holder-era card");
     let next = staged(
         "THALAMUS_STAGING_NEXT_BIN",
@@ -437,9 +489,9 @@ async fn fleet_changed_opencode_plugin_is_terminal_after_the_idle_wait() {
     .await;
     prime_opencode(&rig, "plugin-change").await;
     let (data, before) = rig.opencode_record().await;
-    let head = rig.add_head(&data, &mock, "demo");
-    let pi = head.running().await;
-    let run = active(&rig, &mock, "opencode2", "plugin-change", "old-plugin").await;
+    let (head, pi, session) = cases::hosted_pi(&rig, &mock, "demo").await;
+    let oc_run = active(&rig, &mock, "opencode2", "plugin-change", "old-plugin").await;
+    let pi_run = active(&rig, &mock, "pi", &session, "pi-across").await;
     let paused = PausedModel::new(&mock);
     let plugin = rig.root.join("new-opencode-plugin");
     copy_tree(&repo().join("opencode2-plugin/thalamus"), &plugin);
@@ -451,53 +503,77 @@ async fn fleet_changed_opencode_plugin_is_terminal_after_the_idle_wait() {
         .write_all(b"\n// A new sealed plugin generation.\n")
         .unwrap();
     configuration["opencode2"]["plugin"] = json!(plugin);
+    // The next build's Pi extension, unchanged: the head is adopted as it runs.
     let extension = extension_for(&data, &next, &rig.root.join("versions/next"));
     copy_tree(&repo().join("pi-extension/thalamus"), &extension);
+    // Judged before the placement, as an operator does; its members are checked after
+    // the restart, so a wrong decision shows first in what it does to the turns.
     let decision = rig.digest_decision(&next, &data, &configuration);
-    assert_eq!(decision["placement"], "terminal", "{decision}");
     assert_eq!(rig.opencode_record().await.1, before);
-    assert_eq!(
-        rig.session_call("plugin-change", "run.status", json!({"run_id":run}))
-            .await["state"],
-        "active"
-    );
     configuration["carry_containment"] = json!(true);
     std::fs::write(rig.root.join("harness.json"), configuration.to_string()).unwrap();
-    rig.fleet_place(&next, "changed-oc-plugin", "none", "terminal")
+    rig.fleet_place(&next, "changed-oc-plugin", "none", "restart")
         .await;
-    drop(paused);
-    shutdown_result(&rig, "opencode2", "plugin-change", &run).await;
-    for identity in held_processes(&before)
-        .into_iter()
-        .chain(held_processes(&pi))
-    {
-        assert!(
-            proven_gone(&identity),
-            "old plugin process survived terminal placement: {identity:?}"
-        );
+
+    // The Pi head is adopted by the new instance as it runs, its turn still in flight.
+    let kept = head
+        .until("the new instance to adopt the Pi head", 90, |record| {
+            record.highest_generation > pi.highest_generation
+        })
+        .await;
+    assert_eq!(
+        rig.session_call_for("pi", &session, "run.status", json!({"run_id": pi_run}))
+            .await["state"],
+        "active",
+        "the Pi turn didn't survive the restart"
+    );
+    assert_eq!(kept.host, pi.host, "the Pi head was replaced too");
+    assert_eq!(kept.holder.identity, pi.holder.identity);
+    // The server alone was replaced, with the new plugin.
+    let after = opencode_after(&rig, &before).await;
+    assert_ne!(after.host, before.host, "the server wasn't replaced");
+    for identity in held_processes(&before) {
+        assert!(proven_gone(&identity), "the replaced server survived: {identity:?}");
     }
-    let (_, after) = rig.opencode_record().await;
-    assert_ne!(after.host, before.host);
     assert_eq!(
         after.plugin.digest,
         thalamus_harness_module::holder::digest::content_digest(&plugin).unwrap()
     );
-    head.until("the new build's fresh Pi", 90, |record| {
-        record.highest_generation > pi.highest_generation && record.host != pi.host
-    })
-    .await;
+    let result = ended(&rig, "opencode2", "plugin-change", &oc_run).await;
+    assert_eq!(result["state"], "interrupted", "{result}");
+    assert_eq!(result["reason"], "plugin_replaced", "{result}");
+    drop(paused);
+    cases::release_model(&mock);
+    let finished = ended(&rig, "pi", &session, &pi_run).await;
+    assert_eq!(finished["state"], "completed", "{finished}");
+    finite_send(&rig, "opencode2", "plugin-change", "after-replace").await;
+
+    assert_eq!(decision["placement"], "restart", "{decision}");
+    let replaced = decision["replaced"].as_array().unwrap();
+    assert_eq!(replaced.len(), 1, "{decision}");
+    assert!(
+        replaced[0].as_str().unwrap().starts_with("opencode2:"),
+        "{decision}"
+    );
+    assert!(decision["digests"].as_array().unwrap().is_empty(), "{decision}");
 }
 
+/// A card whose Pi extension differs is placed with a restart: its staging answer is
+/// `restart` and names the Pi head in `replaced`. The new build's start replaces that
+/// head's Pi alone (its process changes; the OpenCode 2 server's doesn't), the head's turn
+/// ends `plugin_replaced` and its next send works, and an OpenCode 2 turn in flight across
+/// the restart goes on and completes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs two signed holder-era release cards, the pinned daemon/ck and real macOS hosts"]
-async fn fleet_changed_pi_extension_is_terminal_after_the_idle_wait() {
+async fn fleet_changed_pi_extension_replaces_only_the_pi_and_an_opencode_turn_goes_on() {
     let current = staged("THALAMUS_STAGING_MODULE_BIN", "signed holder-era card");
     let next = staged(
         "THALAMUS_STAGING_NEXT_BIN",
         "a distinct clean build of the same holder-era source",
     );
     let mock = Mock::start();
-    let configuration = pi_config();
+    let mut configuration = config(&mock);
+    configuration["pi"] = pi_config()["pi"].clone();
     let rig = Rig::start_binary(
         "fleet-pi-plugin",
         configuration.clone(),
@@ -505,42 +581,11 @@ async fn fleet_changed_pi_extension_is_terminal_after_the_idle_wait() {
         Some(current),
     )
     .await;
-    let data = rig.module_data().await;
-    let head = rig.add_head(&data, &mock, "demo");
-    let before = head.running().await;
-    let session_file = &before.pi.as_ref().unwrap().session_file;
-    let header: Value = serde_json::from_str(
-        std::fs::read_to_string(session_file)
-            .unwrap()
-            .lines()
-            .next()
-            .unwrap(),
-    )
-    .unwrap();
-    let session = header["id"].as_str().expect("Pi session header id");
-    let deadline = Instant::now() + MODULE_START;
-    loop {
-        let head = rig
-            .session_call_for("pi", session, "session.head", json!({}))
-            .await;
-        if head.get("first_ordinal").is_some_and(Value::is_number) {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "Pi never stored the head whose exact plan core must adopt: {head}\n{}",
-            logs(&rig.root)
-        );
-        sleep(Duration::from_millis(100)).await;
-    }
-    rig.session_call_for(
-        "pi",
-        session,
-        "session.adopt",
-        json!({"send_id":"adopt","plan":no_tools_plan()}),
-    )
-    .await;
-    let run = active(&rig, &mock, "pi", session, "old-extension").await;
+    prime_opencode(&rig, "extension-change").await;
+    let (data, server) = rig.opencode_record().await;
+    let (head, before, session) = cases::hosted_pi(&rig, &mock, "demo").await;
+    let pi_run = active(&rig, &mock, "pi", &session, "old-extension").await;
+    let oc_run = active(&rig, &mock, "opencode2", "extension-change", "oc-across").await;
     let paused = PausedModel::new(&mock);
     let extension = extension_for(&data, &next, &rig.root.join("versions/next"));
     copy_tree(&repo().join("pi-extension/thalamus"), &extension);
@@ -551,28 +596,53 @@ async fn fleet_changed_pi_extension_is_terminal_after_the_idle_wait() {
         .unwrap()
         .write_all(b"\n// A new sealed extension generation.\n")
         .unwrap();
+    // Judged before the placement, as an operator does; its members are checked after
+    // the restart, so a wrong decision shows first in what it does to the turns.
     let decision = rig.digest_decision(&next, &data, &configuration);
-    assert_eq!(decision["placement"], "terminal", "{decision}");
     assert_eq!(head.record().unwrap(), before);
-    assert_eq!(
-        rig.session_call_for("pi", session, "run.status", json!({"run_id":run}))
-            .await["state"],
-        "active"
-    );
-    rig.fleet_place(&next, "changed-pi-extension", "none", "terminal")
+    configuration["carry_containment"] = json!(true);
+    std::fs::write(rig.root.join("harness.json"), configuration.to_string()).unwrap();
+    rig.fleet_place(&next, "changed-pi-extension", "none", "restart")
         .await;
-    drop(paused);
-    shutdown_result(&rig, "pi", session, &run).await;
-    for identity in held_processes(&before) {
-        assert!(proven_gone(&identity), "old Pi survived: {identity:?}");
-    }
+
+    // The server is adopted by the new instance as it runs, its turn still in flight.
+    let kept = opencode_after(&rig, &server).await;
+    assert_eq!(
+        rig.session_call("extension-change", "run.status", json!({"run_id": oc_run}))
+            .await["state"],
+        "active",
+        "the OpenCode 2 turn didn't survive the restart"
+    );
+    assert_eq!(kept.host, server.host, "the OpenCode 2 server was replaced too");
+    assert_eq!(kept.holder.identity, server.holder.identity);
+    // The head's Pi alone was replaced, with the new extension.
     let after = head
-        .until("the new build's extension to start", 90, |record| {
+        .until("the new build's fresh Pi", 90, |record| {
             record.highest_generation > before.highest_generation && record.host != before.host
         })
         .await;
+    for identity in held_processes(&before) {
+        assert!(proven_gone(&identity), "the replaced Pi survived: {identity:?}");
+    }
     assert_eq!(
         after.plugin.digest,
         thalamus_harness_module::holder::digest::content_digest(&extension).unwrap()
     );
+    let result = ended(&rig, "pi", &session, &pi_run).await;
+    assert_eq!(result["state"], "interrupted", "{result}");
+    assert_eq!(result["reason"], "plugin_replaced", "{result}");
+    drop(paused);
+    cases::release_model(&mock);
+    let finished = ended(&rig, "opencode2", "extension-change", &oc_run).await;
+    assert_eq!(finished["state"], "completed", "{finished}");
+    finite_send(&rig, "pi", &session, "after-replace").await;
+
+    assert_eq!(decision["placement"], "restart", "{decision}");
+    let replaced = decision["replaced"].as_array().unwrap();
+    assert_eq!(replaced.len(), 1, "{decision}");
+    assert!(
+        replaced[0].as_str().unwrap().starts_with("pi-demo:"),
+        "{decision}"
+    );
+    assert!(decision["digests"].as_array().unwrap().is_empty(), "{decision}");
 }
