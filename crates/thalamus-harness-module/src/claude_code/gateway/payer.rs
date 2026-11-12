@@ -58,8 +58,9 @@ pub(super) fn answered(
         names::REQUEST_KIND: names::PRIMARY,
         names::CREDENTIAL_ID: chosen.lease.account.credential_id,
         names::ACCOUNT_ID: chosen.lease.account.account_id,
-        names::PROVIDER: chosen.lease.account.routing.as_ref()
-            .and_then(|choice| choice.provider.as_deref()).unwrap_or(PROVIDER),
+        // Pricing and the transcript join use the catalog provider the call was
+        // served as. This host serves Anthropic, not the gateway's own provider id.
+        names::PROVIDER: PROVIDER,
         names::MODEL: model,
         names::STATUS: status,
         names::ATTEMPT: 1,

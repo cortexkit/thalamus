@@ -179,10 +179,10 @@ pub struct Choice {
     pub provider: Option<String>,
 }
 
-/// The pinned routing contract's gateway auth-method table entry. A company
+/// Must be present in `cortexkit-role-routing`'s auth-method table. A company
 /// gateway matches a harness's provider limit by what it serves, so its own provider
 /// id is never listed in that limit.
-pub(crate) const GATEWAY_METHOD: &str = cortexkit_role_routing::spellings::AUTH_METHODS[4];
+pub(crate) const GATEWAY_METHOD: &str = "gateway";
 
 pub(crate) fn usable_provider_code(code: &str) -> bool {
     (1..=64).contains(&code.len())

@@ -61,9 +61,11 @@ A gateway 429 uses `account_limit_exhausted`,
 including retry milliseconds, seconds or an HTTP-date when supplied. Other responses
 reach Claude Code unchanged.
 
-The payer row uses the gateway's own provider id from routing, the model id as sent,
+The payer row uses the served catalog provider **`anthropic`**, the model id as sent,
 `charge_basis: metered_api`, and the gateway credential id as `auth_selection`. A plan
-stated on that exact credential retains `subscription_included` instead. A missing
+stated on that exact credential retains `subscription_included` instead. Pricing
+and the transcript join use that catalog provider; `auth_selection` identifies the
+gateway key, so no second provider-id member is added. A missing
 request-id header retains the existing response-message-id fallback for the row.
 
 ## Managed policy

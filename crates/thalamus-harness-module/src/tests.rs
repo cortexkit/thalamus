@@ -567,7 +567,9 @@ fn manifest_declares_this_runner_to_routing() {
 
 #[test]
 fn routing_gateway_declaration_narrows_every_harness() {
-    assert_eq!(crate::routing::GATEWAY_METHOD, "gateway");
+    assert!(
+        cortexkit_role_routing::spellings::AUTH_METHODS.contains(&crate::routing::GATEWAY_METHOD)
+    );
     let manifest = serde_json::to_value(crate::wire::manifest(None)).unwrap();
     let slot = &manifest["role_declarations"]["routing/v1"];
     println!(

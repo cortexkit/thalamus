@@ -182,7 +182,7 @@ async fn routed_gateway_vault_source_forwards_only_to_the_company_and_bills_its_
     }
     assert_eq!(*vault.reads.lock().unwrap(), [KEY]);
     let report = eventually(|| rig.sessions.billing_reports().pop()).await;
-    assert_eq!(report["provider"], "anthropic-gw-acme");
+    assert_eq!(report["provider"], "anthropic");
     assert_eq!(report["credential_id"], KEY);
     assert_eq!(report["account_id"], KEY);
     assert_eq!(report["charge_basis"], "metered_api");
