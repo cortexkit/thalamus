@@ -50,6 +50,8 @@ pub mod holder_headers {
     /// What the mutation is about in the server's own terms (an input's message id), so
     /// its outcome can be read from the server later.
     pub const SUBJECT: &str = "x-thalamus-op-subject";
+    /// `true` on an answer the holder gave from an op's record rather than from the server.
+    pub const REPLAYED: &str = "x-thalamus-op-replayed";
 }
 
 /// HTTP mutations with their own completion budgets. A session import restores an entire
@@ -90,6 +92,25 @@ pub enum ClientError {
     /// The server holds nothing at the route (it answered 404).
     Gone,
     InvalidEndpoint,
+    /// The server's holder proved the request never reached the server, so it did nothing
+    /// there and its outcome is known: not sent.
+    NotSent(NotSent),
+}
+
+/// How a holder proved a request never reached the server ([`ClientError::NotSent`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotSent {
+    /// The earlier op whose unknown outcome kept this input from being sent, for an input
+    /// the holder refused behind it. Its outcome can be read from the server by its
+    /// subject, and then resolved, after which inputs to the session are sent again.
+    pub blocking: Option<BlockingOp>,
+}
+
+/// An op the holder names in a refusal: its id and the subject it was sent with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockingOp {
+    pub op_id: String,
+    pub subject: Option<String>,
 }
 impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -366,7 +387,7 @@ impl Http {
                 return Ok(Some(Value::Null));
             }
             if !response.status().is_success() || !json_content_type(&response) {
-                return Err(ClientError::InvalidResponse);
+                return Err(self.refused(response).await);
             }
             let bytes = Limited::new(response.into_body(), cap)
                 .collect()
@@ -406,6 +427,49 @@ impl Http {
             return Err(ClientError::InvalidResponse);
         }
         Ok(response.into_body())
+    }
+
+    /// What a failed answer says. Through a holder, three refusals prove the request never
+    /// reached the server: an input refused behind an earlier op whose outcome is unknown
+    /// (`409 blocked_by_unknown_op`, naming that op), a server the holder couldn't reach
+    /// (`502 host_unreachable`), and an op id answered from a record that says it was not
+    /// sent. Each is [`ClientError::NotSent`]; any other failure proves nothing and is
+    /// [`ClientError::InvalidResponse`].
+    async fn refused(&self, response: Response<Incoming>) -> ClientError {
+        /// A refusal's body is a short JSON object; a longer one is no refusal of the holder.
+        const REFUSAL_BYTES: usize = 64 * 1024;
+        if self.holder.is_none() {
+            return ClientError::InvalidResponse;
+        }
+        let status = response.status().as_u16();
+        let replayed = response
+            .headers()
+            .get(holder_headers::REPLAYED)
+            .is_some_and(|value| value.as_bytes() == b"true");
+        let Ok(body) = Limited::new(response.into_body(), REFUSAL_BYTES)
+            .collect()
+            .await
+        else {
+            return ClientError::InvalidResponse;
+        };
+        let Ok(body) = serde_json::from_slice::<Value>(&body.to_bytes()) else {
+            return ClientError::InvalidResponse;
+        };
+        let code = body["code"].as_str().or_else(|| body["error"].as_str());
+        match (status, code) {
+            (409, Some("blocked_by_unknown_op")) => match body["op_id"].as_str() {
+                Some(op_id) => ClientError::NotSent(NotSent {
+                    blocking: Some(BlockingOp {
+                        op_id: op_id.to_owned(),
+                        subject: body["subject"].as_str().map(str::to_owned),
+                    }),
+                }),
+                None => ClientError::NotSent(NotSent { blocking: None }),
+            },
+            (502, Some("host_unreachable")) => ClientError::NotSent(NotSent { blocking: None }),
+            (_, Some("not_sent")) if replayed => ClientError::NotSent(NotSent { blocking: None }),
+            _ => ClientError::InvalidResponse,
+        }
     }
 }
 fn json_content_type(response: &Response<Incoming>) -> bool {
@@ -540,6 +604,125 @@ mod keyed_interrupt_tests {
     fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
         head.lines()
             .find_map(|line| line.strip_prefix(&format!("{name}: ")))
+    }
+
+    /// Answer one request per entry of `answers`, each a status, extra header lines and a
+    /// JSON body.
+    async fn answer_each(
+        listener: tokio::net::TcpListener,
+        answers: Vec<(u16, &'static str, Value)>,
+    ) {
+        for (status, extra, body) in answers {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let header_end = loop {
+                let mut chunk = [0; 512];
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0);
+                bytes.extend_from_slice(&chunk[..read]);
+                if let Some(at) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                    break at + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&bytes[..header_end]).to_lowercase();
+            let length: usize = header(&head, "content-length").map_or(0, |l| l.parse().unwrap());
+            if bytes.len() < header_end + length {
+                let mut remaining = vec![0; header_end + length - bytes.len()];
+                socket.read_exact(&mut remaining).await.unwrap();
+            }
+            let body = body.to_string();
+            let response = format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    }
+
+    /// The holder's three refusals that prove a request never reached the server read as
+    /// not sent, the one behind an unknown op naming that op; every other failure proves
+    /// nothing and stays an invalid response. Without a holder, no answer reads as not sent.
+    #[tokio::test]
+    async fn refusals_that_prove_nothing_was_sent_read_as_not_sent() {
+        use serde_json::json;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let blocked = json!({"error": "blocked_by_unknown_op", "code": "blocked_by_unknown_op",
+            "message": "resolve it first", "op_id": "input-msg_1", "subject": "msg_1"});
+        let answers = vec![
+            (409, "", blocked.clone()),
+            (
+                502,
+                "",
+                json!({"error": "host_unreachable", "message": "refused"}),
+            ),
+            (
+                502,
+                "x-thalamus-op-replayed: true\r\n",
+                json!({"error": "not_sent", "op": {}}),
+            ),
+            (
+                502,
+                "",
+                json!({"error": "outcome_unknown", "message": "lost"}),
+            ),
+            (
+                409,
+                "x-thalamus-op-replayed: true\r\n",
+                json!({"error": "outcome_unknown"}),
+            ),
+            (
+                409,
+                "",
+                json!({"error": "stale_generation", "message": "displaced"}),
+            ),
+            (502, "", json!({"error": "not_sent"})),
+            (409, "", blocked),
+        ];
+        let server = tokio::spawn(answer_each(listener, answers));
+        let endpoint = |generation| HolderEndpoint {
+            base_url: format!("http://{address}"),
+            token: "fixture".into(),
+            generation,
+        };
+        let held = crate::v2::Client::through_holder(endpoint(Some(1))).unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..7 {
+            seen.push(
+                held.prompt("ses_1", serde_json::json!({"id": "msg_2"}))
+                    .await
+                    .unwrap_err(),
+            );
+        }
+        let direct = crate::v2::Client::new(ServerEndpoint {
+            base_url: format!("http://{address}"),
+            password: "secret".into(),
+        })
+        .unwrap();
+        seen.push(
+            direct
+                .prompt("ses_1", serde_json::json!({"id": "msg_2"}))
+                .await
+                .unwrap_err(),
+        );
+        server.await.unwrap();
+        let not_sent = |blocking| format!("{:?}", ClientError::NotSent(NotSent { blocking }));
+        let invalid = format!("{:?}", ClientError::InvalidResponse);
+        assert_eq!(
+            seen.iter()
+                .map(|error| format!("{error:?}"))
+                .collect::<Vec<_>>(),
+            [
+                not_sent(Some(BlockingOp {
+                    op_id: "input-msg_1".into(),
+                    subject: Some("msg_1".into()),
+                })),
+                not_sent(None),
+                not_sent(None),
+                invalid.clone(),
+                invalid.clone(),
+                invalid.clone(),
+                invalid.clone(),
+                invalid,
+            ]
+        );
     }
 
     /// A mutation under a fresh op id is marked `once`, so its holder drops its record when

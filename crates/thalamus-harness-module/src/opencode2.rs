@@ -36,7 +36,9 @@ use thalamus_harness::{
         DeliverError, DeliveryClass, DeliveryId, HarnessIdentity, HostHandle, HostId,
         InterruptError, LandedVia, MessageId, NativeSessionId, SessionHandle, SessionId,
     },
-    ledger::{DeliveryRequest, HostDeliveryMetadata, LandedEvidence, Receipt, ReceiptState},
+    ledger::{
+        DeliveryRequest, HostDeliveryMetadata, LandedEvidence, NotSentReason, Receipt, ReceiptState,
+    },
     read_surface::{ReadError, Usage},
 };
 use thalamus_harness_opencode::{
@@ -3203,6 +3205,24 @@ impl Host for Opencode2Host {
         }
         match client.prompt(&session.0, body).await {
             Ok(_) => Ok(receipt),
+            // Its holder proved the prompt never reached the server: it can never land.
+            Err(thalamus_harness_opencode::http::ClientError::NotSent(not_sent)) => {
+                tracing::warn!(target: "opencode2", delivery = %id.0, blocking = ?not_sent.blocking,
+                    "a delivery's post never reached the server; it is recorded as not sent");
+                self.ledger
+                    .lock()
+                    .unwrap()
+                    .transition(
+                        &id,
+                        ReceiptState::NotSent {
+                            reason: NotSentReason::AdapterRefused {
+                                refusal: DeliverError::TransportUnavailable,
+                            },
+                        },
+                        crate::now(),
+                    )
+                    .map_err(|_| DeliverError::TransportUnavailable)
+            }
             Err(error) => {
                 tracing::warn!(target: "opencode2", %error, delivery = %id.0, "a delivery's post had no answer; its message settles it");
                 self.ledger
