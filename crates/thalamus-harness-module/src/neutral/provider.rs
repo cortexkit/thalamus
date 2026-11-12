@@ -29,6 +29,13 @@ pub const ANSWER_DEADLINE: Duration = Duration::from_secs(10);
 pub enum CallError {
     /// The provider refused the request.
     Refused(Refusal),
+    /// The daemon refused the route before the provider could see the call.
+    Unopened {
+        code: String,
+        detail: serde_json::Value,
+    },
+    /// The daemon could not be reached, before any request was sent.
+    DaemonUnavailable(String),
     /// The call itself failed: no route, a timeout, or a frame the daemon refused.
     Failed(String),
 }
@@ -56,6 +63,10 @@ pub enum SetupOutcome {
     Refused(Refusal),
     /// No answer: the same as a refusal for the session, but worth retrying sooner.
     Unavailable(String),
+    /// No route was opened; the provider is expected back.
+    Away,
+    /// No route was opened, and waiting is not expected to help.
+    Gone,
 }
 
 pub async fn setup(route: &dyn Route, request: &SetupRequest) -> SetupOutcome {
@@ -66,13 +77,30 @@ pub async fn setup(route: &dyn Route, request: &SetupRequest) -> SetupOutcome {
         Ok(_) => SetupOutcome::Unavailable("setup answer this runner doesn't know".into()),
         Err(CallError::Refused(refusal)) => SetupOutcome::Refused(refusal),
         Err(CallError::Failed(reason)) => SetupOutcome::Unavailable(reason),
+        Err(error) => match unopened(&error) {
+            Some(crate::absent::Absence::Away) => SetupOutcome::Away,
+            _ => SetupOutcome::Gone,
+        },
     }
 }
 
 /// The provider's answer to a notice, or `None` when it has none to give (refused or
 /// failed). A missed notice only delays the provider until the next one.
 pub async fn notice(route: &dyn Route, request: &NoticeRequest) -> Option<NoticeAnswer> {
-    match answer::<NoticeAnswer>(route, ops::COMPACTION_NOTICE, request, ANSWER_DEADLINE).await {
+    notice_observed(route, request).await.0
+}
+
+/// Also reports whether the absence clock can be cleared, even when the provider's
+/// answer is a refusal that leaves the notice owed.
+pub(crate) async fn notice_observed(
+    route: &dyn Route,
+    request: &NoticeRequest,
+) -> (Option<NoticeAnswer>, bool) {
+    let result =
+        answer::<NoticeAnswer>(route, ops::COMPACTION_NOTICE, request, ANSWER_DEADLINE).await;
+    let clear =
+        !matches!(&result, Err(error) if unopened(error) == Some(crate::absent::Absence::Away));
+    let answer = match result {
         Ok(answer @ (NoticeAnswer::Received | NoticeAnswer::SetupRequired)) => Some(answer),
         // An answer this runner doesn't know counts as none, so the notice goes again
         // with the next one.
@@ -90,7 +118,8 @@ pub async fn notice(route: &dyn Route, request: &NoticeRequest) -> Option<Notice
                 "a compaction notice failed; it goes again with the next one");
             None
         }
-    }
+    };
+    (answer, clear)
 }
 
 /// What a ride brought back.
@@ -101,6 +130,9 @@ pub struct RideOutcome {
     pub view: Option<View>,
     /// The provider holds no Setup for the session: call it before the next notice.
     pub setup_required: bool,
+    /// Only a failure before dispatch can be an absence. A timeout after dispatch
+    /// still means no view, since the provider may already have acted on the ride.
+    pub(crate) absence: Option<crate::absent::Absence>,
 }
 
 pub async fn ride(route: &dyn Route, request: &RideRequest) -> RideOutcome {
@@ -109,17 +141,33 @@ pub async fn ride(route: &dyn Route, request: &RideRequest) -> RideOutcome {
         Ok(RideAnswer::View { view }) => RideOutcome {
             view: Some(view),
             setup_required: false,
+            absence: None,
         },
         // Nothing, an answer this runner doesn't know, or no answer: the request goes out
         // with the view the runner has.
         Ok(_) | Err(CallError::Failed(_)) => RideOutcome {
             view: None,
             setup_required: false,
+            absence: None,
         },
         Err(CallError::Refused(refusal)) => RideOutcome {
             view: None,
             setup_required: refusal.code == codes::UNKNOWN_SESSION,
+            absence: None,
         },
+        Err(error) => RideOutcome {
+            view: None,
+            setup_required: false,
+            absence: unopened(&error),
+        },
+    }
+}
+
+fn unopened(error: &CallError) -> Option<crate::absent::Absence> {
+    match error {
+        CallError::Unopened { code, detail } => Some(crate::absent::absence(code, detail)),
+        CallError::DaemonUnavailable(_) => Some(crate::absent::Absence::Away),
+        _ => None,
     }
 }
 

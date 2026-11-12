@@ -322,7 +322,7 @@ impl HeadTools {
         )
         .await
         .map_err(|error| match error.away_module() {
-            Some(module) if self.away.waits(session, module) => "recovering",
+            Some(module) if self.away.waits(session, module) => crate::runner::steps::RECOVERING,
             _ => "tool_catalog_unavailable",
         })?;
         let mut lanes = self.lanes.lock().unwrap();
@@ -517,7 +517,7 @@ impl HeadTools {
         value: &Value,
     ) -> Result<Admitted, &'static str> {
         let lane = self.lane(reference, session).await.map_err(|reason| {
-            if reason == "recovering" && value["call_key"].as_str().is_none() {
+            if reason == crate::runner::steps::RECOVERING && value["call_key"].as_str().is_none() {
                 "tool_catalog_unavailable"
             } else {
                 reason

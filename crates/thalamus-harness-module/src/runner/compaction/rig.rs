@@ -680,6 +680,72 @@ async fn an_oversize_setup_ride_leaves_later_rides_unscripted() {
     assert_eq!(rig.mc.calls_to("compaction.ride").len(), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_fitting_applied_view_is_served_while_its_provider_is_away_without_waiting() {
+    use crate::neutral::provider::CallError;
+    for shape in [Shape::Opencode2, Shape::Pi] {
+        let mut rig = Rig::new(shape, shape.turns(0, 2, 2, 1_000)).await;
+        rig.set_up("system", "[]").await;
+        rig.hand_over(2).await;
+        let expected = rig.step("system", "[]").await;
+        rig.compaction()
+            .sessions
+            .setup_again(&rig.key)
+            .await
+            .unwrap();
+        rig.mc.failures.lock().unwrap().insert(
+            "compaction.setup".into(),
+            CallError::Unopened {
+                code: "module_warming".into(),
+                detail: Value::Null,
+            },
+        );
+        let now = tokio::time::Instant::now();
+        let step = rig.step("system", "[]").await;
+        assert_eq!(tokio::time::Instant::now(), now);
+        assert_eq!(step.view_version, expected.view_version);
+        assert_eq!(
+            serde_json::to_value(step.plan).unwrap(),
+            serde_json::to_value(expected.plan).unwrap()
+        );
+        assert!(rig.runner.step_refusal(&rig.key).is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_claude_code_step_keeps_its_refusal_when_the_provider_is_away() {
+    use crate::neutral::provider::CallError;
+    for over in [false, true] {
+        let shape = Shape::ClaudeCode;
+        let rig = Rig::new(shape, shape.prompt(0, 1_000)).await;
+        rig.mc.failures.lock().unwrap().insert(
+            "compaction.setup".into(),
+            CallError::Unopened {
+                code: "module_warming".into(),
+                detail: Value::Null,
+            },
+        );
+        rig.mc.failures.lock().unwrap().insert(
+            "compaction.ride".into(),
+            CallError::Unopened {
+                code: "module_warming".into(),
+                detail: Value::Null,
+            },
+        );
+        let system = if over {
+            "x".repeat(4_000_000)
+        } else {
+            "system".into()
+        };
+        let error = rig
+            .runner
+            .compaction_step(&rig.key, "surface", Some((&system, "[]")), Some(100), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "compaction_unavailable", "{error:?}");
+    }
+}
+
 /// A host that renders compaction and lists the session's rows, oldest first, counting
 /// what each read takes from it.
 #[derive(Default)]

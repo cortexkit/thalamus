@@ -347,6 +347,9 @@ impl Endpoint {
                 Ok(Ok(Some(step.plan)))
             }
             Ok(None) => Ok(Ok(None)),
+            Err(refusal) if refusal.code == crate::runner::steps::RECOVERING => {
+                Err(crate::runner::steps::RECOVERING)
+            }
             Err(refusal) => {
                 tracing::warn!(target: "opencode2", %session, code = %refusal.code,
                     message = %refusal.message, "a model step was refused");
@@ -512,10 +515,15 @@ impl Endpoint {
             }
             Ok(answer)
         });
-        if matches!(path, TOOLS_EXECUTE | TOOLS_WAIT) && result == Err("recovering") {
+        // A model step or a tool call that needs a module which is only away: the plugin
+        // asks again, as it does while this module is starting, and nothing was recorded
+        // for the request. Other paths never answer this way.
+        if (model_step || matches!(path, TOOLS_EXECUTE | TOOLS_WAIT))
+            && result == Err(crate::runner::steps::RECOVERING)
+        {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
-                json!({"error":"recovering"}),
+                json!({"error": "recovering"}),
             );
         }
         if let Err(reason) = &result {
@@ -1142,6 +1150,8 @@ mod tests {
     use super::*;
     use super::{bring_in_failure, runs_first_request, BUSY_PASS};
     use crate::runner::stand_in::{fixture, owner, Fixture};
+
+    include!("compaction_away_tests.rs");
 
     fn endpoint_for(f: &Fixture) -> Arc<Endpoint> {
         let reference = owner().session_ref().unwrap();

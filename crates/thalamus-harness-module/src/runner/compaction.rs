@@ -1350,6 +1350,10 @@ impl Runner {
                 window.as_ref(),
                 sizes.as_ref(),
                 &|plan| notes.size(&entries, plan),
+                matches!(
+                    session.harness.as_str(),
+                    crate::opencode2::HARNESS | crate::pi_head::HARNESS
+                ),
             )
             .await;
         // The window stopped being the session's history (its first view didn't apply, or
@@ -1398,6 +1402,10 @@ impl Runner {
                     None,
                     None,
                     &|plan| notes.size(&entries, plan),
+                    matches!(
+                        session.harness.as_str(),
+                        crate::opencode2::HARNESS | crate::pi_head::HARNESS
+                    ),
                 )
                 .await;
         }
@@ -1417,7 +1425,13 @@ impl Runner {
                 runner.compaction_wrote(session_ref);
             }
         }
-        let step = step.map_err(|error| refuse(self, unavailable(error)))?;
+        let step = step.map_err(|error| {
+            if error == crate::neutral::session::PROVIDER_AWAY {
+                Refusal::new(super::steps::RECOVERING, &error, None)
+            } else {
+                refuse(self, unavailable(error))
+            }
+        })?;
         let recording = span("record");
         if let Some(at_ms) = rendered_at_ms.filter(|_| step.managed) {
             // What the model is shown under each number, kept for the output references

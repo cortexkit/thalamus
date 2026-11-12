@@ -18,6 +18,9 @@ pub(crate) struct Mc {
     pub hook_answer: Mutex<Option<Value>>,
     /// While set, every call fails.
     pub down: AtomicBool,
+    /// Per-method errors returned by the route instead of invoking the scripted
+    /// provider. Unopened-route tests can count only requests the provider received.
+    pub failures: Mutex<std::collections::HashMap<String, CallError>>,
     /// The view every `compaction.ride` answers; `nothing` when unset.
     pub ride_view: Mutex<Option<Value>>,
     /// While set, calls are answered but not kept in `calls`, so a long measurement's
@@ -89,6 +92,17 @@ struct SessionRoute {
 #[async_trait::async_trait]
 impl Route for SessionRoute {
     async fn call(&self, body: Vec<u8>, _: Duration) -> Result<Vec<u8>, CallError> {
+        let call: Value = serde_json::from_slice(&body).unwrap();
+        if let Some(error) = self
+            .mc
+            .failures
+            .lock()
+            .unwrap()
+            .get(call["method"].as_str().unwrap())
+            .cloned()
+        {
+            return Err(error);
+        }
         self.mc
             .answer(&body, &self.harness, &self.session)
             .map_err(|_| CallError::Failed("scripted provider unavailable".into()))

@@ -7,6 +7,12 @@ use super::*;
 /// provider and no view from that provider is in place.
 pub(crate) const COMPACTION_UNAVAILABLE: &str = "compaction_unavailable";
 
+/// An internal result for a model step or a tool call that needs a module which is only
+/// away. A host whose turns survive a restart answers its plugin HTTP 503 with it, so the
+/// plugin asks again; nothing is stored for the request. It is never sent as a runner
+/// contract refusal code.
+pub(crate) const RECOVERING: &str = "recovering";
+
 /// The run error a session's turn ends with instead of reaching the model, if its plan
 /// names a compaction provider and the provider manages no view of it: its Setup was
 /// refused or unanswered and no view is applied (compaction contract W1.3a), or the

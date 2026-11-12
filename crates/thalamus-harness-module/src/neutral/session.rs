@@ -327,6 +327,7 @@ pub enum MarkerWrite {
 
 pub struct Compaction {
     store: CompactionStore,
+    away: crate::absent::AwayClock,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Sessions whose stored state this process has loaded once. A notice recorded as
     /// in flight by an earlier process was never answered to this one, so its events go
@@ -375,6 +376,7 @@ impl Compaction {
     pub fn new(store: CompactionStore) -> Self {
         Self {
             store,
+            away: Default::default(),
             locks: Mutex::new(HashMap::new()),
             recovered: Mutex::new(HashSet::new()),
             declined: Mutex::new(HashSet::new()),
@@ -518,6 +520,7 @@ impl Compaction {
     /// Erase the session's provider state, raising its history-version floor past
     /// `served`, the newest version its record served.
     pub fn erase(&self, session_ref: &str, served: u64) -> Result<(), String> {
+        self.away.forget(session_ref);
         self.mapped.forget(session_ref);
         self.steps.forget(session_ref);
         self.statement_seqs
@@ -640,6 +643,11 @@ impl Compaction {
             route.provides(cortexkit_role_compaction::COMPACTION_ENTRY_SPEAKS_FOR_PROVIDES),
             route.provides(cortexkit_role_compaction::COMPACTION_NOTES_TOKENS_PROVIDES)
         );
+        if outcome == SetupOutcome::Away {
+            self.away.waits(session_ref, &facts.provider);
+        } else {
+            self.away.answered(session_ref, &facts.provider);
+        }
         let entry_speaks_for = declared.unwrap_or_else(|error| {
             tracing::info!(target: "runner", session_ref, provider = %facts.provider, %error,
                 "the catalog couldn't say whether the compaction provider takes entry attribution; its entries go without it until the next Setup");
@@ -673,11 +681,13 @@ impl Compaction {
             }
             // The provider may hold this Setup's epoch or the one before; no statement
             // goes to it until a Setup is answered.
-            SetupOutcome::Unavailable(reason) => {
+            SetupOutcome::Unavailable(_) | SetupOutcome::Away | SetupOutcome::Gone => {
                 tracing::warn!(target: "runner", session_ref, provider = %facts.provider,
-                    reason = %reason, "compaction setup failed");
+                    outcome = ?outcome, "compaction setup failed");
                 stored.setup.ready = false;
-                stored.setup.failed_at_ms = Some(now_ms);
+                // An unopened route consumed no Setup: even an exact retry at the same
+                // host timestamp must try again rather than inherit an unmanaged step.
+                stored.setup.failed_at_ms = (outcome != SetupOutcome::Away).then_some(now_ms);
                 self.setups.lock().expect("setups").remove(session_ref);
             }
         }
@@ -1282,7 +1292,10 @@ impl Compaction {
                 notice
             };
             let started = std::time::Instant::now();
-            let answer = provider::notice(route, &notice).await;
+            let (answer, clear_absence) = provider::notice_observed(route, &notice).await;
+            if clear_absence {
+                self.away.answered(session_ref, &facts.provider);
+            }
             tracing::info!(target: "compaction", session = session_ref,
                 elapsed_ms = crate::logging::elapsed_ms(started), answered = answer.is_some(),
                 "compaction notice round trip");
@@ -1354,6 +1367,7 @@ impl Compaction {
             window,
             sizes,
             &|_| super::plan::NoteSize::default(),
+            false,
         )
         .await
     }
@@ -1361,6 +1375,9 @@ impl Compaction {
     /// [`Self::before_step_sized`], counting the notes each candidate plan renders.
     /// The callback uses a snapshot prepared before the step: no host or store work
     /// runs while the step holds its session lock.
+    /// `recover_away` is enabled only for hosts whose running turns survive a module
+    /// restart: an unopened provider route can then leave the request for the host to
+    /// ask again, rather than ending the run before the provider is back.
     #[allow(clippy::too_many_arguments)]
     pub async fn before_step_sized_with_notes(
         &self,
@@ -1372,6 +1389,7 @@ impl Compaction {
         window: Option<&WindowBase>,
         sizes: Option<&mapped::PartSizes>,
         notes: &(dyn Fn(&HostPlan) -> super::plan::NoteSize + Sync),
+        recover_away: bool,
     ) -> Result<StepPlan, String> {
         let rules = facts.rules();
         // A pending view that still fits applies first: the request renders from it, so
@@ -1413,12 +1431,16 @@ impl Compaction {
             )
         };
         // A failed Setup is called again at the next step, never twice in one.
-        if !ready
-            && failed_at.is_none_or(|at| at < before.now_ms)
-            && self
-                .setup(session_ref, facts, route, entries, before.now_ms)
-                .await?
-                == SetupOutcome::Ready
+        let setup = if !ready && failed_at.is_none_or(|at| at < before.now_ms) {
+            Some(
+                self.setup(session_ref, facts, route, entries, before.now_ms)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let mut provider_away = setup == Some(SetupOutcome::Away);
+        if setup == Some(SetupOutcome::Ready)
             && self
                 .declined
                 .lock()
@@ -1517,6 +1539,12 @@ impl Compaction {
                 }
                 let started = std::time::Instant::now();
                 let outcome = provider::ride(route, &request).await;
+                provider_away = outcome.absence == Some(crate::absent::Absence::Away);
+                if provider_away {
+                    self.away.waits(session_ref, &facts.provider);
+                } else {
+                    self.away.answered(session_ref, &facts.provider);
+                }
                 tracing::info!(target: "compaction", session = session_ref,
                     elapsed_ms = crate::logging::elapsed_ms(started),
                     with_view = outcome.view.is_some(), "compaction ride round trip");
@@ -1671,6 +1699,13 @@ impl Compaction {
         let saving = span("step_state");
         self.save(session_ref, &mut stored)?;
         drop(saving);
+        if recover_away
+            && provider_away
+            && (withheld.is_some() || !managed)
+            && self.away.waits(session_ref, &facts.provider)
+        {
+            return Err(PROVIDER_AWAY.into());
+        }
         if let Some(reason) = withheld {
             tracing::warn!(target: "compaction", session = session_ref, reason,
                 "refused a step before it reached the model; its run ends compaction_unavailable");
@@ -1951,6 +1986,10 @@ pub const STALE_WINDOW: &str = "the window no longer starts at the applied view'
 /// model at all ([`withheld`]): the caller ends the step's run `compaction_unavailable`,
 /// as for a session its provider doesn't manage.
 pub const WITHHELD: &str = "the step's request was withheld from the model";
+
+/// A step needed a provider that never received its call. Surviving hosts ask again
+/// without acknowledging the request or recording a step refusal.
+pub(crate) const PROVIDER_AWAY: &str = "compaction provider is recovering";
 
 /// Whether `error`, what [`Compaction::before_step`] answered, withheld the step's
 /// request from the model ([`WITHHELD`]).

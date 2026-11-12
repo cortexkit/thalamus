@@ -409,8 +409,8 @@ impl HeadTools {
                 return Ok(Some(reply));
             }
             Err(reason) => {
-                let reply =
-                    (reason != "recovering").then(|| json!({"accepted": false, "reason": reason}));
+                let reply = (reason != crate::runner::steps::RECOVERING)
+                    .then(|| json!({"accepted": false, "reason": reason}));
                 self.unclaim_keyed(&map_key, settled, &answer, reply);
                 return Err(reason);
             }
