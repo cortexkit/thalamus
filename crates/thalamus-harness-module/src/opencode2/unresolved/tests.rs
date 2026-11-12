@@ -24,7 +24,8 @@ const SESSION: &str = "ses_unresolved";
 ///   text to `prompts`. A prompt whose text is `lose` is stored and its connection closed
 ///   with no answer, as a server that took a prompt and then lost its connection does.
 /// - `GET /api/session/<id>/message/<mid>`: the stored message, or 404; `500` while the
-///   file `reads-fail` exists, as a server that can't answer reads just then.
+///   file `reads-fail` exists, as a server that can't answer reads just then; 404 while the
+///   file `absent` exists, as a server that holds a prompt it hasn't stored yet.
 #[test]
 fn standin_opencode2_server() {
     let Ok(markers) = std::env::var(STANDIN) else {
@@ -111,6 +112,9 @@ fn serve(mut stream: std::net::TcpStream, markers: &Path, stored: &Mutex<BTreeMa
             if markers.join("reads-fail").exists() {
                 return respond(&mut stream, 500, json!({"error": "busy"}));
             }
+            if markers.join("absent").exists() {
+                return respond(&mut stream, 404, json!({"error": "not found"}));
+            }
             match stored.lock().unwrap().get(*mid) {
                 Some(message) => respond(&mut stream, 200, json!({"data": message})),
                 None => respond(&mut stream, 404, json!({"error": "not found"})),
@@ -134,6 +138,149 @@ fn delivery(id: &str, text: &str) -> DeliveryRequest {
     }
 }
 
+/// A host attached at generation 1 to a real holder of a stand-in server
+/// ([`standin_opencode2_server`]), hosting session [`SESSION`] as `head`.
+struct Rig {
+    _dir: tempfile::TempDir,
+    markers: PathBuf,
+    ledger: crate::management::SharedLedger,
+    host: Arc<Opencode2Host>,
+    record: crate::holder::record::HolderRecord,
+}
+
+impl Rig {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let markers = root.join("markers");
+        std::fs::create_dir_all(&markers).unwrap();
+        let (_, ledger) = crate::tests::open(&root.join("store.db"));
+        let host = Arc::new(Opencode2Host::new(
+            ledger.clone(),
+            Config {
+                executable: root.join("opencode"),
+                plugin: root.join("plugin"),
+                providers: json!({}),
+                hosts: Default::default(),
+            },
+            &root,
+        ));
+        let _ = host.this.set(Arc::downgrade(&host));
+
+        let spec = crate::holder::LaunchSpec {
+            host_id: held::HOST_ID.into(),
+            kind: "test".into(),
+            program: std::env::current_exe().unwrap(),
+            args: [
+                "--exact",
+                "opencode2::unresolved::tests::standin_opencode2_server",
+                "--nocapture",
+            ]
+            .map(String::from)
+            .to_vec(),
+            env: [
+                ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+                (STANDIN.to_owned(), markers.display().to_string()),
+            ]
+            .into(),
+            env_clear: true,
+            control: Some(crate::holder::host_calls::ControlSpec {
+                username: "opencode".into(),
+                password_variable: PASSWORD.into(),
+                events_path: None,
+            }),
+            ..Default::default()
+        };
+        let data = root.clone();
+        let mut launched = tokio::task::spawn_blocking(move || {
+            crate::holder::launch(&data, &crate::holder::image().unwrap(), &spec)
+        })
+        .await
+        .unwrap()
+        .expect("the holder launched");
+        std::thread::spawn(move || {
+            let _ = launched.child.wait();
+        });
+        let record = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Ok(Some(record)) = crate::holder::record::read_record(&host.record_path()) {
+                    if record.host.is_some() {
+                        return record;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the holder recorded its server");
+        let (events, _events) = tokio::sync::mpsc::unbounded_channel();
+        let attached = held::Held::attach(
+            &host.holders_dir,
+            &record,
+            1,
+            Duration::from_secs(10),
+            events,
+            None,
+            &crate::holder::compat::Compat::this_build(),
+        )
+        .await
+        .expect("attached to the holder");
+        {
+            let mut server = host.server.lock().await;
+            host.attached(&mut server, attached);
+        }
+        host.attached.lock().unwrap().insert(
+            "head".into(),
+            Attached {
+                session: SessionId(SESSION.into()),
+                reference: "head-ref".into(),
+                directory: root.display().to_string(),
+            },
+        );
+        Self {
+            _dir: dir,
+            markers,
+            ledger,
+            host,
+            record,
+        }
+    }
+
+    fn state(&self, id: &str) -> ReceiptState {
+        self.ledger
+            .lock()
+            .unwrap()
+            .record(&DeliveryId(id.into()))
+            .unwrap()
+            .unwrap()
+            .state
+    }
+
+    /// The prompts the stand-in server took, by text, in order.
+    fn prompts(&self) -> Vec<String> {
+        std::fs::read_to_string(self.markers.join("prompts"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Post a prompt whose answer the holder loses; its delivery is `outcome_unknown`.
+    async fn lose_one(&self) {
+        let lost = self
+            .host
+            .deliver("head", delivery("lost", "lose"))
+            .await
+            .unwrap();
+        assert_eq!(lost.state, ReceiptState::OutcomeUnknown);
+    }
+
+    /// Move the clock the wait is measured by ahead by `by`.
+    fn advance(&self, by: Duration) {
+        *self.host.unresolved.clock_ahead.lock().unwrap() += by;
+    }
+}
+
 /// A prompt whose answer is lost in the holder leaves its op `unknown`, and the holder
 /// refuses the session's next input behind it: that delivery is not sent, never
 /// `outcome_unknown`. A later attachment, as after a module restart, takes the op up from
@@ -142,93 +289,8 @@ fn delivery(id: &str, text: &str) -> DeliveryRequest {
 /// the session's next input goes through. The lost prompt is never sent again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lost_input_is_resolved_from_the_server_and_the_sessions_inputs_go_on() {
-    let root = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(root.path()).unwrap();
-    let markers = root.join("markers");
-    std::fs::create_dir_all(&markers).unwrap();
-    let (_, ledger) = crate::tests::open(&root.join("store.db"));
-    let host = Arc::new(Opencode2Host::new(
-        ledger.clone(),
-        Config {
-            executable: root.join("opencode"),
-            plugin: root.join("plugin"),
-            providers: json!({}),
-            hosts: Default::default(),
-        },
-        &root,
-    ));
-    let _ = host.this.set(Arc::downgrade(&host));
-
-    let spec = crate::holder::LaunchSpec {
-        host_id: held::HOST_ID.into(),
-        kind: "test".into(),
-        program: std::env::current_exe().unwrap(),
-        args: [
-            "--exact",
-            "opencode2::unresolved::tests::standin_opencode2_server",
-            "--nocapture",
-        ]
-        .map(String::from)
-        .to_vec(),
-        env: [
-            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
-            (STANDIN.to_owned(), markers.display().to_string()),
-        ]
-        .into(),
-        env_clear: true,
-        control: Some(crate::holder::host_calls::ControlSpec {
-            username: "opencode".into(),
-            password_variable: PASSWORD.into(),
-            events_path: None,
-        }),
-        ..Default::default()
-    };
-    let data = root.clone();
-    let mut launched = tokio::task::spawn_blocking(move || {
-        crate::holder::launch(&data, &crate::holder::image().unwrap(), &spec)
-    })
-    .await
-    .unwrap()
-    .expect("the holder launched");
-    std::thread::spawn(move || {
-        let _ = launched.child.wait();
-    });
-    let record = tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            if let Ok(Some(record)) = crate::holder::record::read_record(&host.record_path()) {
-                if record.host.is_some() {
-                    return record;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the holder recorded its server");
-    let (events, _events) = tokio::sync::mpsc::unbounded_channel();
-    let attached = held::Held::attach(
-        &host.holders_dir,
-        &record,
-        1,
-        Duration::from_secs(10),
-        events,
-        None,
-        &crate::holder::compat::Compat::this_build(),
-    )
-    .await
-    .expect("attached to the holder");
-    {
-        let mut server = host.server.lock().await;
-        host.attached(&mut server, attached);
-    }
-    host.attached.lock().unwrap().insert(
-        "head".into(),
-        Attached {
-            session: SessionId(SESSION.into()),
-            reference: "head-ref".into(),
-            directory: root.display().to_string(),
-        },
-    );
+    let rig = Rig::new().await;
+    let (markers, ledger, host, record) = (&rig.markers, &rig.ledger, &rig.host, &rig.record);
     let state = |id: &str| {
         ledger
             .lock()
@@ -275,7 +337,7 @@ async fn a_lost_input_is_resolved_from_the_server_and_the_sessions_inputs_go_on(
     let (events, _events) = tokio::sync::mpsc::unbounded_channel();
     let attached = held::Held::attach(
         &host.holders_dir,
-        &record,
+        record,
         2,
         Duration::from_secs(10),
         events,
@@ -319,4 +381,103 @@ async fn a_lost_input_is_resolved_from_the_server_and_the_sessions_inputs_go_on(
     );
     assert!(matches!(state("refused"), ReceiptState::NotSent { .. }));
     host.shutdown().await;
+}
+
+/// A lost prompt the server holds but hasn't stored yet reads as not found once. That is
+/// no proof it won't land: its op stays unresolved and the session's next input is still
+/// refused. Once its message is stored the op resolves as landed, and only then does the
+/// next input go through, so it reaches the server after the lost prompt's message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_not_found_once_keeps_its_input_unresolved_until_it_is_found() {
+    let rig = Rig::new().await;
+    std::fs::write(rig.markers.join("absent"), "").unwrap();
+    rig.lose_one().await;
+    rig.host.settle_unresolved().await;
+    assert!(
+        rig.host.has_unresolved(),
+        "an input whose message was not found once was resolved"
+    );
+    let refused = rig
+        .host
+        .deliver("head", delivery("refused", "behind"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(refused.state, ReceiptState::NotSent { .. }),
+        "{:?}",
+        refused.state
+    );
+    std::fs::remove_file(rig.markers.join("absent")).unwrap();
+    rig.host.settle_unresolved().await;
+    assert!(!rig.host.has_unresolved());
+    assert!(
+        matches!(rig.state("lost"), ReceiptState::Landed { .. }),
+        "{:?}",
+        rig.state("lost")
+    );
+    let next = rig
+        .host
+        .deliver("head", delivery("next", "after"))
+        .await
+        .unwrap();
+    assert_eq!(next.state, ReceiptState::HandedToHost);
+    assert_eq!(rig.prompts(), ["lose", "after"]);
+    rig.host.shutdown().await;
+}
+
+/// A lost prompt whose message every read for the whole wait finds absent is resolved as
+/// not landed once the wait is over, and the session's next input goes through. Its
+/// delivery keeps its unknown outcome.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_absent_for_the_whole_wait_resolves_its_input_as_not_landed() {
+    let rig = Rig::new().await;
+    std::fs::write(rig.markers.join("absent"), "").unwrap();
+    rig.lose_one().await;
+    rig.host.settle_unresolved().await;
+    rig.advance(super::NOT_LANDED_AFTER - Duration::from_secs(1));
+    rig.host.settle_unresolved().await;
+    assert!(
+        rig.host.has_unresolved(),
+        "resolved before the wait was over"
+    );
+    rig.advance(Duration::from_secs(1));
+    rig.host.settle_unresolved().await;
+    assert!(
+        !rig.host.has_unresolved(),
+        "not resolved after the whole wait"
+    );
+    assert_eq!(rig.state("lost"), ReceiptState::OutcomeUnknown);
+    let next = rig
+        .host
+        .deliver("head", delivery("next", "after"))
+        .await
+        .unwrap();
+    assert_eq!(next.state, ReceiptState::HandedToHost);
+    assert_eq!(rig.prompts(), ["lose", "after"]);
+    rig.host.shutdown().await;
+}
+
+/// A read that fails after the message was first found absent neither resolves the op,
+/// even past the wait, nor restarts the wait: the next read that finds the message
+/// absent resolves it at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_read_neither_resolves_an_input_nor_restarts_its_wait() {
+    let rig = Rig::new().await;
+    std::fs::write(rig.markers.join("absent"), "").unwrap();
+    rig.lose_one().await;
+    rig.host.settle_unresolved().await;
+    rig.advance(super::NOT_LANDED_AFTER + Duration::from_secs(1));
+    std::fs::write(rig.markers.join("reads-fail"), "").unwrap();
+    rig.host.settle_unresolved().await;
+    assert!(
+        rig.host.has_unresolved(),
+        "a failed read resolved the input"
+    );
+    std::fs::remove_file(rig.markers.join("reads-fail")).unwrap();
+    rig.host.settle_unresolved().await;
+    assert!(
+        !rig.host.has_unresolved(),
+        "a failed read restarted the input's wait"
+    );
+    rig.host.shutdown().await;
 }
