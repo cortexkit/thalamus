@@ -50,6 +50,14 @@ const STATEMENT_SEQ_BLOCK: u64 = 1_000;
 /// to this exactly.
 const STATEMENT_SEQ_MAX: u64 = (1 << 53) - 1;
 
+/// Whether statement stamps are sent at all. Off outside tests for now: the compaction
+/// contract pairs every stamp with an epoch that each Setup mints, so a provider can drop
+/// a statement from a history the runner has since replaced (a restored store), and this
+/// build sends no epoch yet. A provider that declares the capability would take a bare
+/// stamp for the pair. Tests keep stamps on, so their own rules stay proven until the
+/// epoch is sent beside them.
+const SENDS_STATEMENT_STAMPS: bool = cfg!(test);
+
 /// A session's statement stamps reserved in the store and not used yet: `next` up to and
 /// including `through`.
 #[derive(Clone, Copy, Debug)]
@@ -1027,6 +1035,9 @@ impl Compaction {
     /// no declaration: the statement then goes without a stamp, exactly as it went before
     /// stamps existed, and the provider takes its runner state in arrival order.
     async fn statement_seq_declared(&self, provider: &str, route: &dyn Route) -> bool {
+        if !SENDS_STATEMENT_STAMPS {
+            return false;
+        }
         let declared = self
             .declares(
                 provider,
