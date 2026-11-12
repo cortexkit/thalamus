@@ -852,7 +852,8 @@ exec /bin/cat > /dev/null
         until("the head to start again", || pids(&bin).len() == 2).await;
         hosted.shutdown().await;
 
-        // A refused attach never stops a held Pi: it runs on until its deadline.
+        // A refused attach never has the module stop a held Pi: one that doesn't leave by
+        // itself (a real Pi's extension asks it to shut down) runs on until its deadline.
         let patient = settings(&layout, &home, Some("012345678"));
         let host = patient.host.clone();
         let hosted = start_held(patient);

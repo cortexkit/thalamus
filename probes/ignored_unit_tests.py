@@ -139,7 +139,7 @@ LOCAL_HOST_BINARY = {
     # killed ends one holder_lost.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_turn_survives_a_restart_and_runs_end_by_holder_evidence",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_switches_to_a_sends_model_before_its_prompt",
-    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_whose_attach_is_refused_runs_until_its_deadline",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_refused_at_attach_and_sent_nothing_is_started_again",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_applies_a_report_queued_while_the_module_was_away_once",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_heads_vault_accessor_reads_and_watches_across_a_module_restart",
     # The same setup: a tool call held by its provider when the module stops is answered
