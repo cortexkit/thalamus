@@ -47,14 +47,17 @@ fn record(root: &Path, name: &str, value: &Value) {
 }
 
 /// The error a run refused an account ends with: routing's answer, mapped, and nothing of
-/// what the gateway or Claude Code said. No request reached the model, yet the run counts
-/// one step whose usage nobody reported: Claude Code writes its own error row for the
-/// request the gateway answered itself, and the runner counts that row as a failed step,
-/// as it does for every request the gateway answers without forwarding.
+/// what the gateway or Claude Code said. No request reached the model, yet the run may
+/// count one step whose usage nobody reported: Claude Code writes its own error row for the
+/// request the gateway answered itself, and when its request journal times that row the
+/// runner counts it as a failed step, as it does for every request the gateway answers
+/// without forwarding. Pinned runs show it counted for a session's first run and not for a
+/// later one.
 fn assert_account_error(status: &Value, expected: &Value) {
     assert_eq!(status["state"], "error", "{status}");
-    assert_eq!(status["usage"]["steps"], 1, "{status}");
-    assert_eq!(status["usage"]["unreported_steps"], 1, "{status}");
+    let steps = status["usage"]["steps"].as_u64().unwrap();
+    assert!(steps <= 1, "{status}");
+    assert_eq!(status["usage"]["unreported_steps"], steps, "{status}");
     let error = &status["error"];
     for (key, value) in expected.as_object().unwrap() {
         assert_eq!(&error[key], value, "{key}: {status}");
