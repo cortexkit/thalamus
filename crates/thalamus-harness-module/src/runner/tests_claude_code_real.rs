@@ -22,6 +22,7 @@ use subc_protocol::BindIdentity;
 
 mod account_wait;
 mod agent_streams;
+mod child;
 mod compaction;
 mod compaction_live;
 mod groups;
