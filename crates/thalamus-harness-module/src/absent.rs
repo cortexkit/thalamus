@@ -86,6 +86,16 @@ impl AwayClock {
             .remove(&(session.to_owned(), module.to_owned()));
     }
 
+    /// Time left before the next away answer must become the caller's usual failure.
+    pub(crate) fn remaining(&self, session: &str, module: &str) -> Duration {
+        self.since
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(session.to_owned(), module.to_owned()))
+            .map(|first| AWAY_BUDGET.saturating_sub(first.elapsed()))
+            .unwrap_or(AWAY_BUDGET)
+    }
+
     /// Forget `session`, which ended.
     pub(crate) fn forget(&self, session: &str) {
         self.since

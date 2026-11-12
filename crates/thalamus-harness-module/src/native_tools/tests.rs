@@ -151,6 +151,15 @@ impl Provider for FakeAft {
                         FrameType::Error,
                         json!({"code":"outcome_unknown_module_draining","message":"never rerun the command","detail":{"retryable":false}}),
                     )
+                } else if state == 6 {
+                    // The complete request was read, but its reply is lost with the
+                    // connection. The caller cannot know whether its effects happened.
+                    break;
+                } else if state == 7 {
+                    (
+                        FrameType::Error,
+                        json!({"code":"module_reloading","message":"provider refused"}),
+                    )
                 } else {
                     if state == 4 {
                         tokio::time::sleep(Duration::from_millis(2100)).await;
@@ -910,6 +919,56 @@ async fn pushing_lane() -> (tempfile::TempDir, Arc<FakeAft>, Arc<Lane>, SessionH
         },
     };
     (root, provider, lane, session)
+}
+
+#[tokio::test]
+async fn a_complete_request_with_a_lost_reply_or_unattributed_error_is_never_retried() {
+    for (mode, expected) in [
+        (
+            6,
+            Outcome::OutcomeUnknown {
+                code: "provider_route_closed".into(),
+            },
+        ),
+        (
+            7,
+            Outcome::ProviderError {
+                code: "module_reloading".into(),
+                message: "provider refused".into(),
+                detail: Value::Null,
+            },
+        ),
+    ] {
+        let (_root, provider, lane, session) = pushing_lane().await;
+        provider.mode.store(mode, Ordering::SeqCst);
+        let target = Recording::new(true, None);
+        let outcome = lane
+            .execute(
+                NoticeTarget::Runner(target),
+                session,
+                "bash",
+                "once",
+                json!({"command":"true"}),
+            )
+            .await;
+        assert_eq!(outcome, expected);
+        assert_eq!(
+            provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, body)| body["name"] == "bash")
+                .count(),
+            1
+        );
+        assert_eq!(
+            provider.opens.lock().unwrap().len(),
+            2,
+            "only catalog and execution routes open"
+        );
+        lane.close().await;
+    }
 }
 
 async fn run_bash(

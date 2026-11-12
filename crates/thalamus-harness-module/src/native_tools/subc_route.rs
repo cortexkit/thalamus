@@ -305,7 +305,7 @@ pub(super) async fn open(
     bind: Option<&BindIdentity>,
     scope: Option<&crate::management::SessionScope>,
     identity: ConsumerIdentity,
-) -> Result<OpenedRoute, Outcome> {
+) -> Result<OpenedRoute, super::RouteOpenError> {
     let body = open_body(module_id, bind, scope, identity)?;
     let result = timeout(Duration::from_millis(DISCOVERY_MS), async {
         let config = connection_file::read(connection).map_err(|_| Outcome::unavailable())?;
@@ -319,14 +319,33 @@ pub(super) async fn open(
         bind_stream(stream, body).await
     })
     .await
-    .map_err(|_| Outcome::unavailable_for(module_id))?;
-    result.map_err(|outcome| match outcome {
+    .unwrap_or_else(|_| Err(Outcome::unavailable_for(module_id)));
+    result.map_err(|outcome| open_failure(module_id, outcome))
+}
+
+fn open_failure(module_id: &str, outcome: Outcome) -> super::RouteOpenError {
+    let refusal = match &outcome {
+        Outcome::ProviderError { code, detail, .. } => Some(super::RouteRefusal {
+            code: Some(code.clone()),
+            detail: detail.clone(),
+        }),
+        Outcome::ProviderUnavailable { .. } => Some(super::RouteRefusal {
+            code: None,
+            detail: Value::Null,
+        }),
+        _ => None,
+    };
+    let outcome = match outcome {
         Outcome::ProviderError { ref code, .. } if !code.starts_with("scope_") => {
             Outcome::unavailable_for(module_id)
         }
         Outcome::ProviderUnavailable { .. } => Outcome::unavailable_for(module_id),
         other => other,
-    })
+    };
+    super::RouteOpenError {
+        outcome,
+        refusal: refusal.map(Box::new),
+    }
 }
 
 pub(super) async fn bind_stream(
@@ -517,5 +536,42 @@ fn start_buffered(
             closing,
         }),
         pushes,
+    }
+}
+
+#[cfg(test)]
+mod open_failure_tests {
+    use super::*;
+
+    #[test]
+    fn an_open_refusal_keeps_the_daemon_code_and_detail_and_the_old_outcome() {
+        for expected_back in [true, false] {
+            let detail = json!({"expected_back":expected_back,"state":"restarting"});
+            let failure = open_failure(
+                "aft",
+                Outcome::ProviderError {
+                    code: "target_unavailable".into(),
+                    message: "not connected".into(),
+                    detail: detail.clone(),
+                },
+            );
+            assert_eq!(failure.outcome, Outcome::unavailable_for("aft"));
+            let refusal = failure.refusal.unwrap();
+            assert_eq!(refusal.code.as_deref(), Some("target_unavailable"));
+            assert_eq!(refusal.detail, detail);
+            assert_eq!(refusal.away(), expected_back);
+        }
+    }
+
+    #[test]
+    fn an_unreachable_daemon_is_away_but_local_scope_validation_is_not() {
+        let failure = open_failure("aft", Outcome::unavailable());
+        assert_eq!(failure.outcome, Outcome::unavailable_for("aft"));
+        let refusal = failure.refusal.unwrap();
+        assert!(refusal.code.is_none());
+        assert!(refusal.away());
+        let failure = open_failure("aft", Outcome::SessionScopeMissing);
+        assert_eq!(failure.outcome, Outcome::SessionScopeMissing);
+        assert!(failure.refusal.is_none());
     }
 }

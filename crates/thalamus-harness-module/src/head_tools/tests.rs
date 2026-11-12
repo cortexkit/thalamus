@@ -8,6 +8,9 @@ use crate::runner::store::tool_call_records::CallState;
 use crate::runner::test_fakes::{FakeProvider, ProviderHandle};
 use subc_protocol::manifest::ExecutionMode;
 
+#[path = "away_tests.rs"]
+mod away_tests;
+
 /// The plan every session here is opened with: the Broca worker fixture, whose `bash`
 /// tool the `aft` module serves.
 struct Source;
@@ -78,6 +81,10 @@ struct Hosted {
 const SESSION: &str = "head-tools-session";
 
 async fn hosted() -> Hosted {
+    hosted_with(|provider| Arc::new(Slow(provider))).await
+}
+
+async fn hosted_with(serve: impl FnOnce(ProviderHandle) -> Arc<dyn Provider>) -> Hosted {
     let dir = tempfile::tempdir().unwrap();
     let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
     let host = Arc::new(crate::pi_head::PiHeadHost::new(ledger.clone()).unwrap());
@@ -87,7 +94,7 @@ async fn hosted() -> Hosted {
         crate::high_water::test_handle(&store),
         ledger.clone(),
         host.clone(),
-        Some(Arc::new(Slow(ProviderHandle(provider.clone())))),
+        Some(serve(ProviderHandle(provider.clone()))),
     )
     .unwrap();
     let request: crate::pi_head::OpenRequest = serde_json::from_value(json!({

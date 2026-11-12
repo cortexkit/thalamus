@@ -123,6 +123,71 @@ const TEST_SESSION_FILE: &str = "/must-not-be-opened/pi.jsonl";
 pub(crate) fn fixture() -> Fixture {
     fixture_with(|handle| Arc::new(handle))
 }
+
+#[tokio::test]
+async fn a_keyed_tool_catalog_away_is_503_and_the_same_request_runs_once_afterward() {
+    use crate::native_tools::open_test_support::{refusal, Opening, Opens};
+    let opens = Arc::new(Opens::default());
+    let f = fixture_with(|provider| Arc::new(Opening(provider, opens.clone())));
+    let token = open(&f, "pi-one").await["session_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"RAN"}]}),
+    );
+    *opens.catalog.lock().unwrap() = Some((
+        "prefrontal-core".into(),
+        refusal("module_warming", Value::Null),
+    ));
+    let call = json!({"protocol_version":4, "session_id":"pi-one", "request_id":uuid::Uuid::new_v4(),
+        "call_id":"away", "call_key":"message/away", "tool":"bash", "args":{"command":"true"}});
+    let (status, answer) = f
+        .endpoint
+        .exchange(&token, shim_v4::PI_TOOLS_EXECUTE, call.clone())
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+    assert_eq!(answer, json!({"error":"recovering"}));
+    assert!(f
+        .endpoint
+        .runner
+        .tool_call_record(&reference("pi-one"), "message/away")
+        .unwrap()
+        .is_none());
+    assert_eq!(f.endpoint.runner.plan_calls_out(&reference("pi-one")), 0);
+    assert!(f
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(_, body)| body["name"] != "bash"));
+    *opens.catalog.lock().unwrap() = None;
+    let (status, answer) = f
+        .endpoint
+        .exchange(&token, shim_v4::PI_TOOLS_EXECUTE, call.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["result"]["outcome"], "completed", "{answer}");
+    assert_eq!(
+        f.endpoint
+            .exchange(&token, shim_v4::PI_TOOLS_EXECUTE, call)
+            .await
+            .1,
+        answer
+    );
+    assert_eq!(
+        f.provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, body)| body["name"] == "bash")
+            .count(),
+        1
+    );
+}
 /// [`fixture`], with the module reaching tool providers through what `serve` makes of the
 /// fake provider's handle, so a test can change what a provider answers.
 fn fixture_with(
