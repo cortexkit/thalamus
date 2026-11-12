@@ -11,6 +11,27 @@ from probes import ckdev_test_names, ignored_unit_tests, no_duplicate_subc, no_e
 
 
 class ScanControls(unittest.TestCase):
+    def test_subc_probe_refuses_probe_version_different_from_root(self):
+        with tempfile.TemporaryDirectory(prefix="subc-lock-control-") as scratch:
+            root = Path(scratch)
+            (root / "Cargo.lock").write_text(
+                '[[package]]\nname="subc-protocol"\nversion="0.36.3"\n'
+            )
+            probe = root / "probes" / "planted"
+            probe.mkdir(parents=True)
+            (probe / "Cargo.lock").write_text(
+                '[[package]]\nname="subc-protocol"\nversion="0.34.5"\n'
+            )
+            output = io.StringIO()
+            with patch.object(no_duplicate_subc, "ROOT", root):
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(no_duplicate_subc.main(), 1, output.getvalue())
+            self.assertIn(
+                "probes/planted/Cargo.lock: refused: subc-protocol resolves to 0.34.5; "
+                "root Cargo.lock resolves to 0.36.3",
+                output.getvalue(),
+            )
+
     def test_subc_probe_refuses_duplicate_in_standalone_probe_lock(self):
         with tempfile.TemporaryDirectory(prefix="subc-lock-control-") as scratch:
             root = Path(scratch)

@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Refuse multiple subc package versions in root and standalone probe Cargo locks.
+"""Require one shared subc package version across root and standalone probe locks.
 
 Wire types must have one identity across the workspace. In particular subc-os
 caches a launch nonce read from a pipe that can be consumed only once per process.
 Two versions would have separate caches and the second reader would fail.
 
-Each lock is checked independently, without compiling or updating it. A single
-version does not prove a lock is fresh: `cargo tree --locked --depth 0` and
-`cargo nextest list --locked` must still pass for each independent workspace.
+Each lock must contain at most one version per subc package, and every subc
+package in a probe must match the root lock. A matching version does not prove
+a lock is fresh: `cargo tree --locked --depth 0` and `cargo nextest list --locked`
+must still pass for each independent workspace. No Cargo command runs here.
 """
 
 import sys
@@ -45,10 +46,29 @@ def check(lock: dict, label: str = "Cargo.lock") -> int:
 
 def main() -> int:
     try:
-        result = 0
-        for path in [ROOT / "Cargo.lock", *sorted(ROOT.glob("probes/*/Cargo.lock"))]:
+        with (ROOT / "Cargo.lock").open("rb") as source:
+            root = tomllib.load(source)
+        result = check(root)
+        root_versions = versions(root)
+        for path in sorted(ROOT.glob("probes/*/Cargo.lock")):
+            label = str(path.relative_to(ROOT))
             with path.open("rb") as source:
-                result = max(result, check(tomllib.load(source), str(path.relative_to(ROOT))))
+                probe = tomllib.load(source)
+            result = max(result, check(probe, label))
+            matches = True
+            for name, releases in sorted(versions(probe).items()):
+                expected = root_versions.get(name, set())
+                if releases != expected:
+                    actual = ", ".join(sorted(releases))
+                    wanted = ", ".join(sorted(expected)) or "no version"
+                    print(
+                        f"{label}: refused: {name} resolves to {actual}; "
+                        f"root Cargo.lock resolves to {wanted}"
+                    )
+                    result = max(result, 1)
+                    matches = False
+            if matches:
+                print(f"{label}: subc versions match root Cargo.lock")
         return result
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"could not check subc versions: {error}", file=sys.stderr)
