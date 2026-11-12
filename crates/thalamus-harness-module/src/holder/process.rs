@@ -572,7 +572,9 @@ impl Holder {
     /// later, then reap. The host's end is then reported by the watcher like any other. A
     /// host that speaks line records has its stdin closed first, its own orderly shutdown,
     /// and the keeper's ladder follows only if it is still running [`super::rpc::STDIN_GRACE`]
-    /// later.
+    /// after the stop was taken. The grace bounds closing the stdin too: a write the host
+    /// doesn't read holds the stdin, and at the grace's end the ladder runs anyway and the
+    /// write is cut off.
     fn stop_host(self: &Arc<Self>, reason: ExitReason) {
         #[cfg(all(feature = "test-support", debug_assertions))]
         super::grant_witness::revoke();
@@ -585,14 +587,19 @@ impl Holder {
         }
         if let Some(rpc) = self.rpc.clone() {
             let holder = self.clone();
+            let deadline = tokio::time::Instant::now() + super::rpc::STDIN_GRACE;
             tokio::spawn(async move {
-                rpc.close_stdin().await;
-                let deadline = tokio::time::Instant::now() + super::rpc::STDIN_GRACE;
+                let closed = tokio::time::timeout_at(deadline, rpc.close_stdin())
+                    .await
+                    .is_ok();
                 while tokio::time::Instant::now() < deadline && !holder.state().ended {
                     tokio::time::sleep(WATCH_POLL).await;
                 }
                 if !holder.state().ended {
                     holder.close_owner();
+                }
+                if !closed {
+                    rpc.cut_off();
                 }
             });
             return;

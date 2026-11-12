@@ -76,15 +76,55 @@ fn answer_id(line: &str) -> Option<serde_json::Value> {
 /// The holder's side of the host's stdin.
 pub struct Rpc {
     stdin: tokio::sync::Mutex<Option<tokio::process::ChildStdin>>,
+    /// Set for good by [`Rpc::cut_off`]: a write in progress gives up, and the host's stdin
+    /// is closed.
+    cut: tokio::sync::watch::Sender<bool>,
     /// Questions asked while an instance was attached and not answered yet, by their id's
     /// JSON text.
     questions: std::sync::Mutex<BTreeSet<String>>,
+}
+
+/// How [`write_all`] ended.
+enum Wrote {
+    /// This many bytes, and then the pipe ended or failed with the error, if any.
+    Bytes(usize, Option<io::Error>),
+    /// [`Rpc::cut_off`] ended the write after this many bytes.
+    Cut(usize),
+}
+
+/// Write `bytes` to `pipe` and flush it, unless `cut` is set first.
+async fn write_all(
+    pipe: &mut tokio::process::ChildStdin,
+    bytes: &[u8],
+    cut: &mut tokio::sync::watch::Receiver<bool>,
+) -> Wrote {
+    let mut sent = 0;
+    while sent < bytes.len() {
+        let written = tokio::select! {
+            biased;
+            _ = cut.wait_for(|cut| *cut) => return Wrote::Cut(sent),
+            written = pipe.write(&bytes[sent..]) => written,
+        };
+        match written {
+            Ok(0) => return Wrote::Bytes(sent, None),
+            Ok(n) => sent += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Wrote::Bytes(sent, Some(error)),
+        }
+    }
+    let flushed = tokio::select! {
+        biased;
+        _ = cut.wait_for(|cut| *cut) => return Wrote::Cut(sent),
+        flushed = pipe.flush() => flushed,
+    };
+    Wrote::Bytes(sent, flushed.err())
 }
 
 impl Rpc {
     pub fn new(stdin: std::process::ChildStdin) -> io::Result<Self> {
         Ok(Self {
             stdin: tokio::sync::Mutex::new(Some(tokio::process::ChildStdin::from_std(stdin)?)),
+            cut: tokio::sync::watch::channel(false).0,
             questions: std::sync::Mutex::new(BTreeSet::new()),
         })
     }
@@ -100,38 +140,53 @@ impl Rpc {
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&id.to_string());
         }
+        let mut cut = self.cut.subscribe();
         let mut stdin = self.stdin.lock().await;
+        if *cut.borrow() {
+            stdin.take();
+        }
         let Some(pipe) = stdin.as_mut() else {
             return Written::NotSent("the host's stdin is closed".into());
         };
         let mut bytes = Vec::with_capacity(line.len() + 1);
         bytes.extend_from_slice(line.as_bytes());
         bytes.push(b'\n');
-        let mut sent = 0;
-        while sent < bytes.len() {
-            match pipe.write(&bytes[sent..]).await {
-                Ok(0) => break,
-                Ok(n) => sent += n,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) if sent == 0 => return Written::NotSent(error.to_string()),
-                Err(error) => return Written::Lost(error.to_string()),
+        let (sent, error) = match write_all(pipe, &bytes, &mut cut).await {
+            Wrote::Bytes(sent, error) => (sent, error.map(|error| error.to_string())),
+            Wrote::Cut(sent) => {
+                // A stop's grace ran out with this line unwritten: the pipe is never
+                // written again, since the host would read the rest of a cut line as the
+                // start of the next.
+                stdin.take();
+                (sent, Some("a stop cut the write off".to_owned()))
             }
-        }
-        if sent == 0 {
-            return Written::NotSent("the host's stdin is closed".into());
-        }
-        if sent < bytes.len() {
-            return Written::Lost(format!("{sent} of {} bytes written", bytes.len()));
-        }
-        match pipe.flush().await {
-            Ok(()) => Written::Done,
-            Err(error) => Written::Lost(error.to_string()),
+        };
+        match (sent, error) {
+            (0, Some(error)) => Written::NotSent(error),
+            (0, None) => Written::NotSent("the host's stdin is closed".into()),
+            (_, Some(error)) => Written::Lost(error),
+            (sent, None) if sent < bytes.len() => {
+                Written::Lost(format!("{sent} of {} bytes written", bytes.len()))
+            }
+            (_, None) => Written::Done,
         }
     }
 
     /// Close the host's stdin, which Pi takes as an orderly shutdown.
     pub async fn close_stdin(&self) {
         self.stdin.lock().await.take();
+    }
+
+    /// End a write in progress and close the host's stdin for good, for a stop whose grace
+    /// has run out while a write the host doesn't read held the stdin: the write is
+    /// answered as a lost one (not sent, when none of it went), and every later write as
+    /// not sent.
+    pub fn cut_off(&self) {
+        self.cut.send_replace(true);
+        // With no write in progress, nothing else would close it.
+        if let Ok(mut stdin) = self.stdin.try_lock() {
+            stdin.take();
+        }
     }
 
     /// Whether the host's stdin is still open.

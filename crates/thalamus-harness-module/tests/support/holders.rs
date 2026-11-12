@@ -1346,7 +1346,8 @@ fn standin_http_host() {
 /// its stderr, asks one question at once (`extension_ui_request`, method `confirm`, id
 /// `q-start`), and then appends each line it reads to `received`, acting on:
 /// - `{"type":"ask","id":..}`: asks that question;
-/// - `{"type":"emit","count":n}`: writes `n` records `{"type":"event","n":k}`.
+/// - `{"type":"emit","count":n}`: writes `n` records `{"type":"event","n":k}`;
+/// - `{"type":"deaf"}`: never reads its stdin again, and sleeps until it is killed.
 ///
 /// It ignores SIGTERM, and at the end of its stdin it appends `stdin closed` to `received`
 /// and exits 0: only a stop that closes its stdin first ends it with status 0.
@@ -1393,6 +1394,9 @@ fn standin_rpc_host() {
                     say(json!({"type": "event", "n": n}));
                 }
             }
+            Some("deaf") => loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            },
             _ => {}
         }
     }
@@ -1964,6 +1968,57 @@ fn a_line_host_takes_each_line_once_and_its_questions_never_block() {
         !inventory.exists(),
         "the inventory record outlived the host"
     );
+}
+
+/// A stop ends a line host that stopped reading its stdin while a line larger than the
+/// pipe holds is being written to it: the stop's grace starts when the stop is taken, and
+/// at its end the keeper's ladder runs whatever the write is doing. The line cut off
+/// partly written is reported lost, as any part-written line is.
+#[test]
+fn a_stop_ends_a_line_host_that_never_reads_its_stdin_within_the_grace() {
+    let rig = Rig::new("holder-rpc-deaf");
+    rig.launch(&rig.rpc_spec()).unwrap();
+    let host = wait_for_host(&rig).host.unwrap().identity;
+    wait_until(
+        Duration::from_secs(10),
+        "the detached question's answer",
+        || rig.received().iter().any(|line| line.contains("q-start")),
+    );
+    let credentials = rig.credentials();
+    runtime().block_on(async {
+        let mut a = client::hello(&credentials, "instance-a", 1).await.unwrap();
+        let deaf = a
+            .mutate(line("deaf-1", json!({"type": "deaf"})))
+            .await
+            .unwrap();
+        assert_eq!(deaf.state, OpState::Done);
+        wait_until(Duration::from_secs(10), "the host to stop reading", || {
+            rig.received().iter().any(|line| line.contains("deaf"))
+        });
+        // A pipe holds 64 KiB on Linux: this line's write blocks once the pipe is full.
+        let big = line("big-1", json!({"type": "note", "pad": "x".repeat(1 << 20)}));
+        let writer = credentials.clone();
+        let blocked = tokio::spawn(async move { client::mutate_once(&writer, 1, big).await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !blocked.is_finished(),
+            "a line its host doesn't read was answered: {:?}",
+            blocked.await
+        );
+        a.stop("test").await.unwrap();
+        wait_until(
+            thalamus_harness_module::holder::rpc::STDIN_GRACE + stop_bound(),
+            "the host's end within the stop's grace and the keeper's ladder",
+            || thalamus_harness::process_identity::proven_gone(&host),
+        );
+        let cut = tokio::time::timeout(Duration::from_secs(10), blocked)
+            .await
+            .expect("the cut-off line was never answered")
+            .unwrap()
+            .unwrap();
+        assert_eq!(cut.state, OpState::Unknown, "{cut:?}");
+        assert_eq!(cut.result.as_ref().unwrap()["error"], "lost", "{cut:?}");
+    });
 }
 
 /// One call to the holder's host-call listener under `grant`, made for `generation` (none
