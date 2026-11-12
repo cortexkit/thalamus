@@ -9,8 +9,9 @@
 //! refused where it doesn't (a tool's provider the runner can't state for the plan in
 //! force).
 use super::*;
+use cortexkit_role_compaction::setup::ModelRef;
 use cortexkit_role_llm_runner::plan_view::{
-    NewestStep, Pending, PlanView, PlanViewRequest, System, Tool, ToolTokens,
+    NewestStep, Pending, PlanView, PlanViewRequest, System, Tool,
 };
 
 impl Runner {
@@ -26,7 +27,12 @@ impl Runner {
         // answers that rather than an empty plan, as reads of an unknown session serve
         // nothing of it.
         let session = self.readable_snapshot(&session_ref)?.ok_or_else(no_plan)?;
-        within_frame(&plan_view_of(&session, self.handed_request(&session_ref))?)
+        let model = self.request_model(&session_ref, &session)?;
+        within_frame(&plan_view_of(
+            &session,
+            self.handed_request(&session_ref),
+            model.as_ref(),
+        )?)
     }
 }
 
@@ -84,6 +90,7 @@ fn providers_unrecorded() -> Refusal {
 pub(super) fn plan_view_of(
     session: &SessionRecord,
     handed: Option<super::compaction::Handed>,
+    model: Option<&ModelRef>,
 ) -> Result<PlanView, Refusal> {
     if session.plan_identity.is_none() {
         return Err(no_plan());
@@ -99,7 +106,7 @@ pub(super) fn plan_view_of(
             .as_deref()
             .unwrap_or_default(),
     );
-    let mut view = PlanView::new(generation, system, plan_tools(session, generation)?);
+    let mut view = PlanView::new(generation, system, plan_tools(session, generation, model)?);
     if let Some(handed) = handed.filter(|handed| handed.generation == generation) {
         view = view.with_newest_step(NewestStep::new(handed.at_ms));
     }
@@ -123,9 +130,13 @@ pub(super) fn plan_view_of(
 
 /// The plan's tools in the order the plan offers them, with the names it offers them
 /// under: what a login plugin or gateway renames afterwards is not the plan's. Each
-/// tool's token count is the runner's own estimate for tool definitions in its request
-/// sizes, four bytes of their JSON a token, so it is never exact.
-fn plan_tools(session: &SessionRecord, generation: u64) -> Result<Vec<Tool>, Refusal> {
+/// tool counts only its offered definition, using the same model and counter as notices.
+/// Counts remain estimates because the provider's tool-definition framing is not measured.
+fn plan_tools(
+    session: &SessionRecord,
+    generation: u64,
+    model: Option<&ModelRef>,
+) -> Result<Vec<Tool>, Refusal> {
     if session.launch.no_tools {
         return Ok(Vec::new());
     }
@@ -148,18 +159,13 @@ fn plan_tools(session: &SessionRecord, generation: u64) -> Result<Vec<Tool>, Ref
                 .get(name)
                 .cloned()
                 .ok_or_else(providers_unrecorded)?;
-            let bytes = serde_json::to_string(definition)
-                .expect("a tool definition is JSON")
-                .len();
             Ok(Tool::new(
                 name,
                 definition["description"].as_str().unwrap_or_default(),
                 definition["input_schema"].clone(),
                 provider,
             )
-            .with_tokens(ToolTokens::estimate(
-                u64::try_from(bytes / 4).unwrap_or(u64::MAX),
-            )))
+            .with_tokens(crate::neutral::session::tool_tokens(model, definition)))
         })
         .collect()
 }

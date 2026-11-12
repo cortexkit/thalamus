@@ -144,7 +144,7 @@ async fn an_added_compaction_item_is_accepted_and_applies_at_the_next_run_bounda
         .compaction_step(
             &reference,
             "surface",
-            Some(("system", "[]")),
+            Some(("system", &serde_json::json!([]))),
             Some(f.clock.load(Ordering::SeqCst)),
             None,
         )
@@ -212,11 +212,12 @@ async fn a_request_offered_an_added_item_for_install_renders_under_it() {
     // Accepted while the first turn runs, so it waits for a run boundary.
     refresh(&f, compacted_plan(), 1).await.unwrap();
     let at = f.clock.load(Ordering::SeqCst);
+    let tools = serde_json::json!([]);
     let step = |offered: Option<u64>| {
         f.runner.compaction_step(
             &reference,
             "surface",
-            Some(("system", "[]")),
+            Some(("system", &tools)),
             Some(at),
             offered,
         )
