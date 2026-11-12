@@ -26,6 +26,10 @@ pub fn supervisor_entry() -> Option<i32> {
     thalamus_host_supervisor::supervisor_entry(&supervisor_build_identity())
 }
 
+// Not called yet: the tool lane and the compaction client take it in the changes that
+// follow this one, and each removes this allowance.
+#[allow(dead_code)]
+mod absent;
 pub mod logging;
 
 #[cfg(test)]
