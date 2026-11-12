@@ -193,8 +193,12 @@ impl Route for ProviderRoute {
             )
             .await
             .map_err(open_error)?;
-        // Once the route is open the provider may have acted on the request. Even a
-        // lost reply or a daemon error here keeps the ordinary no-answer behaviour.
+        // An SDK-proven unsent request can be asked again. A stale handle is safe too:
+        // the SDK rejected the old handle locally, before writing any request bytes.
+        // This handle API drops error-frame origin flags, so route error codes alone
+        // do not prove the daemon refused before forwarding; that proof would require
+        // the managed-call API. Every other error keeps the ordinary refusal/no-answer
+        // behaviour, because the provider may already have acted on the request.
         consumer
             .request(&route, body, options)
             .await
@@ -230,6 +234,12 @@ fn open_error(error: subc_client_rs::CallError) -> CallError {
 }
 
 fn call_error(error: subc_client_rs::CallError) -> CallError {
+    if matches!(&error, subc_client_rs::CallError::StaleRouteHandle(_))
+        || (matches!(&error, subc_client_rs::CallError::NotSent(_))
+            && error.never_forwarded() == Some(true))
+    {
+        return CallError::DaemonUnavailable(error.to_string());
+    }
     match error {
         subc_client_rs::CallError::Module(body) => {
             CallError::Refused(Refusal::new(&body.code, body.message, body.detail))
@@ -273,3 +283,7 @@ mod tests {
         assert!(matches!(call_error(disconnected()), CallError::Failed(_)));
     }
 }
+
+#[cfg(test)]
+#[path = "route/delivery_tests.rs"]
+mod delivery_tests;
