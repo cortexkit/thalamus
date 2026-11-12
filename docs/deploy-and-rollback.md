@@ -20,7 +20,27 @@ The version line names the commit (`ck-thalamus-harness <version> (commit <sha>)
 build from a modified tree prints `(dirty)`; do not deploy it. The module starts
 hosted Pi heads only for a build that names its commit.
 
-## 2. Check the rollback floor
+## 2. Two checks
+
+A build is placed only after two separate checks, because each answers a different
+question and neither answers the other's:
+
+- **The store's migration chains** (§2.1): can the staged build open the store, and can
+  the rollback copy still open it afterwards?
+- **The live hosts' compatibility** (§2.2): can the staged build take over the hosts the
+  running module keeps alive across a restart (the shared OpenCode 2 server, and each
+  hosted Pi head, a Pi agent the module starts itself; each host is kept by its holder
+  process), or must they be stopped first?
+
+A build that passes the first can still be unable to serve the hosts that are running,
+and a build that can serve them can still migrate the store past the rollback copy.
+Neither check alone makes a placement, or a rollback, safe.
+
+### 2.1 The store's migration chains
+
+The store's schema is a set of migration chains, each a namespace with its own version
+that only moves forward; a build refuses a store that records a version above the one it
+knows. `--migration-chains` prints the chains a build applies.
 
 Keep the currently placed binary as the rollback copy, then run, for the module's
 live store:
@@ -32,29 +52,111 @@ python3 probes/rollback_floor_check.py \
   --rollback <rollback copy>
 ```
 
-- Exit `0`: safe. By the chains each binary reports, the staged build can open the
-  store, and the rollback copy can open it after the staged build has migrated it.
-- Exit `1`: refused. The report names each namespace. Do not deploy: either the staged
-  build cannot open the store, or it would migrate the store past what the rollback copy
-  can read.
-- Exit `2`: could not measure. Treat it as refused.
+- Exit `0`: safe for the store. By the chains each binary reports, the staged build can
+  open the store, and the rollback copy can open it after the staged build has migrated
+  it.
+- Exit `1`: refused. The report names each namespace, and ends with one line per
+  refusal, `REFUSAL <namespace> <required version> <code>`. Do not deploy: either the
+  staged build cannot open the store, or it would migrate the store past what the
+  rollback copy can read.
+- Exit `2`: could not measure. Treat it as refused. This includes a rollback copy that
+  can't report its chains: missing, not runnable, too slow, or printing something else.
+
+A rollback copy built before `--migration-chains` existed can't report its chains. Only
+when you know that is the reason, add `--rollback-predates-chains`: the check then takes
+the rollback's versions from the store it last opened, and says so in its output.
 
 The check opens the store read-only, so it is safe against a live store. Its rules are in
 [data model](data-model.md#5-the-rollback-floor).
 
+### 2.2 The live hosts' compatibility
+
+First place the host code the staged build expects (§3.1), then ask the staged build
+what it would do with each host the running module keeps:
+
+```sh
+THALAMUS_HARNESS_CONFIG=<configuration the staged build will start with> \
+  target/release/ck-thalamus-harness stage-compatibility \
+  --holders <module data folder>/holders --data <module data folder>
+```
+
+It reads only the holders' records and the configuration; it never contacts a holder,
+opens the store or starts a host. It prints one JSON object whose `placement` is:
+
+- `restart`: the staged build adopts every kept host, so a restart keeps them and their
+  turns go on (§3.2). Hosts it would adopt with other launch settings than it would start
+  them with (a newer auth package or Node, say) are listed in `flagged`; they keep their
+  settings until their next start, and the module names them in its health detail
+  without being degraded.
+- `terminal`: the hosts must be stopped before the staged build starts (§3.3). The
+  reasons are listed: in `protocols`, a protocol of a kept host that the staged build
+  doesn't serve; in `digests`, a host whose plugin (the OpenCode 2 plugin folder or the
+  Pi extension folder) differs from the staged build's, or that its configuration no
+  longer names.
+- `refused` (exit `1`): the staged build can't measure its own plugin folder for a kept
+  host, usually because the host code isn't placed. Fix that and run the check again.
+
+Exit `2` means the holders' records couldn't be read; treat it as refused.
+
+A build from before hosts were kept across restarts has no `stage-compatibility`
+command. Placing such a build, or placing this kind of build over one, is always
+terminal (§3.3).
+
 ## 3. Place the build
 
-1. Copy the staged binary to `<placed binary>`.
-2. Place the host code the build expects: the OpenCode 2 plugin folder that
-   `thalamus-harness`'s configuration names in `opencode2.plugin`, and, for hosted Pi
-   heads, `pi-extension/thalamus/` as `<module data folder>/pi-extension-<first
-   nine hex digits of the commit>/`.
-3. Have the daemon restart the module. A module whose daemon connection closes stops
-   its runner and hosts and releases its store lease for its replacement.
+### 3.1 Host code and configuration
+
+Place the host code the build expects beside what the running module uses, never over
+it: a running OpenCode 2 server reloads its plugin when the plugin's files change.
+
+- The OpenCode 2 plugin: a new folder, named in `opencode2.plugin` of the configuration
+  the staged build will start with.
+- Hosted Pi heads: `pi-extension/thalamus/` as `<module data folder>/pi-extension-<first
+  nine hex digits of the commit>/`, a folder of its own for each commit.
+
+A build compares the content of these folders, not their paths, so a new folder whose
+content is unchanged doesn't count as a plugin change. The configuration file itself
+is put in place with the binary (§3.2, §3.3): the running module read its own at start.
+
+### 3.2 When §2.2 answers `restart`
+
+1. Put the configuration §2.2 judged in place, and copy the staged binary to
+   `<placed binary>`.
+2. Have the daemon restart the module. The hosts stay up, and the new instance adopts
+   them, only while both settings say the daemon carries the module's containment
+   across a restart: `carry_containment: true` for the module in the daemon's
+   `subc.jsonc`, and the same top-level `carry_containment: true` in the module's
+   configuration file. With either off, a restart stops the hosts as any other stop
+   does.
+
+As the restart begins, the outgoing module asks the build now at `<placed binary>` the
+same question as §2.2, within the drain deadline, and keeps the hosts only if it answers
+`restart`. A different answer, an error or no answer in time stops the hosts instead, so
+a build placed by mistake never starts beside hosts it can't serve. That is a safety
+net, not a substitute for §2.2.
 
 A module that keeps running across the copy still launches hosts from its own build:
 on Linux it re-executes its running image, and elsewhere it pinned its executable in
 `host-supervisor/` at start.
+
+### 3.3 When §2.2 answers `terminal`, or the build is from before kept hosts
+
+A terminal placement ends every turn in flight, so it waits for them first, and the new
+build starts with no host left from the old one:
+
+1. Wait until no run is active, at most two minutes: the module's health metrics report
+   `placement_live_runs`, which must be `0`. Past the bound, go on: the stop below seals
+   the runs it ends.
+2. Stop the module with a terminal stop: disable it in the daemon, rather than restart
+   it. A terminal stop ends every run and stops every host, and the daemon ends the
+   module's whole containment, holders and hosts included.
+3. Prove that nothing of the old module is left: each record in
+   `<module data folder>/holders/*.json` names its holder, keeper and host by pid and
+   start time, and none of those processes may still be running.
+4. Place the build while the module is stopped: copy the staged binary to
+   `<placed binary>`, with its host code and configuration (§3.1). Don't restart the
+   module in between.
+5. Enable the module again. It starts fresh and launches new hosts.
 
 ## 4. Verify
 
@@ -69,14 +171,23 @@ output, never file digests.
 
 ## 5. Roll back
 
-1. Copy the rollback copy back to `<placed binary>`, with the host code it expects.
-2. Have the daemon restart the module.
+A rollback is a placement of the rollback copy, with the same two checks:
+
+1. The store: §2.1 must have passed for the deployment being undone. If a chain was
+   migrated past the rollback copy's version anyway, the rollback copy refuses to open
+   the store and serves no sessions from it. Migrations have no reverse, so recovering
+   from that state means deploying a build that knows the store's versions.
+2. The hosts: run §2.2 with the rollback copy in place of the staged build, and the
+   configuration and host code it expects. Place it as §3.2 says only if it answers
+   `restart`. If it answers `terminal`, or has no `stage-compatibility` command because
+   it predates kept hosts, place it as §3.3 says: a terminal stop, no process of the
+   old module left, the copy placed while the module is stopped, then a fresh start.
 3. Verify as in §4, with the earlier commit in `--version`.
 
-Rolling back is safe only if §2 passed for the deployment being undone. If a chain was
-migrated past the rollback copy's version anyway, the rollback copy refuses to open the
-store and serves no sessions from it. Migrations have no reverse, so recovering from
-that state means deploying a build that knows the store's versions.
+Copying the rollback copy over `<placed binary>` and restarting, without these checks,
+is not a planned rollback: the store may be past what the copy can open, and what
+happens to the hosts is left to the outgoing module's check as the restart begins
+(§3.2), which stops them all when the copy can't answer `restart`.
 
 ## 6. Reclaim dead history lines
 
