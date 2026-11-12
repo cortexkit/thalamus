@@ -24,9 +24,12 @@ staged build and the rollback to report `runner_window`.
 A namespace only the store holds is a leftover of removed code, which the staged build
 ignores the same way. Both are listed rather than silently skipped.
 
-A rollback binary that predates `--migration-chains` cannot report its chains. Its versions are
-then taken from the store it last opened, which it migrated to its own chain ends; that is the
-same comparison as having no --rollback at all, and is printed as such.
+A rollback binary that can't report its chains (missing, not executable, timed out, crashed,
+or printed something other than its chains) has not been measured, and the check answers
+COULD NOT MEASURE. A rollback build that truly predates `--migration-chains` is named with
+--rollback-predates-chains: only then are its versions taken from the store it last opened,
+which it migrated to the last version of each of its own migration chains. That is the same comparison as having no --rollback
+at all, and the output says the flag was used.
 
 The store's removals journal is checked too. A module on cortexkit-store 0.4.0 or later can
 record each deletion that must survive a restore in `<store dir>/removals/journal`, and the
@@ -38,10 +41,22 @@ otherwise not a refusal, but it is printed with what a rollback means for it: a 
 cortexkit-store before 0.4.0 opens the store and ignores the journal, so a removal it makes is
 not journaled and an older `store.db` restored under it brings removed content back.
 
+After the human-readable report, a refused check prints one line per refusal,
+
+  REFUSAL <namespace> <required version> <code>
+
+so a caller can match an approved exception against exactly one refusal. The codes are
+staged_below_store, rollback_below_staged, rollback_unknown (the staged build raises the
+chain and no measured rollback reaches it), removals_journal_missing, removals_journal_behind
+(namespace `removals`, version the applied removals sequence), and
+staged_runner_window_unsupported and rollback_runner_window_unsupported (namespace
+`runner_window`, version 1).
+
 Exit codes: 0 safe to place, 1 refused, 2 could not measure (treat as refused).
 
 Usage:
-  rollback_floor_check.py --staged <ck-thalamus-harness> --store <store.db> [--rollback <ck-thalamus-harness>]
+  rollback_floor_check.py --staged <ck-thalamus-harness> --store <store.db>
+      [--rollback <ck-thalamus-harness> [--rollback-predates-chains]]
 """
 from __future__ import annotations
 
@@ -55,6 +70,23 @@ import sys
 
 class CannotMeasure(Exception):
     pass
+
+
+class Refusal:
+    """One reason the check refuses: the namespace and version it concerns, a code naming
+    which rule refused, and the sentence the report prints."""
+
+    def __init__(self, namespace: str, required: int, code: str, reason: str) -> None:
+        self.namespace = namespace
+        self.required = required
+        self.code = code
+        self.reason = reason
+
+    def __str__(self) -> str:
+        return self.reason
+
+    def line(self) -> str:
+        return f"REFUSAL {self.namespace} {self.required} {self.code}"
 
 
 def binary_chains(binary: str) -> dict[str, int]:
@@ -176,36 +208,44 @@ def pruned_runner_sessions(path: str) -> bool:
 
 def check_runner_window(
     pruned: bool, staged: dict[str, int], rollback: dict[str, int] | None
-) -> tuple[list[str], list[str]]:
+) -> tuple[list[str], list[Refusal]]:
     if not pruned:
         return [], []
     refusals = []
     if staged.get("runner_window", 0) < 1:
-        refusals.append("staged_runner_window_unsupported: pruned runner sessions require runner_window")
+        refusals.append(Refusal(
+            "runner_window", 1, "staged_runner_window_unsupported",
+            "staged_runner_window_unsupported: pruned runner sessions require runner_window",
+        ))
     if rollback is None or rollback.get("runner_window", 0) < 1:
-        refusals.append("rollback_runner_window_unsupported: pruned runner sessions require a rollback reporting runner_window")
+        refusals.append(Refusal(
+            "runner_window", 1, "rollback_runner_window_unsupported",
+            "rollback_runner_window_unsupported: pruned runner sessions require a rollback reporting runner_window",
+        ))
     return ["  runner windows: pruned session content; older runners cannot open this store"], refusals
 
 
-def check_removals(applied: int, records: int | None) -> tuple[list[str], list[str]]:
+def check_removals(applied: int, records: int | None) -> tuple[list[str], list[Refusal]]:
     """Return (report lines, refusal reasons) for the store's removals journal."""
     if records is None and applied == 0:
         return ["  removals journal: none (the store has not adopted one)"], []
     if records is None:
         return (
             [f"  removals journal: MISSING, but the store has applied removals up to {applied}  REFUSED"],
-            [
+            [Refusal(
+                "removals", applied, "removals_journal_missing",
                 f"removals: the store has applied removals up to {applied} and removals/journal "
-                "is missing beside it; every build on cortexkit-store 0.4 refuses to open it"
-            ],
+                "is missing beside it; every build on cortexkit-store 0.4 refuses to open it",
+            )],
         )
     if records < applied:
         return (
             [f"  removals journal: {records} records, store applied {applied}  REFUSED"],
-            [
+            [Refusal(
+                "removals", applied, "removals_journal_behind",
                 f"removals: the journal ends at record {records}, before the {applied} the "
-                "store has applied; every build on cortexkit-store 0.4 refuses to open it"
-            ],
+                "store has applied; every build on cortexkit-store 0.4 refuses to open it",
+            )],
         )
     return (
         [
@@ -222,10 +262,10 @@ def check_removals(applied: int, records: int | None) -> tuple[list[str], list[s
 
 def check(
     staged: dict[str, int], store: dict[str, int], rollback: dict[str, int] | None
-) -> tuple[list[str], list[str]]:
-    """Return (report lines, refusal reasons)."""
+) -> tuple[list[str], list[Refusal]]:
+    """Return (report lines, refusals)."""
     lines: list[str] = []
-    refusals: list[str] = []
+    refusals: list[Refusal] = []
     for namespace in sorted(set(staged) | set(store)):
         s, f = staged.get(namespace), store.get(namespace)
         if s is None:
@@ -234,17 +274,21 @@ def check(
             lines.append(f"  {namespace}: staged {s}, not in store (new chain, rollback ignores it)")
         elif s < f:
             lines.append(f"  {namespace}: staged {s} < store {f}  REFUSED")
-            refusals.append(f"{namespace}: staged build ends at {s} but the store is at {f}")
+            refusals.append(Refusal(
+                namespace, f, "staged_below_store",
+                f"{namespace}: staged build ends at {s} but the store is at {f}",
+            ))
         elif s > f:
             r = rollback.get(namespace) if rollback else None
             if r is not None and r >= s:
                 lines.append(f"  {namespace}: staged {s} > store {f}, rollback applies {r}: safe")
             else:
                 lines.append(f"  {namespace}: staged {s} > store {f}  REFUSED")
-                refusals.append(
+                refusals.append(Refusal(
+                    namespace, s, "rollback_below_staged" if r is not None else "rollback_unknown",
                     f"{namespace}: staged build migrates {f} -> {s}, and the rollback "
-                    f"{'stops at ' + str(r) if r is not None else 'is not known to reach it'}"
-                )
+                    f"{'stops at ' + str(r) if r is not None else 'is not known to reach it'}",
+                ))
         else:
             lines.append(f"  {namespace}: staged {s} = store {f}")
     return lines, refusals
@@ -255,7 +299,15 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--staged", required=True, help="the ck-thalamus-harness about to be placed")
     parser.add_argument("--store", required=True, help="the production store.db")
     parser.add_argument("--rollback", help="the ck-thalamus-harness kept as rollback")
+    parser.add_argument(
+        "--rollback-predates-chains",
+        action="store_true",
+        help="the rollback build predates --migration-chains: when it can't report its "
+        "chains, take them from the store it last opened",
+    )
     args = parser.parse_args(argv)
+    if args.rollback_predates_chains and not args.rollback:
+        parser.error("--rollback-predates-chains names a property of --rollback, which is missing")
 
     try:
         staged = binary_chains(args.staged)
@@ -272,8 +324,21 @@ def main(argv: list[str]) -> int:
             rollback = binary_chains(args.rollback)
             print(f"rollback reports its chains: {json.dumps(rollback, sort_keys=True)}")
         except CannotMeasure as err:
+            if not args.rollback_predates_chains:
+                # A rollback that can't be measured is not shown to be an older build: it
+                # may be missing, broken or unrunnable. Only the operator's statement that
+                # it predates the option lets the store stand in for its chains.
+                print(f"COULD NOT MEASURE: the rollback cannot report its chains: {err}")
+                print("  a rollback build that predates --migration-chains is named with "
+                      "--rollback-predates-chains")
+                return 2
             print(f"rollback cannot report its chains ({err});")
-            print("  using the store's versions as its chain ends, the chains it migrated to")
+            print("  --rollback-predates-chains was given: using the store's versions as its "
+                  "chain ends, the chains it migrated to")
+        else:
+            if args.rollback_predates_chains:
+                print("  --rollback-predates-chains was given, but the rollback reports its "
+                      "chains; they are used")
 
     print(f"staged chains: {len(staged)}, store namespaces: {len(store)}")
     lines, refusals = check(staged, store, rollback)
@@ -288,6 +353,8 @@ def main(argv: list[str]) -> int:
         print("REFUSED:")
         for reason in refusals:
             print(f"  - {reason}")
+        for reason in refusals:
+            print(reason.line())
         return 1
     print("SAFE: the staged build opens the store, and the rollback can open it afterwards")
     return 0
