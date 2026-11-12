@@ -19,8 +19,8 @@
 //! per-call check, so a removal never waits for a restart to succeed.
 
 use super::{
-    errors, host, plan, record_patch::RecordPatch, session_lock::SessionGuard, Binding, Refusal,
-    RunRecord, Runner, SessionRecord,
+    billing, errors, host, plan, record_patch::RecordPatch, session_lock::SessionGuard, Binding,
+    Refusal, RunRecord, Runner, SessionRecord,
 };
 use crate::native_tools::{Registration, Selection};
 use crate::runner::Shared;
@@ -887,6 +887,7 @@ impl Runner {
         let Some(mut session) = self.session(session_ref).map_err(|r| r.message)? else {
             return Ok(false);
         };
+        let declared_before = billing::declared_part(&session);
         let Some(pending) = session.change.pending.clone() else {
             // A flush with nothing pending: the next request freezes the host's
             // system prefix afresh.
@@ -921,8 +922,15 @@ impl Runner {
                 }
                 Ok(()) => {}
                 Err(reason) => {
-                    self.record_apply_failure(session_ref, &mut session, &pending, &reason, None)
-                        .await?;
+                    self.record_apply_failure(
+                        session_ref,
+                        &mut session,
+                        &pending,
+                        &reason,
+                        None,
+                        declared_before,
+                    )
+                    .await?;
                 }
             }
             return Ok(false);
@@ -936,8 +944,15 @@ impl Runner {
                     session.registrations_generation = Some(pending.generation);
                 }
                 Err(reason) => {
-                    self.record_apply_failure(session_ref, &mut session, &pending, &reason, None)
-                        .await?;
+                    self.record_apply_failure(
+                        session_ref,
+                        &mut session,
+                        &pending,
+                        &reason,
+                        None,
+                        declared_before,
+                    )
+                    .await?;
                     return Ok(false);
                 }
             }
@@ -950,6 +965,7 @@ impl Runner {
             pending.tools_changed,
             run_id,
             None,
+            declared_before,
         )?;
         self.set_up_added_provider(session_ref, &pending).await;
         Ok(true)
@@ -984,6 +1000,7 @@ impl Runner {
         restarted: bool,
         run_id: Option<String>,
         answer: Option<&Value>,
+        declared_before: billing::DeclaredPart,
     ) -> Result<(), crate::Error> {
         let system_changed = session.launch.bootstrap.system.as_deref()
             != pending.system.as_deref().map(String::as_str);
@@ -1095,6 +1112,7 @@ impl Runner {
             }
             Ok(floored.then(|| tx.signed_floor()).transpose()?.flatten())
         })?;
+        self.publish_billing_change(Some(declared_before), &session)?;
         if let Some(floor) = floored {
             tracing::info!(target: "runner", session = %session_ref, generation = pending.generation,
                 through = %floor.through_mid,
@@ -1269,6 +1287,7 @@ impl Runner {
         let mut session = self
             .session(session_ref)?
             .ok_or_else(|| Refusal::invalid("session_id"))?;
+        let declared_before = billing::declared_part(&session);
         let Some(pending) = session.change.pending.clone().filter(|pending| {
             pending.generation == generation && ready(&session, pending, self.now())
         }) else {
@@ -1322,6 +1341,7 @@ impl Runner {
                 false,
                 run_id,
                 Some(&applied),
+                declared_before,
             )
             .map_err(|error| Refusal::transient(&error.to_string()))?;
             return Ok(applied);
@@ -1342,9 +1362,16 @@ impl Runner {
         }
         // The failure, its event and this answer are kept in one write: a repeat of the
         // report finds the change still pending, and would record the failure again.
-        self.record_apply_failure(session_ref, &mut session, &pending, reason, Some(&answer))
-            .await
-            .map_err(|error| Refusal::transient(&error.to_string()))?;
+        self.record_apply_failure(
+            session_ref,
+            &mut session,
+            &pending,
+            reason,
+            Some(&answer),
+            declared_before,
+        )
+        .await
+        .map_err(|error| Refusal::transient(&error.to_string()))?;
         Ok(answer)
     }
 
@@ -1404,6 +1431,7 @@ impl Runner {
         pending: &PendingPlan,
         reason: &str,
         answer: Option<&Value>,
+        declared_before: billing::DeclaredPart,
     ) -> Result<(), crate::Error> {
         let offered: std::collections::BTreeSet<&String> = pending
             .tools
@@ -1454,6 +1482,7 @@ impl Runner {
             }
             Ok(())
         })?;
+        self.publish_billing_change(Some(declared_before), session)?;
         Ok(())
     }
 }

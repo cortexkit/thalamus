@@ -105,7 +105,7 @@ async fn step(f: &Fixture) -> HostPlan {
         .compaction_step(
             &key(),
             "surface",
-            Some(("system", "[]")),
+            Some(("system", &serde_json::json!([]))),
             Some(f.clock.load(Ordering::SeqCst)),
             None,
         )

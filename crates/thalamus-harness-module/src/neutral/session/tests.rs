@@ -1104,12 +1104,39 @@ async fn notices_carry_the_surface_counts_and_rides_do_not() {
         .answer("compaction.notice", vec![json!({"answer": "received"})])
         .answer("compaction.ride", vec![json!({"answer": "nothing"})]);
     let mut facts = facts();
-    facts.surface = super::SurfaceCounts::count(
-        &facts.model,
-        "You are the plan's agent.",
-        r#"[{"name":"board","description":"The board.","input_schema":{"type":"object"}}]"#,
-    );
+    let tools = json!([
+        {"name":"board","description":"The board.","input_schema":{"type":"object"},
+         "definition_digest":"a0123456789bcdef".repeat(8), "provider":"prefrontal-core",
+         "schema_digest":"fedcba9876543210".repeat(4), "registration_id":"reg-board",
+         "registered_at_ms": 12345, "capabilities":[], "title":"Board"},
+        {"name":"read","description":"Read a file.","input_schema":{"type":"object","properties":{"path":{"type":"string"}}},
+         "definition_digest":"b0123456789acdef".repeat(8), "provider":"aft",
+         "schema_digest":"edcba9876543210f".repeat(4), "registration_id":"reg-read",
+         "registered_at_ms":12346, "capabilities":[], "title":"Read"}
+    ]);
+    let offered = [
+        json!({"name":"board","description":"The board.","input_schema":{"type":"object"}}),
+        json!({"name":"read","description":"Read a file.","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}),
+    ];
+    let family = crate::neutral::counts::TokenFamily::for_model(&facts.model);
+    let expected: u64 = offered
+        .iter()
+        .map(|tool| family.count(&tool.to_string()).unwrap())
+        .sum();
+    let stored = family.count(&tools.to_string()).unwrap();
+    facts.surface = super::SurfaceCounts::count(&facts.model, "You are the plan's agent.", &tools);
     let counts = facts.surface.expect("the Anthropic family is built in");
+    assert_eq!(
+        counts.tools, expected,
+        "notice must sum only offered definitions"
+    );
+    assert!(
+        counts.tools < stored,
+        "registration metadata must not count"
+    );
+    eprintln!("SURFACE_FIXTURE system={} stored_tools={stored} offered_tools={expected} stored_bytes_estimate={} offered_bytes_estimate={}", counts.system,
+        ("You are the plan's agent.".len() + tools.to_string().len()) / 4,
+        ("You are the plan's agent.".len() + offered.iter().map(|tool| tool.to_string().len()).sum::<usize>()) / 4);
     assert!(
         counts.system > 0 && counts.tools > counts.system,
         "{counts:?}"

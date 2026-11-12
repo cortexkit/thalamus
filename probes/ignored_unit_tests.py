@@ -572,6 +572,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::limits::real_claude_code_completes_a_run_that_answers_within_its_step_limit",
     "thalamus-harness-module runner::tests_claude_code_real::limits::real_claude_code_caps_each_request_at_the_sessions_output_cap",
     "thalamus-harness-module runner::tests_claude_code_real::limits::real_claude_code_offers_a_no_tools_session_no_tool",
+    # A tool-free summarizer-shaped Claude Code child: long text, then reconciliation,
+    # with no added instructions beyond the fixed billing and SDK system blocks.
+    "thalamus-harness-module runner::tests_claude_code_real::child::real_claude_code_tool_free_child_answers_two_plain_turns_with_a_long_reply",
     # Stopping everything a Claude Code session runs: a long mutating call stopped by its
     # key and the turn's end told once and last; a held call's result that comes after the
     # run's end settles its record, publishes nothing, and is what reads list.
@@ -791,6 +794,9 @@ LOCAL_BENCHMARKS = {
     # when it is made and one delete once routing has it, each in its own transaction on
     # a file-backed store, over 5,000 observations, in release mode with --nocapture.
     "thalamus-harness-module routing::tests::outbox_write_cost_per_observation",
+    # Writer occupancy for one billing publication over 900 synthetic 14 KB session
+    # records; run alone on Linux with --ignored --nocapture, with no timing assertion.
+    "thalamus-harness-module runner::billing::tests::writer_hold_for_900_sessions",
 }
 
 # Explicit capacity proofs, run on Linux with --ignored --nocapture. 175,000 synthetic

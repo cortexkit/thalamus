@@ -537,7 +537,13 @@ the runner holds: it writes nothing and asks no host or provider.
   with `detail {cause: "awaiting_plan_applied"}` until its next plan change is applied
   (its next `plan_applied` event). That can take hours, so a reader reads again then or
   when its window next opens, not on a timer. `tokens` is the runner's
-  own estimate, four bytes of the definition's JSON a token, so it is never `exact`.
+  count of each offered definition's compact JSON (`name`, `description`, and
+  `input_schema`) with the session model's tokenizer family, or an estimate at four
+  bytes per token when no model or built-in tokenizer is available, always marked
+  inexact because the provider's tool-definition framing is not measured.
+  The notice's `tools_tokens` sums those same per-tool counts and its `system_tokens`
+  counts the system text, and request sizing reuses these counts without including
+  stored tool registration metadata.
 - `applied_at_ms` is never served: no build records when a plan applied.
 - `newest_step` names the newest model request the runner handed over under the plan in
   force, `at_ms` being the runner's clock when it released the request to its host

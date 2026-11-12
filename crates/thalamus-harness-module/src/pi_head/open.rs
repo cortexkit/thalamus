@@ -705,13 +705,12 @@ impl Endpoint {
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        let tools = surface["tools"].to_string();
         match self
             .runner
             .compaction_step(
                 reference,
                 &digest,
-                Some((&system, &tools)),
+                Some((&system, &surface["tools"])),
                 value["at_ms"].as_u64(),
                 // The extension confirms an install at the run's start, before any request.
                 None,

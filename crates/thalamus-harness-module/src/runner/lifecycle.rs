@@ -301,6 +301,7 @@ impl Runner {
                     tx.event(json!({"event":"host_started", "lineage_id":record.lineage}));
                     Ok(())
                 })?;
+                self.publish_billing_change(None, &record)?;
                 record
             }
         };
@@ -459,6 +460,7 @@ impl Runner {
                 )?
                 .ok_or_else(|| Refusal::transient("session vanished while its host resumed"))?
                 .0;
+            self.publish_billing_change(Some(billing::declared_part(&previous)), &session)?;
         }
         self.finish_parked_recovery(reference, &mut session)?;
         self.host_activity(reference);
@@ -502,6 +504,7 @@ impl Runner {
                 })?
                 .ok_or_else(|| Refusal::transient("session vanished while its host resumed"))?
                 .0;
+            self.publish_billing_change(Some(billing::declared_part(&read)), &session)?;
         }
         self.finish_parked_recovery(reference, &mut session)?;
         self.host_activity(reference);

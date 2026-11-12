@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 use super::rig::{surface, Rig, Shape};
 
@@ -21,6 +21,7 @@ async fn step_line(rig: &mut Rig, taken: bool) -> (bool, Option<BTreeMap<String,
         crate::runner::store::transcript::digest(&json!({"system": system, "tools": tools}));
     rig.at_ms += 1_000;
     let mut phases = crate::logging::StepPhases::new("ses_1", taken);
+    let tools: Value = serde_json::from_str(&tools).unwrap();
     let planned = rig
         .runner
         .compaction_step(

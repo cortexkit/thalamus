@@ -199,7 +199,7 @@ impl Listed {
             .compaction_step(
                 &self.key,
                 "surface",
-                Some(("system", "[]")),
+                Some(("system", &serde_json::json!([]))),
                 Some(at_ms),
                 None,
             )

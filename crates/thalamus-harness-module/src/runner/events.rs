@@ -813,6 +813,7 @@ impl Runner {
         if session.parked && self.quiescent(session_ref) {
             return Ok(());
         }
+        let declared_before = billing::declared_part(&session);
         self.store.write(session_ref, |tx| {
                 let sends: Vec<SendRecord> = tx.sends()?;
                 let runs: Vec<RunRecord> = tx.runs()?;
@@ -870,6 +871,7 @@ impl Runner {
             .write_patch(session_ref, &patch, |_, _| Ok(()))?
             .map(|(written, ())| written)
             .ok_or("session vanished during crash reconciliation")?;
+        self.publish_billing_change(Some(declared_before), &session)?;
         if session.parked_recovery {
             self.store
                 .write(session_ref, |tx| tx.clear_parked_recovery())?
@@ -910,7 +912,11 @@ impl Runner {
                 session.relaunch_failure = None;
                 session.parked = false;
                 let patch = super::record_patch::RecordPatch::between(&read, &session);
-                self.write_patch(session_ref, &patch, |_, _| Ok(()))?;
+                // The resume can name the session's host anew, which is part of what the
+                // billing reader is told about the session.
+                if let Some((written, ())) = self.write_patch(session_ref, &patch, |_, _| Ok(()))? {
+                    self.publish_billing_change(Some(billing::declared_part(&read)), &written)?;
+                }
             }
             Err(failure) if !failure.permanent => return Err(failure.into()),
             Err(failure) => {
@@ -2704,8 +2710,10 @@ impl Runner {
                 .step_limit_refusals(&session.key, &host.id)
         };
         if changed {
+            let mut declared_before = Some(billing::declared_part(&original));
             self.store.write(session_ref, |tx| {
                 if let Some(stored) = tx.session::<SessionRecord>()? {
+                    declared_before = Some(billing::declared_part(&stored));
                     carry_concurrent_writes(&original, &stored, &mut session);
                 }
                 tx.put_session(&session, now)?;
@@ -2735,6 +2743,7 @@ impl Runner {
                 }
                 Ok(())
             })?;
+            self.publish_billing_change(declared_before, &session)?;
         }
         let stop_host = idle_abandoned && !session.head;
         if stop_host {

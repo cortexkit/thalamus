@@ -84,34 +84,59 @@ impl Store {
         done: Option<&str>,
         clock: &dyn Fn() -> u64,
     ) -> Result<Option<u64>, Error> {
-        let _timing = super::WriterTiming::new("");
-        // Serialize the file writer with the same fenced writer used by sessions.
-        // A superseded module cannot replace a newer module's declaration.
-        Ok(self.db.with_conn_fenced(|tx| {
-            // A session whose host copy was deleted holds nothing left to read, so it
-            // is not declared.
-            let mut query = tx.prepare(
-                "SELECT s.session_ref, s.record FROM harness_runner_session s \
+        billing.publish(
+            || {
+                #[cfg(test)]
+                billing
+                    .publish_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(self.db.with_read(|tx| {
+                    // A session whose host copy was deleted holds nothing left to read, so it
+                    // is not declared.
+                    let mut query = tx.prepare(
+                        "SELECT s.session_ref, s.record FROM harness_runner_session s \
                  WHERE NOT EXISTS (SELECT 1 FROM harness_runner_tombstone t \
                      WHERE t.session_ref=s.session_ref AND t.deleted<>0 \
                        AND t.lineage=json_extract(s.record,'$.lineage')) \
                  ORDER BY s.session_ref",
-            )?;
-            let sessions = query
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        decode::<super::super::SessionRecord>(&row.get::<_, String>(1)?)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            // Fork children are declared from their own records (`runner::fork`).
-            let forks = super::forks::billing_forks(tx)?;
-            let copies = super::scenario_copies::all(tx)?;
-            billing
-                .publish(sessions, forks, copies, done, clock)
-                .map_err(rusqlite::Error::ToSqlConversionFailure)
-        })?)
+                    )?;
+                    let sessions = query
+                        .query_map([], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                decode::<super::super::SessionRecord>(&row.get::<_, String>(1)?)?,
+                            ))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    // Fork children are declared from their own records (`runner::fork`).
+                    let forks = super::forks::billing_forks(tx)?;
+                    let copies = super::scenario_copies::all(tx)?;
+                    Ok((sessions, forks, copies))
+                })?)
+            },
+            |temporary| {
+                let _timing = super::WriterTiming::new("");
+                // Serialize the file writer with the same fenced writer used by sessions.
+                // A superseded module cannot replace a newer module's declaration.
+                Ok(self.db.with_conn_fenced(|_| {
+                    #[cfg(test)]
+                    let started = std::time::Instant::now();
+                    let directory = temporary.parent().expect("billing temporary directory");
+                    std::fs::rename(temporary, directory.join("roots.json"))
+                        .and_then(|()| std::fs::File::open(directory)?.sync_all())
+                        .map_err(|error| {
+                            rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                        })?;
+                    #[cfg(test)]
+                    {
+                        *billing.writer_hold.lock().unwrap() = started.elapsed();
+                    }
+                    Ok(())
+                })?)
+            },
+            done,
+            clock,
+        )
     }
 
     #[track_caller]

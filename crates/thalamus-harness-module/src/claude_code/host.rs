@@ -1470,12 +1470,11 @@ impl ClaudeCodeHost {
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        let tools = surface["tools"].to_string();
         match runner
             .compaction_step(
                 session_ref,
                 &digest,
-                Some((&system, &tools)),
+                Some((&system, &surface["tools"])),
                 Some(at_ms),
                 // A plan change goes in effect between runs on this host, never offered
                 // at a run's first request.

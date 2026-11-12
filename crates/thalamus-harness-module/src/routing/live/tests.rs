@@ -185,13 +185,14 @@ async fn provider_receives_attested_runner_route_without_scope_or_caller() {
         .lock()
         .unwrap()
         .push_back(Reply::Fail(refused("account_hold")));
-    assert_eq!(
-        live.call("router", "route.account_for", params.clone())
-            .await
-            .unwrap_err()
-            .into_refusal()["detail"]["until_ms"],
-        5000
-    );
+    let crate::routing::CallFailure::Refused(body) = live
+        .call("router", "route.account_for", params.clone())
+        .await
+        .unwrap_err()
+    else {
+        panic!("routing's own refusal is handed on as routing's");
+    };
+    assert_eq!(body["detail"]["until_ms"], 5000);
     let requests = fake.requests.lock().unwrap();
     let request = &requests[0];
     assert_eq!(
@@ -281,13 +282,14 @@ async fn application_refusals_keep_the_consumer_and_discovered_provider() {
             .unwrap()
             .push_back(Reply::Fail(refused(code)));
         assert_eq!(live.discover().await.as_deref(), Ok("router"));
-        assert_eq!(
-            live.call("router", "route.account_for", json!({}))
-                .await
-                .unwrap_err()
-                .into_refusal()["code"],
-            code
-        );
+        let crate::routing::CallFailure::Refused(body) = live
+            .call("router", "route.account_for", json!({}))
+            .await
+            .unwrap_err()
+        else {
+            panic!("routing's own refusal {code} is handed on as routing's");
+        };
+        assert_eq!(body["code"], code);
     }
     assert_eq!(connections.load(Ordering::SeqCst), 1);
     assert_eq!(fake.discoveries.load(Ordering::SeqCst), 1);

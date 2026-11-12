@@ -2670,6 +2670,32 @@ impl Runner {
         answered
     }
 
+    /// The model the oldest live run uses, falling back to the host and launch models
+    /// when that run records none. Reads and request sizing share this choice.
+    fn request_model(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+    ) -> Result<Option<cortexkit_role_compaction::setup::ModelRef>, Error> {
+        use cortexkit_role_compaction::setup::ModelRef;
+        let running = self.store.read(session_ref, |tx| {
+            Ok(tx
+                .live_runs::<RunRecord>()?
+                .into_iter()
+                .next()
+                .and_then(|run| run.model))
+        })?;
+        Ok(running
+            .map(|model| ModelRef::new(model.provider, model.model))
+            .or_else(|| {
+                session
+                    .host_model
+                    .as_ref()
+                    .or(session.launch.model.as_ref())
+                    .map(|model| ModelRef::new(model.provider.clone(), model.id.clone()))
+            }))
+    }
+
     pub(crate) fn session(&self, session_ref: &str) -> Result<Option<SessionRecord>, Refusal> {
         let mut record = self
             .store

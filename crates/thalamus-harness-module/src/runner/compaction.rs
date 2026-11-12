@@ -132,15 +132,8 @@ impl Runner {
                 harness: &session.harness,
                 session: &session.session,
             });
-        let running = self
-            .store
-            .read(&reference, |tx| {
-                Ok(tx
-                    .live_runs::<super::RunRecord>()?
-                    .into_iter()
-                    .next()
-                    .and_then(|run| run.model))
-            })
+        let model = self
+            .request_model(&reference, session)
             .map_err(|error| unavailable(format!("the session's runs are unreadable: {error}")))?;
         // The floor the session's views are checked under, and the one Setup names, which
         // is that floor only while the history holds its entry
@@ -157,21 +150,18 @@ impl Runner {
             .map_err(|error| {
                 unavailable(format!("the session's signed floor is unreadable: {error}"))
             })?;
-        let model = running
-            .map(|run| crate::management::OpenModel {
-                provider: run.provider,
-                id: run.model,
-            })
-            .or_else(|| session.host_model.clone())
-            .or_else(|| session.launch.model.clone())
-            .ok_or_else(|| unavailable("the session has no model"))?;
+        let model = model.ok_or_else(|| unavailable("the session has no model"))?;
+        let host_model = crate::management::OpenModel {
+            provider: model.provider.clone(),
+            id: model.model.clone(),
+        };
         let handle = session
             .host
             .as_ref()
             .ok_or_else(|| unavailable("the session's host isn't running"))?;
         let limits = self
             .host_for(session)?
-            .model_limits(&session.key, &handle.id, &model)
+            .model_limits(&session.key, &handle.id, &host_model)
             .await
             .map_err(|error| {
                 unavailable(format!("the host's model limits are unreadable: {error}"))
@@ -186,7 +176,7 @@ impl Runner {
         Ok(Some(Facts {
             provider: item.provider.clone(),
             preset: item.preset.clone(),
-            model: ModelRef::new(model.provider, model.id),
+            model,
             context_window,
             output_reserve,
             surface: None,
@@ -1219,8 +1209,8 @@ impl Runner {
     /// Before a model request of the session: Setup when its provider doesn't manage
     /// it yet, a ride when the request rewrites the cache anyway or wouldn't fit, then
     /// the plan the request renders. `surface` digests the request's system text and
-    /// tools, and `surface_text` holds them (the system text, and the tool definitions'
-    /// JSON) so their token counts go on the session's next notice. `None` for a session
+    /// tools, and `surface_text` holds them (the system text and stored tool records)
+    /// so their token counts go on the session's next notice. `None` for a session
     /// whose plan names no compaction provider.
     ///
     /// When the provider manages no view of the session, after a refused or unanswered
@@ -1243,7 +1233,7 @@ impl Runner {
         &self,
         session_ref: &str,
         surface: &str,
-        surface_text: Option<(&str, &str)>,
+        surface_text: Option<(&str, &Value)>,
         rendered_at_ms: Option<u64>,
         offered: Option<u64>,
     ) -> Result<Option<StepPlan>, Refusal> {
@@ -1322,10 +1312,20 @@ impl Runner {
             .unwrap_or_else(|p| p.into_inner())
             .get(session_ref)
             .and_then(|requests| requests.last.clone());
-        // The system text and tools; `before_step` adds the history the view renders.
-        let request_tokens = surface_text.map_or(0, |(system, tools)| {
-            u64::try_from((system.len() + tools.len()) / 4).unwrap_or(u64::MAX)
-        });
+        let counted = surface_text.map(|(system, tools)| surface_checksum(system, tools));
+        let counts = match last.as_ref() {
+            // The same model handed the same records: even changes to registration
+            // metadata invalidate this cache, though only offered definitions count.
+            Some(last) if last.model == facts.model && last.counted == counted => last.counts,
+            _ => {
+                let _span = span("surface_counts");
+                surface_text
+                    .and_then(|(system, tools)| SurfaceCounts::count(&facts.model, system, tools))
+            }
+        };
+        // `before_step` adds the history the view renders to the counted surface.
+        let request_tokens =
+            surface_text.map_or(0, |(system, tools)| request_tokens(counts, system, tools));
         let before = crate::neutral::rides::Before {
             now_ms: now,
             // Proven only where Setup lists `cache_expired`.
@@ -1456,16 +1456,6 @@ impl Runner {
                 unavailable(format!("{} manages no view of the session", facts.provider)),
             ));
         }
-        let counted = surface_text.map(|(system, tools)| surface_checksum(system, tools));
-        let counts = match last {
-            // The same model handed the same text: its counts are the same.
-            Some(last) if last.model == facts.model && last.counted == counted => last.counts,
-            _ => {
-                let _span = span("surface_counts");
-                surface_text
-                    .and_then(|(system, tools)| SurfaceCounts::count(&facts.model, system, tools))
-            }
-        };
         compaction
             .last_requests
             .0
@@ -1874,14 +1864,31 @@ impl Runner {
 
 /// A SHA-256 checksum of a request's system text and tool definitions, which tells two
 /// requests handed the same ones apart from requests handed different ones.
-fn surface_checksum(system: &str, tools: &str) -> [u8; 32] {
+fn surface_checksum(system: &str, tools: &Value) -> [u8; 32] {
     use sha2::Digest;
     let mut checksum = sha2::Sha256::new();
     // The system text's length first, so no text moved from one to the other matches.
     checksum.update((system.len() as u64).to_le_bytes());
     checksum.update(system.as_bytes());
-    checksum.update(tools.as_bytes());
+    checksum.update(tools.to_string().as_bytes());
     checksum.finalize().into()
+}
+
+/// Prefer the model-family counts; without its tokenizer, estimate only the offered
+/// text, never the registration metadata stored alongside a tool definition.
+fn request_tokens(counts: Option<SurfaceCounts>, system: &str, tools: &Value) -> u64 {
+    counts.map_or_else(
+        || {
+            let bytes = tools
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|tool| crate::neutral::session::offered(tool).to_string().len())
+                .sum::<usize>();
+            u64::try_from((system.len() + bytes) / 4).unwrap_or(u64::MAX)
+        },
+        |counts| counts.system.saturating_add(counts.tools),
+    )
 }
 
 /// The refusal for a message that can't be read as an entry.
@@ -2062,6 +2069,8 @@ pub(super) mod rig;
 #[cfg(test)]
 mod speaks_for_tests;
 #[cfg(test)]
+mod surface_tests;
+#[cfg(test)]
 mod undo_tests;
 mod waits;
 #[cfg(test)]
@@ -2236,7 +2245,13 @@ mod setup_notice_tests {
             let (runner, key) = (runner.clone(), key.clone());
             async move {
                 runner
-                    .compaction_step(&key, "surface", Some(("system", "[]")), Some(10_000), None)
+                    .compaction_step(
+                        &key,
+                        "surface",
+                        Some(("system", &serde_json::json!([]))),
+                        Some(10_000),
+                        None,
+                    )
                     .await
                     .map(|plan| plan.is_some())
             }

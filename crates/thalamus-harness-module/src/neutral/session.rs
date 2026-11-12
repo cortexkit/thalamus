@@ -160,18 +160,64 @@ pub struct SurfaceCounts {
     pub tools: u64,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static SURFACE_COUNT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl SurfaceCounts {
-    /// Count `system` and `tools`, the tool definitions' JSON, with the tokenizer
-    /// family of `model`, the family every count a notice carries uses
-    /// ([`super::counts::TokenFamily`]). `None` when that family isn't built into this
-    /// binary.
-    pub fn count(model: &ModelRef, system: &str, tools: &str) -> Option<Self> {
+    /// Count the system text and sum the offered tools' individual counts with the
+    /// session model's tokenizer family. `None` when that family isn't built in.
+    pub fn count(model: &ModelRef, system: &str, tools: &Value) -> Option<Self> {
+        #[cfg(test)]
+        SURFACE_COUNT_CALLS.with(|calls| calls.set(calls.get() + 1));
         let family = super::counts::TokenFamily::for_model(model);
         Some(Self {
             system: family.count(system)?,
-            tools: family.count(tools)?,
+            tools: tools
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|tool| tool_tokens_for(Some(&family), tool).count)
+                .sum(),
         })
     }
+}
+
+/// The tool definition offered to the model, without the stored registration metadata.
+/// A missing description is an empty string; a missing input schema is an empty object.
+pub fn offered(tool: &Value) -> Value {
+    serde_json::json!({
+        "name": tool["name"],
+        "description": tool.get("description").cloned().unwrap_or_else(|| Value::from("")),
+        "input_schema": tool.get("input_schema").cloned().unwrap_or_else(|| serde_json::json!({})),
+    })
+}
+
+/// Count only the offered definition's compact JSON with the session model's family.
+/// No recorded model or an unavailable tokenizer uses four bytes per token, marked as an estimate.
+/// Provider framing is not measured, so tokenizer counts are estimates too.
+pub fn tool_tokens(
+    model: Option<&ModelRef>,
+    tool: &Value,
+) -> cortexkit_role_llm_runner::plan_view::ToolTokens {
+    tool_tokens_for(
+        model.map(super::counts::TokenFamily::for_model).as_ref(),
+        tool,
+    )
+}
+
+fn tool_tokens_for(
+    family: Option<&super::counts::TokenFamily>,
+    tool: &Value,
+) -> cortexkit_role_llm_runner::plan_view::ToolTokens {
+    use cortexkit_role_llm_runner::plan_view::ToolTokens;
+    let text = offered(tool).to_string();
+    ToolTokens::estimate(
+        family
+            .and_then(|family| family.count(&text))
+            .unwrap_or((text.len() / 4) as u64),
+    )
 }
 
 impl Facts {
