@@ -519,11 +519,14 @@ the runner holds: it writes nothing and asks no host or provider.
   offers: a login plugin or Claude Code's gateway may rename them afterwards, which is
   why the reply says `as_planned: true`. Each schema has its keys in the order the model
   is offered them, which is sorted. `provider` is the module whose catalog answered the
-  tool. The runner records that per plan generation; a session whose providers were
-  recorded for an earlier plan (one stored by a build before this was kept) is refused
-  `transient` with `detail {cause: "awaiting_plan_applied"}` until its next plan change
-  is applied (its next `plan_applied` event). That can take hours, so a reader reads
-  again then or when its window next opens, not on a timer. `tokens` is the runner's
+  tool. The runner records that per plan generation. A session stored by a build before
+  that was kept is served from its plan's own composition, which lists each provider's
+  tools and is kept with the session's compaction item, when that composition's digest
+  is the one the plan in force was applied with. A session that has neither (no
+  compaction item, and providers recorded for an earlier plan) is refused `transient`
+  with `detail {cause: "awaiting_plan_applied"}` until its next plan change is applied
+  (its next `plan_applied` event). That can take hours, so a reader reads again then or
+  when its window next opens, not on a timer. `tokens` is the runner's
   own estimate, four bytes of the definition's JSON a token, so it is never `exact`.
 - `applied_at_ms` is never served: no build records when a plan applied.
 - `newest_step` names the newest model request the runner handed over under the plan in

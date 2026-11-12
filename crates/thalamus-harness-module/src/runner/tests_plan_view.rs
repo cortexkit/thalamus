@@ -349,6 +349,137 @@ async fn providers_recorded_for_another_plan_refuse_the_read_until_the_next_chan
     plan_view(&f).await.unwrap();
 }
 
+/// A fixture as [`in_place`], whose host also renders compaction and whose compaction
+/// provider answers: a session started on it keeps its plan's composition with its
+/// compaction item, as every agent's session does.
+fn compacting_in_place() -> Fixture {
+    let f = in_place();
+    f.host.compaction.store(true, Ordering::SeqCst);
+    let mc = std::sync::Arc::new(crate::runner::test_providers::Mc::default());
+    crate::runner::test_providers::attach_to_runner(&f.runner, &f.store, &mc);
+    f
+}
+
+fn compacted(mut plan: Value) -> Value {
+    plan["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    plan
+}
+
+/// A compacting session whose plan changed once (`read` moved to `prefrontal-core`,
+/// `plan_probe` added), then put back into the state a build that didn't stamp
+/// registrations left it in: the registrations of its admission, and no stamp. Answers
+/// the session's record as it is then.
+async fn changed_then_unstamped(f: &Fixture) -> Value {
+    started(f, compacted(worker_plan())).await;
+    let admitted = f.runner.session(&key()).unwrap().unwrap();
+    let at_admission = serde_json::to_string(&admitted.registrations).unwrap();
+    applied(
+        f,
+        compacted(changed_plan("read", "aft", "prefrontal-core", "plan_probe")),
+        admitted.baseline.applied_generation + 1,
+    )
+    .await;
+    f.store
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE harness_runner_session SET record=json_set(
+                    json_remove(record,'$.registrations_generation'),
+                    '$.registrations', json(?1))",
+                [&at_admission],
+            )
+        })
+        .unwrap();
+    let session = f.runner.session(&key()).unwrap().unwrap();
+    assert_eq!(session.registrations_generation, None);
+    assert_eq!(session.registrations, admitted.registrations);
+    f.store
+        .with_conn(|conn| {
+            conn.query_row("SELECT record FROM harness_runner_session", [], |row| {
+                row.get::<_, String>(0)
+            })
+        })
+        .map(|record| serde_json::from_str::<Value>(&record).unwrap())
+        .unwrap()
+}
+
+/// A session stored by a build that didn't stamp its registrations is served all the
+/// same when it keeps its plan's composition: each tool's provider is the one the plan
+/// in force lists, not the one its admission registered. Without that, every agent
+/// older than the stamp would answer "not ready" until its next plan change.
+#[tokio::test]
+async fn an_unstamped_session_is_served_from_the_composition_of_the_plan_in_force() {
+    let f = compacting_in_place();
+    changed_then_unstamped(&f).await;
+    let view = plan_view(&f).await.unwrap();
+    let named = providers(&view);
+    // The admission's registrations say `aft` runs `read` and know no `plan_probe`.
+    assert!(
+        named.contains(&("read".into(), "prefrontal-core".into())),
+        "{named:?}"
+    );
+    assert!(
+        named.contains(&("plan_probe".into(), "prefrontal-core".into())),
+        "{named:?}"
+    );
+    assert_eq!(
+        named.len(),
+        view["tools"].as_array().unwrap().len(),
+        "{view}"
+    );
+}
+
+/// The composition counts only as the plan in force's: one whose digest isn't the digest
+/// that plan was applied with states nothing, and neither does one that doesn't list a
+/// tool the session offers. Either way the read is refused as for any session whose
+/// providers the runner can't state.
+#[tokio::test]
+async fn a_composition_that_is_not_provably_the_plan_in_forces_states_no_provider() {
+    let refused_as_not_ready = |refused: Refusal| {
+        assert_eq!(refused.code, errors::TRANSIENT, "{refused:?}");
+        assert_eq!(
+            refused.detail,
+            Some(json!({"cause": "awaiting_plan_applied"})),
+            "{refused:?}"
+        );
+    };
+    // Another plan's digest on the baseline.
+    let f = compacting_in_place();
+    changed_then_unstamped(&f).await;
+    f.store
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE harness_runner_session SET record=json_set(record,
+                    '$.baseline.composition_digest', 'another plan')",
+                [],
+            )
+        })
+        .unwrap();
+    refused_as_not_ready(plan_view(&f).await.unwrap_err());
+
+    // A composition with the baseline's digest that doesn't list an offered tool.
+    let f = compacting_in_place();
+    let record = changed_then_unstamped(&f).await;
+    let mut composition = record["compaction"]["composition"].clone();
+    for provider in composition["providers"].as_array_mut().unwrap() {
+        provider["tools"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|tool| tool["name"] != "plan_probe");
+    }
+    let digest = cortexkit_role_tool_provider::catalog::composition_digest(&composition).unwrap();
+    f.store
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE harness_runner_session SET record=json_set(record,
+                    '$.compaction.composition', json(?1),
+                    '$.baseline.composition_digest', ?2)",
+                [&composition.to_string(), &digest],
+            )
+        })
+        .unwrap();
+    refused_as_not_ready(plan_view(&f).await.unwrap_err());
+}
+
 /// A newer plan accepted and not yet applied is named with its generation; with no
 /// note listed for it, the model hasn't been told, so the view carries no note.
 #[tokio::test]

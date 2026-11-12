@@ -212,7 +212,9 @@ fn items(
 /// The composition's tool list for each provider, after checking it is in canonical
 /// order (providers by id, tools by name, each tool's capabilities, all bytewise and
 /// without repeats).
-fn composed(composition: &Map<String, Value>) -> Result<BTreeMap<String, Tools>, Refusal> {
+pub(super) fn composed(
+    composition: &Map<String, Value>,
+) -> Result<BTreeMap<String, Tools>, Refusal> {
     let refuse = || invalid("plan.composition");
     let providers = composition
         .get("providers")

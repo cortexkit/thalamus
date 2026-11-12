@@ -6,7 +6,8 @@
 //! or provider. A member the runner can't state truthfully is left out where the
 //! contract allows it (per-provider ranges of the system text, which only the joined
 //! text of is kept; the time a plan applied, which nothing records), and the read is
-//! refused where it doesn't (a tool's provider recorded for an earlier plan).
+//! refused where it doesn't (a tool's provider the runner can't state for the plan in
+//! force).
 use super::*;
 use cortexkit_role_llm_runner::plan_view::{
     NewestStep, Pending, PlanView, PlanViewRequest, System, Tool, ToolTokens,
@@ -61,8 +62,8 @@ fn no_plan() -> Refusal {
 /// so a reader reads again then or when its window next opens, never on a timer.
 pub(crate) const AWAITING_PLAN_APPLIED: &str = "awaiting_plan_applied";
 
-/// The refusal for a session whose recorded tool providers belong to an earlier plan
-/// than the one in force. The read is served once a plan change is applied, which
+/// The refusal for a session whose tool providers the runner can't state for the plan in
+/// force ([`tool_providers`]). The read is served once a plan change is applied, which
 /// records them for the plan in force. That can be hours away, so the refusal names its
 /// cause: an app shows "not ready for this agent yet", not a runner that can't be
 /// reached. The code stays `transient`, which is all a caller's retry rule reads.
@@ -132,21 +133,16 @@ fn plan_tools(session: &SessionRecord, generation: u64) -> Result<Vec<Tool>, Ref
     else {
         return Ok(Vec::new());
     };
-    // The providers are stated as fact, so only when recorded for the plan in force.
-    if session.registrations_generation != Some(generation) {
-        return Err(providers_unrecorded());
-    }
+    let providers = tool_providers(session, generation).ok_or_else(providers_unrecorded)?;
     definitions
         .iter()
         .map(|definition| {
             let name = definition["name"]
                 .as_str()
                 .ok_or_else(providers_unrecorded)?;
-            let provider = session
-                .registrations
-                .iter()
-                .find(|registration| registration.names.iter().any(|n| n == name))
-                .map(|registration| registration.module_id.clone())
+            let provider = providers
+                .get(name)
+                .cloned()
                 .ok_or_else(providers_unrecorded)?;
             let bytes = serde_json::to_string(definition)
                 .expect("a tool definition is JSON")
@@ -162,6 +158,61 @@ fn plan_tools(session: &SessionRecord, generation: u64) -> Result<Vec<Tool>, Ref
             )))
         })
         .collect()
+}
+
+/// Each offered tool's provider under the plan at `generation`, the one in force, or
+/// `None` when the session holds nothing that states it for that plan. The view states a
+/// provider as fact, so each source counts only where it is provably that plan's:
+///
+/// - The session's registrations, when they are stamped with this generation. A plan
+///   change applied by this build stamps them; so does admission.
+/// - Otherwise the plan's own composition, which lists every provider's tools and is
+///   kept with the session's compaction item. It is the plan in force's when its digest
+///   is the one that plan was applied with, which the session's baseline records. This
+///   is what serves a session stored by a build that did not stamp registrations: its
+///   registrations may date from admission and miss tools a later change added, while
+///   its composition was replaced at every change.
+///
+/// A session with neither (no compaction item, and registrations from another plan)
+/// has no provable answer until its next plan change.
+fn tool_providers(
+    session: &SessionRecord,
+    generation: u64,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    let mut providers = std::collections::BTreeMap::new();
+    if session.registrations_generation == Some(generation) {
+        for registration in &session.registrations {
+            for name in &registration.names {
+                // The first registration that lists a name runs it.
+                providers
+                    .entry(name.clone())
+                    .or_insert_with(|| registration.module_id.clone());
+            }
+        }
+        return Some(providers);
+    }
+    let composition = &session.compaction.as_ref()?.composition;
+    let digest = cortexkit_role_tool_provider::catalog::composition_digest(&Value::Object(
+        composition.clone(),
+    ))
+    .ok()?;
+    if session.baseline.composition_digest.as_deref() != Some(digest.as_str()) {
+        return None;
+    }
+    // A name two providers list has no single provider to state: it is left out, so a
+    // view that offers it is refused, and one that doesn't is unaffected.
+    let mut shared = Vec::new();
+    for (provider, tools) in super::plan::composed(composition).ok()? {
+        for (name, _) in tools {
+            if providers.insert(name.clone(), provider.clone()).is_some() {
+                shared.push(name);
+            }
+        }
+    }
+    for name in shared {
+        providers.remove(&name);
+    }
+    Some(providers)
 }
 
 /// What the model was told of the pending change at `generation`: the texts of the plan
