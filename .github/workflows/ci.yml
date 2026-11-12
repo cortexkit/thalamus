@@ -225,7 +225,7 @@ jobs:
       # what it exists to refuse fails before a landing relies on it.
       - name: Repository scan tests
         if: ${{ !cancelled() }}
-        run: python3 -m unittest probes/test_scan_controls.py
+        run: python3 -m unittest probes/test_scan_controls.py probes/test_ckdev_test_names.py
 
       # Each real-daemon test runs `cargo build --locked --bin ck-subc` in the checkout
       # above. On a cold cache that compiles the daemon's whole dependency tree inside the

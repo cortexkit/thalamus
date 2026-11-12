@@ -140,7 +140,7 @@ python3 probes/ckdev_test_names.py
 python3 -m unittest probes/test_rollback_floor_check.py
 python3 -m unittest probes/test_process_signal_refusals.py
 python3 -m unittest discover -s probes/opencode -p 'test_*.py'
-python3 -m unittest probes/test_scan_controls.py
+python3 -m unittest probes/test_scan_controls.py probes/test_ckdev_test_names.py
 ```
 
 The Node suites use Node 24. The real-daemon tests build `ck-subc` in the subconscious
