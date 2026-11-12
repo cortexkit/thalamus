@@ -51,8 +51,8 @@ fn record(root: &Path, name: &str, value: &Value) {
 /// count one step whose usage nobody reported: Claude Code writes its own error row for the
 /// request the gateway answered itself, and when Claude Code's request journal records
 /// when that request started and ended, the runner counts the row as a failed step, as it
-/// does for every request the gateway answers without forwarding. Pinned runs show it counted for a session's first run and not for a
-/// later one.
+/// does for every request the gateway answers without forwarding. Runs on the pinned
+/// Claude Code show it counted for a session's first run and not for a later one.
 fn assert_account_error(status: &Value, expected: &Value) {
     assert_eq!(status["state"], "error", "{status}");
     let steps = status["usage"]["steps"].as_u64().unwrap();
