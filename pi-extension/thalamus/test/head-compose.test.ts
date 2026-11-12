@@ -53,6 +53,7 @@ function connector({ opened = {}, toolReply, eventsDelayMs = 0 }: {
       // The module always answers here.
       available: async () => {},
       inOutage: () => false,
+      outageRecovery: () => ({ count: 0, elapsedMs: 0 }),
       outageMs: () => 0,
       marker: async () => ({}),
       reopen: async () => ({ lineage: "line", first_ordinal: 0, seq: 0 }),

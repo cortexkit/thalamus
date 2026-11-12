@@ -302,6 +302,9 @@ export type HeadConnection = {
   // Whether an outage is in progress: a request has failed and none has been answered
   // since.
   inOutage(): boolean;
+  // Counts ended outages and measures time since the last one ended on this
+  // connection's clock, so a step can restart its answer window after recovery.
+  outageRecovery(): { count: number; elapsedMs: number };
   // How long this connection has spent in outages, the current one included: a tool
   // call's own reply limit doesn't count that time (head/tools.ts).
   outageMs(): number;
@@ -339,6 +342,8 @@ export function createHeadConnector({
   // The outage in progress: when its first failure was seen.
   let outage: { since: number } | null = null;
   let pastOutages = 0;
+  let recoveries = 0;
+  let recoveredAt = 0;
   const waiting: { resolve: () => void; reject: (error: unknown) => void }[] = [];
   // Cancels sent during an outage, to send once the module answers again.
   const cancels: { path: string; request: Prepared }[] = [];
@@ -362,6 +367,8 @@ export function createHeadConnector({
     if (!outage) return;
     pastOutages += now() - outage.since;
     outage = null;
+    recoveries += 1;
+    recoveredAt = now();
     for (const waiter of waiting.splice(0)) waiter.resolve();
     for (const queued of cancels.splice(0)) {
       void send(queued.path, queued.request, deadlineMs, "queue").catch(() => {});
@@ -596,6 +603,7 @@ export function createHeadConnector({
     },
     outageMs: () => pastOutages + (outage ? now() - outage.since : 0),
     inOutage: () => outage !== null,
+    outageRecovery: () => ({ count: recoveries, elapsedMs: now() - recoveredAt }),
     close() {
       closed = true;
       for (const waiter of waiting.splice(0)) waiter.reject(failure("closed"));
