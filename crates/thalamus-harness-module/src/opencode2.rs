@@ -52,6 +52,7 @@ pub mod endpoint;
 pub(crate) use endpoint::plugin_protocol;
 pub(crate) mod held;
 pub(crate) mod stored_media;
+mod unresolved;
 
 /// The harness name OpenCode 2 sessions carry on the wire and in the store.
 pub const HARNESS: &str = "opencode2";
@@ -569,6 +570,8 @@ async fn watch(host: std::sync::Weak<Opencode2Host>) {
     // The server the liveness record is about, and when it is probed next.
     let mut probed: Option<Arc<Client>> = None;
     let mut next_probe = tokio::time::Instant::now();
+    // When the inputs whose outcome the holder couldn't confirm are read again.
+    let mut next_settle = tokio::time::Instant::now();
     loop {
         let Some(every) = host.upgrade().map(|host| host.watch().every) else {
             return;
@@ -612,6 +615,10 @@ async fn watch(host: std::sync::Weak<Opencode2Host>) {
             Seen::Running(client) => client,
         };
         retry = Retry::default();
+        if now >= next_settle && host.has_unresolved() {
+            next_settle = now + unresolved::SETTLE_EVERY;
+            host.settle_unresolved_soon();
+        }
         if !probed
             .as_ref()
             .is_some_and(|probed| Arc::ptr_eq(probed, &client))
@@ -808,6 +815,9 @@ pub struct Opencode2Host {
     /// Fork answers on this server's sessions: each head's newest served request and each
     /// question a fork is asking now (`runner::fork`).
     forks: Arc<crate::runner::fork::Forks>,
+    /// Inputs whose outcome the server's holder couldn't confirm, to read from the server
+    /// and resolve, so the holder lets that session's inputs through again.
+    unresolved: unresolved::Unresolveds,
 }
 
 /// The most failed turns [`Opencode2Host::failed_turns`] keeps per session. Only the turn
@@ -1204,6 +1214,7 @@ impl Opencode2Host {
             runner: OnceLock::new(),
             failed_turns: Mutex::new(HashMap::new()),
             forks: Arc::default(),
+            unresolved: Default::default(),
         }
     }
 
@@ -2084,7 +2095,11 @@ impl Opencode2Host {
     fn attached(&self, server: &mut Option<Server>, held: held::Held) -> Arc<Client> {
         let client = held.client.clone();
         publish_endpoint(&self.server_key(), Some(Reach::Held(held.endpoint.clone())));
+        // Inputs earlier instances sent whose outcome the holder couldn't confirm: until
+        // each is resolved, the holder refuses its session's next inputs.
+        let handed = held.attachment().handed_ops.clone();
         *server = Some(Server { held });
+        self.note_handed(&handed);
         // The sign-ins of the server's last launch, which its holder kept; a launch that
         // follows sets its own. Health reads them without waiting on the server's lock.
         *self
@@ -2751,7 +2766,10 @@ impl Host for Opencode2Host {
             .compact(&session.0, id)
             .await
             .map(drop)
-            .map_err(|error| format!("{error:?}"))
+            .map_err(|error| {
+                self.input_failed(&session.0, id, &error);
+                format!("{error:?}")
+            })
     }
 
     async fn transcript(&self, key: &str, session: &SessionId) -> Result<Vec<Value>, ReadError> {
@@ -3207,6 +3225,11 @@ impl Host for Opencode2Host {
             Ok(_) => Ok(receipt),
             // Its holder proved the prompt never reached the server: it can never land.
             Err(thalamus_harness_opencode::http::ClientError::NotSent(not_sent)) => {
+                self.input_failed(
+                    &session.0,
+                    &message,
+                    &thalamus_harness_opencode::http::ClientError::NotSent(not_sent.clone()),
+                );
                 tracing::warn!(target: "opencode2", delivery = %id.0, blocking = ?not_sent.blocking,
                     "a delivery's post never reached the server; it is recorded as not sent");
                 self.ledger
@@ -3224,6 +3247,7 @@ impl Host for Opencode2Host {
                     .map_err(|_| DeliverError::TransportUnavailable)
             }
             Err(error) => {
+                self.input_failed(&session.0, &message, &error);
                 tracing::warn!(target: "opencode2", %error, delivery = %id.0, "a delivery's post had no answer; its message settles it");
                 self.ledger
                     .lock()

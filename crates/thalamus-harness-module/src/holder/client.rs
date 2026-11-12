@@ -698,6 +698,25 @@ impl AttachmentWriter {
         };
         Ok(protocol::send(&mut self.writer, &message).await?)
     }
+
+    /// Settle `unknown` op `op_id` with what the host shows it did, at this attachment's
+    /// generation; answers the request's id, which the op's record comes back under.
+    pub async fn resolve(
+        &mut self,
+        op_id: &str,
+        outcome: serde_json::Value,
+    ) -> Result<u64, ClientError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let message = ToHolder::Resolve {
+            id,
+            generation: self.generation,
+            op_id: op_id.into(),
+            outcome,
+        };
+        protocol::send(&mut self.writer, &message).await?;
+        Ok(id)
+    }
 }
 
 impl Attachment {

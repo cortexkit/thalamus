@@ -166,13 +166,44 @@ fn subject_of(method: &str, path: &str, body: Option<&Value>) -> Option<String> 
 
 /// The op id of a mutation, and whether it is sent only this once. A durable operation
 /// sent under its stored key may be sent again by this instance or a later one, so its
-/// record must outlive it; every other mutation takes a fresh random id and is never sent
-/// again.
-fn op_id() -> (String, bool) {
+/// record must outlive it. An input naming its message is sent under that message's op id
+/// ([`input_op_id`]), and every other mutation under a fresh random id; neither is ever
+/// sent again.
+fn op_id(subject: Option<&str>) -> (String, bool) {
     if let Ok(key) = KEYED_OPERATION.try_with(Clone::clone) {
         return (key, false);
     }
-    (random_op_id(), true)
+    match subject {
+        Some(subject) => (input_op_id(subject), true),
+        None => (random_op_id(), true),
+    }
+}
+
+/// The op id an input naming message `subject` is sent under. The module chooses a fresh
+/// message id for every input and never posts one twice, so the id is never sent again;
+/// and a module whose post came back with no answer knows, from the message alone, which
+/// op to read the server for and resolve.
+pub fn input_op_id(subject: &str) -> String {
+    format!("input-{subject}")
+}
+
+/// The session an input's op-conflict key names ([`conflict_of`]), as the server knows it.
+pub fn input_session(conflict: &str) -> Option<String> {
+    let encoded = conflict.strip_prefix("session:")?.strip_suffix(":input")?;
+    let bytes = encoded.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(at + 1..at + 3)?).ok()?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            at += 3;
+        } else {
+            decoded.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
 }
 
 fn random_op_id() -> String {
@@ -244,7 +275,7 @@ impl Http {
                 request = request.header(holder_headers::GENERATION, generation);
             }
             if method != "GET" && method != "HEAD" {
-                let (op, once) = op_id();
+                let (op, once) = op_id(subject.as_deref());
                 request = request.header(holder_headers::OP, op);
                 if once {
                     request = request.header(holder_headers::ONCE, "1");
@@ -776,6 +807,18 @@ mod keyed_interrupt_tests {
                 (None, None, None),
                 (Some("1"), None, None),
             ]
+        );
+        assert_eq!(
+            header(&heads[0], holder_headers::OP),
+            Some("input-msg_chosen")
+        );
+        assert_eq!(
+            header(&heads[1], holder_headers::OP),
+            Some("input-msg_compaction")
+        );
+        assert_eq!(
+            input_session(&conflict_of("POST", "/api/session/ses%2F1/prompt").unwrap()).as_deref(),
+            Some("ses/1")
         );
     }
 }
