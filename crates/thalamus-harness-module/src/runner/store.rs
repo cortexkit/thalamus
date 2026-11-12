@@ -1145,6 +1145,11 @@ impl Store {
         scenario_copies::enable(&store)?;
         payer_queue::enable(&store)?;
         signed_floor::enable(&store)?;
+        // A late chain may have created a table the earlier fence pass skipped.
+        // Retired sessions must be fenced there before any writer is exposed.
+        if fenced {
+            store.with_conn_fenced(|tx| Tx::detached(tx, "").install_retention_fences())?;
+        }
         let native_sessions = Arc::new(Mutex::new(native_sessions::Index::load(&store)?));
         let opened = Self {
             db: store,

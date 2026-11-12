@@ -183,6 +183,39 @@ async fn retiring_a_session_erases_refusals_report_acks_and_deferred_interrupts(
     }
 }
 
+#[tokio::test]
+async fn opening_a_retired_store_fences_tables_created_by_late_migration_chains() {
+    let f = fixture();
+    f.call(&owner(), "session.send", send("hello", "late-table"))
+        .await
+        .unwrap();
+    f.host.answer(&f.host.only(), "done");
+    let reference = owner().session_ref().unwrap();
+    f.observe(&reference).await;
+    let mut session = f.runner.session(&reference).unwrap().unwrap();
+    f.runner
+        .retire(&reference, &mut session, f.runner.now())
+        .unwrap();
+    f.store.with_conn_fenced(|tx| {
+        // A previous build had already retired a session and installed its fences,
+        // but had no migration chain for this table.
+        tx.execute_batch("DROP TABLE harness_runner_run_request_facts; DELETE FROM cortexkit_schema_version WHERE namespace='runner_run_request_facts';")?;
+        let existing: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name LIKE 'retention_%')", [], |row| row.get(0))?;
+        assert!(existing);
+        let retired: bool = tx.query_row("SELECT retired FROM runner_retention WHERE session=?1", [&reference], |row| row.get(0))?;
+        assert!(retired);
+        Ok(())
+    }).unwrap();
+    let _opened = store::Store::open(f.store.clone()).unwrap();
+    let conn = rusqlite::Connection::open(f._dir.path().join("store.db")).unwrap();
+    let error = conn.execute("INSERT INTO harness_runner_run_request_facts(session_ref,run_id,first_request_seen,final_step,stored_at) VALUES (?1,'run',1,1,1)", [&reference])
+        .expect_err("a late-created table accepted a write for a retired session");
+    assert!(
+        error.to_string().contains("retired session writer"),
+        "{error}"
+    );
+}
+
 /// The stand-in billing reader has already consumed every published done record.
 struct ReadEverything;
 
