@@ -4,6 +4,7 @@ import { load } from "../vendor/compaction-view/index.mjs";
 import { readPiPackage, SUPPORTED_VERSIONS } from "./bootstrap.ts";
 import { blockId, renderWithPlan } from "./plan.ts";
 import type { Row, ToMessages } from "./plan.ts";
+import { OUTAGE_MS } from "./connect.ts";
 import type { HeadConnection } from "./connect.ts";
 import type { AgentMessage, ContentBlock, EntryOf, SessionEntry, SessionManager, TextBlock, ToolResultMessage } from "../host.ts";
 import type { HostPlan, PlanItem, Ride, TurnNote } from "../wire.ts";
@@ -43,8 +44,8 @@ export type EntryReader = Pick<SessionManager, "getLeafId" | "getEntry">;
 // journal, may then wait on its compaction provider's Setup answer (10 s) and on a ride's
 // answer (15 s), each bounded by the module, and maps the session's transcript. A module test keeps this
 // above the module's own bounds. While the module is away its outage's own deadline
-// replaces this one (head/connect.ts `OUTAGE_MS`). After each outage ends the module
-// gets a full window to answer again, including compaction setup after a restart.
+// replaces this one (head/connect.ts `OUTAGE_MS`). Each time the module recovers from an
+// outage, it gets a new answer window for compaction setup, up to the total wait bound in `bounded`.
 export const STEP_DEADLINE_MS = 30_000;
 
 // Pi's own conversion of a journal entry to the messages it sends, from the executing
@@ -384,21 +385,22 @@ export type StepEvent = { messages?: AgentMessage[] } | undefined;
 
 export function createStep({ connection, helpers, clean = libraryClean, now = Date.now,
   deadlineMs = STEP_DEADLINE_MS, onTurnNotes = () => {} }: StepOptions) {
-  // The window measures the module's opportunity to answer while reachable. Each
-  // ended outage restarts it; while the module is away its outage's deadline applies.
-  async function bounded<T>(promise: Promise<T>, limit: { at: number; recovery: number }): Promise<T> {
+  // Each ended outage restarts the module's answer window, while an ongoing outage keeps
+  // its own deadline. The total wait is capped at one outage budget plus one answer window
+  // so answers to other requests cannot keep a stuck step waiting indefinitely.
+  async function bounded<T>(promise: Promise<T>, limit: { at: number; until: number; recovery: number }): Promise<T> {
     for (;;) {
       try {
         return await within(promise, limit.at, now);
       } catch (error) {
-        if ((error as { code?: unknown } | null | undefined)?.code !== "deadline") throw error;
-        if (connection.inOutage()) await connection.available();
+        if ((error as { code?: unknown } | null | undefined)?.code !== "deadline" || now() >= limit.until) throw error;
+        if (connection.inOutage()) await within(connection.available(), limit.until, now);
         const recovery = connection.outageRecovery();
         if (recovery.count === limit.recovery) throw error;
         limit.recovery = recovery.count;
         // Recovery may have preceded this timer. Keep the window anchored to its end,
         // not to when the old window's timer noticed it, even across different clocks.
-        limit.at = now() + deadlineMs - recovery.elapsedMs;
+        limit.at = Math.min(limit.until, now() + deadlineMs - recovery.elapsedMs);
       }
     }
   }
@@ -409,8 +411,8 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       // Checked before anything else waits: while the module is away the request waits
       // for it here, and fails `thalamus_unavailable` at the outage's deadline.
       await connection.available();
-      const limit = { at: now() + deadlineMs, recovery: connection.outageRecovery().count };
       const asked = now();
+      const limit = { at: asked + deadlineMs, until: asked + OUTAGE_MS + deadlineMs, recovery: connection.outageRecovery().count };
       const request: { at_ms: number; model?: string } = { at_ms: now() };
       if (typeof model === "string" && model) request.model = model;
       const answer = await bounded(connection.step(request, Math.max(1, limit.at - now())), limit);

@@ -148,3 +148,23 @@ test("a module that never returns still ends the step at the outage's own budget
   await assert.rejects(module.rendered, { code: "thalamus_unavailable" });
   assert.deepEqual(module.refusals.map((refusal) => refusal.reason), ["thalamus_unavailable"]);
 });
+
+test("recoveries every 20 seconds cannot extend a step past one outage budget plus one answer window", async (t) => {
+  const module = pendingStep(t);
+  await module.tick(0);
+  for (let endedAt = 20_000; endedAt <= 320_000; endedAt += 20_000) {
+    await module.tick(15_000);
+    module.away();
+    await module.tick(5_000);
+    module.back();
+    await module.tick(0);
+    assert.equal(module.settled(), false, `the step ended at recovery ${endedAt}`);
+  }
+  await module.tick(9_999);
+  assert.equal(module.settled(), false, "the recovery at second 300 still gets its full window");
+  await module.tick(1);
+  assert.equal(Date.now(), OUTAGE_MS + 30_000);
+  assert.equal(module.settled(), true, "the step outlived the outage budget plus one answer window");
+  await assert.rejects(module.rendered, { code: "deadline" });
+  assert.deepEqual(module.refusals.map((refusal) => refusal.reason), ["deadline"]);
+});
