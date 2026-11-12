@@ -1,6 +1,7 @@
 //! Named crash points for the published `llm-runner/v1` conformance kit.
 //!
-//! Compiled only with the test-only `runner-crash-hooks` feature. A normal build has
+//! Compiled only with the test-only `runner-crash-hooks` feature, which builds only with
+//! debug assertions (a release build with it fails to compile). A normal build has
 //! neither this module nor any read of its environment variable, so setting the
 //! variable on a shipped binary does nothing.
 //!

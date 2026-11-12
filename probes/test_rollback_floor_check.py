@@ -229,9 +229,50 @@ class RollbackFloorCheck(unittest.TestCase):
         store = self.store(self.PRODUCTION)
         staged = self.binary("staged", {"mid": 5, "deferred_commands": 2, "descent_edges": 1})
         rollback = self.binary("rollback", None)
-        code, out = self.run_probe("--staged", staged, "--store", store, "--rollback", rollback)
+        code, out = self.run_probe(
+            "--staged", staged, "--store", store, "--rollback", rollback,
+            "--rollback-predates-chains",
+        )
         self.assertEqual(code, 1, out)
         self.assertIn("rollback cannot report its chains", out)
+        self.assertIn("REFUSAL mid 5 rollback_unknown", out.splitlines())
+
+    def test_a_rollback_that_cannot_be_measured_is_not_an_old_build(self) -> None:
+        store = self.store(self.PRODUCTION)
+        staged = self.binary("staged", self.PRODUCTION)
+        missing = str(self.root / "no-such-rollback")
+        old = self.binary("rollback", None)
+        for rollback in (missing, old):
+            code, out = self.run_probe("--staged", staged, "--store", store, "--rollback", rollback)
+            self.assertEqual(code, 2, out)
+            self.assertIn("COULD NOT MEASURE", out)
+            self.assertNotIn("SAFE", out)
+
+    def test_the_predates_flag_restores_the_store_fallback_and_says_so(self) -> None:
+        store = self.store(self.PRODUCTION)
+        staged = self.binary("staged", self.PRODUCTION)
+        rollback = self.binary("rollback", None)
+        code, out = self.run_probe(
+            "--staged", staged, "--store", store, "--rollback", rollback,
+            "--rollback-predates-chains",
+        )
+        self.assertEqual(code, 0, out)
+        self.assertIn("--rollback-predates-chains was given", out)
+        self.assertIn("SAFE", out)
+
+    def test_each_refusal_prints_one_machine_matchable_line(self) -> None:
+        store = self.store({"mid": 4, "harness_runner": 3, "d5_gateway": 2})
+        staged = self.binary("staged", {"mid": 5, "harness_runner": 2, "d5_gateway": 2})
+        rollback = self.binary("rollback", {"mid": 4, "harness_runner": 3, "d5_gateway": 2})
+        code, out = self.run_probe("--staged", staged, "--store", store, "--rollback", rollback)
+        self.assertEqual(code, 1, out)
+        refusals = [line for line in out.splitlines() if line.startswith("REFUSAL ")]
+        self.assertEqual(refusals, [
+            "REFUSAL harness_runner 3 staged_below_store",
+            "REFUSAL mid 5 rollback_below_staged",
+        ])
+        # The machine lines follow every human line.
+        self.assertEqual(out.splitlines()[-2:], refusals)
 
     def test_runner_compaction_namespace_is_a_new_chain_rollback_ignores(self) -> None:
         store = self.store({"runner_tags": 1})
