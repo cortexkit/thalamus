@@ -305,28 +305,56 @@ pub async fn next_instance_adopts(root: &Path, bound: std::time::Duration) -> Re
 }
 
 /// [`next_instance_adopts`] with the next instance launched from `placed` and this instance
-/// running `running`.
+/// running `running`. What becomes of each held host is logged, one line per host
+/// ([`restart_plan`]), whichever way the answer goes.
 pub async fn next_instance_adopts_with(
     root: &Path,
     placed: &Path,
     running: &Path,
     bound: std::time::Duration,
 ) -> Result<(), String> {
+    let (answer, decision) = next_instance_answer(root, placed, running, bound).await;
+    let plan = {
+        let (root, answer, decision) = (root.to_owned(), answer.clone(), decision.clone());
+        tokio::task::spawn_blocking(move || restart_plan(&root, &answer, decision.as_ref()))
+            .await
+            .unwrap_or_default()
+    };
+    for host in plan {
+        tracing::info!(target: "lifecycle", host = %host.host, fate = host.fate, why = %host.why,
+            "a held host at this restart");
+    }
+    answer
+}
+
+/// [`next_instance_adopts_with`]'s answer, and the next build's decision when another
+/// build gave one.
+async fn next_instance_answer(
+    root: &Path,
+    placed: &Path,
+    running: &Path,
+    bound: std::time::Duration,
+) -> (Result<(), String>, Option<serde_json::Value>) {
     let same = {
         let (placed, running) = (placed.to_owned(), running.to_owned());
-        tokio::task::spawn_blocking(move || same_image(&placed, &running))
+        match tokio::task::spawn_blocking(move || same_image(&placed, &running))
             .await
-            .map_err(|error| error.to_string())??
+            .map_err(|error| error.to_string())
+        {
+            Ok(Ok(same)) => same,
+            Ok(Err(error)) | Err(error) => return (Err(error), None),
+        }
     };
     if same {
         let root = root.to_owned();
-        let refused = tokio::task::spawn_blocking(move || not_adoptable(&root))
-            .await
-            .map_err(|error| error.to_string())?;
+        let refused = match tokio::task::spawn_blocking(move || not_adoptable(&root)).await {
+            Ok(refused) => refused,
+            Err(error) => return (Err(error.to_string()), None),
+        };
         return if refused.is_empty() {
-            Ok(())
+            (Ok(()), None)
         } else {
-            Err(refused.join("; "))
+            (Err(refused.join("; ")), None)
         };
     }
     let mut command = tokio::process::Command::new(placed);
@@ -340,17 +368,38 @@ pub async fn next_instance_adopts_with(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let child = command
-        .spawn()
-        .map_err(|error| format!("the next build {} can't be run: {error}", placed.display()))?;
-    let output = tokio::time::timeout(bound, child.wait_with_output())
-        .await
-        .map_err(|_| format!("the next build gave no placement within {bound:?}"))?
-        .map_err(|error| format!("the next build's placement can't be read: {error}"))?;
-    let answer: Option<String> = serde_json::from_slice::<serde_json::Value>(&output.stdout)
-        .ok()
+    let child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return (
+                Err(format!(
+                    "the next build {} can't be run: {error}",
+                    placed.display()
+                )),
+                None,
+            )
+        }
+    };
+    let output = match tokio::time::timeout(bound, child.wait_with_output()).await {
+        Err(_) => {
+            return (
+                Err(format!("the next build gave no placement within {bound:?}")),
+                None,
+            )
+        }
+        Ok(Err(error)) => {
+            return (
+                Err(format!("the next build's placement can't be read: {error}")),
+                None,
+            )
+        }
+        Ok(Ok(output)) => output,
+    };
+    let decision = serde_json::from_slice::<serde_json::Value>(&output.stdout).ok();
+    let placement = decision
+        .as_ref()
         .and_then(|decision| decision["placement"].as_str().map(str::to_owned));
-    match (output.status.success(), answer.as_deref()) {
+    let answer = match (output.status.success(), placement.as_deref()) {
         (true, Some("restart")) => Ok(()),
         (_, Some(placement)) => Err(format!(
             "the next build answers {placement}: {}",
@@ -361,7 +410,104 @@ pub async fn next_instance_adopts_with(
             output.status,
             String::from_utf8_lossy(&output.stderr).trim()
         )),
-    }
+    };
+    (answer, decision)
+}
+
+/// What becomes of one held host at a restart ([`restart_plan`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostAtRestart {
+    pub host: String,
+    /// `kept`: the next instance adopts it as it runs. `replaced`: the next instance stops
+    /// it alone and launches it fresh. `stopped`: this stop ends it, with every other host.
+    pub fate: &'static str,
+    pub why: String,
+}
+
+/// Each held host in `root` (every record not proven Gone) and what the restart answered
+/// `answer` does with it. `decision` is the next build's `stage-compatibility` answer when
+/// another build gave one; without it (the next instance is this build) each host is
+/// judged as this build's own start would judge it. A restart that stops the hosts stops
+/// every one, each named with its own reason when it has one and the restart's otherwise.
+pub fn restart_plan(
+    root: &Path,
+    answer: &Result<(), String>,
+    decision: Option<&serde_json::Value>,
+) -> Vec<HostAtRestart> {
+    let Ok(entries) = std::fs::read_dir(super::holders_dir(root)) else {
+        return Vec::new();
+    };
+    let mut held: Vec<super::record::HolderRecord> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().is_some_and(|ext| ext == "json")
+                && path
+                    .file_name()
+                    .is_some_and(|name| !name.to_string_lossy().starts_with('.'))
+        })
+        .filter_map(|path| super::record::read_record(&path).ok().flatten())
+        .filter(|record| super::record::absence(record) != super::record::Absence::Gone)
+        .collect();
+    held.sort_by(|a, b| a.host_id.cmp(&b.host_id));
+    let compat = decision.is_none().then(|| {
+        let mut compat = super::compat::Compat::this_build();
+        compat.digests = expectations(root);
+        compat
+    });
+    // The next build's reasons that name `host`, from its decision's list `member`.
+    let named = |host: &str, member: &str| -> Option<String> {
+        decision?[member]
+            .as_array()?
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .find(|reason| reason.starts_with(&format!("{host}:")))
+            .map(str::to_owned)
+    };
+    held.into_iter()
+        .map(|record| {
+            let host = record.host_id.clone();
+            let (verdict, own) = match &compat {
+                Some(compat) => {
+                    let problems = compat.problems(&record);
+                    match compat.verdict(&record) {
+                        _ if !problems.is_empty() => ("stopped", Some(problems.join("; "))),
+                        super::compat::Verdict::Replace(why) => ("replaced", Some(why)),
+                        super::compat::Verdict::Leave(why) => (
+                            "kept",
+                            Some(format!("left unadopted until it can be measured: {why}")),
+                        ),
+                        super::compat::Verdict::AdoptFlagged(why) => ("kept", Some(why)),
+                        _ => ("kept", None),
+                    }
+                }
+                None => {
+                    let stopping = ["protocols", "digests", "unmeasured"]
+                        .iter()
+                        .find_map(|member| named(&host, member));
+                    match (stopping, named(&host, "replaced"), named(&host, "flagged")) {
+                        (Some(why), _, _) => ("stopped", Some(why)),
+                        (None, Some(why), _) => ("replaced", Some(why)),
+                        (None, None, flagged) => ("kept", flagged),
+                    }
+                }
+            };
+            match answer {
+                Err(why) => HostAtRestart {
+                    host,
+                    fate: "stopped",
+                    why: own
+                        .filter(|_| verdict == "stopped")
+                        .unwrap_or_else(|| format!("the restart stops every host: {why}")),
+                },
+                Ok(()) => HostAtRestart {
+                    host,
+                    fate: verdict,
+                    why: own.unwrap_or_else(|| "adopted as it runs".into()),
+                },
+            }
+        })
+        .collect()
 }
 
 /// Whether the files at `placed` and `running` are the same image: the same file, or the
