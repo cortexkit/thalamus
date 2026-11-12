@@ -136,6 +136,22 @@ class Staging(unittest.TestCase):
         self.assertEqual(refused.returncode, 1)
         self.assertIn("test-only instance grant witness", refused.stderr)
 
+    def test_staging_refuses_an_executable_a_test_feature_left_strings_in(self):
+        image = self.root / "image"
+        command = f"stage_refuse_test_hooks {shlex.quote(str(image))}"
+        for marker, name in [
+            (b"THALAMUS_TEST_HOLDER_OVERRIDE", "holder test override"),
+            (b"THALAMUS_RUNNER_CRASH_DIR", "runner crash points"),
+            (b"THALAMUS_RESTART_HANDOFF_DIR", "runner handoff barrier folder"),
+            (b"runner-model-inputs.jsonl", "runner model-input capture"),
+        ]:
+            image.write_bytes(b"production image")
+            self.assertEqual(self.shell(command).returncode, 0)
+            image.write_bytes(b"production image " + marker + b" more")
+            refused = self.shell(command)
+            self.assertEqual(refused.returncode, 1, marker)
+            self.assertIn("test-only " + name, refused.stderr)
+
 
 class ArchivedTree(unittest.TestCase):
     def test_archive_recreates_the_pin_including_tracked_ignored_lockfiles(self):

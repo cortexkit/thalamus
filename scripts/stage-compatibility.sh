@@ -8,13 +8,25 @@ stage_boundary() {
     | python3 -c 'import json,sys; print(json.load(sys.stdin)["metadata"]["restart-survival"]["slice-2-first-rev"])'
 }
 
+# Refuse a staged executable that holds test-only code, by strings only that code holds.
+# The first three exist only in a build with debug assertions, which the shipping (release)
+# image never is, so they can't be present there; they stay as a guard against a debug
+# build staged by mistake. The rest are what a release build leaves behind when it was
+# built with a test feature: `test-support` reads THALAMUS_TEST_HOLDER_OVERRIDE (test
+# settings for the processes that keep hosts across a restart), and the
+# `runner-crash-hooks` feature (a compile error without debug assertions, so this is a
+# second guard) reads its crash and handoff folders and writes its model-input capture.
 stage_refuse_test_hooks() {
   python3 - "$1" <<'PY'
 import pathlib, sys
 image = pathlib.Path(sys.argv[1]).read_bytes()
 for marker, name in [(b"restart-survival-handoff-barrier/v1", "send handoff barrier"),
                      (b"restart-survival-host-audit/v1", "holder host-call recorder"),
-                     (b"restart-survival-grant-witness/v1", "instance grant witness")]:
+                     (b"restart-survival-grant-witness/v1", "instance grant witness"),
+                     (b"THALAMUS_TEST_HOLDER_OVERRIDE", "holder test override"),
+                     (b"THALAMUS_RUNNER_CRASH_DIR", "runner crash points"),
+                     (b"THALAMUS_RESTART_HANDOFF_DIR", "runner handoff barrier folder"),
+                     (b"runner-model-inputs.jsonl", "runner model-input capture")]:
     if marker in image:
         raise SystemExit("refusing: the staged executable contains the test-only " + name)
 PY

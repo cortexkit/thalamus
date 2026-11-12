@@ -1,5 +1,16 @@
 #![forbid(unsafe_code)]
 
+// The named crash points (`runner::crash_hook`) stop the module with SIGSTOP or park it
+// forever when a test rig arms them through an environment variable, and the same feature
+// captures every model input. A build that ships must never contain them, so the feature
+// compiles only into a build with debug assertions, which no shipping build has.
+#[cfg(all(feature = "runner-crash-hooks", not(debug_assertions)))]
+compile_error!(
+    "the `runner-crash-hooks` feature is for test builds only: it compiles named crash points \
+     that a set environment variable arms, so it can't be built without debug assertions \
+     (a release build)"
+);
+
 /// Use the same compiled provenance as --version, not the currently installed
 /// file, which an atomic deploy can replace while this module is still running.
 pub fn supervisor_build_identity() -> String {
