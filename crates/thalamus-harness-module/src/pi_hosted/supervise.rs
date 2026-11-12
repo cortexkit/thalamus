@@ -807,22 +807,37 @@ enum RunEnd {
     StdinBroken(String),
 }
 
+/// The Pi a run is watched on, and how often it is asked for its state once its attach
+/// was refused ([`watch_run`]).
+struct Nudge<'a> {
+    rpc: &'a Arc<PiRpc>,
+    every: Duration,
+}
+
 /// Waits for the first of the holder's report of Pi's end, the attachment's loss, a stop,
 /// and, for a Pi this instance launched (`attach_within`), an attach that doesn't come in
 /// time. A refused attach is logged and never ends the run: a held head is never stopped
-/// for one.
+/// for one. Its extension asks Pi to shut down, and Pi in RPC mode acts on that request
+/// only when it finishes a command or a run settles, so an idle Pi would stay. From the
+/// refusal on, the Pi is therefore asked for its state every `nudge.every`: a command
+/// that changes nothing, after which Pi exits if its extension asked it to.
 async fn watch_run(
     attached: &Attached,
     stop: &mut watch::Receiver<Halt>,
     attach: &mut watch::Receiver<AttachState>,
     broken: &mut watch::Receiver<Option<String>>,
     attach_within: Option<Duration>,
+    nudge: Nudge<'_>,
     name: &str,
 ) -> RunEnd {
     let deadline = attach_within.map(|within| tokio::time::Instant::now() + within);
     let mut attached_once = false;
     let mut watching = true;
     let mut writing = true;
+    let mut refused = false;
+    // At most one question is out at a time: a Pi that doesn't answer isn't asked again
+    // until the last question's own deadline has passed.
+    let mut asking: Option<tokio::task::JoinHandle<()>> = None;
     loop {
         if let Some(why) = broken.borrow_and_update().clone() {
             return RunEnd::StdinBroken(why);
@@ -854,6 +869,16 @@ async fn watch_run(
                     attach_within.unwrap_or_default().as_secs()
                 ));
             }
+            _ = tokio::time::sleep(nudge.every), if refused => {
+                if asking.as_ref().is_none_or(|asked| asked.is_finished()) {
+                    let rpc = nudge.rpc.clone();
+                    // The answer is of no use, and a Pi that exits on this command gives
+                    // none: the holder's report of its end is what ends the run.
+                    asking = Some(tokio::spawn(async move {
+                        let _ = rpc.get_state().await;
+                    }));
+                }
+            }
             changed = attach.changed(), if watching => {
                 if changed.is_err() {
                     watching = false;
@@ -861,10 +886,15 @@ async fn watch_run(
                 }
                 match attach.borrow_and_update().clone() {
                     AttachState::Waiting => {}
-                    AttachState::Attached => attached_once = true,
-                    // Nothing is stopped here: the Pi's extension shuts the Pi down on
-                    // a refused attach, and the exit that follows starts the head again.
+                    AttachState::Attached => {
+                        attached_once = true;
+                        refused = false;
+                    }
+                    // Nothing is stopped here: the Pi's extension asks the Pi to shut
+                    // down on a refused attach, the questions above let Pi act on that,
+                    // and the exit that follows starts the head again.
                     AttachState::Refused(reason) => {
+                        refused = true;
                         tracing::warn!(target: "pi_hosted", head = %name, %reason,
                             "the module refused the held Pi head's attach; its extension shuts the Pi down");
                     }
@@ -1684,6 +1714,10 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
             &mut attach,
             &mut broken,
             launched.then_some(settings.attach_within),
+            Nudge {
+                rpc: &rpc,
+                every: settings.poll,
+            },
             &name,
         )
         .await;

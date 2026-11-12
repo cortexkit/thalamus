@@ -1090,6 +1090,44 @@ async fn real_hosted_pi_head_refused_at_attach_runs_no_agent_and_is_started_agai
     hosted.shutdown().await;
 }
 
+/// A refused Pi that is sent nothing still goes. Pi in RPC mode acts on its extension's
+/// shutdown request only when a command finishes or a run settles, and nobody sends a
+/// refused Pi a turn, so the module asks it for its state until it has gone. The attach
+/// deadline, which would stop it too, is set far beyond this test's wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_refused_at_attach_and_sent_nothing_is_started_again() {
+    let rig = rig().await;
+    let calls = open_tests::captures(rig.mock.1).len();
+    open_tests::refuse_plans(&rig.f);
+    let host = open_tests::host(&rig.f);
+    let mut settings = rig.settings(host.clone());
+    settings.attach_within = Duration::from_secs(600);
+    crate::holder::image().expect("the holder image");
+    let hosted = start_with(settings);
+    until("the head's Pi to start", 30, &rig.stderr, || {
+        running_pid(&rig.data).is_some()
+    })
+    .await;
+    let first = running_pid(&rig.data);
+    until("the Pi's attach to be refused", 30, &rig.stderr, || {
+        host.attach_states()
+            .iter()
+            .any(|state| matches!(state, crate::pi_head::AttachState::Refused(_)))
+    })
+    .await;
+    until("the head to be started again", 60, &rig.stderr, || {
+        running_pid(&rig.data).is_some_and(|pid| Some(pid) != first)
+    })
+    .await;
+    assert_eq!(
+        open_tests::captures(rig.mock.1).len(),
+        calls,
+        "a managed head whose attach was refused called the model"
+    );
+    hosted.shutdown().await;
+}
+
 /// A Pi whose module goes away while it starts attaches once a module instance is back,
 /// and its first turn is offered the plan's tools and system text. Pi reads nothing from
 /// its RPC pipe until the extension's session_start handlers have returned, and the new
