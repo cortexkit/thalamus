@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { createHeadConnector, discoveryPath, HOLDER_ENDPOINT_ENV, HOLDER_TOKEN_FD_ENV, readDiscovery, takeHolderLink } from "../head/connect.ts";
+import { createHeadConnector, discoveryPath, HOLDER_ENDPOINT_ENV, HOLDER_TOKEN_FD_ENV, OUTAGE_MS, readDiscovery, takeHolderLink } from "../head/connect.ts";
 import type { Credentials } from "../head/connect.ts";
 import type { OpenBody } from "../wire.ts";
 import { fake } from "./fakes.ts";
@@ -229,6 +229,69 @@ async function holder(t: TestContext, answer: (path: string, body: Observed, att
 const answered = (body: Observed, extra: object = {}) => ({ protocol_version: 4, request_id: body.request_id, ...extra });
 const opened = (body: Observed) => state(body);
 const fast = { retryMs: 5, sleep: (ms: number) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 20))) };
+
+test("outage recovery counts ended outages, not ordinary answers or module refusals", async (t) => {
+  let clock = 0;
+  let reachableAt = 0;
+  let attached = false;
+  let refuse = false;
+  const fetchImpl: typeof fetch = async (url, init) => {
+    const body = JSON.parse(String(init?.body));
+    if (clock < reachableAt) return Response.json({ error: "recovering" }, { status: 503 });
+    if (String(url).endsWith("/pi/open")) {
+      attached = true;
+      return Response.json(opened(body));
+    }
+    if (!attached) return Response.json({}, { status: 401 });
+    return Response.json(answered(body, refuse ? { accepted: false, reason: "plan_refused" } : {}));
+  };
+  const connector = createHeadConnector({ link: { origin: "http://127.0.0.1:1", token: HOLDER_TOKEN },
+    fetchImpl, now: () => clock,
+    sleep: async (ms) => { clock += Math.min(ms, reachableAt - clock); },
+  });
+  t.after(() => connector.close());
+  await connector.open(payload());
+  assert.equal(connector.outageRecovery().count, 0);
+  clock = 5_000;
+  reachableAt = 25_000;
+  attached = false;
+  await connector.step({ at_ms: 0 });
+  assert.equal(clock, 25_000);
+  assert.equal(connector.inOutage(), false);
+  assert.deepEqual(connector.outageRecovery(), { count: 1, elapsedMs: 0 });
+  clock = 37_000;
+  await connector.marker({});
+  assert.deepEqual(connector.outageRecovery(), { count: 1, elapsedMs: 12_000 });
+  refuse = true;
+  await assert.rejects(connector.marker({}), { code: "plan_refused" });
+  assert.equal(connector.inOutage(), false);
+  assert.deepEqual(connector.outageRecovery(), { count: 1, elapsedMs: 12_000 });
+  refuse = false;
+  clock = 40_000;
+  reachableAt = 50_000;
+  attached = false;
+  await connector.step({ at_ms: 40_000 });
+  assert.equal(clock, 50_000);
+  assert.deepEqual(connector.outageRecovery(), { count: 2, elapsedMs: 0 });
+});
+
+test("a never recovered connection still expires at the five minute outage budget", async (t) => {
+  let clock = 0;
+  const connector = createHeadConnector({ link: { origin: "http://127.0.0.1:1", token: HOLDER_TOKEN },
+    fetchImpl: async (url, init) => String(url).endsWith("/pi/open")
+      ? Response.json(opened(JSON.parse(String(init?.body))))
+      : Response.json({ error: "recovering" }, { status: 503 }),
+    now: () => clock, sleep: async (ms) => { clock += ms; },
+  });
+  t.after(() => connector.close());
+  await connector.open(payload());
+  clock = 5_000;
+  await assert.rejects(connector.step({ at_ms: 0 }, 30_000), { code: "thalamus_unavailable" });
+  assert.equal(clock, 5_000 + OUTAGE_MS);
+  assert.equal(connector.inOutage(), true);
+  assert.equal(connector.outageRecovery().count, 0);
+  await assert.rejects(connector.available(), { code: "thalamus_unavailable" });
+});
 
 test("through its holder a head waits out 503 recovering with the same request, then attaches", async (t) => {
   const module = await holder(t, (path, body, attempt) =>

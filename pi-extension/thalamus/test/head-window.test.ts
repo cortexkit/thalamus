@@ -83,6 +83,7 @@ test("each rendered request reports its timing once, and the request never waits
     stepRefused: async () => ({}),
     available: async () => {},
     inOutage: () => false,
+    outageRecovery: () => ({ count: 0, elapsedMs: 0 }),
     // A report the module never answers.
     stepRendered: (report: StepRenderedBody) => { sent.push(report); return new Promise(() => {}); },
   });
@@ -109,6 +110,7 @@ test("every request asks the module, and an answer with nothing to render leaves
     stepRendered: async () => ({}),
     available: async () => {},
     inOutage: () => false,
+    outageRecovery: () => ({ count: 0, elapsedMs: 0 }),
   });
   const window = createWindow({ step: () => createStep({ connection, helpers: { toMessages: () => [] },
     clean: async () => (text) => text }) });

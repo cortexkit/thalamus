@@ -70,6 +70,7 @@ function connection({ answer, refusals = [] }: { answer?: unknown; refusals?: Ob
     stepRefused: async (payload: unknown) => { refusals.push(payload); return {}; },
     available: async () => {},
     inOutage: () => false,
+    outageRecovery: () => ({ count: 0, elapsedMs: 0 }),
   };
 }
 
@@ -502,11 +503,14 @@ test("the wait for the step's answer is bounded by the step's deadline only whil
   let back!: () => void;
   const returned = new Promise<void>((resolve) => { back = resolve; });
   let answered = false;
+  let recoveries = 0;
+  let recoveredAt = 0;
   const base = connection({ answer: {} });
   const waits = makeStep({
     connection: { ...base,
       step: async (payload: unknown) => { await returned; answered = true; return base.step(payload); },
-      available: async () => { if (gone) await returned; }, inOutage: () => gone },
+      available: async () => { if (gone) await returned; }, inOutage: () => gone,
+      outageRecovery: () => ({ count: recoveries, elapsedMs: Date.now() - recoveredAt }) },
     helpers: { toMessages }, clean, deadlineMs: 20,
   });
   gone = false;
@@ -515,6 +519,8 @@ test("the wait for the step's answer is bounded by the step's deadline only whil
   gone = true;
   await new Promise((resolve) => setTimeout(resolve, 100));
   gone = false;
+  recoveries += 1;
+  recoveredAt = Date.now();
   back();
   assert.equal(await rendered, undefined);
   assert.ok(answered);

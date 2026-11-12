@@ -43,7 +43,8 @@ export type EntryReader = Pick<SessionManager, "getLeafId" | "getEntry">;
 // journal, may then wait on its compaction provider's Setup answer (10 s) and on a ride's
 // answer (15 s), each bounded by the module, and maps the session's transcript. A module test keeps this
 // above the module's own bounds. While the module is away its outage's own deadline
-// replaces this one (head/connect.ts `OUTAGE_MS`).
+// replaces this one (head/connect.ts `OUTAGE_MS`). After each outage ends the module
+// gets a full window to answer again, including compaction setup after a restart.
 export const STEP_DEADLINE_MS = 30_000;
 
 // Pi's own conversion of a journal entry to the messages it sends, from the executing
@@ -371,7 +372,7 @@ export function contextOwners(messages: readonly AgentMessage[], items: readonly
 // is reported to it, so the run ends with its reason. `onTurnNotes(notes)` gets the
 // session's live turn notes from each answer, for the routing accessor's `turn_notes()`.
 export type StepOptions = {
-  connection: Pick<HeadConnection, "step" | "stepRefused" | "stepRendered" | "available" | "inOutage">;
+  connection: Pick<HeadConnection, "step" | "stepRefused" | "stepRendered" | "available" | "inOutage" | "outageRecovery">;
   helpers: PiHelpers;
   clean?: () => Promise<Clean>;
   now?: () => number;
@@ -383,17 +384,21 @@ export type StepEvent = { messages?: AgentMessage[] } | undefined;
 
 export function createStep({ connection, helpers, clean = libraryClean, now = Date.now,
   deadlineMs = STEP_DEADLINE_MS, onTurnNotes = () => {} }: StepOptions) {
-  // The wait for the module's answer has the step's own bound while the module answers;
-  // while it is away (the connection sends the request again), its outage's deadline
-  // applies instead.
-  async function bounded<T>(promise: Promise<T>, limit: { at: number }): Promise<T> {
+  // The window measures the module's opportunity to answer while reachable. Each
+  // ended outage restarts it; while the module is away its outage's deadline applies.
+  async function bounded<T>(promise: Promise<T>, limit: { at: number; recovery: number }): Promise<T> {
     for (;;) {
       try {
         return await within(promise, limit.at, now);
       } catch (error) {
-        if ((error as { code?: unknown } | null | undefined)?.code !== "deadline" || !connection.inOutage()) throw error;
-        await connection.available();
-        limit.at = now() + deadlineMs;
+        if ((error as { code?: unknown } | null | undefined)?.code !== "deadline") throw error;
+        if (connection.inOutage()) await connection.available();
+        const recovery = connection.outageRecovery();
+        if (recovery.count === limit.recovery) throw error;
+        limit.recovery = recovery.count;
+        // Recovery may have preceded this timer. Keep the window anchored to its end,
+        // not to when the old window's timer noticed it, even across different clocks.
+        limit.at = now() + deadlineMs - recovery.elapsedMs;
       }
     }
   }
@@ -404,7 +409,7 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       // Checked before anything else waits: while the module is away the request waits
       // for it here, and fails `thalamus_unavailable` at the outage's deadline.
       await connection.available();
-      const limit = { at: now() + deadlineMs };
+      const limit = { at: now() + deadlineMs, recovery: connection.outageRecovery().count };
       const asked = now();
       const request: { at_ms: number; model?: string } = { at_ms: now() };
       if (typeof model === "string" && model) request.model = model;
