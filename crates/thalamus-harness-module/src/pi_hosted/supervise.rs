@@ -1425,9 +1425,6 @@ async fn replace_head(
     };
     tracing::warn!(target: "pi_hosted", head = %name, %why,
         "hosted Pi head runs an extension this build doesn't serve; it alone is stopped through its holder and started fresh");
-    if let Some(hash) = &hash {
-        settings.host.release_pi_hashed(hash);
-    }
     if !stop_held(&attached, "replaced").await {
         let reason = format!("its Pi, to be replaced ({why}), isn't proven gone after its stop");
         tracing::warn!(target: "pi_hosted", head = %name, %reason, "hosted Pi head is unknown");
@@ -1439,6 +1436,12 @@ async fn replace_head(
         if !pause(settings.reask, stop).await {
             return false;
         }
+    }
+    // The Pi stays this host's held Pi until its runs are ended. Let go of earlier, its
+    // session would read as one on no held host while the start's recovery passes over
+    // it, and that recovery would end the runs itself, as a crash's.
+    if let Some(hash) = &hash {
+        settings.host.release_pi_hashed(hash);
     }
     *runs_ended_for = Some(found.holder.identity.clone());
     unknown(settings, name, None);

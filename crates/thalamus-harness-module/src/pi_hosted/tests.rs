@@ -1448,13 +1448,37 @@ done
         let (end_runs, ended) = recording();
         let mut second = settings(&layout, &home, Some("012345678"));
         second.generation = 2;
-        second.end_runs = Some(end_runs);
+        // Whether the session still read as one on a held host each time its runs were
+        // to be ended: the start's recovery passes over the session meanwhile, and ends
+        // the runs of a session on no held host itself, as a crash's.
+        let held_at_end = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        second.end_runs = Some({
+            let host = second.host.clone();
+            let held_at_end = held_at_end.clone();
+            std::sync::Arc::new(move |file: PathBuf, reason: &'static str| {
+                let content = crate::runner::store::harness_content::ContentLocator::Pi {
+                    file: file.clone(),
+                    session: String::new(),
+                };
+                held_at_end
+                    .lock()
+                    .unwrap()
+                    .push(crate::runner::host::Host::holder_managed(
+                        &*host,
+                        Some(&content),
+                    ));
+                end_runs(file, reason)
+            })
+        });
         let mut compat = crate::holder::compat::Compat::this_build();
         compat.digests.insert(
             super::super::supervise::host_id("demo"),
             expected.clone().into(),
         );
         second.compat = std::sync::Arc::new(compat);
+        // As the module's start does before anything is served: every held head is known
+        // to the host as one whose Pi runs under a holder.
+        crate::pi_hosted::recovering(&layout.data, &second.host);
         let hosted = start_held(second);
         until("the replaced head's runs to end", || {
             !ended.lock().unwrap().is_empty()
@@ -1479,6 +1503,11 @@ done
         hosted.shutdown().await;
         assert_eq!(ended.len(), 1, "{ended:?}");
         assert_eq!(ended[0].1, "plugin_replaced");
+        assert_eq!(
+            *held_at_end.lock().unwrap(),
+            [true],
+            "the replaced Pi's session was let go before its runs were ended"
+        );
         assert_eq!(
             std::fs::canonicalize(&ended[0].0).unwrap(),
             std::fs::canonicalize(&layout.session_file).unwrap()
