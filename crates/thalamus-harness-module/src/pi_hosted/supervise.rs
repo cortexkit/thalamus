@@ -481,32 +481,68 @@ pub(crate) fn build_commit() -> Option<String> {
     )
 }
 
-/// The digests a build of `commit` gives each head listed in the module data folder `root`,
-/// by host id, with `home` the person's home folder the heads run in. A head whose launch
-/// can't be resolved now is left out.
+/// What a build of `commit` expects of each head listed in the module data folder `root`, by
+/// host id, with `home` the person's home folder the heads run in: each digest, or why it
+/// can't be computed now. Only the head with host id `only` is measured when one is named.
+/// Heads aren't configured when the configuration names no hosted heads; a configuration
+/// that can't be read, or no home folder, leaves every listed head unmeasurable.
 pub(crate) fn launch_digests(
     root: &Path,
     relay: bool,
     home: Option<&Path>,
     commit: Option<&str>,
-) -> BTreeMap<String, crate::holder::compat::Digests> {
+    only: Option<&str>,
+) -> BTreeMap<String, crate::holder::compat::Expectation> {
+    use crate::holder::compat::Expectation;
+    let listed = || {
+        read_records(&folder(root))
+            .0
+            .into_iter()
+            .filter(|(name, _)| only.is_none_or(|only| host_id(name) == only))
+    };
+    let unmeasurable = |reason: String| {
+        listed()
+            .map(|(name, _)| (host_id(&name), Expectation::unmeasurable(reason.clone())))
+            .collect()
+    };
+    let config = match crate::config::PiConfig::configured(root) {
+        Ok(Some(config)) => config,
+        Ok(None) => return BTreeMap::new(),
+        Err(error) => return unmeasurable(format!("the Pi configuration can't be read: {error}")),
+    };
+    let Some(hosted) = config.hosted_heads else {
+        return BTreeMap::new();
+    };
+    let Some(home) = home else {
+        return unmeasurable("no home folder is known for the hosted heads".into());
+    };
     let mut digests = BTreeMap::new();
-    let Ok(Some(config)) = crate::config::PiConfig::configured(root) else {
-        return digests;
-    };
-    let (Some(hosted), Some(home)) = (config.hosted_heads, home) else {
-        return digests;
-    };
-    let (records, _) = read_records(&folder(root));
-    for (name, record) in records {
-        match head_digests(&record, &hosted, home, relay, root, commit) {
-            Ok(found) => {
-                digests.insert(host_id(&name), found);
+    for (name, record) in listed() {
+        let launch = launch_facts(&record, &hosted, home, relay)
+            .map(|facts| crate::holder::digest::launch_digest(&facts));
+        let plugin = match commit {
+            None => Err("this build names no commit, so no extension folder belongs to it".into()),
+            Some(commit) => {
+                let extension = root.join(format!("pi-extension-{commit}"));
+                crate::holder::digest::content_digest(&extension).map_err(|error| {
+                    format!("the extension folder {}: {error}", extension.display())
+                })
             }
-            Err(error) => {
-                tracing::warn!(target: "pi_hosted", head = %name, %error, "a head's digests can't be computed");
-            }
+        };
+        for error in [&launch, &plugin]
+            .into_iter()
+            .filter_map(|digest| digest.as_ref().err())
+        {
+            tracing::warn!(target: "pi_hosted", head = %name, %error, "a head's digest can't be computed");
         }
+        digests.insert(
+            host_id(&name),
+            Expectation {
+                algorithm: crate::holder::digest::ALGORITHM.into(),
+                launch,
+                plugin,
+            },
+        );
     }
     digests
 }

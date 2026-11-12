@@ -9,6 +9,9 @@
 //! - It asks each such holder `describe`, all at once, waiting at most the hello wait. That
 //!   needs the holder's secret but no generation, and attaches and changes nothing. A
 //!   holder that doesn't answer is judged from its record on disk.
+//! - Only a protocol this build doesn't serve refuses ([`Compat::problems`]). A held
+//!   host's digests never refuse the start: its verdict ([`Compat::verdict`]) is noted for
+//!   the start ([`Compat::judged`]), and the start's adoption acts on it.
 //! - It reads the store's recorded chain versions through `cortexkit-store`'s read-only
 //!   [`cortexkit_store::read_schema_versions`]: no lease, no epoch, no migration and no
 //!   removals replay. A chain recorded at a version this build doesn't know refuses.
@@ -139,7 +142,12 @@ async fn judge(dir: &Path, found: &HolderRecord, compat: &Compat, wait: Duration
         Err(_) => None,
     };
     match described {
-        Some(Ok(description)) => compat.problems(&description.record),
+        Some(Ok(description)) => {
+            compat
+                .judged
+                .note(&found.host_id, compat.verdict(&description.record));
+            compat.problems(&description.record)
+        }
         // The holder answered, and speaks no control protocol this build does.
         Some(Err(ClientError::Refused {
             code: refused,
@@ -156,6 +164,7 @@ async fn judge(dir: &Path, found: &HolderRecord, compat: &Compat, wait: Duration
         // doesn't wait on it a second time.
         _ => {
             compat.silent.note(found);
+            compat.judged.note(&found.host_id, compat.verdict(found));
             compat.problems(found)
         }
     }

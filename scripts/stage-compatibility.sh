@@ -72,7 +72,10 @@ stage_place() {
     stage_wait_idle "$status_reader" "${STAGE_IDLE_WAIT_SECONDS:-120}"
     terminal=(--terminal)
   elif [ "$placement" != restart ]; then
-    echo 'refusing: incompatible protocols; terminal placement is required' >&2
+    # A protocol the candidate can't serve answers terminal, which is safe: it ends every
+    # holder first. Only a candidate that can't measure what it would place on (its own
+    # plugin digest for a held host) answers refused, and nothing is placed then.
+    echo 'refusing: the candidate could not measure the held hosts it would be placed on' >&2
     return 1
   fi
   # The caller supplies literal-image marker/control checks and a declaration of

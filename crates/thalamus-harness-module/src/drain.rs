@@ -102,10 +102,10 @@ pub(crate) fn row(reason: Option<&RouteCloseReason>, carry_containment: bool) ->
 }
 
 /// [`row`], made terminal when a restart would keep hosts the incoming instance can't adopt:
-/// `differs` (asked only then) names each held host whose digests differ from what the
-/// configuration on disk now gives it ([`crate::holder::digest::differs_from_held`]), as
-/// after a configuration edit followed by a restart. The incoming instance would refuse to
-/// start beside such a host, so this stop seals its runs and stops it now instead.
+/// `differs` (asked only then) names why, each held host the next build would replace or
+/// leave, or why the next build's answer can't be had
+/// ([`crate::holder::digest::next_instance_adopts`]). Such a host would stay unserved
+/// beside the next instance, so this stop seals its runs and stops it now instead.
 pub(crate) fn row_checked(
     reason: Option<&RouteCloseReason>,
     carry_containment: bool,
@@ -118,7 +118,7 @@ pub(crate) fn row_checked(
                 Row::KeepHosts
             } else {
                 tracing::warn!(target: "lifecycle", ?differs,
-                    "the configuration now launches a held host differently; this restart stops the hosts");
+                    "the next instance can't adopt every held host; this restart stops the hosts");
                 Row::StopHosts
             }
         }

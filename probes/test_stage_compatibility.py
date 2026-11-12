@@ -65,11 +65,11 @@ class Staging(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(events.read_text().splitlines(), ["status"] * 121 + ["place"])
 
-    def test_refused_protocol_never_reaches_placement(self):
+    def test_a_measurement_refusal_never_reaches_placement(self):
         placer = self.script("place", "exit 99\n")
         result = self.shell(f"stage_place refused false {placer} thalamus-harness /card")
         self.assertEqual(result.returncode, 1)
-        self.assertIn("terminal placement is required", result.stderr)
+        self.assertIn("could not measure", result.stderr)
 
     def test_status_requires_an_explicit_zero_count(self):
         ck = self.script("ck", 'printf "%s\\n" "$REPLY"\n')
