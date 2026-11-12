@@ -563,17 +563,21 @@ async fn a_note_of_several_texts_is_served_in_the_order_the_model_got_them() {
     );
 }
 
-/// The whole encoded reply, the frame's 21-byte header included, must fit the daemon's
-/// 4,194,304-byte frame: one that fits exactly is served, one byte more is refused
-/// `too_large`, never truncated.
+/// The whole reply as the frame carries it, the view inside its `{"result": …}` envelope
+/// with the frame's 21-byte header, must fit the daemon's 4,194,304-byte frame: one that
+/// fits exactly is served, one byte more is refused `too_large`, never truncated. A
+/// check of the view's own bytes alone would pass a view the envelope takes over the
+/// frame, which the daemon then refuses with its own error.
 #[test]
 fn a_reply_past_the_frame_limit_is_refused_too_large() {
     use cortexkit_role_llm_runner::plan_view::{PlanView, System};
     let sized = |text_len: usize| PlanView::new(1, System::new("x".repeat(text_len)), Vec::new());
-    let overhead = serde_json::to_string(&sized(0)).unwrap().len();
+    let body = |view: &str| crate::wire::runner_reply_body(view).unwrap().len();
+    let overhead = body(&serde_json::to_string(&sized(0)).unwrap());
     let fitting = 4_194_304 - 21 - overhead;
     let served = super::super::plan_view::within_frame(&sized(fitting)).unwrap();
-    assert_eq!(served.len() + 21, 4_194_304);
+    assert_eq!(body(&served) + 21, 4_194_304);
+    assert!(body(&served) > served.len(), "the envelope adds bytes");
     let refused = super::super::plan_view::within_frame(&sized(fitting + 1)).unwrap_err();
     assert_eq!(refused.code, errors::TOO_LARGE, "{refused:?}");
 }

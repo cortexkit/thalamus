@@ -2061,9 +2061,11 @@ impl Runner {
 
     fn host_for_harness(&self, harness: &str) -> Result<&Arc<dyn host::Host>, Refusal> {
         self.hosts.get(harness).ok_or_else(|| {
+            // The name goes in the message as well as the detail: a caller's log often
+            // keeps only the message, and a stale or mistyped harness is then visible there.
             Refusal::new(
                 errors::INVALID_PARAMS,
-                "the requested harness is not registered",
+                &format!("this module hosts no harness named {harness:?}"),
                 Some(json!({"field": "harness", "harness": harness})),
             )
         })

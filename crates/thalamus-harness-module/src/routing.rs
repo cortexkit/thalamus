@@ -1013,6 +1013,19 @@ impl Relay {
             ),
         };
         counter.fetch_add(1, Ordering::Relaxed);
+        // One line per answer, so a session's moves between accounts can be read back
+        // from the log: which account routing gave each request, or why it gave none.
+        // The ids name a vault record; they are not credentials.
+        let (account_id, credential_id) = match &admission {
+            Admission::Chosen(choice) => (
+                Some(choice.account_id.as_str()),
+                Some(choice.credential_id.as_str()),
+            ),
+            _ => (None, None),
+        };
+        tracing::info!(target: "routing", session_ref = session, run_id = run, provider, model,
+            outcome, account_id, credential_id, routing_code = refused.as_deref(),
+            "account request answered");
         if admission.choice().is_null()
             && self
                 .no_choice_logged

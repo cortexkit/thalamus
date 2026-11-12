@@ -30,12 +30,16 @@ impl Runner {
     }
 }
 
-/// `view` encoded as the reply, when the whole of it fits the daemon's frame with the
-/// frame's header. The reply never truncates the plan: one that wouldn't fit is refused
-/// whole.
+/// `view` encoded as the reply, when the whole of it fits the daemon's frame: measured
+/// as the frame carries it, inside the reply envelope, with the frame's header. The
+/// reply never truncates the plan: one that wouldn't fit is refused whole.
 pub(super) fn within_frame(view: &PlanView) -> Result<String, Refusal> {
     let encoded = serde_json::to_string(view).expect("a plan view is JSON");
-    if encoded.len() as u64 + super::read::FRAME_HEADER > super::read::FRAME_LIMIT {
+    let framed = crate::wire::runner_reply_body(&encoded)
+        .expect("an encoded plan view is JSON")
+        .len() as u64
+        + super::read::FRAME_HEADER;
+    if framed > super::read::FRAME_LIMIT {
         return Err(Refusal::new(
             errors::TOO_LARGE,
             "the session's plan view is larger than one reply can carry",
