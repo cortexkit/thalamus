@@ -47,10 +47,14 @@ fn record(root: &Path, name: &str, value: &Value) {
 }
 
 /// The error a run refused an account ends with: routing's answer, mapped, and nothing of
-/// what the gateway or Claude Code said. No model step ran.
+/// what the gateway or Claude Code said. No request reached the model, yet the run counts
+/// one step whose usage nobody reported: Claude Code writes its own error row for the
+/// request the gateway answered itself, and the runner counts that row as a failed step,
+/// as it does for every request the gateway answers without forwarding.
 fn assert_account_error(status: &Value, expected: &Value) {
     assert_eq!(status["state"], "error", "{status}");
-    assert_eq!(status["usage"]["steps"], 0, "{status}");
+    assert_eq!(status["usage"]["steps"], 1, "{status}");
+    assert_eq!(status["usage"]["unreported_steps"], 1, "{status}");
     let error = &status["error"];
     for (key, value) in expected.as_object().unwrap() {
         assert_eq!(&error[key], value, "{key}: {status}");
@@ -78,7 +82,7 @@ fn assert_account_error(status: &Value, expected: &Value) {
 /// with a reset time, a selection routing can't make now with a time to ask again, and a
 /// refusal waiting can't change. Each ends `error` with the code the contract's table
 /// maps routing's code to, routing's code and the times it named; no request reached the
-/// model, and no step ran. The head carries the same code and times.
+/// model. The head carries the same code and times.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_runs_refused_an_account_end_with_routings_answer() {
