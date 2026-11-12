@@ -11,7 +11,9 @@
 //!   `holder:after_host_capture` (the host forked and waiting, unrecorded),
 //!   `holder:after_host_record` (recorded, not yet let go to run), `holder:after_start`
 //!   (the host let go to run; the holder not yet serving, so no instance can attach and
-//!   the orphan bound hasn't started).
+//!   the orphan bound hasn't started), `holder:attachment_closing` (an attachment's
+//!   connection has closed; the holder hasn't yet written it what was queued for it, nor
+//!   detached it).
 //! - `marker_dir`: where pause markers go, and where the test resumes a paused process.
 //! - `orphan_ms`: the orphan bound in place of [`super::process::ORPHAN_BOUND`].
 //! - `event_buffer`: how many host events the holder keeps, in place of

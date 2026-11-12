@@ -9,7 +9,7 @@
 //! - `hello`: attach this module instance at a generation. The generation must exceed every
 //!   generation attached before, except a reconnect of the same instance at the same
 //!   generation. The holder revokes the instance attached before (its connection is closed)
-//!   and answers `welcome` with any exit it is still holding for the next instance. The
+//!   and answers `welcome`, with the host's end when it has ended. The
 //!   connection then stays open as the attachment, and the holder sends the attached
 //!   instance its `exit` notice when the host ends. A `hello` that asks to `confirm` is
 //!   first answered `offered`, the holder's record as it stands, and the holder changes
@@ -114,8 +114,8 @@ pub enum FromHolder {
         protocol: String,
         generation: u64,
         record: Box<HolderRecord>,
-        /// The exit the holder kept while no instance was attached, which this instance
-        /// now receives; the holder exits once it has delivered it.
+        /// The host's end, once it has ended, whether or not an earlier attachment was
+        /// sent it; the holder exits once it has delivered it.
         #[serde(default)]
         exit: Option<ExitNotice>,
         /// Op records not yet done, which pass to this instance.

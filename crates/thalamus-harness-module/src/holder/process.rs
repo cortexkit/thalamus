@@ -553,8 +553,11 @@ struct PendingPlugin {
 #[derive(Default)]
 struct State {
     attached: Option<Attached>,
-    /// The host's end, kept for the next instance while none is attached.
-    pending_exit: Option<ExitNotice>,
+    /// The host's end, from the moment it ended. It is holder state, not a message in one
+    /// connection's queue: a connection that closes with the notice still queued loses
+    /// nothing, every later `welcome` and `describe` carries it, and the holder exits once
+    /// an attachment has been written it.
+    exit: Option<ExitNotice>,
     /// Why the holder is ending its host, once it decided to.
     stopping: Option<ExitReason>,
     /// The host has ended; the holder exits once its notice is delivered.
@@ -1115,15 +1118,11 @@ impl Holder {
         // can't write it again.
         self.remove_inventory();
         // The attached instance's connection writes the notice and then lets the holder
-        // exit; with none attached the notice waits for the next `hello`.
-        let handed = state.attached.as_ref().is_some_and(|attached| {
-            attached
-                .sender
-                .send(FromHolder::Exit(notice.clone()))
-                .is_ok()
-        });
-        if !handed {
-            state.pending_exit = Some(notice);
+        // exit. Kept in the state whether or not it is handed on, so a connection that
+        // closes before writing it, or no connection at all, leaves it for the next `hello`.
+        state.exit = Some(notice.clone());
+        if let Some(attached) = &state.attached {
+            let _ = attached.sender.send(FromHolder::Exit(notice));
         }
     }
 }
@@ -1417,7 +1416,7 @@ async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
                 protocol: chosen,
                 record: Box::new(holder.writer.snapshot()),
                 host_alive: holder.host_alive(),
-                exit: holder.state().pending_exit.clone(),
+                exit: holder.state().exit.clone(),
                 op_records,
                 kept_ops,
             };
@@ -1737,7 +1736,7 @@ async fn attach(
             subscribed: false,
         });
         state.detached_since = None;
-        let exit = state.pending_exit.take();
+        let exit = state.exit.clone();
         (
             connection,
             FromHolder::Welcome {
@@ -1758,7 +1757,7 @@ async fn attach(
         return;
     }
     if delivers_exit {
-        // The host ended while no instance was attached; this one has now heard it.
+        // The host has ended, and this instance has now heard it.
         holder.done.notify_one();
     }
     loop {
@@ -1768,15 +1767,9 @@ async fn attach(
                 let revoked = matches!(message, FromHolder::Revoked { .. });
                 let exit = matches!(message, FromHolder::Exit(_));
                 let sent = protocol::send(&mut write, &message).await;
-                if exit {
-                    if sent.is_ok() {
-                        holder.done.notify_one();
-                    } else {
-                        // Not delivered: keep it for the next instance.
-                        if let FromHolder::Exit(notice) = message {
-                            holder.state().pending_exit = Some(notice);
-                        }
-                    }
+                // Not written, the end stays in the holder's state for the next `hello`.
+                if exit && sent.is_ok() {
+                    holder.done.notify_one();
                 }
                 if sent.is_err() || revoked {
                     break;
@@ -1785,7 +1778,12 @@ async fn attach(
             request = protocol::receive::<_, ToHolder>(&mut reader) => {
                 let request = match request {
                     Ok(Some(request)) => request,
-                    Ok(None) | Err(_) => break,
+                    Ok(None) | Err(_) => {
+                        // A test can hold the holder here, with the connection closed and
+                        // anything already queued for it unsent.
+                        tokio::task::block_in_place(|| overrides::pause("holder:attachment_closing"));
+                        break;
+                    }
                 };
                 if let Some(answer) = on_attachment(&holder, connection, request, &sender) {
                     if protocol::send(&mut write, &answer).await.is_err() {

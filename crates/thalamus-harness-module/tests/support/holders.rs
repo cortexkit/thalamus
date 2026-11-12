@@ -2365,6 +2365,52 @@ fn an_unknown_proxied_mutation_blocks_conflicting_work_and_is_never_resent() {
     assert_eq!(rig.mutations("after"), 1);
 }
 
+/// A host that exits in the same instant its attachment closes still has its end heard.
+/// The end is holder state, not a message in the closing connection's queue, so the next
+/// `hello` is welcomed with it and the holder then exits, rather than living on with a host
+/// that no longer runs and that no instance can be told has ended.
+#[test]
+fn a_hosts_end_is_kept_when_its_attachment_closes_in_the_same_instant() {
+    let mut rig = Rig::new("holder-exit-kept");
+    let spec = rig.http_spec();
+    let point = "holder:attachment_closing";
+    let overrides = json!({"pause_at": point, "marker_dir": rig.markers});
+    rig.standin_spec(overrides, &spec);
+    let host = wait_for_host(&rig).host.unwrap().identity;
+    let credentials = rig.credentials();
+    runtime().block_on(async {
+        let a = client::hello(&credentials, "instance-a", 1).await.unwrap();
+        drop(a);
+    });
+    let paused = rig.markers.join("paused-holder-attachment_closing");
+    wait_until(
+        Duration::from_secs(10),
+        "the closed attachment held",
+        || paused.exists(),
+    );
+    // The host ends while the closed connection still holds the holder's queue for it.
+    rig.kill(&host);
+    wait_until(Duration::from_secs(10), "the host's end recorded", || {
+        rig.record()
+            .is_some_and(|record| record.exit_reason == Some(ExitReason::HostExited))
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    rig.resume(point);
+    runtime().block_on(async {
+        let b = client::hello(&credentials, "instance-b", 2).await.unwrap();
+        assert_eq!(
+            b.exit.as_ref().map(|exit| exit.reason),
+            Some(ExitReason::HostExited),
+            "the next instance wasn't told the host ended"
+        );
+    });
+    wait_until(
+        Duration::from_secs(10),
+        "the holder's exit once its end was heard",
+        || record::absence(&rig.record().unwrap()) == Absence::Gone,
+    );
+}
+
 /// The holder's op record counts, as `describe` reports them: all, and the keyed ones.
 async fn op_counts(credentials: &client::Credentials) -> (u64, u64) {
     let described = client::describe(credentials).await.unwrap();
