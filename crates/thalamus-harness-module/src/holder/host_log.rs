@@ -50,16 +50,23 @@ impl HostLog {
     /// Copy one line, masked, while the cap allows. A write that fails is ignored: the log
     /// must never stop the copy, or the host would block on its pipe.
     pub fn line(&self, line: &[u8]) {
+        self.piece(line, false);
+    }
+
+    /// Copy `piece`, masked ([`mask`]), while the cap allows; `cut_short` says it is the
+    /// start of a line too long to keep, whose rest is dropped. The one place a piece is
+    /// masked and written, so a whole line and a cut one are masked alike.
+    fn piece(&self, piece: &[u8], cut_short: bool) {
         let mut inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
         if inner.cut {
             return;
         }
-        let mut text = String::from_utf8_lossy(line).into_owned();
-        for secret in &inner.secrets {
-            text = text.replace(secret.as_str(), "[redacted]");
+        let mut masked = mask(piece, &inner.secrets, cut_short);
+        if cut_short {
+            masked.extend_from_slice(b" [line cut]\n");
         }
         let room = inner.limit - inner.written;
-        let mut bytes = text.into_bytes();
+        let mut bytes = String::from_utf8_lossy(&masked).into_owned().into_bytes();
         if bytes.len() > room {
             bytes.truncate(room);
             inner.cut = true;
@@ -72,12 +79,6 @@ impl HostLog {
                 .file
                 .write_all(b"\n[the rest of this launch's output is not kept]\n");
         }
-    }
-
-    /// The longest secret, so a line cut short never ends in the first part of one.
-    fn longest_secret(&self) -> usize {
-        let inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        inner.secrets.iter().map(String::len).max().unwrap_or(0)
     }
 
     /// Copy `output` line by line on a thread of its own until it ends, telling `each`
@@ -105,11 +106,9 @@ impl HostLog {
                     }
                     each(&line);
                     if line.last() != Some(&b'\n') && line.len() == LINE_BYTES {
-                        // Too long to keep whole. Drop the end that might hold the start of
-                        // a secret, mark the cut, and read the rest of the line away.
-                        line.truncate(LINE_BYTES - log.longest_secret());
-                        line.extend_from_slice(b" [line cut]\n");
-                        log.line(&line);
+                        // Too long to keep whole: keep its start, masked and marked as cut,
+                        // and read the rest of the line away.
+                        log.piece(&line, true);
                         if !skip_line(&mut reader) {
                             return;
                         }
@@ -119,6 +118,58 @@ impl HostLog {
                 }
             })
     }
+}
+
+/// `piece` with every byte of every whole occurrence of a secret replaced: each run of such
+/// bytes becomes one `[redacted]`, overlapping or adjacent occurrences included. When the
+/// piece is `cut_short`, a secret may also begin in it and go on past its end, so its
+/// longest ending that is the start of a secret is dropped too (nothing when there is
+/// none): no text that could be a secret's first bytes is kept, and no ordinary text is
+/// thrown away for it.
+///
+/// The work is on bytes, before the piece is read as UTF-8: a piece cut in the middle of a
+/// character would otherwise turn the start of a non-ASCII secret into a replacement
+/// character that no longer matches it.
+fn mask(piece: &[u8], secrets: &[String], cut_short: bool) -> Vec<u8> {
+    let mut covered = vec![false; piece.len()];
+    for secret in secrets.iter().map(String::as_bytes) {
+        if secret.len() > piece.len() {
+            continue;
+        }
+        for start in 0..=piece.len() - secret.len() {
+            if &piece[start..start + secret.len()] == secret {
+                covered[start..start + secret.len()].fill(true);
+            }
+        }
+    }
+    let mut end = piece.len();
+    if cut_short {
+        let longest = secrets.iter().map(String::len).max().unwrap_or(0);
+        for kept in (1..longest.min(piece.len() + 1)).rev() {
+            let ending = &piece[piece.len() - kept..];
+            if secrets
+                .iter()
+                .any(|secret| secret.len() > kept && secret.as_bytes().starts_with(ending))
+            {
+                end = piece.len() - kept;
+                break;
+            }
+        }
+    }
+    let mut masked = Vec::with_capacity(end);
+    let mut at = 0;
+    while at < end {
+        if covered[at] {
+            masked.extend_from_slice(b"[redacted]");
+            while at < end && covered[at] {
+                at += 1;
+            }
+        } else {
+            masked.push(piece[at]);
+            at += 1;
+        }
+    }
+    masked
 }
 
 /// Read and drop the rest of the line `reader` is in; false once the output has ended.
@@ -195,6 +246,77 @@ mod tests {
             text.ends_with(" [line cut]\nnext\n"),
             "{}",
             &text[text.len() - 40..]
+        );
+        assert_eq!(
+            text,
+            format!("{} [line cut]\nnext\n", "x".repeat(LINE_BYTES - 5))
+        );
+    }
+
+    /// The first line of `text`, as copied.
+    fn first_line(text: &str) -> &str {
+        text.split_inclusive('\n').next().unwrap()
+    }
+
+    /// A secret wholly inside a cut line, across where a fixed trim by the secret's length
+    /// would cut, is masked whole: the log keeps no first bytes of it, only the text after
+    /// it up to the cut.
+    #[test]
+    fn a_secret_across_the_cut_point_is_masked_whole() {
+        let secret = "s3cr3t-s3cr3t";
+        assert_eq!(secret.len(), 13);
+        let mut line = "x".repeat(LINE_BYTES - secret.len() - 3);
+        line.push_str(secret);
+        line.push_str("xxxmore\nnext\n");
+        let text = copied(HOST_LOG_BYTES, &[secret], line.as_bytes());
+        assert_eq!(
+            first_line(&text),
+            format!(
+                "{}[redacted]xxx [line cut]\n",
+                "x".repeat(LINE_BYTES - secret.len() - 3)
+            )
+        );
+        assert!(text.ends_with("[redacted]xxx [line cut]\nnext\n"));
+        for kept in 3..secret.len() {
+            assert!(
+                !text.contains(&secret[..kept]),
+                "{kept} bytes of the secret kept"
+            );
+        }
+    }
+
+    /// A secret well inside a cut line is masked and the ordinary text after it is kept
+    /// to the cut: nothing is trimmed for a secret that isn't there.
+    #[test]
+    fn a_cut_line_keeps_its_ordinary_text_to_the_cut() {
+        let secret = "s3cr3t-s3cr3t";
+        let mut line = "x".repeat(1000);
+        line.push_str(secret);
+        line.push_str(&"y".repeat(LINE_BYTES - 1000 - secret.len()));
+        line.push_str("more\nnext\n");
+        let text = copied(HOST_LOG_BYTES, &[secret], line.as_bytes());
+        assert_eq!(
+            first_line(&text),
+            format!(
+                "{}[redacted]{} [line cut]\n",
+                "x".repeat(1000),
+                "y".repeat(LINE_BYTES - 1000 - secret.len())
+            )
+        );
+    }
+
+    /// Two secrets, one the start of the other, with the cut inside the longer: neither
+    /// leaves a byte in the log.
+    #[test]
+    fn a_cut_inside_a_longer_secret_keeps_nothing_of_either() {
+        let (short, long) = ("s3cr3t", "s3cr3t-and-more");
+        let mut line = "x".repeat(LINE_BYTES - 9);
+        line.push_str(long);
+        line.push_str("\nnext\n");
+        let text = copied(HOST_LOG_BYTES, &[short, long], line.as_bytes());
+        assert_eq!(
+            text,
+            format!("{} [line cut]\nnext\n", "x".repeat(LINE_BYTES - 9))
         );
     }
 }
