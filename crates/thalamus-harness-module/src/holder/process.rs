@@ -38,6 +38,32 @@ pub const WATCH_POLL: Duration = Duration::from_millis(50);
 /// containment on every terminal stop, so this only matters when it doesn't.
 pub const ORPHAN_BOUND: Duration = Duration::from_secs(15 * 60);
 
+/// The largest event of a host with a control listener the holder forwards.
+///
+/// No single host event may overflow the control line it travels on
+/// ([`protocol::MAX_LINE`]). The events of a host with a control listener (OpenCode 2's
+/// server-sent events) have no bound of their own, so one larger than this is replaced by a
+/// break in the stream: the instance is sent a catch-up in its place and reads the host's
+/// state in full. A line-record host's lines (Pi's) need no such rule: they reach the
+/// holder already cut to [`super::rpc::RECORD_KEEP`], one byte more than the module's
+/// reader keeps whole, which is how that reader still sees an over-long line as one.
+pub const EVENT_BYTES: usize = 1 << 20;
+
+/// `event` as the holder forwards it: a break in its place when it is too large
+/// ([`EVENT_BYTES`]).
+fn forwardable(event: Option<String>) -> Option<String> {
+    match event {
+        Some(data) if data.len() > EVENT_BYTES => {
+            log_line!(
+                "holder_event_too_large: {} bytes; sent as a catch-up",
+                data.len()
+            );
+            None
+        }
+        event => event,
+    }
+}
+
 /// The holder's exit status when its watcher ended by a panic: 70, the usual status for
 /// an internal software error (`EX_SOFTWARE` in `sysexits.h`).
 const WATCHER_LOST_EXIT: i32 = 70;
@@ -1231,7 +1257,7 @@ async fn serve(
         tokio::spawn(async move {
             if let Some(control) = &holder.control {
                 control
-                    .follow_events(&path, |event| holder.push_event(event))
+                    .follow_events(&path, |event| holder.push_event(forwardable(event)))
                     .await;
             }
         });
@@ -1934,6 +1960,52 @@ mod tests {
     fn the_orphan_bound_and_the_watch_keep_their_production_values() {
         assert_eq!(super::ORPHAN_BOUND, std::time::Duration::from_secs(900));
         assert!(super::WATCH_POLL * 4 <= thalamus_host_supervisor::NOTICE_MARGIN);
+    }
+
+    /// A control-listener host's event larger than the bound is sent as a break in the
+    /// stream (a catch-up), one at the bound is sent as it is.
+    #[test]
+    fn an_event_too_large_for_the_control_line_is_sent_as_a_break() {
+        use super::{forwardable, EVENT_BYTES};
+        let at = "x".repeat(EVENT_BYTES);
+        assert_eq!(forwardable(Some(at.clone())), Some(at));
+        assert_eq!(forwardable(Some("x".repeat(EVENT_BYTES + 1))), None);
+        assert_eq!(forwardable(None), None);
+    }
+
+    /// The largest plugin request the holder takes fits one control line once encoded,
+    /// even with as many headers as the plugin listener takes, each needing escapes.
+    #[test]
+    fn the_largest_plugin_request_fits_a_control_line() {
+        use super::super::{
+            plugin::PLUGIN_BODY_BYTES,
+            protocol::{FromHolder, MAX_LINE},
+        };
+        use base64::Engine;
+        // hyper's default limit on a request's head is 400 KiB; every byte a quote.
+        let request = FromHolder::PluginRequest {
+            id: u64::MAX,
+            generation: u64::MAX,
+            method: "POST".into(),
+            path: "/plugin/execute".into(),
+            headers: vec![("x-big".into(), "\"".repeat(400 << 10))],
+            body: base64::engine::general_purpose::STANDARD.encode(vec![0xff; PLUGIN_BODY_BYTES]),
+            resent: true,
+        };
+        let line = serde_json::to_vec(&request).unwrap().len() + 1;
+        assert!(line <= MAX_LINE, "{line} bytes against {MAX_LINE}");
+    }
+
+    /// A line-record host's longest event, a line cut to `RECORD_KEEP` bytes that each need
+    /// the longest JSON escape there is (`\u0001`, six bytes), stays far inside the control
+    /// line: about six times `RECORD_KEEP`, 6 MiB against 16.
+    #[test]
+    fn the_longest_line_record_event_fits_a_control_line() {
+        use super::super::{protocol::MAX_LINE, rpc::RECORD_KEEP};
+        let worst = super::event_message(u64::MAX, Some("\u{1}".repeat(RECORD_KEEP)));
+        let line = serde_json::to_vec(&worst).unwrap().len() + 1;
+        assert!(line <= 6 * RECORD_KEEP + 64, "{line}");
+        assert!(line <= MAX_LINE, "{line} bytes against {MAX_LINE}");
     }
 
     /// Keeper-loss cleanup signals the host through its verified descriptor; on a system

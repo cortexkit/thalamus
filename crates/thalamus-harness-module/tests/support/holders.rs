@@ -1414,6 +1414,7 @@ fn standin_http_host() {
 /// `q-start`), and then appends each line it reads to `received`, acting on:
 /// - `{"type":"ask","id":..}`: asks that question;
 /// - `{"type":"emit","count":n}`: writes `n` records `{"type":"event","n":k}`;
+/// - `{"type":"long","bytes":n}`: writes one record at least `n` bytes long;
 /// - `{"type":"deaf"}`: never reads its stdin again, and sleeps until it is killed.
 ///
 /// It ignores SIGTERM, and at the end of its stdin it appends `stdin closed` to `received`
@@ -1460,6 +1461,10 @@ fn standin_rpc_host() {
                 for n in 1..=record["count"].as_u64().unwrap_or(0) {
                     say(json!({"type": "event", "n": n}));
                 }
+            }
+            Some("long") => {
+                let bytes = record["bytes"].as_u64().unwrap_or(0) as usize;
+                say(json!({"type": "long", "pad": "x".repeat(bytes)}));
             }
             Some("deaf") => loop {
                 std::thread::sleep(Duration::from_secs(3600));
@@ -1564,9 +1569,14 @@ fn serve_http(
             }
             let mut guard = streams.lock().unwrap();
             let (next, open) = &mut *guard;
+            let pad = "x".repeat(param("pad").parse::<usize>().unwrap_or(0));
             for _ in 0..request["count"].as_u64().unwrap_or(0) {
                 *next += 1;
-                let event = format!("data: {}\n\n", json!({"n": *next}));
+                let event = if pad.is_empty() {
+                    format!("data: {}\n\n", json!({"n": *next}))
+                } else {
+                    format!("data: {}\n\n", json!({"n": *next, "pad": pad}))
+                };
                 open.retain_mut(|open| open.write_all(event.as_bytes()).is_ok());
             }
             if request["close"].as_bool() == Some(true) {
@@ -1689,6 +1699,80 @@ fn emit(attachment: &Attachment, count: u64, op_id: &str, close: bool) {
         &[("x-thalamus-op", op_id)],
     );
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+}
+
+/// The next line longer than 1 MiB that `attachment` takes from the stand-in line host, as
+/// the holder forwarded it. A catch-up on the way fails.
+async fn long_line(attachment: &mut Attachment) -> String {
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(10), attachment.next())
+            .await
+            .unwrap_or_else(|_| panic!("no long line"))
+            .unwrap()
+            .expect("the holder closed the connection");
+        match message {
+            FromHolder::Event { data, .. } if data.len() > 1 << 20 => return data,
+            FromHolder::CatchUp { reason, .. } if reason != "fresh" => {
+                panic!("a catch-up ({reason}) in place of a line")
+            }
+            _ => {}
+        }
+    }
+}
+
+/// No single host event may overflow the control line. A host with a control listener
+/// has an event larger than 1 MiB replaced by a break, so the instance catches up; the
+/// events around it arrive as usual.
+#[test]
+fn a_control_hosts_event_too_large_to_forward_becomes_a_catch_up() {
+    let rig = Rig::new("holder-event-too-large");
+    rig.launch(&rig.http_spec()).unwrap();
+    wait_for_host(&rig);
+    wait_until(Duration::from_secs(10), "the holder's event stream", || {
+        rig.event_streams() == 1
+    });
+    let credentials = rig.credentials();
+    runtime().block_on(async {
+        let mut a = client::hello(&credentials, "instance-a", 1).await.unwrap();
+        a.subscribe(None).await.unwrap();
+        assert_eq!(stream_of(&mut a, 1).await, ["catch_up fresh 1"]);
+        emit(&a, 1, "emit-small", false);
+        let grant = a.proxy.clone().unwrap();
+        let (status, _, _) = tokio::task::spawn_blocking(move || {
+            proxy_call(
+                &grant,
+                Some(1),
+                "POST",
+                &format!("/emit?count=1&pad={}", 2 << 20),
+                &[("x-thalamus-op", "emit-big")],
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, 200);
+        emit(&a, 1, "emit-after", false);
+        assert_eq!(stream_of(&mut a, 3).await, ["1:1", "catch_up gap 3", "3:3"]);
+    });
+}
+
+/// A line-record host's line longer than 1 MiB is not turned into a catch-up: it reaches
+/// the instance cut to `RECORD_KEEP` bytes, one more than the module's reader keeps whole,
+/// so that reader still sees an over-long line.
+#[test]
+fn a_line_hosts_long_line_arrives_cut_not_as_a_catch_up() {
+    let rig = Rig::new("holder-rpc-long");
+    rig.launch(&rig.rpc_spec()).unwrap();
+    wait_for_host(&rig);
+    let credentials = rig.credentials();
+    runtime().block_on(async {
+        let mut a = client::hello(&credentials, "instance-a", 1).await.unwrap();
+        a.subscribe(None).await.unwrap();
+        a.mutate(line("long-1", json!({"type": "long", "bytes": 2 << 20})))
+            .await
+            .unwrap();
+        let cut = long_line(&mut a).await;
+        assert_eq!(cut.len(), thalamus_harness_module::holder::rpc::RECORD_KEEP);
+    });
 }
 
 /// The plugin reaches the module only through the holder's plugin listener and token: a

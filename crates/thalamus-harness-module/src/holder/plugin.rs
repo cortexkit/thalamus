@@ -14,8 +14,11 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Incoming, header, Request, Response};
 use std::sync::Arc;
 
-/// The largest request body the plugin may send.
-pub const PLUGIN_BODY_BYTES: usize = 16 << 20;
+/// The largest request body the plugin may send. The holder passes each request to the
+/// attached instance on one control line, base64-encoded (4/3 larger) beside its headers,
+/// and a line may be at most [`super::protocol::MAX_LINE`] (16 MiB): 11 MiB encodes to
+/// under 15 MiB, which leaves the headers room.
+pub const PLUGIN_BODY_BYTES: usize = 11 << 20;
 
 /// Where the host's plugin finds the holder's plugin listener: the environment variables the
 /// holder sets on the host for its address (`http://127.0.0.1:<port>`) and its token.
