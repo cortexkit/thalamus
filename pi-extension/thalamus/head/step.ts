@@ -45,7 +45,8 @@ export type EntryReader = Pick<SessionManager, "getLeafId" | "getEntry">;
 // answer (15 s), each bounded by the module, and maps the session's transcript. A module test keeps this
 // above the module's own bounds. While the module is away its outage's own deadline
 // replaces this one (head/connect.ts `OUTAGE_MS`). Each time the module recovers from an
-// outage, it gets a new answer window for compaction setup, up to the total wait bound in `bounded`.
+// outage the step gets a new window of this length, since a module that just started may
+// have its compaction Setup to do again, up to the total wait bound in `bounded`.
 export const STEP_DEADLINE_MS = 30_000;
 
 // Pi's own conversion of a journal entry to the messages it sends, from the executing
