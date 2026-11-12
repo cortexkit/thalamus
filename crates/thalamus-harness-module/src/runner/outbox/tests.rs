@@ -404,7 +404,7 @@ async fn a_failed_refusal_ack_write_accepts_neither_the_refusal_nor_its_ack() {
     let run_id = f.runner.active_run_id(&reference).unwrap();
     let entry = json!({"kind":"refused", "key":{"run_id":run_id,"step":1,"attempt":0}, "reason":"plan_stale"});
     let conn = rusqlite::Connection::open(f._dir.path().join("store.db")).unwrap();
-    conn.execute_batch("CREATE TRIGGER refuse_ack BEFORE INSERT ON harness_runner_request_answers WHEN NEW.route='outbox.acked' BEGIN SELECT RAISE(ABORT,'fixture rejects acknowledgement'); END;").unwrap();
+    conn.execute_batch("CREATE TRIGGER refuse_ack BEFORE INSERT ON harness_runner_report_acks BEGIN SELECT RAISE(ABORT,'fixture rejects acknowledgement'); END;").unwrap();
     let reply = f
         .runner
         .drain_outbox(&reference, &[entry.clone()], |_| async { Ok(()) })
@@ -457,4 +457,93 @@ async fn a_refusals_deletion_and_its_run_end_commit_together() {
     f.observe(&reference).await;
     assert_refused_run(&f.runner, &reference, &run_id, "plan_stale");
     assert!(f.runner.step_refusal(&reference).is_none());
+}
+
+/// A lost reply must not turn a long queue's earliest reports into cache misses.
+#[tokio::test]
+async fn forty_reports_are_applied_once_until_the_plugin_drops_them() {
+    let f = fixture();
+    let session = "forty-report-session";
+    let entries: Vec<Value> = (0..40)
+        .map(|step| json!({"kind":"rendered", "key":{"run_id":"r","step":step,"attempt":0}}))
+        .collect();
+    let applied = AtomicU32::new(0);
+    for _ in 0..2 {
+        let reply = f
+            .runner
+            .drain_outbox(session, &entries, |_| async {
+                applied.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+        assert_eq!(reply["acks"].as_array().unwrap().len(), 40);
+        assert!(reply["acks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|ack| ack["acked"] == true));
+    }
+    assert_eq!(
+        applied.load(Ordering::SeqCst),
+        40,
+        "the lost reply caused duplicate report application"
+    );
+    let count = || {
+        f.store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM harness_runner_report_acks WHERE session_ref=?1",
+                    [session],
+                    |r| r.get::<_, u32>(0),
+                )
+            })
+            .unwrap()
+    };
+    assert_eq!(
+        count(),
+        40,
+        "every still-queued report needs its acknowledgement"
+    );
+    f.runner
+        .drain_outbox("another-session", &entries[..1], |_| async { Ok(()) })
+        .await;
+    f.runner
+        .drain_outbox(session, &[], |_| async {
+            panic!("an empty queue has nothing to apply")
+        })
+        .await;
+    assert_eq!(
+        count(),
+        0,
+        "a drain without the old queue must prune its acknowledgements"
+    );
+    assert!(
+        f.runner
+            .store
+            .read("another-session", |tx| tx
+                .report_acked(&super::key(&entries[0]).unwrap(), None))
+            .unwrap(),
+        "pruning one session touched another"
+    );
+}
+
+#[tokio::test]
+async fn an_acknowledgement_from_another_restore_epoch_does_not_count() {
+    let f = fixture();
+    let entry = json!({"kind":"rendered", "key":{"run_id":"r","step":1,"attempt":0}});
+    let key = super::key(&entry).unwrap();
+    f.runner
+        .store
+        .write("s", |tx| tx.keep_report_ack(&key, Some("older-epoch"), 1))
+        .unwrap();
+    let applied = AtomicU32::new(0);
+    let reply = f
+        .runner
+        .drain_outbox("s", &[entry], |_| async {
+            applied.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+    assert_eq!(reply, json!({"acks":[{"acked":true}]}));
+    assert_eq!(applied.load(Ordering::SeqCst), 1);
 }

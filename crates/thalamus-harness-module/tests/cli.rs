@@ -148,6 +148,7 @@ fn version_and_migration_chains_are_offline() {
                 ("runner_reply_view", 1_u32),
                 ("runner_request_answers", 1_u32),
                 ("runner_step_refusals", 1_u32),
+                ("runner_report_acks", 1_u32),
                 ("runner_restore_calls", 1_u32),
                 ("runner_retention", 1_u32),
                 ("runner_routing_outbox", 1_u32),

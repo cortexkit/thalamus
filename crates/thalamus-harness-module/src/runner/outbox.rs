@@ -16,10 +16,6 @@ use std::collections::{BTreeSet, HashMap};
 /// session's request answers.
 const DECLARED: &str = "outbox.declared";
 
-/// Where each applied report's acknowledgement is kept, among the session's request
-/// answers, by the report's key.
-const ACKED: &str = "outbox.acked";
-
 /// How long a session's recovery waits for its plugin's report queue: the plugins' own
 /// bound on a module outage, past which they stop waiting and queue their reports.
 pub(crate) const DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(300);
@@ -265,12 +261,8 @@ impl Runner {
             }
             let acked = self
                 .store
-                .read(session_ref, |tx| {
-                    tx.request_answer(ACKED, &key, epoch.as_deref(), None)
-                })
-                .ok()
-                .flatten()
-                .is_some();
+                .read(session_ref, |tx| tx.report_acked(&key, epoch.as_deref()))
+                .unwrap_or(false);
             if acked {
                 acks.push(json!({"acked": true}));
                 continue;
@@ -289,14 +281,7 @@ impl Runner {
                         if refused {
                             tx.refuse_queued_step(entry, self.now())?;
                         }
-                        tx.keep_request_answer(
-                            ACKED,
-                            &key,
-                            &json!({"acked": true}),
-                            epoch.as_deref(),
-                            None,
-                            crate::now().0,
-                        )
+                        tx.keep_report_ack(&key, epoch.as_deref(), crate::now().0)
                     }) {
                         tracing::warn!(target: "runner", session = %session_ref, %key, %error,
                             "a queued report's acknowledgement could not be kept");
@@ -313,6 +298,14 @@ impl Runner {
                 }
                 Err(reason) => acks.push(json!({"refused": reason})),
             }
+        }
+        let queued = entries.iter().filter_map(key).collect();
+        if let Err(error) = self
+            .store
+            .write(session_ref, |tx| tx.retain_report_acks(&queued))
+        {
+            tracing::warn!(target: "runner", session = %session_ref, %error,
+                "acknowledgements absent from the plugin's queue could not be pruned");
         }
         if !acks.iter().any(|ack| ack["refused"] == "shim_unavailable") {
             self.outbox
