@@ -400,4 +400,35 @@ mod tests {
         assert_eq!(asked[1]["decision_id"], "d1");
         assert_eq!(asked[1]["model"], "sonnet");
     }
+
+    /// The decision a run starts under is checked with routing for the model the run
+    /// runs under, not the one its session was launched with: the caller made the
+    /// decision for the model in use, and a session whose plan changed its model since
+    /// its launch would have it weighed against a model it no longer runs.
+    #[tokio::test]
+    async fn a_runs_decision_is_checked_for_the_model_the_run_runs_under() {
+        let f = super::super::tests::fixture();
+        let binding = super::super::tests::owner();
+        let session = binding.session_ref().unwrap();
+        // The session's first send launches it on `opus`, and that run ends.
+        f.call(&binding, "session.send", json!({"prompt":"hello", "send_id":"first", "model":{"provider":"anthropic","model":"opus"}})).await.unwrap();
+        f.observe(&session).await;
+        f.host.answer(&f.host.only(), "done");
+        f.observe(&session).await;
+        let fake = Fake::new();
+        f.runner.set_routing(Relay::new(fake.clone()));
+        // A later run under a decision runs on another model.
+        f.call(&binding, "session.send", json!({"prompt":"again", "send_id":"decided", "route_decision_id":"d1", "model":{"provider":"anthropic","model":"another-model"}})).await.unwrap();
+        let asked: Vec<Value> = fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, method, _)| method == "route.account_for")
+            .map(|(_, _, params)| params.clone())
+            .collect();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0]["decision_id"], "d1");
+        assert_eq!(asked[0]["model"], "another-model", "{asked:?}");
+    }
 }

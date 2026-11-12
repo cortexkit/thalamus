@@ -2367,8 +2367,15 @@ impl Runner {
         // before its prompt reaches the host; a refused decision ends the run there.
         let decision_refused = match route_decision_id.as_deref() {
             Some(decision) if would_start && !joins => {
-                self.route_decision_refused(session_ref, guard, &session, &run_id, decision)
-                    .await?
+                self.route_decision_refused(
+                    session_ref,
+                    guard,
+                    &session,
+                    &run_id,
+                    run_model.as_ref(),
+                    decision,
+                )
+                .await?
             }
             _ => false,
         };
@@ -2858,12 +2865,18 @@ impl Runner {
     /// no account from the runner, would pick one itself. Without a routing relay, or
     /// without a model to ask about, nothing is checked here, and the plugin's own
     /// account requests carry the decision.
+    ///
+    /// The model asked about is `run_model`, the one the run runs under, when the
+    /// harness records one. The model the session was launched with is only the fallback:
+    /// a session whose plan has since changed its model no longer uses it, and the
+    /// caller's decision was made for the model in use.
     pub(super) async fn route_decision_refused(
         &self,
         session_ref: &str,
         guard: &mut Option<super::session_lock::SessionGuard>,
         session: &SessionRecord,
         run_id: &str,
+        run_model: Option<&thalamus_harness::ledger::RunModel>,
         decision: &str,
     ) -> Result<bool, Refusal> {
         let relay = self
@@ -2872,11 +2885,15 @@ impl Runner {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let model = session
-            .launch
-            .model
-            .as_ref()
-            .map(|m| (m.provider.clone(), m.id.clone()))
+        let model = run_model
+            .map(|m| (m.provider.clone(), m.model.clone()))
+            .or_else(|| {
+                session
+                    .launch
+                    .model
+                    .as_ref()
+                    .map(|m| (m.provider.clone(), m.id.clone()))
+            })
             .or_else(|| {
                 session
                     .host_model
