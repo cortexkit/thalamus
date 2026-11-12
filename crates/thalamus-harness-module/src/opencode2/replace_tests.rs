@@ -110,8 +110,16 @@ async fn a_server_running_another_plugin_is_stopped_its_runs_ended_and_started_f
     );
     assert!(reasons.lock().unwrap().is_empty());
 
+    // The server is Unknown now, so an operation is refused at once; the watcher's own
+    // ask finds it is to be replaced.
     host.set_compat(expect("sha256:this-builds-plugin"));
-    host.client()
+    let refused = host
+        .client()
+        .await
+        .err()
+        .expect("an Unknown server was asked again");
+    assert_eq!(refused["error"], "host_unknown", "{refused}");
+    host.reclassify()
         .await
         .expect("the server to replace wasn't replaced");
     assert!(
