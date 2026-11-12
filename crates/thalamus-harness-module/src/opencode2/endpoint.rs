@@ -1460,6 +1460,55 @@ mod tests {
         assert!(kept);
     }
 
+    #[tokio::test]
+    async fn a_plugin_request_during_recovery_does_not_read_every_stored_session() {
+        let mut f = request_fixture(json!({})).await;
+        let reference = owner().session_ref().unwrap();
+        let template = f.runner.session(&reference).unwrap().unwrap();
+        let prefix = uuid::Uuid::new_v4().to_string();
+        let refs: Vec<_> = (0..850).map(|n| format!("{prefix}-{n:04}")).collect();
+        for (n, reference) in refs.iter().enumerate() {
+            let mut record = template.clone();
+            record.key = format!("native-lookup-{prefix}-{n:04}");
+            record.launch.session_ref = reference.clone();
+            record.host.as_mut().unwrap().id.0 = record.key.clone();
+            f.store
+                .with_conn_fenced(|sql| {
+                    crate::runner::store::Tx::detached(sql, reference).put_session(&record, 1)
+                })
+                .unwrap();
+        }
+        f.restart();
+        f.runner.expect_recovery();
+        let endpoint = endpoint_for(&f);
+        let counts = || {
+            let counts = crate::runner::store::RECORD_DECODES.lock().unwrap();
+            refs.iter()
+                .map(|reference| counts.get(reference).copied().unwrap_or_default().0)
+                .sum::<u64>()
+        };
+        let before = counts();
+        let native = format!("native-lookup-{prefix}-0849");
+        let (status, answer) = endpoint
+            .exchange(
+                endpoint.token(),
+                SURFACE,
+                json!({"session_id":native,"request_id":uuid::Uuid::new_v4(),"step":true}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+        assert_eq!(answer["error"], "recovering", "{answer}");
+        assert_eq!(
+            f.runner.live_native_session("opencode2", &native).unwrap(),
+            Some(refs[849].clone())
+        );
+        assert_eq!(
+            counts(),
+            before,
+            "a recovering plugin request decoded stored sessions to find its native id"
+        );
+    }
+
     /// An adopted native binding can precede its pending Stop's acknowledgement.
     /// Tool admission must consult the durable intent, not only that binding.
     #[tokio::test]

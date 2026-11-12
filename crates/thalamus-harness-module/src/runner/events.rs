@@ -548,23 +548,7 @@ impl Runner {
                 return Ok(false);
             }
         }
-        for session_ref in self.store.session_refs()? {
-            // A record that doesn't read is not this session's: recovery deals with it.
-            let Ok(Some(session)) = self
-                .store
-                .snapshot(&session_ref, |tx| tx.session::<SessionRecord>())
-            else {
-                continue;
-            };
-            let Some(host) = &session.host else {
-                continue;
-            };
-            if session.harness != harness || host.id.0 != native {
-                continue;
-            }
-            if session.ended_reason.is_some() || session.expired_at.is_some() {
-                return Ok(false);
-            }
+        if let Some(session_ref) = self.store.live_native_session(harness, native) {
             return Ok(self.recovery_ready(&session_ref).is_err());
         }
         Ok(false)
