@@ -1301,7 +1301,6 @@ impl Compaction {
             moved,
             requests,
             floor_declared,
-            mut ride_seq,
         ) = {
             let _guard = self.lock(session_ref).lock_owned().await;
             let _span = span("step_state");
@@ -1318,11 +1317,6 @@ impl Compaction {
             }
             Views::rebase_shared(&mut stored.views, entries, window);
             self.save(session_ref, &mut stored)?;
-            // The stamp a ride from this step carries, taken with the state it reports
-            // (the applied view above), whether or not the step rides.
-            let ride_seq = seq_declared
-                .then(|| self.next_statement_seq(session_ref))
-                .transpose()?;
             (
                 stored.setup.ready,
                 stored.setup.failed_at_ms,
@@ -1332,7 +1326,6 @@ impl Compaction {
                 stored.views.moved.clone(),
                 stored.requests.clone(),
                 stored.setup.signed_floor,
-                ride_seq,
             )
         };
         // A failed Setup is called again at the next step, never twice in one.
@@ -1360,15 +1353,11 @@ impl Compaction {
                 .insert(session_ref.to_owned());
         }
         // Whether the provider takes the signed floor in conditions, as its latest Setup
-        // found: read again when this step may have just called Setup. A Setup sets the
-        // provider's stamp, so a ride after it takes a stamp above the Setup's.
+        // found: read again when this step may have just called Setup.
         let floor_declared = if ready {
             floor_declared
         } else {
             let _guard = self.lock(session_ref).lock_owned().await;
-            ride_seq = seq_declared
-                .then(|| self.next_statement_seq(session_ref))
-                .transpose()?;
             self.load(session_ref)?.setup.signed_floor
         };
         // The request sends the history the applied view renders, not the whole
@@ -1420,18 +1409,31 @@ impl Compaction {
                     request_tokens = before.request_tokens, usable_tokens = before.usable_tokens,
                     pass, estimate_view = ?estimate_view,
                     "asked the compaction provider for a view before a step");
-                let mut conditions = facts.conditions(
-                    entries,
-                    moved.as_ref(),
-                    &self.steps.of(session_ref),
-                    floor_declared,
-                );
+                // What the ride states about the runner that can move while this step
+                // waits (the applied view, and the size reading of the newest request) is
+                // read here, in one locked section, with the ride's stamp. A notice built
+                // at any other moment then has either a lower stamp and the same or older
+                // state, or a higher stamp and the same or newer state, and the provider
+                // can order the two by stamp alone. A stamp taken earlier in the step
+                // would let a notice built in between carry a higher stamp with an older
+                // reading than this ride's. Taken after a Setup this step made, it is
+                // above that Setup's stamp.
+                let (reading, ride_seq, ride_applied) = {
+                    let _guard = self.lock(session_ref).lock_owned().await;
+                    let ride_applied = self.load(session_ref)?.views.applied_name();
+                    let ride_seq = seq_declared
+                        .then(|| self.next_statement_seq(session_ref))
+                        .transpose()?;
+                    (self.steps.of(session_ref), ride_seq, ride_applied)
+                };
+                let mut conditions =
+                    facts.conditions(entries, moved.as_ref(), &reading, floor_declared);
                 if let Some(seq) = ride_seq {
                     conditions = conditions.with_statement_seq(seq, true);
                 }
                 let mut request =
                     RideRequest::new(ride.causes.clone(), ride.deadline_ms, conditions);
-                if let Some(applied) = applied.clone() {
+                if let Some(applied) = ride_applied {
                     request = request.with_applied_view(applied);
                 }
                 if let Some(tokens) = ride.request_tokens {
