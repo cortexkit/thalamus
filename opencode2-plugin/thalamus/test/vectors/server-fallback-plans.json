@@ -1,0 +1,692 @@
+{
+  "cases": [
+    {
+      "name": "untouched",
+      "plan": {
+        "drop": {},
+        "items": [
+          {
+            "item": "entry",
+            "mid": "before",
+            "ordinal": 1,
+            "parts": [
+              {
+                "id": "text",
+                "prefix": false
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "msg_1d08c92ef001CBqZN67Lz42Umx",
+            "ordinal": 2,
+            "parts": [
+              {
+                "id": "0",
+                "prefix": false
+              },
+              {
+                "id": "1",
+                "prefix": false
+              },
+              {
+                "id": "2",
+                "prefix": false
+              },
+              {
+                "id": "3",
+                "prefix": false
+              },
+              {
+                "id": "4",
+                "prefix": false
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "after",
+            "ordinal": 3,
+            "parts": [
+              {
+                "id": "text",
+                "prefix": false
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "answer",
+            "ordinal": 4,
+            "parts": [
+              {
+                "id": "0",
+                "prefix": false
+              }
+            ]
+          }
+        ],
+        "last_tag": 0,
+        "through": "answer"
+      }
+    },
+    {
+      "name": "boundary_only_drop",
+      "plan": {
+        "drop": {
+          "msg_1d08c92ef001CBqZN67Lz42Umx": [
+            "0"
+          ]
+        },
+        "items": [
+          {
+            "item": "entry",
+            "mid": "before",
+            "ordinal": 1,
+            "parts": [
+              {
+                "id": "text",
+                "prefix": false
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "msg_1d08c92ef001CBqZN67Lz42Umx",
+            "ordinal": 2,
+            "parts": [
+              {
+                "id": "1",
+                "prefix": false
+              },
+              {
+                "id": "2",
+                "prefix": false
+              },
+              {
+                "id": "3",
+                "prefix": false
+              },
+              {
+                "id": "4",
+                "prefix": false
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "after",
+            "ordinal": 3,
+            "parts": [
+              {
+                "id": "text",
+                "prefix": false
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "answer",
+            "ordinal": 4,
+            "parts": [
+              {
+                "id": "0",
+                "prefix": false
+              }
+            ]
+          }
+        ],
+        "last_tag": 0,
+        "through": "answer"
+      }
+    },
+    {
+      "name": "whole_reasoning_drop",
+      "plan": {
+        "drop": {
+          "msg_1d08c92ef001CBqZN67Lz42Umx": [
+            "0",
+            "1",
+            "4"
+          ]
+        },
+        "items": [
+          {
+            "item": "entry",
+            "mid": "before",
+            "ordinal": 1,
+            "parts": [
+              {
+                "id": "text",
+                "prefix": false
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "msg_1d08c92ef001CBqZN67Lz42Umx",
+            "ordinal": 2,
+            "parts": [
+              {
+                "id": "2",
+                "prefix": false
+              },
+              {
+                "id": "3",
+                "prefix": false
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "after",
+            "ordinal": 3,
+            "parts": [
+              {
+                "id": "text",
+                "prefix": false
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "answer",
+            "ordinal": 4,
+            "parts": [
+              {
+                "id": "0",
+                "prefix": false
+              }
+            ]
+          }
+        ],
+        "last_tag": 0,
+        "through": "answer"
+      }
+    },
+    {
+      "name": "usage_only_drop",
+      "plan": {
+        "drop": {
+          "msg_1d08c92ef001CBqZN67Lz42Umx": [
+            "4"
+          ]
+        },
+        "items": [
+          {
+            "item": "entry",
+            "mid": "before",
+            "ordinal": 1,
+            "parts": [
+              {
+                "id": "text",
+                "prefix": false
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "msg_1d08c92ef001CBqZN67Lz42Umx",
+            "ordinal": 2,
+            "parts": [
+              {
+                "id": "0",
+                "prefix": false
+              },
+              {
+                "id": "1",
+                "prefix": false
+              },
+              {
+                "id": "2",
+                "prefix": false
+              },
+              {
+                "id": "3",
+                "prefix": false
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "after",
+            "ordinal": 3,
+            "parts": [
+              {
+                "id": "text",
+                "prefix": false
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "answer",
+            "ordinal": 4,
+            "parts": [
+              {
+                "id": "0",
+                "prefix": false
+              }
+            ]
+          }
+        ],
+        "last_tag": 0,
+        "through": "answer"
+      }
+    },
+    {
+      "name": "new_signed_strip",
+      "plan": {
+        "drop": {
+          "msg_1d08c92ef001CBqZN67Lz42Umx": [
+            "0",
+            "1",
+            "4"
+          ]
+        },
+        "items": [
+          {
+            "item": "entry",
+            "mid": "msg_1d08c92ef001CBqZN67Lz42Umx",
+            "ordinal": 2,
+            "parts": [
+              {
+                "id": "2",
+                "prefix": false
+              },
+              {
+                "id": "3",
+                "prefix": false
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "after",
+            "ordinal": 3,
+            "parts": [
+              {
+                "id": "text",
+                "prefix": false
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "answer",
+            "ordinal": 4,
+            "parts": [
+              {
+                "id": "0",
+                "prefix": false
+              }
+            ]
+          }
+        ],
+        "last_tag": 0,
+        "through": "answer"
+      }
+    },
+    {
+      "name": "new_signed_strip_untouched",
+      "plan": {
+        "drop": {},
+        "items": [
+          {
+            "item": "entry",
+            "mid": "before",
+            "ordinal": 1,
+            "parts": [
+              {
+                "id": "text",
+                "prefix": false
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "msg_1d08c92ef001CBqZN67Lz42Umx",
+            "ordinal": 2,
+            "parts": [
+              {
+                "id": "0",
+                "prefix": false
+              },
+              {
+                "id": "1",
+                "prefix": false
+              },
+              {
+                "id": "2",
+                "prefix": false
+              },
+              {
+                "id": "3",
+                "prefix": false
+              },
+              {
+                "id": "4",
+                "prefix": false
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "after",
+            "ordinal": 3,
+            "parts": [
+              {
+                "id": "text",
+                "prefix": false
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "answer",
+            "ordinal": 4,
+            "parts": [
+              {
+                "id": "0",
+                "prefix": false
+              }
+            ]
+          }
+        ],
+        "last_tag": 0,
+        "through": "answer"
+      }
+    },
+    {
+      "name": "signed_floor",
+      "plan": {
+        "drop": {
+          "msg_1d08c92ef001CBqZN67Lz42Umx": [
+            "0",
+            "1",
+            "4"
+          ]
+        },
+        "items": [
+          {
+            "item": "entry",
+            "mid": "before",
+            "ordinal": 1,
+            "parts": [
+              {
+                "id": "text",
+                "prefix": false
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "msg_1d08c92ef001CBqZN67Lz42Umx",
+            "ordinal": 2,
+            "parts": [
+              {
+                "id": "2",
+                "prefix": false
+              },
+              {
+                "id": "3",
+                "prefix": false
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "after",
+            "ordinal": 3,
+            "parts": [
+              {
+                "id": "text",
+                "prefix": false
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "answer",
+            "ordinal": 4,
+            "parts": [
+              {
+                "id": "0",
+                "prefix": false
+              }
+            ]
+          }
+        ],
+        "last_tag": 0,
+        "through": "answer"
+      }
+    },
+    {
+      "name": "tool_input_edit_usage_drop",
+      "plan": {
+        "drop": {
+          "msg_1d08c92ef001CBqZN67Lz42Umx": [
+            "4"
+          ]
+        },
+        "items": [
+          {
+            "item": "entry",
+            "mid": "before",
+            "ordinal": 1,
+            "parts": [
+              {
+                "id": "text",
+                "prefix": false
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "msg_1d08c92ef001CBqZN67Lz42Umx",
+            "ordinal": 2,
+            "parts": [
+              {
+                "id": "0",
+                "prefix": false
+              },
+              {
+                "id": "1",
+                "prefix": false
+              },
+              {
+                "id": "2",
+                "prefix": false
+              },
+              {
+                "id": "3",
+                "prefix": false,
+                "replace": [
+                  {
+                    "field": "input.path",
+                    "value": "[compacted path]"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "after",
+            "ordinal": 3,
+            "parts": [
+              {
+                "id": "text",
+                "prefix": false
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "answer",
+            "ordinal": 4,
+            "parts": [
+              {
+                "id": "0",
+                "prefix": false
+              }
+            ]
+          }
+        ],
+        "last_tag": 0,
+        "through": "answer"
+      }
+    },
+    {
+      "name": "tool_input_edit_strip",
+      "plan": {
+        "drop": {
+          "msg_1d08c92ef001CBqZN67Lz42Umx": [
+            "4"
+          ]
+        },
+        "items": [
+          {
+            "item": "entry",
+            "mid": "before",
+            "ordinal": 1,
+            "parts": [
+              {
+                "id": "text",
+                "prefix": false
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "msg_1d08c92ef001CBqZN67Lz42Umx",
+            "ordinal": 2,
+            "parts": [
+              {
+                "id": "0",
+                "prefix": false
+              },
+              {
+                "id": "1",
+                "prefix": false
+              },
+              {
+                "id": "2",
+                "prefix": false
+              },
+              {
+                "id": "3",
+                "prefix": false,
+                "replace": [
+                  {
+                    "field": "input.path",
+                    "value": "[compacted path]"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "after",
+            "ordinal": 3,
+            "parts": [
+              {
+                "id": "text",
+                "prefix": false
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "answer",
+            "ordinal": 4,
+            "parts": [
+              {
+                "id": "0",
+                "prefix": false
+              }
+            ]
+          }
+        ],
+        "last_tag": 0,
+        "through": "answer"
+      }
+    },
+    {
+      "name": "numbered",
+      "plan": {
+        "drop": {},
+        "items": [
+          {
+            "item": "entry",
+            "mid": "before",
+            "ordinal": 1,
+            "parts": [
+              {
+                "id": "text",
+                "prefix": true,
+                "tag": 1
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "msg_1d08c92ef001CBqZN67Lz42Umx",
+            "ordinal": 2,
+            "parts": [
+              {
+                "id": "0",
+                "prefix": false
+              },
+              {
+                "id": "1",
+                "prefix": false
+              },
+              {
+                "id": "2",
+                "prefix": true,
+                "tag": 2
+              },
+              {
+                "id": "3",
+                "prefix": true,
+                "tag": 3
+              },
+              {
+                "id": "4",
+                "prefix": false
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "after",
+            "ordinal": 3,
+            "parts": [
+              {
+                "id": "text",
+                "prefix": true,
+                "tag": 4
+              }
+            ]
+          },
+          {
+            "item": "entry",
+            "mid": "answer",
+            "ordinal": 4,
+            "parts": [
+              {
+                "id": "0",
+                "prefix": true,
+                "tag": 5
+              }
+            ]
+          }
+        ],
+        "last_tag": 5,
+        "through": "answer"
+      }
+    }
+  ]
+}

@@ -8,6 +8,102 @@ use serde_json::{json, Value};
 use super::*;
 use crate::neutral::Known;
 
+fn server_fallback_row() -> Value {
+    serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/test-vectors/server-fallback-stored-v1/opencode2-stored-message.json"
+    )))
+    .unwrap()
+}
+
+/// The fallback boundary, genuine thinking and usage marker are ordinary signed
+/// reasoning to the mapper. Numbering must not rewrite them: the auth plugin needs
+/// the boundary signature and the genuine thinking/signature in their original order.
+#[test]
+fn server_fallback_mapping_and_numbering_keep_all_five_parts_in_order() {
+    let row = server_fallback_row();
+    let original = row.clone();
+    let mut mapped = entries(&[&row], 1, &Known::default()).unwrap();
+    let entry = &mapped[0];
+    assert_eq!(entry.role, Role::Assistant);
+    assert_eq!(
+        kinds(entry),
+        ["reasoning", "reasoning", "text", "tool", "reasoning"]
+    );
+    assert_eq!(
+        entry
+            .parts
+            .iter()
+            .map(|part| part.id.as_str())
+            .collect::<Vec<_>>(),
+        ["0", "1", "2", "3", "4"]
+    );
+    for index in [0, 1, 4] {
+        assert_eq!(entry.parts[index].seal, Seal::Signed);
+        let PartBody::Reasoning { text, text_bytes } = &entry.parts[index].body else {
+            panic!("part {index} is not reasoning");
+        };
+        let stored = row["content"][index]["text"].as_str().unwrap();
+        assert_eq!(text.as_deref(), Some(stored));
+        assert_eq!(*text_bytes, Some(stored.len() as u64));
+    }
+    assert_eq!(
+        text_of(entry, 2),
+        row["content"][2]["text"].as_str().unwrap()
+    );
+    let PartBody::Tool(tool) = &entry.parts[3].body else {
+        panic!("part 3 is not a tool");
+    };
+    assert_eq!(tool.input, row["content"][3]["state"]["input"]);
+    assert_eq!(tool.status, ToolStatus::Completed);
+    let before = entry.parts.clone();
+    crate::neutral::number(20, &mut mapped);
+    assert_eq!(
+        mapped[0]
+            .parts
+            .iter()
+            .map(|part| part.tag)
+            .collect::<Vec<_>>(),
+        [None, None, Some(21), Some(22), None],
+        "reasoning takes no tag; the text and tool result take successive tags"
+    );
+    for (numbered, original) in mapped[0].parts.iter().zip(before) {
+        assert_eq!(numbered.id, original.id);
+        assert_eq!(numbered.body, original.body);
+        assert_eq!(numbered.seal, original.seal);
+    }
+    assert_eq!(
+        row, original,
+        "mapping and numbering must not mutate stored native signatures"
+    );
+}
+
+/// Tag cleanup is for reply text, not reasoning. Tag-bearing derivatives of all
+/// three reasoning parts prove the mapper bypasses clean_reply rather than merely
+/// passing invisible marker text that happens not to contain any tag notation.
+#[test]
+fn server_fallback_reasoning_bypasses_reply_tag_cleaning() {
+    let mut row = server_fallback_row();
+    let sign = '\u{a7}';
+    for index in [0, 1, 2, 4] {
+        let text = row["content"][index]["text"].as_str().unwrap();
+        row["content"][index]["text"] = json!(format!("{sign}35{sign} {text}"));
+    }
+    let original = row.clone();
+    let mapped = entries(&[&row], 1, &Known::default()).unwrap();
+    for index in [0, 1, 4] {
+        let PartBody::Reasoning { text, .. } = &mapped[0].parts[index].body else {
+            panic!("part {index} is not reasoning");
+        };
+        assert_eq!(text.as_deref(), row["content"][index]["text"].as_str());
+    }
+    assert_eq!(
+        text_of(&mapped[0], 2),
+        "I will read the project overview first."
+    );
+    assert_eq!(row, original);
+}
+
 fn row(id: &str, kind: &str, created: u64, fields: Value) -> Value {
     let mut row = json!({"id": id, "type": kind, "time": {"created": created}});
     for (key, value) in fields.as_object().unwrap() {

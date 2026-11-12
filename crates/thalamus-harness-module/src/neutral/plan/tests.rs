@@ -16,6 +16,9 @@ fn unbound() -> cortexkit_role_compaction::rules::ProviderRules {
 }
 use crate::neutral::{number, opencode2, Known};
 
+#[path = "server_fallback_tests.rs"]
+mod server_fallback;
+
 /// A window numbered above `checkpoint`, after a cut whose message none of these tests'
 /// entries hold.
 fn window(checkpoint: u64) -> crate::neutral::views::WindowBase {
