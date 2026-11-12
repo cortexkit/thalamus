@@ -779,3 +779,28 @@ async fn a_run_completing_after_a_refusal_leaves_no_trace() {
     let relay = f.runner.store.routing.read().unwrap().clone().unwrap();
     assert_eq!(relay.account_wait(&session, &run), None);
 }
+
+/// Routing is asked about a run's model under the provider the run was started on, not
+/// under the name the auth plugin's host registers that model with. A plugin that asks
+/// about some other model keeps its own provider name: the run says nothing about it.
+#[tokio::test]
+async fn routing_is_asked_under_the_runs_provider_not_the_plugins_name_for_it() {
+    // The run is started on `anthropic`/`opus` ([`send`]).
+    let (f, _binding, session, fake) = started(false).await;
+    for (model, sent_as) in [("opus", "anthropic"), ("another", "plugins-name")] {
+        f.runner
+            .route_account_reply(
+                &session,
+                &json!({"op": "account_for", "provider": "plugins-name", "model": model}),
+            )
+            .await;
+        let calls = fake.calls.lock().unwrap();
+        let (_, _, asked) = calls
+            .iter()
+            .rev()
+            .find(|(_, method, _)| method == "route.account_for")
+            .expect("routing was asked");
+        assert_eq!(asked["model"], model, "{asked}");
+        assert_eq!(asked["provider"], sent_as, "{asked}");
+    }
+}

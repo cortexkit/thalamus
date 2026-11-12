@@ -193,6 +193,17 @@ impl Runner {
                 return Selection::of(Admission::Unavailable("store"));
             }
         };
+        // An auth plugin names the provider as its host registers it, which need not be
+        // the name routing knows the model's route by: antigravity-auth registers
+        // Google's models under a provider of its own name, and routing, asked about
+        // that name, finds no credential and refuses. The run was started on the
+        // route's own provider and model, so when the plugin asks about the run's model
+        // the run's provider is the one sent. A question about any other model is the
+        // plugin's own business and keeps the plugin's name.
+        let provider = match &run.model {
+            Some(route) if route.model == model => route.provider.as_str(),
+            _ => provider,
+        };
         // A run started under the caller's routing decision checked it with routing at
         // its start: its later requests for that same provider and model reuse that
         // answer, and any request it still makes carries the decision.
