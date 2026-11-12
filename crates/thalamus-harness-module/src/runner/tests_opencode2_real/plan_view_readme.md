@@ -51,10 +51,10 @@ the OpenCode 2 test finishes and all six expected cases are present; the final
 file check also catches a filtered-out finalizer. Checksums are written once.
 
 ```sh
-bash probes/opencode-linux/fetch.sh /opt/plan-view-hosts/oc2
-bash probes/claude-code-linux/fetch.sh /opt/plan-view-hosts/cc
-THALAMUS_OPENCODE2_BIN=/opt/plan-view-hosts/oc2/opencode \
-THALAMUS_CLAUDE_CODE_BIN=/opt/plan-view-hosts/cc/claude \
+bash probes/opencode-linux/fetch.sh target/scratch/plan-view-hosts/oc2
+bash probes/claude-code-linux/fetch.sh target/scratch/plan-view-hosts/cc
+THALAMUS_OPENCODE2_BIN="$PWD/target/scratch/plan-view-hosts/oc2/opencode" \
+THALAMUS_CLAUDE_CODE_BIN="$PWD/target/scratch/plan-view-hosts/cc/claude" \
 THALAMUS_PLAN_VIEW_RECORD_DIR=crates/thalamus-harness-module/test-vectors/session-plan-view-v1 \
 cargo test --locked -p thalamus-harness-module --features test-support --lib plan_view -- \
   --include-ignored --skip real_pi_head_refuses_plan_view --test-threads=1 --nocapture
