@@ -388,6 +388,12 @@ impl Endpoint {
                     .runner
                     .live_native_session(crate::opencode2::HARNESS, &session)
                 {
+                    if self.runner.pending_native_stop(&reference).unwrap_or(true) {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            json!({"error": "recovering"}),
+                        );
+                    }
                     self.runner.declare_outbox(&reference, value["outbox"] == 1);
                     return match self.outbox(&reference, &session, &value).await {
                         Ok(acks) => (StatusCode::OK, acks),
@@ -420,6 +426,12 @@ impl Endpoint {
             // Not a session the module hosts: the plugin leaves it alone.
             return (StatusCode::OK, json!({"managed": false}));
         };
+        if self.runner.pending_native_stop(&reference).unwrap_or(true) {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "recovering"}),
+            );
+        }
         // A plugin that keeps a report queue says so in every request; one that doesn't
         // is served as before ([`crate::runner::outbox`]).
         self.runner.declare_outbox(&reference, value["outbox"] == 1);
@@ -1067,6 +1079,104 @@ impl Endpoint {
 #[cfg(test)]
 mod tests {
     use super::{bring_in_failure, runs_first_request, BUSY_PASS};
+
+    /// An adopted native binding can precede its pending Stop's acknowledgement.
+    /// Tool admission must consult the durable intent, not only that binding.
+    #[tokio::test]
+    async fn a_pending_stored_stop_fences_an_adopted_opencode_plugin_tool() {
+        use super::*;
+        use crate::runner::stand_in::{fixture, owner};
+        let f = fixture();
+        let mut send = json!({"prompt":"hello", "send_id":"stop-before-tool",
+            "model":{"provider":"anthropic","model":"claude-opus-5"}});
+        send["plan"] = crate::pi_head::open::tests::head_plan(false, false, false);
+        let sent = f.call(&owner(), "session.send", send).await.unwrap();
+        let reference = owner().session_ref().unwrap();
+        f.observe(&reference).await;
+        let record = f.runner.session(&reference).unwrap().unwrap();
+        let native = record.host.as_ref().unwrap().id.0.clone();
+        let host = Arc::new(Opencode2Host::new(
+            f.ledger.clone(),
+            crate::opencode2::Config {
+                executable: "/not-executed/opencode".into(),
+                plugin: "/not-loaded/plugin".into(),
+                providers: json!({}),
+                hosts: Default::default(),
+            },
+            f._dir.path(),
+        ));
+        host.attached.lock().unwrap().insert(
+            record.key.clone(),
+            crate::opencode2::Attached {
+                session: thalamus_harness::contract::SessionId(native.clone()),
+                reference: reference.clone(),
+                directory: "/project".into(),
+            },
+        );
+        let endpoint = Endpoint::new(f.runner.clone(), host);
+        let intent = crate::runner::store::deferred_interrupts::Intent {
+            run_id: sent["run_id"].as_str().unwrap().into(),
+            native_session: native.clone(),
+            expected_host: thalamus_harness::process_identity::read_identity(std::process::id())
+                .unwrap()
+                .unwrap(),
+            restore_epoch: None,
+            lineage: record.lineage,
+        };
+        f.store
+            .with_conn_fenced(|tx| {
+                tx.execute(
+                    "INSERT INTO harness_runner_deferred_interrupts VALUES (?1,?2,?3)",
+                    rusqlite::params![
+                        reference,
+                        intent.run_id,
+                        serde_json::to_string(&intent).unwrap()
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        f.provider.tool_replies.lock().unwrap().insert(
+            ("aft".into(), "bash".into()),
+            json!({"content":[{"type":"text","text":"RAN"}]}),
+        );
+        f.provider.requests.lock().unwrap().clear();
+        let call = json!({"session_id":native,"request_id":uuid::Uuid::new_v4(),
+            "call_id":"after-stop","tool":"bash","args":{"command":"echo must-wait"}});
+        let (status, reply) = endpoint
+            .exchange(endpoint.token(), TOOLS_EXECUTE, call.clone())
+            .await;
+        assert!(
+            f.provider.requests.lock().unwrap().is_empty(),
+            "the stopped run reached a tool provider"
+        );
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+        assert_eq!(reply, json!({"error":"recovering"}));
+        // Settling the intent removes only the Stop gate; this same valid call can run.
+        f.store
+            .with_conn_fenced(|tx| {
+                tx.execute(
+                    "DELETE FROM harness_runner_deferred_interrupts WHERE session_ref=?1",
+                    [&reference],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let (status, reply) = endpoint
+            .exchange(endpoint.token(), TOOLS_EXECUTE, call)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert!(reply.get("result").is_some(), "{reply}");
+        assert!(
+            f.provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, body)| body["name"] == "bash"),
+            "the control tool call never ran"
+        );
+    }
 
     /// The value of constant `name` as `source` declares it, from the line declaring it.
     fn declared_ms(source: &str, name: &str) -> u64 {
