@@ -129,16 +129,20 @@ async fn a_transient_failure_backs_the_account_off_for_the_providers_wait() {
     )
     .await;
     assert_eq!(ended.error.as_ref().unwrap()["class"], "transient");
-    let o = observed(&fake, 2).await;
-    assert_eq!(kinds(&o), ["transient_backoff", "run_finished"], "{o:?}");
-    let admission = o[0]["admission_id"].as_str().unwrap();
-    assert_eq!(o[1]["admission_id"], admission);
+    let o = observed(&fake, 3).await;
+    assert_eq!(
+        kinds(&o),
+        ["admission_started", "transient_backoff", "run_finished"],
+        "{o:?}"
+    );
+    let admission = o[1]["admission_id"].as_str().unwrap();
+    assert_eq!(o[2]["admission_id"], admission);
     println!(
         "transient_backoff body: {}",
-        serde_json::to_string(&o[0]).unwrap()
+        serde_json::to_string(&o[1]).unwrap()
     );
     assert_eq!(
-        o[0],
+        o[1],
         json!({"kind": "transient_backoff", "admission_id": admission,
             "event_id": format!("{admission}:end:transient_backoff"),
             "retry_at_ms": FAILED_AT + 2_500})
@@ -156,9 +160,13 @@ async fn a_transient_failure_without_a_wait_backs_off_for_routings_default() {
         json!({"type": "provider.internal", "message": "overloaded", "status": 503}),
     )
     .await;
-    let o = observed(&fake, 2).await;
-    assert_eq!(kinds(&o), ["transient_backoff", "run_finished"], "{o:?}");
-    assert_eq!(o[0]["retry_at_ms"], FAILED_AT + 5_000);
+    let o = observed(&fake, 3).await;
+    assert_eq!(
+        kinds(&o),
+        ["admission_started", "transient_backoff", "run_finished"],
+        "{o:?}"
+    );
+    assert_eq!(o[1]["retry_at_ms"], FAILED_AT + 5_000);
 }
 
 /// A rate limit already reached routing as `account_limit_exhausted` (here the auth
@@ -184,10 +192,14 @@ async fn a_rate_limit_is_reported_as_account_limit_exhausted_only() {
     )
     .await;
     assert_eq!(ended.error.as_ref().unwrap()["class"], "transient");
-    let o = observed(&fake, 2).await;
+    let o = observed(&fake, 3).await;
     assert_eq!(
         kinds(&o),
-        ["account_limit_exhausted", "run_finished"],
+        [
+            "admission_started",
+            "account_limit_exhausted",
+            "run_finished"
+        ],
         "{o:?}"
     );
 }
@@ -206,12 +218,16 @@ async fn a_rate_limit_no_report_covered_backs_the_account_off_once() {
             "retryAfterMs": 30_000}),
     )
     .await;
-    let o = observed(&fake, 2).await;
-    assert_eq!(kinds(&o), ["transient_backoff", "run_finished"], "{o:?}");
-    let admission = o[0]["admission_id"].as_str().unwrap();
-    assert_eq!(o[1]["admission_id"], admission);
+    let o = observed(&fake, 3).await;
     assert_eq!(
-        o[0],
+        kinds(&o),
+        ["admission_started", "transient_backoff", "run_finished"],
+        "{o:?}"
+    );
+    let admission = o[1]["admission_id"].as_str().unwrap();
+    assert_eq!(o[2]["admission_id"], admission);
+    assert_eq!(
+        o[1],
         json!({"kind": "transient_backoff", "admission_id": admission,
             "event_id": format!("{admission}:end:transient_backoff"),
             "retry_at_ms": FAILED_AT + 30_000})
@@ -238,9 +254,13 @@ async fn a_dropped_limit_report_leaves_the_rate_limit_to_back_the_account_off() 
         json!({"type": "provider.rate-limit", "message": "slow down"}),
     )
     .await;
-    let o = observed(&fake, 2).await;
-    assert_eq!(kinds(&o), ["transient_backoff", "run_finished"], "{o:?}");
-    assert_eq!(o[0]["retry_at_ms"], FAILED_AT + 5_000);
+    let o = observed(&fake, 3).await;
+    assert_eq!(
+        kinds(&o),
+        ["admission_started", "transient_backoff", "run_finished"],
+        "{o:?}"
+    );
+    assert_eq!(o[1]["retry_at_ms"], FAILED_AT + 5_000);
 }
 
 /// A run routing admitted nothing for, such as one whose host chose its own account,
@@ -251,8 +271,8 @@ async fn a_run_routing_admitted_nothing_for_sends_nothing() {
     let (f, binding, session, fake) = started(true).await;
     f.host.answer(&f.host.only(), "done");
     f.observe(&session).await;
-    let o = observed(&fake, 1).await;
-    assert_eq!(kinds(&o), ["run_finished"], "{o:?}");
+    let o = observed(&fake, 2).await;
+    assert_eq!(kinds(&o), ["admission_started", "run_finished"], "{o:?}");
     send(&f, &binding, &session, "second").await;
     fail(
         &f,
@@ -261,8 +281,8 @@ async fn a_run_routing_admitted_nothing_for_sends_nothing() {
             "status": 503, "retryAfterMs": 2_500}),
     )
     .await;
-    let o = observed(&fake, 1).await;
-    assert_eq!(kinds(&o), ["run_finished"], "{o:?}");
+    let o = observed(&fake, 2).await;
+    assert_eq!(kinds(&o), ["admission_started", "run_finished"], "{o:?}");
 }
 
 /// The provider refused the run's API key with a 401, and OpenCode 2's retries didn't
@@ -275,16 +295,20 @@ async fn an_api_key_the_provider_refused_is_reported_as_credential_refused_once(
     let error = ended.error.as_ref().unwrap();
     assert_eq!(error["class"], "auth_required", "{error}");
     assert_eq!(error["status"], 401, "{error}");
-    let o = observed(&fake, 2).await;
-    assert_eq!(kinds(&o), ["credential_refused", "run_finished"], "{o:?}");
-    let admission = o[0]["admission_id"].as_str().unwrap();
-    assert_eq!(o[1]["admission_id"], admission);
+    let o = observed(&fake, 3).await;
+    assert_eq!(
+        kinds(&o),
+        ["admission_started", "credential_refused", "run_finished"],
+        "{o:?}"
+    );
+    let admission = o[1]["admission_id"].as_str().unwrap();
+    assert_eq!(o[2]["admission_id"], admission);
     println!(
         "credential_refused body: {}",
-        serde_json::to_string(&o[0]).unwrap()
+        serde_json::to_string(&o[1]).unwrap()
     );
     assert_eq!(
-        o[0],
+        o[1],
         json!({"kind": "credential_refused", "admission_id": admission,
             "event_id": format!("{admission}:end:credential_refused")})
     );
@@ -298,13 +322,21 @@ async fn a_refused_sign_in_or_unknown_method_sends_no_credential_refused() {
     for method in ["oauth", "chatgpt", "antigravity"] {
         let (f, _binding, session, fake) = started_as(method).await;
         fail(&f, &session, refused_401()).await;
-        let o = observed(&fake, 1).await;
-        assert_eq!(kinds(&o), ["run_finished"], "{method}: {o:?}");
+        let o = observed(&fake, 2).await;
+        assert_eq!(
+            kinds(&o),
+            ["admission_started", "run_finished"],
+            "{method}: {o:?}"
+        );
     }
     let (f, _binding, session, fake) = started(true).await;
     fail(&f, &session, refused_401()).await;
-    let o = observed(&fake, 1).await;
-    assert_eq!(kinds(&o), ["run_finished"], "no method: {o:?}");
+    let o = observed(&fake, 2).await;
+    assert_eq!(
+        kinds(&o),
+        ["admission_started", "run_finished"],
+        "no method: {o:?}"
+    );
 }
 
 /// A refused key on a run routing admitted nothing for is the host's own credential, not
@@ -315,12 +347,12 @@ async fn a_refused_key_on_a_run_routing_admitted_nothing_for_sends_nothing() {
     let (f, binding, session, fake) = started_as("apikey").await;
     f.host.answer(&f.host.only(), "done");
     f.observe(&session).await;
-    let o = observed(&fake, 1).await;
-    assert_eq!(kinds(&o), ["run_finished"], "{o:?}");
+    let o = observed(&fake, 2).await;
+    assert_eq!(kinds(&o), ["admission_started", "run_finished"], "{o:?}");
     send(&f, &binding, &session, "second").await;
     fail(&f, &session, refused_401()).await;
-    let o = observed(&fake, 1).await;
-    assert_eq!(kinds(&o), ["run_finished"], "{o:?}");
+    let o = observed(&fake, 2).await;
+    assert_eq!(kinds(&o), ["admission_started", "run_finished"], "{o:?}");
 }
 
 /// Routing's refusal of one of the run's model requests, asked as a host whose request is
@@ -585,11 +617,11 @@ async fn a_plugin_asking_for_refusals_is_told_none_where_routing_refused_nothing
 
 /// A usage limit routing heard of from the auth plugin's `exhausted` report, for the run's
 /// held admission, builds the run's error with the report's reset time; routing still
-/// hears the run's end read from the host's 429, exactly as before: the limit once, then
+/// hears the run's end read from the host's 429: after the start, the limit once, then
 /// the release, and no backoff the rebuilt error (a transient class with no 429) would
 /// otherwise have asked for.
 #[tokio::test]
-async fn a_reported_limit_builds_the_error_and_routing_hears_what_it_heard_before() {
+async fn a_reported_limit_builds_the_error_without_adding_backoff() {
     let (f, binding, session, fake) = started_as("apikey").await;
     f.runner
         .route_account(
@@ -618,12 +650,53 @@ async fn a_reported_limit_builds_the_error_and_routing_hears_what_it_heard_befor
         head["last_run_error"]["provider_code"], "account_limit_exhausted",
         "{head}"
     );
-    let o = observed(&fake, 2).await;
+    let o = observed(&fake, 3).await;
     assert_eq!(
         kinds(&o),
-        ["account_limit_exhausted", "run_finished"],
+        [
+            "admission_started",
+            "account_limit_exhausted",
+            "run_finished"
+        ],
         "{o:?}"
     );
+}
+
+/// A routing decision pins the run's account. Reusing it for a later model
+/// request makes no new admission and must not restart the same reservation.
+#[tokio::test]
+async fn a_decision_runs_reused_admission_sends_no_second_start() {
+    let f = super::super::tests::fixture();
+    let binding = super::super::tests::owner();
+    let session = binding.session_ref().unwrap();
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    f.runner.set_routing(relay.clone());
+    f.call(
+        &binding,
+        "session.send",
+        json!({"prompt":"hello", "send_id":"decided",
+        "route_decision_id":"d1", "model":{"provider":"anthropic","model":"opus"}}),
+    )
+    .await
+    .unwrap();
+    f.observe(&session).await;
+    crate::routing::tests::flush_starts(&relay);
+    assert_eq!(relay.snapshot()["account_for"]["chosen"], 1);
+    assert_eq!(relay.snapshot()["observations"]["total"], 1);
+    let first = fake.observations(1).await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["kind"], "admission_started");
+    assert!(first[0]["run_id"].is_string());
+    admit(&f, &session).await;
+    crate::routing::tests::flush_starts(&relay);
+    assert_eq!(relay.snapshot()["account_for"]["chosen"], 1);
+    assert_eq!(relay.snapshot()["observations"]["total"], 1);
+    // Draining also flushes starts, so no scheduled work can hide a second one.
+    relay
+        .drain(tokio::time::Instant::now() + std::time::Duration::from_secs(3))
+        .await;
+    assert_eq!(fake.observations(1).await, first);
 }
 
 /// The module's own gateway classified the 429 (`Runner::rate_limited`), naming no reset:
@@ -655,10 +728,14 @@ async fn a_gateway_limit_without_a_reset_builds_the_error_without_one() {
     assert_eq!(error["status"], 429, "{error}");
     assert!(error.get("resets_at_ms").is_none(), "{error}");
     assert!(error.get("retry_after_secs").is_none(), "{error}");
-    let o = observed(&fake, 2).await;
+    let o = observed(&fake, 3).await;
     assert_eq!(
         kinds(&o),
-        ["account_limit_exhausted", "run_finished"],
+        [
+            "admission_started",
+            "account_limit_exhausted",
+            "run_finished"
+        ],
         "{o:?}"
     );
 }
@@ -683,9 +760,13 @@ async fn routing_hears_the_hosts_error_when_the_runs_error_is_rebuilt() {
         ended.error.as_ref().unwrap()["provider_code"],
         "account_selection_refused"
     );
-    let o = observed(&fake, 2).await;
-    assert_eq!(kinds(&o), ["transient_backoff", "run_finished"], "{o:?}");
-    assert_eq!(o[0]["retry_at_ms"], FAILED_AT + 2_500);
+    let o = observed(&fake, 3).await;
+    assert_eq!(
+        kinds(&o),
+        ["admission_started", "transient_backoff", "run_finished"],
+        "{o:?}"
+    );
+    assert_eq!(o[1]["retry_at_ms"], FAILED_AT + 2_500);
 }
 
 /// Anything showing the run went on after the account event leaves the host's error as
@@ -802,5 +883,39 @@ async fn routing_is_asked_under_the_runs_provider_not_the_plugins_name_for_it() 
             .expect("routing was asked");
         assert_eq!(asked["model"], model, "{asked}");
         assert_eq!(asked["provider"], sent_as, "{asked}");
+    }
+}
+
+/// Routing refuses a provider id it doesn't know as `invalid_request` naming `provider`.
+/// It judged no account then, so a plugin that asks for refusals is told none and sends
+/// on its own account, and the run ends as its host says. Any other `invalid_request` is
+/// a refusal like the rest: told to the plugin as final, and what the run ends on.
+#[tokio::test]
+async fn an_unknown_provider_id_is_no_refusal_to_tell_a_plugin() {
+    for (field, told) in [("provider", false), ("model", true)] {
+        let (f, _binding, session, fake) = started(false).await;
+        *fake.answer.lock().unwrap() = Err(json!({"code": "invalid_request",
+            "message": "unknown provider id", "detail": {"field": field}}));
+        let reply = f
+            .runner
+            .route_account_reply(&session, &question(true))
+            .await;
+        if told {
+            assert_eq!(
+                reply,
+                json!({"choice": null, "refused": {"code": "account_selection_final",
+                    "routing_code": "invalid_request"}}),
+                "field: {field}"
+            );
+        } else {
+            assert_eq!(reply, json!({"choice": null}), "field: {field}");
+        }
+        let error = fail(&f, &session, cut_stream()).await.error.unwrap();
+        if told {
+            assert_eq!(error["provider_code"], "account_selection_final", "{error}");
+        } else {
+            assert_eq!(error["provider_code"], "provider.transport", "{error}");
+            assert!(error.get("routing_code").is_none(), "{error}");
+        }
     }
 }

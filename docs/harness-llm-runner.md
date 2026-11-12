@@ -286,7 +286,17 @@ prompt.
   empty).
 - **Routed accounts.** When routing admitted the account a run's model requests went
   out on, the runner reports on that admission (`route.account_observe`, under its
-  `admission_id`). A rate limit becomes `account_limit_exhausted`: every 429 the Claude
+  `admission_id`). Handing on a chosen account queues one `admission_started`, naming
+  the run, with event id `<admission_id>:handed:admission_started`; it does not wait for
+  the reply to end. A later request that reuses the admission under a routing decision
+  sends no second start. Starts wait in memory for an outbox writer so account selection
+  never waits on the store; a process crash can lose a pending start, whose reservation
+  routing then lets lapse. An auth plugin's `served` report becomes one `attempt`, with
+  the run, served account and credential ids, even without headers. When present, headers
+  have lowercased names and carry the known upstream origin. If the plugin served another
+  account, the attempt names the reported account and credential (when supplied), but
+  carries no headers or origin; a limit or refused-key report for another account is
+  dropped. A rate limit becomes `account_limit_exhausted`: every 429 the Claude
   Code gateway sees, and an auth plugin's `exhausted` report. A run that ends on a
   transient provider failure that is no rate limit (an overloaded provider, a 5xx, a
   connection lost after the host's own retries) becomes `transient_backoff` on the run's

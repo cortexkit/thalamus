@@ -2102,6 +2102,17 @@ async fn a_runs_first_request_is_admitted_for_it_before_its_prompt_lands() {
         credential_id: "c".into(),
     };
     assert_eq!(admit().await, Admission::Chosen(routed.clone()));
+    // The gateway has an account before any reply or served report exists. Routing
+    // must hear its start now, even if the prompt never lands.
+    crate::routing::tests::flush_starts(&relay);
+    let started = fake.observations(1).await;
+    assert_eq!(started.len(), 1);
+    let admission = started[0]["admission_id"].as_str().unwrap();
+    assert_eq!(
+        started[0],
+        json!({"kind": "admission_started", "run_id": run,
+        "admission_id": admission, "event_id": format!("{admission}:handed:admission_started")})
+    );
     assert_eq!(
         relay.run_choice(&reference, &run, "anthropic", model),
         Some(routed),
@@ -2125,9 +2136,11 @@ async fn a_runs_first_request_is_admitted_for_it_before_its_prompt_lands() {
         reported_run_state(&runner, &reference, &run).as_deref(),
         Some("error")
     );
-    let observed = fake.observations(1).await;
-    assert_eq!(observed[0]["kind"], "run_finished", "{observed:?}");
-    assert_eq!(observed[0]["run_id"], run.as_str());
+    let observed = fake.observations(2).await;
+    assert_eq!(observed.len(), 2);
+    assert_eq!(observed[1]["kind"], "run_finished", "{observed:?}");
+    assert_eq!(observed[1]["run_id"], run.as_str());
+    assert_eq!(observed[1]["admission_id"], admission);
     assert_eq!(relay.run_choice(&reference, &run, "anthropic", model), None);
     assert_eq!(admit().await, Admission::NoRun);
 }

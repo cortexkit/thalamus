@@ -1136,13 +1136,21 @@ async fn real_claude_code_runs_first_request_goes_out_on_the_account_routing_cho
         tokens.iter().all(|token| token == "Bearer token-two"),
         "{tokens:?}"
     );
-    // The served answer was reported for the run's own admission.
-    let observed = routed.fake.observations(1).await;
-    let started = observed
+    // The hand-over start binds the run's admission; the served reply is a separate
+    // attempt on that admission, not the signal that the admission started.
+    let observed = routed.fake.observations(2).await;
+    let attempt = observed
         .iter()
-        .find(|o| o["kind"] == "admission_started")
+        .find(|o| o["kind"] == "attempt")
         .unwrap_or_else(|| panic!("{observed:?}"));
-    assert_eq!(started["run_id"], run, "{observed:?}");
+    assert_eq!(attempt["run_id"], run, "{observed:?}");
+    assert_eq!(attempt["served_account_id"], "acct-2");
+    assert!(
+        observed.iter().any(|o| o["kind"] == "admission_started"
+            && o["run_id"] == run
+            && o["admission_id"] == attempt["admission_id"]),
+        "{observed:?}"
+    );
 }
 
 /// A turn that ends on the provider's refusal carries the runner contract's class for
