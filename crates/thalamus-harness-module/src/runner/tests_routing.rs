@@ -443,10 +443,14 @@ async fn refusals_and_unreachable_routing_build_errors_only_when_withheld() {
             json!({"class": "permanent", "provider_code": "account_selection_final",
                 "routing_code": "route_state_unavailable", "retry_after_secs": 60.0}),
         ),
+        // A hold names when to ask again, counted from the answer (the runner's clock is
+        // 60 s before FAILED_AT when routing answers); the account's reset stays apart.
         (
-            json!({"code": "account_hold", "detail": {"until_ms": 4_102_444_800_000u64}}),
+            json!({"code": "account_hold", "detail": {"until_ms": FAILED_AT - 29_500,
+                "reset_at_ms": 4_102_444_800_000u64}}),
             json!({"class": "transient", "provider_code": "account_limit_exhausted",
-                "routing_code": "account_hold", "resets_at_ms": 4_102_444_800_000u64}),
+                "routing_code": "account_hold", "retry_after_secs": 31.0,
+                "resets_at_ms": 4_102_444_800_000u64}),
         ),
         // Unreachable: the fake answers a refusal naming no code as a call nothing answered.
         (
@@ -460,6 +464,7 @@ async fn refusals_and_unreachable_routing_build_errors_only_when_withheld() {
             if refusal.is_null() {
                 fake.unreachable.store(true, Relaxed);
             }
+            f.clock.store(FAILED_AT - 60_000, SeqCst);
             refuse(&f, &fake, &session, refusal.clone(), withheld).await;
             fake.unreachable.store(false, Relaxed);
             let ended = fail(&f, &session, cut_stream()).await;

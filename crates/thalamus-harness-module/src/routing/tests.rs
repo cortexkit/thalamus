@@ -2091,27 +2091,51 @@ fn each_account_event_builds_its_run_error() {
 }
 
 /// The times a refusal names are read under either spelling, each kept in its own member:
-/// a wait in seconds, a reset or a hold's end as a time of day. Values that aren't finite,
+/// when to ask again in seconds, the account's reset as a time of day. A hold's `until_ms`
+/// is when to ask again, counted in whole seconds from the answer and rounded up, never
+/// the account's reset; a `retry_after_s` beside it wins. Values that aren't finite,
 /// non-negative numbers are left out.
 #[test]
 fn refusal_timing_reads_each_spelling_into_its_own_member() {
     assert_eq!(
-        refusal_timing(&json!({"retry_after_s": 120, "reset_at_ms": 9_000})),
+        refusal_timing(&json!({"retry_after_s": 120, "reset_at_ms": 9_000}), 100),
         (Some(120.0), Some(9_000))
     );
     assert_eq!(
-        refusal_timing(&json!({"retry_after_secs": 1.5, "resets_at_ms": 7_000})),
+        refusal_timing(
+            &json!({"retry_after_secs": 1.5, "resets_at_ms": 7_000}),
+            100
+        ),
         (Some(1.5), Some(7_000))
     );
+    // A hold naming `until_ms` only: 5_100 - 100 is 5 s; 5_101 rounds up to 6 s.
     assert_eq!(
-        refusal_timing(&json!({"until_ms": 5_100})),
-        (None, Some(5_100))
+        refusal_timing(&json!({"until_ms": 5_100}), 100),
+        (Some(5.0), None)
     );
     assert_eq!(
-        refusal_timing(&json!({"retry_after_secs": -1.0, "reset_at_ms": -5})),
+        refusal_timing(&json!({"until_ms": 5_101}), 100),
+        (Some(6.0), None)
+    );
+    // A hold time already past means ask again at once, never a negative wait.
+    assert_eq!(
+        refusal_timing(&json!({"until_ms": 50}), 100),
+        (Some(0.0), None)
+    );
+    // A hold that names the account's reset too sets both members.
+    assert_eq!(
+        refusal_timing(&json!({"until_ms": 5_100, "reset_at_ms": 9_000}), 100),
+        (Some(5.0), Some(9_000))
+    );
+    assert_eq!(
+        refusal_timing(&json!({"until_ms": 5_100, "retry_after_s": 2}), 100),
+        (Some(2.0), None)
+    );
+    assert_eq!(
+        refusal_timing(&json!({"retry_after_secs": -1.0, "reset_at_ms": -5}), 100),
         (None, None)
     );
-    assert_eq!(refusal_timing(&json!({})), (None, None));
+    assert_eq!(refusal_timing(&json!({}), 100), (None, None));
 }
 
 /// What the relay keeps of a run's account answers, and when it builds a run's error from
@@ -2152,7 +2176,8 @@ async fn account_events_build_a_run_error_only_when_they_explain_its_end() {
             withheld: true,
         })
     );
-    // A hold names when it ends; routing's code for it maps like any refusal.
+    // A hold names when to ask again, here 5 s after the answer that came at 100; routing's
+    // code for it maps like any refusal.
     *fake.answer.lock().unwrap() =
         Err(json!({"code": "account_hold", "detail": {"until_ms": 5_100}}));
     ask(true).await;
@@ -2160,8 +2185,8 @@ async fn account_events_build_a_run_error_only_when_they_explain_its_end() {
         relay.account_wait("s", "r"),
         Some(AccountEvent::Refused {
             code: "account_hold".into(),
-            retry_after_secs: None,
-            resets_at_ms: Some(5_100),
+            retry_after_secs: Some(5.0),
+            resets_at_ms: None,
             withheld: true,
         })
     );

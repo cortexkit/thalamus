@@ -323,8 +323,10 @@ prompt.
   | Routing couldn't be reached, didn't answer in time or answered something unreadable, and the module sent nothing | `account_selection_refused` | `transient` | absent | absent |
   | The account the run was admitted on reached its usage limit: an auth plugin's `exhausted` report routing accepted for that admission, or the Claude Code gateway's own 429 | `account_limit_exhausted` | `transient` | absent | the reset time the report or the gateway carried |
 
-  Routing's `retry_after_s` (or `retry_after_secs`) becomes `retry_after_secs`; its
-  `reset_at_ms` (or `resets_at_ms`), and a hold's `until_ms`, become `resets_at_ms`. A
+  Routing's `retry_after_s` (or `retry_after_secs`) becomes `retry_after_secs`, when to
+  ask again; without one, a hold's `until_ms` becomes `retry_after_secs` too, the whole
+  seconds from routing's answer to that time, rounded up. Its `reset_at_ms` (or
+  `resets_at_ms`), the account's own reset, becomes `resets_at_ms`. A
   time routing didn't name is absent, never zero. `status` is absent, except for the
   gateway's 429. The message is one fixed sentence per code. The error stays the host's
   when anything shows the run went on after the account event: a later account routing

@@ -457,11 +457,12 @@ enum AccountForError {
 pub(crate) struct Selection {
     pub admission: Admission,
     pub refused: Option<String>,
-    /// How long routing said to wait before asking again (`retry_after_s`, or the same
-    /// as a float, `retry_after_secs`), in seconds.
+    /// When to ask again, in seconds after this answer: routing's `retry_after_s` (or the
+    /// same as a float, `retry_after_secs`), else a hold's `until_ms` counted from the
+    /// answer.
     pub retry_after_secs: Option<f64>,
-    /// When routing said the account frees up, in Unix milliseconds: its `reset_at_ms`
-    /// (also read as `resets_at_ms`), or a hold's `until_ms`.
+    /// When the walled account's own limit resets, in Unix milliseconds: routing's
+    /// `reset_at_ms` (also read as `resets_at_ms`), and nothing else.
     pub resets_at_ms: Option<u64>,
 }
 
@@ -477,18 +478,24 @@ impl Selection {
     }
 }
 
-/// The times a routing refusal's `detail` names, as [`Selection`] keeps them. Each is kept
-/// in the member that matches what routing named, a relative wait as seconds and a time
-/// of day as milliseconds, never converted into the other: a run's error built from them
-/// may be read long after the refusal, when a relative wait would no longer mean what
-/// routing said. A value that isn't a finite, non-negative number is left out.
-fn refusal_timing(detail: &Value) -> (Option<f64>, Option<u64>) {
+/// The times a routing refusal's `detail` names, as [`Selection`] keeps them, the answer
+/// having arrived at `now_ms`. The two members mean different things to a caller:
+/// `retry_after_secs` is when to ask again and takes precedence, while `resets_at_ms` is
+/// only the walled account's own reset. A hold's `until_ms` is routing saying when to ask
+/// again, so without a `retry_after_s` it becomes the wait from this answer to that time,
+/// in whole seconds rounded up and never below zero; it never stands for the account's
+/// reset. A value that isn't a finite, non-negative number is left out.
+fn refusal_timing(detail: &Value, now_ms: u64) -> (Option<f64>, Option<u64>) {
     let retry_after_secs = detail["retry_after_s"]
         .as_u64()
         .map(|secs| secs as f64)
         .or_else(|| detail["retry_after_secs"].as_f64())
-        .filter(|secs| secs.is_finite() && *secs >= 0.0);
-    let resets_at_ms = ["reset_at_ms", "resets_at_ms", "until_ms"]
+        .filter(|secs| secs.is_finite() && *secs >= 0.0)
+        .or_else(|| {
+            let until = detail["until_ms"].as_u64()?;
+            Some(until.saturating_sub(now_ms).div_ceil(1000) as f64)
+        });
+    let resets_at_ms = ["reset_at_ms", "resets_at_ms"]
         .iter()
         .find_map(|name| detail[*name].as_u64());
     (retry_after_secs, resets_at_ms)
@@ -906,7 +913,7 @@ impl Relay {
         };
         let (retry_after_secs, resets_at_ms) = match &result {
             Ok(Err(AccountForError::Refused(error))) if refused.is_some() => {
-                refusal_timing(&error["detail"])
+                refusal_timing(&error["detail"], now())
             }
             _ => (None, None),
         };
