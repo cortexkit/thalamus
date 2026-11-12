@@ -8,8 +8,10 @@
 //! process's identity (PID, kernel start stamp, process group and owning user) when it created
 //! that process may signal that one process through [`signal_process`], which re-reads the
 //! identity immediately before the signal, so a PID the kernel has handed to a different process
-//! never inherits authority from a stale record. Records read back after a restart are reported,
-//! never signalled (see `recovery`). Every signal passes one sink that accepts only a single
+//! never inherits authority from a stale record. A process that no caller holds unreaped is
+//! signalled on Linux only through a `PinnedProcess`, a pidfd opened while it still was and
+//! checked against its record. Records read back after a restart are reported,
+//! never signalled (see `recovery`). Every signal sent by pid passes one sink that accepts only a single
 //! process above init: 0, 1 and every negative target (a group, or at -1 every process this user
 //! may signal) are refused.
 //!
@@ -50,8 +52,12 @@ pub struct ProcessIdentity {
 }
 
 mod owned;
+#[cfg(target_os = "linux")]
+mod pinned;
 mod recovery;
 pub use owned::{OwnedAsyncChild, OwnedChild, OwnedProcess, ProcessEvent};
+#[cfg(target_os = "linux")]
+pub use pinned::PinnedProcess;
 pub use recovery::{recovery_snapshot, report_recovery, RecoveryReport};
 pub use thalamus_host_supervisor::Environment as HostEnvironment;
 pub use thalamus_host_supervisor::{WatchOptions, KEEPER_GRACE, REAP_MARGIN};

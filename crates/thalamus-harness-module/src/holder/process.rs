@@ -18,8 +18,10 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+#[cfg(not(target_os = "linux"))]
+use thalamus_harness::process_identity::signal_process;
 use thalamus_harness::process_identity::{
-    current_uid, proven_gone, read_identity, signal_process, ProcessIdentity, KILL, TERM,
+    current_uid, proven_gone, read_identity, ProcessIdentity, KILL, TERM,
 };
 use thalamus_host_supervisor::{Environment, OwnerWatch, PreparedWatch, WatchOptions};
 use tokio::io::BufReader;
@@ -279,7 +281,15 @@ struct LaunchedHost {
     control: Option<HostControl>,
     /// The host's stdin and stdout, for a host that speaks line records on them.
     rpc: Option<(std::process::ChildStdin, std::process::ChildStdout)>,
+    #[cfg(target_os = "linux")]
+    host_pin: HostPin,
 }
+
+/// The host held by a pidfd opened while its keeper held it unreaped, verified against its
+/// recorded identity; or why it couldn't be. The only way the holder signals its host
+/// itself on Linux, once its keeper has died ([`Holder::keeper_lost`]).
+#[cfg(target_os = "linux")]
+type HostPin = Result<thalamus_harness::process_identity::PinnedProcess, String>;
 
 /// Launch the keeper, then the host under it, recording each before the next step: the
 /// keeper before it forks the host, the host before it runs. Runs on the main thread.
@@ -416,6 +426,11 @@ fn launch_host(
     })?;
     overrides::pause("holder:after_keeper_record");
     let host = capture(watch.fork_host()?)?;
+    // Opened now, while the keeper holds the host forked and unreaped, so its pid still
+    // names it.
+    #[cfg(target_os = "linux")]
+    let host_pin = thalamus_harness::process_identity::PinnedProcess::open(&host)
+        .map_err(|error| error.to_string());
     #[cfg(all(feature = "test-support", debug_assertions))]
     let started = host.clone();
     overrides::pause("holder:after_host_capture");
@@ -439,6 +454,8 @@ fn launch_host(
             watch,
             control: None,
             rpc: Some((input, output)),
+            #[cfg(target_os = "linux")]
+            host_pin,
         });
     }
     let control = match (&spec.control, output, password) {
@@ -455,6 +472,8 @@ fn launch_host(
         watch,
         control,
         rpc: None,
+        #[cfg(target_os = "linux")]
+        host_pin,
     })
 }
 
@@ -528,6 +547,8 @@ pub(super) struct Holder {
     control: Option<HostControl>,
     /// The host's stdin, for a host that speaks line records.
     rpc: Option<Arc<Rpc>>,
+    #[cfg(target_os = "linux")]
+    host_pin: HostPin,
     /// The host-call listener's grants, for a host with a control listener.
     proxy: Option<Arc<super::proxy::Proxy>>,
     /// The host's inventory record, for a launcher that keeps one.
@@ -535,6 +556,29 @@ pub(super) struct Holder {
     ops: Mutex<BTreeMap<String, OpRecord>>,
     /// Signalled whenever an op record changes.
     ops_changed: tokio::sync::Notify,
+}
+
+/// Send `signal` to a host whose keeper died, through `send` on `pin`, the host's verified
+/// descriptor: whether a signal could be sent. With no descriptor nothing is sent, by pid
+/// or otherwise, and the holder logs why.
+#[cfg(target_os = "linux")]
+fn signal_pinned<P, E: std::fmt::Display>(
+    pin: &Result<P, String>,
+    signal: i32,
+    send: impl FnOnce(&P, i32) -> Result<bool, E>,
+) -> bool {
+    match pin {
+        Ok(pin) => {
+            if let Err(error) = send(pin, signal) {
+                eprintln!("holder_keeper_lost_signal_failed: {error}");
+            }
+            true
+        }
+        Err(why) => {
+            eprintln!("holder_keeper_lost_no_pin: the host has no verified descriptor: {why}");
+            false
+        }
+    }
 }
 
 impl Holder {
@@ -980,25 +1024,59 @@ impl Holder {
     }
 
     /// The keeper died on its own, so nothing parents the host any more and nothing would
-    /// stop it. The holder launched the host and holds its recorded pid and start time,
-    /// which every signal re-checks: it stops the host with the keeper's own sequence
-    /// (SIGTERM, then SIGKILL after the keeper's grace), waits until the host is proven gone
-    /// (whatever now parents it reaps it), and then reports `keeper_lost`. No new keeper is
-    /// started: nothing could become the host's parent again.
+    /// stop it. The holder stops the host with the keeper's own sequence (SIGTERM, then
+    /// SIGKILL after the keeper's grace), waits until the host is proven gone (whatever now
+    /// parents it reaps it), and then reports `keeper_lost`. No new keeper is started:
+    /// nothing could become the host's parent again.
+    ///
+    /// No parent holds the host unreaped now, so its pid alone could name another process
+    /// by the time a signal arrives: it can end, be reaped and its pid be reused between an
+    /// identity check and the signal. On Linux the holder signals only through the pidfd it
+    /// opened and verified when it recorded the host ([`HostPin`]); without one it sends
+    /// nothing, and the host is left to the holder's exit and the daemon's containment.
     async fn keeper_lost(&self) {
         eprintln!("holder_keeper_lost: the keeper exited before its host");
         self.state().stopping = Some(ExitReason::KeeperLost);
         if let Some(host) = self.writer.snapshot().host.map(|host| host.identity) {
-            let _ = signal_process(&host, TERM);
-            tokio::time::sleep(thalamus_host_supervisor::KEEPER_GRACE).await;
-            if !proven_gone(&host) {
-                let _ = signal_process(&host, KILL);
-            }
-            while !proven_gone(&host) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+            if self.signal_lost_host(&host, TERM) {
+                tokio::time::sleep(thalamus_host_supervisor::KEEPER_GRACE).await;
+                if !proven_gone(&host) {
+                    self.signal_lost_host(&host, KILL);
+                }
+                while !proven_gone(&host) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            } else {
+                eprintln!(
+                    "holder_keeper_lost_unsignalled: host {} is {}",
+                    host.pid,
+                    if proven_gone(&host) {
+                        "gone"
+                    } else {
+                        "not proven gone"
+                    }
+                );
             }
         }
         self.host_ended(ExitReason::KeeperLost, None);
+    }
+
+    /// Signal the host after its keeper died: whether this holder can signal it at all.
+    #[cfg(target_os = "linux")]
+    fn signal_lost_host(&self, _host: &ProcessIdentity, signal: i32) -> bool {
+        signal_pinned(&self.host_pin, signal, |pin, signal| pin.signal(signal))
+    }
+
+    /// Signal the host after its keeper died: whether this holder can signal it at all.
+    ///
+    /// macOS has no handle for a process that isn't the caller's child, so the holder
+    /// signals by pid after re-checking the host's identity. The gap is one identity read to
+    /// one `kill`, and only after the keeper died on its own. The alternative, asking the
+    /// daemon for its terminal kill of the whole containment, would end every other host.
+    #[cfg(not(target_os = "linux"))]
+    fn signal_lost_host(&self, host: &ProcessIdentity, signal: i32) -> bool {
+        let _ = signal_process(host, signal);
+        true
     }
 
     /// The host has ended for `reason`: record it, then deliver the notice to the attached
@@ -1045,10 +1123,13 @@ async fn serve(
     plugin: Option<(std::net::TcpListener, String)>,
     proxy: Option<std::net::TcpListener>,
 ) -> io::Result<i32> {
+    #[cfg(target_os = "linux")]
+    let host_pin = launched.host_pin;
     let LaunchedHost {
         watch,
         control,
         rpc,
+        ..
     } = launched;
     let (rpc, stdout) = match rpc {
         Some((stdin, stdout)) => (Some(Arc::new(Rpc::new(stdin)?)), Some(stdout)),
@@ -1082,6 +1163,8 @@ async fn serve(
         done: tokio::sync::Notify::new(),
         control,
         rpc,
+        #[cfg(target_os = "linux")]
+        host_pin,
         ops: Mutex::new(BTreeMap::new()),
         ops_changed: tokio::sync::Notify::new(),
     });
@@ -1700,5 +1783,30 @@ mod tests {
     fn the_orphan_bound_and_the_watch_keep_their_production_values() {
         assert_eq!(super::ORPHAN_BOUND, std::time::Duration::from_secs(900));
         assert!(super::WATCH_POLL * 4 <= thalamus_host_supervisor::NOTICE_MARGIN);
+    }
+
+    /// Keeper-loss cleanup signals the host through its verified descriptor, and with none
+    /// it sends nothing at all.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lost_keepers_host_is_signalled_only_through_its_pin() {
+        use super::signal_pinned;
+        use thalamus_harness::process_identity::{IdentityError, TERM};
+        let mut sent = Vec::new();
+        let pinned: Result<&str, String> = Ok("the host's descriptor");
+        assert!(signal_pinned(&pinned, TERM, |pin, signal| {
+            sent.push((*pin, signal));
+            Ok::<_, IdentityError>(true)
+        }));
+        assert_eq!(sent, [("the host's descriptor", TERM)]);
+
+        let unpinned: Result<&str, String> = Err("its pid was reused before the open".into());
+        assert!(!signal_pinned(
+            &unpinned,
+            TERM,
+            |_, _| -> Result<bool, IdentityError> {
+                panic!("a host with no verified descriptor was signalled")
+            }
+        ));
     }
 }

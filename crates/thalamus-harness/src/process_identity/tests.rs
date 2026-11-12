@@ -436,3 +436,73 @@ fn direct_children_lists_a_child_with_its_identity() {
         .expect("the child is listed");
     assert_eq!(found.group, me.group);
 }
+
+/// A descriptor a pinned process's fake opening answers: any real descriptor will do.
+#[cfg(target_os = "linux")]
+fn fake_pidfd(_pid: i32) -> io::Result<std::os::fd::OwnedFd> {
+    Ok(std::fs::File::open("/dev/null")?.into())
+}
+
+/// A pidfd verified against its record signals through itself: the send gets the pinned
+/// descriptor, never a pid.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_verified_pin_signals_through_its_descriptor() {
+    use std::os::fd::AsRawFd;
+    let recorded = task(4100, 4100, "boot:100");
+    let opened = std::cell::Cell::new(None);
+    let pin = pinned::PinnedProcess::open_with(
+        &recorded,
+        501,
+        |pid| {
+            let fd = fake_pidfd(pid)?;
+            opened.set(Some((pid, fd.as_raw_fd())));
+            Ok(fd)
+        },
+        |_| Ok(Some(recorded.clone())),
+    )
+    .unwrap();
+    assert_eq!(pin.identity(), &recorded);
+    let (pid, fd) = opened.get().unwrap();
+    assert_eq!(pid, 4100);
+    let sent = Sent::default();
+    assert!(pin
+        .signal_with(TERM, |through, signal| {
+            sent.borrow_mut().push((through, signal));
+            0
+        })
+        .unwrap());
+    assert_eq!(*sent.borrow(), [(fd, TERM)]);
+}
+
+/// A pid whose identity, read after the descriptor was opened, isn't the record's (it was
+/// reused before the open, the process is gone, or it moved group or user) gives no pin,
+/// so nothing can be signalled through one.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unverified_pin_is_refused() {
+    let recorded = task(4400, 4400, "boot:100");
+    for (found, uid) in [
+        (Some(task(4400, 4400, "boot:999")), 501),
+        (Some(task(4400, 4401, "boot:100")), 501),
+        (Some(recorded.clone()), 502),
+        (None, 501),
+    ] {
+        let refused =
+            pinned::PinnedProcess::open_with(&recorded, uid, fake_pidfd, |_| Ok(found.clone()));
+        assert!(
+            matches!(refused, Err(IdentityError::Mismatch(4400))),
+            "{found:?} as {uid} was pinned: {refused:?}"
+        );
+    }
+    // Special targets are refused before any descriptor is opened.
+    for pid in [0, 1, u32::MAX] {
+        let refused = pinned::PinnedProcess::open_with(
+            &task(pid, 4400, "boot:100"),
+            501,
+            |_| panic!("a descriptor was opened for {pid}"),
+            |_| unreachable!(),
+        );
+        assert!(matches!(refused, Err(IdentityError::Mismatch(_))), "{pid}");
+    }
+}
