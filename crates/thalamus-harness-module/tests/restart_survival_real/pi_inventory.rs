@@ -110,13 +110,13 @@ impl PrivateNode {
             if before.uid != uid {
                 continue;
             }
-            let actual = match executable_image(pid) {
-                Ok(image) => image,
-                Err(error) if proven_gone(&before) => {
-                    let _ = error;
-                    continue;
-                }
-                Err(error) => panic!("cannot prove a complete Pi census: image {pid}: {error}"),
+            let Some(actual) = image_unless_gone(
+                pid,
+                || executable_image(pid),
+                || proven_gone(&before),
+                IMAGE_WITHIN,
+            ) else {
+                continue;
             };
             let after = read_identity(pid).unwrap_or_else(|error| {
                 panic!("cannot prove a complete Pi census: recheck {pid}: {error}")
@@ -166,6 +166,39 @@ impl Drop for PrivateNode {
                 );
             }
         }
+    }
+}
+
+/// How long a live process may go without a readable executable image before the census
+/// gives up on it.
+const IMAGE_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The executable image of process `pid`, or `None` once the process is proven gone.
+///
+/// An exiting process gives up its image a moment before the kernel reports it gone: on
+/// Linux `/proc/<pid>/exe` stops resolving when the address space is released, which is
+/// before the task becomes a zombie. So an image that can't be read is asked for again
+/// until the process is proven gone. A process that keeps running for `within` with no
+/// readable image can't be classified, and the census can't be called complete.
+fn image_unless_gone(
+    pid: u32,
+    mut image: impl FnMut() -> std::io::Result<ImageFile>,
+    mut gone: impl FnMut() -> bool,
+    within: std::time::Duration,
+) -> Option<ImageFile> {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let error = match image() {
+            Ok(image) => return Some(image),
+            Err(error) => error,
+        };
+        if gone() {
+            return None;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("cannot prove a complete Pi census: image {pid}: {error}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
@@ -343,6 +376,40 @@ fn executable_image(pid: u32) -> std::io::Result<ImageFile> {
         device: metadata.dev(),
         inode: metadata.ino(),
     })
+}
+
+/// A process caught while exiting has no image for a moment and is not yet reported gone.
+/// The census waits for one or the other; it doesn't fail on the first unreadable image.
+#[test]
+fn a_process_caught_exiting_is_left_out_once_it_is_proven_gone() {
+    let mut reads = 0;
+    let mut asked = 0;
+    let found = image_unless_gone(
+        101,
+        || {
+            reads += 1;
+            Err(std::io::Error::from_raw_os_error(libc::ENOENT))
+        },
+        || {
+            asked += 1;
+            asked == 3
+        },
+        std::time::Duration::from_secs(30),
+    );
+    assert_eq!(found, None);
+    assert_eq!((reads, asked), (3, 3));
+}
+
+/// A process that keeps running with no readable image is never taken for gone.
+#[test]
+#[should_panic(expected = "cannot prove a complete Pi census: image 101")]
+fn a_running_process_with_no_readable_image_fails_the_census() {
+    image_unless_gone(
+        101,
+        || Err(std::io::Error::from_raw_os_error(libc::ENOENT)),
+        || false,
+        std::time::Duration::from_millis(30),
+    );
 }
 
 #[test]
