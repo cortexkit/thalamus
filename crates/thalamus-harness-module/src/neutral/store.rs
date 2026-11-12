@@ -765,7 +765,8 @@ impl CompactionStore {
         through: u64,
     ) -> Result<(), crate::Error> {
         let through = i64::try_from(through).map_err(|_| "statement_seq_too_large")?;
-        // Fenced as [`Self::write`] is.
+        // Refused, like [`Self::write`], for a process that another has since replaced as
+        // this store's writer: its reservation must not land beside the new writer's.
         self.store.with_conn_fenced(|conn| {
             conn.execute(
                 "INSERT INTO runner_statement_seq(session_ref,reserved_through) VALUES(?1,?2) \

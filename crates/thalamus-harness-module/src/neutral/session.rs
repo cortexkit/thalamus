@@ -50,12 +50,13 @@ const STATEMENT_SEQ_BLOCK: u64 = 1_000;
 /// to this exactly.
 const STATEMENT_SEQ_MAX: u64 = (1 << 53) - 1;
 
-/// Whether statement stamps are sent at all. Off outside tests for now: the compaction
+/// Whether statement stamps are sent at all. Off outside tests for now. The compaction
 /// contract pairs every stamp with an epoch that each Setup mints, so a provider can drop
 /// a statement from a history the runner has since replaced (a restored store), and this
-/// build sends no epoch yet. A provider that declares the capability would take a bare
-/// stamp for the pair. Tests keep stamps on, so their own rules stay proven until the
-/// epoch is sent beside them.
+/// build sends no epoch yet. A provider declares that it reads the pair with
+/// `compaction-statement-seq/v1`; sent a stamp with no epoch beside it, it would read a
+/// statement the contract doesn't allow. Tests keep stamps on, so the stamp's own rules
+/// stay proven until the epoch is sent with it.
 const SENDS_STATEMENT_STAMPS: bool = cfg!(test);
 
 /// A session's statement stamps reserved in the store and not used yet: `next` up to and
