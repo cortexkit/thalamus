@@ -119,6 +119,13 @@ pub(crate) struct StandInHost {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+    /// Hold native deletion while a test checks access to the runner's session lock.
+    pub pause_next_delete: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     /// How many message ids the host listed from sessions' histories, newest first.
     pub history_ids_listed: std::sync::atomic::AtomicUsize,
     /// The runner session each runner key serves.
@@ -162,6 +169,7 @@ impl StandInHost {
             history_unreadable: Mutex::default(),
             pause_next_history: Mutex::default(),
             pause_next_state: Mutex::default(),
+            pause_next_delete: Mutex::default(),
             history_ids_listed: std::sync::atomic::AtomicUsize::new(0),
             references: Mutex::default(),
             runner: Mutex::new(None),
@@ -727,6 +735,11 @@ impl host::Host for StandInHost {
         Ok((state, None))
     }
     async fn delete(&self, _key: &str, session: &SessionId) -> bool {
+        let pause = self.pause_next_delete.lock().unwrap().take();
+        if let Some((entered, resume)) = pause {
+            let _ = entered.send(());
+            let _ = resume.await;
+        }
         if let Some(s) = self.sessions.lock().unwrap().get_mut(&session.0) {
             s.deleted = true;
             s.rows.clear();

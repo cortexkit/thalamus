@@ -802,7 +802,7 @@ impl Runner {
             .repair_restored(session_ref, session, &mut _guard)
             .await?;
         if session.expired_at.is_some() || self.expiry(session_ref, &session).is_some() {
-            self.expire(session_ref, session).await?;
+            self.expire(session_ref, session, &mut _guard).await?;
             return Ok(());
         }
         if session.ended_reason.is_some() {
@@ -2754,6 +2754,7 @@ impl Runner {
         &self,
         session_ref: &str,
         mut session: SessionRecord,
+        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<(), Error> {
         self.forget_display(session_ref);
         self.forget_host_activity(session_ref);
@@ -2772,7 +2773,7 @@ impl Runner {
             #[cfg(feature = "runner-crash-hooks")]
             super::crash_hook::reached(cortexkit_role_llm_runner::points::RETENTION_TOMBSTONED);
         }
-        self.finish_cleanup(session_ref, &session).await?;
+        self.finish_cleanup(session_ref, &session, guard).await?;
         Ok(())
     }
 
@@ -2869,13 +2870,18 @@ impl Runner {
                 // first, and the session is read again under it: a send that held the
                 // gate meanwhile may have expired it and started a new lifetime.
                 let _gate = self.send_gate(&session_ref).await;
+                _guard = Some(self.lock(&session_ref).await);
                 let Ok(Some(session)) = self.session(&session_ref) else {
                     continue;
                 };
                 if session.expired_at.is_none() && self.expiry(&session_ref, &session).is_none() {
                     continue;
                 }
-                if self.expire(&session_ref, session).await.is_ok() {
+                if self
+                    .expire(&session_ref, session, &mut _guard)
+                    .await
+                    .is_ok()
+                {
                     let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
                     state.pending.remove(&session_ref);
                     state.retries.remove(&session_ref);

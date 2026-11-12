@@ -732,7 +732,12 @@ async fn an_expired_session_drops_its_cache_facts() {
     ));
     assert!(f.runner.cache_facts(&reference).is_some());
     let session = f.runner.session(&reference).unwrap().unwrap();
-    f.runner.expire(&reference, session).await.unwrap();
+    let mut guard = Some(f.runner.lock(&reference).await);
+    f.runner
+        .expire(&reference, session, &mut guard)
+        .await
+        .unwrap();
+    drop(guard);
     assert_eq!(f.runner.cache_facts(&reference), None);
     assert!(f.runner.cache_facts(other).is_some());
 }

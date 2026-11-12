@@ -369,7 +369,7 @@ async fn a_queued_step_refusal_survives_a_restart_and_a_lost_ack() {
         "reason":"thalamus_unavailable", "store_epoch":f.runner.store_epoch_token()});
     let reply = f
         .runner
-        .drain_outbox(&reference, &[entry.clone()], |_| async {
+        .drain_outbox(&reference, std::slice::from_ref(&entry), |_| async {
             panic!("refusals must commit with their acknowledgement")
         })
         .await;
@@ -407,7 +407,9 @@ async fn a_failed_refusal_ack_write_accepts_neither_the_refusal_nor_its_ack() {
     conn.execute_batch("CREATE TRIGGER refuse_ack BEFORE INSERT ON harness_runner_report_acks BEGIN SELECT RAISE(ABORT,'fixture rejects acknowledgement'); END;").unwrap();
     let reply = f
         .runner
-        .drain_outbox(&reference, &[entry.clone()], |_| async { Ok(()) })
+        .drain_outbox(&reference, std::slice::from_ref(&entry), |_| async {
+            Ok(())
+        })
         .await;
     assert_eq!(
         reply,
