@@ -321,16 +321,21 @@ impl Endpoint {
         {
             return (StatusCode::BAD_REQUEST, json!({"error":"invalid_request"}));
         }
+        let reference =
+            cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+                runner: crate::MODULE_ID,
+                harness: crate::pi_head::HARNESS,
+                session,
+            });
+        if self.runner.pending_native_stop(&reference).unwrap_or(true) {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": crate::pi_head::RECOVERING}),
+            );
+        }
         let result = if path == shim_v4::PI_OPEN {
             self.open(value.clone()).await
         } else {
-            let reference = cortexkit_role_llm_runner::session_ref(
-                &cortexkit_role_llm_runner::SessionIdentity {
-                    runner: crate::MODULE_ID,
-                    harness: crate::pi_head::HARNESS,
-                    session,
-                },
-            );
             // An extension that keeps a report queue sends it to this instance before
             // anything else of the session: until then it is answered `503 recovering`,
             // which it waits out by sending the queue first.

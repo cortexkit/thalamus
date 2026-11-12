@@ -227,6 +227,7 @@ pub(crate) const TABLES: &[(&str, Treatment)] = {
         ("harness_runner_stop_all", SessionRef),
         ("harness_runner_request_answers", SessionRef),
         ("harness_runner_step_refusals", SessionRef),
+        ("harness_runner_run_request_facts", SessionRef),
         ("harness_runner_report_acks", SessionRef),
         // This Stop still names a live process in the source module's containment.
         // Moving its terminal run must not strand the outstanding native interrupt.

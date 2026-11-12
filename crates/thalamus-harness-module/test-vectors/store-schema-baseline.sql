@@ -394,6 +394,7 @@ CREATE INDEX harness_runner_yielded_call_waiting ON harness_runner_yielded_call(
 CREATE TABLE harness_runner_provider_notice_key (session_ref TEXT NOT NULL, provider TEXT NOT NULL, notice_key TEXT NOT NULL CHECK(length(notice_key)>0), PRIMARY KEY(session_ref,provider,notice_key)) WITHOUT ROWID;
 CREATE TABLE harness_runner_stop_all (session_ref TEXT NOT NULL, request_id TEXT NOT NULL CHECK(length(request_id) BETWEEN 1 AND 128), reply TEXT NOT NULL, stored_at INTEGER NOT NULL, PRIMARY KEY(session_ref,request_id)) WITHOUT ROWID;
 CREATE TABLE harness_runner_request_answers (session_ref TEXT NOT NULL, route TEXT NOT NULL, request_id TEXT NOT NULL CHECK(length(request_id) BETWEEN 1 AND 128), answer TEXT NOT NULL, restore_epoch TEXT, plan_identity TEXT, stored_at INTEGER NOT NULL, PRIMARY KEY(session_ref,route,request_id)) WITHOUT ROWID;
+CREATE TABLE harness_runner_run_request_facts (session_ref TEXT PRIMARY KEY NOT NULL, run_id TEXT NOT NULL, first_request_seen INTEGER NOT NULL, final_step INTEGER NOT NULL, stored_at INTEGER NOT NULL);
 CREATE TABLE harness_runner_report_acks (session_ref TEXT NOT NULL, key TEXT NOT NULL, restore_epoch TEXT, stored_at INTEGER NOT NULL, PRIMARY KEY(session_ref,key)) WITHOUT ROWID;
 CREATE TABLE harness_runner_step_refusals (session_ref TEXT PRIMARY KEY, run_id TEXT NOT NULL, reason TEXT NOT NULL, stored_at INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE harness_runner_deferred_interrupts (session_ref TEXT NOT NULL, run_id TEXT NOT NULL, intent TEXT NOT NULL, PRIMARY KEY(session_ref,run_id)) WITHOUT ROWID;
@@ -525,6 +526,7 @@ INSERT INTO "cortexkit_schema_version" VALUES ('runner_yielded_calls',1,17944784
 INSERT INTO "cortexkit_schema_version" VALUES ('runner_provider_notice_keys',1,1794478480);
 INSERT INTO "cortexkit_schema_version" VALUES ('runner_stop_all',1,1794478480);
 INSERT INTO "cortexkit_schema_version" VALUES ('runner_request_answers',1,1794478480);
+INSERT INTO "cortexkit_schema_version" VALUES ('runner_run_request_facts',1,1794478480);
 INSERT INTO "cortexkit_schema_version" VALUES ('runner_report_acks',1,1794478480);
 INSERT INTO "cortexkit_schema_version" VALUES ('runner_step_refusals',1,1794478480);
 INSERT INTO "cortexkit_schema_version" VALUES ('runner_deferred_interrupts',1,1794478480);

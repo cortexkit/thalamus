@@ -69,6 +69,11 @@ impl Tx<'_> {
         plan: Option<&str>,
         now: u64,
     ) -> rusqlite::Result<()> {
+        if route == crate::opencode2::endpoint::SURFACE {
+            self.keep_run_request_facts(answer, now)?;
+        } else if route == crate::opencode2::endpoint::PRE_USER {
+            self.clear_final_request_fact()?;
+        }
         self.tx.execute(
             "INSERT OR REPLACE INTO harness_runner_request_answers(session_ref,route,request_id,answer,restore_epoch,plan_identity,stored_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
             params![self.session_ref, route, request_id, answer.to_string(), epoch, plan, now as i64],

@@ -14,6 +14,7 @@ const CONTENT_TABLES: &[&str] = &[
     "harness_runner_offered_tools",
     "harness_runner_stop_all",
     "harness_runner_request_answers",
+    "harness_runner_run_request_facts",
     "harness_runner_step_refusals",
     "harness_runner_report_acks",
     "harness_runner_deferred_interrupts",

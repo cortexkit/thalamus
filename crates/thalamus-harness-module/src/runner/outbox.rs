@@ -381,25 +381,7 @@ impl Runner {
         harness: &str,
         native: &str,
     ) -> Result<Option<String>, Error> {
-        for session_ref in self.store.session_refs()? {
-            let Ok(Some(session)) = self
-                .store
-                .snapshot(&session_ref, |tx| tx.session::<SessionRecord>())
-            else {
-                continue;
-            };
-            let Some(host) = &session.host else {
-                continue;
-            };
-            if session.harness == harness
-                && host.id.0 == native
-                && session.ended_reason.is_none()
-                && session.expired_at.is_none()
-            {
-                return Ok(Some(session_ref));
-            }
-        }
-        Ok(None)
+        Ok(self.store.live_native_session(harness, native))
     }
 
     /// Whether `session_ref` has a run that is active, or pending its prompt.

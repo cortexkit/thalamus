@@ -98,6 +98,7 @@ pub(crate) mod lifetime_numbers;
 pub(crate) mod media;
 pub(crate) mod media_backfill;
 pub(crate) mod model_digest;
+mod native_sessions;
 pub(crate) mod output_refs;
 // Payer records waiting for their row or for the payer store (`crate::payer`).
 pub(crate) mod payer_queue;
@@ -117,6 +118,7 @@ pub(crate) mod deferred_interrupts;
 pub(crate) mod report_acks;
 pub(crate) mod request_answers;
 pub(crate) mod restore_calls;
+pub(crate) mod run_request_facts;
 pub(crate) mod session_parts;
 pub(crate) mod session_usage;
 pub(crate) mod signed_floor;
@@ -345,6 +347,7 @@ pub(crate) struct Store {
     pub(crate) content: Arc<harness_content::ContentSources>,
     /// Per session: a counter bumped after each committed write that appended events.
     signals: Arc<Mutex<HashMap<String, watch::Sender<u64>>>>,
+    native_sessions: Arc<Mutex<native_sessions::Index>>,
     /// How many times the event log was read, so tests can prove an idle subscription
     /// costs nothing.
     event_reads: Arc<AtomicU64>,
@@ -381,6 +384,7 @@ pub(crate) struct Tx<'a> {
     /// Set when this transaction moved the session to another history line. The writer
     /// raises the session in [`Store::lines_changed`] after the commit.
     line_changed: std::cell::Cell<bool>,
+    native_session: std::cell::RefCell<Option<Option<native_sessions::Association>>>,
     /// The payer store, on a write the store opened while it is open: a session record
     /// written declares its session there, and a stored step is matched to its payer row.
     payer: Option<&'a crate::payer::Payer>,
@@ -428,6 +432,7 @@ impl<'a> Tx<'a> {
             high_water: None,
             lifetime_changed: Default::default(),
             line_changed: Default::default(),
+            native_session: Default::default(),
             content: None,
             fresh: Default::default(),
             payer: None,
@@ -624,6 +629,10 @@ impl Tx<'_> {
              ON CONFLICT(session_ref) DO UPDATE SET record=excluded.record, updated_at=excluded.updated_at",
             params![self.session_ref, encode(&next)?, now as i64],
         )?;
+        let native = native_sessions::Association::of(&next);
+        if native != native_sessions::Association::of(&old) {
+            *self.native_session.borrow_mut() = Some(native);
+        }
         // The payer store learns of the session in the write that records it with its host
         // session, so its declaration is written before any request of it goes out.
         if let Some(payer) = self.payer {
@@ -1089,6 +1098,7 @@ impl Store {
                     high_water: None,
                     lifetime_changed: Default::default(),
                     line_changed: Default::default(),
+                    native_session: Default::default(),
                     content: Some(&content),
                     fresh: Default::default(),
                     payer: None,
@@ -1126,6 +1136,7 @@ impl Store {
         provider_notice_keys::enable(&store)?;
         stop_all_replies::enable(&store)?;
         request_answers::enable(&store)?;
+        run_request_facts::enable(&store)?;
         report_acks::enable(&store)?;
         step_refusals::enable(&store)?;
         deferred_interrupts::enable(&store)?;
@@ -1134,11 +1145,18 @@ impl Store {
         scenario_copies::enable(&store)?;
         payer_queue::enable(&store)?;
         signed_floor::enable(&store)?;
+        // A late chain may have created a table the earlier fence pass skipped.
+        // Retired sessions must be fenced there before any writer is exposed.
+        if fenced {
+            store.with_conn_fenced(|tx| Tx::detached(tx, "").install_retention_fences())?;
+        }
+        let native_sessions = Arc::new(Mutex::new(native_sessions::Index::load(&store)?));
         let opened = Self {
             db: store,
             content,
             high_water: None,
             signals: Arc::default(),
+            native_sessions,
             routing: Arc::default(),
             payer: Arc::default(),
             step_publisher: Arc::default(),
@@ -1289,6 +1307,7 @@ impl Store {
                     high_water: self.high_water.as_deref(),
                     lifetime_changed: Default::default(),
                     line_changed: Default::default(),
+                    native_session: Default::default(),
                     content: Some(&self.content),
                     fresh: Default::default(),
                     payer: payer.as_deref(),
@@ -1302,12 +1321,26 @@ impl Store {
                     Some(_) => handle.turn_notices()?,
                     None => Vec::new(),
                 };
+                let native = handle.native_session.take();
                 let appended = handle.flush()?;
-                Ok((value, appended || lifetime, finished, hints, turns))
+                // Hold publication until the commit returns, in writer order. Readers
+                // see neither an uncommitted host move nor an older move published late.
+                let native = native.map(|next| {
+                    (
+                        self.native_sessions
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()),
+                        next,
+                    )
+                });
+                Ok((value, appended || lifetime, finished, hints, turns, native))
             })
             .map_err(|error| typed_store_error(changed.into_inner(), error));
         drop(timing);
-        let (value, appended, finished, hints, turns) = result?;
+        let (value, appended, finished, hints, turns, native) = result?;
+        if let Some((mut index, next)) = native {
+            index.update(session_ref, next);
+        }
         if line_changed.get() {
             self.lines_changed.raise(session_ref);
         }
@@ -1380,6 +1413,7 @@ impl Store {
                     high_water: self.high_water.as_deref(),
                     lifetime_changed: Default::default(),
                     line_changed: Default::default(),
+                    native_session: Default::default(),
                     content: Some(&self.content),
                     fresh: Default::default(),
                     payer: payer.as_deref(),
@@ -1388,7 +1422,17 @@ impl Store {
                 line_changed.set(handle.line_changed.get());
                 let lifetime = handle.lifetime_changed.get();
                 let finished = handle.finished_runs.take();
-                out = Some((value, handle.flush()? || lifetime, finished));
+                let native = handle.native_session.take();
+                let appended = handle.flush()? || lifetime;
+                let native = native.map(|next| {
+                    (
+                        self.native_sessions
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()),
+                        next,
+                    )
+                });
+                out = Some((value, appended, finished, native));
                 Ok(())
             })
             .map_err(|error| crate::removals::describe(&error));
@@ -1397,7 +1441,11 @@ impl Store {
         if line_changed.get() {
             self.lines_changed.raise(session_ref);
         }
-        let (value, appended, finished) = out.expect("a removal that committed ran its erase");
+        let (value, appended, finished, native) =
+            out.expect("a removal that committed ran its erase");
+        if let Some((mut index, next)) = native {
+            index.update(session_ref, next);
+        }
         self.finish_routing(session_ref, finished);
         if let Some(payer) = &payer {
             payer.committed();
@@ -1633,6 +1681,7 @@ impl Store {
             high_water: None,
             lifetime_changed: Default::default(),
             line_changed: Default::default(),
+            native_session: Default::default(),
             content: Some(&self.content),
             fresh: Default::default(),
             payer: None,

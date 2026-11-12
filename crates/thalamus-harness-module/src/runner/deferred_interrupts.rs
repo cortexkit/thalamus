@@ -18,6 +18,19 @@ impl Drop for Draining<'_> {
 }
 
 impl Runner {
+    /// The owner has already ended this run; the native process must acknowledge its
+    /// stored Stop before the plugin can dispatch any more work for the session.
+    pub(crate) fn pending_native_stop(&self, reference: &str) -> Result<bool, Error> {
+        let pending = !self
+            .store
+            .read(reference, |tx| tx.deferred_interrupts())?
+            .is_empty();
+        if pending {
+            self.wake.notify_one();
+        }
+        Ok(pending)
+    }
+
     pub(super) fn stop_unknown_run(
         &self,
         reference: &str,

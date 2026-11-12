@@ -575,6 +575,80 @@ async fn boot_token_cannot_call_non_open_route() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
+#[tokio::test]
+async fn a_pending_stored_stop_fences_an_adopted_pi_plugin_tool() {
+    let f = fixture();
+    let token = open(&f, "pi-one").await["session_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let reference = reference("pi-one");
+    let record = f.endpoint.runner.session(&reference).unwrap().unwrap();
+    let intent = crate::runner::store::deferred_interrupts::Intent {
+        run_id: "stopped-run".into(),
+        native_session: "pi-one".into(),
+        expected_host: thalamus_harness::process_identity::read_identity(std::process::id())
+            .unwrap()
+            .unwrap(),
+        restore_epoch: None,
+        lineage: record.lineage,
+    };
+    f.store
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "INSERT INTO harness_runner_deferred_interrupts VALUES (?1,?2,?3)",
+                rusqlite::params![
+                    reference,
+                    intent.run_id,
+                    serde_json::to_string(&intent).unwrap()
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"RAN"}]}),
+    );
+    f.provider.requests.lock().unwrap().clear();
+    let call = json!({"protocol_version":4,"request_id":uuid::Uuid::new_v4(),"session_id":"pi-one",
+        "call_id":"after-stop","tool":"bash","args":{"command":"echo must-wait"}});
+    let (status, reply) = f
+        .endpoint
+        .exchange(&token, shim_v4::PI_TOOLS_EXECUTE, call.clone())
+        .await;
+    assert!(
+        f.provider.requests.lock().unwrap().is_empty(),
+        "the stopped run reached a tool provider"
+    );
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert_eq!(reply, json!({"error":"recovering"}));
+    f.store
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "DELETE FROM harness_runner_deferred_interrupts WHERE session_ref=?1",
+                [&reference],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (status, reply) = f
+        .endpoint
+        .exchange(&token, shim_v4::PI_TOOLS_EXECUTE, call)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(reply.get("result").is_some(), "{reply}");
+    assert!(
+        f.provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, body)| body["name"] == "bash"),
+        "the control tool call never ran"
+    );
+}
+
 /// At a stop the module closes the endpoint before the runner seals its runs: from then
 /// on no head can attach, start a run, apply queued reports, render a model request or call
 /// a tool, and a refused attach leaves no session behind. A caller without a valid token is
