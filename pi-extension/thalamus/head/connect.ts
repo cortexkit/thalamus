@@ -379,24 +379,34 @@ export function createHeadConnector({
   // waits at most what is left of it; past its deadline every request still makes one
   // attempt, which is how the module's return is found.
   async function send(path: string, request: Prepared, deadline: number, retry: Retry = "wait"): Promise<any> {
+    // A healthy outbox or another answered route does not renew this logical
+    // request's budget. Link outage accounting still serves availability and tools.
+    let failedAt: number | undefined;
+    // A direct step report describes a request already finished or given up. Without
+    // a durable queue, it shares the link's remaining budget rather than holding the
+    // turn for another outage bound; past that bound it still makes one attempt.
+    const report = path === "/pi/step/refused" || path === "/pi/step/rendered";
+    const requestDeadline = () => (report ? outage!.since : failedAt!) + outageMs;
     for (let pause = retryMs; ; pause = Math.min(pause * 2, RETRY_MAX_MS)) {
       if (closed) throw failure("closed");
       // After an attach or an outage, the session's report queue reaches the module
       // before any other request, a request sent again included.
       if (queue && needsDrain && path !== "/pi/outbox" && path !== "/pi/open") await drain().catch(() => {});
-      const left = outage ? outageDeadline() - now() : Infinity;
+      const since = report ? outage?.since : failedAt;
+      const left = since === undefined ? Infinity : requestDeadline() - now();
       try {
         return await post(credentials!, request, { fetchImpl, deadlineMs: left > 0 ? Math.min(deadline, left) : deadline, answered }, path);
       } catch (error) {
         if (!waits || !isOutage(error)) throw error;
+        failedAt ??= now();
         failed();
         if (retry === "queue") {
           cancels.push({ path, request });
           return { accepted: true, queued: true };
         }
         if (retry === "once") throw error;
-        if (now() >= outageDeadline()) throw failure("thalamus_unavailable");
-        await sleep(Math.min(pause, Math.max(0, outageDeadline() - now())));
+        if (now() >= requestDeadline()) throw failure("thalamus_unavailable");
+        await sleep(Math.min(pause, Math.max(0, requestDeadline() - now())));
       }
     }
   }

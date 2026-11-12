@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
-import { createClient, outboxDirOf } from "../index.ts";
+import { createClient, outboxDirOf, OUTAGE_MS } from "../index.ts";
 import { fileQueue } from "../outbox.ts";
 import type { QueuedReport } from "../outbox.ts";
 
@@ -188,4 +188,53 @@ test("a report whose acknowledgement could not be stored remains queued", (t) =>
   assert.deepEqual(fileQueue(file).entries(), [entry]);
   queue.settle([entry], [{ acked: true }]);
   assert.deepEqual(queue.entries(), []);
+});
+
+test("successful queue drains do not renew a recovering surface request's outage deadline", async (t) => {
+  let clock = 0;
+  let drains = 0;
+  const surfaces: string[] = [];
+  const fetchImpl: typeof fetch = async (url, init) => {
+    if (String(url).endsWith("/oc2/outbox")) {
+      drains += 1;
+      return Response.json({ acks: [] });
+    }
+    surfaces.push(String(init?.body));
+    return Response.json({ error: "recovering" }, { status: 503 });
+  };
+  const call = createClient({ url: "http://127.0.0.1:1", token: TOKEN }, fetchImpl, {
+    outboxDir: folder(t), now: () => clock,
+    sleep: async (ms) => { clock += ms; assert(clock <= OUTAGE_MS * 2, "the request deadline kept restarting"); },
+  });
+  await assert.rejects(call("/oc2/surface", { session_id: "recovering", step: true }), { code: "thalamus_unavailable" });
+  assert.equal(clock, OUTAGE_MS);
+  assert(drains > 1, "the healthy report route must answer between surface failures");
+  assert.equal(new Set(surfaces).size, 1, "retries changed the logical request bytes");
+});
+
+test("another session's healthy traffic does not renew a recovering request's outage deadline", async () => {
+  let clock = 0;
+  let healthy = 0;
+  const surfaces: string[] = [];
+  const fetchImpl: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body));
+    if (body.session_id === "healthy") {
+      healthy += 1;
+      return Response.json({ managed: true });
+    }
+    surfaces.push(String(init?.body));
+    return Response.json({ error: "recovering" }, { status: 503 });
+  };
+  const call = createClient({ url: "http://127.0.0.1:1", token: TOKEN }, fetchImpl, {
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms;
+      assert(clock <= OUTAGE_MS * 2, "other traffic kept renewing the request deadline");
+      await call("/oc2/surface", { session_id: "healthy" });
+    },
+  });
+  await assert.rejects(call("/oc2/surface", { session_id: "recovering", step: true }), { code: "thalamus_unavailable" });
+  assert.equal(clock, OUTAGE_MS);
+  assert(healthy > 1);
+  assert.equal(new Set(surfaces).size, 1);
 });

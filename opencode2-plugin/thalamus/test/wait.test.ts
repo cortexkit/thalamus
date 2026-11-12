@@ -171,6 +171,7 @@ test("a model request still waiting past the outage's deadline is refused thalam
   const call = createClient({ url: module.url, token: TOKEN }, fetch, { ...fast, outageMs: 200 });
   const event = fake<SessionContext>({ sessionID: "ses_1", tools: {}, messages: [] });
   await assert.rejects(createThalamus({ call, onError: () => {} }).context(hostContext(), event), { code: "thalamus_unavailable" });
+  // A direct report shares the exhausted link budget instead of delaying failure twice.
   assert.equal(refusals, 1, "the refusal is reported to the module through the step-refusal route");
 });
 
