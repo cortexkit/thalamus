@@ -1,0 +1,92 @@
+{
+  "id": "msg_1d08c92ef001CBqZN67Lz42Umx",
+  "type": "assistant",
+  "time": {
+    "created": 1794500236033,
+    "streamed": 1794500236195,
+    "completed": 1794500236210
+  },
+  "agent": "build",
+  "model": {
+    "id": "claude-fable-5-2",
+    "providerID": "anthropic",
+    "variant": "default"
+  },
+  "content": [
+    {
+      "type": "reasoning",
+      "text": "⁠",
+      "native": {
+        "signature": "cortexkit-server-fallback-v1:claude-fable-5-2|claude-opus-4-8"
+      },
+      "time": {
+        "created": 1794500236153,
+        "completed": 1794500236158
+      }
+    },
+    {
+      "type": "reasoning",
+      "text": "I should inspect the project overview before proposing the next step.",
+      "native": {
+        "signature": "E1yl7jeAyRJbpO02f8gRWqPsNX7HEFmi6zR9xg9YoeozfMUOV6DpMnvEDVaf6DF6wwxVnucwecILVJ3mL3jBClOc5S53wAlSm+Qtdr8IUZrjLHW+B1CZ4it0vQZPmOEqc7wFTpfgKXK7BE2W3yhxugNMld4ncLkCS5TdJm+4AUqT3CVutwBJktskbbb/SJHaI2y1/keQ2SJrtP1Gj9gharP8RY7XIGmy+0SN1h9osfpDjNUeZ7D5QovUHWav+EGK0xxlrvdAidIbZK32P4jRGmOs9T6H0Bliq/Q9hs8YYarzPIXOF2Cp8juEzRZfqPE6g8wVXqfwOYLLFF2m7ziByhNcpe43gMkSW6TtNn/IEVqj7DV+xxBZous0fcYPWKHqM3zFDleg6TJ7xA1Wn+gxesMMVZ7nMHnCC1Sd5i94wQpTnOUud8AJUpvkLXa/CFGa4yx1vgdQmeIrdL0GT5jhKnO8BU6X4ClyuwRNlt8ocboDTJXeJ3C5AkuU3SZvuAFKk9wlbrcASZLbJG22/0iR2iNstf5HkNkia7T9Ro/YIWqz/EWO1yBpsvtEjdYfaLH6Q4zVHmew+UKL1B1mr/hBitMcZa73QInSG2St9j+I0RpjrPU+h9AZYqv0PYbPGGGq8zyFzhdgqfI7hM0WX6jxOoPMFV6n8DmCyxRdpu84gco="
+      },
+      "time": {
+        "created": 1794500236161,
+        "completed": 1794500236165
+      }
+    },
+    {
+      "type": "text",
+      "text": "I will read the project overview first."
+    },
+    {
+      "type": "tool",
+      "id": "toolu_fixture_read_1112",
+      "name": "read",
+      "executed": false,
+      "state": {
+        "status": "completed",
+        "input": {
+          "path": "/motor-home/tmp/fallback-fixture-LFafNa/project/fixture.txt"
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "Read file /motor-home/tmp/fallback-fixture-LFafNa/project/fixture.txt, lines 1-1\n1: A synthetic overview for the fallback fixture."
+          }
+        ],
+        "metadata": {
+          "truncated": false
+        }
+      },
+      "time": {
+        "created": 1794500236177,
+        "ran": 1794500236185,
+        "completed": 1794500236205
+      }
+    },
+    {
+      "type": "reasoning",
+      "text": "⁠⁠",
+      "native": {
+        "signature": "cortexkit-server-fallback-usage-v1:{\"iterations\":[{\"type\":\"message\",\"model\":\"claude-fable-5-2\",\"input_tokens\":120,\"output_tokens\":0,\"cache_read_input_tokens\":2048,\"cache_creation_input_tokens\":0},{\"type\":\"fallback_message\",\"model\":\"claude-opus-4-8\",\"input_tokens\":120,\"output_tokens\":96,\"cache_read_input_tokens\":2048,\"cache_creation_input_tokens\":0}]}"
+      },
+      "time": {
+        "created": 1794500236188,
+        "completed": 1794500236191
+      }
+    }
+  ],
+  "finish": "tool-calls",
+  "rawFinish": "tool_use",
+  "cost": 0.0065791999999999995,
+  "tokens": {
+    "input": 240,
+    "output": 96,
+    "reasoning": 0,
+    "cache": {
+      "read": 4096,
+      "write": 0
+    }
+  }
+}

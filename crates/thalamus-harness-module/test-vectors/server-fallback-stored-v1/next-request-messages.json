@@ -1,0 +1,33 @@
+[
+  {
+    "role": "assistant",
+    "content": [
+      {
+        "type": "fallback",
+        "from": {
+          "model": "claude-fable-5-2"
+        },
+        "to": {
+          "model": "claude-opus-4-8"
+        }
+      },
+      {
+        "type": "thinking",
+        "thinking": "I should inspect the project overview before proposing the next step.",
+        "signature": "E1yl7jeAyRJbpO02f8gRWqPsNX7HEFmi6zR9xg9YoeozfMUOV6DpMnvEDVaf6DF6wwxVnucwecILVJ3mL3jBClOc5S53wAlSm+Qtdr8IUZrjLHW+B1CZ4it0vQZPmOEqc7wFTpfgKXK7BE2W3yhxugNMld4ncLkCS5TdJm+4AUqT3CVutwBJktskbbb/SJHaI2y1/keQ2SJrtP1Gj9gharP8RY7XIGmy+0SN1h9osfpDjNUeZ7D5QovUHWav+EGK0xxlrvdAidIbZK32P4jRGmOs9T6H0Bliq/Q9hs8YYarzPIXOF2Cp8juEzRZfqPE6g8wVXqfwOYLLFF2m7ziByhNcpe43gMkSW6TtNn/IEVqj7DV+xxBZous0fcYPWKHqM3zFDleg6TJ7xA1Wn+gxesMMVZ7nMHnCC1Sd5i94wQpTnOUud8AJUpvkLXa/CFGa4yx1vgdQmeIrdL0GT5jhKnO8BU6X4ClyuwRNlt8ocboDTJXeJ3C5AkuU3SZvuAFKk9wlbrcASZLbJG22/0iR2iNstf5HkNkia7T9Ro/YIWqz/EWO1yBpsvtEjdYfaLH6Q4zVHmew+UKL1B1mr/hBitMcZa73QInSG2St9j+I0RpjrPU+h9AZYqv0PYbPGGGq8zyFzhdgqfI7hM0WX6jxOoPMFV6n8DmCyxRdpu84gco="
+      },
+      {
+        "type": "text",
+        "text": "I will read the project overview first."
+      },
+      {
+        "type": "tool_use",
+        "id": "toolu_fixture_read_1112",
+        "name": "mcp_Read",
+        "input": {
+          "path": "/motor-home/tmp/fallback-fixture-LFafNa/project/fixture.txt"
+        }
+      }
+    ]
+  }
+]

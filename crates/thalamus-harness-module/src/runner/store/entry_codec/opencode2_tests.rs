@@ -1,6 +1,44 @@
 use super::*;
 use serde_json::json;
 
+/// The raw entry and descriptor read must retain all five stored content items,
+/// including native signature bytes. The compaction projection carries only a seal;
+/// replay uses these native rows, not a reconstruction from that projection.
+#[test]
+fn server_fallback_entry_codec_reads_back_marker_signatures_and_order() {
+    let row: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/test-vectors/server-fallback-stored-v1/opencode2-stored-message.json"
+    )))
+    .unwrap();
+    let decoded = OpenCode2.decode(&row);
+    assert_eq!(decoded.role, Some("assistant"));
+    assert_eq!(decoded.value, &row);
+    assert_eq!(
+        decoded
+            .native_parts
+            .unwrap()
+            .iter()
+            .map(|part| part.id.as_str())
+            .collect::<Vec<_>>(),
+        ["0", "1", "2", "3", "4"]
+    );
+    for tagged in [false, true] {
+        assert_eq!(OpenCode2.exposed(&row, tagged), row);
+        let (described, parts, media) = OpenCode2.describe(&row, tagged).unwrap();
+        let served = described.serve(0).unwrap();
+        assert_eq!(
+            served["content"], row["content"],
+            "descriptor reads retain native signatures"
+        );
+        assert_eq!(parts.len(), 5);
+        assert!(media.is_empty());
+        for (index, part) in parts.iter().enumerate() {
+            assert_eq!(part.part, index.to_string());
+        }
+    }
+}
+
 fn assistant(completed: Option<u64>, finish: Option<&str>, content: Value) -> Value {
     let mut row = json!({
         "id": "msg_a", "type": "assistant", "agent": "build",
