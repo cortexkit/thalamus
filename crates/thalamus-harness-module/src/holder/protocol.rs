@@ -146,6 +146,11 @@ pub enum FromHolder {
         /// Base64.
         #[serde(default)]
         body: String,
+        /// The holder sent this request to an attachment before (the same instance before
+        /// it reconnected, or an instance a newer one displaced) and never took an answer,
+        /// so whatever it asks may already have been done once.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resent: bool,
     },
     /// The answer to a request carrying an `id`.
     Reply {
@@ -185,6 +190,16 @@ pub struct OpRecord {
     pub state: OpState,
     #[serde(default)]
     pub result: Option<serde_json::Value>,
+    /// The sender never names this op id again, so the record is dropped once the op is
+    /// done. Unmarked, the op is keyed: its sender may ask for it again, from a later
+    /// instance too, and its record is kept.
+    #[serde(default)]
+    pub once: bool,
+    /// What the op is about in the host's own terms (for an OpenCode 2 input, the
+    /// message id the module chose), so its outcome can be read from the host later. The
+    /// holder keeps it and never interprets it.
+    #[serde(default)]
+    pub subject: Option<String>,
 }
 
 /// What a module instance sends.
@@ -249,6 +264,12 @@ pub enum ToHolder {
         path: String,
         #[serde(default)]
         body: Option<serde_json::Value>,
+        /// The sender never sends this op id again ([`OpRecord::once`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        once: bool,
+        /// What the op is about in the host's own terms ([`OpRecord::subject`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subject: Option<String>,
     },
     /// Op `op_id`'s record, once it is no longer pending.
     Op {
@@ -401,5 +422,75 @@ mod tests {
             serde_json::json!({"type": "exit", "reason": "keeper_lost", "status": 9})
         );
         assert!(serde_json::from_str::<ToHolder>(r#"{"type":"reboot"}"#).is_err());
+    }
+
+    /// A mutation's `once` and `subject`, an op record's, and a plugin request's `resent`
+    /// keep their wire names, and a sender or record from before them reads as unmarked:
+    /// keyed, with no subject, sent once.
+    #[test]
+    fn op_marks_and_resent_keep_their_wire_names() {
+        let marked: ToHolder = serde_json::from_value(serde_json::json!({
+            "type": "mutate", "id": 1, "generation": 2, "op_id": "op", "fingerprint": "f",
+            "method": "LINE", "path": "", "once": true, "subject": "msg_1"
+        }))
+        .unwrap();
+        let ToHolder::Mutate { once, subject, .. } = &marked else {
+            panic!("{marked:?}");
+        };
+        assert_eq!((*once, subject.as_deref()), (true, Some("msg_1")));
+        let wire = serde_json::to_value(&marked).unwrap();
+        assert_eq!(
+            (&wire["once"], &wire["subject"]),
+            (&serde_json::json!(true), &serde_json::json!("msg_1"))
+        );
+
+        let unmarked: ToHolder = serde_json::from_value(serde_json::json!({
+            "type": "mutate", "id": 1, "generation": 2, "op_id": "op", "fingerprint": "f",
+            "method": "LINE", "path": ""
+        }))
+        .unwrap();
+        let ToHolder::Mutate { once, subject, .. } = &unmarked else {
+            panic!("{unmarked:?}");
+        };
+        assert_eq!((*once, subject.as_deref()), (false, None));
+        let wire = serde_json::to_value(&unmarked).unwrap();
+        assert!(
+            wire.get("once").is_none() && wire.get("subject").is_none(),
+            "{wire}"
+        );
+
+        let old: OpRecord = serde_json::from_value(serde_json::json!({
+            "op_id": "op", "fingerprint": "f", "state": "unknown"
+        }))
+        .unwrap();
+        assert_eq!((old.once, old.subject.as_deref()), (false, None));
+        let record = serde_json::to_value(OpRecord {
+            once: true,
+            subject: Some("msg_2".into()),
+            ..old
+        })
+        .unwrap();
+        assert_eq!(
+            record,
+            serde_json::json!({"op_id": "op", "fingerprint": "f", "conflict": null,
+                "state": "unknown", "result": null, "once": true, "subject": "msg_2"})
+        );
+
+        let request = |resent| FromHolder::PluginRequest {
+            id: 3,
+            generation: 4,
+            method: "POST".into(),
+            path: "/plugin/execute".into(),
+            headers: Vec::new(),
+            body: String::new(),
+            resent,
+        };
+        assert_eq!(serde_json::to_value(request(true)).unwrap()["resent"], true);
+        let first = serde_json::to_value(request(false)).unwrap();
+        assert!(first.get("resent").is_none(), "{first}");
+        assert_eq!(
+            serde_json::from_value::<FromHolder>(first).unwrap(),
+            request(false)
+        );
     }
 }

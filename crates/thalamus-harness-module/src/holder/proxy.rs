@@ -52,6 +52,14 @@ pub const FINGERPRINT_HEADER: &str = "x-thalamus-fingerprint";
 pub const CONFLICT_HEADER: &str = "x-thalamus-conflict";
 /// Set on an answer taken from an op record rather than from the host just now.
 pub const REPLAYED_HEADER: &str = "x-thalamus-op-replayed";
+/// `1` on a mutation whose op id the sender never sends again
+/// ([`super::protocol::OpRecord::once`]). Absent, the op is keyed.
+pub const ONCE_HEADER: &str = "x-thalamus-op-once";
+/// What a mutation is about in the host's own terms ([`super::protocol::OpRecord::subject`]):
+/// 1 to [`SUBJECT_BYTES`] visible ASCII characters.
+pub const SUBJECT_HEADER: &str = "x-thalamus-op-subject";
+/// The longest subject a mutation may name.
+pub const SUBJECT_BYTES: usize = 256;
 
 /// How much of a mutation's answer its op record keeps. A longer answer still reaches the
 /// caller whole; the record keeps its status and notes the body as too long.
@@ -362,12 +370,42 @@ fn json_answer(status: StatusCode, body: &serde_json::Value) -> Response<ProxyBo
 
 /// Read the refused request's body (bounded), then answer the refusal.
 async fn refuse(body: Incoming, refusal: Refusal) -> Response<ProxyBody> {
+    drain(body).await;
+    refusal.answer()
+}
+
+/// Read a request's body that won't be sent, bounded, so the caller isn't reset while
+/// it is still writing.
+async fn drain(body: Incoming) {
     let _ = tokio::time::timeout(
         REFUSED_BODY_WITHIN,
         Limited::new(body, REFUSED_BODY_BYTES).collect(),
     )
     .await;
-    refusal.answer()
+}
+
+/// A subject header's text, when it is 1 to [`SUBJECT_BYTES`] visible ASCII characters.
+fn valid_subject(value: &[u8]) -> Option<String> {
+    let visible = |byte: &u8| (0x21..=0x7e).contains(byte);
+    (!value.is_empty() && value.len() <= SUBJECT_BYTES && value.iter().all(visible))
+        .then(|| String::from_utf8_lossy(value).into_owned())
+}
+
+/// The answer to a mutation the holder refused to admit. A refusal behind an `unknown` op
+/// names that op (`op_id`, and its `subject` or null), so the instance can read from the
+/// host what it did and resolve it; `error` carries the code too, as every other refusal
+/// of this listener does.
+fn admission_refused(refusal: super::process::OpRefusal) -> Response<ProxyBody> {
+    let mut body = serde_json::json!({
+        "error": refusal.code,
+        "code": refusal.code,
+        "message": refusal.message,
+    });
+    if let Some((op_id, subject)) = refusal.blocking {
+        body["op_id"] = serde_json::Value::String(op_id);
+        body["subject"] = subject.map_or(serde_json::Value::Null, serde_json::Value::String);
+    }
+    json_answer(StatusCode::CONFLICT, &body)
 }
 
 /// Headers that belong to one connection, or to the holder, and are never passed on.
@@ -505,23 +543,34 @@ pub(super) async fn handle(
     let fingerprint = text_header(&parts.headers, FINGERPRINT_HEADER)
         .map_or_else(|| format!("{method} {path}"), str::to_owned);
     let conflict = text_header(&parts.headers, CONFLICT_HEADER).map(str::to_owned);
-    match holder.admit_op(&op_id, fingerprint, conflict) {
-        Err((code, message)) => Ok(refuse(
-            body,
-            Refusal {
-                status: StatusCode::CONFLICT,
-                code,
-                message,
-            },
-        )
-        .await),
+    let once = text_header(&parts.headers, ONCE_HEADER) == Some("1");
+    let subject = match parts.headers.get(SUBJECT_HEADER) {
+        None => None,
+        Some(value) => match valid_subject(value.as_bytes()) {
+            Some(subject) => Some(subject),
+            None => {
+                return Ok(refuse(
+                    body,
+                    Refusal {
+                        status: StatusCode::BAD_REQUEST,
+                        code: code::BAD_REQUEST,
+                        message: format!(
+                            "{SUBJECT_HEADER} is 1 to {SUBJECT_BYTES} visible ASCII characters"
+                        ),
+                    },
+                )
+                .await)
+            }
+        },
+    };
+    match holder.admit_op(&op_id, fingerprint, conflict, once, subject) {
+        Err(refusal) => {
+            drain(body).await;
+            Ok(admission_refused(refusal))
+        }
         Ok(false) => {
             // Taken before: answered from its record once it settles, never sent again.
-            let _ = tokio::time::timeout(
-                REFUSED_BODY_WITHIN,
-                Limited::new(body, REFUSED_BODY_BYTES).collect(),
-            )
-            .await;
+            drain(body).await;
             Ok(from_record(holder.settled(&op_id).await))
         }
         Ok(true) => Ok(mutate(

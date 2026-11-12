@@ -508,6 +508,25 @@ struct Attached {
     subscribed: bool,
 }
 
+/// Why a mutation was refused before it reached the host.
+pub(super) struct OpRefusal {
+    pub code: &'static str,
+    pub message: String,
+    /// For a refusal behind an `unknown` op: that op's id and subject, so the instance can
+    /// read from the host what it did and resolve it.
+    pub blocking: Option<(String, Option<String>)>,
+}
+
+impl OpRefusal {
+    fn plain(code: &'static str, message: String) -> Self {
+        Self {
+            code,
+            message,
+            blocking: None,
+        }
+    }
+}
+
 /// A plugin request waiting for the attached instance's answer.
 struct PendingPlugin {
     /// The generation it was last sent to; only that generation's answer is taken.
@@ -759,6 +778,7 @@ impl Holder {
             path,
             headers,
             body: base64::engine::general_purpose::STANDARD.encode(body),
+            resent: false,
         };
         sender.send(request.clone()).ok()?;
         let (reply, answer) = tokio::sync::oneshot::channel();
@@ -853,17 +873,20 @@ impl Holder {
     /// Take op `op_id` for a mutation: `Ok(true)` when it is new and the caller must send
     /// it, `Ok(false)` when it was taken before and is answered from its record. Refused
     /// when the op id was taken for something else, or an earlier op with the same
-    /// conflict key is `unknown`.
+    /// conflict key is `unknown`; that refusal names the blocking op, so the instance can
+    /// resolve it.
     pub(super) fn admit_op(
         &self,
         op_id: &str,
         fingerprint: String,
         conflict: Option<String>,
-    ) -> Result<bool, (&'static str, String)> {
+        once: bool,
+        subject: Option<String>,
+    ) -> Result<bool, OpRefusal> {
         let mut ops = self.ops.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(known) = ops.get(op_id) {
             if known.fingerprint != fingerprint {
-                return Err((
+                return Err(OpRefusal::plain(
                     code::OP_CONFLICT,
                     format!("op {op_id} was taken for something else"),
                 ));
@@ -874,13 +897,14 @@ impl Holder {
             ops.values()
                 .find(|op| op.state == OpState::Unknown && op.conflict.as_ref() == Some(key))
         }) {
-            return Err((
-                code::BLOCKED_BY_UNKNOWN,
-                format!(
+            return Err(OpRefusal {
+                code: code::BLOCKED_BY_UNKNOWN,
+                message: format!(
                     "op {} on the same work is unknown; resolve it first",
                     blocking.op_id
                 ),
-            ));
+                blocking: Some((blocking.op_id.clone(), blocking.subject.clone())),
+            });
         }
         ops.insert(
             op_id.to_owned(),
@@ -890,6 +914,8 @@ impl Holder {
                 conflict,
                 state: OpState::Accepted,
                 result: None,
+                once,
+                subject,
             },
         );
         Ok(true)
@@ -903,9 +929,8 @@ impl Holder {
         op_id: String,
         fingerprint: String,
         conflict: Option<String>,
-        method: String,
-        path: String,
-        body: Option<serde_json::Value>,
+        (once, subject): (bool, Option<String>),
+        (method, path, body): (String, String, Option<serde_json::Value>),
     ) -> Result<OpRecord, (&'static str, String)> {
         let Some(rpc) = self.rpc.clone() else {
             // A host with a control listener is called through the host-call listener,
@@ -924,7 +949,10 @@ impl Holder {
                 ))
             }
         };
-        if self.admit_op(&op_id, fingerprint, conflict)? {
+        if self
+            .admit_op(&op_id, fingerprint, conflict, once, subject)
+            .map_err(|refusal| (refusal.code, refusal.message))?
+        {
             // Its own task: a handover never cancels a mutation in flight.
             let holder = self.clone();
             let op = op_id.clone();
@@ -1455,6 +1483,8 @@ async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
             method,
             path,
             body,
+            once,
+            subject,
             ..
         } => {
             let answer = match holder.fence(generation) {
@@ -1462,7 +1492,13 @@ async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
                 Ok(()) => op_reply(
                     id,
                     holder
-                        .mutate(op_id, fingerprint, conflict, method, path, body)
+                        .mutate(
+                            op_id,
+                            fingerprint,
+                            conflict,
+                            (once, subject),
+                            (method, path, body),
+                        )
                         .await,
                 ),
             };
@@ -1545,6 +1581,8 @@ fn on_attachment(
             method,
             path,
             body,
+            once,
+            subject,
             ..
         } => {
             if let Err((code, message)) = holder.fence(generation) {
@@ -1553,7 +1591,13 @@ fn on_attachment(
             let (holder, replies) = (holder.clone(), replies.clone());
             tokio::spawn(async move {
                 let answer = holder
-                    .mutate(op_id, fingerprint, conflict, method, path, body)
+                    .mutate(
+                        op_id,
+                        fingerprint,
+                        conflict,
+                        (once, subject),
+                        (method, path, body),
+                    )
                     .await;
                 let _ = replies.send(op_reply(id, answer));
             });
@@ -1673,14 +1717,18 @@ async fn attach(
         state.next_connection += 1;
         let connection = state.next_connection;
         // Plugin requests the displaced instance hadn't answered pass to this one, at its
-        // generation; the displaced one's late answers are then dropped.
+        // generation, marked as sent before: the earlier attachment may have acted on one
+        // before it went. The displaced one's late answers are then dropped.
         for pending in state.plugin_pending.values_mut() {
             pending.generation = generation;
             if let FromHolder::PluginRequest {
-                generation: tagged, ..
+                generation: tagged,
+                resent,
+                ..
             } = &mut pending.request
             {
                 *tagged = generation;
+                *resent = true;
             }
             let _ = sender.send(pending.request.clone());
         }

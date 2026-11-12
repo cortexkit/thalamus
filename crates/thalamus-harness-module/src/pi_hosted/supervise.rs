@@ -856,6 +856,8 @@ fn held_rpc(
                 method: "LINE".into(),
                 path: String::new(),
                 body: Some(body),
+                once: false,
+                subject: None,
             };
             match attached
                 .mutate(mutation, super::rpc::COMMAND_DEADLINE)
