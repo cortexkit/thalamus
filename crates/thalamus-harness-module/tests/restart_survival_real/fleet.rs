@@ -481,9 +481,9 @@ async fn fleet_changed_opencode_plugin_replaces_only_the_server_and_a_pi_turn_go
     let mut startup = config(&mock);
     startup["pi"] = pi_config()["pi"].clone();
     let rig = Rig::start_binary("fleet-oc-plugin", startup, json!({}), Some(current)).await;
-    // The configuration as the rig placed it, with its private copies of the plugin and
-    // Node: the module can read only those on macOS, so the card's configuration changes
-    // them and keeps everything else.
+    // The configuration as the rig placed it: on macOS the module can read only the rig's
+    // private copies of the plugin and Node, so the next build's configuration starts from
+    // this one and changes only the plugin or extension under test.
     let mut configuration: Value =
         serde_json::from_slice(&std::fs::read(rig.root.join("harness.json")).unwrap()).unwrap();
     prime_opencode(&rig, "plugin-change").await;
@@ -580,9 +580,9 @@ async fn fleet_changed_pi_extension_replaces_only_the_pi_and_an_opencode_turn_go
     let mut startup = config(&mock);
     startup["pi"] = pi_config()["pi"].clone();
     let rig = Rig::start_binary("fleet-pi-plugin", startup, json!({}), Some(current)).await;
-    // The configuration as the rig placed it, with its private copies of the plugin and
-    // Node: the module can read only those on macOS, so the card's configuration changes
-    // them and keeps everything else.
+    // The configuration as the rig placed it: on macOS the module can read only the rig's
+    // private copies of the plugin and Node, so the next build's configuration starts from
+    // this one and changes only the plugin or extension under test.
     let mut configuration: Value =
         serde_json::from_slice(&std::fs::read(rig.root.join("harness.json")).unwrap()).unwrap();
     prime_opencode(&rig, "extension-change").await;

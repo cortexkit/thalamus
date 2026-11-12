@@ -505,8 +505,8 @@ fn a_restart_names_what_becomes_of_each_held_host() {
             ),
         ]
     );
-    // The next instance is this build: the server records another launch, and the Pi
-    // head isn't configured here.
+    // The next instance is this build: the server records another launch, and this
+    // configuration names no `pi-demo` host.
     let same = fates(restart_plan(root, &Ok(()), None));
     assert_eq!((same[0].0.as_str(), same[0].1), ("opencode2", "kept"));
     assert!(same[0].2.contains("launch digest"), "{same:?}");

@@ -219,7 +219,8 @@ pub struct PiHeadHost {
     hosted: Mutex<BTreeMap<String, HostedPi>>,
     /// Each held Pi's process identity, by its session file, kept until that process is
     /// proven gone: a lost link doesn't end the process, and an accepted Stop for it is
-    /// recorded against this identity. Startup rebuilds these facts from the holder records.
+    /// recorded against this identity. A module start fills it again from the identities
+    /// each Pi's holder recorded in its record file.
     held_identities: Mutex<BTreeMap<PathBuf, thalamus_harness::process_identity::ProcessIdentity>>,
     held_keys: Mutex<BTreeMap<String, thalamus_harness::process_identity::ProcessIdentity>>,
     /// Runner key to journal file; adoption verdicts remain on the hosted Pi.

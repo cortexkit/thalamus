@@ -1828,7 +1828,7 @@ impl Opencode2Host {
 
     /// [`Self::client`] under the server's lock: the server, or the runs to end first.
     /// While the server is Unknown, an operation is refused at once with `host_unknown`:
-    /// asking its holder again can take the hello wait and more, and an operation may hold
+    /// asking its holder again can take ten seconds or more, and an operation may hold
     /// its session's lock while it waits, so only the watcher asks again (`reclassify`).
     async fn reach(&self, reclassify: bool) -> Result<Reached, Value> {
         if !reclassify {
