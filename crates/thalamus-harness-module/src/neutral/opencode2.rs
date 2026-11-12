@@ -162,12 +162,7 @@ fn call_key(mid: &str, call_id: &str) -> String {
 /// One text part with id `id`, or none when the text is absent or empty.
 fn text_part(id: &str, text: Option<&str>) -> Vec<Part> {
     match text {
-        Some(text) if !text.is_empty() => vec![Part::new(
-            id,
-            PartBody::Text {
-                text: text.to_owned(),
-            },
-        )],
+        Some(text) if !text.is_empty() => vec![Part::new(id, PartBody::Text { text: text.into() })],
         _ => Vec::new(),
     }
 }
@@ -187,9 +182,7 @@ fn user_parts(row: &Value) -> Vec<Part> {
         if let Some(text) = skill["text"].as_str() {
             out.push(Part::new(
                 format!("skill:{index}"),
-                PartBody::Text {
-                    text: text.to_owned(),
-                },
+                PartBody::Text { text: text.into() },
             ));
         }
     }
@@ -198,7 +191,7 @@ fn user_parts(row: &Value) -> Vec<Part> {
         let mime = file["mime"].as_str().unwrap_or_default();
         let body = match mime {
             "text/plain" | "application/x-directory" => PartBody::Text {
-                text: attachment_text(file),
+                text: attachment_text(file).into(),
             },
             _ if mime.starts_with("image/") || mime == "application/pdf" => {
                 PartBody::File(media(file))
@@ -274,13 +267,15 @@ fn assistant_parts(row: &Value, known: &Known) -> Vec<Part> {
                     continue;
                 }
                 PartBody::Text {
-                    text: cortexkit_compaction_view::clean::clean_reply(text).text,
+                    text: cortexkit_compaction_view::clean::clean_reply(text)
+                        .text
+                        .into(),
                 }
             }
             Some("reasoning") => {
                 let text = item["text"].as_str().unwrap_or_default();
                 PartBody::Reasoning {
-                    text: (!text.is_empty()).then(|| text.to_owned()),
+                    text: (!text.is_empty()).then(|| text.into()),
                     text_bytes: Some(text.len() as u64),
                 }
             }

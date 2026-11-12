@@ -220,7 +220,7 @@ async fn maintenance_isolated(pass: Maintenance, race: bool) {
         match pass {
             Maintenance::Bodies => store.release_held_later(&key, codec, None, 256).await,
             Maintenance::Arguments => store.release_call_args_later(&key, codec, None, 256).await,
-            Maintenance::Replies => store.reseal_replies_later(&key, codec, None, 64).await,
+            Maintenance::Replies => store.reseal_replies_later(&key, codec, None, 64, 1).await,
         }
     });
     tokio::time::timeout(Duration::from_secs(2), reading)
@@ -478,4 +478,161 @@ async fn a_step_refused_while_a_pass_waits_on_the_host_ends_its_run_by_the_refus
         .unwrap();
     assert_eq!(status["state"], "error", "{status}");
     assert_eq!(status["error"]["provider_code"], "step_refused", "{status}");
+}
+
+/// A session on the stand-in host that serves its replies cleaned, after one turn the
+/// host answered with `text`, with the reply's body read back from the host on every
+/// read. Answers the session, the reply's id and the host's row for it.
+async fn cleaned_session_answered(rig: &stand_in::Fixture, text: &str) -> (String, String, Value) {
+    let owner = stand_in::owner();
+    rig.call(&owner, "session.send", tests::send("hello", "first"))
+        .await
+        .unwrap();
+    let reference = owner.session_ref().unwrap();
+    let mut session = rig.runner.session(&reference).unwrap().unwrap();
+    session.render_tags = true;
+    rig.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&session, 1_000_000))
+        .unwrap();
+    rig.observe(&reference).await;
+    rig.host.answer(&rig.host.only(), text);
+    rig.observe(&reference).await;
+    let row = rig
+        .host
+        .session(|session| session.rows.last().unwrap().clone());
+    let mid = row["id"].as_str().unwrap().to_owned();
+    rig.store
+        .with_conn(|c| {
+            c.execute(
+                "UPDATE harness_runner_entry SET raw=NULL WHERE session_ref=?1 AND mid=?2",
+                [&reference, &mid],
+            )
+        })
+        .unwrap();
+    rig.runner.store.install_test_reader(
+        &reference,
+        Arc::new(MemoryReader(
+            rig.host.session(|session| session.rows.clone()),
+        )),
+    );
+    (reference, mid, row)
+}
+
+async fn history_version_of(rig: &stand_in::Fixture) -> u64 {
+    rig.call(&stand_in::owner(), "session.head", json!({}))
+        .await
+        .unwrap()["history_version"]
+        .as_u64()
+        .unwrap()
+}
+
+fn stored_digest(rig: &stand_in::Fixture, reference: &str, mid: &str) -> String {
+    rig.store
+        .with_read(|c| {
+            c.query_row(
+                "SELECT entry_digest FROM harness_runner_entry WHERE session_ref=?1 AND mid=?2",
+                [reference, mid],
+                |row| row.get(0),
+            )
+        })
+        .unwrap()
+}
+
+/// A reply an earlier build took in holds a tag in the middle of a sentence, so its
+/// digest names the text the earlier cleaning rule served, with the space the tag left.
+/// A read still accepts it as the same message, and serves it in that earlier text: a
+/// reader holds a message by the session's history version, so the text may not change
+/// under a version it already has. The session's next sweep moves the reply to the
+/// digest of the text the rule in force gives and raises the history version in the
+/// same write; from then on reads serve the new text. After that, reads and sweeps
+/// change nothing.
+#[tokio::test]
+async fn a_reply_sealed_under_the_earlier_cleaning_is_served_then_moved_and_raises_history_once() {
+    use store::harness_content as content;
+    let rig = stand_in::fixture();
+    let sign = '\u{a7}';
+    let written = format!("{sign}7{sign} the file {sign}4{sign} holds it");
+    let (reference, mid, row) = cleaned_session_answered(&rig, &written).await;
+    let profile = crate::compaction::OPENCODE2_SERIALIZER_PROFILE;
+    let earlier = content::served_cleaned_before(profile, &row).unwrap();
+    let current = content::served_message(profile, true, &row).unwrap();
+    assert_eq!(earlier["content"][0]["text"], "the file  holds it");
+    assert_eq!(current["content"][0]["text"], "the file holds it");
+    // As an earlier build left it: on the digest of the text that build served.
+    rig.store
+        .with_conn(|c| {
+            c.execute(
+                "UPDATE harness_runner_entry SET entry_digest=?3 WHERE session_ref=?1 AND mid=?2",
+                [&reference, &mid, &content::entry_digest(&earlier)],
+            )
+        })
+        .unwrap();
+    let before = history_version_of(&rig).await;
+
+    let read = || async {
+        rig.call(
+            &stand_in::owner(),
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 10}),
+        )
+        .await
+        .expect("a reply sealed under the earlier cleaning is still served")
+        .to_string()
+    };
+    let page = read().await;
+    assert!(
+        page.contains("the file  holds it"),
+        "the text changed under the history version readers hold: {page}"
+    );
+    assert!(!page.contains("the file holds it"), "{page}");
+    assert_eq!(
+        history_version_of(&rig).await,
+        before,
+        "a read raises nothing"
+    );
+
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    rig.runner.reseal_found(&reference, &session).await;
+    assert_eq!(
+        stored_digest(&rig, &reference, &mid),
+        content::entry_digest(&current)
+    );
+    assert_eq!(history_version_of(&rig).await, before + 1);
+
+    let page = read().await;
+    assert!(page.contains("the file holds it"), "{page}");
+    assert!(!page.contains("the file  holds it"), "{page}");
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    rig.runner.reseal_found(&reference, &session).await;
+    assert_eq!(
+        history_version_of(&rig).await,
+        before + 1,
+        "a moved reply raises nothing again"
+    );
+}
+
+/// A reply both cleaning rules clean alike (its only tag leads it) is on the digest of
+/// the text served now whichever rule sealed it: a read notes nothing, and a sweep
+/// writes nothing and raises nothing.
+#[tokio::test]
+async fn a_reply_both_cleaning_rules_clean_alike_raises_nothing() {
+    let rig = stand_in::fixture();
+    let sign = '\u{a7}';
+    let (reference, mid, _row) =
+        cleaned_session_answered(&rig, &format!("{sign}7{sign} the file holds it")).await;
+    let digest = stored_digest(&rig, &reference, &mid);
+    let before = history_version_of(&rig).await;
+    rig.call(
+        &stand_in::owner(),
+        "session.read",
+        json!({"from_ordinal": 1, "limit": 10}),
+    )
+    .await
+    .unwrap();
+    assert!(!rig.runner.store.content.earlier.any(&reference));
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    rig.runner.reseal_found(&reference, &session).await;
+    assert_eq!(stored_digest(&rig, &reference, &mid), digest);
+    assert_eq!(history_version_of(&rig).await, before);
 }

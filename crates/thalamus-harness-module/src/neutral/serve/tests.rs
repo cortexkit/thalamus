@@ -41,6 +41,61 @@ fn drop_question(version: u64) -> View {
     )
 }
 
+/// A provider's `session.entries` read that asks for every entry gets one page of at
+/// most the entries Setup stated, with where to continue, and reaches the end by reading
+/// on from there. A read naming messages is answered whole.
+#[test]
+fn a_read_after_an_ordinal_is_served_a_page_at_a_time() {
+    use crate::neutral::read::PAGE_MAX_ENTRIES;
+    let first = entries().remove(0);
+    let many: Vec<Entry> = (1..=PAGE_MAX_ENTRIES + 5)
+        .map(|ordinal| {
+            let mut entry = first.clone();
+            entry.ordinal = ordinal;
+            entry.mid = format!("u{ordinal}");
+            entry
+        })
+        .collect();
+    let rules = opus_rules();
+    let read = |select: serde_json::Value| {
+        serve(
+            MC,
+            "session.entries",
+            json!({"select": select, "detail": "compact"}),
+            &many,
+            None,
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none(),
+            &mut Stored::default(),
+            None,
+        )
+        .unwrap()
+        .expect("the whole transcript answers")
+        .answer
+    };
+    let page = read(json!({"by": "after"}));
+    assert_eq!(
+        page["entries"].as_array().unwrap().len() as u64,
+        PAGE_MAX_ENTRIES
+    );
+    assert_eq!(page["next_after"], PAGE_MAX_ENTRIES);
+    let rest = read(json!({"by": "after", "after_ordinal": page["next_after"]}));
+    assert_eq!(rest["entries"].as_array().unwrap().len(), 5);
+    assert!(rest.get("next_after").is_none(), "{rest}");
+    // Asking for more than a page changes nothing.
+    let greedy = read(json!({"by": "after", "limit": 100_000}));
+    assert_eq!(greedy["next_after"], PAGE_MAX_ENTRIES);
+
+    let mids: Vec<String> = (1..=PAGE_MAX_ENTRIES + 5)
+        .map(|n| format!("u{n}"))
+        .collect();
+    let named = read(json!({"by": "mids", "mids": mids}));
+    assert_eq!(
+        named["entries"].as_array().unwrap().len() as u64,
+        PAGE_MAX_ENTRIES + 5
+    );
+}
+
 #[test]
 fn an_accepted_view_waits_for_the_next_step_and_a_refused_one_changes_nothing() {
     let mut stored = Stored::default();

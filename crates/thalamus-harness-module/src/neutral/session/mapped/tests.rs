@@ -376,7 +376,7 @@ fn a_pi_call_is_mapped_again_when_a_row_closes_it_without_a_result() {
     ));
     assert_eq!(
         read(&rows),
-        (ToolStatus::Error, Some("No result provided".to_owned()), 2),
+        (ToolStatus::Error, Some("No result provided".into()), 2),
         "the call and the closing row are mapped"
     );
     assert_eq!(read(&rows).2, 0);

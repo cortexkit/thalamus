@@ -305,6 +305,8 @@ impl Runner {
         let base = window.base;
         let request: ReadRequest = cortexkit_role_compaction::wire::params(params.clone())
             .map_err(|_| "the read doesn't decode")?;
+        // The same page ceilings as a read inside the window gets (`neutral::serve`).
+        let request = crate::neutral::read::within_page_limits(request);
         let wanted = before_window(&request, window.entries, base)
             .ok_or("the read's selector isn't one this runner knows")?;
         // The index numbers the messages before the cut as the mapping does, once the

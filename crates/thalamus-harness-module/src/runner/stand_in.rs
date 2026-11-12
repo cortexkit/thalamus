@@ -128,6 +128,10 @@ pub(crate) struct StandInHost {
     >,
     /// How many message ids the host listed from sessions' histories, newest first.
     pub history_ids_listed: std::sync::atomic::AtomicUsize,
+    /// While set, the host installs the plan's tools itself (`Host::reinstalls_in_place`),
+    /// as the OpenCode 2, Pi and Claude Code hosts do: a plan change applies at a run's
+    /// start once the host confirms it. Off by default.
+    pub in_place: std::sync::atomic::AtomicBool,
     /// The runner session each runner key serves.
     references: Mutex<BTreeMap<String, String>>,
     runner: Mutex<Option<Weak<Runner>>>,
@@ -171,6 +175,7 @@ impl StandInHost {
             pause_next_state: Mutex::default(),
             pause_next_delete: Mutex::default(),
             history_ids_listed: std::sync::atomic::AtomicUsize::new(0),
+            in_place: std::sync::atomic::AtomicBool::new(false),
             references: Mutex::default(),
             runner: Mutex::new(None),
             during_next_state: Mutex::new(None),
@@ -377,6 +382,9 @@ impl host::Host for StandInHost {
         self.history_ids_listed
             .fetch_add(page.len(), Ordering::SeqCst);
         Ok((page, (end < ids.len()).then(|| end.to_string())))
+    }
+    fn reinstalls_in_place(&self) -> bool {
+        self.in_place.load(Ordering::SeqCst)
     }
     fn steer_handoff(&self) -> host::SteerHandoff {
         if self.delivered_steers.load(Ordering::SeqCst) {

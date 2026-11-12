@@ -718,7 +718,7 @@
           "type": "message"
         }
       ],
-      "version": 3
+      "version": 4
     },
     {
       "edits": [
@@ -1377,7 +1377,7 @@
           "type": "message"
         }
       ],
-      "version": 3
+      "version": 4
     },
     {
       "edits": [
@@ -1732,7 +1732,7 @@
           "type": "message"
         }
       ],
-      "version": 3
+      "version": 4
     }
   ]
 }

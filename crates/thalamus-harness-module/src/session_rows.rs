@@ -419,7 +419,7 @@ mod tests {
         crate::neutral::number_session(&mut entries, None);
         assert_eq!(line["newest"]["ordinal"], 2);
         assert_eq!(line["newest"]["mid"], "a1");
-        assert_eq!(line["newest"]["digest"], entries[1].digest.as_str());
+        assert_eq!(line["newest"]["digest"], entries[1].digest.to_string());
         assert_eq!(line["model"]["provider"], "anthropic");
         assert_eq!(line["model"]["model"], "claude-opus-5-5");
         assert_eq!(line["context_window"], 1_000_000);

@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use subc_protocol::BindIdentity;
 
+mod account_wait;
 mod agent_streams;
 mod compaction;
 mod compaction_live;
@@ -30,7 +31,7 @@ mod limits;
 mod live;
 mod media;
 mod notices;
-mod pages;
+pub(super) mod pages;
 mod rendering;
 mod retention;
 mod selection;
@@ -1240,19 +1241,30 @@ async fn real_claude_code_runs_first_request_goes_out_on_the_account_routing_cho
         tokens.iter().all(|token| token == "Bearer token-two"),
         "{tokens:?}"
     );
-    // The served answer was reported for the run's own admission.
-    let observed = routed.fake.observations(1).await;
-    let started = observed
+    // The hand-over start binds the run's admission; the served reply is a separate
+    // attempt on that admission, not the signal that the admission started.
+    let observed = routed.fake.observations(2).await;
+    let attempt = observed
         .iter()
-        .find(|o| o["kind"] == "admission_started")
+        .find(|o| o["kind"] == "attempt")
         .unwrap_or_else(|| panic!("{observed:?}"));
-    assert_eq!(started["run_id"], run, "{observed:?}");
+    assert_eq!(attempt["run_id"], run, "{observed:?}");
+    assert_eq!(attempt["served_account_id"], "acct-2");
+    assert!(
+        observed.iter().any(|o| o["kind"] == "admission_started"
+            && o["run_id"] == run
+            && o["admission_id"] == attempt["admission_id"]),
+        "{observed:?}"
+    );
 }
 
 /// A turn that ends on the provider's refusal carries the runner contract's class for
-/// it, from the status Claude Code reports. A rate limit is `transient` with the wait the
-/// provider asked for, and routing hears it for the account it chose; a refused sign-in
-/// needs one; a refused request fails the same way again.
+/// it, from the status Claude Code reports. A rate limit routing heard of for the account
+/// it chose (the gateway's own classification of the 429) is the account's usage limit:
+/// the run's error says so by code (`account_limit_exhausted`), `transient`, with the 429's
+/// status and the reset time the gateway worked out from the provider's `retry-after`. A
+/// refused sign-in (401) is `auth_required`: the run needs a new sign-in. A refused
+/// request (400) is `permanent`: sent again, it fails the same way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_turns_ending_on_a_provider_refusal_carry_its_class() {
@@ -1272,13 +1284,24 @@ async fn real_claude_code_turns_ending_on_a_provider_refusal_carry_its_class() {
     };
 
     routed.answer([refusal(429, "rate_limit_error", &[("retry-after", "7")])]);
+    let asked_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
     let limited = turn("cc-429").await;
     assert_eq!(limited["state"], "error", "{limited}");
     let error = &limited["error"];
     assert_eq!(error["class"], "transient", "{limited}");
-    assert_eq!(error["provider_code"], "rate_limit", "{limited}");
+    assert_eq!(
+        error["provider_code"], "account_limit_exhausted",
+        "{limited}"
+    );
     assert_eq!(error["status"], 429, "{limited}");
-    assert_eq!(error["retry_after_secs"], 7.0, "{limited}");
+    let resets_at = error["resets_at_ms"].as_u64().unwrap();
+    assert!(
+        (asked_at + 7_000..asked_at + 120_000).contains(&resets_at),
+        "{limited}"
+    );
     let observed = routed.fake.observations(1).await;
     let walled = observed
         .iter()
@@ -1806,9 +1829,12 @@ async fn real_claude_code_ends_a_run_cut_at_its_output_cap_without_going_on() {
         .map(|body| body["messages"].as_array().unwrap().last().unwrap().clone())
         .collect();
     eprintln!("OUTPUT_CAP continuations={}", json!(continuations));
+    // The run ends because the gateway holds the request Claude Code goes on with, so that
+    // request is already here when the run has settled. When it is missing, how the run
+    // ended instead is the fact to read, so the message leads with it.
     assert!(
         !continuations.is_empty(),
-        "Claude Code never went on: {written:?}"
+        "Claude Code never went on, and its run ended {status}: {written:?}"
     );
     for last in &continuations {
         assert_eq!(last["role"], "user", "{last}");
@@ -3354,6 +3380,90 @@ async fn real_claude_code_gateway_writes_a_payer_row_per_forwarded_request() {
     );
 }
 
+/// A gateway that omits `request-id` leaves the payer's request-id column empty and
+/// names the stored reply by its message id instead. The header wins when present.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_gateway_without_a_request_id_names_its_message_id() {
+    let rig = Rig::start("real-claude-code-payer-request-id").await;
+    let payer = crate::payer::Payer::open(&rig.root, None).unwrap();
+    rig.runner.enable_payer(payer.clone()).unwrap();
+    let routed = rig.route_through_gateway().await;
+    for (session, request_id) in [
+        ("cc-payer-with-header", Some("req_012")),
+        ("cc-payer-without-header", None),
+    ] {
+        let mut reply = named_reply("msg_01bare", "Stand-in answer.");
+        if let Some(id) = request_id {
+            reply.headers.push(("request-id", id.into()));
+        }
+        routed.answer([reply]);
+        let binding = rig.binding(session);
+        let status = rig
+            .turn(
+                &binding,
+                json!({"prompt": "say something", "send_id": "payer-request-id-1",
+                    "model": model(), "plan": plan()}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{status}");
+        let stored: Vec<Value> = session_rows(&rig, &binding)
+            .into_iter()
+            .filter(|entry| entry["type"] == "assistant")
+            .collect();
+        assert_eq!(stored.len(), 1, "{stored:?}");
+        let entry = &stored[0];
+        assert_eq!(entry["message"]["id"], "msg_01bare");
+        assert_eq!(
+            entry.get("requestId").cloned(),
+            request_id.map(Value::from),
+            "Claude Code stores only the upstream header as requestId: {entry}"
+        );
+        println!("CLAUDE_CODE_ASSISTANT_ENTRY {session} {entry}");
+
+        let record = rig
+            .runner
+            .session(&binding.session_ref().unwrap())
+            .unwrap()
+            .unwrap();
+        let native = &record.host.as_ref().unwrap().native_id.0;
+        type Stored = (String, Option<String>, Option<String>, Option<String>);
+        let rows =
+            || -> Vec<Stored> {
+                payer
+                    .store()
+                    .with_read(|c| {
+                        c.prepare(
+                        "SELECT request_kind, step_ref, provider_request_id, provider_response_id
+                         FROM payer_record WHERE session=?1 ORDER BY seq",
+                    )?
+                    .query_map([native], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect()
+                    })
+                    .unwrap()
+            };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        while rows().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the payer row never came for {session}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            rows(),
+            [(
+                "main".into(),
+                Some(request_id.unwrap_or("msg_01bare").into()),
+                request_id.map(str::to_owned),
+                Some("msg_01bare".into()),
+            )],
+            "one payer row under the header, or the message id when no header: {session}"
+        );
+    }
+    assert_eq!(routed.upstream.received.lock().unwrap().len(), 2);
+}
+
 /// An answer that thinks with a signature, then says something, streamed as Anthropic
 /// does: `marker` is in the thinking's text (`Thought <marker>`), its signature
 /// (`SIG_<marker>`) and the text (`Said <marker>`), and names the message.
@@ -3756,4 +3866,145 @@ async fn managed_policy_change_after_idle_admission_refuses_send_without_startin
         .as_str()
         .unwrap()
         .contains("disableAllHooks"));
+}
+
+/// `session.plan_view` on real Claude Code 2.1.318, through the module's gateway: after a
+/// turn, the view's system text is the request's one system block holding the plan's
+/// text (Claude Code writes its own blocks in front of it, which are not the plan's), and
+/// its tools are the plan's tools the request offered, in order: the gateway forwards
+/// them under the plan's names, and Claude Code's own placeholder tool, which the view
+/// leaves out because it describes the plan, is not compared. `newest_step` lies between
+/// the send and the turn's end. A change that adds a tool in the middle of the plan's
+/// order is pending until the next run, which offers the tools in the plan's order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_plan_view_is_what_the_model_was_sent() {
+    let rig = Rig::start("real-claude-code-plan-view").await;
+    rig.provider
+        .modules
+        .lock()
+        .unwrap()
+        .insert("sample-tools".into());
+    let plan_for_view = |tools: &[&str]| {
+        let mut plan = plan_with(tools);
+        plan["tool_items"].as_array_mut().unwrap().push(json!({
+            "provider": "sample-tools", "preset": "worker", "params": {}
+        }));
+        plan["composition"]["providers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "provider": "sample-tools",
+                "tools": [{"name": "schema_probe", "capabilities": []}]
+            }));
+        plan["composition_digest"] = json!(
+            cortexkit_role_tool_provider::catalog::composition_digest(&plan["composition"])
+                .unwrap()
+        );
+        plan
+    };
+    // A module start always attaches the compaction state, which keeps what the view's
+    // `newest_step` names.
+    super::test_providers::attach_to_runner(
+        &rig.runner,
+        &rig.store,
+        &Arc::new(super::test_providers::Mc::default()),
+    );
+    let routed = rig.route_through_gateway().await;
+    routed.answer([
+        named_reply("msg_first", "first answer"),
+        named_reply("msg_second", "second answer"),
+    ]);
+    let binding = rig.binding("cc-plan-view");
+    let now_ms = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let offered = |request: &Value| -> Vec<String> {
+        request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .filter(|name| *name != "DeferredToolPlaceholder")
+            .map(str::to_owned)
+            .collect()
+    };
+    let names = |view: &Value| -> Vec<String> {
+        view["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let sent_at = now_ms();
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "first turn", "send_id": "first", "model": model(),
+                "plan": plan_for_view(&["echo", "knowhow"])}),
+        )
+        .await;
+    let ended_at = now_ms();
+    assert_eq!(status["state"], "completed", "{status}");
+    let view = super::tests_opencode2_real::plan_view_record::call(
+        &rig.runner,
+        &binding,
+        "04-claude-code-in-force",
+    )
+    .await
+    .unwrap();
+    eprintln!("PLAN_VIEW_CLAUDE_CODE {view}");
+    let first = main_requests(&routed, "first turn").remove(0);
+    let text = view["system"]["text"].as_str().unwrap();
+    assert!(text.contains(SYSTEM), "{view}");
+    let blocks = rendering::system_texts(&first);
+    assert_eq!(
+        blocks.iter().filter(|block| *block == text).count(),
+        1,
+        "no one system block is the plan's text {text:?}: {blocks:?}"
+    );
+    assert_eq!(names(&view), offered(&first), "{view}");
+    assert_eq!(view["tools"][0]["provider"], "prefrontal-core", "{view}");
+    assert_eq!(view["tools"][2]["provider"], "sample-tools", "{view}");
+    let at = view["newest_step"]["at_ms"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{view}"));
+    assert!(
+        sent_at <= at && at <= ended_at,
+        "{sent_at} <= {at} <= {ended_at}"
+    );
+    assert!(view.get("pending").is_none(), "{view}");
+
+    let reply = rig
+        .call(
+            &binding,
+            "session.refresh",
+            json!({"plan": plan_for_view(&["echo", "fetch_probe", "knowhow"]),
+                "policy": "immediately", "generation": 1}),
+        )
+        .await;
+    assert_eq!(reply["accepted_generation"], 1, "{reply}");
+    let view = rig.call(&binding, "session.plan_view", json!({})).await;
+    assert_eq!(view["pending"], json!({"generation": 1}), "{view}");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "second turn", "send_id": "second"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let view = rig.call(&binding, "session.plan_view", json!({})).await;
+    let second = main_requests(&routed, "second turn").remove(0);
+    assert_eq!(view["generation"], 1, "{view}");
+    assert_eq!(
+        names(&view),
+        ["echo", "fetch_probe", "knowhow", "schema_probe"],
+        "{view}"
+    );
+    assert_eq!(names(&view), offered(&second), "{view}");
+    assert!(view["newest_step"]["at_ms"].is_u64(), "{view}");
 }

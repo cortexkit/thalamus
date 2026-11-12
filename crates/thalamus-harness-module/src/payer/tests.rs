@@ -434,8 +434,26 @@ fn the_store_is_created_with_the_contracts_tables_and_an_incarnation() {
     assert_eq!(version, "1");
     assert_eq!(
         store::insert(&db, &high_water, &[row("a", "ses_1"), row("a", "ses_1")], 7).unwrap(),
-        1,
-        "a row is never written twice"
+        store::Inserted {
+            new: 1,
+            reused: Vec::new()
+        },
+        "a row is never written twice, and the same request offered again is no reuse"
+    );
+    let mut other_reply = row("a", "ses_1");
+    other_reply.provider_response_id = Some("another reply".into());
+    let offered = [row("a", "ses_2"), other_reply];
+    let inserted = store::insert(&db, &high_water, &offered, 8).unwrap();
+    assert_eq!(inserted.new, 0);
+    assert_eq!(
+        inserted
+            .reused
+            .iter()
+            .map(|r| (r.stored_session.as_str(), r.session.as_str()))
+            .collect::<Vec<_>>(),
+        [("ses_1", "ses_2"), ("ses_1", "ses_1")],
+        "another session's request, and another reply of the same session, each under \
+         an id already written"
     );
     let stored: (i64, String, Option<String>, i64) = db
         .with_read(|c| {

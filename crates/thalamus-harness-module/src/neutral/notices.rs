@@ -69,16 +69,55 @@ pub struct Outbox {
     /// for every notice attempt, so the set must outlive one attempt within a run.
     /// Losing it is harmless: a build without these fields, rolled back to or forward
     /// from, drops them when it rewrites the outbox, but that is a restart, a restart
-    /// sets the session up with its provider again, and at Setup the provider reads again
-    /// every entry after the cut of the view it applied (all of them without a view). Empty,
-    /// it isn't written, so an outbox with no running call stores exactly what it did
-    /// before.
+    /// sets the session up with its provider again, and Setup fills the set again from
+    /// the entries it names ([`Named`]). Empty, it isn't written, so an outbox with no
+    /// running call stores exactly what it did before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sent_running: Vec<Cursor>,
     /// The running entries the provider holds once it has the notice in flight: they
     /// become [`Self::sent_running`] when the provider answers that notice `received`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sending_running: Vec<Cursor>,
+    /// The notice in flight was built before the session's latest Setup, so its answer
+    /// says nothing about what the provider holds since ([`Self::set_up`]). A build
+    /// without this field drops it; that is a restart, and a restart sets the session up
+    /// again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    superseded: bool,
+}
+
+/// What a Setup tells the provider it holds, taken from the session's entries when the
+/// Setup is built: the newest entry, which Setup names, and the entries with a tool call
+/// that could still change. The provider reads its entries again when it is set up, so
+/// it holds each of them at least as new as this.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Named {
+    newest: Option<Cursor>,
+    running: Vec<Cursor>,
+}
+
+impl Named {
+    /// `entries` are the session's numbered entries on the active path, oldest first.
+    /// Reading them all is this Setup's own cost, paid once per Setup; the provider
+    /// reads the same entries to answer it.
+    pub fn of(entries: &[Entry]) -> Self {
+        let cursor =
+            |entry: &Entry| Cursor::new(entry.ordinal, entry.mid.clone(), entry.digest.clone());
+        Self {
+            newest: entries.last().map(cursor),
+            running: entries
+                .iter()
+                .filter(|entry| may_change(entry))
+                .take(RUNNING_KEPT)
+                .map(cursor)
+                .collect(),
+        }
+    }
+
+    /// The entry Setup names as the session's newest; `None` for an empty transcript.
+    pub fn newest(&self) -> Option<&Cursor> {
+        self.newest.as_ref()
+    }
 }
 
 /// The most entries with a call that could still change the outbox keeps
@@ -108,16 +147,26 @@ pub enum After {
 }
 
 impl Outbox {
-    /// A successful Setup makes the next notice tell the provider everything again.
-    pub(super) fn set_up(&mut self) {
-        self.sent_newest = None;
+    /// A Setup was answered `ready`. The provider reads the session's entries again, up
+    /// to the one Setup named, so the next notice carries only what is newer than that
+    /// entry or changed since Setup was built, not the window again (contract N6): a
+    /// result that reaches the named entry's tool call later changes its digest and so
+    /// sends it again, as does a change to an older entry whose call was still running
+    /// (`named`). The notice itself always goes, with the runner's conditions, since the
+    /// provider holds none from this Setup.
+    pub(super) fn set_up(&mut self, named: Named) {
+        self.sent_newest = named.newest;
         self.sent_context = None;
+        self.sent_running = named.running;
+        // A revert or edit the provider wasn't told of yet is still reported, but its
+        // entries aren't sent again: they are among those the provider reads now.
+        if let Some(from) = self.changed_from.take() {
+            self.report_change(from);
+        }
         // An older in-flight notice cannot acknowledge the newly set-up state.
+        self.superseded = self.in_flight;
         self.sending_newest = None;
         self.sending_context = None;
-        // The provider reads its entries again, so what it held running is unknown until
-        // the next notice resends them.
-        self.sent_running.clear();
         self.sending_running.clear();
         self.wrote();
     }
@@ -271,7 +320,12 @@ impl Outbox {
         let sending_changed_from = self.sending_changed_from.take();
         let sending_context = self.sending_context.take();
         let sending_running = std::mem::take(&mut self.sending_running);
+        let superseded = std::mem::take(&mut self.superseded);
         match answer {
+            // The provider took this notice before the Setup that followed it. Its
+            // events reached the provider; what the provider holds of the entries is
+            // what that Setup named, already recorded.
+            Some(NoticeAnswer::Received) if superseded => {}
             Some(NoticeAnswer::Received) => {
                 self.sent_newest = sending_newest;
                 self.sent_context = sending_context;
@@ -283,13 +337,22 @@ impl Outbox {
             _ => {
                 let later = std::mem::replace(&mut self.events, sending);
                 self.events.extend(later);
-                if let Some(from) = sending_changed_from {
-                    self.changed_from = Some(self.changed_from.map_or(from, |at| at.min(from)));
+                match sending_changed_from {
+                    // As a Setup treats a change not yet reported ([`Self::set_up`]).
+                    Some(from) if superseded => self.report_change(from),
+                    Some(from) => {
+                        self.changed_from = Some(self.changed_from.map_or(from, |at| at.min(from)));
+                    }
+                    None => {}
                 }
                 self.dirty = true;
             }
         }
         match answer {
+            // A notice built before the latest Setup asks for a Setup the session has
+            // had since. The notice that Setup left owed goes next; if the provider
+            // lost the session again, that one says so.
+            Some(NoticeAnswer::SetupRequired) if superseded => After::SendNext,
             Some(NoticeAnswer::SetupRequired) => After::Setup,
             Some(NoticeAnswer::Received) if self.dirty => After::SendNext,
             // A failed call isn't retried at once, so a provider that is down is not
@@ -300,6 +363,18 @@ impl Outbox {
 }
 
 impl Outbox {
+    /// Queue the report that entries from `ordinal` on differ from what the provider was
+    /// sent, ahead of the other queued events, where a notice puts it, without marking
+    /// those entries to be sent again.
+    fn report_change(&mut self, ordinal: u64) {
+        self.events.insert(
+            0,
+            Event::TranscriptChanged {
+                from_ordinal: ordinal,
+            },
+        );
+    }
+
     /// The entries with a call that could still change that the provider holds once a
     /// notice resending `entries` from ordinal `resend_from` on is received: those it held
     /// before that ordinal, still as it was sent them, and those the notice carries (or,

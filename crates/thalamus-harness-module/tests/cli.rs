@@ -157,6 +157,7 @@ fn version_and_migration_chains_are_offline() {
                 ("runner_session_parts", 1_u32),
                 ("runner_session_usage", 1_u32),
                 ("runner_signed_floor", 1_u32),
+                ("runner_statement_seq", 1_u32),
                 ("runner_stop_all", 1_u32),
                 ("runner_tool_calls", 1_u32),
                 ("runner_uploads", 1_u32),

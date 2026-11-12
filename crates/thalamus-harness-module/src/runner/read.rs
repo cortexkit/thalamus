@@ -752,19 +752,20 @@ fn head_sender(
 }
 
 /// The head's `last_run_error` for `run`: present only when the run ended in `error`
-/// and its own record holds an error `run.status` would serve. Class and timing are
-/// copied from that record, never derived; the message, provider codes and account
-/// are left out because the head is served to client apps that only decide whether
-/// to retry. A retry delay that is negative or not finite is dropped rather than
-/// clamped. A run in `error` without a decodable record reports nothing, which
-/// readers take as "not reported", not as a permanent failure.
+/// and its own record holds an error `run.status` would serve. Class, timing and the
+/// provider code are copied from that record, never derived: the code lets an app tell
+/// an account wait from a failure from the head alone. The message and account are left
+/// out because the head is served to client apps that only decide what to do next. A
+/// retry delay that is negative or not finite is dropped rather than clamped. A run in
+/// `error` without a decodable record reports nothing, which readers take as "not
+/// reported", not as a permanent failure.
 fn last_run_error(run: &RunMeta) -> Option<cortexkit_role_llm_runner::read::LastRunError> {
     use cortexkit_role_llm_runner::read::{LastRunError, RetryAfterSecs};
     if run.state != "error" {
         return None;
     }
     let error: RunError = serde_json::from_value(run.error.clone()?).ok()?;
-    let mut head = LastRunError::new(error.class);
+    let mut head = LastRunError::new(error.class).with_provider_code(error.provider_code);
     if let Some(secs) = error.retry_after_secs.and_then(RetryAfterSecs::new) {
         head = head.with_retry_after_secs(secs);
     }
@@ -2097,6 +2098,9 @@ impl Runner {
                 run_id: run.run_id.clone(),
                 state,
                 reason: run.reason.clone(),
+                // Only a run paused for an account limit has one, and this runner
+                // never pauses for that: such a run ends with an account wait.
+                resume_not_before_ms: None,
             });
             if let Some(error) = last_run_error(&run) {
                 meta = meta.with_last_run_error(error);

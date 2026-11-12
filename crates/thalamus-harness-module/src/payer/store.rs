@@ -165,20 +165,47 @@ pub(crate) fn declare(
     Ok(())
 }
 
+/// What [`insert`] did with the rows it was given.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Inserted {
+    /// How many rows were new.
+    pub new: usize,
+    /// Rows left unwritten because their `attempt_id` already names another request.
+    pub reused: Vec<Reused>,
+}
+
+/// An `attempt_id` offered for a second request. The first request's row stays and the
+/// second has none, so the second request's payer is lost: an `attempt_id` identifies
+/// one provider attempt for good, and a reporter that hands one out twice (a counter
+/// that starts again with its process, say) loses every later row this way.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Reused {
+    pub attempt_id: String,
+    pub harness: String,
+    /// The session of the row already stored.
+    pub stored_session: String,
+    /// The session of the row left unwritten.
+    pub session: String,
+}
+
 /// Write `rows` in one transaction at `now_ms`. A row whose `attempt_id` is already
-/// stored is left as it is: a row is never rewritten once written. Returns how many rows
-/// were new.
+/// stored is left as it is: a row is never rewritten once written. Such a row is either
+/// the same request offered again (a queue replayed after a restore, say), which is
+/// expected and says nothing, or another request under an id already used, which is
+/// answered in [`Inserted::reused`].
 pub(crate) fn insert(
     store: &SqliteStore,
     high_water: &HighWater,
     rows: &[Row],
     now_ms: u64,
-) -> Result<usize, crate::Error> {
+) -> Result<Inserted, crate::Error> {
     let mut failure = None;
+    let mut reused = Vec::new();
     let written = store.with_conn_fenced(|tx| {
         let mut written = 0;
+        reused.clear();
         for row in rows {
-            written += tx.execute(
+            let new = tx.execute(
                 "INSERT OR IGNORE INTO payer_record(attempt_id, harness, session, request_kind,
                     step_ref, recorded_at_ms, provider, model, charge_basis, auth_selection,
                     account_ref, outcome, provider_request_id, provider_response_id, usage_json)
@@ -201,6 +228,10 @@ pub(crate) fn insert(
                     row.usage_json,
                 ],
             )?;
+            written += new;
+            if new == 0 {
+                reused.extend(other_request(tx, row)?);
+            }
         }
         if written > 0 {
             if let Err(error) = high_water.admit(tx, ROWS.name, written as u64) {
@@ -212,8 +243,40 @@ pub(crate) fn insert(
     });
     match (written, failure) {
         (_, Some(error)) => Err(error.into()),
-        (written, None) => Ok(written?),
+        (written, None) => Ok(Inserted {
+            new: written?,
+            reused,
+        }),
     }
+}
+
+/// The stored row under `row`'s `attempt_id`, when it is for another request than `row`.
+/// The same request offered again agrees on its host, its session and the provider's
+/// request and response ids; a row that differs in any of them is a second request.
+fn other_request(tx: &Transaction<'_>, row: &Row) -> rusqlite::Result<Option<Reused>> {
+    type Stored = (String, String, Option<String>, Option<String>);
+    let stored: Option<Stored> = tx
+        .query_row(
+            "SELECT harness, session, provider_request_id, provider_response_id
+             FROM payer_record WHERE attempt_id=?1",
+            params![row.attempt_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    Ok(
+        stored.and_then(|(harness, session, request_id, response_id)| {
+            let same = harness == row.harness
+                && session == row.session
+                && request_id == row.provider_request_id
+                && response_id == row.provider_response_id;
+            (!same).then(|| Reused {
+                attempt_id: row.attempt_id.clone(),
+                harness: row.harness.clone(),
+                stored_session: session,
+                session: row.session.clone(),
+            })
+        }),
+    )
 }
 
 /// Every session the store holds rows or a declaration for.

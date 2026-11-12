@@ -127,6 +127,7 @@ fn rendering() -> Rendering {
         sends: Vec::new(),
         answers: Vec::new(),
         max_tokens: None,
+        generation: None,
     }
 }
 
@@ -325,9 +326,11 @@ fn entries_of(messages: &[(String, Value)]) -> Vec<Entry> {
                             let text = block["text"].as_str().unwrap_or_default();
                             PartBody::Text {
                                 text: if role == Role::Assistant {
-                                    cortexkit_compaction_view::clean::clean_reply(text).text
+                                    cortexkit_compaction_view::clean::clean_reply(text)
+                                        .text
+                                        .into()
                                 } else {
-                                    text.to_owned()
+                                    text.into()
                                 },
                             }
                         }
@@ -337,7 +340,7 @@ fn entries_of(messages: &[(String, Value)]) -> Vec<Entry> {
                                 Part::new(
                                     id,
                                     PartBody::Reasoning {
-                                        text: Some(text.to_owned()),
+                                        text: Some(text.into()),
                                         text_bytes: Some(text.len() as u64),
                                     },
                                 )

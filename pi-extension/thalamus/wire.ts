@@ -208,16 +208,17 @@ export type MarkerAnswer = {
 };
 
 // POST /pi/routing (`Runner::route_account`): an auth plugin's account question or
-// report, relayed under the head's session scope.
+// report, relayed under the head's session scope. `refused` is routing's refusal, answered
+// only to a question that set `refusals`.
 export type RoutingBody =
-  | { op: "account_for"; provider: unknown; model: unknown }
+  | { op: "account_for"; provider: unknown; model: unknown; refusals?: true }
   | { op: "report"; sequence: number; report: unknown };
 export type RoutingChoice = {
   account_id: string;
   credential_id?: string;
   hold?: { retry_after_ms: number };
 };
-export type RoutingAnswer = { choice?: RoutingChoice | null };
+export type RoutingAnswer = { choice?: RoutingChoice | null; refused?: unknown };
 
 // POST /bridge/v4/shim/events: live lifecycle and text, as batched frames.
 export type EventsBody = { batch: unknown[]; gap: boolean };

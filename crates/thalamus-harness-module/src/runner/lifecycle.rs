@@ -199,6 +199,10 @@ impl Runner {
                 // Core records the attach's model and repeats it on every send.
                 frozen.insert("model".into(), request.recorded_model());
                 super::rich_ui::freeze(&mut frozen, admitted.rich_ui.as_ref());
+                // Pi installs the plan's tools itself, so the module runs each on the
+                // provider whose catalog answered it.
+                let registrations =
+                    super::send::in_place_registrations(&admitted.tools, &admitted.selections);
                 let record = SessionRecord {
                     content: pi_journal(request),
                     harness: "pi".into(),
@@ -247,7 +251,8 @@ impl Runner {
                     parked: false,
                     parked_recovery: false,
                     restore_recovery: false,
-                    registrations: vec![],
+                    registrations,
+                    registrations_generation: Some(admitted.baseline.applied_generation),
                     plan_identity: Some(spec.identity),
                     senders: senders.into(),
                     readers: spec.readers.clone(),

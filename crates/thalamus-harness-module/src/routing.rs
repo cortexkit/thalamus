@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -256,8 +256,9 @@ pub enum Admission {
 
 impl Admission {
     /// The admission in the relay shape the auth plugins read: the chosen account, or
-    /// the account a hold is on with how long to wait, and null for everything else.
-    /// That shape has no refusal: a plugin given null keeps its own choice.
+    /// the account a hold is on with how long to wait, and null for everything else. A
+    /// plugin given null and nothing else keeps its own choice; a refusal travels beside
+    /// it, only to a plugin that asked for one ([`Selection::refusal`]).
     pub(crate) fn choice(&self) -> Value {
         match self {
             Admission::Chosen(account) => {
@@ -370,13 +371,6 @@ fn rate_limited(error: &cortexkit_role_llm_runner::run::RunError) -> bool {
     error.status == Some(429) || error.provider_code == "provider.rate-limit"
 }
 
-/// Providers whose usage limits always state when they end. An auth plugin's `exhausted`
-/// report for one of them that carries no reset time was not read from the refusing
-/// response: it is the plugin's guess at which limit a plain 429 hit. Such a report never
-/// reaches routing ([`Relay::report`]). A provider leaves this list once its plugin
-/// reports only the limits a response's own headers confirm.
-const LIMITS_STATE_THEIR_RESET: &[&str] = &["anthropic"];
-
 #[derive(Clone)]
 struct Admitted {
     id: String,
@@ -412,6 +406,7 @@ struct ReportCounters {
     total: AtomicU64,
     served: AtomicU64,
     exhausted: AtomicU64,
+    credential_refused: AtomicU64,
     ignored_no_admission: AtomicU64,
     ignored_account_mismatch: AtomicU64,
     ignored_run_ended: AtomicU64,
@@ -453,13 +448,24 @@ enum AccountForError {
 }
 
 /// What routing answered for one account request, and routing's refusal code when it
-/// refused (a hold's `account_hold` included).
+/// refused (a hold's `account_hold` included), with the times its refusal named.
 pub(crate) struct Selection {
     pub admission: Admission,
     pub refused: Option<String>,
     /// Routing answered with an admission it had committed under this admission id
     /// earlier, which expired before it started ([`admission_id`]).
     pub expired: bool,
+    /// When to ask again, in seconds after this answer: routing's `retry_after_s` (or the
+    /// same as a float, `retry_after_secs`), else a hold's `until_ms` counted from the
+    /// answer.
+    pub retry_after_secs: Option<f64>,
+    /// When the refused account's own usage limit resets, in Unix milliseconds: routing's
+    /// `reset_at_ms` (also read as `resets_at_ms`), and nothing else.
+    pub resets_at_ms: Option<u64>,
+    /// Routing refused the request because it doesn't know the provider id it was asked
+    /// about (`invalid_request` naming `provider`): it weighed no account at all. An
+    /// auth plugin is told no refusal for it ([`Self::refusal`]).
+    pub unknown_provider: bool,
 }
 
 /// Whether an account request that carries a plugin's request id asks routing under an
@@ -490,6 +496,194 @@ pub(crate) fn admission_id(session: &str, request_id: &str, attempt: u32) -> Str
         .to_string()
 }
 
+impl Selection {
+    /// A selection that refused nothing, such as an earlier answer reused.
+    pub(crate) fn of(admission: Admission) -> Self {
+        Self {
+            admission,
+            refused: None,
+            retry_after_secs: None,
+            resets_at_ms: None,
+            unknown_provider: false,
+            expired: false,
+        }
+    }
+
+    /// Routing's refusal of the request, for an auth plugin that asked to be told of one
+    /// (the shared `askRouting` helper's `refusals: true`): `{code, routing_code,
+    /// retry_after_secs?, resets_at_ms?}`. `code` is one of the runner contract's three
+    /// account codes ([`run_error_code`]), `routing_code` is routing's own code verbatim,
+    /// and the times are the ones the run's error would carry.
+    ///
+    /// None when routing gave the plugin something to act on (an account, or a hold on
+    /// the account it runs on), when routing wasn't reached or its answer couldn't be
+    /// read, for `auth_required`, which asks for a new sign-in and is no account wait,
+    /// and for a provider id routing doesn't know, where routing judged no account: the
+    /// plugin's host names the provider differently from routing's catalog, and stopping
+    /// its requests for that would turn a naming gap of ours into an outage. In none of
+    /// those does the relay keep a refusal the request was withheld for
+    /// ([`Relay::note_selection`]), so a plugin is told of a refusal exactly when the run
+    /// can end on it.
+    pub(crate) fn refusal(&self) -> Option<Value> {
+        if self.unknown_provider {
+            return None;
+        }
+        let code = self
+            .refused
+            .as_deref()
+            .filter(|code| *code != "auth_required")?;
+        match &self.admission {
+            Admission::Refused(_) | Admission::Hold { account: None, .. } => {}
+            _ => return None,
+        }
+        let mut refused = json!({"code": run_error_code(code), "routing_code": code});
+        if let Some(secs) = self.retry_after_secs {
+            refused["retry_after_secs"] = json!(secs);
+        }
+        if let Some(at_ms) = self.resets_at_ms {
+            refused["resets_at_ms"] = json!(at_ms);
+        }
+        Some(refused)
+    }
+}
+
+/// The times a routing refusal's `detail` names, as [`Selection`] keeps them, the answer
+/// having arrived at `now_ms`. The two members mean different things to a caller:
+/// `retry_after_secs` is when to ask again and takes precedence, while `resets_at_ms` is
+/// only the refused account's own usage-limit reset. A hold's `until_ms` is routing
+/// saying when to ask again, so without a `retry_after_s` it becomes the wait from this
+/// answer to that time, in whole seconds rounded up and never below zero; it never stands
+/// for the account's reset. A value that isn't a finite, non-negative number is left out.
+fn refusal_timing(detail: &Value, now_ms: u64) -> (Option<f64>, Option<u64>) {
+    let retry_after_secs = detail["retry_after_s"]
+        .as_u64()
+        .map(|secs| secs as f64)
+        .or_else(|| detail["retry_after_secs"].as_f64())
+        .filter(|secs| secs.is_finite() && *secs >= 0.0)
+        .or_else(|| {
+            let until = detail["until_ms"].as_u64()?;
+            Some(until.saturating_sub(now_ms).div_ceil(1000) as f64)
+        });
+    let resets_at_ms = ["reset_at_ms", "resets_at_ms"]
+        .iter()
+        .find_map(|name| detail[*name].as_u64());
+    (retry_after_secs, resets_at_ms)
+}
+
+/// What the relay last learned about the account side of one run: routing refused it an
+/// account, couldn't be asked, or the account it ran on reached its usage limit. Only the
+/// newest counts, and anything showing the run went on after it (a later account routing
+/// chose, a `served` report, a finished step) clears it. The runner reads it when the run
+/// ends in error, so that a run that failed for want of an account says so by routing's
+/// answer rather than by whatever text the host wrote ([`Relay::account_wait`]). Kept in
+/// memory only, until the run's admissions are released.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum AccountEvent {
+    /// Routing refused the request an account, with its code verbatim and the times
+    /// its refusal named.
+    Refused {
+        code: String,
+        retry_after_secs: Option<f64>,
+        resets_at_ms: Option<u64>,
+        /// The module kept the request from being sent. When it didn't (a host plugin
+        /// that, given no account, sends on one of its own), whatever ends the run
+        /// afterwards is not this refusal's doing.
+        withheld: bool,
+    },
+    /// Routing couldn't be reached, didn't answer in time, or answered something the
+    /// relay can't read, so the request got no account.
+    Unreachable { withheld: bool },
+    /// The account the run was admitted on reached its usage limit, as a plugin's
+    /// `exhausted` report or the module's own gateway said: the provider's own word on
+    /// that account, so it explains the run's end on every host.
+    Limit {
+        resets_at_ms: Option<u64>,
+        status: Option<u16>,
+    },
+}
+
+/// The run-error `provider_code` for routing's `route.account_for` refusal `code`: the
+/// reference mapping in the llm-runner contract (`cortexkit-role-llm-runner`'s
+/// CONTRACT.md, §12.1). Every code the table doesn't name is final, never a wait:
+/// callers hold work for a wait code and ask again for as long as it
+/// lasts, so a refusal waiting can't cure must never read as one. Routing's own retry
+/// classes agree (an unknown code is permanent there too).
+pub(crate) fn run_error_code(code: &str) -> &'static str {
+    use cortexkit_role_llm_runner::errors::provider_codes as codes;
+    match code {
+        "account_pool_exhausted"
+        | "account_pool_reserve_limited"
+        | "account_hold"
+        | "account_quota_unknown"
+        | "no_eligible_account" => codes::ACCOUNT_LIMIT_EXHAUSTED,
+        "account_selection_unavailable"
+        | "pin_generation_conflict"
+        | "store_error"
+        | "internal_error" => codes::ACCOUNT_SELECTION_REFUSED,
+        _ => codes::ACCOUNT_SELECTION_FINAL,
+    }
+}
+
+impl AccountEvent {
+    /// The run error a run that ended on this event reads. Its words are ours, one
+    /// sentence per code, never the host's or a plugin's text. The classes are the ones
+    /// the contract's shared account-selection detail names for these codes: the two
+    /// account waits are `transient` (they clear at the named time), the final refusal
+    /// is `permanent`. An unreachable router is cured by waiting, so it reads as a
+    /// selection refused, never as final.
+    pub(crate) fn run_error(&self) -> cortexkit_role_llm_runner::run::RunError {
+        use cortexkit_role_llm_runner::errors::provider_codes as codes;
+        use cortexkit_role_llm_runner::run::RunError;
+        let (provider_code, routing_code, retry_after_secs, resets_at_ms, status) = match self {
+            Self::Refused {
+                code,
+                retry_after_secs,
+                resets_at_ms,
+                ..
+            } => (
+                run_error_code(code),
+                Some(code.clone()),
+                *retry_after_secs,
+                *resets_at_ms,
+                None,
+            ),
+            Self::Unreachable { .. } => (codes::ACCOUNT_SELECTION_REFUSED, None, None, None, None),
+            Self::Limit {
+                resets_at_ms,
+                status,
+            } => (
+                codes::ACCOUNT_LIMIT_EXHAUSTED,
+                None,
+                None,
+                *resets_at_ms,
+                *status,
+            ),
+        };
+        let (class, message) = match provider_code {
+            codes::ACCOUNT_LIMIT_EXHAUSTED => (
+                "transient",
+                "the account's usage limit is reached; continue the work once it resets",
+            ),
+            codes::ACCOUNT_SELECTION_REFUSED => (
+                "transient",
+                "no account could be chosen for the run's model request; continue the work later",
+            ),
+            _ => (
+                "permanent",
+                "routing refused an account for the run's model request, and waiting will not change that",
+            ),
+        };
+        let mut error = RunError::new(class, message, provider_code);
+        error.retry_after_secs = retry_after_secs;
+        error.resets_at_ms = resets_at_ms;
+        error.status = status;
+        if let Some(code) = routing_code {
+            error = error.with_routing_code(code);
+        }
+        error
+    }
+}
+
 /// One `route.account_observe` to send: the routing module it goes to, its event id and
 /// kind for logs, and its parameters.
 #[derive(Clone)]
@@ -508,6 +702,17 @@ pub(crate) struct Relay {
     provider: Arc<dyn Provider>,
     latest: Mutex<BTreeMap<String, Admitted>>,
     admissions: Mutex<BTreeMap<(String, String), Vec<Admitted>>>,
+    /// Held across every outbox push, so observations are stored in the order they
+    /// were decided. A selection never takes it. Lock order is `order`, then
+    /// `admissions`, then `starts`/`limited`/outbox internals, never the reverse.
+    /// A start is queued before its admission is published. An observer drains
+    /// starts after it has read the admission and before it pushes.
+    order: Mutex<()>,
+    /// Starts decided but not yet stored, locked only to append or drain, never for
+    /// I/O. A process crash loses these starts: the run dies too, and routing lets
+    /// its unstarted reservation lapse after a minute.
+    starts: Mutex<Vec<Admitted>>,
+    start_flusher_pending: AtomicBool,
     /// The observations not yet sent to routing, stored in the order they happened.
     outbox: Arc<outbox::Outbox>,
     /// The task that sends the outbox ([`send_observations`]), until a stop waits for it.
@@ -523,6 +728,11 @@ pub(crate) struct Relay {
     /// [`RunEnd::rate_limit_until`]); one it did hear of gets nothing more, so routing
     /// never counts the same 429 twice.
     limited: Mutex<BTreeSet<String>>,
+    /// The newest [`AccountEvent`] of each run, by session and run, until the run's
+    /// admissions are released. Kept in memory only: nothing of it is written to the
+    /// store, and its lock is never held while the relay writes an observation to the
+    /// outbox.
+    account_events: Mutex<BTreeMap<(String, String), AccountEvent>>,
 }
 
 impl Relay {
@@ -570,12 +780,16 @@ impl Relay {
             provider,
             latest: Mutex::new(BTreeMap::new()),
             admissions: Mutex::new(BTreeMap::new()),
+            order: Mutex::new(()),
+            starts: Mutex::new(Vec::new()),
+            start_flusher_pending: AtomicBool::new(false),
             outbox,
             worker: Mutex::new(Some(worker)),
             stopping,
             counters,
             no_choice_logged: Mutex::new(BTreeSet::new()),
             limited: Mutex::new(BTreeSet::new()),
+            account_events: Mutex::new(BTreeMap::new()),
         }))
     }
 
@@ -599,6 +813,7 @@ impl Relay {
                 "total": r.total.load(Ordering::Relaxed),
                 "served": r.served.load(Ordering::Relaxed),
                 "exhausted": r.exhausted.load(Ordering::Relaxed),
+                "credential_refused": r.credential_refused.load(Ordering::Relaxed),
                 "ignored_no_admission": r.ignored_no_admission.load(Ordering::Relaxed),
                 "ignored_account_mismatch": r.ignored_account_mismatch.load(Ordering::Relaxed),
                 "ignored_run_ended": r.ignored_run_ended.load(Ordering::Relaxed),
@@ -621,7 +836,7 @@ impl Relay {
 
     #[cfg(test)]
     pub(crate) async fn account_for(
-        &self,
+        self: &Arc<Self>,
         session: &str,
         run: &str,
         provider: &str,
@@ -663,13 +878,87 @@ impl Relay {
             .map(|admitted| admitted.account.clone())
     }
 
+    /// Remembers what `selection` says about the account side of `run`, the answer to one
+    /// of its model requests. `withheld` says whether the caller sends nothing when it
+    /// gets no account (see [`AccountEvent::Refused`]). An account chosen means the run
+    /// went on, and clears what came before. `auth_required` is no account wait and no
+    /// final refusal (the run waits for a sign-in), so it clears too, leaving the run's
+    /// end to the host's own error. No router, or no run, says nothing of the run's
+    /// account.
+    pub(crate) fn note_selection(
+        &self,
+        session: &str,
+        run: &str,
+        selection: &Selection,
+        withheld: bool,
+    ) {
+        let event = match (&selection.admission, &selection.refused) {
+            (Admission::Chosen(_), _) => None,
+            (Admission::Hold { .. } | Admission::Refused(_), Some(code))
+                if code != "auth_required" =>
+            {
+                Some(AccountEvent::Refused {
+                    code: code.clone(),
+                    retry_after_secs: selection.retry_after_secs,
+                    resets_at_ms: selection.resets_at_ms,
+                    withheld,
+                })
+            }
+            (Admission::Hold { .. } | Admission::Refused(_), _) => None,
+            (Admission::Unavailable(_), _) => Some(AccountEvent::Unreachable { withheld }),
+            (Admission::NoRouter | Admission::NoRun, _) => return,
+        };
+        self.set_account_event(session, run, event);
+    }
+
+    /// A finished model step of `run` was stored: the run went on, so nothing the relay
+    /// learned before about its account explains how it ends.
+    pub(crate) fn answered(&self, session: &str, run: &str) {
+        self.set_account_event(session, run, None);
+    }
+
+    /// The account event `run`'s error is to be built from when the run ends in error:
+    /// a usage limit, or a refusal or unreachable router that kept the request from being
+    /// sent. A refusal the request went out despite explains nothing that happened next,
+    /// so it builds nothing.
+    pub(crate) fn account_wait(&self, session: &str, run: &str) -> Option<AccountEvent> {
+        let event = self
+            .account_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(session.to_owned(), run.to_owned()))
+            .cloned()?;
+        match &event {
+            AccountEvent::Refused { withheld, .. } | AccountEvent::Unreachable { withheld } => {
+                withheld.then_some(event)
+            }
+            AccountEvent::Limit { .. } => Some(event),
+        }
+    }
+
+    fn set_account_event(&self, session: &str, run: &str, event: Option<AccountEvent>) {
+        let mut events = self
+            .account_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let key = (session.to_owned(), run.to_owned());
+        match event {
+            Some(event) => {
+                events.insert(key, event);
+            }
+            None => {
+                events.remove(&key);
+            }
+        }
+    }
+
     /// Asks routing for the account of `run`, under the caller's routing decision when
     /// the run was started with one (`decision_id`, llm-runner's `route_decision_id`):
     /// routing then answers for that decision's provider and model, or refuses it by
     /// name (`unknown_decision`), and the runner never picks another account itself.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn select(
-        &self,
+        self: &Arc<Self>,
         session: &str,
         run: &str,
         provider: &str,
@@ -720,6 +1009,28 @@ impl Relay {
             Ok(Err(AccountForError::Refused(error))) => error["code"].as_str().map(str::to_owned),
             _ => None,
         };
+        // Routing's answer for a provider id it doesn't know. Logged as a warning each
+        // time: every such line is a provider name this relay should have sent under its
+        // catalog id (`Runner::admit_selection` does that for the run's own model), and
+        // routing's message names the id it would have known.
+        let unknown_provider = matches!(&result,
+            Ok(Err(AccountForError::Refused(error)))
+                if error["code"] == "invalid_request" && error["detail"]["field"] == "provider");
+        if unknown_provider {
+            let said = match &result {
+                Ok(Err(AccountForError::Refused(error))) => error["message"].as_str(),
+                _ => None,
+            };
+            tracing::warn!(target: "routing", session_ref = session, run_id = run, provider, model,
+                routing_said = said,
+                "routing doesn't know the provider id it was asked about; no account was weighed, and the plugin is told no refusal");
+        }
+        let (retry_after_secs, resets_at_ms) = match &result {
+            Ok(Err(AccountForError::Refused(error))) if refused.is_some() => {
+                refusal_timing(&error["detail"], now())
+            }
+            _ => (None, None),
+        };
         let (outcome, counter, admission) = match result {
             // Routing answered an admission id it committed earlier and that expired
             // unstarted: the caller asks again under a new one.
@@ -743,7 +1054,7 @@ impl Relay {
                             credential_id: credential_id.to_owned(),
                         };
                         let admitted = Admitted {
-                            id,
+                            id: id.clone(),
                             account: choice.clone(),
                             run: run.into(),
                             provider: provider.into(),
@@ -752,6 +1063,30 @@ impl Relay {
                             origin,
                             method: account["method"].as_str().map(str::to_owned),
                         };
+                        // Routing hears that the admission started now, as its account is
+                        // handed on, not when the plugin reports the request served: that
+                        // report comes when the reply ends, and routing lets a
+                        // reservation lapse that isn't started within a minute. The start
+                        // also binds the run to the admission in routing's records. (When
+                        // routing has offered a run another account to go on with after
+                        // its own hit a limit, the start is what marks that offer taken;
+                        // this relay asks for no such offer yet.) What the start says is
+                        // that the account was handed on, which is all routing needs;
+                        // which account then served the request is told by the served
+                        // report ([`Relay::report`]).
+                        //
+                        // The start is only queued here, and before the admission is
+                        // published below: a selection is on a model request's path and
+                        // must never wait on the store ([`Relay::order`] has the rule).
+                        // A task stores it, as does whoever next stores an observation.
+                        self.starts
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(admitted.clone());
+                        if !self.start_flusher_pending.swap(true, Ordering::AcqRel) {
+                            let relay = self.clone();
+                            tokio::task::spawn_blocking(move || relay.flush_starts());
+                        }
                         self.latest
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
@@ -828,6 +1163,22 @@ impl Relay {
             ),
         };
         counter.fetch_add(1, Ordering::Relaxed);
+        // One line per answer, so a session's moves between accounts can be read back
+        // from the log: which account routing gave each request, or why it gave none.
+        // The ids name a vault record; they are not credentials. The admission id is the
+        // first part of the event id of every observation sent for this request, so the
+        // "account observation delivered" lines below it in the log are this request's.
+        let (account_id, credential_id) = match &admission {
+            Admission::Chosen(choice) => (
+                Some(choice.account_id.as_str()),
+                Some(choice.credential_id.as_str()),
+            ),
+            _ => (None, None),
+        };
+        tracing::info!(target: "routing", session_ref = session, run_id = run, provider, model,
+            outcome, account_id, credential_id, routing_code = refused.as_deref(),
+            admission_id = %id,
+            "account request answered");
         if admission.choice().is_null()
             && self
                 .no_choice_logged
@@ -840,10 +1191,36 @@ impl Relay {
         Selection {
             admission,
             refused,
+            retry_after_secs,
+            resets_at_ms,
+            unknown_provider,
             expired,
         }
     }
 
+    fn flush_starts(&self) {
+        let _order = self.order.lock().unwrap_or_else(|p| p.into_inner());
+        // Clear before draining: a start appended during the drain schedules another
+        // flusher rather than being left waiting for a later report or stop.
+        self.start_flusher_pending.store(false, Ordering::Release);
+        self.store_starts();
+    }
+
+    /// Stores the pending starts while the caller holds `order`, without holding
+    /// `starts` across any outbox write.
+    fn store_starts(&self) {
+        let starts = std::mem::take(&mut *self.starts.lock().unwrap_or_else(|p| p.into_inner()));
+        for admission in starts {
+            self.observe(
+                &admission,
+                "handed",
+                "admission_started",
+                json!({"run_id": admission.run}),
+            );
+        }
+    }
+
+    /// Stores one observation with `order` held by the caller.
     fn observe(&self, admission: &Admitted, sequence: &str, kind: &str, mut fields: Value) {
         let counters = &self.counters.observations;
         counters.total.fetch_add(1, Ordering::Relaxed);
@@ -892,6 +1269,7 @@ impl Relay {
     /// deadline already past sends nothing more. An observation made after this is
     /// stored like any other.
     pub(crate) async fn drain(&self, deadline: tokio::time::Instant) {
+        self.flush_starts();
         let Some(worker) = self.worker.lock().unwrap_or_else(|p| p.into_inner()).take() else {
             return;
         };
@@ -919,11 +1297,35 @@ impl Relay {
     }
 
     pub(crate) fn report(&self, session: &str, sequence: u64, report: &Value) {
+        let _order = self.order.lock().unwrap_or_else(|p| p.into_inner());
         let counters = &self.counters.reports;
         counters.total.fetch_add(1, Ordering::Relaxed);
-        if report["outcome"] == "auth_failed" {
+        // One line for every report routing doesn't hear, and for every one it hears that
+        // says more than "served": when an account stops being used, the log then shows
+        // what the plugin said about it and what became of that. A served report that is
+        // passed on is the ordinary case and is only counted. The credential ids name
+        // vault records; they are not credentials.
+        let outcome = report["outcome"].as_str().unwrap_or("unknown");
+        let unheard = |why: &str, admitted: Option<&Admitted>| {
+            tracing::info!(target: "routing", session_ref = session, outcome, why,
+                reported_credential = report["credential_id"].as_str(),
+                admitted_credential = admitted.map(|a| a.account.credential_id.as_str()),
+                "an auth plugin's report was not passed to routing");
+        };
+        if outcome == "auth_failed" {
             counters.ignored_auth_failed.fetch_add(1, Ordering::Relaxed);
+            unheard("routing takes no sign-in failures from a plugin", None);
             return;
+        }
+        // A request of this session was answered, on whatever account: a host plugin may
+        // send on an account of its own after routing gave it none, and its report then
+        // matches no admission. Either way the session's runs went on after anything the
+        // relay learned of their accounts before.
+        if report["outcome"] == "served" {
+            self.account_events
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|(of, _), _| of != session);
         }
         let Some(admission) = self
             .latest
@@ -935,49 +1337,88 @@ impl Relay {
             counters
                 .ignored_no_admission
                 .fetch_add(1, Ordering::Relaxed);
+            // A host whose plugin never asks routing reports every request this way, so
+            // only a report that says more than "served" is worth a line.
+            if outcome != "served" {
+                unheard("routing admitted no account for this session", None);
+            }
             return;
         };
-        if report["account_id"] != admission.account.account_id.as_str()
+        let another_account = report["account_id"] != admission.account.account_id.as_str()
             || (report
                 .get("credential_id")
-                .is_some_and(|c| !c.is_null() && *c != admission.account.credential_id.as_str()))
-        {
+                .is_some_and(|c| !c.is_null() && *c != admission.account.credential_id.as_str()));
+        // Only a served request is worth telling routing about on another account: a limit
+        // or a refused key reported for an account routing didn't admit here can't be
+        // attached to this admission.
+        if another_account && outcome != "served" {
             counters
                 .ignored_account_mismatch
                 .fetch_add(1, Ordering::Relaxed);
+            unheard(
+                "it is about another account than routing admitted",
+                Some(&admission),
+            );
             return;
         }
-        // Keep reports ahead of the matching run_finished in the outbox, and
-        // ignore delayed reports after that run released its admissions.
+        // `order` keeps reports ahead of the matching run_finished, and makes a
+        // delayed report see that release removed its admission. The map lock is
+        // released before any outbox write so selections never wait on the writer.
         let admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
         if !admissions
             .get(&(session.into(), admission.run.clone()))
             .is_some_and(|list| list.iter().any(|a| a.id == admission.id))
         {
             counters.ignored_run_ended.fetch_add(1, Ordering::Relaxed);
+            if outcome != "served" {
+                unheard("its run has ended", Some(&admission));
+            }
             return;
         }
+        drop(admissions);
         let seq = sequence.to_string();
         match report["outcome"].as_str() {
+            // The reply finished: routing hears which account served it, as an attempt
+            // under the admission. (That the admission started it heard already, when
+            // the account was handed on.)
+            Some("served") if another_account => {
+                // The plugin sent on an account of its own choosing, though routing had
+                // admitted another. Routing is told which, so it stops choosing an
+                // account the plugin has left; the response's headers are left out,
+                // since they describe the other account and would be read as the
+                // admitted one's.
+                counters
+                    .ignored_account_mismatch
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::info!(target: "routing", session_ref = session,
+                    reported_credential = report["credential_id"].as_str(),
+                    admitted_credential = %admission.account.credential_id,
+                    "the plugin served a request on another account than routing admitted; routing is told which");
+                let mut attempt = json!({"run_id": admission.run,
+                    "served_account_id": report["account_id"]});
+                if let Some(credential) = report["credential_id"].as_str() {
+                    attempt["credential_id"] = json!(credential);
+                }
+                self.store_starts();
+                self.observe(&admission, &seq, "attempt", attempt);
+            }
             Some("served") => {
                 counters.served.fetch_add(1, Ordering::Relaxed);
-                self.observe(
-                    &admission,
-                    &seq,
-                    "admission_started",
-                    json!({"run_id":admission.run}),
-                );
-                let Some(headers) = report["headers"].as_object() else {
-                    return;
-                };
-                let headers: serde_json::Map<String, Value> = headers
-                    .iter()
-                    .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-                    .collect();
-                let mut attempt = json!({"headers":headers});
-                if let Some(origin) = &admission.origin {
-                    attempt["upstream_origin"] = json!(origin);
+                let mut attempt = json!({"run_id": admission.run,
+                    "served_account_id": admission.account.account_id,
+                    "credential_id": admission.account.credential_id});
+                if let Some(headers) = report["headers"].as_object() {
+                    let headers: serde_json::Map<String, Value> = headers
+                        .iter()
+                        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+                        .collect();
+                    attempt["headers"] = json!(headers);
+                    // Where those headers came from; it says nothing without them.
+                    if let Some(origin) = &admission.origin {
+                        attempt["upstream_origin"] = json!(origin);
+                    }
                 }
+                self.store_starts();
                 self.observe(&admission, &seq, "attempt", attempt);
             }
             Some("exhausted") => {
@@ -995,17 +1436,11 @@ impl Relay {
                         return;
                     }
                 };
-                // Routing holds an account off new sessions for as long as a limit
-                // report says, and every session it moves to another account rewrites
-                // its whole prompt cache there. So a guessed limit is not forwarded. A
-                // run that then ends on the same 429 still backs the account off for
-                // the wait the provider named, when its admission is released.
-                if report["resets_at"].as_u64().is_none()
-                    && LIMITS_STATE_THEIR_RESET.contains(&admission.provider.as_str())
-                {
-                    tracing::warn!(target: "routing", provider = %admission.provider, limit_window, "dropped an exhausted report with no reset time: this provider's limits always state one");
-                    return;
-                }
+                // A report with no reset time is forwarded as it is. The auth plugins
+                // report a limit only when the refusing response's own headers confirm
+                // it, so one without a reset is a confirmed limit whose end the provider
+                // didn't state; routing holds such an account until a fresh quota
+                // reading shows room, and needs no end time for that.
                 let mut fields = json!({"limit_window": limit_window});
                 match report.get("pool") {
                     None | Some(Value::Null) => {}
@@ -1026,7 +1461,62 @@ impl Relay {
                     fields["resets_at_ms"] = json!(reset);
                     fields["resets_at_source"] = json!("header");
                 }
+                self.set_account_event(
+                    session,
+                    &admission.run,
+                    Some(AccountEvent::Limit {
+                        resets_at_ms: report["resets_at"].as_u64(),
+                        status: report["status"]
+                            .as_u64()
+                            .and_then(|status| u16::try_from(status).ok()),
+                    }),
+                );
+                tracing::info!(target: "routing", session_ref = session,
+                    credential = %admission.account.credential_id, limit_window,
+                    has_reset = report["resets_at"].as_u64().is_some(),
+                    "an auth plugin's limit report is passed to routing");
+                self.store_starts();
                 self.observe(&admission, &seq, "account_limit_exhausted", fields);
+            }
+            // The provider refused the key itself for a reason that outlasts the request,
+            // such as a prepaid balance that is spent. That is a fact about the
+            // credential, not a usage window, so routing hears `credential_refused` with
+            // the provider's own code and parks the key for every runner.
+            Some("credential_refused") => {
+                // Only an API key is condemned this way. A subscription sign-in that is
+                // refused needs signing in again, and blocking it would take a working
+                // account from every runner.
+                if !admission
+                    .method
+                    .as_deref()
+                    .is_some_and(|method| REFUSABLE_METHODS.contains(&method))
+                {
+                    tracing::warn!(target: "routing", method = ?admission.method, "dropped a credential_refused report for an account that is not an API key");
+                    return;
+                }
+                // The code is the provider's structured one, which routing records and
+                // shows. A report without one could be a plugin's reading of an error
+                // message, and parking a key on that is the guess routing refuses.
+                let Some(code) = report["provider_code"].as_str().filter(|code| {
+                    (1..=64).contains(&code.len())
+                        && code.bytes().all(|b| {
+                            b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b)
+                        })
+                }) else {
+                    tracing::warn!(target: "routing", provider = %admission.provider, "dropped a credential_refused report naming no usable provider code");
+                    return;
+                };
+                counters.credential_refused.fetch_add(1, Ordering::Relaxed);
+                tracing::info!(target: "routing", session_ref = session,
+                    credential = %admission.account.credential_id, provider_code = code,
+                    "an auth plugin's refused-key report is passed to routing");
+                self.store_starts();
+                self.observe(
+                    &admission,
+                    &seq,
+                    "credential_refused",
+                    json!({"provider_code": code}),
+                );
             }
             _ => {}
         }
@@ -1037,6 +1527,7 @@ impl Relay {
     /// admission, under a report's checks (the refused account is that admission's, and
     /// its run still holds it). It counts among the reports, as `exhausted`.
     pub(crate) fn rate_limited(&self, session: &str, sequence: u64, limit: &RateLimited) {
+        let _order = self.order.lock().unwrap_or_else(|p| p.into_inner());
         let counters = &self.counters.reports;
         counters.total.fetch_add(1, Ordering::Relaxed);
         let Some(admission) = self
@@ -1068,6 +1559,7 @@ impl Relay {
             return;
         }
         counters.exhausted.fetch_add(1, Ordering::Relaxed);
+        drop(admissions);
         let mut fields = json!({});
         if let Some(window) = limit.limit_window {
             fields["limit_window"] = json!(window);
@@ -1082,6 +1574,16 @@ impl Relay {
                 fields["upstream_origin"] = json!(origin);
             }
         }
+        // The gateway classifies a limit only from the provider's HTTP 429.
+        self.set_account_event(
+            session,
+            &admission.run,
+            Some(AccountEvent::Limit {
+                resets_at_ms: limit.resets_at.map(|(at_ms, _)| at_ms),
+                status: Some(429),
+            }),
+        );
+        self.store_starts();
         self.observe(
             &admission,
             &sequence.to_string(),
@@ -1099,6 +1601,7 @@ impl Relay {
         sequence: u64,
         refusal: &GatewayCredentialRefused,
     ) {
+        let _order = self.order.lock().unwrap_or_else(|p| p.into_inner());
         let Some(admission) = self
             .latest
             .lock()
@@ -1118,6 +1621,8 @@ impl Relay {
         {
             return;
         }
+        drop(admissions);
+        self.store_starts();
         self.observe(
             &admission,
             &sequence.to_string(),
@@ -1146,6 +1651,7 @@ impl Relay {
     }
 
     fn release(&self, session: &str, run: &str, end: Option<&RunEnd>) {
+        let _order = self.order.lock().unwrap_or_else(|p| p.into_inner());
         let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
         let released = admissions
             .remove(&(session.into(), run.into()))
@@ -1186,10 +1692,14 @@ impl Relay {
         // Every account selection locks `admissions`. `observe` stores into the outbox and
         // can wait for the store's single writer, so `admissions` is released first:
         // otherwise one ending run behind a slow write stalls every session's selection.
+        // Keep `order` through the pushes so an ending's backoff/refusal and releases
+        // stay together, and a report cannot pass its live-admission check after release.
         drop(admissions);
+        self.set_account_event(session, run, None);
         // Queued ahead of the `run_finished` observations below. The outbox delivers in
         // order, so routing applies the backoff or refusal while it still counts this run
         // against the account, before `run_finished` frees it.
+        self.store_starts();
         if let (Some(last), Some((kind, fields))) = (released.last(), ending) {
             self.observe(last, "end", kind, fields);
         }
@@ -1395,6 +1905,9 @@ async fn send_observations(
                 if duplicate {
                     counters.duplicate.fetch_add(1, Ordering::Relaxed);
                 }
+                // One line per observation routing took, so what routing was told about
+                // a request, and when, can be read here without asking routing's owner.
+                tracing::info!(target: "routing", event_id = %observation.event_id, kind = %observation.kind, duplicate, "account observation delivered");
                 outbox.remove(&row)
             }
             Sent::Refused { code, field } => {
@@ -1556,6 +2069,7 @@ impl Relay {
     /// made for the fork attempt's run `run_id`: `route.account_observe` `run_finished`,
     /// as a head run's admissions are released when the run ends.
     pub(crate) fn fork_release(&self, module: &str, admission_id: &str, run_id: &str) {
+        let _order = self.order.lock().unwrap_or_else(|p| p.into_inner());
         let admitted = Admitted {
             id: admission_id.to_owned(),
             account: Choice {
@@ -1569,6 +2083,7 @@ impl Relay {
             origin: None,
             method: None,
         };
+        self.store_starts();
         self.observe(&admitted, "end", "run_finished", json!({"run_id": run_id}));
     }
 }

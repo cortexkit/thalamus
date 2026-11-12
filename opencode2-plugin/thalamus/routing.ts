@@ -2,6 +2,9 @@
 // account for a request. Every session on this server is hosted by the module, so the
 // accessor relays the plugin's request to the module, which asks routing for the
 // session's active run. Any failure answers `null`, and the plugin keeps its own choice.
+// A plugin that asks with `refusals: true` is also told when routing refused the request
+// an account, as `{refused: {...}}`, and then sends nothing; a router that couldn't be
+// asked still answers `null`.
 // The same handle lists the session's turn notes (`turn_notes()`), which the Anthropic
 // auth plugin places in the request it writes, and takes its reports about them. It also
 // answers the session's cache policy (`cache()`) and whether a plan tool call is running
@@ -18,10 +21,10 @@ const ROUTING = "/oc2/routing";
 
 // What an auth plugin passes when it asks for an account: the provider and model the
 // request goes to, and how long it can wait out a held account.
-export type AccountRequest = { provider?: string; modelId?: string; hold_wait_max_s?: number };
+export type AccountRequest = { provider?: string; modelId?: string; hold_wait_max_s?: number; refusals?: boolean };
 // The handle the routing accessor answers for one session.
 export type RoutingHandle = {
-  accountFor(request: AccountRequest | undefined, options?: { deadlineMs?: number }): Promise<RoutingChoice | null>;
+  accountFor(request: AccountRequest | undefined, options?: { deadlineMs?: number }): Promise<RoutingChoice | RoutingRefusal | null>;
   report(report: unknown): void;
   turn_notes(): TurnNote[];
   cache(): CachePolicy | null;
@@ -143,6 +146,31 @@ function valid(choice: RoutingChoice | null | undefined): choice is RoutingChoic
     && (choice.hold === undefined || Number.isFinite(choice.hold?.retry_after_ms)));
 }
 
+// Routing's refusal of an account request, for a plugin that asked with `refusals: true`.
+// `code` is one of the runner contract's three account codes; `routing_code` is routing's
+// own code; the times say when to ask again and when the account's limit resets.
+export type RoutingRefusal = {
+  refused: { code: string; routing_code?: string; retry_after_secs?: number; resets_at_ms?: number };
+};
+const REFUSAL_CODES = ["account_limit_exhausted", "account_selection_refused", "account_selection_final"];
+
+// The module's `refused` answer as the plugin gets it: only the members above, each
+// checked, and nothing at all unless it names one of the three codes.
+function refusal(refused: unknown): RoutingRefusal | null {
+  if (typeof refused !== "object" || refused === null) return null;
+  const { code, routing_code, retry_after_secs, resets_at_ms } = refused as Record<string, unknown>;
+  if (typeof code !== "string" || !REFUSAL_CODES.includes(code)) return null;
+  const told: RoutingRefusal["refused"] = { code };
+  if (typeof routing_code === "string") told.routing_code = routing_code;
+  if (typeof retry_after_secs === "number" && Number.isFinite(retry_after_secs) && retry_after_secs >= 0) {
+    told.retry_after_secs = retry_after_secs;
+  }
+  if (typeof resets_at_ms === "number" && Number.isSafeInteger(resets_at_ms) && resets_at_ms >= 0) {
+    told.resets_at_ms = resets_at_ms;
+  }
+  return { refused: told };
+}
+
 // `call(path, body, ms)` posts to the module's plugin endpoint.
 export function installRouting(call: ModuleCall) {
   // Reports are numbered per session, in the order the plugin made them.
@@ -174,8 +202,11 @@ export function installRouting(call: ModuleCall) {
         try {
           const body: RoutingBody = { session_id: sessionId, op: "account_for", provider: request?.provider, model: request?.modelId };
           if (request?.hold_wait_max_s !== undefined) body.hold_wait_max_s = request.hold_wait_max_s;
-          const choice = (await call(ROUTING, body, deadline(options)))?.choice;
-          return valid(choice) ? choice : null;
+          const asks = request?.refusals === true;
+          if (asks) body.refusals = true;
+          const reply = await call(ROUTING, body, deadline(options));
+          if (valid(reply?.choice)) return reply.choice;
+          return asks ? refusal(reply?.refused) : null;
         } catch {
           return null;
         }

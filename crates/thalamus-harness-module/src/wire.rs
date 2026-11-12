@@ -2509,6 +2509,68 @@ mod runner_wire_tests {
         task.await.unwrap().unwrap();
     }
 
+    /// Every op a host's list declares reaches the runner through the frame loop. The
+    /// loop recognizes runner ops by name before it looks at the route's harness, so an op
+    /// declared for a host and missing from that recognition is offered by `role.describe`
+    /// and then answered "unknown management method", which a caller can't tell from a
+    /// runner that is down. With no runner behind the loop, a recognized op is refused as
+    /// unavailable (or answered, for the ops the loop serves itself); only an unrecognized
+    /// one gets the unknown-method reply.
+    #[tokio::test]
+    async fn every_op_a_host_declares_is_recognized_by_the_frame_loop() {
+        let (mut client, mut server) = tokio::io::duplex(1 << 16);
+        let (tx, mut rx) = mpsc::channel(8);
+        let task = tokio::spawn(async move {
+            serve_with_runner(&mut server, &tx, Arc::new(Health::default()), None, None).await
+        });
+        let hosts: [(&str, &[&str]); 3] = [
+            ("opencode2", crate::runner::OPS_OPENCODE2),
+            (crate::pi_head::HARNESS, crate::runner::OPS_PI),
+            ("claude-code", crate::runner::OPS_CLAUDE_CODE),
+        ];
+        for (channel, (harness, ops)) in (7u16..).zip(hosts) {
+            assert!(!ops.is_empty(), "{harness}");
+            let bind = json!({"op":"route.bind","route_channel":channel,"epoch":1,
+                "principal":{"kind":"reserved","module_id":"prefrontal-core"},
+                "identity":{"harness":harness,"session":"ses_recognized"},
+                "target":{"kind":"management_surface","module_id":crate::MODULE_ID}});
+            let frame = Frame::build(
+                FrameType::Request,
+                flags(),
+                0,
+                0,
+                1,
+                serde_json::to_vec(&bind).unwrap(),
+            )
+            .unwrap();
+            write_frame(&mut client, &frame).await.unwrap();
+            assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
+            for (corr, method) in (2u64..).zip(ops.iter()) {
+                let frame = Frame::build(
+                    FrameType::Request,
+                    flags(),
+                    channel,
+                    1,
+                    corr,
+                    serde_json::to_vec(&json!({"method":method,"params":{}})).unwrap(),
+                )
+                .unwrap();
+                write_frame(&mut client, &frame).await.unwrap();
+                let reply = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let body = serde_json::from_slice::<serde_json::Value>(&reply.body).unwrap();
+                assert_ne!(
+                    body["message"], "unknown management method",
+                    "{harness} declares {method}, and the frame loop doesn't recognize it"
+                );
+            }
+        }
+        drop(client);
+        task.await.unwrap().unwrap();
+    }
+
     /// The member names of a RESPONSE body, which must be a JSON object.
     fn keys(frame: &Frame) -> Vec<String> {
         serde_json::from_slice::<serde_json::Value>(&frame.body)

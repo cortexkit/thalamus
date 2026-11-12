@@ -93,6 +93,7 @@ pub fn serve(
                     return Ok(None);
                 }
             }
+            let request = super::read::within_page_limits(request);
             let page = read(
                 entries,
                 stored.views.applied_name(),

@@ -48,7 +48,7 @@ fn texts(entry: &Entry) -> Vec<String> {
         .parts
         .iter()
         .filter_map(|part| match &part.body {
-            PartBody::Text { text } => Some(text.clone()),
+            PartBody::Text { text } => Some(text.to_string()),
             _ => None,
         })
         .collect()
@@ -165,7 +165,7 @@ fn a_steer_and_the_sends_delivered_with_a_result_reach_their_entries() {
     let PartBody::Tool(tool) = &entries[2].parts[1].body else {
         panic!();
     };
-    assert_eq!(tool.delivered, delivered);
+    assert_eq!(tool.delivered().unwrap_or_default(), &delivered[..]);
     // What mapping the call read is listed for reuse: its delivered sends and result.
     let results = results(&rows);
     let inputs = inputs("msg_call", Some(&entries[2]), &known, &results);

@@ -179,6 +179,10 @@ pub(crate) struct Payer {
     watermark: tokio::sync::Mutex<(Option<u64>, Option<u64>)>,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
     mismatches: Mutex<(u64, Option<u64>)>,
+    /// Rows left unwritten because their `attempt_id` already named another request
+    /// ([`store::Reused`]): how many since the module started, and when the last one
+    /// was. Kept in memory only, so a restart begins the count again at zero.
+    attempt_ids_reused: Mutex<(u64, Option<u64>)>,
     /// Step events of OpenCode 2 and Pi sessions published without cache facts, by reason:
     /// no billing report matched yet, or a matched report with no usable `cache`.
     steps_without_cache: Mutex<(u64, u64)>,
@@ -249,6 +253,7 @@ impl Payer {
             watermark: tokio::sync::Mutex::new((None, None)),
             clock,
             mismatches: Mutex::new((0, None)),
+            attempt_ids_reused: Mutex::new((0, None)),
             steps_without_cache: Mutex::new((0, 0)),
             declare,
         }
@@ -295,6 +300,10 @@ impl Payer {
 
     pub(crate) fn health_detail(&self) -> Value {
         let mismatches = self.mismatches.lock().unwrap_or_else(|p| p.into_inner());
+        let reused = self
+            .attempt_ids_reused
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let steps = self
             .steps_without_cache
             .lock()
@@ -302,6 +311,8 @@ impl Payer {
         serde_json::json!({
             "usage_mismatches": mismatches.0,
             "last_usage_mismatch_at_ms": mismatches.1,
+            "attempt_ids_reused": reused.0,
+            "last_attempt_id_reused_at_ms": reused.1,
             "steps_without_cache": {
                 "no_report_yet": steps.0,
                 "report_without_cache": steps.1,
@@ -448,9 +459,38 @@ impl Payer {
         }
     }
 
-    /// Write `rows` to the payer store, stamped now.
+    /// Write `rows` to the payer store, stamped now, and answer how many were new. A
+    /// row whose `attempt_id` already names another request is not written: it is
+    /// logged and counted in health, because that request now has no payer row and
+    /// nothing else would show it.
     pub(crate) fn insert(&self, rows: &[report::Row]) -> Result<usize, crate::Error> {
-        store::insert(&self.store, &self.high_water, rows, self.now())
+        let now = self.now();
+        let inserted = store::insert(&self.store, &self.high_water, rows, now)?;
+        if !inserted.reused.is_empty() {
+            let mut reused = self
+                .attempt_ids_reused
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            reused.0 += inserted.reused.len() as u64;
+            reused.1 = Some(now);
+        }
+        for reused in &inserted.reused {
+            tracing::warn!(target: "payer", reason = "attempt_id_reused",
+                attempt_id = %reused.attempt_id, harness = %reused.harness,
+                session = %reused.session, stored_session = %reused.stored_session,
+                "a billing row was not written: its attempt id already names another request");
+        }
+        Ok(inserted.new)
+    }
+
+    /// How many rows were left unwritten for a reused `attempt_id` since the module
+    /// started.
+    #[cfg(test)]
+    pub(crate) fn attempt_ids_reused(&self) -> u64 {
+        self.attempt_ids_reused
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .0
     }
 
     /// Whether the session `(harness, session)` the payer store holds is finished: the

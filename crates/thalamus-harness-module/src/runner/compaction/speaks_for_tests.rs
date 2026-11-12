@@ -147,26 +147,42 @@ fn noticed(rig: &Rig) -> Value {
 async fn an_entry_names_its_agent_only_for_a_provider_that_declared_it(shape: Shape) {
     let mut served = Vec::new();
     for declares in [false, true] {
-        let (rig, [first, second]) = relayed(shape, declares).await;
+        let (mut rig, [first, second]) = relayed(shape, declares).await;
         assert_eq!(rig.stored().setup.entry_speaks_for, declares);
+        // A third relayed prompt, written after the step that set the provider up: a
+        // notice carries only the entries newer than the one Setup named, so this is the
+        // entry the notice brings.
+        let third = rig.next();
+        rig.prompt();
+        let cy = json!({"agent_id": "agent-c", "name": "Cy"});
+        rig.deliver_with(
+            "prefrontal-core",
+            third,
+            json!({"notice_maps": true, "marks": {"notice": true, "speaks_for": cy}}),
+        );
+        let (system, tools) = surface();
+        rig.step(&system, &tools).await;
         rig.runner.compaction_notify(&rig.key).await.unwrap();
         let (full, compact, notice) = (
             page(&rig, "full").await["entries"].clone(),
             page(&rig, "compact").await["entries"].clone(),
             noticed(&rig),
         );
-        let expected = if declares {
-            marks(first, second)
+        let (paged, in_notice) = if declares {
+            let mut paged = marks(first, second);
+            paged.push((mid(third), cy.clone()));
+            (paged, vec![(mid(third), cy)])
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
-        for entries in [&full, &compact, &notice] {
-            assert_eq!(
-                speakers(entries),
-                expected,
-                "declared: {declares}: {entries}"
-            );
+        for entries in [&full, &compact] {
+            assert_eq!(speakers(entries), paged, "declared: {declares}: {entries}");
         }
+        assert_eq!(
+            speakers(&notice),
+            in_notice,
+            "declared: {declares}: {notice}"
+        );
         served.push([full, compact, notice]);
     }
     let [undeclared, declared] = [&served[0], &served[1]];
@@ -230,10 +246,12 @@ async fn stored_marks_are_served_once_declared_and_nothing_else_moves(shape: Sha
     assert_eq!(history_version(&rig), before.2);
 
     rig.runner.compaction_notify(&rig.key).await.unwrap();
-    // A notice carries the window's entries: the second prompt's on.
-    assert_eq!(
-        speakers(&noticed(&rig)),
-        vec![(mid(second), json!({"agent_id": "agent-b"}))]
+    // The notice after the new Setup replays no entry: the provider reads them itself,
+    // as the page above, and that is where it finds the marks.
+    assert!(
+        noticed(&rig).as_array().is_none_or(Vec::is_empty),
+        "{}",
+        noticed(&rig)
     );
     for notice in rig.mc.calls_to("compaction.notice") {
         let events = notice["params"]["events"].to_string();

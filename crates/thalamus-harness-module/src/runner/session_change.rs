@@ -933,6 +933,7 @@ impl Runner {
             match self.restart_with(session_ref, &mut session, &pending).await {
                 Ok(registrations) => {
                     session.registrations = registrations;
+                    session.registrations_generation = Some(pending.generation);
                 }
                 Err(reason) => {
                     self.record_apply_failure(session_ref, &mut session, &pending, &reason, None)
@@ -1004,6 +1005,18 @@ impl Runner {
         session.senders = pending.senders.clone();
         session.readers = pending.readers.clone();
         session.step_items = pending.step_items.clone();
+        // A host that installs the plan's tools itself runs each on the provider whose
+        // catalog answered it, as at admission; one that registers its tools at launch
+        // had its registrations replaced by its restart, or kept them with tools that
+        // didn't change. Either way they now belong to this generation.
+        if self
+            .host_for(&session)
+            .is_ok_and(|host| host.reinstalls_in_place())
+        {
+            session.registrations =
+                super::send::in_place_registrations(&pending.tools, &pending.selections[..]);
+        }
+        session.registrations_generation = Some(pending.generation);
         if let Some(definitions) = &pending.tool_definitions {
             session
                 .frozen

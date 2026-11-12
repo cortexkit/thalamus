@@ -587,7 +587,7 @@ async fn turn_notes_are_sized_once_and_clear_at_the_next_user_message() {
                 .iter()
                 .flat_map(|entry| &entry.parts)
                 .find_map(|part| match &part.body {
-                    cortexkit_role_compaction::part::PartBody::Tool(tool) => Some(&tool.delivered),
+                    cortexkit_role_compaction::part::PartBody::Tool(tool) => tool.delivered(),
                     _ => None,
                 })
                 .expect("the tool's delivered list");

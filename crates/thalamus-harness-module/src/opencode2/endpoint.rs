@@ -781,6 +781,11 @@ impl Endpoint {
                     if let Some(run_id) = self.runner.active_run_id(reference) {
                         surface["report"] = json!({"run_id": run_id});
                     }
+                    // The request goes out under the plan generation this surface carries
+                    // (a run's first request offered a pending change carries that change's).
+                    if let Some(generation) = surface["generation"].as_u64() {
+                        self.runner.request_handed(reference, generation);
+                    }
                 }
                 Ok(surface)
             }
@@ -845,10 +850,7 @@ impl Endpoint {
                     .request(reference, shim_v4::PRE_USER, value)
                     .await
             }
-            ROUTING => {
-                let choice = self.runner.route_account(reference, &value).await;
-                Ok(json!({"choice": choice}))
-            }
+            ROUTING => Ok(self.runner.route_account_reply(reference, &value).await),
             // The host is writing a compaction marker: its text and checkpoint, when the
             // runner asked for one; otherwise an empty answer, and the plugin refuses it.
             MARKER => Ok(self
