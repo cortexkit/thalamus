@@ -22,7 +22,8 @@
 //!   that is displaced, never cuts an op short.
 //! - A request from a displaced generation, or with a token the holder never issued, is
 //!   refused before the host sees anything. Every refusal reads the request's body first, so
-//!   the connection is never reset under a caller still writing.
+//!   the connection is never reset under a caller still writing; for a request that shows
+//!   no grant, only the body's first 4 KiB, and the connection then closes.
 //!
 //! A reader outside any module instance (an offline command) asks for a read-only grant on
 //! the control protocol (`read_grant`); it may read, never mutate, and its grant and its
@@ -69,6 +70,10 @@ pub const OP_ANSWER_BYTES: usize = 1 << 20;
 /// How much of a refused request's body is read, and for how long, before the refusal.
 const REFUSED_BODY_BYTES: usize = 16 << 20;
 const REFUSED_BODY_WITHIN: Duration = Duration::from_secs(10);
+/// The same for a request that hasn't shown a grant: anyone on this machine can send one,
+/// so the holder reads only a little of it, and closes the connection after answering.
+const UNPROVEN_BODY_BYTES: usize = 4 << 10;
+const UNPROVEN_BODY_WITHIN: Duration = Duration::from_secs(1);
 
 /// How many displaced generations' tokens the holder remembers, so a request carrying one
 /// is told its generation is stale rather than that it was never admitted.
@@ -375,6 +380,24 @@ async fn refuse(body: Incoming, refusal: Refusal) -> Response<ProxyBody> {
     refusal.answer()
 }
 
+/// Refuse a request that hasn't shown a grant. Its body is read only to its first
+/// [`UNPROVEN_BODY_BYTES`], so a client still writing a small upload sees the answer rather
+/// than a reset (as macOS shows it), and the connection is closed after the answer, so the
+/// rest of a large one is never read or kept.
+async fn refuse_unproven(body: Incoming, refusal: Refusal) -> Response<ProxyBody> {
+    let _ = tokio::time::timeout(
+        UNPROVEN_BODY_WITHIN,
+        Limited::new(body, UNPROVEN_BODY_BYTES).collect(),
+    )
+    .await;
+    let mut answer = refusal.answer();
+    answer.headers_mut().insert(
+        header::CONNECTION,
+        header::HeaderValue::from_static("close"),
+    );
+    answer
+}
+
 /// Read a request's body that won't be sent, bounded, so the caller isn't reset while
 /// it is still writing.
 async fn drain(body: Incoming) {
@@ -467,7 +490,7 @@ pub(super) async fn handle(
         Some(text) => match text.parse::<u64>() {
             Ok(generation) => Some(generation),
             Err(_) => {
-                return Ok(refuse(
+                return Ok(refuse_unproven(
                     body,
                     Refusal {
                         status: StatusCode::BAD_REQUEST,
@@ -481,6 +504,9 @@ pub(super) async fn handle(
     };
     let caller = match proxy.caller(token, generation) {
         Ok(caller) => caller,
+        Err(refusal) if refusal.status == StatusCode::UNAUTHORIZED => {
+            return Ok(refuse_unproven(body, refusal).await)
+        }
         Err(refusal) => return Ok(refuse(body, refusal).await),
     };
     let Some(control) = holder.control().cloned() else {

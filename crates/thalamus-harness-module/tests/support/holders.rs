@@ -2084,25 +2084,27 @@ fn a_stop_ends_a_line_host_that_never_reads_its_stdin_within_the_grace() {
         });
         // A pipe holds 64 KiB on Linux: this line's write blocks once the pipe is full.
         let big = line("big-1", json!({"type": "note", "pad": "x".repeat(1 << 20)}));
-        let writer = credentials.clone();
-        let blocked = tokio::spawn(async move { client::mutate_once(&writer, 1, big).await });
+        let blocked = tokio::spawn(async move {
+            let answer = a.mutate(big).await;
+            (a, answer)
+        });
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(
             !blocked.is_finished(),
             "a line its host doesn't read was answered: {:?}",
-            blocked.await
+            blocked.await.map(|(_, answer)| answer)
         );
-        a.stop("test").await.unwrap();
+        client::stop_once(&credentials, 1, "test").await.unwrap();
         wait_until(
             thalamus_harness_module::holder::rpc::STDIN_GRACE + stop_bound(),
             "the host's end within the stop's grace and the keeper's ladder",
             || thalamus_harness::process_identity::proven_gone(&host),
         );
-        let cut = tokio::time::timeout(Duration::from_secs(10), blocked)
+        let (_, cut) = tokio::time::timeout(Duration::from_secs(10), blocked)
             .await
             .expect("the cut-off line was never answered")
-            .unwrap()
             .unwrap();
+        let cut = cut.unwrap();
         assert_eq!(cut.state, OpState::Unknown, "{cut:?}");
         assert_eq!(cut.result.as_ref().unwrap()["error"], "lost", "{cut:?}");
     });
@@ -2636,6 +2638,116 @@ fn op_records_are_kept_only_while_their_op_id_can_come_back() {
     assert_eq!(rig.mutations("keyed"), 1, "a keyed op was sent again");
     assert_eq!(rig.mutations("lost"), 1);
     assert_eq!(rig.mutations("blocked"), 1);
+}
+
+/// A raw connection to the holder's control listener that has read the challenge, with a
+/// read timeout so a test never waits for ever.
+fn control_connection(credentials: &Credentials) -> std::io::BufReader<std::net::TcpStream> {
+    use std::io::BufRead;
+    let stream = std::net::TcpStream::connect(&credentials.endpoint).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let mut reader = std::io::BufReader::new(stream);
+    let mut challenge = String::new();
+    reader.read_line(&mut challenge).unwrap();
+    assert!(challenge.contains("challenge"), "{challenge}");
+    reader
+}
+
+/// What the holder writes next on `connection` until it closes it: its lines, or the read
+/// error that ended them.
+fn until_closed(
+    connection: &mut std::io::BufReader<std::net::TcpStream>,
+) -> Result<String, std::io::Error> {
+    use std::io::Read;
+    let mut rest = String::new();
+    connection.read_to_string(&mut rest).map(|_| rest)
+}
+
+/// Before a control connection proves it holds the secret, the holder reads no more than
+/// a short first message, waits a short while for it, and keeps only a few such
+/// connections: a long line is refused without being read on, a silent connection is
+/// refused once its wait is up, and a new connection past the limit closes the oldest.
+/// A connection that proves itself is served as before.
+#[test]
+fn a_control_connection_is_bounded_until_it_proves_the_secret() {
+    use std::io::Write;
+    let rig = Rig::new("holder-unproven");
+    rig.launch(&rig.spec(600)).unwrap();
+    wait_for_host(&rig);
+    let credentials = rig.credentials();
+
+    let mut long = control_connection(&credentials);
+    long.get_mut().write_all(&[b'x'; 5 << 10]).unwrap();
+    let answer = until_closed(&mut long).expect("a long first line was read on");
+    assert!(answer.contains("bad_request"), "{answer}");
+
+    let mut silent = control_connection(&credentials);
+    let asked = Instant::now();
+    let answer = until_closed(&mut silent).expect("a silent connection was kept open");
+    assert!(answer.contains("bad_request"), "{answer}");
+    assert!(
+        asked.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        asked.elapsed()
+    );
+
+    let mut oldest = control_connection(&credentials);
+    let mut others: Vec<_> = (0..16).map(|_| control_connection(&credentials)).collect();
+    assert_eq!(
+        until_closed(&mut oldest).expect("the oldest unproven connection was kept"),
+        "",
+        "the displaced connection was answered"
+    );
+    runtime().block_on(async {
+        let described = client::describe(&credentials).await.unwrap();
+        assert!(described.host_alive);
+    });
+    others.clear();
+}
+
+/// A host call that shows no grant is answered once the holder has read at most 4 KiB of
+/// its body, and its connection is closed: a caller declaring a huge upload and then
+/// stalling gets its refusal at once, and the holder never collects the rest.
+#[test]
+fn an_unauthorized_host_call_is_answered_without_its_body() {
+    use std::io::{Read, Write};
+    let rig = Rig::new("holder-proxy-unauthorized");
+    rig.launch(&rig.http_spec()).unwrap();
+    wait_for_host(&rig);
+    let credentials = rig.credentials();
+    let grant = runtime().block_on(async {
+        client::hello(&credentials, "instance-a", 1)
+            .await
+            .unwrap()
+            .proxy
+            .unwrap()
+    });
+    let address = grant.endpoint.strip_prefix("http://").unwrap();
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let head = format!(
+        "POST /mutate?name=forged HTTP/1.1\r\nhost: {address}\r\nauthorization: Bearer {}\r\nx-thalamus-generation: 1\r\nx-thalamus-op: forged\r\ncontent-length: {}\r\n\r\n",
+        "0".repeat(64),
+        64 << 20
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(&[b'x'; 4 << 10]).unwrap();
+    let asked = Instant::now();
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    let answered = asked.elapsed();
+    let answer = String::from_utf8_lossy(&answer);
+    assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
+    assert!(answer.contains("unauthorized"), "{answer}");
+    assert!(
+        answered < Duration::from_secs(3),
+        "the refusal waited for the rest of the upload: {answered:?}"
+    );
+    assert_eq!(rig.mutations("forged"), 0);
 }
 
 /// A reader outside any module instance reads through a read-only grant: it can't change

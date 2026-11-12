@@ -381,15 +381,24 @@ pub async fn send<W: tokio::io::AsyncWrite + Unpin, M: Serialize>(
 pub async fn receive<R: tokio::io::AsyncBufRead + Unpin, M: serde::de::DeserializeOwned>(
     reader: &mut R,
 ) -> std::io::Result<Option<M>> {
+    receive_limited(reader, MAX_LINE).await
+}
+
+/// [`receive`] with a line no longer than `limit`: no more than `limit` bytes are buffered
+/// before the line is refused.
+pub async fn receive_limited<R: tokio::io::AsyncBufRead + Unpin, M: serde::de::DeserializeOwned>(
+    reader: &mut R,
+    limit: usize,
+) -> std::io::Result<Option<M>> {
     let mut line = Vec::new();
     let read = (&mut *reader)
-        .take(MAX_LINE as u64 + 1)
+        .take(limit as u64 + 1)
         .read_until(b'\n', &mut line)
         .await?;
     if read == 0 {
         return Ok(None);
     }
-    if line.len() > MAX_LINE {
+    if line.len() > limit {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "control line too long",

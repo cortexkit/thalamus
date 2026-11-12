@@ -595,6 +595,8 @@ pub(super) struct Holder {
     /// The host's inventory record, for a launcher that keeps one.
     inventory: Option<InventorySpec>,
     ops: Mutex<OpTable>,
+    /// Control connections that haven't yet proven they hold the secret.
+    unproven: Mutex<UnprovenConnections>,
     /// Signalled whenever an op record changes.
     ops_changed: tokio::sync::Notify,
 }
@@ -1185,6 +1187,7 @@ async fn serve(
         #[cfg(target_os = "linux")]
         host_pin,
         ops: Mutex::new(OpTable::default()),
+        unproven: Mutex::new(UnprovenConnections::default()),
         ops_changed: tokio::sync::Notify::new(),
     });
     if let Some((listener, token)) = plugin {
@@ -1375,9 +1378,65 @@ fn op_reply(id: u64, answer: Result<OpRecord, (&'static str, String)>) -> FromHo
     }
 }
 
+/// How long a control connection may take to send its first message, and how large that
+/// message may be: until it proves it holds the secret, the holder neither waits nor
+/// buffers more for it.
+const FIRST_MESSAGE_WITHIN: Duration = Duration::from_secs(5);
+const FIRST_MESSAGE_BYTES: usize = 4 << 10;
+/// How many control connections may be waiting to prove themselves at once; a new one
+/// closes the oldest, so connections that never prove anything can't pile up.
+const UNPROVEN_CONNECTIONS: usize = 16;
+
+/// The control connections not yet proven, oldest first, each with the way to close it.
+#[derive(Default)]
+struct UnprovenConnections {
+    next: u64,
+    waiting: VecDeque<(u64, tokio::sync::oneshot::Sender<()>)>,
+}
+
+/// One connection's place among the unproven ones, given up when it is dropped: once the
+/// connection has proven itself, or ended.
+struct Unproven<'a> {
+    holder: &'a Holder,
+    id: u64,
+    /// Resolves when a newer connection took this one's place.
+    closed: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl<'a> Unproven<'a> {
+    fn admit(holder: &'a Holder) -> Self {
+        let (close, closed) = tokio::sync::oneshot::channel();
+        let mut unproven = holder.unproven.lock().unwrap_or_else(|p| p.into_inner());
+        unproven.next += 1;
+        let id = unproven.next;
+        while unproven.waiting.len() >= UNPROVEN_CONNECTIONS {
+            if let Some((_, oldest)) = unproven.waiting.pop_front() {
+                let _ = oldest.send(());
+            }
+        }
+        unproven.waiting.push_back((id, close));
+        Self { holder, id, closed }
+    }
+}
+
+impl Drop for Unproven<'_> {
+    fn drop(&mut self) {
+        self.holder
+            .unproven
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .waiting
+            .retain(|(id, _)| *id != self.id);
+    }
+}
+
 async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read);
+    // Any local user can connect. Until a connection proves it holds the secret it is held
+    // to a short first message, a short wait, and a place among a few such connections, so
+    // nobody without the secret can make the holder buffer or wait without bound.
+    let mut unproven = Unproven::admit(&holder);
     let nonce = super::secret::random_hex(16);
     let challenge = FromHolder::Challenge {
         nonce: nonce.clone(),
@@ -1390,11 +1449,26 @@ async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
     if protocol::send(&mut write, &challenge).await.is_err() {
         return;
     }
-    let first: ToHolder = match protocol::receive(&mut reader).await {
-        Ok(Some(first)) => first,
-        Ok(None) => return,
-        Err(error) => {
+    let received = tokio::select! {
+        _ = &mut unproven.closed => return,
+        received = tokio::time::timeout(
+            FIRST_MESSAGE_WITHIN,
+            protocol::receive_limited::<_, ToHolder>(&mut reader, FIRST_MESSAGE_BYTES),
+        ) => received,
+    };
+    let first: ToHolder = match received {
+        Ok(Ok(Some(first))) => first,
+        Ok(Ok(None)) => return,
+        Ok(Err(error)) => {
             answer_and_close(&mut write, refused(code::BAD_REQUEST, error.to_string())).await;
+            return;
+        }
+        Err(_) => {
+            answer_and_close(
+                &mut write,
+                refused(code::BAD_REQUEST, "no first message in time"),
+            )
+            .await;
             return;
         }
     };
@@ -1425,6 +1499,7 @@ async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
         .await;
         return;
     }
+    drop(unproven);
     let chosen = chosen.to_owned();
     match first {
         ToHolder::Describe { .. } => {
