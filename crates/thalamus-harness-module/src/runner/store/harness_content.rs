@@ -202,13 +202,29 @@ pub(crate) fn served_message(
     let mut served = cortexkit_role_llm_runner::served_bytes::served_body(profile, message, true)
         .map_err(|error| error.to_string())?;
     if cleans_replies {
-        clean_reply_text(profile, &mut served);
+        clean_reply_text(profile, &mut served, Cleaning::Current);
     }
     Ok(served)
 }
 
+/// The view library's plan version whose reply cleaning came before the current one's.
+/// The two differ only in the space beside a tag removed from the middle of a reply:
+/// the earlier rule left it, so a tag between two words cleaned to two spaces, and a
+/// tag before a full stop to a space before it. Replies taken in under the earlier
+/// rule carry the digest of that form ([`served_with_seal`]).
+const EARLIER_CLEANING_PLAN: u32 = 3;
+
+/// Which of the view library's reply-cleaning rules to clean a reply by.
+#[derive(Clone, Copy)]
+enum Cleaning {
+    /// The rule every read and every model request uses.
+    Current,
+    /// The rule before it, only to recognise a digest taken under it.
+    Earlier,
+}
+
 /// Clean each text part of a model reply in place, in `profile`'s message shape.
-fn clean_reply_text(profile: &str, message: &mut Value) {
+fn clean_reply_text(profile: &str, message: &mut Value, cleaning: Cleaning) {
     let parts = match profile {
         // An OpenCode 2 row: `{"type": "assistant", "content": [{"type": "text", ...}]}`.
         crate::compaction::OPENCODE2_SERIALIZER_PROFILE if message["type"] == "assistant" => {
@@ -233,30 +249,79 @@ fn clean_reply_text(profile: &str, message: &mut Value) {
             continue;
         }
         if let Some(text) = part.get("text").and_then(Value::as_str) {
-            let cleaned = cortexkit_compaction_view::clean::clean_reply(text).text;
-            part["text"] = Value::String(cleaned);
+            let cleaned = match cleaning {
+                Cleaning::Current => cortexkit_compaction_view::clean::clean_reply(text),
+                // The library knows every version up to its own, so the earlier one
+                // always answers; the current rule stands in only to keep this total.
+                Cleaning::Earlier => cortexkit_compaction_view::clean::clean_reply_for_plan(
+                    EARLIER_CLEANING_PLAN,
+                    text,
+                )
+                .unwrap_or_else(|| cortexkit_compaction_view::clean::clean_reply(text)),
+            };
+            part["text"] = Value::String(cleaned.text);
         }
     }
 }
 
+/// A model reply's served form as the earlier cleaning rule gave it
+/// ([`EARLIER_CLEANING_PLAN`]). Never served: it exists to recognise a stored digest.
+pub(crate) fn served_cleaned_before(profile: &str, message: &Value) -> Result<Value, String> {
+    let mut served = cortexkit_role_llm_runner::served_bytes::served_body(profile, message, true)
+        .map_err(|error| error.to_string())?;
+    clean_reply_text(profile, &mut served, Cleaning::Earlier);
+    Ok(served)
+}
+
+/// Which served form a message's stored digest was taken over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sealed {
+    /// The form served now.
+    Current,
+    /// A form an earlier build served the message in: uncleaned, or cleaned by the
+    /// earlier rule. `retexted` says whether the text served now differs from the text
+    /// the earlier cleaning rule served, which is what a reader may have kept.
+    Earlier { retexted: bool },
+}
+
 /// The served form of `host` (a message as the harness stores it), when it is still
-/// the message that was served under `digest`. A message ingested before replies were
-/// served cleaned had its digest taken over the strip list's form alone; it is still
-/// the same message when that form matches, and it is served cleaned all the same.
+/// the message that was served under `digest`, and which form `digest` names.
+///
+/// A reply's digest is taken over its served form when it is taken in, so a reply taken
+/// in before a change to how replies are served carries the digest of an earlier form:
+/// the strip list's form alone, from before replies were served cleaned, or the form
+/// the earlier cleaning rule gave. It is still the same message when one of those
+/// matches, and it is served in the current form all the same.
+pub(crate) fn served_with_seal(
+    profile: &str,
+    cleans_replies: bool,
+    host: &Value,
+    digest: &str,
+) -> Result<Option<(Value, Sealed)>, String> {
+    let served = served_message(profile, cleans_replies, host)?;
+    if is_digest_of(&served, digest) {
+        return Ok(Some((served, Sealed::Current)));
+    }
+    if !cleans_replies {
+        return Ok(None);
+    }
+    let before = served_cleaned_before(profile, host)?;
+    if is_digest_of(&before, digest) || is_digest_of(&served_message(profile, false, host)?, digest)
+    {
+        let retexted = before != served;
+        return Ok(Some((served, Sealed::Earlier { retexted })));
+    }
+    Ok(None)
+}
+
+/// [`served_with_seal`] for a caller that only needs the message.
 pub(crate) fn served_if_unchanged(
     profile: &str,
     cleans_replies: bool,
     host: &Value,
     digest: &str,
 ) -> Result<Option<Value>, String> {
-    let served = served_message(profile, cleans_replies, host)?;
-    if is_digest_of(&served, digest) {
-        return Ok(Some(served));
-    }
-    if cleans_replies && is_digest_of(&served_message(profile, false, host)?, digest) {
-        return Ok(Some(served));
-    }
-    Ok(None)
+    Ok(served_with_seal(profile, cleans_replies, host, digest)?.map(|(served, _)| served))
 }
 
 /// The digest an entry is stored under: the contract's content digest of its served
@@ -281,10 +346,55 @@ pub(crate) fn carries_stripped(profile: &str, message: &Value) -> Result<bool, S
     Ok(served_message(profile, false, message)? != *message)
 }
 
+/// Replies that reads found on the digest of an earlier served form though their text
+/// has changed since ([`Sealed::Earlier`] with `retexted`), per session, until the
+/// session's sweep moves each to the form now served and raises the session's history
+/// version (`Runner::reseal_found`).
+///
+/// Kept in memory only: a note lost at a restart is made again by the next read of the
+/// reply, and until some read serves the new text no reader holds it.
+#[derive(Default)]
+pub(crate) struct EarlierSeals(Mutex<HashMap<String, std::collections::BTreeSet<String>>>);
+
+/// Replies noted per session before further finds wait for the sweep to take these: a
+/// sweep moves a batch of this size, and a reply not noted now is noted when read again.
+pub(crate) const EARLIER_SEALS_NOTED: usize = 64;
+
+impl EarlierSeals {
+    /// Note that `mid` of `session_ref` was served with a text its digest doesn't name.
+    pub(crate) fn note(&self, session_ref: &str, mid: &str) {
+        let mut noted = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mids = noted.entry(session_ref.to_owned()).or_default();
+        if mids.len() < EARLIER_SEALS_NOTED {
+            mids.insert(mid.to_owned());
+        }
+    }
+
+    /// Take every reply noted for `session_ref`.
+    pub(crate) fn take(&self, session_ref: &str) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_ref)
+            .map(|mids| mids.into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    /// Whether any reply is noted for `session_ref`.
+    pub(crate) fn any(&self, session_ref: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(session_ref)
+    }
+}
+
 /// Open readers, one per session, so a read doesn't reopen the harness's database.
 #[derive(Default)]
 pub(crate) struct ContentSources {
     open: Mutex<HashMap<String, Arc<dyn HarnessContent>>>,
+    /// Replies whose stored digest names an earlier served form ([`EarlierSeals`]).
+    pub(crate) earlier: Arc<EarlierSeals>,
     /// Whether each session's model replies are served cleaned
     /// ([`crate::runner::SessionRecord::cleans_replies`]), fixed for the session's life.
     cleans: Mutex<HashMap<String, bool>>,
@@ -343,6 +453,7 @@ impl ContentSources {
             .unwrap_or_else(|p| p.into_inner())
             .remove(session_ref);
         self.bodies.forget(session_ref);
+        self.earlier.take(session_ref);
     }
 
     /// Whether `session_ref` serves its replies cleaned, once known.
@@ -1053,6 +1164,76 @@ mod tests {
         assert!(served_if_unchanged("opencode-v2", true, &reply, "other")
             .unwrap()
             .is_none());
+    }
+
+    /// On every host, a reply whose digest was taken under the earlier cleaning rule is
+    /// still recognised as the same message, and is served by the current rule. This is
+    /// the comparison each host's intake makes too, so a session file or store holding
+    /// such a reply is not taken for a changed one and stored again. A session that
+    /// doesn't clean its replies knows no earlier cleaning.
+    #[test]
+    fn a_reply_sealed_under_the_earlier_cleaning_is_the_same_message_on_every_host() {
+        let sign = '\u{a7}';
+        let written = format!("{sign}7{sign} Done {sign}3{sign}. The file {sign}4{sign} holds it");
+        let text = |written: &str| json!([{"type": "text", "text": written}]);
+        let replies = [
+            (
+                "opencode-v2",
+                json!({"id": "a1", "type": "assistant", "time": {"created": 1},
+                    "content": text(&written)}),
+                "/content/0/text",
+            ),
+            (
+                "pi",
+                json!({"type": "message", "id": "e1",
+                    "message": {"role": "assistant", "content": text(&written)}}),
+                "/message/content/0/text",
+            ),
+            (
+                crate::compaction::ANTHROPIC_SERIALIZER_PROFILE,
+                json!({"role": "assistant", "content": text(&written)}),
+                "/content/0/text",
+            ),
+        ];
+        for (profile, reply, at) in replies {
+            let before = served_cleaned_before(profile, &reply).unwrap();
+            let now = served_message(profile, true, &reply).unwrap();
+            assert_eq!(before.pointer(at).unwrap(), "Done . The file  holds it");
+            assert_eq!(now.pointer(at).unwrap(), "Done. The file holds it");
+            assert_eq!(
+                served_with_seal(profile, true, &reply, &entry_digest(&before)).unwrap(),
+                Some((now.clone(), Sealed::Earlier { retexted: true })),
+                "{profile}"
+            );
+            assert_eq!(
+                served_with_seal(profile, true, &reply, &entry_digest(&now)).unwrap(),
+                Some((now.clone(), Sealed::Current)),
+                "{profile}"
+            );
+            // Taken in before replies were cleaned at all: an earlier form too, and the
+            // text a reader may hold from the earlier rule differs from the one served.
+            let uncleaned = served_message(profile, false, &reply).unwrap();
+            assert_eq!(
+                served_with_seal(profile, true, &reply, &entry_digest(&uncleaned)).unwrap(),
+                Some((now, Sealed::Earlier { retexted: true })),
+                "{profile}"
+            );
+            assert_eq!(
+                served_with_seal(profile, false, &reply, &entry_digest(&before)).unwrap(),
+                None,
+                "{profile}"
+            );
+        }
+        // A reply the two rules clean alike was never served in another text.
+        let plain = json!({"id": "a2", "type": "assistant", "time": {"created": 1},
+            "content": text(&format!("{sign}7{sign} ok"))});
+        let uncleaned = served_message("opencode-v2", false, &plain).unwrap();
+        assert_eq!(
+            served_with_seal("opencode-v2", true, &plain, &entry_digest(&uncleaned))
+                .unwrap()
+                .map(|(_, sealed)| sealed),
+            Some(Sealed::Earlier { retexted: false })
+        );
     }
 
     /// A Pi session's entries come back from its journal as the contract serves them:

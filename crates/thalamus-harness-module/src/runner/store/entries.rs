@@ -124,6 +124,9 @@ pub(crate) struct Released {
     /// must run it again over the same rows: from this batch's cursor, or from the start
     /// of the pass.
     pub changed: bool,
+    /// How many of the replies [`Tx::reseal_replies`] moved are served with a text that
+    /// differs from the one their old digest named. Always 0 for the other passes.
+    pub retexted: usize,
 }
 
 type MaintenanceRow = (String, u64, String, String, Option<String>, bool);
@@ -326,6 +329,8 @@ pub(crate) struct BodyRead {
     reader: std::sync::Arc<dyn super::harness_content::HarnessContent>,
     cleans: bool,
     cache: std::sync::Arc<super::harness_content::BodyCache>,
+    /// Where this read notes a reply it serves with a text its digest doesn't name.
+    earlier: std::sync::Arc<super::harness_content::EarlierSeals>,
     /// Whether this read takes bodies from, and leaves them in, [`Self::cache`].
     cached: bool,
 }
@@ -385,19 +390,25 @@ impl BodyRead {
                 tracing::warn!(target: "runner", session = %self.session_ref, mid = %entry.mid, "the harness no longer holds a numbered message");
                 refusal(EntryError::ContentMissing { mid: entry.mid.clone() })
             })?;
-            let served = super::harness_content::served_if_unchanged(
+            let served = super::harness_content::served_with_seal(
                 self.reader.profile(),
                 self.cleans,
                 &stored,
                 &entry.entry_digest,
             )
             .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
-            let Some(served) = served else {
+            let Some((served, sealed)) = served else {
                 tracing::warn!(target: "runner", session = %self.session_ref, mid = %entry.mid, "a numbered message changed in the harness's store; refusing to serve it");
                 return Err(refusal(EntryError::ServedBytesChanged {
                     mid: entry.mid.clone(),
                 }));
             };
+            // This read serves a text the reply's digest doesn't name, and a reader may
+            // hold the earlier text under the same history version: the session's sweep
+            // moves the reply to the served form and raises the version.
+            if sealed == (super::harness_content::Sealed::Earlier { retexted: true }) {
+                self.earlier.note(&self.session_ref, &entry.mid);
+            }
             entry.raw = serde_json::to_string(&served)
                 .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
             if self.cached {
@@ -555,6 +566,7 @@ impl Tx<'_> {
             reader: self.content_reader()?,
             cleans: self.cleans_replies()?,
             cache: sources.bodies.clone(),
+            earlier: sources.earlier.clone(),
             cached: false,
         }))
     }
@@ -655,14 +667,53 @@ impl Tx<'_> {
         })
     }
 
+    /// Pick the replies named `mids` for [`Self::reseal_replies`]: the ones reads found
+    /// on the digest of an earlier served form (`harness_content::EarlierSeals`). The
+    /// batch has no cursor: it is the whole of what was found.
+    pub(crate) fn pick_replies_named(&self, mids: &[String]) -> rusqlite::Result<ReplyBatch> {
+        let mut rows: Vec<MaintenanceRow> = Vec::new();
+        let mut pick = self.tx.prepare(
+            "SELECT lineage, ordinal, mid, entry_digest, raw, tag_rendered FROM harness_runner_entry
+             WHERE session_ref=?1 AND role='assistant' AND mid=?2",
+        )?;
+        for mid in mids {
+            let found = pick
+                .query_map(params![self.session_ref, mid], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<MaintenanceRow>>>()?;
+            rows.extend(found);
+        }
+        Ok(ReplyBatch {
+            rows,
+            next: None,
+            reader: self.content_reader()?,
+            found: Default::default(),
+        })
+    }
+
     /// Apply a batch from [`Self::pick_replies`], as that doc describes, to each row that
     /// is still as picked: same lineage, ordinal, mid, digest, held body and
     /// `tag_rendered`. A row that changed is skipped and `changed` is set, so the caller
     /// runs the batch again.
+    ///
+    /// A reply is moved from either earlier served form: the strip list's form alone, or
+    /// the form the earlier cleaning rule gave. When a moved reply's text differs from
+    /// the one the earlier cleaning rule served, readers may hold that earlier text, so
+    /// the session's history version rises by one in this same write (once for the
+    /// batch) and they read the session again.
     pub(crate) fn reseal_replies(
         &self,
         codec: &dyn super::entry_codec::EntryCodec,
         batch: ReplyBatch,
+        now: u64,
     ) -> rusqlite::Result<Released> {
         let ReplyBatch {
             rows,
@@ -671,7 +722,7 @@ impl Tx<'_> {
             found,
         } = batch;
         let profile = reader.profile();
-        let (mut released, mut kept, mut changed) = (0, 0, false);
+        let (mut released, mut kept, mut changed, mut retexted) = (0, 0, false, 0);
         let unreadable = |error: String| refusal(EntryError::ContentUnreadable(error));
         for (lineage, ordinal, mid, digest, raw, tag_rendered) in rows {
             if !self.maintenance_row_unchanged(
@@ -704,9 +755,16 @@ impl Tx<'_> {
             if super::harness_content::is_digest_of(&cleaned, &digest) || cleaned == stripped {
                 continue;
             }
-            if !super::harness_content::is_digest_of(&stripped, &digest) {
+            let before = super::harness_content::served_cleaned_before(profile, &body)
+                .map_err(unreadable)?;
+            if !super::harness_content::is_digest_of(&stripped, &digest)
+                && !super::harness_content::is_digest_of(&before, &digest)
+            {
                 kept += 1;
                 continue;
+            }
+            if before != cleaned {
+                retexted += 1;
             }
             let held = raw
                 .is_some()
@@ -736,11 +794,15 @@ impl Tx<'_> {
             );
             released += 1;
         }
+        if retexted > 0 {
+            self.raise_history_version(now)?;
+        }
         Ok(Released {
             next,
             released,
             kept,
             changed,
+            retexted,
         })
     }
 
@@ -983,6 +1045,7 @@ impl Tx<'_> {
             released,
             kept,
             changed,
+            retexted: 0,
         })
     }
 

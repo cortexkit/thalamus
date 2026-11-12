@@ -2753,6 +2753,7 @@ impl Runner {
             }
             self.release_held(&session_ref, &session).await;
             self.reseal_replies(&session_ref, &session).await;
+            self.reseal_found(&session_ref, &session).await;
             self.backfill_media(&session_ref, &session).await;
             if self.cut_work_pending(&session_ref).unwrap_or(false) {
                 drop(_guard.take());
@@ -2795,7 +2796,7 @@ impl Runner {
         // session with thousands of replies is moved a batch at a time, not in one burst.
         let batch = match self
             .store
-            .reseal_replies_later(session_ref, codec, after.clone(), RESEAL_BATCH)
+            .reseal_replies_later(session_ref, codec, after.clone(), RESEAL_BATCH, self.now())
             .await
         {
             Ok(batch) => batch,
@@ -2860,6 +2861,46 @@ impl Runner {
             return;
         }
         tracing::info!(target: "runner", session = session_ref, "every stored reply is on the digest of its cleaned form");
+    }
+
+    /// Move the replies reads found on the digest of an earlier served form
+    /// ([`store::harness_content::EarlierSeals`]) to the form now served, and raise the
+    /// session's history version when a moved reply's text changed
+    /// ([`store::Tx::reseal_replies`]).
+    ///
+    /// A change to how replies are cleaned changes the text of the few stored replies
+    /// the old and new rules clean differently. Which sessions hold one is known only by
+    /// reading their replies back, so no pass looks for them: a read that serves one
+    /// notes it, and this moves what was noted. A batch that fails, or in which a row
+    /// changed while the harness was read, drops its notes; the next read of such a
+    /// reply notes it again.
+    pub(crate) async fn reseal_found(&self, session_ref: &str, session: &SessionRecord) {
+        if !self.store.content.earlier.any(session_ref) {
+            return;
+        }
+        let mids = self.store.content.earlier.take(session_ref);
+        if !session.cleans_replies() {
+            return;
+        }
+        let Ok(codec) = store::entry_codec::for_session(session) else {
+            return;
+        };
+        let found = mids.len();
+        match self
+            .store
+            .reseal_named_later(session_ref, codec, mids, self.now())
+            .await
+        {
+            Ok(batch) => {
+                tracing::info!(target: "runner", session = session_ref, found,
+                    moved = batch.released, retexted = batch.retexted, kept = batch.kept,
+                    "replies read on the digest of an earlier served form are moved to the form served now");
+            }
+            Err(error) => {
+                tracing::warn!(target: "runner", session = session_ref, found, %error,
+                    "moving replies to the digest of the form served now failed; the next read of each finds it again");
+            }
+        }
     }
 
     /// One step of the media backfill for an OpenCode 2 session that may hold tool-result

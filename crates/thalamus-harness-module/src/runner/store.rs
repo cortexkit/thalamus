@@ -1420,13 +1420,34 @@ impl Store {
         codec: &'static dyn entry_codec::EntryCodec,
         after: Option<(String, u64)>,
         limit: usize,
+        now: u64,
     ) -> Result<entries::Released, Error> {
         let batch = self.snapshot(session_ref, |tx| tx.pick_replies(after, limit))?;
         let store = self.clone();
         let session_ref = session_ref.to_owned();
         tokio::task::spawn_blocking(move || {
             let batch = batch.read(false)?;
-            store.write(&session_ref, |tx| tx.reseal_replies(codec, batch))
+            store.write(&session_ref, |tx| tx.reseal_replies(codec, batch, now))
+        })
+        .await?
+    }
+
+    /// As [`Self::reseal_replies_later`], for the replies named `mids` alone: the ones
+    /// reads found on the digest of an earlier served form
+    /// ([`harness_content::EarlierSeals`]).
+    pub(crate) async fn reseal_named_later(
+        &self,
+        session_ref: &str,
+        codec: &'static dyn entry_codec::EntryCodec,
+        mids: Vec<String>,
+        now: u64,
+    ) -> Result<entries::Released, Error> {
+        let batch = self.snapshot(session_ref, |tx| tx.pick_replies_named(&mids))?;
+        let store = self.clone();
+        let session_ref = session_ref.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let batch = batch.read(false)?;
+            store.write(&session_ref, |tx| tx.reseal_replies(codec, batch, now))
         })
         .await?
     }

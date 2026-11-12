@@ -36,7 +36,14 @@ CREATE TABLE harness_runner_resealed_replies (session_ref TEXT PRIMARY KEY) WITH
 ///    session at start either: it names the messages whose records may be short and
 ///    puts their sessions on the media backfill's list, which raises a session once,
 ///    only when it replaces one of its records.
-pub(crate) const DISPLAY_RULES: u64 = 5;
+/// 6. A model reply is shown without the space that removing an echoed tag from the
+///    middle of it used to leave (the view library's reply cleaning at plan version 4).
+///    Very few stored replies hold such a tag, and which sessions hold one is known only
+///    by reading their replies back, so this rule raises no session at start and puts
+///    none on a list: a read that serves such a reply notes it, and the session is
+///    raised when its sweep moves the reply to the digest of the text now shown
+///    (`Runner::reseal_found`). Until a read serves it, no reader holds the new text.
+pub(crate) const DISPLAY_RULES: u64 = 6;
 
 /// The first display rules whose change a start leaves to the media backfill.
 const MEDIA_BACKFILL_RULES: u64 = 4;
@@ -50,7 +57,9 @@ const PART_DIGEST_RULES: u64 = 5;
 fn raised_by(applied: u64, session_ref: &str, with_rides: &BTreeSet<String>) -> bool {
     // Rules 1 and 2 change how every session is shown; rule 3 only those with such an
     // entry. A store behind rule 2 is raised everywhere anyway.
-    applied < 2 || with_rides.contains(session_ref)
+    // Rules 4 to 6 raise no session here: each raises the sessions it changes later,
+    // when it finds them.
+    applied < 2 || (applied < 3 && with_rides.contains(session_ref))
 }
 
 pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {

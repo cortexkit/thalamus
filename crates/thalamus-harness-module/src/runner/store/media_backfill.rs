@@ -413,17 +413,26 @@ impl Tx<'_> {
         for entry in &batch.entries {
             let served = match &entry.held {
                 Some(raw) => serde_json::from_str::<Value>(raw).ok(),
-                // A reply stored before replies were served cleaned is still on the digest
-                // of its uncleaned form until its reseal pass moves it, and its record
-                // describes that form.
+                // A reply stored before a change to how replies are served is still on
+                // the digest of the form served then (uncleaned, or cleaned by the earlier
+                // rule) until it is moved, and its record describes that form.
                 None => bodies.get(&entry.mid).and_then(|body| {
-                    [cleans, false].into_iter().find_map(|clean| {
-                        super::harness_content::served_message(codec.profile(), clean, body)
-                            .ok()
-                            .filter(|served| {
+                    let profile = codec.profile();
+                    let forms = [
+                        super::harness_content::served_message(profile, cleans, body),
+                        super::harness_content::served_cleaned_before(profile, body),
+                        super::harness_content::served_message(profile, false, body),
+                    ];
+                    // The earlier cleaning is a form only of a session that cleans.
+                    let known = if cleans { &forms[..] } else { &forms[..1] };
+                    known
+                        .iter()
+                        .find_map(|served| {
+                            served.as_ref().ok().filter(|served| {
                                 super::harness_content::is_digest_of(served, &entry.entry_digest)
                             })
-                    })
+                        })
+                        .cloned()
                 }),
             };
             // A message that can't be read back unchanged, or described, keeps its record.

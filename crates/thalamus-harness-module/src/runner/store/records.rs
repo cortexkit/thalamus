@@ -667,6 +667,7 @@ impl Tx<'_> {
             released,
             kept,
             changed,
+            retexted: 0,
         })
     }
 
