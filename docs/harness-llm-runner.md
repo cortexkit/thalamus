@@ -505,6 +505,12 @@ the runner holds: it writes nothing and asks no host or provider.
   reply that wouldn't fit the daemon's 4,194,304-byte frame with its 21-byte header is
   refused `too_large`.
 
+The versioned `session-plan-view-v1` sample set in
+`crates/thalamus-harness-module/test-vectors/session-plan-view-v1/` records the exact
+request params and wire reply bodies for OpenCode 2 and Claude Code, including a
+pending change, its application, and the no-plan and not-ready refusals. Its README
+describes provenance and deliberately absent fields; `SHA256SUMS` pins every file.
+
 ## Subscriptions
 
 `session.subscribe` replays the session's durable control events from `from`

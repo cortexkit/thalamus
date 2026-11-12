@@ -325,7 +325,13 @@ async fn providers_recorded_for_another_plan_refuse_the_read_until_the_next_chan
         .unwrap();
     let session = f.runner.session(&key()).unwrap().unwrap();
     assert_eq!(session.registrations_generation, None);
-    let refused = plan_view(&f).await.unwrap_err();
+    let refused = crate::runner::tests_opencode2_real::plan_view_record::call(
+        &f.runner,
+        &owner(),
+        "06-awaiting-plan-applied",
+    )
+    .await
+    .unwrap_err();
     assert_eq!(refused.code, errors::TRANSIENT, "{refused:?}");
     assert!(refused.message.contains("earlier plan"), "{refused:?}");
     // The cause an app maps to "not ready for this agent yet", without reading prose.

@@ -1869,7 +1869,7 @@ fn write_set(cases: Vec<Case>) {
 /// What in `text` a published sample must never hold, if anything: a home or temporary
 /// folder of the machine that recorded it, as a path or as Claude Code names a project's
 /// folder after its path (each `/` made `-`), or an email address.
-fn private(text: &str) -> Option<String> {
+pub(in crate::runner) fn private(text: &str) -> Option<String> {
     for folder in ["/Users/", "/home/", "/var/folders"] {
         let named = folder.replace('/', "-");
         for found in [folder, named.as_str()] {

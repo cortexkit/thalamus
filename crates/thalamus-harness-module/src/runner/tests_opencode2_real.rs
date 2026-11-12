@@ -10,6 +10,7 @@ use std::sync::Arc;
 use subc_protocol::BindIdentity;
 
 mod agent_streams;
+pub(super) mod plan_view_record;
 
 struct Kill(std::process::Child);
 impl Drop for Kill {
@@ -13738,14 +13739,7 @@ async fn real_opencode2_plan_view_is_what_the_model_was_sent() {
     );
     let binding = rig.binding("ses_planview");
     let claude = json!({"provider": "claude", "model": "claude-opus-5-5"});
-    let refused = rig
-        .runner
-        .dispatch(
-            &binding,
-            json!({"method": "session.plan_view", "params": {}})
-                .to_string()
-                .as_bytes(),
-        )
+    let refused = plan_view_record::call_raw(&rig.runner, &binding, "05-no-plan")
         .await
         .expect_err("a session without a plan has a plan view");
     assert_eq!(refused.code, "no_plan", "{refused:?}");
@@ -13763,14 +13757,7 @@ async fn real_opencode2_plan_view_is_what_the_model_was_sent() {
         .await;
     let ended_at = now_ms();
     assert_eq!(status["state"], "completed", "{status}");
-    let raw = rig
-        .runner
-        .dispatch(
-            &binding,
-            json!({"method": "session.plan_view", "params": {}})
-                .to_string()
-                .as_bytes(),
-        )
+    let raw = plan_view_record::call_raw(&rig.runner, &binding, "01-opencode2-in-force")
         .await
         .unwrap();
     eprintln!("PLAN_VIEW_OPENCODE2 {raw}");
@@ -13830,14 +13817,7 @@ async fn real_opencode2_plan_view_is_what_the_model_was_sent() {
         )
         .await;
     assert_eq!(status["state"], "completed", "{status}");
-    let raw = rig
-        .runner
-        .dispatch(
-            &binding,
-            json!({"method": "session.plan_view", "params": {}})
-                .to_string()
-                .as_bytes(),
-        )
+    let raw = plan_view_record::call_raw(&rig.runner, &binding, "02-opencode2-pending")
         .await
         .unwrap();
     eprintln!("PLAN_VIEW_OPENCODE2_PENDING {raw}");
@@ -13889,7 +13869,9 @@ async fn real_opencode2_plan_view_is_what_the_model_was_sent() {
         )
         .await;
     assert_eq!(status["state"], "completed", "{status}");
-    let view = rig.call(&binding, "session.plan_view", json!({})).await;
+    let view = plan_view_record::call(&rig.runner, &binding, "03-opencode2-applied")
+        .await
+        .unwrap();
     let third = claude_requests(&rig)
         .into_iter()
         .rfind(|request| request.to_string().contains("Third turn."))
@@ -13947,4 +13929,5 @@ async fn real_opencode2_plan_view_is_what_the_model_was_sent() {
     );
     assert_eq!(names, claude_tools_in_order(&fourth), "{view}");
     rig.running.shutdown().await;
+    plan_view_record::finish();
 }
