@@ -85,6 +85,7 @@ mod retention;
 pub(crate) mod retention_fence;
 // Entry storage is installed but does not replace the legacy session record yet.
 pub(crate) mod call_identity;
+pub(crate) mod dead_lines;
 pub(crate) mod display_rules;
 #[allow(dead_code)]
 pub(crate) mod entries;
@@ -93,6 +94,7 @@ pub(crate) mod handed_back_calls;
 // Fork answers' records, in a namespace of their own (`runner::fork`).
 pub(crate) mod forks;
 pub(crate) mod harness_content;
+pub(crate) mod lifetime_numbers;
 pub(crate) mod media;
 pub(crate) mod media_backfill;
 pub(crate) mod model_digest;
@@ -344,6 +346,9 @@ pub(crate) struct Store {
     /// How many times the event log was read, so tests can prove an idle subscription
     /// costs nothing.
     event_reads: Arc<AtomicU64>,
+    /// Sessions whose current history line changed, for the task that deletes the lines
+    /// they left ([`dead_lines`]).
+    pub(crate) lines_changed: Arc<dead_lines::Changed>,
     #[cfg(test)]
     write_transactions: Arc<AtomicU64>,
     /// Write transactions by the source line that opened each, for tests that find
@@ -371,6 +376,9 @@ pub(crate) struct Tx<'a> {
     /// signals the session's watchers after the commit even when no event was appended,
     /// so a waiting window watch can publish the tool gate's denial without delay.
     lifetime_changed: std::cell::Cell<bool>,
+    /// Set when this transaction moved the session to another history line. The writer
+    /// raises the session in [`Store::lines_changed`] after the commit.
+    line_changed: std::cell::Cell<bool>,
     /// The payer store, on a write the store opened while it is open: a session record
     /// written declares its session there, and a stored step is matched to its payer row.
     payer: Option<&'a crate::payer::Payer>,
@@ -417,6 +425,7 @@ impl<'a> Tx<'a> {
             finished_runs: Default::default(),
             high_water: None,
             lifetime_changed: Default::default(),
+            line_changed: Default::default(),
             content: None,
             fresh: Default::default(),
             payer: None,
@@ -545,6 +554,11 @@ impl Tx<'_> {
             .any(|field| next[*field] != old[*field])
         {
             self.lifetime_changed.set(true);
+        }
+        // The line the session leaves is dead once this write commits, and the dead-line
+        // task deletes it ([`dead_lines`]).
+        if old["lineage"].is_string() && old["lineage"] != next["lineage"] {
+            self.line_changed.set(true);
         }
         if next["lineage"].is_string() {
             let previous = old["history_version"].as_u64().unwrap_or(0);
@@ -1072,6 +1086,7 @@ impl Store {
                     finished_runs: Default::default(),
                     high_water: None,
                     lifetime_changed: Default::default(),
+                    line_changed: Default::default(),
                     content: Some(&content),
                     fresh: Default::default(),
                     payer: None,
@@ -1130,6 +1145,7 @@ impl Store {
                 crate::claude_code::billing::STEP_KEY_AND_OWNER_SESSION,
             )),
             event_reads: Arc::default(),
+            lines_changed: Arc::default(),
             #[cfg(test)]
             write_transactions: Arc::default(),
             #[cfg(test)]
@@ -1249,6 +1265,7 @@ impl Store {
             .clone();
         let payer = self.payer.read().unwrap_or_else(|p| p.into_inner()).clone();
         let changed = std::cell::RefCell::new(None);
+        let line_changed = std::cell::Cell::new(false);
         let timing = WriterTiming::new(session_ref);
         let result = self
             .db
@@ -1267,11 +1284,13 @@ impl Store {
                     finished_runs: Default::default(),
                     high_water: self.high_water.as_deref(),
                     lifetime_changed: Default::default(),
+                    line_changed: Default::default(),
                     content: Some(&self.content),
                     fresh: Default::default(),
                     payer: payer.as_deref(),
                 };
                 let value = served_change(&changed, f(&mut handle))?;
+                line_changed.set(handle.line_changed.get());
                 let lifetime = handle.lifetime_changed.get();
                 let finished = handle.finished_runs.take();
                 let hints = handle.step_hints.as_ref().map(|hints| hints.pending.take());
@@ -1285,6 +1304,9 @@ impl Store {
             .map_err(|error| typed_store_error(changed.into_inner(), error));
         drop(timing);
         let (value, appended, finished, hints, turns) = result?;
+        if line_changed.get() {
+            self.lines_changed.raise(session_ref);
+        }
         // The transaction has committed. Queueing never waits on the bus.
         if let (Some(publisher), Some(hints)) = (publisher, hints) {
             let (hints, missing): (Vec<_>, Vec<_>) = hints
@@ -1337,6 +1359,7 @@ impl Store {
         // No fence check is added here, which is why the workspace requires 0.4.1: in
         // 0.4.0 `remove` appended first and did not fence the erase.
         let mut out = None;
+        let line_changed = std::cell::Cell::new(false);
         let payer = self.payer.read().unwrap_or_else(|p| p.into_inner()).clone();
         let timing = WriterTiming::new(session_ref);
         let result = self
@@ -1352,11 +1375,13 @@ impl Store {
                     finished_runs: Default::default(),
                     high_water: self.high_water.as_deref(),
                     lifetime_changed: Default::default(),
+                    line_changed: Default::default(),
                     content: Some(&self.content),
                     fresh: Default::default(),
                     payer: payer.as_deref(),
                 };
                 let value = f(&mut handle)?;
+                line_changed.set(handle.line_changed.get());
                 let lifetime = handle.lifetime_changed.get();
                 let finished = handle.finished_runs.take();
                 out = Some((value, handle.flush()? || lifetime, finished));
@@ -1365,6 +1390,9 @@ impl Store {
             .map_err(|error| crate::removals::describe(&error));
         drop(timing);
         result?;
+        if line_changed.get() {
+            self.lines_changed.raise(session_ref);
+        }
         let (value, appended, finished) = out.expect("a removal that committed ran its erase");
         self.finish_routing(session_ref, finished);
         if let Some(payer) = &payer {
@@ -1600,6 +1628,7 @@ impl Store {
             finished_runs: Default::default(),
             high_water: None,
             lifetime_changed: Default::default(),
+            line_changed: Default::default(),
             content: Some(&self.content),
             fresh: Default::default(),
             payer: None,

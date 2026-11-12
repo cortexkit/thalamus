@@ -28,6 +28,8 @@ pub enum Command {
     StageCompatibility(Vec<OsString>),
     /// `restore-agents` and the arguments after it, which its own parser reads.
     RestoreAgents(Vec<OsString>),
+    /// `reclaim-lines` and the arguments after it, which its own parser reads.
+    ReclaimLines(Vec<OsString>),
 }
 
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error> {
@@ -84,6 +86,13 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error>
     {
         args.next();
         return Ok(Command::RestoreAgents(args.collect()));
+    }
+    if args
+        .peek()
+        .is_some_and(|arg| arg == crate::reclaim_lines::SUBCOMMAND)
+    {
+        args.next();
+        return Ok(Command::ReclaimLines(args.collect()));
     }
     let mut command = None;
     while let Some(arg) = args.next() {
@@ -402,6 +411,11 @@ mod tests {
             parse(["restore-agents", "--dry-run"].map(OsString::from)).unwrap(),
             Command::RestoreAgents(vec!["--dry-run".into()])
         );
+        assert_eq!(
+            parse(["reclaim-lines", "--data", "/d", "--bad"].map(OsString::from)).unwrap(),
+            Command::ReclaimLines(vec!["--data".into(), "/d".into(), "--bad".into()])
+        );
+        assert!(parse(["--version", "reclaim-lines"].map(OsString::from)).is_err());
         // There is one module mode: `--pi-heads`, which once started the module as
         // thalamus-pi, is refused as an unknown flag.
         assert!(parse(["--pi-heads", "--subc", "x"].map(OsString::from)).is_err());

@@ -6,6 +6,13 @@ use crate::runner::SessionRecord;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+/// The lifetime index rows [`Tx::forget_numbers_off_line`] forgets, as a condition on
+/// `harness_runner_message_index`: `?1` the session, `?2` its line, `?3` the first
+/// number of that line's retained window.
+pub(crate) const NUMBERS_OFF_LINE: &str = "session_ref=?1 AND ordinal>=?3
+             AND NOT EXISTS(SELECT 1 FROM harness_runner_entry e WHERE e.session_ref=?1
+                 AND e.lineage=?2 AND e.mid=harness_runner_message_index.mid)";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RenderedTag {
     pub part_id: String,
@@ -180,9 +187,7 @@ impl Tx<'_> {
     pub(crate) fn forget_numbers_off_line(&self, lineage: &str) -> rusqlite::Result<()> {
         let first = self.window_first(lineage)?;
         self.tx.execute(
-            "DELETE FROM harness_runner_message_index WHERE session_ref=?1 AND ordinal>=?3
-             AND NOT EXISTS(SELECT 1 FROM harness_runner_entry e WHERE e.session_ref=?1
-                 AND e.lineage=?2 AND e.mid=harness_runner_message_index.mid)",
+            &format!("DELETE FROM harness_runner_message_index WHERE {NUMBERS_OFF_LINE}"),
             params![self.session_ref, lineage, first],
         )?;
         Ok(())
