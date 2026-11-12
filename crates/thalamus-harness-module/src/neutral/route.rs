@@ -103,7 +103,9 @@ impl Routes {
                     subc_client_rs::ConsumerOptions::default(),
                 )
                 .await
-                .map_err(|error| CallError::Failed(format!("daemon connect failed: {error}")))?;
+                .map_err(|error| {
+                    CallError::DaemonUnavailable(format!("daemon connect failed: {error}"))
+                })?;
                 Ok((
                     Arc::new(consumer),
                     ConsumerIdentity {
@@ -182,7 +184,7 @@ impl Route for ProviderRoute {
         let target = RouteTarget::ToolProvider {
             module_id: self.provider.clone(),
         };
-        let reply = match consumer
+        let route = consumer
             .open_route_scoped(
                 target,
                 self.binding.clone(),
@@ -190,16 +192,13 @@ impl Route for ProviderRoute {
                 options.clone(),
             )
             .await
-        {
-            Ok(route) => consumer.request(&route, body, options).await,
-            Err(error) => Err(error),
-        };
-        reply.map_err(|error| match error {
-            subc_client_rs::CallError::Module(body) => {
-                CallError::Refused(Refusal::new(&body.code, body.message, body.detail))
-            }
-            other => CallError::Failed(other.to_string()),
-        })
+            .map_err(open_error)?;
+        // Once the route is open the provider may have acted on the request. Even a
+        // lost reply or a daemon error here keeps the ordinary no-answer behaviour.
+        consumer
+            .request(&route, body, options)
+            .await
+            .map_err(call_error)
     }
 
     /// Reads the daemon's catalog (`catalog.list`) through the same connection file the
@@ -211,5 +210,66 @@ impl Route for ProviderRoute {
             .await
             .map(|modules| modules.contains(&self.provider))
             .map_err(|outcome| format!("the daemon's catalog is unreadable: {outcome:?}"))
+    }
+}
+
+fn open_error(error: subc_client_rs::CallError) -> CallError {
+    if let Some(body) = error.route_open_refusal() {
+        return CallError::Unopened {
+            code: body.code.clone(),
+            detail: body.detail.clone().unwrap_or_default(),
+        };
+    }
+    match error {
+        subc_client_rs::CallError::Module(body) => CallError::Unopened {
+            code: body.code,
+            detail: body.detail.unwrap_or_default(),
+        },
+        other => CallError::DaemonUnavailable(other.to_string()),
+    }
+}
+
+fn call_error(error: subc_client_rs::CallError) -> CallError {
+    match error {
+        subc_client_rs::CallError::Module(body) => {
+            CallError::Refused(Refusal::new(&body.code, body.message, body.detail))
+        }
+        other => CallError::Failed(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_an_unopened_route_preserves_a_daemon_refusal_as_absence() {
+        let error = || {
+            subc_client_rs::CallError::Module(subc_protocol::ErrorBody {
+                code: "target_unavailable".into(),
+                message: "not serving".into(),
+                detail: Some(json!({"expected_back": false})),
+            })
+        };
+        assert_eq!(
+            open_error(error()),
+            CallError::Unopened {
+                code: "target_unavailable".into(),
+                detail: json!({"expected_back": false}),
+            }
+        );
+        assert!(matches!(call_error(error()), CallError::Refused(_)));
+        let disconnected = || {
+            subc_client_rs::CallError::OutcomeUnknown(Box::new(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "disconnected",
+            )))
+        };
+        assert!(matches!(
+            open_error(disconnected()),
+            CallError::DaemonUnavailable(_)
+        ));
+        assert!(matches!(call_error(disconnected()), CallError::Failed(_)));
     }
 }

@@ -347,6 +347,9 @@ impl Endpoint {
                 Ok(Ok(Some(step.plan)))
             }
             Ok(None) => Ok(Ok(None)),
+            Err(refusal) if refusal.code == crate::runner::steps::RECOVERING => {
+                Err(crate::runner::steps::RECOVERING)
+            }
             Err(refusal) => {
                 tracing::warn!(target: "opencode2", %session, code = %refusal.code,
                     message = %refusal.message, "a model step was refused");
@@ -512,6 +515,12 @@ impl Endpoint {
             }
             Ok(answer)
         });
+        if model_step && result == Err(crate::runner::steps::RECOVERING) {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "recovering"}),
+            );
+        }
         if let Err(reason) = &result {
             tracing::warn!(target: "opencode2", %session, %path, %reason, "OpenCode 2 plugin request refused");
         }
@@ -1136,6 +1145,8 @@ mod tests {
     use super::*;
     use super::{bring_in_failure, runs_first_request, BUSY_PASS};
     use crate::runner::stand_in::{fixture, owner, Fixture};
+
+    include!("compaction_away_tests.rs");
 
     fn endpoint_for(f: &Fixture) -> Arc<Endpoint> {
         let reference = owner().session_ref().unwrap();

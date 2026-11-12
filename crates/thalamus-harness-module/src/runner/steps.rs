@@ -7,6 +7,10 @@ use super::*;
 /// provider and no view from that provider is in place.
 pub(crate) const COMPACTION_UNAVAILABLE: &str = "compaction_unavailable";
 
+/// An internal step result, translated by surviving hosts to HTTP 503 rather than a
+/// durable refusal. It is never sent as a runner contract refusal code.
+pub(crate) const RECOVERING: &str = "recovering";
+
 /// The run error a session's turn ends with instead of reaching the model, if its plan
 /// names a compaction provider and the provider manages no view of it: its Setup was
 /// refused or unanswered and no view is applied (compaction contract W1.3a), or the

@@ -93,6 +93,18 @@ async fn setup_goes_out_as_the_contracts_op_and_reports_each_outcome() {
         setup(&route, &setup_request).await,
         SetupOutcome::Unavailable("no route".into())
     );
+    for (code, expected) in [
+        ("module_warming", SetupOutcome::Away),
+        ("unknown_module", SetupOutcome::Gone),
+    ] {
+        let route = Canned::new(Err(CallError::Unopened {
+            code: code.into(),
+            detail: Value::Null,
+        }));
+        assert_eq!(setup(&route, &setup_request).await, expected);
+    }
+    let route = Canned::new(Err(CallError::DaemonUnavailable("daemon down".into())));
+    assert_eq!(setup(&route, &setup_request).await, SetupOutcome::Away);
 }
 
 #[tokio::test]
@@ -145,4 +157,70 @@ async fn a_ride_waits_its_own_deadline_and_anything_but_a_view_keeps_the_current
             (None, setup_required)
         );
     }
+}
+
+#[tokio::test]
+async fn ride_absence_only_means_the_route_was_not_opened() {
+    use crate::absent::Absence;
+    for (error, expected) in [
+        (
+            CallError::Unopened {
+                code: "module_warming".into(),
+                detail: Value::Null,
+            },
+            Some(Absence::Away),
+        ),
+        (
+            CallError::Unopened {
+                code: "unknown_module".into(),
+                detail: Value::Null,
+            },
+            Some(Absence::Gone),
+        ),
+        (
+            CallError::Unopened {
+                code: "target_unavailable".into(),
+                detail: json!({"expected_back": false}),
+            },
+            Some(Absence::Gone),
+        ),
+        (
+            CallError::DaemonUnavailable("daemon down".into()),
+            Some(Absence::Away),
+        ),
+        (CallError::Failed("timeout after dispatch".into()), None),
+        (
+            CallError::Refused(Refusal::new(
+                "module_warming",
+                "provider's own refusal",
+                None,
+            )),
+            None,
+        ),
+    ] {
+        let outcome = ride(&Canned::new(Err(error)), &ride_request()).await;
+        assert_eq!(outcome.absence, expected);
+        assert!(outcome.view.is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_notice_refusal_clears_the_absence_clock_but_an_unopened_away_route_does_not() {
+    let (answer, clear) = super::notice_observed(
+        &Canned::new(refused(codes::INVALID_PARAMS)),
+        &notice_request(),
+    )
+    .await;
+    assert!(answer.is_none());
+    assert!(clear);
+    let (answer, clear) = super::notice_observed(
+        &Canned::new(Err(CallError::Unopened {
+            code: "module_warming".into(),
+            detail: Value::Null,
+        })),
+        &notice_request(),
+    )
+    .await;
+    assert!(answer.is_none());
+    assert!(!clear);
 }

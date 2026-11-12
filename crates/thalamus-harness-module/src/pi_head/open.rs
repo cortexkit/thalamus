@@ -744,6 +744,9 @@ impl Endpoint {
                 }
                 Ok(Ok(json!({})))
             }
+            Err(refusal) if refusal.code == crate::runner::steps::RECOVERING => {
+                Err(crate::pi_head::RECOVERING)
+            }
             Err(refusal) => {
                 tracing::warn!(target: "pi_head", session = %reference, code = %refusal.code,
                     message = %refusal.message, "a model step was refused");
