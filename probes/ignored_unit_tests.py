@@ -746,6 +746,9 @@ LOCAL_BENCHMARKS = {
     # when it is made and one delete once routing has it, each in its own transaction on
     # a file-backed store, over 5,000 observations, in release mode with --nocapture.
     "thalamus-harness-module routing::tests::outbox_write_cost_per_observation",
+    # Writer occupancy for one billing publication over 900 synthetic 14 KB session
+    # records; run alone on Linux with --ignored --nocapture, with no timing assertion.
+    "thalamus-harness-module runner::billing::tests::writer_hold_for_900_sessions",
 }
 
 # Explicit capacity proofs, run on Linux with --ignored --nocapture. 175,000 synthetic
