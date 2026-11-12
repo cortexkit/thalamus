@@ -3252,6 +3252,90 @@ async fn real_claude_code_gateway_writes_a_payer_row_per_forwarded_request() {
     );
 }
 
+/// A gateway that omits `request-id` leaves the payer's request-id column empty and
+/// names the stored reply by its message id instead. The header wins when present.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_gateway_without_a_request_id_names_its_message_id() {
+    let rig = Rig::start("real-claude-code-payer-request-id").await;
+    let payer = crate::payer::Payer::open(&rig.root, None).unwrap();
+    rig.runner.enable_payer(payer.clone()).unwrap();
+    let routed = rig.route_through_gateway().await;
+    for (session, request_id) in [
+        ("cc-payer-with-header", Some("req_012")),
+        ("cc-payer-without-header", None),
+    ] {
+        let mut reply = named_reply("msg_01bare", "Stand-in answer.");
+        if let Some(id) = request_id {
+            reply.headers.push(("request-id", id.into()));
+        }
+        routed.answer([reply]);
+        let binding = rig.binding(session);
+        let status = rig
+            .turn(
+                &binding,
+                json!({"prompt": "say something", "send_id": "payer-request-id-1",
+                    "model": model(), "plan": plan()}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{status}");
+        let stored: Vec<Value> = session_rows(&rig, &binding)
+            .into_iter()
+            .filter(|entry| entry["type"] == "assistant")
+            .collect();
+        assert_eq!(stored.len(), 1, "{stored:?}");
+        let entry = &stored[0];
+        assert_eq!(entry["message"]["id"], "msg_01bare");
+        assert_eq!(
+            entry.get("requestId").cloned(),
+            request_id.map(Value::from),
+            "Claude Code stores only the upstream header as requestId: {entry}"
+        );
+        println!("CLAUDE_CODE_ASSISTANT_ENTRY {session} {entry}");
+
+        let record = rig
+            .runner
+            .session(&binding.session_ref().unwrap())
+            .unwrap()
+            .unwrap();
+        let native = &record.host.as_ref().unwrap().native_id.0;
+        type Stored = (String, Option<String>, Option<String>, Option<String>);
+        let rows =
+            || -> Vec<Stored> {
+                payer
+                    .store()
+                    .with_read(|c| {
+                        c.prepare(
+                        "SELECT request_kind, step_ref, provider_request_id, provider_response_id
+                         FROM payer_record WHERE session=?1 ORDER BY seq",
+                    )?
+                    .query_map([native], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect()
+                    })
+                    .unwrap()
+            };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        while rows().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the payer row never came for {session}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            rows(),
+            [(
+                "main".into(),
+                Some(request_id.unwrap_or("msg_01bare").into()),
+                request_id.map(str::to_owned),
+                Some("msg_01bare".into()),
+            )],
+            "one payer row under the header, or the message id when no header: {session}"
+        );
+    }
+    assert_eq!(routed.upstream.received.lock().unwrap().len(), 2);
+}
+
 /// An answer that thinks with a signature, then says something, streamed as Anthropic
 /// does: `marker` is in the thinking's text (`Thought <marker>`), its signature
 /// (`SIG_<marker>`) and the text (`Said <marker>`), and names the message.
