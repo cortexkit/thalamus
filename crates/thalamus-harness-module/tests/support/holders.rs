@@ -376,8 +376,13 @@ impl Rig {
 impl Drop for Rig {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            // What the case's own processes wrote, for a failure that happened in them.
+            // What the case's own processes wrote, for a failure that happened in them. Only
+            // a plain file is read: a log a case points at a device (`/dev/full` reads as
+            // endless zeros) is named, not read.
             let tail = |path: PathBuf| {
+                if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+                    return format!("--- {}: not a plain file", path.display());
+                }
                 let text = std::fs::read_to_string(&path).unwrap_or_default();
                 let start = text.len().saturating_sub(4096);
                 let start = (start..=text.len())
@@ -1071,6 +1076,65 @@ fn a_paused_keeper_leaves_its_host_running_and_unreplaced() {
     wait_until(Duration::from_secs(10), "the next host", || {
         rig.hosts().len() == 1
     });
+}
+
+/// A holder whose log can't be written (a full disk; here its log is `/dev/full`) still
+/// does its work: a log line it can't write is dropped, never a panic that ends the task
+/// that logged. When its keeper dies the holder still stops the host, records
+/// `keeper_lost`, and exits once the next instance has heard it; the keeper's own logging
+/// to the same file can't panic either.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_holder_with_a_full_log_still_stops_its_host_when_its_keeper_dies() {
+    let rig = Rig::new("holder-full-log");
+    record::private_dir(&rig.dir()).unwrap();
+    std::os::unix::fs::symlink("/dev/full", record::holder_log_path(&rig.dir(), HOST_ID)).unwrap();
+    rig.launch(&rig.spec(600)).unwrap();
+    let record = wait_for_host(&rig);
+    let host = record.host.clone().unwrap().identity;
+    let keeper = record.keeper.clone().unwrap().identity;
+    wait_until(Duration::from_secs(10), "the host to run", || {
+        std::fs::read_link(format!("/proc/{}/exe", host.pid)).is_ok_and(|exe| exe == rig.host)
+    });
+    assert!(signal_process(&keeper, KILL).unwrap());
+    wait_until(
+        thalamus_host_supervisor::NOTICE_MARGIN
+            + thalamus_host_supervisor::KEEPER_GRACE
+            + thalamus_host_supervisor::REAP_MARGIN
+            + Duration::from_secs(1),
+        "the host proven gone after its keeper's death",
+        || thalamus_harness::process_identity::proven_gone(&host),
+    );
+    // The end waits for the next instance, which hears it; the holder then exits.
+    wait_until(Duration::from_secs(10), "the recorded end", || {
+        rig.record()
+            .is_some_and(|record| record.exit_reason == Some(ExitReason::KeeperLost))
+    });
+    let credentials = rig.credentials();
+    runtime().block_on(async {
+        let attached = client::hello(&credentials, "instance-a", 1).await.unwrap();
+        assert_eq!(
+            attached.exit.map(|exit| exit.reason),
+            Some(ExitReason::KeeperLost)
+        );
+    });
+    wait_until(stop_bound(), "the holder's exit", || {
+        record::absence(&rig.record().unwrap()) == Absence::Gone
+    });
+}
+
+/// A holder whose watcher panics leaves at once: nothing else would notice its host's end
+/// or its keeper's loss. Its keeper then sees it gone and stops the host.
+#[test]
+fn a_holder_whose_watcher_panics_exits_and_its_keeper_stops_the_host() {
+    let mut rig = Rig::new("holder-watcher-panic");
+    let spec = rig.spec(600);
+    rig.standin_spec(json!({"watcher_panics": true}), &spec);
+    let host = wait_for_host(&rig).host.unwrap().identity;
+    wait_until(stop_bound(), "holder, keeper and host gone", || {
+        record::absence(&rig.record().unwrap()) == Absence::Gone
+    });
+    assert!(thalamus_harness::process_identity::proven_gone(&host));
 }
 
 /// The time in nanoseconds since the epoch, as `date +%s%N` prints it.

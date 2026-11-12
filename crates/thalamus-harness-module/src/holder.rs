@@ -40,6 +40,16 @@
 //! instance can adopt. A missing keeper identity means no keeper or host ran; a missing host
 //! identity means no host ran.
 
+/// Write one line to the holder's stderr, which is its log file. A write that fails, on a
+/// full disk say, is ignored: `eprintln!` panics when its write fails, and a panic would end
+/// whatever task logged, the holder's watcher included, leaving a host nothing watches.
+macro_rules! log_line {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 pub(crate) mod attached;
 pub(crate) mod classify;
 pub mod client;
@@ -179,7 +189,7 @@ pub fn holder_entry() -> Option<i32> {
         return None;
     }
     if args.next().as_deref() != Some(std::ffi::OsStr::new(&crate::supervisor_build_identity())) {
-        eprintln!("holder_version_skew");
+        log_line!("holder_version_skew");
         return Some(thalamus_host_supervisor::VERSION_SKEW_EXIT_CODE);
     }
     Some(process::run())

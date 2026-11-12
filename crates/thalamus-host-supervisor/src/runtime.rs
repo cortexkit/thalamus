@@ -365,7 +365,7 @@ pub(super) fn entry(args: Vec<OsString>) -> i32 {
     }) {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("host_supervisor_failed: {error}");
+            log_line!("host_supervisor_failed: {error}");
             1
         }
     }

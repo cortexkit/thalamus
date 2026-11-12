@@ -85,7 +85,7 @@ impl CallFailure {
     }
 
     pub(crate) fn announce(self) {
-        eprintln!("host_supervisor_call_failed: {self}");
+        log_line!("host_supervisor_call_failed: {self}");
     }
 }
 

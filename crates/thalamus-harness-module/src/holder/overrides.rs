@@ -28,6 +28,8 @@
 //! - `serves_holder_protocols`, `serves_keeper_protocols` and `serves_plugin_protocols`:
 //!   the protocols the module serves, in place of this build's, so a test can run a module
 //!   that can't serve what its holders speak (read by the module).
+//! - `watcher_panics`: the holder's watcher panics on its first pass, as an unexpected
+//!   fault would (read by the holder).
 //!
 //! Only builds with debug assertions or the `test-support` feature read it; a release build
 //! has none of this code, so production never honours the variable.
@@ -70,6 +72,8 @@ pub struct Override {
     pub serves_keeper_protocols: Option<Vec<String>>,
     #[serde(default)]
     pub serves_plugin_protocols: Option<Vec<String>>,
+    #[serde(default)]
+    pub watcher_panics: bool,
 }
 
 /// The override this process runs under, read once.
@@ -102,6 +106,7 @@ pub fn get() -> &'static Override {
         serves_holder_protocols: None,
         serves_keeper_protocols: None,
         serves_plugin_protocols: None,
+        watcher_panics: false,
     };
     &NONE
 }

@@ -46,12 +46,12 @@ impl Report {
     /// report must never hold up the stop it describes.
     pub(crate) fn record(&mut self, path: &Path, phase: &'static str) {
         let children = direct_children(self.host).unwrap_or_else(|error| {
-            eprintln!("host_supervisor_stop_report_scan_failed: {error}");
+            log_line!("host_supervisor_stop_report_scan_failed: {error}");
             Vec::new()
         });
         self.phases.push((phase, children));
         if let Err(error) = write_atomically(path, self.render().as_bytes()) {
-            eprintln!("host_supervisor_stop_report_write_failed: {error}");
+            log_line!("host_supervisor_stop_report_write_failed: {error}");
         }
     }
 

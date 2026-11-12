@@ -37,6 +37,10 @@ pub const WATCH_POLL: Duration = Duration::from_millis(50);
 /// containment on every terminal stop, so this only matters when it doesn't.
 pub const ORPHAN_BOUND: Duration = Duration::from_secs(15 * 60);
 
+/// The holder's exit status when its watcher ended by a panic: 70, the usual status for
+/// an internal software error (`EX_SOFTWARE` in `sysexits.h`).
+const WATCHER_LOST_EXIT: i32 = 70;
+
 /// [`ORPHAN_BOUND`], or the test override's.
 fn orphan_bound() -> Duration {
     overrides::get()
@@ -157,7 +161,7 @@ pub fn run() -> i32 {
     match run_inner() {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("holder_failed: {error}");
+            log_line!("holder_failed: {error}");
             1
         }
     }
@@ -194,7 +198,7 @@ fn run_inner() -> io::Result<i32> {
     );
     drop(lines);
     if !released {
-        eprintln!("holder_not_released: the module's release never came");
+        log_line!("holder_not_released: the module's release never came");
         return Ok(0);
     }
     let path = record::record_path(&spec.dir, &spec.host_id);
@@ -316,7 +320,7 @@ impl HostPin {
         match PinnedProcess::open(host) {
             Ok(pinned) => Self::Pinned(pinned),
             Err(error @ PinError::Unavailable(_)) => {
-                eprintln!(
+                log_line!(
                     "holder_host_unpinned: {error}; after a keeper loss the host is signalled by its pid, re-checked"
                 );
                 Self::NoHandle(error.to_string())
@@ -608,17 +612,17 @@ fn signal_pinned<P, E: std::fmt::Display>(
     match pin {
         Pin::Pinned(pin) => {
             if let Err(error) = send(pin, signal) {
-                eprintln!("holder_keeper_lost_signal_failed: {error}");
+                log_line!("holder_keeper_lost_signal_failed: {error}");
             }
             true
         }
         Pin::NoHandle(why) => {
-            eprintln!("holder_keeper_lost_by_pid: {why}");
+            log_line!("holder_keeper_lost_by_pid: {why}");
             by_pid(signal);
             true
         }
         Pin::Refused(why) => {
-            eprintln!("holder_keeper_lost_no_pin: the host has no verified descriptor: {why}");
+            log_line!("holder_keeper_lost_no_pin: the host has no verified descriptor: {why}");
             false
         }
     }
@@ -836,7 +840,7 @@ impl Holder {
             .get(&id)
             .is_some_and(|pending| pending.generation == generation && generation == current);
         if !current_request {
-            eprintln!("holder_plugin_response_dropped: id={id} generation={generation}");
+            log_line!("holder_plugin_response_dropped: id={id} generation={generation}");
             return false;
         }
         let Some(pending) = state.plugin_pending.remove(&id) else {
@@ -878,7 +882,7 @@ impl Holder {
             return;
         }
         if let Err(error) = record::write_private_atomically(&spec.path, &bytes) {
-            eprintln!("holder_inventory_write_failed: {error}");
+            log_line!("holder_inventory_write_failed: {error}");
         }
         drop(state);
     }
@@ -889,7 +893,7 @@ impl Holder {
             match std::fs::remove_file(&spec.path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => eprintln!("holder_inventory_remove_failed: {error}"),
+                Err(error) => log_line!("holder_inventory_remove_failed: {error}"),
             }
         }
     }
@@ -1047,7 +1051,7 @@ impl Holder {
     /// handle that didn't verify it sends nothing, and the host is left to the holder's
     /// exit and the daemon's containment (the process group it ends with its terminal kill).
     async fn keeper_lost(&self) {
-        eprintln!("holder_keeper_lost: the keeper exited before its host");
+        log_line!("holder_keeper_lost: the keeper exited before its host");
         self.state().stopping = Some(ExitReason::KeeperLost);
         if let Some(host) = self.writer.snapshot().host.map(|host| host.identity) {
             if self.signal_lost_host(&host, TERM) {
@@ -1059,7 +1063,7 @@ impl Holder {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             } else {
-                eprintln!(
+                log_line!(
                     "holder_keeper_lost_unsignalled: host {} is {}",
                     host.pid,
                     if proven_gone(&host) {
@@ -1109,7 +1113,7 @@ impl Holder {
             record.exit_reason = Some(reason);
             record.exit_status = status;
         }) {
-            eprintln!("holder_record_write_failed: {error}");
+            log_line!("holder_record_write_failed: {error}");
         }
         let mut state = self.state();
         state.ended = true;
@@ -1217,7 +1221,7 @@ async fn serve(
             }
         });
     }
-    let watcher = tokio::spawn(watch_host(holder.clone()));
+    let mut watcher = tokio::spawn(watch_host(holder.clone()));
     let accepter = {
         let holder = holder.clone();
         tokio::spawn(async move {
@@ -1226,7 +1230,20 @@ async fn serve(
             }
         })
     };
-    holder.done.notified().await;
+    tokio::select! {
+        () = holder.done.notified() => {}
+        watched = &mut watcher => {
+            if let Err(error) = watched {
+                // Nothing else notices the host's end or the keeper's loss, or keeps the
+                // orphan bound. Leave at once, so the keeper sees its holder gone and stops
+                // the host with its ladder, rather than live on with a host nobody watches.
+                log_line!("holder_watcher_ended: {error}");
+                std::process::exit(WATCHER_LOST_EXIT);
+            }
+            // The watcher returns only once it has let the holder go.
+            holder.done.notified().await;
+        }
+    }
     // Give the delivered notice a moment to leave, then wait for the keeper to finish its
     // ladder and exit, so the holder never leaves before its keeper.
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1256,6 +1273,9 @@ async fn watch_host(holder: Arc<Holder>) {
     let mut host_done = false;
     loop {
         tokio::time::sleep(WATCH_POLL).await;
+        if overrides::get().watcher_panics {
+            panic!("the test override makes the holder's watcher panic");
+        }
         if !host_done {
             let (exit, keeper_exit) = {
                 let mut watch = holder.watch.lock().unwrap_or_else(|p| p.into_inner());
@@ -1267,7 +1287,7 @@ async fn watch_host(holder: Arc<Holder>) {
             let exit = match exit {
                 Ok(exit) => exit,
                 Err(error) => {
-                    eprintln!("holder_keeper_notice_failed: {error}");
+                    log_line!("holder_keeper_notice_failed: {error}");
                     None
                 }
             };
@@ -1297,7 +1317,7 @@ async fn watch_host(holder: Arc<Holder>) {
                 holder.done.notify_one();
                 return;
             }
-            eprintln!("holder_orphan_stop: no module instance attached within the orphan bound");
+            log_line!("holder_orphan_stop: no module instance attached within the orphan bound");
             holder.stop_host(ExitReason::OrphanStop);
         }
     }
@@ -1647,7 +1667,7 @@ fn stop(holder: &Arc<Holder>, id: Option<u64>, reason: &str, generation: u64) ->
     if let Err((code, message)) = holder.fence(generation) {
         return refused(code, message);
     }
-    eprintln!("holder_stop: reason={reason} generation={generation}");
+    log_line!("holder_stop: reason={reason} generation={generation}");
     #[cfg(all(feature = "test-support", debug_assertions))]
     super::request_recorder::lifecycle(
         "CONTROL_STOP",
