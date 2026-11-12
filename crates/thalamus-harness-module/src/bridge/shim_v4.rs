@@ -302,6 +302,12 @@ pub struct Message {
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct Step {
     pub included_through_mid: Option<String>,
+    /// The id of the model request this step confirms, when its host names one (a Pi
+    /// head's `/pi/step`). A confirmation the session's last step already holds for the
+    /// same request is a retry of it, and is not recorded again. Absent for any other
+    /// confirmation, which is always recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cut_declined: bool,
     #[serde(default)]

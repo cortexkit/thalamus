@@ -591,3 +591,63 @@ async fn real_pi_a_call_closed_without_a_result_is_served_as_an_error_and_can_be
         );
     }
 }
+
+/// A step's confirmation names its model request. A retry of the same request (its first
+/// attempt committed, and the module stopped before keeping its answer) records nothing
+/// again, while a new request over the same entries, or a confirmation that names no
+/// request, is counted as a render of its own.
+#[tokio::test]
+async fn a_step_confirmation_is_recorded_once_per_model_request() {
+    let f = fixture();
+    let (key, _) = head(&f, "confirmed-once").await;
+    pi_writes(&f, &key, &[user("u1", None, "first")]);
+    f.endpoint.take_in(&key, false).await.unwrap();
+    let renders = || f.endpoint.runner.render_seq_for_test(&key);
+    let before = renders();
+    f.endpoint
+        .take_in_for(&key, true, Some("request-1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        renders(),
+        before + 1,
+        "a request's confirmation wasn't counted"
+    );
+    f.endpoint
+        .take_in_for(&key, true, Some("request-1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        renders(),
+        before + 1,
+        "a retry of the same request was counted again"
+    );
+    f.endpoint
+        .take_in_for(&key, true, Some("request-2"))
+        .await
+        .unwrap();
+    assert_eq!(
+        renders(),
+        before + 2,
+        "a new request over the same entries wasn't counted"
+    );
+    f.endpoint.take_in_for(&key, true, None).await.unwrap();
+    f.endpoint.take_in_for(&key, true, None).await.unwrap();
+    assert_eq!(
+        renders(),
+        before + 4,
+        "a confirmation that names no request wasn't counted each time"
+    );
+    // An entry Pi wrote between a request's first attempt and its retry makes the retry's
+    // confirmation a different one, recorded.
+    pi_writes(&f, &key, &[reply("a1", "u1", "one")]);
+    f.endpoint
+        .take_in_for(&key, true, Some("request-2"))
+        .await
+        .unwrap();
+    assert_eq!(
+        renders(),
+        before + 5,
+        "a confirmation through a new entry wasn't counted"
+    );
+}

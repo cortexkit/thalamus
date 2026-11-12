@@ -106,28 +106,27 @@ async fn adopt(f: &mut Fixture, key: &str) -> (StatusCode, Value) {
         .await
 }
 
+/// The extension's turn-end call: the module takes in what Pi wrote to its journal, where
+/// `entries` already are.
 async fn intake(f: &Fixture, opened: &Value, entries: &[Value]) {
-    let lineage = f
-        .endpoint
-        .runner
-        .session(&reference("pi-one"))
-        .unwrap()
-        .unwrap()
-        .lineage;
+    let journal = std::fs::read_to_string(file(f)).unwrap();
+    for entry in entries {
+        assert!(
+            journal.contains(&entry.to_string()),
+            "{entry} isn't in Pi's journal"
+        );
+    }
     let (status, answer) = f
         .endpoint
         .exchange(
             opened["session_token"].as_str().unwrap(),
-            shim_v4::BATCH,
+            shim_v4::PI_WROTE,
             json!({"protocol_version":4, "request_id":uuid::Uuid::new_v4(),
-            "session_id":"pi-one", "lineage":lineage, "base":null, "steps":[],
-            "messages":entries.iter().map(|entry| json!({"mid":entry["id"],
-                "message":entry, "tags":[], "tag_rendered":false,
-                "digest":crate::runner::store::transcript::digest(entry)})).collect::<Vec<_>>()}),
+            "session_id":"pi-one"}),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{answer}");
-    assert_eq!(answer["accepted"], true, "{answer}");
+    assert_ne!(answer["accepted"], false, "{answer}");
 }
 
 #[tokio::test]

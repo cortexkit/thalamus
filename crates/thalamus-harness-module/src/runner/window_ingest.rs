@@ -2,10 +2,29 @@
 use super::dispatched_calls::DispatchMark;
 use super::window::unreadable;
 use super::{store, Runner};
-use crate::bridge::shim_v4::{Assigned, Batch, BatchAck};
+use crate::bridge::shim_v4::{Assigned, Batch, BatchAck, Step};
 use serde_json::{json, Value};
 
 impl Runner {
+    /// Whether every step of `steps` is a confirmation, naming its model request, that
+    /// the session's last recorded step already is: the same request id through the same
+    /// entry. A step that names no request is never one.
+    fn confirms_again(&self, session_ref: &str, steps: &[Step]) -> Result<bool, super::Error> {
+        if steps.is_empty() {
+            return Ok(false);
+        }
+        let (_, state) = self.store.read(session_ref, |tx| tx.transport())?;
+        let last = &state["last_step"];
+        Ok(steps.iter().all(|step| {
+            step.included_through_mid.is_some()
+                && step
+                    .request_id
+                    .as_deref()
+                    .is_some_and(|id| last["request_id"] == id)
+                && last["included_through_mid"] == json!(step.included_through_mid)
+        }))
+    }
+
     /// Take in `batch`, rows of the host read with the session's lock released. `read_at`
     /// is where the hand-outs of calls stood when that read began
     /// ([`super::dispatched_calls`]): a reply stored now drops only the calls handed out
@@ -128,6 +147,21 @@ impl Runner {
         }
         if session.parked {
             return Err("host_parked");
+        }
+        // A retry of a Pi model request (its first attempt committed, and the module
+        // stopped before keeping the answer) confirms what the session's last step already
+        // confirms for that same request. Recorded again, it would count the request's
+        // render a second time. Only the window intake writes the last step, always under
+        // the session's bridge lock, which is held from this read to the write below, so
+        // the step read here is the one that write would replace.
+        if rewrite.is_none()
+            && batch.messages.is_empty()
+            && batch.refusal.is_none()
+            && self
+                .confirms_again(session_ref, &batch.steps)
+                .map_err(unreadable!())?
+        {
+            return Ok(BatchAck::default());
         }
         // A cut needs only the entry index, with no kept body read from the host. A copy
         // reads the kept bodies and replaces `session` with its planned new-line record.

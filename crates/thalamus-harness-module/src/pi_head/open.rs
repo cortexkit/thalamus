@@ -592,7 +592,10 @@ impl Endpoint {
         // that can't be taken in refuses the request, which never goes out without it.
         // While an adopted Pi's handoffs are still being settled the request waits instead
         // (`503 recovering`), as every other request of that Pi does.
-        match self.take_in(reference, true).await {
+        match self
+            .take_in_for(reference, true, value["request_id"].as_str())
+            .await
+        {
             Ok(()) => {}
             Err(crate::pi_head::RECOVERING) => return Err(crate::pi_head::RECOVERING),
             Err(reason) => return Ok(json!({"refused": reason})),

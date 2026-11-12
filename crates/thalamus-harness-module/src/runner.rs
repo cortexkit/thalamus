@@ -1816,6 +1816,14 @@ impl Runner {
         self.store.write_sites()
     }
 
+    /// How many model-request renders the session's window has recorded.
+    #[cfg(test)]
+    pub(crate) fn render_seq_for_test(&self, session_ref: &str) -> u64 {
+        self.store.read(session_ref, |tx| tx.transport()).unwrap().1["render_seq"]
+            .as_u64()
+            .unwrap_or(0)
+    }
+
     /// Whether this runner serves `method` to a route bound to a session on `harness`.
     /// Pi heads are served the ops of their own profile ([`OPS_PI`]) and the compaction
     /// provider's three (the module declares `compaction-runner/v1`); every other
@@ -2424,10 +2432,10 @@ impl Runner {
         };
         if held_recovering {
             if method == ops::SESSION_SEND && provider_notice.is_none() {
-                return self.stored_during_recovery(binding, method, &params).await;
+                return Box::pin(self.stored_during_recovery(binding, method, &params)).await;
             }
             if recovery_reads::stored_read(method) {
-                return self.stored_during_recovery(binding, method, &params).await;
+                return Box::pin(self.stored_during_recovery(binding, method, &params)).await;
             }
             if method != ops::RUN_CANCEL && method != ops::SESSION_STOP_ALL {
                 return Err(recovery_reads::recovering());
@@ -2445,7 +2453,7 @@ impl Runner {
             {
                 self.wake.notify_one();
                 if method == ops::SESSION_SEND && provider_notice.is_none() {
-                    return self.stored_during_recovery(binding, method, &params).await;
+                    return Box::pin(self.stored_during_recovery(binding, method, &params)).await;
                 }
                 return Err(recovery_reads::recovering());
             }

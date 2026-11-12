@@ -148,6 +148,18 @@ impl Endpoint {
     /// newest entry and a later look would no longer find it. Until they can be settled the
     /// read is refused [`crate::pi_head::RECOVERING`], which the extension waits out.
     pub(crate) async fn take_in(&self, reference: &str, step: bool) -> Result<(), &'static str> {
+        self.take_in_for(reference, step, None).await
+    }
+
+    /// [`Self::take_in`] for the model request whose request id is `request`, which its
+    /// step confirmation names: a retry of that same request then records nothing again
+    /// ([`crate::runner::Runner::batch_read_at`]).
+    pub(crate) async fn take_in_for(
+        &self,
+        reference: &str,
+        step: bool,
+        request: Option<&str>,
+    ) -> Result<(), &'static str> {
         use crate::bridge::shim_v4::{SESSION_BUSY, STORE_BUSY};
         self.runner
             .recover_pi_handoffs(&self.host, reference)
@@ -163,7 +175,7 @@ impl Endpoint {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             match self
-                .take_in_once(reference, session, step, &mut reader)
+                .take_in_once(reference, session, step, request, &mut reader)
                 .await
             {
                 Ok(()) => return Ok(()),
@@ -185,6 +197,7 @@ impl Endpoint {
         reference: &str,
         session: &str,
         step: bool,
+        request: Option<&str>,
         reader: &mut Reader,
     ) -> Result<(), &'static str> {
         // Calls handed out from here on belong to steps this read doesn't show yet.
@@ -354,7 +367,9 @@ impl Endpoint {
             .skip(prefix)
             .collect();
         let stored = self
-            .store_entries(reference, session, entries, &absent, step, replace, read_at)
+            .store_entries(
+                reference, session, entries, &absent, step, request, replace, read_at,
+            )
             .await?;
         if stored || cut || step {
             // The provider hears of what changed, and the runner checks whether Pi owes a
@@ -410,6 +425,7 @@ impl Endpoint {
         entries: Vec<Found>,
         absent: &BTreeSet<String>,
         step: bool,
+        request: Option<&str>,
         replace: Option<usize>,
         read_at: crate::runner::DispatchMark,
     ) -> Result<bool, &'static str> {
@@ -442,6 +458,7 @@ impl Endpoint {
                 .flatten()
                 .map(|mid| Step {
                     included_through_mid: Some(mid),
+                    request_id: request.map(str::to_owned),
                     ..Step::default()
                 })
                 .into_iter()
