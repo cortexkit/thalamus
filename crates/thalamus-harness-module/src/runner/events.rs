@@ -2863,10 +2863,10 @@ impl Runner {
         tracing::info!(target: "runner", session = session_ref, "every stored reply is on the digest of its cleaned form");
     }
 
-    /// Move the replies reads found on the digest of an earlier served form
-    /// ([`store::harness_content::EarlierSeals`]) to the form now served, and raise the
-    /// session's history version when a moved reply's text changed
-    /// ([`store::Tx::reseal_replies`]).
+    /// Move the replies reads found still served in their earlier text
+    /// ([`store::harness_content::EarlierSeals`]) to the current form's digest, and raise
+    /// the session's history version in the same write ([`store::Tx::reseal_replies`]):
+    /// from that write on they are served in their new text, under the new version.
     ///
     /// A change to how replies are cleaned changes the text of the few stored replies
     /// the old and new rules clean differently. Which sessions hold one is known only by

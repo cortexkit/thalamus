@@ -40,9 +40,10 @@ CREATE TABLE harness_runner_resealed_replies (session_ref TEXT PRIMARY KEY) WITH
 ///    middle of it used to leave (the view library's reply cleaning at plan version 4).
 ///    Very few stored replies hold such a tag, and which sessions hold one is known only
 ///    by reading their replies back, so this rule raises no session at start and puts
-///    none on a list: a read that serves such a reply notes it, and the session is
-///    raised when its sweep moves the reply to the digest of the text now shown
-///    (`Runner::reseal_found`). Until a read serves it, no reader holds the new text.
+///    none on a list. Such a reply is shown as before, space and all, until a read of
+///    it has the session's sweep move it to the digest of its new text
+///    (`Runner::reseal_found`); the session is raised in that same write, so the text
+///    never changes under a history version a reader already holds.
 pub(crate) const DISPLAY_RULES: u64 = 6;
 
 /// The first display rules whose change a start leaves to the media backfill.

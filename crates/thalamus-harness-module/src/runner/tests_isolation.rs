@@ -541,10 +541,12 @@ fn stored_digest(rig: &stand_in::Fixture, reference: &str, mid: &str) -> String 
 
 /// A reply an earlier build took in holds a tag in the middle of a sentence, so its
 /// digest names the text the earlier cleaning rule served, with the space the tag left.
-/// A read still accepts it as the same message and serves the text cleaned by the rule
-/// in force. The session's next sweep moves the reply to that text's digest and raises
-/// the session's history version once, so readers holding the earlier text read again.
-/// After that, reads and sweeps change nothing.
+/// A read still accepts it as the same message, and serves it in that earlier text: a
+/// reader holds a message by the session's history version, so the text may not change
+/// under a version it already has. The session's next sweep moves the reply to the
+/// digest of the text the rule in force gives and raises the history version in the
+/// same write; from then on reads serve the new text. After that, reads and sweeps
+/// change nothing.
 #[tokio::test]
 async fn a_reply_sealed_under_the_earlier_cleaning_is_served_then_moved_and_raises_history_once() {
     use store::harness_content as content;
@@ -579,8 +581,11 @@ async fn a_reply_sealed_under_the_earlier_cleaning_is_served_then_moved_and_rais
         .to_string()
     };
     let page = read().await;
-    assert!(page.contains("the file holds it"), "{page}");
-    assert!(!page.contains("the file  holds it"), "{page}");
+    assert!(
+        page.contains("the file  holds it"),
+        "the text changed under the history version readers hold: {page}"
+    );
+    assert!(!page.contains("the file holds it"), "{page}");
     assert_eq!(
         history_version_of(&rig).await,
         before,
@@ -597,6 +602,7 @@ async fn a_reply_sealed_under_the_earlier_cleaning_is_served_then_moved_and_rais
 
     let page = read().await;
     assert!(page.contains("the file holds it"), "{page}");
+    assert!(!page.contains("the file  holds it"), "{page}");
     let session = rig.runner.session(&reference).unwrap().unwrap();
     rig.runner.reseal_found(&reference, &session).await;
     assert_eq!(

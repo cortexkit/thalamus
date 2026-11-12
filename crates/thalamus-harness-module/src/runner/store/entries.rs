@@ -403,9 +403,9 @@ impl BodyRead {
                     mid: entry.mid.clone(),
                 }));
             };
-            // This read serves a text the reply's digest doesn't name, and a reader may
-            // hold the earlier text under the same history version: the session's sweep
-            // moves the reply to the served form and raises the version.
+            // The reply is still served in the text its digest names, which the current
+            // cleaning rule would give differently: the session's sweep moves it to that
+            // text's digest and raises the history version in the same write.
             if sealed == (super::harness_content::Sealed::Earlier { retexted: true }) {
                 self.earlier.note(&self.session_ref, &entry.mid);
             }

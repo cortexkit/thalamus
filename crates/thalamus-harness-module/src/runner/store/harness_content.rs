@@ -279,8 +279,8 @@ pub(crate) enum Sealed {
     /// The form served now.
     Current,
     /// A form an earlier build served the message in: uncleaned, or cleaned by the
-    /// earlier rule. `retexted` says whether the text served now differs from the text
-    /// the earlier cleaning rule served, which is what a reader may have kept.
+    /// earlier rule. `retexted` says whether the current rule gives another text than
+    /// the earlier cleaning rule did, which is the text a reader may have kept.
     Earlier { retexted: bool },
 }
 
@@ -292,7 +292,15 @@ pub(crate) enum Sealed {
 /// the uncleaned form, from before replies were served cleaned (the stored message
 /// without the members its harness adds for its own bookkeeping, tags and all), or the
 /// form the earlier cleaning rule gave. It is still the same message when one of those
-/// matches, and it is served in the current form all the same.
+/// matches.
+///
+/// Such a reply is served in the current form when that reads the same as what the
+/// earlier rule gave. When the two differ ([`Sealed::Earlier`] with `retexted`), it is
+/// served as the earlier rule gave it: readers keep a message by the session's history
+/// version, so the text may change only together with that version, and that happens in
+/// the one write that moves the reply to the current form's digest
+/// (`Tx::reseal_replies`). From then on its digest names the current form, and this
+/// serves that.
 pub(crate) fn served_with_seal(
     profile: &str,
     cleans_replies: bool,
@@ -310,7 +318,8 @@ pub(crate) fn served_with_seal(
     if is_digest_of(&before, digest) || is_digest_of(&served_message(profile, false, host)?, digest)
     {
         let retexted = before != served;
-        return Ok(Some((served, Sealed::Earlier { retexted })));
+        let shown = if retexted { before } else { served };
+        return Ok(Some((shown, Sealed::Earlier { retexted })));
     }
     Ok(None)
 }
@@ -347,13 +356,14 @@ pub(crate) fn carries_stripped(profile: &str, message: &Value) -> Result<bool, S
     Ok(served_message(profile, false, message)? != *message)
 }
 
-/// Replies that reads found on the digest of an earlier served form though their text
-/// has changed since ([`Sealed::Earlier`] with `retexted`), per session, until the
-/// session's sweep moves each to the form now served and raises the session's history
-/// version (`Runner::reseal_found`).
+/// Replies that reads found on the digest of an earlier served form whose text the
+/// current cleaning rule gives differently ([`Sealed::Earlier`] with `retexted`), per
+/// session, until the session's sweep moves each to the current form and raises the
+/// session's history version (`Runner::reseal_found`). Until then every read serves the
+/// earlier text.
 ///
 /// Kept in memory only: a note lost at a restart is made again by the next read of the
-/// reply, and until some read serves the new text no reader holds it.
+/// reply.
 #[derive(Default)]
 pub(crate) struct EarlierSeals(Mutex<HashMap<String, std::collections::BTreeSet<String>>>);
 
@@ -362,7 +372,7 @@ pub(crate) struct EarlierSeals(Mutex<HashMap<String, std::collections::BTreeSet<
 pub(crate) const EARLIER_SEALS_NOTED: usize = 64;
 
 impl EarlierSeals {
-    /// Note that `mid` of `session_ref` was served with a text its digest doesn't name.
+    /// Note that `mid` of `session_ref` is still served in its earlier text.
     pub(crate) fn note(&self, session_ref: &str, mid: &str) {
         let mut noted = self.0.lock().unwrap_or_else(|p| p.into_inner());
         let mids = noted.entry(session_ref.to_owned()).or_default();
@@ -1168,10 +1178,11 @@ mod tests {
     }
 
     /// On every host, a reply whose digest was taken under the earlier cleaning rule is
-    /// still recognised as the same message, and is served by the current rule. This is
-    /// the comparison each host's intake makes too, so a session file or store holding
-    /// such a reply is not taken for a changed one and stored again. A session that
-    /// doesn't clean its replies knows no earlier cleaning.
+    /// still recognised as the same message, and is served in its earlier text until it
+    /// is moved to the current rule's digest. This is the comparison each host's intake
+    /// makes too, so a session file or store holding such a reply is not taken for a
+    /// changed one and stored again. A session that doesn't clean its replies knows no
+    /// earlier cleaning.
     #[test]
     fn a_reply_sealed_under_the_earlier_cleaning_is_the_same_message_on_every_host() {
         let sign = '\u{a7}';
@@ -1203,7 +1214,7 @@ mod tests {
             assert_eq!(now.pointer(at).unwrap(), "Done. The file holds it");
             assert_eq!(
                 served_with_seal(profile, true, &reply, &entry_digest(&before)).unwrap(),
-                Some((now.clone(), Sealed::Earlier { retexted: true })),
+                Some((before.clone(), Sealed::Earlier { retexted: true })),
                 "{profile}"
             );
             assert_eq!(
@@ -1211,12 +1222,12 @@ mod tests {
                 Some((now.clone(), Sealed::Current)),
                 "{profile}"
             );
-            // Taken in before replies were cleaned at all: an earlier form too, and the
-            // text a reader may hold from the earlier rule differs from the one served.
+            // Taken in before replies were cleaned at all: an earlier form too. Readers
+            // were shown the earlier rule's text for it, so that stays the text served.
             let uncleaned = served_message(profile, false, &reply).unwrap();
             assert_eq!(
                 served_with_seal(profile, true, &reply, &entry_digest(&uncleaned)).unwrap(),
-                Some((now, Sealed::Earlier { retexted: true })),
+                Some((before.clone(), Sealed::Earlier { retexted: true })),
                 "{profile}"
             );
             assert_eq!(
