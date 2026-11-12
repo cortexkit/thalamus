@@ -64,6 +64,9 @@ const ACCEPTED_FIELDS: &[&str] = &[
     "tools",
     "generation",
     "stop_when",
+    // A storage label this runner, which doesn't declare `session_class`, accepts when
+    // well-formed and ignores (`delivery::request` refuses a malformed one).
+    "session_class",
     // A planless session's cache policy, on a runner declaring `cache_policy`; otherwise
     // refused with [`REFUSED_FIELDS`] first.
     "cache",
@@ -105,6 +108,28 @@ thread_local! {
 /// some members another way would let one send take two identities.
 fn digest(name: &str, value: &Value) -> Result<String, Refusal> {
     composition_digest(value).map_err(|_| Refusal::invalid(name.to_owned()))
+}
+
+/// The providers of a plan's tools as a host that installs them itself
+/// (`reinstalls_in_place`) runs them: the module calls each tool on the provider whose
+/// catalog answered it, so `tools`, each provider's names as the plan's fetch answered
+/// them, are the session's registrations.
+pub(super) fn in_place_registrations(
+    tools: &[(String, Vec<String>)],
+    selections: &[crate::native_tools::Selection],
+) -> Vec<crate::native_tools::Registration> {
+    tools
+        .iter()
+        .map(|(provider, names)| crate::native_tools::Registration {
+            module_id: provider.clone(),
+            preset: selections
+                .iter()
+                .find(|selection| &selection.module_id == provider)
+                .and_then(|selection| selection.preset.clone()),
+            names: names.clone(),
+            dropped: Vec::new(),
+        })
+        .collect()
 }
 
 /// The send's optional `client_message_id`, checked against the contract's grammar: 1 to
@@ -214,10 +239,12 @@ const DEADLINE_FIELD: &str = "expires_at_ms";
 /// with an absent value meaning `queue`.
 fn field_digests(object: &Map<String, Value>) -> Result<BTreeMap<String, String>, Refusal> {
     let mut fields = BTreeMap::new();
-    for (name, value) in object
-        .iter()
-        .filter(|(k, v)| !matches!(k.as_str(), "send_id" | DEADLINE_FIELD) && !v.is_null())
-    {
+    for (name, value) in object.iter().filter(|(k, v)| {
+        // A `session_class` label is ignored by this runner, which doesn't declare its
+        // group, so it is no part of the send's identity: a retry with another label is
+        // the same send, and nothing of the label is stored.
+        !matches!(k.as_str(), "send_id" | "session_class" | DEADLINE_FIELD) && !v.is_null()
+    }) {
         fields.insert(name.clone(), digest(name, value)?);
     }
     if !fields.contains_key("delivery") {
@@ -1497,22 +1524,7 @@ impl Runner {
         if in_place {
             launched.registrations = admitted
                 .as_ref()
-                .map(|admitted| {
-                    admitted
-                        .tools
-                        .iter()
-                        .map(|(provider, names)| crate::native_tools::Registration {
-                            module_id: provider.clone(),
-                            preset: admitted
-                                .selections
-                                .iter()
-                                .find(|selection| &selection.module_id == provider)
-                                .and_then(|selection| selection.preset.clone()),
-                            names: names.clone(),
-                            dropped: Vec::new(),
-                        })
-                        .collect()
-                })
+                .map(|admitted| in_place_registrations(&admitted.tools, &admitted.selections))
                 .unwrap_or_default();
         }
         let host_tools = admitted
@@ -1624,6 +1636,9 @@ impl Runner {
             host: Some(launched.session),
             content: launched.content,
             registrations: launched.registrations,
+            // A session admitted without a plan names no providers; its plan view is
+            // refused for having no plan, not for these.
+            registrations_generation: Some(baseline.applied_generation),
             plan_identity,
             senders: senders.into(),
             readers,

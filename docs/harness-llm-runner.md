@@ -25,8 +25,8 @@ from that harness's lists in `runner.rs`, and the `role.describe` tests pin them
 | Member | OpenCode 2 sessions | Pi heads |
 |---|---|---|
 | major | `llm-runner/v1`, stability `alpha` | the same |
-| ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` | `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.head`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `run.tool_calls`, `session.export`, `session.stop_all` |
-| capabilities | `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `refresh_relaunch`, `plan_notes`, `head_selection`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `history_intake`, `call_yield`, `notice_yield`, `stop_all`, `fork_answer`, `admission_reports` | `plans`, `adopt`, `queue`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `session_change`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `head_selection`, `call_yield`, `notice_yield`, `stop_all`, `admission_reports` |
+| ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.plan_view`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` | `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.head`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `run.tool_calls`, `session.export`, `session.stop_all` |
+| capabilities | `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `refresh_relaunch`, `plan_notes`, `plan_view`, `head_selection`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `history_intake`, `call_yield`, `notice_yield`, `stop_all`, `fork_answer`, `admission_reports` | `plans`, `adopt`, `queue`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `session_change`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `head_selection`, `call_yield`, `notice_yield`, `stop_all`, `admission_reports` |
 | `delivery_order_modes` | `tool_result`, `turn_system_cleared`, `steer`, `idle_start` (`turn_system` in place of `turn_system_cleared` only with `runner::TURN_SYSTEM_CLEARED` off; see Sends and runs) | the same |
 | `max_bytes` | default 1 MiB, maximum 3 MiB | the same |
 | `session_capabilities_from` | `admission` | the same |
@@ -151,6 +151,10 @@ prompt.
 
 ## Sends and runs
 
+- **`session_class`.** No host declares the group. A well-formed label is accepted and
+  ignored: nothing stores, freezes or compares it, and a retry with another label is the
+  same send. A malformed one (`null`, not a string, or outside `[a-z0-9_-]{1,32}`) is
+  refused `invalid_params` naming `session_class` before anything is written.
 - **Delivery modes.** `queue` (the default) waits in the module until the running turn
   ends. `steer` joins the running turn as the host's own steer, or starts a turn when
   none is running. On OpenCode 2, `interrupt` stops the running turn and starts the
@@ -463,6 +467,41 @@ reply will take. A Pi call is `succeeded` or `failed` once its result is stored,
 never runs those calls. On both hosts the list reads the same after a module restart:
 OpenCode 2's call records and Pi's journal are durable, and on Pi the list keeps nothing
 of its own but the paging cursors it hands out.
+
+### The applied plan (`session.plan_view`)
+
+`session.plan_view` (`plan_view`) serves the plan in force as the plan built it, on
+OpenCode 2 and Claude Code, admitted as `session.read` is (owner, and the plan's
+`readers`). Pi doesn't declare it: Pi offers a plan tool named like one of its built-ins
+at that built-in's place and the others in the order they entered its registry, so the
+module can't state the order the model is offered them. It is a read of what
+the runner holds: it writes nothing and asks no host or provider.
+
+- `generation` is the applied generation; `system.text` is the plan's providers' system
+  text joined as the plan built it. Only the joined text is kept, so `system.items` is
+  never served.
+- `tools` are the plan's tool definitions in the plan's order, under the names the plan
+  offers: a login plugin or Claude Code's gateway may rename them afterwards, which is
+  why the reply says `as_planned: true`. Each schema has its keys in the order the model
+  is offered them, which is sorted. `provider` is the module whose catalog answered the
+  tool. The runner records that per plan generation; a session whose providers were
+  recorded for an earlier plan (one stored by a build before this was kept) is refused
+  `transient` until its next plan change. `tokens` is the runner's own estimate, four
+  bytes of the definition's JSON a token, so it is never `exact`.
+- `applied_at_ms` is never served: no build records when a plan applied.
+- `newest_step` names the newest model request the runner handed over under the plan in
+  force, `at_ms` being the runner's clock when it released the request to its host
+  (OpenCode 2, Pi) or forwarded it (Claude Code), not the provider's. It is kept in
+  memory only, so it is absent after a restart and after a newer plan applies until the
+  next request. `reply_mid` is never served: the runner doesn't link a request to its
+  reply.
+- `pending` names a newer plan accepted and not yet applied. Its `notes` are what the
+  model was told of it through a plan note (OpenCode 2, Claude Code), each text exactly
+  as the model got it, as a message (OpenCode 2) or block (Claude Code) of its own, in
+  that order; absent while the model hasn't been told.
+- A session without an applied plan, or unknown to the runner, is refused `no_plan`; a
+  reply that wouldn't fit the daemon's 4,194,304-byte frame with its 21-byte header is
+  refused `too_large`.
 
 ## Subscriptions
 

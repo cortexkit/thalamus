@@ -543,6 +543,11 @@ impl Endpoint {
                     // Numbered and kept until the plugin reports the request it served from
                     // it, which a fork of this head is then based on.
                     self.host.forks().answered(session, &mut surface);
+                    // The request goes out under the plan generation this surface carries
+                    // (a run's first request offered a pending change carries that change's).
+                    if let Some(generation) = surface["generation"].as_u64() {
+                        self.runner.request_handed(reference, generation);
+                    }
                 }
                 Ok(surface)
             }
