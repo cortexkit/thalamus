@@ -318,7 +318,7 @@ async fn a_daemon_refusal_of_the_account_call_is_routing_away_never_a_refusal() 
     ] {
         *fake.account_daemon.lock().unwrap() = Some(code.into());
         let selection = relay
-            .select("s", "r", "anthropic", "opus", None, None, || 100)
+            .select("s", "r", "anthropic", "opus", None, None, None, || 100)
             .await;
         assert_eq!(
             selection.admission,
@@ -333,7 +333,7 @@ async fn a_daemon_refusal_of_the_account_call_is_routing_away_never_a_refusal() 
     *fake.account_daemon.lock().unwrap() = None;
     *fake.answer.lock().unwrap() = Err(json!({"code":"account_pool_exhausted","detail":null}));
     let selection = relay
-        .select("s", "r", "anthropic", "opus", None, None, || 100)
+        .select("s", "r", "anthropic", "opus", None, None, None, || 100)
         .await;
     assert_eq!(selection.refused.as_deref(), Some("account_pool_exhausted"));
     assert!(selection.refusal().is_some());

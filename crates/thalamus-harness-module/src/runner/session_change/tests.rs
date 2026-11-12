@@ -259,11 +259,12 @@ async fn an_install_report_repeated_after_a_stop_still_sets_the_added_provider_u
     let reference = started(&f, worker_plan()).await;
     refresh(&f, compacted_plan(), 1).await.unwrap();
     let at = f.clock.load(Ordering::SeqCst);
+    let no_tools = json!([]);
     let step = |offered: Option<u64>| {
         f.runner.compaction_step(
             &reference,
             "surface",
-            Some(("system", "[]")),
+            Some(("system", &no_tools)),
             Some(at),
             offered,
         )

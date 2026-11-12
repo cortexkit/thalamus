@@ -992,6 +992,9 @@ impl Runner {
     /// `restarted` says whether its host was restarted on it; `run_id` names the run it
     /// applies to, when the runner knows it. `answer`, when the change answers a plugin's
     /// request, is kept in the same write ([`super::store::Tx::keep_answer_here`]).
+    /// `declared_before` is what the billing reader was told about the session before
+    /// this change touched it, a restart of its host included.
+    #[allow(clippy::too_many_arguments)]
     fn commit_change(
         &self,
         session_ref: &str,

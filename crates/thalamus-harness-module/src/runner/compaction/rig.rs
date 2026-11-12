@@ -740,7 +740,13 @@ async fn a_claude_code_step_keeps_its_refusal_when_the_provider_is_away() {
         };
         let error = rig
             .runner
-            .compaction_step(&rig.key, "surface", Some((&system, "[]")), Some(100), None)
+            .compaction_step(
+                &rig.key,
+                "surface",
+                Some((&system, &json!([]))),
+                Some(100),
+                None,
+            )
             .await
             .unwrap_err();
         assert_eq!(error.code, "compaction_unavailable", "{error:?}");
