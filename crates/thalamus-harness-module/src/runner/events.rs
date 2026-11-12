@@ -371,6 +371,24 @@ impl Runner {
             .await
             .map_err(|_| super::recovery::Failure::transient("recovery_shutdown"))?;
         let mut launch = session.launch.clone();
+        // The launch record names the model the session started on, and a host that
+        // already holds the session puts it on the launch's model. A session selected to
+        // run under another model since would be moved back to its first one, and the
+        // next send would read that as a model picked in the host itself and make it
+        // the selection. So a relaunch names the selection: the host stays where it is.
+        let selection = &session.head_selection;
+        if let Some(selected) = selection
+            .current
+            .as_ref()
+            .map(super::head_selection::Choice::run_model)
+            .or_else(|| selection.asked.clone())
+        {
+            launch.model = Some(crate::management::OpenModel {
+                provider: selected.provider,
+                id: selected.model,
+            });
+            launch.variant = selected.variant;
+        }
         frozen_selections(launch.selections.make_mut(), &session.registrations);
         launch.open_id = relaunch_open_id(
             session_ref,

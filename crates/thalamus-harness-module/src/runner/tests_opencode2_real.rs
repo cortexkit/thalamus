@@ -10163,6 +10163,62 @@ async fn real_opencode2_head_selection() {
     rig.running.shutdown().await;
 }
 
+/// A module restart leaves a session on the model it was selected to run under. The
+/// session here started on one model and its plan selects another; after the restart the
+/// module attaches it to the server again from its launch record, which names the model
+/// it started on. The server must not be moved back to that model, and the runner must
+/// not read such a move as a model a person picked in the host: the next run without a
+/// model of its own still runs under the plan's, and the head still reports it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_restart_keeps_the_sessions_selected_model() {
+    let mut rig = Rig::start("real-opencode2-selection-restart").await;
+    let id = "ses_selection_restart";
+    let binding = rig.binding(id);
+    let mut selecting = plan(&["prefrontal-core"]);
+    selecting["model"] = json!({"provider": "probe", "model": "blind"});
+    let started = rig
+        .call(
+            &binding,
+            "harness.host_start",
+            json!({"send_id": "start", "plan": selecting, "model": model()}),
+        )
+        .await;
+    assert_eq!(started["started"], true, "{started}");
+    rig.call(
+        &binding,
+        "session.adopt",
+        json!({"send_id": "adopt", "plan": selecting}),
+    )
+    .await;
+    let status = rig
+        .turn(&binding, json!({"prompt": "First.", "send_id": "first"}))
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let last_model = |rig: &Rig| rig.captures().last().cloned().unwrap()["body"]["model"].clone();
+    assert_eq!(last_model(&rig), "blind", "the plan's model");
+
+    rig.restart().await;
+    let status = rig
+        .turn(&binding, json!({"prompt": "Second.", "send_id": "second"}))
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(
+        last_model(&rig),
+        "blind",
+        "the run after a restart left the selected model"
+    );
+    assert_eq!(
+        rig.call(&binding, "session.head", json!({})).await["model"],
+        json!({"provider": "probe", "model": "blind"})
+    );
+    // The server was never moved off the selected model: its session records no switch
+    // back to the model the session started on.
+    let stored = server_api(&rig, "GET", &format!("/api/session/{id}"), None);
+    assert_eq!(stored["data"]["model"]["id"], "blind", "{stored}");
+    rig.running.shutdown().await;
+}
+
 /// A shared server too busy to answer for a while is kept, not replaced: it holds every
 /// head's turn in flight. Here the server is paused while the module asks for it, as every
 /// host operation does first; once it runs again, the same process answers a turn.
