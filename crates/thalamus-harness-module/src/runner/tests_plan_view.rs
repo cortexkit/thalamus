@@ -129,7 +129,7 @@ async fn a_session_without_an_applied_plan_is_refused_no_plan() {
 
 /// The view is what the host is handed for the session's requests: the plan's joined
 /// system text and its tools in the plan's order, each with its description, schema and
-/// the provider whose catalog answered it, and an inexact size. Nothing the runner
+/// the provider whose catalog answered it, and its offered-definition count. Nothing the runner
 /// doesn't record is invented: no system ranges, no application time, no request yet.
 #[tokio::test]
 async fn the_view_is_the_applied_plans_system_text_and_tools() {
@@ -169,6 +169,10 @@ async fn the_view_is_the_applied_plans_system_text_and_tools() {
     assert!(view.get("pending").is_none(), "{view}");
     let handed = surface["tools"].as_array().unwrap();
     let tools = view["tools"].as_array().unwrap();
+    let model = f.runner.request_model(&key(), &session).unwrap();
+    let family = model
+        .as_ref()
+        .map(crate::neutral::counts::TokenFamily::for_model);
     assert_eq!(tools.len(), handed.len());
     for (tool, definition) in tools.iter().zip(handed) {
         assert_eq!(tool["name"], definition["name"]);
@@ -177,8 +181,15 @@ async fn the_view_is_the_applied_plans_system_text_and_tools() {
             definition.get("description").cloned().unwrap_or(json!(""))
         );
         assert_eq!(tool["input_schema"], definition["input_schema"]);
-        let bytes = serde_json::to_string(definition).unwrap().len() as u64;
-        assert_eq!(tool["tokens"], json!({"count": bytes / 4, "exact": false}));
+        let offered = json!({"name":definition["name"], "description":definition["description"], "input_schema":definition["input_schema"]}).to_string();
+        let measured = family.as_ref().and_then(|family| family.count(&offered));
+        assert_eq!(
+            tool["tokens"],
+            json!({
+                "count": measured.unwrap_or((offered.len() / 4) as u64),
+            "exact": false
+            })
+        );
         // The schema's keys come back in the order the host was handed them.
         let schema = serde_json::to_string(&definition["input_schema"]).unwrap();
         assert!(
@@ -202,6 +213,72 @@ async fn the_view_is_the_applied_plans_system_text_and_tools() {
     );
     let read = tools.iter().find(|tool| tool["name"] == "read").unwrap();
     assert_eq!(read["description"], "Read a file.");
+}
+
+#[tokio::test]
+async fn a_plan_view_without_a_recorded_model_estimates_offered_tools() {
+    let f = in_place();
+    started(&f, worker_plan()).await;
+    let mut session = f.runner.session(&key()).unwrap().unwrap();
+    session.host_model = None;
+    session.launch.model = None;
+    f.runner
+        .store
+        .write(&key(), |tx| tx.put_session(&session, 1_000_000))
+        .unwrap();
+    assert!(f.runner.request_model(&key(), &session).unwrap().is_none());
+    let view = plan_view(&f).await.unwrap();
+    assert!(!view["tools"].as_array().unwrap().is_empty());
+    for row in view["tools"].as_array().unwrap() {
+        let offered = json!({"name":row["name"], "description":row["description"], "input_schema":row["input_schema"]});
+        assert_eq!(
+            row["tokens"],
+            json!({"count":offered.to_string().len() / 4,"exact":false})
+        );
+    }
+}
+
+#[tokio::test]
+async fn plan_tool_counts_use_the_live_runs_model_before_the_hosts_model() {
+    let f = in_place();
+    f.call(
+        &owner(),
+        "session.send",
+        json!({"prompt":"hello", "send_id":"first", "plan":worker_plan(),
+        "model":{"provider":"anthropic","model":"claude-opus-5-5"}}),
+    )
+    .await
+    .unwrap();
+    let mut session = f.runner.session(&key()).unwrap().unwrap();
+    session.host_model = Some(crate::management::OpenModel {
+        provider: "openai".into(),
+        id: "gpt-4o".into(),
+    });
+    f.runner
+        .store
+        .write(&key(), |tx| tx.put_session(&session, 1_000_000))
+        .unwrap();
+    let model = f.runner.request_model(&key(), &session).unwrap().unwrap();
+    assert_eq!(
+        model,
+        cortexkit_role_compaction::setup::ModelRef::new("anthropic", "claude-opus-5-5")
+    );
+    let view = plan_view(&f).await.unwrap();
+    let family = crate::neutral::counts::TokenFamily::for_model(&model);
+    let host_family = crate::neutral::counts::TokenFamily::for_model(
+        &cortexkit_role_compaction::setup::ModelRef::new("openai", "gpt-4o"),
+    );
+    let mut distinguishes_models = false;
+    for row in view["tools"].as_array().unwrap() {
+        let text = json!({"name":row["name"], "description":row["description"], "input_schema":row["input_schema"]}).to_string();
+        let expected = family.count(&text).unwrap();
+        distinguishes_models |= host_family.count(&text).unwrap() != expected;
+        assert_eq!(row["tokens"]["count"], expected);
+    }
+    assert!(
+        distinguishes_models,
+        "the fixture must detect counting with the host model"
+    );
 }
 
 /// `newest_step` names the newest request handed over under the plan in force: absent
@@ -544,8 +621,9 @@ async fn a_note_of_several_texts_is_served_in_the_order_the_model_got_them() {
             at_ms: 1,
             lost_at_ms: None,
         });
-    let view = serde_json::to_value(super::super::plan_view::plan_view_of(&session, None).unwrap())
-        .unwrap();
+    let view =
+        serde_json::to_value(super::super::plan_view::plan_view_of(&session, None, None).unwrap())
+            .unwrap();
     assert_eq!(
         view["pending"],
         json!({"generation": generation + 1, "notes": [texts[0], texts[1]]}),
@@ -554,8 +632,9 @@ async fn a_note_of_several_texts_is_served_in_the_order_the_model_got_them() {
     // A note whose message a later request no longer carried (`lost_at_ms`) isn't
     // listed on requests any more, so the model isn't told.
     session.change.notes[0].lost_at_ms = Some(2);
-    let view = serde_json::to_value(super::super::plan_view::plan_view_of(&session, None).unwrap())
-        .unwrap();
+    let view =
+        serde_json::to_value(super::super::plan_view::plan_view_of(&session, None, None).unwrap())
+            .unwrap();
     assert_eq!(
         view["pending"],
         json!({"generation": generation + 1}),

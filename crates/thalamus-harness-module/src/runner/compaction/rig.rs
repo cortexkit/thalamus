@@ -346,11 +346,12 @@ impl Rig {
         let surface =
             crate::runner::store::transcript::digest(&json!({"system": system, "tools": tools}));
         let rendered_at = self.records.then_some(self.at_ms);
+        let tools: Value = serde_json::from_str(tools).expect("tool records are JSON");
         self.runner
             .compaction_step(
                 &self.key,
                 &surface,
-                Some((system, tools)),
+                Some((system, &tools)),
                 rendered_at,
                 None,
             )
