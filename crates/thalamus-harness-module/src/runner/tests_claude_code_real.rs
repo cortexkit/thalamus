@@ -30,7 +30,7 @@ mod limits;
 mod live;
 mod media;
 mod notices;
-mod pages;
+pub(super) mod pages;
 mod rendering;
 mod retention;
 mod selection;
@@ -3767,6 +3767,29 @@ async fn managed_policy_change_after_idle_admission_refuses_send_without_startin
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_plan_view_is_what_the_model_was_sent() {
     let rig = Rig::start("real-claude-code-plan-view").await;
+    rig.provider
+        .modules
+        .lock()
+        .unwrap()
+        .insert("sample-tools".into());
+    let plan_for_view = |tools: &[&str]| {
+        let mut plan = plan_with(tools);
+        plan["tool_items"].as_array_mut().unwrap().push(json!({
+            "provider": "sample-tools", "preset": "worker", "params": {}
+        }));
+        plan["composition"]["providers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "provider": "sample-tools",
+                "tools": [{"name": "schema_probe", "capabilities": []}]
+            }));
+        plan["composition_digest"] = json!(
+            cortexkit_role_tool_provider::catalog::composition_digest(&plan["composition"])
+                .unwrap()
+        );
+        plan
+    };
     // A module start always attaches the compaction state, which keeps what the view's
     // `newest_step` names.
     super::test_providers::attach_to_runner(
@@ -3809,12 +3832,18 @@ async fn real_claude_code_plan_view_is_what_the_model_was_sent() {
         .turn(
             &binding,
             json!({"prompt": "first turn", "send_id": "first", "model": model(),
-                "plan": plan_with(&["echo", "knowhow"])}),
+                "plan": plan_for_view(&["echo", "knowhow"])}),
         )
         .await;
     let ended_at = now_ms();
     assert_eq!(status["state"], "completed", "{status}");
-    let view = rig.call(&binding, "session.plan_view", json!({})).await;
+    let view = super::tests_opencode2_real::plan_view_record::call(
+        &rig.runner,
+        &binding,
+        "04-claude-code-in-force",
+    )
+    .await
+    .unwrap();
     eprintln!("PLAN_VIEW_CLAUDE_CODE {view}");
     let first = main_requests(&routed, "first turn").remove(0);
     let text = view["system"]["text"].as_str().unwrap();
@@ -3826,6 +3855,8 @@ async fn real_claude_code_plan_view_is_what_the_model_was_sent() {
         "no one system block is the plan's text {text:?}: {blocks:?}"
     );
     assert_eq!(names(&view), offered(&first), "{view}");
+    assert_eq!(view["tools"][0]["provider"], "prefrontal-core", "{view}");
+    assert_eq!(view["tools"][2]["provider"], "sample-tools", "{view}");
     let at = view["newest_step"]["at_ms"]
         .as_u64()
         .unwrap_or_else(|| panic!("{view}"));
@@ -3839,7 +3870,7 @@ async fn real_claude_code_plan_view_is_what_the_model_was_sent() {
         .call(
             &binding,
             "session.refresh",
-            json!({"plan": plan_with(&["echo", "fetch_probe", "knowhow"]),
+            json!({"plan": plan_for_view(&["echo", "fetch_probe", "knowhow"]),
                 "policy": "immediately", "generation": 1}),
         )
         .await;
@@ -3856,7 +3887,11 @@ async fn real_claude_code_plan_view_is_what_the_model_was_sent() {
     let view = rig.call(&binding, "session.plan_view", json!({})).await;
     let second = main_requests(&routed, "second turn").remove(0);
     assert_eq!(view["generation"], 1, "{view}");
-    assert_eq!(names(&view), ["echo", "fetch_probe", "knowhow"], "{view}");
+    assert_eq!(
+        names(&view),
+        ["echo", "fetch_probe", "knowhow", "schema_probe"],
+        "{view}"
+    );
     assert_eq!(names(&view), offered(&second), "{view}");
     assert!(view["newest_step"]["at_ms"].is_u64(), "{view}");
 }
