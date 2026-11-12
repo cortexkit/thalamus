@@ -11,6 +11,14 @@ blocking this and neighboring tests. Daemon programs and their scripts must use
 ckdev_binary's internal-disk copy. Ordinary child-test self-spawns inherit their
 parent's responsibility and are intentionally not restricted by this extra rule.
 
+A holder's stand-in host can be the unit-test executable re-running one test. The
+test starts the holder, which spawns a keeper that forks and execs the stand-in;
+none disclaims the inherited macOS privacy responsibility or starts a new session.
+In crate source trees, the direct `program: std::env::current_exe().unwrap()` field
+of a qualified `holder::LaunchSpec { ... }` literal is an ordinary child self-spawn.
+This exception does not cover integration-test trees, Cargo binary paths, target
+paths, or daemon configs and calls surrounding or nested inside the literal.
+
 Exit 0 when every inspected Rust source is safe.
 Exit 1 for an unapproved production name or an unpublished daemon program path.
 Exit 2 when the probe cannot refuse its planted controls or has nothing to inspect.
@@ -166,7 +174,36 @@ def is_unpublished(tokens: list[tuple[str, int]], paths: set[str]) -> bool:
     return False
 
 
-def daemon_program_paths(text: str) -> list[tuple[int, str]]:
+def holder_self_spawn_fields(tokens: list[tuple[str, int]], source_path: Path | None) -> set[int]:
+    """Find direct current-executable fields in source-tree holder launch literals."""
+    if source_path is None or source_path.parts[:1] != ("crates",):
+        return set()
+    # The first source/test tree below the crate selects its role. An integration
+    # fixture's nested src directory must not turn it into a unit-test source.
+    tree = next((part for part in source_path.parts[2:-1] if part in {"src", "tests"}), None)
+    if tree != "src":
+        return set()
+    fields, delimiters = set(), []
+    for i, (value, _) in enumerate(tokens):
+        if value in {"(", "[", "{"}:
+            holder_literal = value == "{" and [t[0] for t in tokens[max(0, i - 4):i]] == [
+                "holder", ":", ":", "LaunchSpec",
+            ]
+            delimiters.append((value, holder_literal))
+        elif value in {")", "]", "}"}:
+            if delimiters:
+                delimiters.pop()
+        elif (value == "program" and delimiters and delimiters[-1] == ("{", True)
+              and tokens[i - 1][0] in {"{", ","}
+              and i + 1 < len(tokens) and tokens[i + 1][0] == ":"):
+            end = expression_end(tokens, i + 2)
+            expression = "".join(t[0] for t in tokens[i + 2:end])
+            if expression == "std::env::current_exe().unwrap()":
+                fields.add(i)
+    return fields
+
+
+def daemon_program_paths(text: str, source_path: Path | None = None) -> list[tuple[int, str]]:
     """Track local path aliases into daemon configs, rig calls and written scripts.
 
     This is a lexical provenance fence, not a Rust type checker. Function-local
@@ -176,6 +213,7 @@ def daemon_program_paths(text: str) -> list[tuple[int, str]]:
     are not daemon execution sinks.
     """
     tokens = rust_tokens(text)
+    self_spawn_fields = holder_self_spawn_fields(tokens, source_path)
     paths, constants, scripts = set(), set(), set()
     violations = []
     lines = text.splitlines()
@@ -225,7 +263,7 @@ def daemon_program_paths(text: str) -> list[tuple[int, str]]:
         # at the call site retains provenance that a callee's parameter loses.
         elif re.fullmatch(r"(?:start|spawn)_\w*daemon\w*", value) and i + 1 < len(tokens) and tokens[i + 1][0] == "(":
             start = i + 2
-        if start is not None:
+        if start is not None and i not in self_spawn_fields:
             end = expression_end(tokens, start)
             if tokens[i + 1][0] == "(":
                 # All rig arguments are inspected, including later program args.
@@ -254,7 +292,7 @@ def scan_tree(root: Path) -> tuple[int, list[tuple[Path, int, str]]]:
             )
             if any(pattern.search(line) for pattern in FORBIDDEN_PATTERNS) and not cargo_path_is_staged:
                 violations.append((path, line_number, line.strip()))
-        violations.extend((path, line, reason) for line, reason in daemon_program_paths(path.read_text()))
+        violations.extend((path, line, reason) for line, reason in daemon_program_paths(path.read_text(), relative))
     return len(files), violations
 
 
@@ -314,6 +352,33 @@ def planted_controls_are_refused() -> bool:
         for name, source in fixtures.items():
             (direct.parent / (name + ".rs")).write_text(source + "\n")
 
+        holder_controls = {
+            "crates/sample/src/holder_self_spawn.rs": (
+                'let spec = crate::holder::LaunchSpec { program: std::env::current_exe().unwrap(), ..Default::default() };',
+                0,
+            ),
+            "crates/sample/src/daemon_config.rs": (
+                'let spec = DaemonConfig { program: std::env::current_exe().unwrap() };',
+                1,
+            ),
+            "crates/sample/src/daemon_call.rs": (
+                'start_real_daemon_running(0, std::env::current_exe().unwrap());',
+                1,
+            ),
+            "crates/sample/tests/holder_daemon.rs": (
+                'let spec = crate::holder::LaunchSpec { program: std::env::current_exe().unwrap(), ..Default::default() }; start_real_daemon_running(spec);',
+                2,
+            ),
+            "crates/sample/src/holder_cargo.rs": (
+                'let spec = crate::holder::LaunchSpec { program: env!("CARGO_BIN_EXE_ck-thalamus-harness").into(), ..Default::default() };',
+                2,
+            ),
+        }
+        for relative, (source, _) in holder_controls.items():
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source + "\n")
+
         checked, violations = scan_tree(root)
         names = {path.relative_to(root).as_posix() for path, _, _ in violations}
         expected = {
@@ -323,9 +388,13 @@ def planted_controls_are_refused() -> bool:
             "crates/thalamus-harness-module/tests/cli.rs",
         }
         expected.update("crates/sample/tests/" + name + ".rs" for name in fixtures if name.startswith("daemon_"))
-        passed = checked == 4 + len(fixtures) and names == expected and len(violations) == len(expected)
+        expected_count = len(expected) + sum(count for _, count in holder_controls.values())
+        expected.update(path for path, (_, count) in holder_controls.items() if count)
+        passed = checked == 4 + len(fixtures) + len(holder_controls) and names == expected and len(violations) == expected_count
         if passed:
-            print(f"controls: {len(expected)} planted violations refused; 2 staged/ordinary child controls allowed")
+            print(f"controls: {len(violations)} planted violations refused; 3 staged/ordinary child controls allowed")
+            for path, (_, refused) in holder_controls.items():
+                print(f"control: {path}: {'refused' if refused else 'allowed'}")
         return passed
 
 

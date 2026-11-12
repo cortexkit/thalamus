@@ -27,8 +27,30 @@ class ScanControls(unittest.TestCase):
         self.assertEqual(code, 1, "planted ignored unit test was not refused")
         self.assertIn(f"RUNS NOWHERE  {planted}", output.getvalue())
 
-    def test_ckdev_name_probe_refuses_production_named_test_binaries(self):
-        self.assertTrue(
-            ckdev_test_names.planted_controls_are_refused(),
-            "planted production-named test binaries were not refused",
-        )
+    def test_ckdev_name_probe_distinguishes_daemons_from_holder_self_spawns(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertTrue(
+                ckdev_test_names.planted_controls_are_refused(),
+                "planted daemon paths or the holder self-spawn were misclassified",
+            )
+        for name, result in (
+            ("src/holder_self_spawn", "allowed"),
+            ("src/daemon_config", "refused"),
+            ("src/daemon_call", "refused"),
+            ("tests/holder_daemon", "refused"),
+            ("src/holder_cargo", "refused"),
+        ):
+            self.assertIn(f"control: crates/sample/{name}.rs: {result}", output.getvalue())
+
+    def test_ckdev_name_probe_exits_two_if_a_holder_control_is_not_refused(self):
+        original = ckdev_test_names.holder_self_spawn_fields
+
+        def excuse_cargo_field(tokens, source_path):
+            if source_path.name == "holder_cargo.rs":
+                return {i for i, (value, _) in enumerate(tokens) if value == "program"}
+            return original(tokens, source_path)
+
+        with patch.object(ckdev_test_names, "holder_self_spawn_fields", excuse_cargo_field):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(ckdev_test_names.main(), 2)
