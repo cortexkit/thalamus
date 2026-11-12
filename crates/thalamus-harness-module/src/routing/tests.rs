@@ -337,11 +337,10 @@ async fn served_maps_both_observations_preserves_headers_and_repeat_event_ids() 
     assert_eq!(observations[0]["admission_id"], calls[0].2["admission_id"]);
 }
 
-/// A limit report with no reset time, from a provider whose limits always state one, is the
-/// auth plugin's guess: nothing reaches routing for it. The same report with a reset time
-/// does, and so does one with none from a provider whose limits may come without.
+/// A limit report reaches routing whether or not it says when the limit ends, for every
+/// provider: one with a reset time carries it, and one without carries the window alone.
 #[tokio::test]
-async fn an_exhausted_report_with_no_reset_is_dropped_where_limits_always_state_one() {
+async fn an_exhausted_report_reaches_routing_with_or_without_a_reset_time() {
     let fake = Fake::new();
     let relay = Relay::new(fake.clone());
     relay
@@ -350,23 +349,26 @@ async fn an_exhausted_report_with_no_reset_is_dropped_where_limits_always_state_
     relay
         .account_for("other", "r", "openai", "gpt", None, || 100)
         .await;
-    let guessed = json!({"account_id":"a","outcome":"exhausted","window":"7d"});
-    relay.report("s", 1, &guessed);
+    let no_reset = json!({"account_id":"a","outcome":"exhausted","window":"7d"});
+    relay.report("s", 1, &no_reset);
     relay.report(
         "s",
         2,
         &json!({"account_id":"a","outcome":"exhausted","window":"7d","resets_at":9000}),
     );
-    relay.report("other", 3, &guessed);
-    let o = fake.observations(2).await;
-    // Reports reach routing in the order they were made, so a forwarded guess would be
-    // the first of three.
-    assert_eq!(o.len(), 2, "{o:?}");
-    assert_eq!(o[0]["kind"], "account_limit_exhausted");
-    assert_eq!(o[0]["limit_window"], "seven_day");
-    assert_eq!(o[0]["resets_at_ms"], 9000);
-    assert_eq!(o[1]["kind"], "account_limit_exhausted");
-    assert!(o[1].get("resets_at_ms").is_none(), "{o:?}");
+    relay.report("other", 3, &no_reset);
+    // Reports reach routing in the order they were made.
+    let o = fake.observations(3).await;
+    assert_eq!(o.len(), 3, "{o:?}");
+    for observation in &o {
+        assert_eq!(observation["kind"], "account_limit_exhausted");
+        assert_eq!(observation["limit_window"], "seven_day");
+    }
+    assert!(o[0].get("resets_at_ms").is_none(), "{o:?}");
+    assert!(o[0].get("resets_at_source").is_none(), "{o:?}");
+    assert_eq!(o[1]["resets_at_ms"], 9000);
+    assert_eq!(o[1]["resets_at_source"], "header");
+    assert!(o[2].get("resets_at_ms").is_none(), "{o:?}");
 }
 
 /// An auth plugin's report that the provider refused an API key for good (a spent
