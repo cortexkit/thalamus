@@ -69,8 +69,9 @@ export function registerWindow(pi: ExtensionAPI,
     create: (session: HeadSession & { sessionID: string }) => ActiveWindow | undefined;
     onError?: (error: unknown) => void;
     now?: () => number;
-    // Whether a session with no window may still send no request of its own: a managed
-    // head's (head/compose.ts). Any other session's requests go out as Pi built them.
+    // Whether the model requests of a session with no window (one not attached) are
+    // refused: true for a managed head, which head/compose.ts says is one its holder
+    // marked. Any other session's requests go out as Pi built them.
     fenced?: (ctx: ExtensionContext) => boolean;
     // Settles once the session's attach, if one is still in progress, has settled.
     settled?: (ctx: ExtensionContext) => Promise<unknown>;
