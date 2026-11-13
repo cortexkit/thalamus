@@ -418,12 +418,27 @@ impl PlanSpec {
         let tool_items = items(plan, "tool_items", false)?;
         let system_text_items = items(plan, "system_text_items", true)?;
         let listed = composed(composition)?;
+        // The composition lists every provider the plan names in any of its item kinds. A
+        // provider that only compacts or only transforms steps has no tool or system-text
+        // item, and its composer lists it all the same, with no tools. So: every provider
+        // of a tool or text item must be listed, since its tools are looked up there, and
+        // every listed provider must be named by some item of the plan.
         let named: BTreeSet<&str> = tool_items
             .iter()
             .chain(&system_text_items)
             .map(|i| i.provider.as_str())
             .collect();
-        if named != listed.keys().map(String::as_str).collect() {
+        let serving: BTreeSet<&str> = compaction
+            .iter()
+            .map(|item| item.provider.as_str())
+            .chain(step_items.iter().map(|item| item.provider.as_str()))
+            .collect();
+        let listed_names: BTreeSet<&str> = listed.keys().map(String::as_str).collect();
+        if !named.is_subset(&listed_names)
+            || listed_names
+                .iter()
+                .any(|provider| !named.contains(provider) && !serving.contains(provider))
+        {
             return Err(invalid("plan.composition"));
         }
         let digest = plan
