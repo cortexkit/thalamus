@@ -223,11 +223,12 @@ fn blocked(routing_code: &str) -> Refusal {
     )
 }
 
-/// The caller's attested principal, in the display form a plan's `fork_callers` lists it
-/// in (`reserved:<module id>`): the principal a fork is bound to.
+/// The caller's attested principal as a plan's `fork_callers` names it: the bare module
+/// id, spelled and matched as the plan's `readers` entries are (llm-runner §9.19), never
+/// `reserved:<module id>`. It is also the principal a fork is bound to.
 fn principal(binding: &Binding) -> Option<String> {
     match binding.attested() {
-        Some(Principal::Reserved { module_id }) => Some(format!("reserved:{module_id}")),
+        Some(Principal::Reserved { module_id }) => Some(module_id.clone()),
         _ => None,
     }
 }

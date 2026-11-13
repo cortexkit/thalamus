@@ -7,7 +7,7 @@ pub(super) fn no_tools_plan() -> Value {
     plan["tool_items"] = json!([]);
     plan["system_text_items"] = json!([]);
     // The private core owns the session and must be explicitly admitted to fork it.
-    plan["fork_callers"] = json!(["reserved:prefrontal-core"]);
+    plan["fork_callers"] = json!(["prefrontal-core"]);
     plan["composition"]["providers"] = json!([]);
     plan["composition_digest"] = json!(cortexkit_role_tool_provider::catalog::composition_digest(
         &plan["composition"]

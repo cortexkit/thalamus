@@ -621,8 +621,8 @@ On OpenCode 2 a fork answers side questions against a head's last served model r
 without touching the head. Its request reaches the head's prompt cache, so the head's
 part of it costs only a cache read.
 
-- **Callers.** A plan's `fork_callers` lists the principals, in their `reserved:<module
-  id>` form, that may prepare forks on the session; the owner is admitted only when
+- **Callers.** A plan's `fork_callers` lists the modules, each by its bare module id as
+  in `readers` (never `reserved:<module id>`), that may prepare forks on the session; the owner is admitted only when
   listed, and an absent or empty list admits nobody. Its shape is checked at admission
   and refresh (`invalid_params {field: "plan.fork_callers"}`). A refresh that drops a
   principal revokes every fork it prepared, permanently. Pi, which serves no forks,

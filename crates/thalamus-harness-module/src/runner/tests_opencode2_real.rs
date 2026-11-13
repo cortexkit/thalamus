@@ -12773,7 +12773,7 @@ async fn fork_proof(
     breakpoints: bool,
 ) {
     let mut head_plan = plan(&["aft", "prefrontal-core"]);
-    head_plan["fork_callers"] = json!(["reserved:prefrontal-core"]);
+    head_plan["fork_callers"] = json!(["prefrontal-core"]);
     let status = rig
         .turn(
             binding,
@@ -12992,7 +12992,7 @@ async fn real_opencode2_fork_refuses_tool_calls_and_answers_model_failures() {
     );
     let binding = rig.binding("ses_fork_tools");
     let mut head_plan = plan(&["aft", "prefrontal-core"]);
-    head_plan["fork_callers"] = json!(["reserved:prefrontal-core"]);
+    head_plan["fork_callers"] = json!(["prefrontal-core"]);
     let status = rig
         .turn(
             &binding,
@@ -13061,7 +13061,7 @@ async fn real_opencode2_a_forks_question_in_flight_carries_on_across_a_restart()
     let rig = Rig::start("real-opencode2-fork-across-restart").await;
     let binding = rig.binding("ses_fork_restart");
     let mut head_plan = plan(&["prefrontal-core"]);
-    head_plan["fork_callers"] = json!(["reserved:prefrontal-core"]);
+    head_plan["fork_callers"] = json!(["prefrontal-core"]);
     let status = rig
         .turn(
             &binding,
@@ -13132,7 +13132,7 @@ async fn real_opencode2_fork_extends_a_request_built_past_a_marker() {
     let binding = rig.binding("ses_forkmarker");
     let mut managed = plan(&["aft", "prefrontal-core"]);
     managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
-    managed["fork_callers"] = json!(["reserved:prefrontal-core"]);
+    managed["fork_callers"] = json!(["prefrontal-core"]);
     for (index, (prompt, send)) in [
         ("First turn.", json!({"model": model(), "plan": managed})),
         ("TOOL_TURN in the second turn.", json!({})),
@@ -13285,7 +13285,7 @@ async fn real_opencode2_fork_children_are_billed_before_they_go() {
         .unwrap();
     let binding = rig.binding("ses_fork_billing");
     let mut head_plan = plan(&["aft", "prefrontal-core"]);
-    head_plan["fork_callers"] = json!(["reserved:prefrontal-core"]);
+    head_plan["fork_callers"] = json!(["prefrontal-core"]);
     let status = rig
         .turn(
             &binding,
@@ -13412,7 +13412,7 @@ async fn real_opencode2_fork_payer_rows_join_the_childs_stored_answers() {
     rig.runner.enable_payer(payer.clone()).unwrap();
     let binding = rig.binding("ses_fork_payer");
     let mut head_plan = plan(&["aft", "prefrontal-core"]);
-    head_plan["fork_callers"] = json!(["reserved:prefrontal-core"]);
+    head_plan["fork_callers"] = json!(["prefrontal-core"]);
     let status = rig.turn(&binding, json!({"prompt": "Head turn.", "send_id": "head-1", "model": model(), "plan": head_plan})).await;
     assert_eq!(status["state"], "completed", "{status}");
     let fork = rig.call(&binding, "session.fork_prepare", json!({})).await["fork_id"]
@@ -13487,7 +13487,7 @@ async fn real_opencode2_a_gone_or_undeletable_fork_child_is_settled() {
         .unwrap();
     let binding = rig.binding("ses_fork_delete");
     let mut head_plan = plan(&["aft", "prefrontal-core"]);
-    head_plan["fork_callers"] = json!(["reserved:prefrontal-core"]);
+    head_plan["fork_callers"] = json!(["prefrontal-core"]);
     let status = rig
         .turn(
             &binding,

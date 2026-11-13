@@ -128,7 +128,7 @@ fn a_fork_expires_after_its_idle_lifetime() {
     let mut fork = ForkRecord {
         fork_id: "fork_1".into(),
         session_ref: "s".into(),
-        principal: "reserved:caller".into(),
+        principal: "caller".into(),
         head: "ses_head".into(),
         child: "ses_forkx".into(),
         base: Served {
@@ -265,8 +265,7 @@ async fn fork_callers_is_accepted_everywhere_and_checked_where_forks_are_declare
     let reference = owner.session_ref().unwrap();
     let mut params = crate::runner::tests::send("hello", "first");
     params["plan"] = crate::runner::tests::worker_plan();
-    params["plan"]["fork_callers"] =
-        json!(["reserved:prefrontal-core", "reserved:prefrontal-core"]);
+    params["plan"]["fork_callers"] = json!(["prefrontal-core", "prefrontal-core"]);
     let refused = f
         .call(&owner, "session.send", params.clone())
         .await
@@ -278,7 +277,7 @@ async fn fork_callers_is_accepted_everywhere_and_checked_where_forks_are_declare
         "nothing written"
     );
 
-    params["plan"]["fork_callers"] = json!(["reserved:prefrontal-core"]);
+    params["plan"]["fork_callers"] = json!(["prefrontal-core"]);
     f.call(&owner, "session.send", params.clone())
         .await
         .unwrap();
@@ -292,7 +291,7 @@ async fn fork_callers_is_accepted_everywhere_and_checked_where_forks_are_declare
             .store
             .read(&reference, |tx| tx.fork_callers())
             .unwrap(),
-        Some(vec!["reserved:prefrontal-core".to_owned()])
+        Some(vec!["prefrontal-core".to_owned()])
     );
 }
 
@@ -330,10 +329,23 @@ async fn fork_prepare_admits_only_listed_callers() {
         .unwrap_err();
     assert_eq!(unknown.code, errors::UNKNOWN_FORK);
     let reference = owner.session_ref().unwrap();
+    // A caller is listed by its bare module id, as a plan's readers are. The same module
+    // spelled `reserved:<module id>` names nobody, so it admits nobody.
     f.runner
         .store
         .write(&reference, |tx| {
             tx.put_fork_callers(&["reserved:prefrontal-core".to_owned()])
+        })
+        .unwrap();
+    let refused = f
+        .call(&owner, ops::SESSION_FORK_PREPARE, json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, errors::SCOPE_OWNER_MISMATCH);
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            tx.put_fork_callers(&["prefrontal-core".to_owned()])
         })
         .unwrap();
     // The stand-in host serves no forks: a listed caller gets as far as the host.
