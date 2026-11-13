@@ -339,6 +339,21 @@ impl Runner {
                         acks.push(json!({"refused": "shim_unavailable"}));
                         continue;
                     }
+                    if refused {
+                        // The plugin could not render the step and sent the model nothing.
+                        // Only this line says so outside the host's own log: the run ends
+                        // with the reason alone. `detail` names what failed, by message
+                        // id, never message text.
+                        let detail: String = entry["detail"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(300)
+                            .collect();
+                        tracing::warn!(target: "runner", session = %session_ref, %key,
+                            reason = entry["reason"].as_str().unwrap_or_default(), %detail,
+                            "the host's plugin refused a model step; its run ends with the reason");
+                    }
                     #[cfg(test)]
                     self.outbox
                         .applied

@@ -117,6 +117,52 @@ test("a replaced input field changes the call's input and leaves its result alon
   assert.deepEqual(partOf(out[1], 0).result, { type: "text", value: "file a" });
 });
 
+test("a view may replace a result's output and its attachments together, in either order", () => {
+  // A screenshot tool's result as OpenCode builds it: its text, then two images.
+  const first = { type: "media", mediaType: "image/jpeg", data: "one" };
+  const second = { type: "media", mediaType: "image/jpeg", data: "two" };
+  const shot = fake<Message[]>(messages.map((message) => (message.role !== "tool" ? message : {
+    role: "tool",
+    content: [{ type: "tool-result", id: "call_1", name: "read", result: { type: "content", value: [{ type: "text", text: "a screen" }, first, second] } }],
+  })));
+  const render = (replace: PlanPart["replace"]) => partOf(renderWithPlan(shot, rows, {
+    items: [{ item: "entry", mid: "a1", parts: [
+      { id: "0", prefix: false },
+      { id: "2", prefix: false },
+      { id: "3", prefix: true, tag: 8, replace },
+    ] }],
+    drop: {},
+    through: "a1",
+    last_tag: 8,
+  }, clean)[1], 0).result;
+  const output = { field: "output", value: "[a summary]" };
+  const none = { field: "attachments", value: [] };
+  // The summary with no image: the result is its text alone, whichever edit comes first.
+  const text = { type: "text", value: "\u00a78\u00a7 [a summary]" };
+  assert.deepEqual(render(fake([output, none])), text);
+  assert.deepEqual(render(fake([none, output])), text);
+  // The summary with the second image kept: the image follows the replaced text.
+  assert.deepEqual(render(fake([output, { field: "attachments", value: ["2"] }])),
+    { type: "content", value: [{ type: "text", text: "\u00a78\u00a7 [a summary]" }, second] });
+  // Attachments alone are filtered in place, as before.
+  assert.deepEqual(render(fake([{ field: "attachments", value: ["1"] }])),
+    { type: "content", value: [{ type: "text", text: "\u00a78\u00a7 a screen" }, first] });
+  // An attachment the result doesn't hold can't be kept: the step is refused.
+  assert.throws(() => render(fake([output, { field: "attachments", value: ["7"] }])), { code: "plan_stale" });
+  // A result with no attachment takes an empty list as nothing to do.
+  const plain = partOf(renderWithPlan(messages, rows, {
+    items: [{ item: "entry", mid: "a1", parts: [
+      { id: "0", prefix: false },
+      { id: "2", prefix: false },
+      { id: "3", prefix: false, replace: fake([none]) },
+    ] }],
+    drop: {},
+    through: "a1",
+    last_tag: 0,
+  }, clean)[1], 0).result;
+  assert.deepEqual(plain, { type: "text", value: "file a" });
+});
+
 test("a call whose input a view edited loses its thought signature and keeps other provider state", () => {
   const signed = fake<Message[]>(messages.map((message) => {
     if (message.id !== "a1") return message;

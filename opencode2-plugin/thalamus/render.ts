@@ -317,6 +317,12 @@ function errorText(value: unknown): string {
 // whole one, so a replaced input field (`input.<name>`) is applied to the call in the
 // assistant message instead, and is skipped here. How OpenCode's own failed result is
 // rendered depends on `epoch` (see `UNRECORDED_RENDER_EPOCH`).
+//
+// A view may replace both `output` and `attachments` of one result (a screenshot's text
+// summarized and its image left out, say). A replaced output leaves the result as its
+// text alone, so an `attachments` replacement that comes after it finds no attachment to
+// filter: it puts back the ones it keeps, taken from the result as OpenCode built it,
+// and with none kept it changes nothing.
 function renderResult(part: ResultPart, instruction: PlanPart, epoch: number): ResultPart {
   let result: ResultValue = part.result;
   for (const { field, value } of instruction.replace ?? []) {
@@ -327,6 +333,18 @@ function renderResult(part: ResultPart, instruction: PlanPart, epoch: number): R
     } else if (field === "attachments" && result?.type === "content") {
       const keep = new Set(value);
       result = { ...result, value: result.value.filter((item, index) => item.type === "text" || keep.has(String(index))) };
+    } else if (field === "attachments") {
+      const keep = new Set(value);
+      const built = part.result;
+      const kept = built?.type === "content"
+        ? built.value.filter((item, index) => item.type !== "text" && keep.has(String(index)))
+        : [];
+      // A kept attachment the result never held, or one that can't follow a result which
+      // is no longer text (a failed call's), is a plan this request can't be rendered by.
+      if (kept.length !== keep.size || (kept.length > 0 && result?.type !== "text")) throw stale(`tool result field ${field}`);
+      if (kept.length > 0 && result?.type === "text") {
+        result = { type: "content", value: [{ type: "text", text: result.value } as ToolTextContent, ...kept] };
+      }
     } else if (field === "delivered") {
       // Which sends still ride the result: the plan's `rides` already lists only those.
     } else if (!field.startsWith("input.")) {
