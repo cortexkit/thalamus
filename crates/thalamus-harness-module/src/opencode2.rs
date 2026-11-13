@@ -2086,8 +2086,9 @@ impl Opencode2Host {
         let attached = match found {
             Classification::Unknown(why) => return Err(self.mark_unknown(why)),
             Classification::Ended(attached, notice) => {
-                // It ended while no instance was attached; its holder exits now, and a new
-                // server starts once it and its keeper are proven gone, which the caller
+                // It ended while no instance was attached; its holder exits now. A new
+                // server starts once the holder and its keeper (the process the holder
+                // started to be the server's parent) are proven gone, which the caller
                 // waits for after ending the runs (`client_for`).
                 let holder = attached.record.holder.identity.clone();
                 drop(attached);
