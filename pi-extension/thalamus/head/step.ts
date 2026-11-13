@@ -2,7 +2,7 @@ import { pathToFileURL } from "node:url";
 import { failure, within } from "../shim/deadline.ts";
 import { load } from "../vendor/compaction-view/index.mjs";
 import { readPiPackage, SUPPORTED_VERSIONS } from "./bootstrap.ts";
-import { blockId, checkRenderEpoch, renderWithPlan, UNRECORDED_RENDER_EPOCH } from "./plan.ts";
+import { blockId, renderWithPlan, UNRECORDED_RENDER_EPOCH } from "./plan.ts";
 import type { Row, ToMessages } from "./plan.ts";
 import { OUTAGE_MS } from "./connect.ts";
 import type { HeadConnection } from "./connect.ts";
@@ -423,7 +423,6 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
         throw Object.assign(failure(answer.refused), { fromModule: true });
       }
       const epoch = Number.isSafeInteger(answer?.render_epoch) ? answer!.render_epoch! : UNRECORDED_RENDER_EPOCH;
-      checkRenderEpoch(epoch);
       // The module has already taken the notes out of the plan's rides, so none is
       // appended to its tool result here; the auth plugin places them.
       onTurnNotes(answer?.turn_notes);

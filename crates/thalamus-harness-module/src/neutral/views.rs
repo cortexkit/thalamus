@@ -109,13 +109,16 @@ pub struct Views {
 /// riding a tool result follow it even when the view replaced its output.
 pub const UNRECORDED_PLAN_VERSION: u32 = 2;
 
-/// The host lowering rules a view applied now is served under. Epoch 3 applies output
-/// and attachment edits together to the stored result on all three hosts.
-/// Epoch 2: OpenCode 2's
-/// own failed tool result (`{type: "error", value}`) takes its number prefix, carries the
-/// sends riding it, and keeps that shape when the view replaces its output
-/// (`opencode2-plugin/thalamus/render.ts`).
+/// The newest host render epoch, used for a view applied now.
 pub const RENDER_EPOCH: u32 = 3;
+
+/// Output and attachment edits apply together to the stored result on all three hosts
+/// from this epoch on.
+///
+/// Epoch 2 numbers OpenCode 2's own failed tool result (`{type: "error", value}`), appends
+/// messages delivered with that result, and keeps its shape when a view replaces its
+/// output (`opencode2-plugin/thalamus/render.ts`).
+pub const RENDER_EPOCH_RESULT_EDITS: u32 = 3;
 
 /// The host lowering rules of a view applied by a build that didn't record them, and of
 /// a session with no applied view: the rules every request was served under before

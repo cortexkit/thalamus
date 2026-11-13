@@ -564,11 +564,46 @@ fn rendered_result_render_epoch_preserves_old_view_bytes() {
 }
 
 #[test]
-fn render_epoch_unknown_is_refused() {
-    let plan = plan(json!([]), json!({}), None, 0);
+fn render_epoch_newer_uses_the_newest_known_rules() {
+    // A rollback or an older host process can encounter a view applied by a newer build.
+    let vector = result_edit_vectors()
+        .into_iter()
+        .find(|vector| vector["name"] == "text-image-output")
+        .unwrap();
+    let block = json!({"type":"tool_result","tool_use_id":"call","content":[
+        {"type":"text","text":"first"},
+        {"type":"image","source":{"type":"base64","media_type":"image/png","data":"aW1hZ2UtMQ=="}}
+    ]});
+    let raw = [json!({"role":"assistant","content":[{"type":"tool_use","id":"call","name":"read","input":{}}]}).to_string(),
+        json!({"role":"user","content":[block]}).to_string()];
+    let messages = walked(&[&raw[0], &raw[1]]);
+    let known = [known("a", 1, &[Some("call")]), known("r", 2, &[None])];
+    let plan = plan(
+        json!([{"item":"entry","mid":"a","ordinal":1,"parts":[{"id":"call","prefix":false,"replace":vector["edits"]}]}]),
+        json!({}),
+        Some("r"),
+        0,
+    );
+    let newest = render_anthropic(
+        &messages,
+        &known,
+        &plan,
+        crate::neutral::views::RENDER_EPOCH,
+    )
+    .unwrap();
+    assert_ne!(
+        newest,
+        render_anthropic(&messages, &known, &plan, 2).unwrap()
+    );
     assert_eq!(
-        render_anthropic(&[], &[], &plan, crate::neutral::views::RENDER_EPOCH + 1),
-        Err("render_epoch_unsupported".into())
+        render_anthropic(
+            &messages,
+            &known,
+            &plan,
+            crate::neutral::views::RENDER_EPOCH + 1
+        )
+        .unwrap(),
+        newest
     );
 }
 

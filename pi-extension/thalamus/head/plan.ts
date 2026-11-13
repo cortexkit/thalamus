@@ -35,10 +35,6 @@ const isText = (block: ContentBlock | undefined): block is TextBlock => block?.t
 export const UNRECORDED_RENDER_EPOCH = 1;
 export const RENDER_EPOCH_RESULT_EDITS = 3;
 
-export function checkRenderEpoch(epoch: number): void {
-  if (epoch > RENDER_EPOCH_RESULT_EDITS) throw Object.assign(new Error("render_epoch_unsupported"), { code: "render_epoch_unsupported" });
-}
-
 // A tool result's content with `instruction` applied: replaced text, kept attachments
 // (image blocks, by their index), then the prefix in front of the result text.
 function renderResult(message: ToolResultMessage, instruction: Instruction, epoch: number) {
@@ -50,9 +46,10 @@ function renderResult(message: ToolResultMessage, instruction: Instruction, epoc
     const keep = attachments ? new Set(attachments.value) : undefined;
     if (keep && [...keep].some((id) => !blocks.some((block, at) => block.type === "image" && String(at) === id))) throw stale();
     let wrote = false;
-    // Attachment ids refer to the stored list, not the list after text is removed.
+    // Attachments are Pi's image blocks; their ids refer to the stored list, not the
+    // list after text is removed.
     blocks = blocks.flatMap<ContentBlock>((block, at) => {
-      if (!isText(block)) return !keep || keep.has(String(at)) ? [block] : [];
+      if (!isText(block)) return block.type !== "image" || !keep || keep.has(String(at)) ? [block] : [];
       if (!output) return [block];
       if (wrote) return [];
       wrote = true;
@@ -134,7 +131,6 @@ function inserted(item: PlanInsert) {
 // what the plan names.
 export function renderWithPlan(rows: readonly Row[], plan: HostPlan,
   { clean, toMessages, epoch = UNRECORDED_RENDER_EPOCH }: { clean: (text: string) => string; toMessages: ToMessages; epoch?: number }) {
-  checkRenderEpoch(epoch);
   const at = new Map(rows.map((row, index) => [row.id, index]));
   const through = plan.through == null ? -1 : at.get(plan.through);
   if (through === undefined) throw stale();

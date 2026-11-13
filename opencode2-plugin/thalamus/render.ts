@@ -67,9 +67,6 @@ export const RENDER_EPOCH_ERROR_RESULTS = 2;
 // Output and attachment edits are one edit of the stored result from this epoch on.
 export const RENDER_EPOCH_RESULT_EDITS = 3;
 
-export function checkRenderEpoch(epoch: number): void {
-  if (epoch > RENDER_EPOCH_RESULT_EDITS) throw Object.assign(new Error("render_epoch_unsupported"), { code: "render_epoch_unsupported" });
-}
 // restore.ts also marks a restored failed call's result part `resultType: "error"`.
 export type ResultPart = Omit<ToolResultPart, "result"> & { readonly result: ResultValue; readonly resultType?: "error" };
 // A content part as this plugin handles it: OpenCode's own, or a tool result restore.ts
@@ -569,7 +566,6 @@ export function renderWithPlan(
   clean: Clean,
   epoch: number = UNRECORDED_RENDER_EPOCH,
 ): Message[] {
-  checkRenderEpoch(epoch);
   const traced = trace(messages, rows);
   const position = new Map(rows.map((row, index) => [row.id, index]));
   const through = plan.through == null ? -1 : position.get(plan.through);

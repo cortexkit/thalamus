@@ -27,7 +27,7 @@ import type {
 } from "./host.ts";
 import { branchMessages, differingParts, FORK_BASE_UNAVAILABLE, rebuildFromMarker, servedDigest, servedParts, servedRows } from "./fork.ts";
 import { rememberHostMedia } from "./host-media.ts";
-import { carriesRides, checkRenderEpoch, placePlanNotes, renderWithPlan, UNRECORDED_RENDER_EPOCH, withoutParts, withRides } from "./render.ts";
+import { carriesRides, placePlanNotes, renderWithPlan, UNRECORDED_RENDER_EPOCH, withoutParts, withRides } from "./render.ts";
 import type { Message } from "./render.ts";
 import { restoreRow } from "./restore.ts";
 import { installRouting, rememberCache, rememberTurnNotes, toolCallStarted } from "./routing.ts";
@@ -723,7 +723,6 @@ export function createThalamus({
     // The lowering rules the plan's view renders by. A session without a view's epoch
     // renders by the rules every request was rendered by before epochs were recorded.
     const epoch = Number.isSafeInteger(surface.render_epoch) ? surface.render_epoch! : UNRECORDED_RENDER_EPOCH;
-    checkRenderEpoch(epoch);
     // The session's live turn notes, which the auth plugin reads through the routing
     // accessor's `turn_notes()` when it writes this request. The module has already taken
     // them out of the plan's rides, so none is appended to its tool result here.
@@ -827,7 +826,6 @@ export function createThalamus({
   async function renderFork(ctx: HostContext, event: SessionContext, fork: ForkStep) {
     const base = fork.surface;
     const epoch = Number.isSafeInteger(base.render_epoch) ? base.render_epoch! : UNRECORDED_RENDER_EPOCH;
-    checkRenderEpoch(epoch);
     // The auth plugin writes the head's turn notes into the fork's request too, as it did
     // into the head's.
     rememberTurnNotes(event.sessionID, base.turn_notes);

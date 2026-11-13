@@ -60,6 +60,10 @@ test("result edits render epoch preserves the old view bytes and changes only a 
   assert.deepEqual(render(outputOnly, 2), render(outputOnly, RENDER_EPOCH_RESULT_EDITS));
 });
 
-test("an unknown result render epoch is refused", () => {
-  assert.throws(() => render(vectors[0]!, RENDER_EPOCH_RESULT_EDITS + 1), { code: "render_epoch_unsupported" });
+test("a newer result render epoch uses the newest known rules", () => {
+  // A rollback or an older host process can encounter a view applied by a newer build.
+  const vector = vectors.find((vector) => vector.name === "text-image-text-image-output-attachments-one")!;
+  const newest = render(vector, RENDER_EPOCH_RESULT_EDITS);
+  assert.notEqual(JSON.stringify(newest), JSON.stringify(render(vector, 2)));
+  assert.equal(JSON.stringify(render(vector, RENDER_EPOCH_RESULT_EDITS + 1)), JSON.stringify(newest));
 });

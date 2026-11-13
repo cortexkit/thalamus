@@ -1922,13 +1922,12 @@ mod tests {
         );
     }
 
-    /// A view applied now is served under the module's newest render epoch, which must be
-    /// the one from which the plugin applies result field edits together,
-    /// and a view no epoch was recorded for under the one the plugin renders as before.
+    /// The plugin and module agree on the epoch where result field edits apply together,
+    /// and on the epoch used when none was recorded for a view.
     /// Both sides ship as source, so this is where they meet.
     #[test]
     fn the_plugin_renders_by_the_modules_render_epochs() {
-        use crate::neutral::views::{RENDER_EPOCH, UNRECORDED_RENDER_EPOCH};
+        use crate::neutral::views::{RENDER_EPOCH_RESULT_EDITS, UNRECORDED_RENDER_EPOCH};
         let render = include_str!("../../../../opencode2-plugin/thalamus/render.ts");
         assert_eq!(
             declared_ms(render, "UNRECORDED_RENDER_EPOCH"),
@@ -1936,7 +1935,7 @@ mod tests {
         );
         assert_eq!(
             declared_ms(render, "RENDER_EPOCH_RESULT_EDITS"),
-            u64::from(RENDER_EPOCH)
+            u64::from(RENDER_EPOCH_RESULT_EDITS)
         );
     }
 

@@ -304,12 +304,16 @@ fn rendered_part(
 /// sends that rode it, as the OpenCode 2 plugin renders a result (`renderResult`, then
 /// `withRides`).
 fn rendered_result(block: Vec<u8>, part: &PlanPart, epoch: u32) -> Result<Vec<u8>, String> {
-    let mut block = if epoch >= 3 {
+    let mut block = if epoch >= crate::neutral::views::RENDER_EPOCH_RESULT_EDITS {
         result_edits(&block, part)?
     } else {
         block
     };
-    for replace in part.replace.iter().filter(|_| epoch < 3) {
+    for replace in part
+        .replace
+        .iter()
+        .filter(|_| epoch < crate::neutral::views::RENDER_EPOCH_RESULT_EDITS)
+    {
         let field = replace.field.as_str();
         match field {
             "output" => {
@@ -585,9 +589,6 @@ pub(super) fn render_anthropic(
     plan: &HostPlan,
     epoch: u32,
 ) -> Result<Vec<Out>, String> {
-    if epoch > crate::neutral::views::RENDER_EPOCH {
-        return Err("render_epoch_unsupported".into());
-    }
     if messages.len() != known.len() {
         return Err("the request's messages and their entries don't pair".to_owned());
     }

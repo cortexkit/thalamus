@@ -567,9 +567,21 @@ test("a step forwards the stored view render epoch and an absent epoch keeps Pi'
   assert.deepEqual(await render({ render_epoch: 3 }), [{ type: "text", text: "summary" }, image]);
 });
 
-test("a step refuses an unknown render epoch by name", async () => {
-  const module = connection({ answer: { render_epoch: 4 } });
-  const step = makeStep({ connection: module, helpers: { toMessages }, clean });
-  await assert.rejects(step.render({}, manager([])), { code: "render_epoch_unsupported" });
-  assert.equal(module.refusals[0].reason, "render_epoch_unsupported");
+test("a step with a newer render epoch uses the newest known rules", async () => {
+  const image = { type: "image", mimeType: "image/png", data: "AAAA" };
+  const entries: TestEntry[] = [
+    { type: "message", id: "a", parentId: null, message: { role: "assistant", content: [{ type: "toolCall", id: "call", name: "read", arguments: {} }] } },
+    { type: "message", id: "r", parentId: "a", message: { role: "toolResult", toolCallId: "call", content: [{ type: "text", text: "first" }, image, { type: "text", text: "last" }, image] } },
+  ];
+  const plan = { items: carrying("a", "call", [], { replace: [{ field: "output", value: "summary" }, { field: "attachments", value: ["3"] }] }), through: "r", last_tag: 0 };
+  const render = async (render_epoch: number) => {
+    const module = connection({ answer: { plan, render_epoch } });
+    const step = makeStep({ connection: module, helpers: { toMessages }, clean });
+    const messages = await step.render({}, manager(entries));
+    assert.deepEqual(module.refusals, []);
+    return messages[1].content;
+  };
+  const newest = await render(3);
+  assert.notDeepEqual(newest, await render(2));
+  assert.deepEqual(await render(4), newest);
 });
