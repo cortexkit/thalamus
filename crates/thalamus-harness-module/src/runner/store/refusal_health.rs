@@ -77,8 +77,9 @@ impl Index {
 
     // Only startup or a newly live session needs to read old endings. Normal writes
     // advance the small tally in commit order, not the order runs were created in.
-    // A record it cannot make sense of in part (no harness named, an error that is not
-    // JSON) is read with a fallback, so it costs the tally a detail and no more.
+    // Two fields are read with a fallback. A session record that names no harness is
+    // tallied under the harness `unknown`, which only its log line shows. A stored
+    // error that is not JSON counts as an ending that was no refusal.
     fn next(
         &self,
         conn: &rusqlite::Connection,
