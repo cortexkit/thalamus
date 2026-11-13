@@ -621,7 +621,17 @@ test("each rendered request reports its timing once, after the hook returns and 
   const reports = () => endpoint.calls.filter((c) => c.path === "/oc2/step/rendered").map((c) => c.body);
   assert.deepEqual(reports(), [], "the report goes out after the hook has returned");
   await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.deepEqual(reports(), [{ session_id: "ses_1", elapsed_ms: 30, wait_ms: 30, entries: 2, view_version: 4, cached: false }]);
+  const [{ parts_us, ...report }, ...more] = reports();
+  assert.deepEqual(more, []);
+  assert.deepEqual(report, { session_id: "ses_1", elapsed_ms: 30, wait_ms: 30, entries: 2, view_version: 4, cached: false });
+  // Where the render's time went: each part the render did, in whole microseconds, in
+  // the order it did them. A request without a compaction view reads no rows and
+  // renders from no plan, so it reports only the parts every request has.
+  const parts = parts_us as Record<string, number>;
+  const every = ["head", "rides", "notes", "tools", "digest"];
+  const viewed = ["media", "rows", "below", "plan"];
+  assert.deepEqual(Object.keys(parts).filter((name) => !viewed.includes(name)), every);
+  for (const [name, micros] of Object.entries(parts)) assert.ok(Number.isSafeInteger(micros) && micros >= 0, name);
   // A request the plugin refuses isn't a rendered request: it reports no timing.
   await assert.rejects(thalamus.context(context(), request({ sessionID: "ses_1", tools: {} })));
   await new Promise((resolve) => setTimeout(resolve, 0));

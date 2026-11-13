@@ -208,6 +208,10 @@ export type StepRenderedBody = {
   // plugin's own cache rather than asking the module for them; false for a request with
   // no marker, which has no such rows.
   cached: boolean;
+  // Where the render's time went, in microseconds by part (`logging::step_render_parts`
+  // names them): the request to the module (`headers`, `body`, `parse`, and the answer's
+  // length in `answer_chars`), then each part of the plugin's own work.
+  parts_us?: Record<string, number>;
   // The `after` of each plan note whose anchor message the request no longer carried.
   plan_notes_missing?: string[];
   // What a head's request handed OpenCode, for forks to rebuild it: the step answer's

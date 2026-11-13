@@ -133,7 +133,17 @@ type Timing = {
   missing: string[];
   cached: boolean;
   served?: NonNullable<StepRenderedBody["served"]>;
+  // Where the render's time went, in microseconds by part (`StepRenderedBody.parts_us`).
+  parts_us?: Record<string, number>;
 };
+
+// How one answered request to the module went, kept by the answer it returned: the
+// microseconds until the response's headers arrived, to read its body and to parse it,
+// and the body's length in characters.
+type Exchange = { headers_us: number; body_us: number; parse_us: number; chars: number };
+const exchanges = new WeakMap<object, Exchange>();
+// The microseconds since `from`, a `performance.now()` reading.
+const microsSince = (from: number) => Math.round((performance.now() - from) * 1000);
 
 // The messages a render hands back to OpenCode: OpenCode's own message objects, copies of
 // them with parts replaced, and inserted text messages, all in the shapes OpenCode itself
@@ -218,6 +228,7 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
   async function attempt(path: Route, text: string, ms: number) {
     const signal = AbortSignal.timeout(Math.max(1, Math.ceil(ms)));
     let response: Response;
+    const sent = performance.now();
     try {
       response = await fetchImpl(link.url + path, {
         method: "POST",
@@ -234,8 +245,17 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
     }
     answered();
     if (!response.ok) throw failure(`module_http_${response.status}`);
+    const headers_us = microsSince(sent);
     try {
-      return await response.json();
+      const reading = performance.now();
+      const body = await response.text();
+      const body_us = microsSince(reading);
+      const parsing = performance.now();
+      const answer = JSON.parse(body);
+      if (answer !== null && typeof answer === "object") {
+        exchanges.set(answer, { headers_us, body_us, parse_us: microsSince(parsing), chars: body.length });
+      }
+      return answer;
     } catch (error) {
       // A body cut off by a lost connection or the timeout, not one the module wrote wrong.
       throw error instanceof SyntaxError ? error : outageFailure(error);
@@ -640,7 +660,7 @@ export function createThalamus({
   // the newest stored message the request carries: when the module already stores it,
   // it has nothing to bring in from OpenCode before answering.
   async function surfaceOf(sessionID: string, step = false, model: SessionContext["model"] | undefined = undefined,
-    newest: string | undefined = undefined) {
+    newest: string | undefined = undefined, timing: Timing | undefined = undefined) {
     // A request's `at_ms` is when it is rendered, by OpenCode's clock: its reply is
     // stamped later, which is how the module knows the view it was produced under.
     const body: SurfaceBody = step ? { session_id: sessionID, step: true, at_ms: Date.now() } : { session_id: sessionID };
@@ -656,6 +676,11 @@ export function createThalamus({
       failed = moduleFailure(answer);
     }
     if (failed !== null) throw failure(failed);
+    // How the answer's own request went, for the render's report.
+    const exchange = answer !== null && typeof answer === "object" ? exchanges.get(answer) : undefined;
+    if (timing && exchange) {
+      timing.parts_us = { headers: exchange.headers_us, body: exchange.body_us, parse: exchange.parse_us, answer_chars: exchange.chars };
+    }
     const surface = answer as Surface | NotHosted | undefined;
     if (surface?.managed !== true) throw failure("thalamus_session_not_hosted");
     if (typeof surface.refused === "string") throw failure(surface.refused);
@@ -704,6 +729,7 @@ export function createThalamus({
       entries: Array.isArray(event.messages) ? event.messages.length : 0,
       view_version: timing.view_version, cached: timing.cached,
     };
+    if (timing.parts_us) report.parts_us = timing.parts_us;
     if (timing.missing.length) report.plan_notes_missing = timing.missing;
     if (timing.served) report.served = timing.served;
     setTimeout(() => {
@@ -714,8 +740,17 @@ export function createThalamus({
   async function render(ctx: HostContext, event: SessionContext, timing: Timing) {
     const asked = now();
     const newest = newestId(event.messages);
-    const surface = await surfaceOf(event.sessionID, true, event.model, newest);
+    const surface = await surfaceOf(event.sessionID, true, event.model, newest, timing);
     timing.wait_ms = now() - asked;
+    // Each part of the render after the module's answer is timed: `lap` ends the part
+    // called `name` now and adds its microseconds to the report.
+    const parts = (timing.parts_us ??= {});
+    let lapped = performance.now();
+    const lap = (name: string) => {
+      const at = performance.now();
+      parts[name] = (parts[name] ?? 0) + Math.round((at - lapped) * 1000);
+      lapped = at;
+    };
     timing.view_version = Number.isSafeInteger(surface.view_version) ? surface.view_version! : null;
     // A fork's request is the head's last request rebuilt, with the fork's own messages
     // after it.
@@ -747,13 +782,16 @@ export function createThalamus({
     // none: OpenCode's agent prompt describes its own harness, which a sealed session
     // never runs.
     event.system = typeof surface.system_text === "string" ? [{ type: "text", text: surface.system_text }] : [];
+    lap("head");
     // A session whose plan names a compaction provider renders from its view's plan.
     let rows: StoredRow[] | undefined;
     // The compaction marker the request is built from, if any.
     let marker: string | null = null;
     if (surface.plan) {
       rememberHostMedia(event.messages);
+      lap("media");
       rows = await ctx.session.context({ sessionID: event.sessionID });
+      lap("rows");
       let messages: readonly Message[] = event.messages;
       // After a compaction marker, OpenCode builds the request only from the marker on.
       // The rows the view keeps below the marker are read back from OpenCode through
@@ -765,7 +803,9 @@ export function createThalamus({
         messages = [...below.rows.flatMap((row) => restoreRow(row, event.model)), ...messages];
         rows = [...below.rows, ...rows];
       }
+      lap("below");
       event.messages = asRequestMessages(renderWithPlan(messages, rows, surface.plan, await clean(), epoch));
+      lap("plan");
     }
     // A session without a compaction plan leaves out the signed reasoning its signed floor
     // retired (a changed tool set makes the model provider refuse it): the parts the
@@ -784,11 +824,13 @@ export function createThalamus({
       rows ??= await ctx.session.context({ sessionID: event.sessionID });
       event.messages = asRequestMessages(withRides(event.messages, rows, items, epoch));
     }
+    lap("rides");
     // Plan notes go in last, after the user messages they follow, so nothing above sees
     // them as stored messages.
     const placed = placePlanNotes(event.messages, surface.plan_notes);
     event.messages = asRequestMessages(placed.messages);
     timing.missing = placed.missing;
+    lap("notes");
     // The run's output cap (runner contract `max_output_tokens`): never above what the
     // send asked for, nor above the model's own limit, which OpenCode puts here first.
     const cap = surface.limits?.max_output_tokens;
@@ -801,6 +843,7 @@ export function createThalamus({
       // The provider's own JSON schema for the tool's input, passed through.
       input: structuredClone(inputSchema(tool)) as SessionContext["tools"][string]["input"],
     }]));
+    lap("tools");
     if (surface.install === true) await confirm(event.sessionID, surface.generation, true);
     // The request as handed to OpenCode, for a fork to rebuild and check. A digest that
     // can't be computed leaves the request unrecorded, so no fork is based on it; the
@@ -815,6 +858,7 @@ export function createThalamus({
         onError(error);
       }
     }
+    lap("digest");
   }
 
   // A fork's model request (llm-runner `fork_answer`), in the head's empty child session.

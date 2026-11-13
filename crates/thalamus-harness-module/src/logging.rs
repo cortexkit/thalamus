@@ -72,6 +72,49 @@ pub(crate) fn step_render(session: &str, report: &serde_json::Value) -> Result<(
     Ok(())
 }
 
+/// The parts a render's report times, in the order a render does them: the request to
+/// the module until its response's headers, reading the response's body, parsing it;
+/// then the plugin's own work: checking the plan's tools and setting the system text,
+/// noting the request's media, reading the session's rows from the host, rebuilding the
+/// rows kept below a compaction marker, rendering the messages from the plan, placing
+/// rides (messages sent to the agent that the module delivered with a tool's result, so
+/// they follow that result), placing plan notes, building the tool list, and digesting
+/// the request for a fork.
+const RENDER_PARTS: [&str; 11] = [
+    "headers", "body", "parse", "head", "media", "rows", "below", "plan", "rides", "notes", "tools",
+];
+
+/// Log where a render's time went, when its report says (`parts_us`, microseconds by
+/// part, which a plugin built before the member existed doesn't send): one line,
+/// `step render parts session=<id> answer_chars=<n> headers_us=<n> ... digest_us=<n>`,
+/// with `-` for a part the render didn't do. `answer_chars` is the length of the
+/// module's answer as the plugin read it.
+pub(crate) fn step_render_parts(session: &str, report: &serde_json::Value) {
+    let Some(parts) = report["parts_us"].as_object() else {
+        return;
+    };
+    let part = |name: &str| Ms(parts.get(name).and_then(serde_json::Value::as_u64));
+    let [headers, body, parse, head, media, rows, below, plan, rides, notes, tools] =
+        RENDER_PARTS.map(&part);
+    tracing::info!(target: "step_render", session, answer_chars = %part("answer_chars"),
+        headers_us = %headers, body_us = %body, parse_us = %parse, head_us = %head,
+        media_us = %media, rows_us = %rows, below_us = %below, plan_us = %plan,
+        rides_us = %rides, notes_us = %notes, tools_us = %tools, digest_us = %part("digest"),
+        "step render parts");
+}
+
+/// Log how the module spent one model request's exchange with the plugin, from the
+/// request's arrival to its answer's return, in microseconds: `admit_us` before the
+/// route's handler is called (the checks every plugin request passes), `handler_us` in
+/// the handler (what the `step answer` line breaks down), `keep_us` around the handler
+/// (finding an answer kept for the request id, and keeping this one), and `after_us`
+/// from there to the return.
+pub(crate) fn step_exchange(session: &str, [admit, handler, keep, after]: [u64; 4]) {
+    tracing::info!(target: "step_render", session, elapsed_us = admit + handler + keep + after,
+        admit_us = admit, handler_us = handler, keep_us = keep, after_us = after,
+        "step exchange");
+}
+
 /// Milliseconds since `started`, for the timings the module logs.
 pub(crate) fn elapsed_ms(started: std::time::Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)

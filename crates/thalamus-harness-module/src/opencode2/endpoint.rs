@@ -374,6 +374,8 @@ impl Endpoint {
     }
 
     pub async fn exchange(&self, token: &str, path: &str, value: Value) -> (StatusCode, Value) {
+        // A model request's exchange is timed from here ([`crate::logging::step_exchange`]).
+        let arrived = std::time::Instant::now();
         if !matches!(
             path,
             SURFACE
@@ -493,27 +495,50 @@ impl Endpoint {
         // reply) with the answer it gave, rather than running again. The plugin's request
         // id is optional here.
         let model_step = path == SURFACE && value["step"] == true;
-        let result = match crate::runner::answers::request_id(&value)
+        let admitted = arrived.elapsed();
+        // The microseconds the route's own handler took, set when it returns.
+        let handled = std::sync::atomic::AtomicU64::new(0);
+        let id = crate::runner::answers::request_id(&value)
             .filter(|_| answered_once(path))
-            .map(str::to_owned)
-        {
-            Some(id) => {
-                self.runner
-                    .answer_once(&reference, path, &id, || {
-                        self.request(&key, &reference, &session, path, value)
-                    })
-                    .await
+            .map(str::to_owned);
+        let handle = {
+            let (key, reference, session, handled) = (&key, &reference, &session, &handled);
+            move || async move {
+                let started = std::time::Instant::now();
+                let answer = self.request(key, reference, session, path, value).await;
+                handled.store(
+                    started.elapsed().as_micros() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                answer
             }
+        };
+        let result = match id {
+            Some(id) => self.runner.answer_once(&reference, path, &id, handle).await,
             // Legacy id-less calls keep request facts and guards only in memory and
             // lose them at restart; no current plugin uses this compatibility branch.
-            None => self.request(&key, &reference, &session, path, value).await,
+            None => handle().await,
         };
+        let answered = arrived.elapsed();
         let result = result.and_then(|answer| {
             if model_step {
                 self.restore_request_guards(&reference)?;
             }
             Ok(answer)
         });
+        if model_step {
+            let handler = handled.load(std::sync::atomic::Ordering::Relaxed);
+            let micros = |time: std::time::Duration| time.as_micros() as u64;
+            crate::logging::step_exchange(
+                &session,
+                [
+                    micros(admitted),
+                    handler,
+                    micros(answered - admitted).saturating_sub(handler),
+                    micros(arrived.elapsed() - answered),
+                ],
+            );
+        }
         // A model step or a tool call that needs a module which is only away: the plugin
         // asks again, as it does while this module is starting, and nothing was recorded
         // for the request. Other paths never answer this way.
@@ -895,6 +920,7 @@ impl Endpoint {
             }
             STEP_RENDERED => {
                 crate::logging::step_render(session, &value)?;
+                crate::logging::step_render_parts(session, &value);
                 // The plan notes whose anchor message the request no longer rendered.
                 let missing: Vec<String> = value["plan_notes_missing"]
                     .as_array()
