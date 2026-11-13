@@ -999,6 +999,10 @@ pub(crate) trait LateSource: Send + Sync {
     /// Send one tool call to the provider.
     async fn request(&self, body: Value) -> Result<Value, Outcome>;
 
+    /// [`Self::request`], keeping what a failure's plain outcome drops: whether the
+    /// route's open or the request itself failed, and the daemon's own refusal code.
+    /// The feed needs the code to tell a scope that has ended for good from a route
+    /// worth trying again.
     async fn request_detailed(&self, body: Value) -> Result<Value, LateReadError> {
         self.request(body).await.map_err(Into::into)
     }
@@ -1010,10 +1014,16 @@ pub(crate) trait LateSource: Send + Sync {
     }
 }
 
+/// Why one read of a late-results feed through one source failed.
 #[derive(Debug)]
 pub(crate) struct LateReadError {
+    /// The failure as a tool call's outcome, for callers that only need that.
     outcome: Outcome,
+    /// `open` when the route to the provider could not be opened, `read` when the
+    /// request on it failed.
     stage: &'static str,
+    /// The refusal's code as the daemon or the provider gave it (`scope_ended`, say), or
+    /// a name for the outcome when there was none.
     code: String,
 }
 impl From<Outcome> for LateReadError {
@@ -1143,6 +1153,8 @@ struct FeedState {
     polling: bool,
 }
 
+/// A feed's run of failed reads, kept by its poller so the log says when reads start
+/// failing and when they recover, once each, not once per read.
 #[derive(Default)]
 struct ReadHealth {
     failures: u64,
@@ -1172,12 +1184,17 @@ impl ReadHealth {
     }
 }
 
-/// `provider`'s feed for the module whose ledger is `ledger`, shared by everyone reading
-/// it. A process may hold several ledgers (tests do), so feeds are kept per ledger too; a
-/// feed holds its ledger, so the ledger's address names one ledger while the feed lives.
+/// The feeds of the module whose ledger is `ledger`, one per provider, each shared by
+/// everyone reading it. A process may hold several ledgers (tests do), so feeds are kept
+/// per ledger, under the ledger's address; the entry is dropped once the ledger is gone,
+/// before its address can name another.
 struct LedgerFeeds {
     ledger: Weak<<SharedLedger as std::ops::Deref>::Target>,
     providers: HashMap<String, Weak<LateFeed>>,
+    /// The scopes the daemon said have ended, for every feed of this ledger. Kept while
+    /// the ledger lives, not only while a feed does: a feed stops when it has no source
+    /// left, and a session still recorded would otherwise offer its ended scope to the
+    /// next feed again.
     ended_scopes: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 type Feeds = HashMap<usize, LedgerFeeds>;

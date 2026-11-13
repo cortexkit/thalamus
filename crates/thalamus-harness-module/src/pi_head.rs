@@ -109,9 +109,10 @@ struct HostedPi {
     /// The session file the module started Pi on.
     session_file: PathBuf,
     attach: tokio::sync::watch::Sender<AttachState>,
-    /// When this instance took the Pi's RPC pipe on; none while it hasn't yet, and once
-    /// a session was first bound to the Pi since.
-    adopted_at: Option<std::time::Instant>,
+    /// When this instance took the Pi's RPC pipe on, by launching the Pi or by adopting
+    /// it from its holder; none while it hasn't yet, and once a session was first bound
+    /// to the Pi since.
+    taken_on_at: Option<std::time::Instant>,
 }
 
 /// The answer to an attach of a held Pi the module hasn't adopted yet: the extension waits
@@ -506,7 +507,7 @@ impl PiHeadHost {
                 rpc: Some(rpc),
                 session_file,
                 attach,
-                adopted_at: Some(std::time::Instant::now()),
+                taken_on_at: Some(std::time::Instant::now()),
             },
         );
         state
@@ -554,7 +555,7 @@ impl PiHeadHost {
                 rpc: None,
                 session_file,
                 attach,
-                adopted_at: None,
+                taken_on_at: None,
             },
         );
     }
@@ -792,17 +793,18 @@ impl PiHeadHost {
             (current.reference.clone(), abandoned)
         };
         // A held Pi outlives module restarts, and nothing can be handed to it until its
-        // extension opens the session again in this instance. Said once per adoption, with
-        // how long that took, so the log shows how long sends to it waited.
-        let adopted_at = self
+        // extension opens the session in this instance. Said once each time this instance
+        // takes a Pi on (a launch or an adoption), with how long the open took, so the log
+        // shows how long sends to it waited.
+        let taken_on_at = self
             .hosted
             .lock()
             .unwrap()
             .get_mut(token)
-            .and_then(|pi| pi.adopted_at.take());
-        if let Some(adopted_at) = adopted_at.filter(|_| held) {
+            .and_then(|pi| pi.taken_on_at.take());
+        if let Some(taken_on_at) = taken_on_at.filter(|_| held) {
             tracing::info!(target: "pi_head", session = %reference, key,
-                since_adoption_ms = adopted_at.elapsed().as_millis() as u64,
+                since_taken_on_ms = taken_on_at.elapsed().as_millis() as u64,
                 "a held Pi's session is bound to it in this module instance");
         }
         self.abandon_handed(&reference, abandoned);
