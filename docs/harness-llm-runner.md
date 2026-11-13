@@ -345,7 +345,13 @@ can miss the provider's prompt cache and rewrite the whole conversation. The mod
 forwards it on `route.account_for` only for the run's own model and only when routing
 advertises `account_warm_credential`. Routing alone decides whether it matters.
 Capabilities are learned by a background `role.describe` on the existing routing
-route; account questions never wait for it. Unknown support omits a new hint.
+route, started at module startup and when a routing identity is first discovered.
+A question without a hint never waits for describe. A question with a valid hint
+can wait up to 300 ms for a pending read, within the account question's overall
+two-second routing budget, not in addition to it. If support is still unknown at
+that bound, the hint is omitted and one warning per routing identity records that
+fact without the value. A failed read is retried only on a later question after
+30 seconds; questions during that spacing do not wait.
 For a retried plugin request id, the first hint decision (including no hint) is kept
 with its admission attempt, so a retry after a module restart repeats the same
 question even if capabilities or the plugin's hint changed.

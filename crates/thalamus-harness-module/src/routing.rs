@@ -22,7 +22,8 @@ pub(crate) mod tests;
 pub(crate) use outbox::ParkedSink;
 use outbox::{Next, Pushed};
 
-const TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(2);
+const WARM_HINT_WAIT: Duration = Duration::from_millis(300);
 
 /// How many of the outbox's oldest observations the relay holds in memory
 /// ([`outbox::Outbox`]). The outbox itself has no bound: while routing is away it keeps
@@ -125,15 +126,24 @@ pub(crate) trait Provider: Send + Sync {
     async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, CallFailure>;
     /// The routing module to ask, or why there is none to ask.
     async fn discover(&self) -> Result<String, Undiscovered>;
-    /// A snapshot of the router's advertised optional groups. Reading it never waits
-    /// for a describe response; unknown groups remain available to later readers.
+    /// The optional groups routing's `role.describe` says it reads, including names
+    /// this build does not know. `None` means not read yet or a failed read: do not
+    /// send optional members on that evidence.
     fn capabilities(&self, _module: &str) -> Option<BTreeSet<String>> {
         None
     }
+    /// The routing module and its current capability snapshot, starting a background
+    /// read if needed. A `None` snapshot means not yet read or failed, so optional
+    /// members must be omitted unless a subsequent read establishes support.
     async fn target(&self) -> Result<(String, Option<BTreeSet<String>>), Undiscovered> {
         let module = self.discover().await?;
         let capabilities = self.capabilities(&module);
         Ok((module, capabilities))
+    }
+    /// Wait only for a capability read already in flight. Return `None` immediately
+    /// if no read is pending, or when it fails; the caller bounds this wait.
+    async fn wait_capabilities(&self, module: &str) -> Option<BTreeSet<String>> {
+        self.capabilities(module)
     }
 }
 
@@ -772,6 +782,7 @@ pub(crate) struct Relay {
     counters: Arc<Counters>,
     // Retain keys after run end so late replies cannot log the same run again.
     no_choice_logged: Mutex<BTreeSet<(String, String)>>,
+    hint_wait_warned: Mutex<BTreeSet<String>>,
     /// The held admissions routing has been told of as `account_limit_exhausted`, by
     /// admission id, until their run releases them. A run ending on a rate limit routing
     /// never heard of this way backs its last admission's account off instead (see
@@ -811,7 +822,8 @@ impl Relay {
     }
 
     /// A relay asking `provider`, its observations stored in `store`'s outbox. It starts
-    /// sending at once, beginning with whatever an earlier run left there.
+    /// sending at once, beginning with whatever an earlier run left there, and primes
+    /// routing discovery in the background before any session asks for an account.
     pub(crate) fn open(
         provider: Arc<dyn Provider>,
         store: Arc<cortexkit_store::SqliteStore>,
@@ -826,6 +838,12 @@ impl Relay {
             outbox.clone(),
             deadline,
         ));
+        let startup = provider.clone();
+        tokio::spawn(async move {
+            // Discovery primes capability knowledge before sessions ask for accounts.
+            // Missing identity, routing or a connection must never hold up module start.
+            let _ = tokio::time::timeout(TIMEOUT, startup.discover()).await;
+        });
         Ok(Arc::new(Self {
             provider,
             latest: Mutex::new(BTreeMap::new()),
@@ -838,6 +856,7 @@ impl Relay {
             stopping,
             counters,
             no_choice_logged: Mutex::new(BTreeSet::new()),
+            hint_wait_warned: Mutex::new(BTreeSet::new()),
             limited: Mutex::new(BTreeSet::new()),
             account_events: Mutex::new(BTreeMap::new()),
         }))
@@ -1032,15 +1051,47 @@ impl Relay {
         .await
     }
 
-    /// Freeze this decision before asking an idempotent admission. An account switch
-    /// can rewrite a whole conversation's prompt cache; only a declaring router may
-    /// receive the credential the session is already warm on.
+    /// The caller's hint only when routing declares that it reads one, using a fresh
+    /// routing budget. Callers store the answer with the admission attempt so a
+    /// repeated request asks the same question.
+    #[cfg(test)]
     pub(crate) async fn warm_hint(&self, hint: Option<&str>) -> Option<String> {
+        self.warm_hint_until(hint, tokio::time::Instant::now() + TIMEOUT)
+            .await
+    }
+
+    /// The hint to send: the caller's hint only when routing declares that it reads
+    /// one. The caller stores this answer with the admission attempt so a repeat of
+    /// the same request asks the same question. Keeping a warm account can avoid an
+    /// account switch that rewrites the conversation's prompt cache. A pending read
+    /// gets at most 300 ms, counted inside the caller's existing routing deadline.
+    pub(crate) async fn warm_hint_until(
+        &self,
+        hint: Option<&str>,
+        deadline: tokio::time::Instant,
+    ) -> Option<String> {
         let hint = hint?;
-        let (_, capabilities) = tokio::time::timeout(TIMEOUT, self.provider.target())
+        let (module, mut capabilities) = tokio::time::timeout_at(deadline, self.provider.target())
             .await
             .ok()?
             .ok()?;
+        if capabilities.is_none() {
+            let bound = deadline.min(tokio::time::Instant::now() + WARM_HINT_WAIT);
+            match tokio::time::timeout_at(bound, self.provider.wait_capabilities(&module)).await {
+                Ok(names) => capabilities = names,
+                Err(_) => {
+                    if self
+                        .hint_wait_warned
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(module.clone())
+                    {
+                        tracing::warn!(target: "routing", module,
+                            "a warm-account hint was left out: routing's capabilities were not known in time");
+                    }
+                }
+            }
+        }
         capabilities
             .as_ref()
             .is_some_and(|names| {
@@ -1062,6 +1113,37 @@ impl Relay {
         admission_id: Option<String>,
         now: impl Fn() -> u64,
     ) -> Selection {
+        self.select_with_hint_until(
+            session,
+            run,
+            provider,
+            model,
+            hold_wait_max_s,
+            warm_credential,
+            decision_id,
+            admission_id,
+            tokio::time::Instant::now() + TIMEOUT,
+            now,
+        )
+        .await
+    }
+
+    /// Use the account question's absolute deadline, shared with its capability wait
+    /// and any expired-admission retry, rather than starting another routing budget.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn select_with_hint_until(
+        self: &Arc<Self>,
+        session: &str,
+        run: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: Option<u64>,
+        warm_credential: Option<&str>,
+        decision_id: Option<&str>,
+        admission_id: Option<String>,
+        deadline: tokio::time::Instant,
+        now: impl Fn() -> u64,
+    ) -> Selection {
         let counters = &self.counters.account_for;
         counters.total.fetch_add(1, Ordering::Relaxed);
         let mut expired = false;
@@ -1074,7 +1156,7 @@ impl Relay {
             _ => None,
         };
         let id = admission_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let result = tokio::time::timeout(TIMEOUT, async {
+        let result = tokio::time::timeout_at(deadline, async {
             let (module, _) = self.provider.target().await.map_err(|why| match why {
                 Undiscovered::NoRouter => AccountForError::NoRouter,
                 Undiscovered::Unavailable => AccountForError::Unavailable,

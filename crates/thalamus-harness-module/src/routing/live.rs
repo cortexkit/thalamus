@@ -288,6 +288,10 @@ impl Provider for Live {
         self.target_for(true).await
     }
 
+    async fn wait_capabilities(&self, module: &str) -> Option<BTreeSet<String>> {
+        advertisement::wait(self, module).await
+    }
+
     async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, CallFailure> {
         let identity = self.identity.clone().ok_or(CallFailure::Unreachable)?;
         let connection = self

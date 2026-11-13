@@ -7,6 +7,7 @@ use super::*;
 use crate::routing::tests::Fake;
 use crate::routing::Relay;
 use std::sync::atomic::Ordering::SeqCst;
+use std::time::Duration;
 
 /// The runner's clock when the host's final attempt fails, in Unix milliseconds.
 const FAILED_AT: u64 = 1_767_225_600_000;
@@ -931,12 +932,22 @@ struct Scripted {
     asked: std::sync::Mutex<Vec<Value>>,
     answers: std::sync::Mutex<std::collections::VecDeque<Result<Value, Value>>>,
     capabilities: std::sync::Mutex<Option<std::collections::BTreeSet<String>>>,
+    wait_for_capabilities: std::sync::atomic::AtomicBool,
+    hang_account: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
 impl crate::routing::Provider for Scripted {
     fn capabilities(&self, _: &str) -> Option<std::collections::BTreeSet<String>> {
         self.capabilities.lock().unwrap().clone()
+    }
+    async fn wait_capabilities(&self, _: &str) -> Option<std::collections::BTreeSet<String>> {
+        if self.wait_for_capabilities.load(SeqCst) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Some(["account_warm_credential".into()].into())
+        } else {
+            self.capabilities.lock().unwrap().clone()
+        }
     }
     async fn call(
         &self,
@@ -948,6 +959,9 @@ impl crate::routing::Provider for Scripted {
             return Ok(json!({}));
         }
         self.asked.lock().unwrap().push(params);
+        if self.hang_account.load(SeqCst) {
+            return std::future::pending().await;
+        }
         self.answers
             .lock()
             .unwrap()
@@ -1073,6 +1087,44 @@ async fn warm_hint_retries_keep_the_first_hint_even_across_a_relay_restart() {
     assert_eq!(asked[0], asked[1]);
     assert_eq!(asked[1], asked[2]);
     assert_eq!(asked[0]["warm_credential"], "oauth:anthropic:first-made-up");
+}
+
+#[tokio::test(start_paused = true)]
+async fn warm_wait_uses_the_account_questions_existing_deadline() {
+    let (f, session, routing) = scripted(vec![]).await;
+    routing.wait_for_capabilities.store(true, SeqCst);
+    routing.hang_account.store(true, SeqCst);
+    let mut request = account_for("warm-shared-deadline");
+    request["warm_credential"] = json!("x");
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        f.runner.route_account(&session, &request).await,
+        Value::Null
+    );
+    assert_eq!(started.elapsed(), crate::routing::TIMEOUT);
+    assert_eq!(routing.asked.lock().unwrap()[0]["warm_credential"], "x");
+}
+
+#[tokio::test(start_paused = true)]
+async fn warm_waits_decision_is_frozen_before_a_retry_and_relay_restart() {
+    let (f, session, routing) = scripted(vec![chosen("a"), chosen("a"), chosen("a")]).await;
+    routing.wait_for_capabilities.store(true, SeqCst);
+    let mut request = account_for("warm-wait-frozen");
+    request["warm_credential"] = json!("x");
+    let started = tokio::time::Instant::now();
+    f.runner.route_account(&session, &request).await;
+    assert_eq!(started.elapsed(), Duration::from_millis(100));
+    routing.wait_for_capabilities.store(false, SeqCst);
+    request["warm_credential"] = json!("y");
+    f.runner.route_account(&session, &request).await;
+    f.runner.set_routing(Relay::new(routing.clone()));
+    request.as_object_mut().unwrap().remove("warm_credential");
+    f.runner.route_account(&session, &request).await;
+    let asked = routing.asked.lock().unwrap();
+    assert_eq!(asked.len(), 3);
+    assert_eq!(asked[0]["warm_credential"], "x");
+    assert_eq!(asked[0], asked[1]);
+    assert_eq!(asked[1], asked[2]);
 }
 
 #[tokio::test]

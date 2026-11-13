@@ -195,6 +195,7 @@ impl Runner {
         withholds: impl FnOnce(&crate::routing::Selection) -> bool,
     ) -> crate::routing::Selection {
         use crate::routing::Selection;
+        let deadline = tokio::time::Instant::now() + crate::routing::TIMEOUT;
         let relay = self
             .store
             .routing
@@ -249,15 +250,19 @@ impl Runner {
                     hold_wait_max_s,
                     warm_credential,
                     request_id,
+                    deadline,
                 )
                 .await
             }
             (None, _) => {
                 let hint = relay
-                    .warm_hint(crate::routing::warm_credential(session, warm_credential))
+                    .warm_hint_until(
+                        crate::routing::warm_credential(session, warm_credential),
+                        deadline,
+                    )
                     .await;
                 relay
-                    .select_with_hint(
+                    .select_with_hint_until(
                         session,
                         &run.run_id,
                         provider,
@@ -266,6 +271,7 @@ impl Runner {
                         hint.as_deref(),
                         run.route_decision_id.as_deref(),
                         None,
+                        deadline,
                         || self.now(),
                     )
                     .await
@@ -308,9 +314,12 @@ impl Runner {
         hold_wait_max_s: Option<u64>,
         warm_credential: Option<&Value>,
         request_id: &str,
+        deadline: tokio::time::Instant,
     ) -> crate::routing::Selection {
         // A restarted module has unknown capabilities again. Replaying an admission
         // must nevertheless repeat its original hint, including an explicit absence.
+        // If the store cannot read that decision, answer Unavailable rather than ask
+        // without a hint: different hints under one admission id are different questions.
         let (epoch, plan) = self.answer_scope(session);
         let kept = self.store.read(session, |tx| {
             tx.request_answer(
@@ -324,7 +333,10 @@ impl Runner {
             Ok(Some(_)) => None,
             Ok(None) => {
                 relay
-                    .warm_hint(crate::routing::warm_credential(session, warm_credential))
+                    .warm_hint_until(
+                        crate::routing::warm_credential(session, warm_credential),
+                        deadline,
+                    )
                     .await
             }
             Err(_) => return crate::routing::Selection::of(Admission::Unavailable("store")),
@@ -357,7 +369,7 @@ impl Runner {
         let mut asked = 0;
         loop {
             let selection = relay
-                .select_with_hint(
+                .select_with_hint_until(
                     session,
                     &run.run_id,
                     provider,
@@ -366,6 +378,7 @@ impl Runner {
                     hint.as_deref(),
                     run.route_decision_id.as_deref(),
                     Some(crate::routing::admission_id(session, request_id, attempt)),
+                    deadline,
                     || self.now(),
                 )
                 .await;

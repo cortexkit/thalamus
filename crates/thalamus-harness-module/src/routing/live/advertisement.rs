@@ -1,15 +1,28 @@
 use super::*;
 use std::time::{Duration, Instant};
 
-/// Capabilities are fetched in the background, so account questions never wait for
-/// a describe response. Failed lookups retry only on later account questions, never
-/// periodically while the relay is idle.
-#[derive(Default)]
+/// What routing's `role.describe` says it supports. `attempted` spaces failed reads,
+/// `fetching` prevents duplicate in-flight reads and cancels obsolete ones, and
+/// `warned` limits failure logs to one per module identity. `changed` wakes hinted
+/// questions when a read finishes or its routing identity becomes obsolete.
 pub(super) struct Advertisement {
     pub(super) known: Option<BTreeSet<String>>,
     pub(super) attempted: Option<Instant>,
     pub(super) fetching: Option<tokio::task::AbortHandle>,
     warned: BTreeSet<String>,
+    changed: tokio::sync::watch::Sender<()>,
+}
+
+impl Default for Advertisement {
+    fn default() -> Self {
+        Self {
+            known: None,
+            attempted: None,
+            fetching: None,
+            warned: BTreeSet::new(),
+            changed: tokio::sync::watch::channel(()).0,
+        }
+    }
 }
 
 impl Advertisement {
@@ -19,6 +32,7 @@ impl Advertisement {
         if let Some(task) = self.fetching.take() {
             task.abort();
         }
+        self.changed.send_replace(());
     }
 }
 
@@ -92,9 +106,35 @@ pub(super) fn read(live: &Live, module: &str, now: Instant) -> Option<BTreeSet<S
         } else if advertisement.warned.insert(module.clone()) {
             tracing::warn!(target: "routing", module, "routing capabilities could not be read; optional groups remain unknown");
         }
+        advertisement.changed.send_replace(());
     });
     cached.advertisement.fetching = Some(task.abort_handle());
     snapshot
+}
+
+pub(super) async fn wait(live: &Live, module: &str) -> Option<BTreeSet<String>> {
+    // Subscribe before checking the snapshot so a completion cannot be missed
+    // between the state check and the await.
+    let mut changed = live
+        .cached
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .advertisement
+        .changed
+        .subscribe();
+    loop {
+        {
+            let cached = live.cached.lock().unwrap_or_else(|p| p.into_inner());
+            if cached.provider.as_deref() != Some(module) {
+                return None;
+            }
+            if let Some(names) = &cached.advertisement.known {
+                return Some(names.clone());
+            }
+            cached.advertisement.fetching.as_ref()?;
+        }
+        changed.changed().await.ok()?;
+    }
 }
 
 pub(super) fn decode(bytes: &[u8]) -> Option<BTreeSet<String>> {
