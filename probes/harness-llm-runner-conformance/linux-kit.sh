@@ -228,8 +228,10 @@ cargo test --locked -p thalamus-harness-module --lib -j "$jobs" -- \
 real_status=${PIPESTATUS[0]}
 # The restart-survival cases (crates/thalamus-harness-module/tests/restart_survival_real.rs),
 # one at a time: each runs the module under its own daemon, the pin built above, with the
-# real OpenCode 2, Claude Code and Pi checked at the top. Only this step enables the
-# feature the file needs. Its budget covers building the test and every case; past it,
+# real OpenCode 2, Claude Code and Pi checked at the top. This includes daemon_shutdown's
+# checks that servers and helper processes are gone after daemon shutdown.
+# Only this step enables the feature the file needs.
+# Its budget covers building the test and every case; past it,
 # timeout stops the run and the step's status is 124.
 restart_budget=${LINUX_KIT_RESTART_SURVIVAL_BUDGET:-60m}
 THALAMUS_SUBCONSCIOUS_BIN="$CK_SUBC_BIN" timeout --kill-after=1m "$restart_budget" \

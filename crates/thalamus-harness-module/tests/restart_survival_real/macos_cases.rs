@@ -1,6 +1,7 @@
 //! Real macOS process-group/NOTE_EXIT cases. All hosts and the supervising daemon are real;
 //! only the model service and the core's scope/plan owner are private stand-ins.
 
+pub(super) use super::super::held_hosts::{hosted_pi, settled};
 use super::*;
 #[cfg(all(feature = "runner-crash-hooks", debug_assertions))]
 use std::os::unix::fs::PermissionsExt;
@@ -36,61 +37,6 @@ pub(super) fn release_model(mock: &Mock) {
         .status()
         .unwrap()
         .success());
-}
-
-pub(super) async fn settled(rig: &Rig, harness: &str, session: &str, run: &str) -> Value {
-    let deadline = Instant::now() + MODULE_START;
-    loop {
-        let result = rig
-            .session_call_for(harness, session, "run.status", json!({"run_id":run}))
-            .await;
-        if !matches!(result["state"].as_str(), Some("active" | "pending")) {
-            return result;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "run stayed open: {result}\n{}",
-            logs(&rig.root)
-        );
-        sleep(Duration::from_millis(100)).await;
-    }
-}
-
-pub(super) async fn hosted_pi(rig: &Rig, mock: &Mock, name: &str) -> (Head, HolderRecord, String) {
-    let data = rig.module_data().await;
-    let head = rig.add_head(&data, mock, name);
-    let before = head.running().await;
-    let header: Value = serde_json::from_str(
-        std::fs::read_to_string(&before.pi.as_ref().unwrap().session_file)
-            .unwrap()
-            .lines()
-            .next()
-            .unwrap(),
-    )
-    .unwrap();
-    let session = header["id"].as_str().unwrap().to_owned();
-    let deadline = Instant::now() + MODULE_START;
-    loop {
-        let stored = rig
-            .session_call_for("pi", &session, "session.head", json!({}))
-            .await;
-        if stored.get("first_ordinal").is_some_and(Value::is_number) {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "Pi head was not stored: {stored}"
-        );
-        sleep(Duration::from_millis(100)).await;
-    }
-    rig.session_call_for(
-        "pi",
-        &session,
-        "session.adopt",
-        json!({"send_id":"adopt", "plan":no_tools_plan()}),
-    )
-    .await;
-    (head, before, session)
 }
 
 fn descriptor_resources(pid: u32, output_only: bool) -> Vec<String> {

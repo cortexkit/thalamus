@@ -1,7 +1,7 @@
 //! Restart survival against the module as production runs it
-//! (`.cortexkit/internal-docs/designs/restart-survival.md`). Every case here kills,
-//! restarts or drains the module, so the in-process rigs can't run it: they stop the
-//! server on a restart. The rig instead runs the module as a child of the pinned daemon,
+//! (`.cortexkit/internal-docs/designs/restart-survival.md`). Cases here kill,
+//! restart or drain the module, or shut down its daemon. The in-process rigs can't run
+//! them: they stop the server on a restart. This rig instead runs the module as a child of the pinned daemon,
 //! with the daemon carrying the module's containment across a restart (`carry_containment:
 //! true` in `subc.jsonc`) and the module's own `carry_containment` setting on to match.
 //!
@@ -62,6 +62,12 @@ mod pi_inventory;
 
 #[path = "restart_survival_real/staging.rs"]
 mod staging_cases;
+
+#[path = "restart_survival_real/held_hosts.rs"]
+mod held_hosts;
+
+#[path = "restart_survival_real/daemon_shutdown.rs"]
+mod daemon_shutdown;
 
 #[cfg(target_os = "macos")]
 #[path = "restart_survival_real/fleet.rs"]
@@ -277,6 +283,18 @@ impl Rig {
             .unwrap(),
         )
         .unwrap();
+        let rig = Self {
+            daemon: Some(Self::spawn_daemon(&root, &daemon_exe)),
+            root,
+            module_exe,
+            hosts,
+            private_node,
+        };
+        rig.wait_for_module_hello().await;
+        rig
+    }
+
+    fn spawn_daemon(root: &Path, daemon_exe: &Path) -> Child {
         let mut command = Command::new(daemon_exe);
         command
             .env_clear()
@@ -291,23 +309,27 @@ impl Rig {
             // A test daemon places nothing in the machine's cgroup tree. Its containment
             // is then the module's process group, the one the daemon keeps on macOS.
             .env("SUBC_CGROUP_PLACEMENT", "disabled")
-            .current_dir(&root)
+            .current_dir(root)
             .stdin(Stdio::null())
-            .stdout(std::fs::File::create(root.join("daemon.log")).unwrap())
-            .stderr(std::fs::File::create(root.join("daemon.stderr")).unwrap());
+            .stdout(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(root.join("daemon.log"))
+                    .unwrap(),
+            )
+            .stderr(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(root.join("daemon.stderr"))
+                    .unwrap(),
+            );
         // Its own group, so nothing the test runner sends its group reaches the daemon
         // or the module.
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
         process::set_test_child_umask(&mut command);
-        let rig = Self {
-            daemon: Some(command.spawn().unwrap()),
-            root,
-            module_exe,
-            hosts,
-            private_node,
-        };
-        rig.wait_for_module_hello().await;
-        rig
+        command.spawn().unwrap()
     }
 
     fn assert_pis(&self, expected: &[ProcessIdentity]) {

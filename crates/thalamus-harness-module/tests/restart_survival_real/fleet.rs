@@ -1,5 +1,6 @@
 //! Exercise SUBC's placement safety checks on signed Mach-O module executables, using
 //! only the rig's private daemon, binary destination, staging folder and stores.
+use super::held_hosts::{active, live_opencode_servers};
 use super::staging_cases::{config, no_tools_plan};
 use super::*;
 
@@ -198,41 +199,6 @@ impl Rig {
     }
 }
 
-async fn active(rig: &Rig, mock: &Mock, harness: &str, session: &str, send_id: &str) -> String {
-    let mut params = json!({
-        "prompt": format!("HOLD_TURN {send_id}"), "send_id": send_id,
-        "model": {"provider":"probe","model":"probe"},
-    });
-    if harness == "opencode2" {
-        params["plan"] = no_tools_plan();
-    }
-    let sent = rig
-        .session_call_for(harness, session, "session.send", params)
-        .await;
-    let run = sent["run_id"].as_str().expect("a run started").to_owned();
-    let deadline = Instant::now() + MODULE_START;
-    loop {
-        let capture = Command::new("/usr/bin/curl")
-            .args(["-fsS", &format!("http://127.0.0.1:{}/", mock.1)])
-            .output()
-            .unwrap();
-        if String::from_utf8_lossy(&capture.stdout).contains(send_id) {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the model never received {send_id}: {}",
-            logs(&rig.root)
-        );
-        sleep(Duration::from_millis(100)).await;
-    }
-    let status = rig
-        .session_call_for(harness, session, "run.status", json!({"run_id": run}))
-        .await;
-    assert_eq!(status["state"], "active", "{status}");
-    run
-}
-
 async fn shutdown_result(rig: &Rig, harness: &str, session: &str, run: &str) {
     let result = rig
         .session_call_for(harness, session, "run.result", json!({"run_id":run}))
@@ -267,43 +233,6 @@ async fn prime_opencode(rig: &Rig, session: &str) {
         );
         sleep(Duration::from_millis(100)).await;
     }
-}
-
-fn live_opencode_servers(data: &Path) -> usize {
-    fn visit(dir: &Path, pids: &mut std::collections::BTreeSet<u32>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                visit(&path, pids);
-            } else if entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("opencode-host-")
-                && path.extension().is_some_and(|ext| ext == "json")
-            {
-                let Some(record) = std::fs::read(&path)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                else {
-                    continue;
-                };
-                let Ok(identity) =
-                    serde_json::from_value::<ProcessIdentity>(record["process"].clone())
-                else {
-                    continue;
-                };
-                if read_identity(identity.pid).ok().flatten().as_ref() == Some(&identity) {
-                    pids.insert(identity.pid);
-                }
-            }
-        }
-    }
-    let mut pids = Default::default();
-    visit(data, &mut pids);
-    pids.len()
 }
 
 fn crossing(rig: &Rig, target: &Path) {

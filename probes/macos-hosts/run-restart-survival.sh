@@ -88,7 +88,7 @@ case "$MODE" in
     export THALAMUS_PRE_SLICE_2_ROOT="$WORK/production"
     FILTER='test(staging_fleet::fleet_terminal) | test(staging_fleet::fleet_changed)'
     ;;
-  macos) FILTER='test(staging_fleet::cases::macos_) | test(a_start_leaves_paused_holders) | test(a_disable_leaves_no_held_process) | test(a_title_change_cannot_hide_a_real_pi_from_the_test_census) | test(pi_inventory::)' ;;
+  macos) FILTER='test(staging_fleet::cases::macos_) | test(daemon_shutdown::a_daemon_shutdown_) | test(a_start_leaves_paused_holders) | test(a_disable_leaves_no_held_process) | test(a_title_change_cannot_hide_a_real_pi_from_the_test_census) | test(pi_inventory::)' ;;
   *) echo 'usage: run-restart-survival.sh fleet|macos' >&2; exit 2 ;;
 esac
 FILTER=${MACOS_TEST_FILTER:-$FILTER}
