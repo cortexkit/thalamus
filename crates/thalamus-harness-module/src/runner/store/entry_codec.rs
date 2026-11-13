@@ -28,6 +28,16 @@ pub(crate) trait EntryCodec: Sync {
     /// out of its replies when its run rendered tags.
     fn exposed(&self, value: &Value, tag_rendered: bool) -> Value;
     fn describe(&self, value: &Value, tag_rendered: bool) -> Description;
+    /// Host facts recoverable from this body alone, before excluding runner sends.
+    /// `None` asks the harness's reader for facts that only its journal can identify.
+    fn host_parts(&self, _value: &Value) -> Option<Vec<cortexkit_role_llm_runner::read::HostPart>> {
+        None
+    }
+    /// The display projection's key for a stored part. Most profiles use the same key;
+    /// a native synthetic row's single display block can have a positional key instead.
+    fn display_part_key(&self, _value: &Value, part: &str) -> String {
+        part.to_owned()
+    }
     /// The `finish::normalize` source naming how this harness records a model step's
     /// finish reason, or `None` when the contract has no source for it, in which case
     /// the runner reports no normalized `finish` for its sessions.

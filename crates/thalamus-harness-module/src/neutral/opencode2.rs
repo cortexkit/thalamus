@@ -124,6 +124,13 @@ pub fn entry(
                 entry = entry.with_notice(notice.clone());
             }
             entry.speaks_for = known.speaks_for.get(id).cloned();
+            if !known.sent.contains(id) {
+                if let Some(code) = crate::runner::store::entry_codec::opencode2::host_code(row) {
+                    entry.host_parts =
+                        vec![cortexkit_role_compaction::read::HostPart::new("text")
+                            .with_host_code(code)];
+                }
+            }
         }
         "assistant" => {
             if let Some(usage) = usage(&row["tokens"]) {
@@ -143,6 +150,7 @@ pub fn entry(
 /// each tool call's result, by the key [`tool`] reads them under.
 pub fn inputs<'a>(mid: &str, entry: Option<&Entry>, known: &'a Known) -> InputsRef<'a> {
     InputsRef {
+        sent: known.sent.contains(mid),
         notice: known.notices.get(mid),
         speaks_for: known.speaks_for.get(mid),
         generated_under: known.generated_under.get(mid),

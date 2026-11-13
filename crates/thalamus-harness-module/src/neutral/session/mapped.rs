@@ -70,6 +70,7 @@ pub struct Scope {
 /// needlessly, never reuse a stale entry.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Inputs {
+    pub sent: bool,
     pub notice: Option<NoticeOrigin>,
     pub speaks_for: Option<SpeaksFor>,
     pub generated_under: Option<AppliedView>,
@@ -80,6 +81,7 @@ pub struct Inputs {
 /// them, so a kept entry is checked without copying anything.
 #[derive(Debug, Default)]
 pub struct InputsRef<'a> {
+    pub sent: bool,
     pub notice: Option<&'a NoticeOrigin>,
     pub speaks_for: Option<&'a SpeaksFor>,
     pub generated_under: Option<&'a AppliedView>,
@@ -89,6 +91,7 @@ pub struct InputsRef<'a> {
 impl Inputs {
     fn matches(&self, now: &InputsRef<'_>) -> bool {
         self.notice.as_ref() == now.notice
+            && self.sent == now.sent
             && self.speaks_for.as_ref() == now.speaks_for
             && self.generated_under.as_ref() == now.generated_under
             && self.calls.len() == now.calls.len()
@@ -103,6 +106,7 @@ impl Inputs {
 impl InputsRef<'_> {
     fn to_owned(&self) -> Inputs {
         Inputs {
+            sent: self.sent,
             notice: self.notice.cloned(),
             speaks_for: self.speaks_for.cloned(),
             generated_under: self.generated_under.cloned(),

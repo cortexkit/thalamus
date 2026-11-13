@@ -106,6 +106,8 @@ pub(super) enum Kind {
 /// the message and its display marks.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SendFacts {
+    /// A delivery receipt names this message, even when an older send has no sender.
+    pub wrote_message: bool,
     pub sender: Option<String>,
     /// The `send_id` the sender gave the send (llm-runner `send_ids`), the same value a
     /// notice of that send names.
@@ -841,6 +843,7 @@ impl Tx<'_> {
             return Ok(SendFacts::default());
         };
         Ok(SendFacts {
+            wrote_message: true,
             // The record's key names the sender too; readers get the caller's own key,
             // exactly as the send's notices name it, and only beside a sender: a record
             // from before senders were kept holds an owner's key with no one to name.

@@ -328,3 +328,56 @@ fn tool_result_and_attached_images_are_described_as_media_over_their_decoded_byt
     assert_eq!(reference["sha256"], sha256);
     assert_eq!(media[0].path, "$.files[0].data");
 }
+#[test]
+fn only_exact_synthetic_continuation_texts_carry_host_codes() {
+    use cortexkit_role_llm_runner::display::host_codes as contract;
+    let cases = [
+        (
+            CONTINUED_AFTER_INTERRUPTION_TEXT,
+            contract::CONTINUED_AFTER_INTERRUPTION_TEXT,
+            CONTINUED_AFTER_INTERRUPTION,
+            "continued_after_interruption",
+        ),
+        (
+            CONTINUED_AFTER_OUTPUT_LIMIT_TEXT,
+            contract::CONTINUED_AFTER_OUTPUT_LIMIT_TEXT,
+            CONTINUED_AFTER_OUTPUT_LIMIT,
+            "continued_after_output_limit",
+        ),
+        (
+            CONTINUED_AFTER_RESTART_TEXT,
+            contract::CONTINUED_AFTER_RESTART_TEXT,
+            CONTINUED_AFTER_RESTART,
+            "continued_after_restart",
+        ),
+    ];
+    for (text, pinned, code, name) in cases {
+        assert_eq!(text.as_bytes(), pinned.as_bytes());
+        assert_eq!(code, name);
+        assert_eq!(
+            host_code(&json!({"type": "synthetic", "text": text})),
+            Some(code)
+        );
+        assert_eq!(host_code(&json!({"type": "user", "text": text})), None);
+        let mut changed = text.to_owned().into_bytes();
+        changed[0] ^= 1;
+        assert_eq!(
+            host_code(&json!({"type": "synthetic", "text": String::from_utf8(changed).unwrap()})),
+            None
+        );
+        for changed in [
+            format!("{text}\n"),
+            format!("prefix {text}"),
+            format!("{text} suffix"),
+        ] {
+            assert_eq!(
+                host_code(&json!({"type": "synthetic", "text": changed})),
+                None
+            );
+        }
+    }
+    assert_eq!(
+        host_code(&json!({"type": "synthetic", "text": "A background job completed."})),
+        None
+    );
+}

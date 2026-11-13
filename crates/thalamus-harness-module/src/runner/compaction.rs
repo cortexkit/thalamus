@@ -742,6 +742,23 @@ impl Runner {
         };
         // Only the messages being mapped can be notices here.
         let mids: Vec<&str> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
+        let codec = super::store::entry_codec::for_session(session)
+            .map_err(|_| unavailable("the entry codec is unreadable"))?;
+        let candidates: Vec<&str> = rows
+            .iter()
+            .filter(|row| codec.host_parts(row).is_some_and(|parts| !parts.is_empty()))
+            .filter_map(|row| row["id"].as_str())
+            .collect();
+        known.sent = self.store.read(session_ref, |tx| {
+            candidates
+                .iter()
+                .filter_map(|mid| match tx.message_send_facts(mid) {
+                    Ok(facts) if facts.wrote_message => Some(Ok((*mid).to_owned())),
+                    Ok(_) => None,
+                    Err(error) => Some(Err(error)),
+                })
+                .collect::<rusqlite::Result<_>>()
+        })?;
         let delivered = self
             .store
             .read(session_ref, |tx| tx.delivered_messages(&mids))
@@ -2065,6 +2082,8 @@ mod before;
 mod before_tests;
 #[cfg(test)]
 mod cost_tests;
+#[cfg(test)]
+mod host_rows_tests;
 mod notes;
 #[cfg(test)]
 mod reuse_tests;

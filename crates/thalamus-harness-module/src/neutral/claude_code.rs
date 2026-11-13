@@ -214,6 +214,7 @@ pub fn inputs<'a>(
     results: &HashMap<String, &'a Value>,
 ) -> InputsRef<'a> {
     InputsRef {
+        sent: false,
         notice: known.notices.get(mid),
         speaks_for: known.speaks_for.get(mid),
         generated_under: known.generated_under.get(mid),

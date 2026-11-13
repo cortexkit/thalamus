@@ -135,7 +135,7 @@ class Mock(BaseHTTPRequestHandler):
         if ref:
             # A reply naming an earlier output by its number, as a rich UI reference.
             answer["choices"][0]["message"]["content"] = "See $$tc(" + ref.group(1) + ")."
-        elif "CUT_TURN" in text:
+        elif "CUT_TURN" in text or "CUT_ONCE_TURN" in asked:
             # An answer cut at its output cap, as a provider ends it ("length"). OpenCode
             # then asks again to continue it.
             answer["choices"][0]["message"]["content"] = "one two three"
@@ -197,7 +197,17 @@ class Mock(BaseHTTPRequestHandler):
         self.send_response(200)
         if body.get("stream"):
             self.send_header("Content-Type", "text/event-stream")
+            if "TRUNCATED_STREAM" in asked:
+                self.send_header("Content-Length", "999999")
             self.end_headers()
+            if "INCOMPLETE_STREAM" in asked or "TRUNCATED_STREAM" in asked:
+                # Output reached the host, but the stream ended before a finish chunk.
+                piece = {"id": "chatcmpl-probe", "object": "chat.completion.chunk", "created": 1,
+                         "model": "probe", "choices": [{"index": 0, "delta": {
+                             "role": "assistant", "content": "A partial answer."}, "finish_reason": None}]}
+                self.wfile.write(("data: " + json.dumps(piece) + "\n\n").encode())
+                self.wfile.flush()
+                return
             if "LIVE_EVENTS" in text:
                 reasoning = {"id": "chatcmpl-probe", "object": "chat.completion.chunk", "created": 1,
                              "model": "probe", "choices": [{"index": 0, "delta": {"reasoning_content": "Check the tool before answering."}, "finish_reason": None}]}

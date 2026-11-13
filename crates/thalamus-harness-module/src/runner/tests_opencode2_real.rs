@@ -14276,10 +14276,10 @@ async fn real_opencode2_tag_read_of_a_native_synthetic_message_says_host_with_th
     let decoded: cortexkit_role_llm_runner::read::TagReadAnswer =
         serde_json::from_value(on.clone()).unwrap();
     assert!(decoded.host && decoded.host_code.is_none());
-    // OpenCode 2 marks no part of any read or display row: its user messages carry no
-    // per-part flag, and a synthetic message's role already says it is host text.
+    // An ordinary synthetic note has no continuation code. Its role still identifies
+    // host text to tag_read, without adding part facts to reads or display rows.
     let read_on = rig.call(&binding, "session.read", facts.clone()).await;
-    assert_eq!(read_on, read, "no read carries host_parts on OpenCode 2");
+    assert_eq!(read_on, read, "plain synthetic notes carry no host_parts");
     let display = rig
         .call(
             &binding,
@@ -14379,6 +14379,9 @@ async fn real_opencode2_the_vault_accessor_plugin_changes_no_model_request() {
 // Sessions whose compaction provider has no view for the request a step would send.
 #[path = "tests_compaction_moved.rs"]
 mod compaction_moved;
+
+#[path = "tests_opencode2_host_rows.rs"]
+mod host_rows;
 
 /// An OpenCode 2 route whose effects each find themselves already committed on a repeat
 /// of the identical request is answered the same when the module stopped after the

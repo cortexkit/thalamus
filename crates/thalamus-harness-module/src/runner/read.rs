@@ -1615,6 +1615,7 @@ impl Runner {
         options: ReadOptions,
     ) -> Result<Beside, Refusal> {
         let mut beside = Beside::default();
+        let mut sent = false;
         // Claude Code's mid-turn message for a steer reads as its sender's own message
         // (`steer_rows`): a user entry with that send's facts.
         let steer = self.steer_row(session_ref, session, role, mid, message)?;
@@ -1630,6 +1631,7 @@ impl Runner {
                     .store
                     .snapshot(session_ref, |tx| tx.message_send_facts(mid))?,
             };
+            sent = facts.wrote_message;
             if options.display_facts {
                 beside.client_message_id = facts.client_message_id;
             }
@@ -1644,7 +1646,7 @@ impl Runner {
         if !options.display_facts {
             return Ok(beside);
         }
-        beside.host_parts = self.host_parts_of(session_ref, session, mid, role)?;
+        beside.host_parts = self.host_parts_of(session_ref, session, mid, role, message, sent)?;
         if session.harness == crate::claude_code::HARNESS {
             let facts = self.claude_display_facts(session_ref, mid)?;
             let unanswered = self.claude_unanswered(session_ref, mid, &facts)?;
