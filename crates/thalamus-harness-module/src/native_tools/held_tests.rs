@@ -372,6 +372,221 @@ impl LateSource for Feed {
     }
 }
 
+struct RefusingSource {
+    code: &'static str,
+    reads: std::sync::atomic::AtomicUsize,
+}
+#[async_trait]
+impl LateSource for RefusingSource {
+    async fn request(&self, _: Value) -> Result<Value, Outcome> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(Outcome::ProviderError {
+            code: self.code.into(),
+            message: "scope refusal".into(),
+            detail: Value::Null,
+        })
+    }
+}
+fn refusing(code: &'static str) -> Arc<RefusingSource> {
+    Arc::new(RefusingSource {
+        code,
+        reads: Default::default(),
+    })
+}
+
+#[derive(Default)]
+struct ScopedProvider {
+    feed: Arc<Feed>,
+    refusals: std::sync::Mutex<std::collections::BTreeMap<u64, &'static str>>,
+    opens: std::sync::Mutex<Vec<u64>>,
+}
+#[async_trait]
+impl Provider for ScopedProvider {
+    async fn modules(&self) -> Result<Vec<String>, Outcome> {
+        Ok(vec!["aft".into()])
+    }
+    async fn open(
+        &self,
+        module: &str,
+        bind: Option<&subc_protocol::BindIdentity>,
+        scope: Option<&crate::management::SessionScope>,
+    ) -> Result<OpenedRoute, Outcome> {
+        self.open_detailed(module, bind, scope)
+            .await
+            .map_err(|error| error.outcome)
+    }
+    async fn open_detailed(
+        &self,
+        module: &str,
+        _: Option<&subc_protocol::BindIdentity>,
+        scope: Option<&crate::management::SessionScope>,
+    ) -> Result<OpenedRoute, RouteOpenError> {
+        let epoch = scope.unwrap().epoch;
+        self.opens.lock().unwrap().push(epoch);
+        if let Some(code) = self.refusals.lock().unwrap().get(&epoch) {
+            return Err(RouteOpenError {
+                outcome: Outcome::ProviderUnavailable {
+                    provider: module.into(),
+                    message: "refused".into(),
+                },
+                refusal: Some(Box::new(RouteRefusal {
+                    code: Some((*code).into()),
+                    detail: Value::Null,
+                })),
+            });
+        }
+        Ok(OpenedRoute {
+            route: self.feed.clone(),
+            pushes: mpsc::channel(1).1,
+        })
+    }
+}
+impl ScopedProvider {
+    fn source(self: &Arc<Self>, epoch: u64) -> Arc<dyn LateSource> {
+        let mut scope = tests::scope();
+        scope.epoch = epoch;
+        Arc::new(RouteSource::opening(
+            self.clone(),
+            "aft",
+            &format!("head-{epoch}"),
+            None,
+            scope,
+        ))
+    }
+    fn opens(&self, epoch: u64) -> usize {
+        self.opens
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|opened| **opened == epoch)
+            .count()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_waiter_source_tries_other_sources_in_the_same_read() {
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = Arc::new(ScopedProvider::default());
+    for epoch in 0..=50 {
+        provider
+            .refusals
+            .lock()
+            .unwrap()
+            .insert(epoch, "scope_ended");
+        if epoch > 0 {
+            keep_late_source(&ledger, "aft", &format!("dead-{epoch:03}"), || {
+                provider.source(epoch)
+            });
+        }
+    }
+    keep_late_source(&ledger, "aft", "zz-live", || provider.source(100));
+    let feed = late_feed(&ledger, "aft");
+    let waiter = feed.wait("call-a", provider.source(0));
+    tokio::time::sleep(Duration::from_secs(45)).await;
+    provider.feed.add("call-a", "event-a", "from fallback");
+    tokio::time::timeout(LATE_SLOW + Duration::from_millis(2), waiter.woken())
+        .await
+        .expect("failed routes must not consume a waiting interval apiece");
+    for epoch in 0..=50 {
+        assert_eq!(provider.opens(epoch), 1, "epoch {epoch}");
+    }
+    assert_eq!(provider.feed.acks(), [1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ended_scope_is_not_reoffered_when_its_feed_is_recreated() {
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = Arc::new(ScopedProvider::default());
+    provider
+        .refusals
+        .lock()
+        .unwrap()
+        .extend([(1, "scope_ended"), (2, "scope_not_live")]);
+    keep_late_source(&ledger, "aft", "old-head", || provider.source(1));
+    let feed = Arc::downgrade(&late_feed(&ledger, "aft"));
+    tokio::time::sleep(LATE_IDLE + Duration::from_secs(1)).await;
+    assert!(
+        feed.upgrade().is_none(),
+        "no source keeps the retired feed alive"
+    );
+    keep_late_source(&ledger, "aft", "same-head", || provider.source(1));
+    keep_late_source(&ledger, "other-provider", "another-head", || {
+        provider.source(1)
+    });
+    keep_late_source(&ledger, "aft", "not-live-head", || provider.source(2));
+    tokio::time::sleep(LATE_IDLE * 3).await;
+    assert_eq!(
+        provider.opens(1),
+        1,
+        "the daemon's terminal epoch must never be opened again"
+    );
+    assert!(provider.opens(2) >= 2, "scope_not_live is not terminal");
+}
+
+#[tokio::test(start_paused = true)]
+async fn feed_read_failure_and_recovery_logs_name_open_refusals_and_retired_sources() {
+    let log = test_log::Log::default();
+    let _guard = log.enter();
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = Arc::new(ScopedProvider::default());
+    provider
+        .refusals
+        .lock()
+        .unwrap()
+        .extend([(1, "scope_ended"), (2, "scope_not_live")]);
+    keep_late_source(&ledger, "aft", "fallback", || provider.source(2));
+    let feed = late_feed(&ledger, "aft");
+    let _waiter = feed.wait("call-a", provider.source(1));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    provider.refusals.lock().unwrap().remove(&2);
+    tokio::time::sleep(LATE_SLOW + Duration::from_millis(2)).await;
+    let failures = log.events("a provider's late-results feed read started failing");
+    assert_eq!(failures.len(), 1, "{:?}", log.events(""));
+    assert_eq!(failures[0]["code"], "scope_ended");
+    assert_eq!(failures[0]["stage"], "open");
+    assert_eq!(failures[0]["waiters"], 1);
+    assert_eq!(failures[0]["dropped_ended"], 1);
+    let recovered = log.events("a provider's late-results feed reads recovered");
+    assert_eq!(recovered.len(), 1, "{recovered:?}");
+    assert!(recovered[0]["failed_reads"].as_u64().unwrap() >= 2);
+    assert!(recovered[0]["failed_ms"].as_u64().unwrap() >= 5000);
+    assert_eq!(recovered[0]["dropped_ended"], 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiters_route_is_not_delayed_by_fifty_ended_head_sources() {
+    let (_root, ledger) = tests::freeze_ledger();
+    for epoch in 0..50 {
+        keep_late_source(&ledger, "aft", &format!("head-{epoch:03}"), || {
+            refusing("scope_ended")
+        });
+    }
+    let feed = late_feed(&ledger, "aft");
+    let source = Arc::new(Feed::default());
+    let waiter = feed.wait("call-a", source.clone());
+    tokio::time::sleep(Duration::from_secs(45)).await;
+    source.add("call-a", "event-a", "after restart");
+    tokio::time::timeout(LATE_SLOW + Duration::from_millis(2), waiter.woken())
+        .await
+        .expect("ended head sources must not delay the waiting call's own working route");
+    assert_eq!(source.acks(), [1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ended_feed_source_is_never_retried_but_a_not_live_source_is() {
+    let (_root, ledger) = tests::freeze_ledger();
+    let ended = refusing("scope_ended");
+    keep_late_source(&ledger, "ended-provider", "head", || ended.clone());
+    let retryable = refusing("scope_not_live");
+    keep_late_source(&ledger, "retryable-provider", "head", || retryable.clone());
+    let unknown = refusing("unknown_refusal");
+    keep_late_source(&ledger, "unknown-provider", "head", || unknown.clone());
+    tokio::time::sleep(LATE_IDLE * 3).await;
+    assert_eq!(ended.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(retryable.reads.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    assert!(unknown.reads.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+}
+
 fn session(id: &str) -> SessionHandle {
     SessionHandle {
         id: SessionId(id.into()),
@@ -404,6 +619,37 @@ fn overrun(reads: &[(tokio::time::Instant, usize)], expected: &[u64]) -> Vec<u12
             gap - expected
         })
         .collect()
+}
+
+/// Only the first waiter and the last departure change the feed's polling mode;
+/// adding or removing another waiter must not fill the log with duplicate changes.
+#[tokio::test]
+async fn late_feed_logs_only_transitions_between_waiting_and_idle() {
+    let log = test_log::Log::default();
+    let _guard = log.enter();
+    let (_root, ledger) = tests::freeze_ledger();
+    let feed = late_feed(&ledger, "aft");
+    let source = Arc::new(Feed::default());
+    let first = feed.wait("call-a", source.clone());
+    let second = feed.wait("call-b", source.clone());
+    drop(first);
+    drop(second);
+    let third = feed.wait("call-c", source);
+    drop(third);
+    let events = log.events("a provider's late-results feed changed pace");
+    let modes: Vec<_> = events
+        .iter()
+        .map(|event| {
+            (
+                event["pace"].as_str().unwrap(),
+                event["waiters"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        modes,
+        [("waiting", 1), ("idle", 0), ("waiting", 1), ("idle", 0)]
+    );
 }
 
 /// Two calls held at once share one reader of their provider's feed: one read per

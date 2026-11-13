@@ -41,6 +41,68 @@ impl HeadPlanSource for Source {
 /// that arrives meanwhile finds the first one still getting ready.
 struct Slow(ProviderHandle);
 
+struct EndedHeads {
+    provider: ProviderHandle,
+    ended: Arc<std::sync::atomic::AtomicBool>,
+}
+#[async_trait::async_trait]
+impl Provider for EndedHeads {
+    async fn modules(&self) -> Result<Vec<String>, Outcome> {
+        self.provider.modules().await
+    }
+    async fn system_text_default_modules(&self) -> Result<Vec<String>, Outcome> {
+        self.provider.system_text_default_modules().await
+    }
+    async fn modules_providing(&self, capability: &str) -> Result<Vec<String>, Outcome> {
+        self.provider.modules_providing(capability).await
+    }
+    async fn open(
+        &self,
+        module: &str,
+        bind: Option<&subc_protocol::BindIdentity>,
+        scope: Option<&crate::management::SessionScope>,
+    ) -> Result<OpenedRoute, Outcome> {
+        self.open_detailed(module, bind, scope)
+            .await
+            .map_err(|error| error.outcome)
+    }
+    async fn open_detailed(
+        &self,
+        module: &str,
+        bind: Option<&subc_protocol::BindIdentity>,
+        scope: Option<&crate::management::SessionScope>,
+    ) -> Result<OpenedRoute, crate::native_tools::RouteOpenError> {
+        if self.ended.load(std::sync::atomic::Ordering::SeqCst)
+            && scope.is_some_and(|scope| scope.epoch >= 100)
+        {
+            return Err(crate::native_tools::RouteOpenError {
+                outcome: Outcome::ProviderUnavailable {
+                    provider: module.into(),
+                    message: "ended scope".into(),
+                },
+                refusal: Some(Box::new(crate::native_tools::RouteRefusal {
+                    code: Some("scope_ended".into()),
+                    detail: Value::Null,
+                })),
+            });
+        }
+        self.provider.open_detailed(module, bind, scope).await
+    }
+}
+
+struct EpochPlan(u64);
+#[async_trait::async_trait]
+impl HeadPlanSource for EpochPlan {
+    async fn plan(
+        &self,
+        request: &crate::pi_head::OpenRequest,
+    ) -> Result<HeadPlan, crate::runner::Refusal> {
+        let mut plan = Source.plan(request).await?;
+        plan.scope.epoch = self.0;
+        Ok(plan)
+    }
+}
+
 #[async_trait::async_trait]
 impl Provider for Slow {
     async fn modules(&self) -> Result<Vec<String>, Outcome> {
@@ -71,6 +133,7 @@ struct Hosted {
     provider: Arc<FakeProvider>,
     tools: Arc<HeadTools>,
     host: Arc<dyn crate::runner::host::Host>,
+    pi_host: Arc<crate::pi_head::PiHeadHost>,
     key: String,
     reference: String,
     runner: Arc<Runner>,
@@ -106,6 +169,7 @@ async fn hosted_with(serve: impl FnOnce(ProviderHandle) -> Arc<dyn Provider>) ->
     let key = runner.session(&reference).unwrap().unwrap().key;
     let transport = Arc::new(Transport::default());
     transport.set_ingest(runner.clone());
+    let pi_host = host.clone();
     let host = host as Arc<dyn crate::runner::host::Host>;
     Hosted {
         _dir: dir,
@@ -117,6 +181,7 @@ async fn hosted_with(serve: impl FnOnce(ProviderHandle) -> Arc<dyn Provider>) ->
             Some(host.clone()),
         ),
         host,
+        pi_host,
         key,
         reference,
         runner,
@@ -571,6 +636,215 @@ async fn a_held_call_survives_a_module_restart() {
         stored.is_empty(),
         "the late result was left in the feed's store"
     );
+}
+
+/// A restarted module must keep reading while the provider still runs a held call,
+/// not just read once at startup. No sockets are used, so the clock can cover a long
+/// provider execution without making the test wait in real time.
+#[tokio::test(start_paused = true)]
+async fn a_restarted_held_call_keeps_the_waiting_pace_until_its_result_exists() {
+    check_restarted_held_call_waiting_pace(false, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restarted_held_call_keeps_the_waiting_pace_after_feed_read_errors() {
+    check_restarted_held_call_waiting_pace(true, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restarted_unanswered_dispatch_keeps_the_waiting_pace_until_its_result_exists() {
+    check_restarted_held_call_waiting_pace(false, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_inherited_call_is_not_delayed_by_fifty_attached_heads_with_ended_scopes() {
+    let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hosted = hosted_with(|provider| {
+        Arc::new(EndedHeads {
+            provider,
+            ended: ended.clone(),
+        })
+    })
+    .await;
+    for epoch in 100..150 {
+        let request = serde_json::from_value(json!({
+            "session_id":format!("old-head-{epoch}"), "session_file":"/not-opened/session.jsonl",
+            "cwd":"/project", "pi_version":"1.4.0",
+            "model":{"provider":"test","id":"test-model","context_window":1000,"max_output_tokens":200}
+        })).unwrap();
+        let (reference, _) = hosted
+            .runner
+            .open_pi_head(&hosted.pi_host, &EpochPlan(epoch), &request)
+            .await
+            .unwrap();
+        let record = hosted.runner.session(&reference).unwrap().unwrap();
+        assert!(record.head && record.host.is_some() && record.expired_at.is_none());
+        assert!(
+            record.ended_reason.is_none(),
+            "the session stays recorded after its scope ends"
+        );
+    }
+    hosted.bash_answers(json!({"held":{"reason":"running"}}));
+    hosted
+        .provider
+        .result_formats
+        .lock()
+        .unwrap()
+        .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
+    let key = "msg_1/call_ended_heads";
+    let call = bash("call_ended_heads", json!({"command":"sleep 60"}));
+    let (runner, reference) = (hosted.runner.clone(), hosted.reference.clone());
+    hosted.earlier_run(call.clone(), move || {
+        runner
+            .tool_call_record(&reference, key)
+            .unwrap()
+            .is_some_and(|record| record.state == CallState::Held)
+    });
+    crate::native_tools::end_late_feeds(&hosted.ledger);
+    tokio::task::yield_now().await;
+    ended.store(true, std::sync::atomic::Ordering::SeqCst);
+    let restarted = hosted.restarted();
+    // The real scheduling pass offers all recorded, unexpired heads as feed sources.
+    hosted.runner.sweep().await;
+    let answer = async {
+        loop {
+            let answer = hosted
+                .call_on(&restarted, ToolOp::Wait, &call)
+                .await
+                .unwrap();
+            if answer["pending"] != true {
+                break answer;
+            }
+        }
+    };
+    tokio::pin!(answer);
+    tokio::select! {
+        answer = &mut answer => panic!("no result is available yet: {answer}"),
+        _ = tokio::time::sleep(Duration::from_secs(45)) => {}
+    }
+    hosted.late_result(key, "AFTER DEAD HEADS");
+    let answer = tokio::time::timeout(Duration::from_millis(4002), answer)
+        .await
+        .expect("recorded heads whose scopes ended must not starve a waiting call");
+    assert_eq!(
+        answer["result"]["result"]["content"][0]["text"],
+        "AFTER DEAD HEADS"
+    );
+    assert_eq!(hosted.record(key).unwrap().dispatches, 1);
+    assert_eq!(hosted.runs("bash"), 1);
+}
+
+async fn check_restarted_held_call_waiting_pace(reads_fail: bool, unanswered: bool) {
+    let hosted = hosted_with(|provider| Arc::new(provider)).await;
+    hosted.bash_answers(json!({"held": {"reason": "running"}}));
+    if unanswered {
+        hosted.bash_is(ExecutionMode::Mutating);
+        hosted.bash_answers(json!({"content":[{"type":"text","text":"not returned"}]}));
+        *hosted.provider.tool_gate.lock().unwrap() = Some(Arc::new(tokio::sync::Semaphore::new(0)));
+        hosted
+            .provider
+            .late_results
+            .lock()
+            .unwrap()
+            .insert("aft".into());
+    }
+    let outstanding = if unanswered {
+        CallState::Dispatched
+    } else {
+        CallState::Held
+    };
+    hosted
+        .provider
+        .result_formats
+        .lock()
+        .unwrap()
+        .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
+    let call = bash("call_delayed", json!({"command": "sleep 60"}));
+    let key = "msg_1/call_delayed";
+    let (runner, reference) = (hosted.runner.clone(), hosted.reference.clone());
+    let provider = hosted.provider.clone();
+    hosted.earlier_run(call.clone(), move || {
+        runner
+            .tool_call_record(&reference, key)
+            .unwrap()
+            .is_some_and(|record| record.state == outstanding)
+            && provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, body)| body["name"] == "bash")
+    });
+    crate::native_tools::end_late_feeds(&hosted.ledger);
+    tokio::task::yield_now().await;
+    let reads = || {
+        hosted
+            .provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(module, body)| module == "aft" && body["name"] == "late_results")
+            .count()
+    };
+    let reads_before = reads();
+    let opened_before = hosted.provider.opened.lock().unwrap().len();
+    if reads_fail {
+        hosted.provider.down.lock().unwrap().insert("aft".into());
+    }
+    let restarted = hosted.restarted();
+    let answer = async {
+        let mut op = ToolOp::Execute;
+        loop {
+            let answer = hosted.call_on(&restarted, op, &call).await.unwrap();
+            if answer["pending"] != true {
+                break answer;
+            }
+            op = ToolOp::Wait;
+        }
+    };
+    tokio::pin!(answer);
+    // The host asks again as soon as it reconnects, while the command is still
+    // running. An empty startup read cannot collect a result published 45 s later.
+    tokio::select! {
+        answer = &mut answer => panic!("the provider has no result yet: {answer}"),
+        _ = tokio::time::sleep(Duration::from_secs(45)) => {}
+    }
+    assert_eq!(hosted.record(key).unwrap().state, outstanding);
+    assert!(
+        reads() >= reads_before + 12,
+        "the feed must keep reading at least every four seconds while the call waits"
+    );
+    let scope: crate::management::SessionScope =
+        serde_json::from_str(&hosted.record(key).unwrap().scope).unwrap();
+    assert!(hosted.provider.opened.lock().unwrap()[opened_before..]
+        .iter()
+        .any(|(module, bind, opened_scope)| {
+            module == "aft" && bind.as_deref() == Some(SESSION) && *opened_scope == scope
+        }));
+    let available_at = tokio::time::Instant::now();
+    hosted.late_result(key, "FINISHED AFTER RESTART");
+    hosted.provider.down.lock().unwrap().remove("aft");
+    // After empty reads the waiting pace backs off to at most four seconds; the
+    // idle pace would take a minute. Allow only the timer's millisecond rounding.
+    let waiting_bound = Duration::from_secs(4) + Duration::from_millis(2);
+    let answer = tokio::time::timeout(waiting_bound, answer)
+        .await
+        .expect("an inherited held call must collect a newly available result at the waiting pace");
+    assert!(available_at.elapsed() <= waiting_bound);
+    assert_eq!(answer["result"]["outcome"], "completed", "{answer}");
+    assert_eq!(
+        answer["result"]["result"]["content"][0]["text"], "FINISHED AFTER RESTART",
+        "{answer}"
+    );
+    assert_eq!(hosted.runs("bash"), 1);
+    assert_eq!(hosted.record(key).unwrap().dispatches, 1);
+    // Replaying a completed call still reads the durable answer, not the provider.
+    assert_eq!(
+        hosted.call_on(&restarted, ToolOp::Execute, &call).await,
+        Ok(answer)
+    );
+    assert_eq!(hosted.runs("bash"), 1);
 }
 
 /// The module ends while a call of a tool its provider declares pure is out, and the
