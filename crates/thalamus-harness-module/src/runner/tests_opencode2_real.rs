@@ -12,6 +12,7 @@ use subc_protocol::BindIdentity;
 mod account_wait;
 mod agent_streams;
 pub(super) mod plan_view_record;
+mod tool_result_views;
 
 struct Kill(std::process::Child);
 impl Drop for Kill {

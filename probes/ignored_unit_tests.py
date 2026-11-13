@@ -202,6 +202,13 @@ LOCAL_HOST_BINARY = {
     # the module with no permission prompt and its result reaching the model.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_plan_without_edit_runs_its_apply_patch",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_renders_its_compaction_view",
+    # OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN and python3: a view edits real
+    # image-bearing tool results, including kept rows restored below a marker.
+    "thalamus-harness-module runner::tests_opencode2_real::tool_result_views::real_opencode2_tool_result_view_replaces_output_then_removes_attachments",
+    "thalamus-harness-module runner::tests_opencode2_real::tool_result_views::real_opencode2_tool_result_view_removes_attachments_only",
+    "thalamus-harness-module runner::tests_opencode2_real::tool_result_views::real_opencode2_tool_result_view_replaces_output_only",
+    "thalamus-harness-module runner::tests_opencode2_real::tool_result_views::real_opencode2_tool_result_view_replaces_output_then_keeps_one_attachment",
+    "thalamus-harness-module runner::tests_opencode2_real::tool_result_views::real_opencode2_tool_result_view_restores_both_edits_below_a_marker",
     # The prompt-size reading a notice carries names the view its request was rendered
     # with, and still names the older view while a request rendered under a newer one is
     # in flight (`Conditions.last_prompt_view`).
