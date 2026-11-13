@@ -322,6 +322,13 @@ impl Health {
             .unwrap_or_else(|p| p.into_inner())
             .upgrade()
             .and_then(|runner| runner.restore_unreadable_reason());
+        let (sessions_refusing_steps, refusing_steps) = self
+            .runner
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .upgrade()
+            .map(|runner| runner.refusing_steps_health())
+            .unwrap_or_default();
         let sign_in = self
             .opencode2
             .read()
@@ -343,6 +350,7 @@ impl Health {
             &sign_in,
             &r.routing_outbox,
             &r.agent_streams,
+            &refusing_steps,
         ]
         .into_iter()
         .find_map(|e| e.clone());
@@ -368,11 +376,13 @@ impl Health {
             "held_settings":component(&r.held_settings),
             "opencode_billing":component(&billing),
             "held_runs":component(&held_runs),
+            "refusing_steps":component(&refusing_steps),
             "opencode_sign_in":component(&sign_in),
         },"sessions":r.sessions,"observations":self.observed.load(Ordering::Relaxed)});
         if r.native_tools_configured {
             metrics["components"]["native_tools"] = json!({"configured":true,"offered":r.native_sessions.values().any(|s| s["offered"] == true),"sessions":r.native_sessions});
         }
+        metrics["sessions_refusing_steps"] = json!(sessions_refusing_steps);
         metrics["host_orphans"] = json!(thalamus_harness::process_identity::recovery_snapshot());
         // Every host named degraded, by its name: the reason above names only the first.
         metrics["host_errors"] = json!(r.host_errors);
