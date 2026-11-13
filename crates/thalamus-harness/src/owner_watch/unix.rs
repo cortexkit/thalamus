@@ -8,11 +8,15 @@ pub(crate) struct SupervisorTarget {
 pub(crate) fn supervisor_target() -> std::io::Result<SupervisorTarget> {
     #[cfg(any(test, feature = "test-support"))]
     {
-        let current = std::env::current_exe()?;
+        // A supervisor launch re-executes this process's own image, which only works when
+        // that image's `main` hands control to the supervisor entry: the module's does, and
+        // registers its build identity there. A test executable's `main` is the test
+        // harness, which never does, so it launches the separately built fixture instead.
+        // The registered identity is what tells the two apart. Where Cargo puts a test
+        // executable differs between its versions and says nothing reliable.
         if std::env::var_os("THALAMUS_TEST_HOST_SUPERVISOR").is_some()
             || cfg!(test)
-            || current.parent().and_then(|path| path.file_name())
-                == Some(std::ffi::OsStr::new("deps"))
+            || thalamus_host_supervisor::module_build_identity().is_err()
         {
             return Ok(SupervisorTarget {
                 executable: fixture::executable()?,
