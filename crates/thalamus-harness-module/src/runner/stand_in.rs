@@ -119,6 +119,14 @@ pub(crate) struct StandInHost {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+    /// Pause one read of the model a session's host has in use, which the runner makes
+    /// with the session's lock released, while a test lets the session change.
+    pub pause_next_model: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     /// Hold native deletion while a test checks access to the runner's session lock.
     pub pause_next_delete: Mutex<
         Option<(
@@ -173,6 +181,7 @@ impl StandInHost {
             history_unreadable: Mutex::default(),
             pause_next_history: Mutex::default(),
             pause_next_state: Mutex::default(),
+            pause_next_model: Mutex::default(),
             pause_next_delete: Mutex::default(),
             history_ids_listed: std::sync::atomic::AtomicUsize::new(0),
             in_place: std::sync::atomic::AtomicBool::new(false),
@@ -458,6 +467,20 @@ impl host::Host for StandInHost {
             }
             .to_owned(),
         ))
+    }
+    /// This host keeps no model of its own on a session, so it names none; a test can
+    /// pause the read.
+    async fn current_model(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+    ) -> Option<thalamus_harness::ledger::RunModel> {
+        let pause = self.pause_next_model.lock().unwrap().take();
+        if let Some((started, resume)) = pause {
+            let _ = started.send(());
+            let _ = resume.await;
+        }
+        None
     }
     fn run_limit_support(&self) -> RunLimitSupport {
         RunLimitSupport {

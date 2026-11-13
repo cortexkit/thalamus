@@ -134,8 +134,12 @@ impl super::Runner {
             Some((provider, id)) => {
                 let host = self.host_for_harness(harness)?;
                 let model = crate::management::OpenModel { provider, id };
+                // Which models a host can select says nothing of the session's messages,
+                // so this read, like the two below, stays good when messages were stored
+                // while it waited (`session_io_host`): only another session record under
+                // the same reference makes its answer stale.
                 let route = self
-                    .session_io(session_ref, guard, host.model_route(&model, directory))
+                    .session_io_host(session_ref, guard, host.model_route(&model, directory))
                     .await?
                     .map_err(models_unknown)?;
                 // A variant the host can't run the model in can't be selected either.
@@ -163,8 +167,10 @@ impl super::Runner {
             return Ok(());
         };
         let host = self.host_for(session).map_err(Refusal::from)?;
+        // A send makes this read between runs, when the host may still be handing over the
+        // last run's messages. Counting those as a change would refuse the send.
         let Some(current) = self
-            .session_io(
+            .session_io_host(
                 session_ref,
                 guard,
                 host.current_model(&session.key, &handle.id),
@@ -211,7 +217,7 @@ impl super::Runner {
         };
         let host = self.host_for_harness(&session.harness)?;
         let route = self
-            .session_io(
+            .session_io_host(
                 session_ref,
                 guard,
                 host.model_route(&model, &session.launch.project_root),
