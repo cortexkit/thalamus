@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Runs a named subset of the official kit's cases on Linux, under the resource watchdog.
 # Usage: [KIT_HOST=claude-code] KIT_CASES=case_a,case_b probes/harness-llm-runner-conformance/filtered-kit.sh
-# At most 15 cases, the size of a worker's narrow run; KIT_CASES_MAX raises that for a
-# head running the whole kit as shards in parallel jobs.
+# At most 15 cases, the size of a narrow run. KIT_CASES_MAX raises that when the whole
+# kit is split into shards across parallel jobs.
 # KIT_HOST=claude-code runs the cases on Claude Code instead of OpenCode 2.
 # The kit has no case-selection API, so this extracts the exact crate the lockfile pins,
 # checks its checksum, and filters only the loop over CASES; case bodies are unchanged.
