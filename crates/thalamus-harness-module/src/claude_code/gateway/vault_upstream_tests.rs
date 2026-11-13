@@ -10,20 +10,26 @@ const LIST: &str =
     include_str!("../../../test-vectors/claustrum-gateway-keys-v1/gateway-list-scoped-v1.json");
 const EXPORT: &str =
     include_str!("../../../test-vectors/claustrum-gateway-keys-v1/gateway-list-json-v1.json");
-const KEY: &str = "apikey:anthropic-gw-acme";
-const SECRET: &str = "vector-test-key";
-const FIXED: &str = "private-fixed-header-sentinel";
+/// The gateway credential the pinned samples list and serve.
+pub(crate) const KEY: &str = "apikey:anthropic-gw-acme";
+/// The provider id the samples list for [`KEY`]: the company gateway's own, which serves
+/// `anthropic`.
+pub(crate) const PROVIDER: &str = "anthropic-gw-acme";
+pub(crate) const SECRET: &str = "vector-test-key";
+pub(crate) const FIXED: &str = "private-fixed-header-sentinel";
 
 fn choice() -> crate::routing::Choice {
     crate::routing::Choice {
         account_id: KEY.into(),
         credential_id: KEY.into(),
         method: Some(crate::routing::GATEWAY_METHOD.into()),
-        provider: Some("anthropic-gw-acme".into()),
+        provider: Some(PROVIDER.into()),
     }
 }
 
-struct VectorVault {
+/// A vault that lists and serves the pinned gateway samples beside [`FakeVault`]'s
+/// subscriptions.
+pub(crate) struct VectorVault {
     get: Mutex<Value>,
     list: Mutex<Value>,
     subscription: FakeVault,
@@ -38,6 +44,20 @@ impl VectorVault {
             subscription: FakeVault::new(),
             reads: Mutex::default(),
         })
+    }
+
+    /// The samples' vault with [`KEY`]'s read pointed at a loopback stand-in company
+    /// gateway at `authority`, under the path `/company`, with the fixed header
+    /// `x-company: FIXED`.
+    pub(crate) fn for_company(authority: &str) -> Arc<Self> {
+        let vault = Self::new();
+        {
+            let mut get = vault.get.lock().unwrap();
+            get["result"]["base_url"] = format!("http://{authority}/company").into();
+            get["result"]["hosts"] = json!(["127.0.0.1"]);
+            get["result"]["headers"] = json!({"x-company": FIXED});
+        }
+        vault
     }
 }
 
@@ -84,13 +104,7 @@ impl CredentialResolver for VectorVault {
 
 async fn vector_rig() -> (Rig, Provider, Arc<VectorVault>) {
     let company = provider().await;
-    let vault = VectorVault::new();
-    {
-        let mut get = vault.get.lock().unwrap();
-        get["result"]["base_url"] = format!("http://{}/company", company.authority).into();
-        get["result"]["hosts"] = json!(["127.0.0.1"]);
-        get["result"]["headers"] = json!({"x-company": FIXED});
-    }
+    let vault = VectorVault::for_company(&company.authority);
     let rig = rig_with_source(FakeVault::new(), |_, _| Vault::new(vault.clone())).await;
     rig.sessions.answer([Admission::Chosen(choice())]);
     (rig, company, vault)

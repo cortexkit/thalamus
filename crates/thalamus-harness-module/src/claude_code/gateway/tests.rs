@@ -2110,4 +2110,4 @@ async fn a_chosen_vault_record_without_a_plan_tier_writes_null_basis() {
 mod upstream_tests;
 
 #[path = "vault_upstream_tests.rs"]
-mod vault_upstream_tests;
+pub(crate) mod vault_upstream_tests;

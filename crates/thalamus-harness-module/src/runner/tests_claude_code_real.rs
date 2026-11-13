@@ -3689,19 +3689,22 @@ async fn real_claude_code_a_tool_change_strips_earlier_signed_reasoning() {
     assert_eq!(rig.runner.stored_floor(&reference), Some(floor));
 }
 
-/// A synthetic gateway credential goes through the real CLI, plan renderer, routing
-/// admission and payer queue. Production still cannot read gateway vault records.
+/// A company gateway credential, listed and served as the vault's pinned samples have it,
+/// goes through the real CLI, the plan renderer, routing's admission and the payer queue.
+/// Routing's answer names the gateway's own provider, as the routing contract's
+/// `account.provider` does, and the gateway checks the vault's row against it.
 #[cfg(feature = "test-support")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback company gateway"]
 async fn real_claude_code_uses_a_per_credential_company_gateway_and_metered_payer_row() {
     use crate::claude_code::gateway::{self, tests as stand_in};
+    use stand_in::vault_upstream_tests as samples;
     let rig = Rig::start("real-claude-code-company-gateway").await;
     let payer = crate::payer::Payer::open(&rig.root, None).unwrap();
     rig.runner.enable_payer(payer.clone()).unwrap();
     let fake = crate::routing::tests::Fake::new();
     *fake.answer.lock().unwrap() = Ok(
-        json!({"account":{"account_id":"acct-2", "credential_id":stand_in::TWO, "method":"gateway"}}),
+        json!({"account":{"provider":samples::PROVIDER, "account_id":samples::KEY, "credential_id":samples::KEY, "method":"gateway"}}),
     );
     rig.runner.set_routing(crate::routing::Relay::new(fake));
     let company = stand_in::provider().await;
@@ -3710,24 +3713,7 @@ async fn real_claude_code_uses_a_per_credential_company_gateway_and_metered_paye
         .lock()
         .unwrap()
         .extend([text_reply("Company answer."), text_reply("Company answer.")]);
-    let upstream = gateway::GatewayUpstream {
-        base_url: format!("http://{}/company", company.authority),
-        auth: gateway::GatewayAuth {
-            header: "x-portkey-api-key".into(),
-            scheme: gateway::AuthScheme::Raw,
-        },
-        headers: std::collections::BTreeMap::from([(
-            "x-portkey-provider".into(),
-            "@anthropic-prod".into(),
-        )]),
-        hosts: vec!["127.0.0.1".into()],
-    };
-    let vault = gateway::Vault::new(Arc::new(stand_in::FakeVault::new())).with_test_upstreams(
-        gateway::TestUpstreams(std::collections::HashMap::from([(
-            stand_in::TWO.into(),
-            gateway::Upstream::Gateway(upstream),
-        )])),
-    );
+    let vault = gateway::Vault::new(samples::VectorVault::for_company(&company.authority));
     let gateway = gateway::Gateway::start(gateway::GatewayConfig {
         upstream: gateway::Upstream::plain_http(&format!("127.0.0.1:{}", rig.port)).unwrap(),
         sessions: rig.host.clone(),
@@ -3743,9 +3729,11 @@ async fn real_claude_code_uses_a_per_credential_company_gateway_and_metered_paye
         let received = company.received.lock().unwrap();
         assert_eq!(received.len(), 1);
         assert_eq!(received[0].path, "/company/v1/messages?beta=true");
-        assert_eq!(received[0].headers["x-portkey-api-key"], "token-two");
-        assert_eq!(received[0].headers["x-portkey-provider"], "@anthropic-prod");
-        assert!(!received[0].headers.contains_key("authorization"));
+        assert_eq!(
+            received[0].headers["authorization"],
+            format!("Bearer {}", samples::SECRET)
+        );
+        assert_eq!(received[0].headers["x-company"], samples::FIXED);
         assert!(!received[0].headers.contains_key("x-api-key"));
         assert!(!received[0].headers.contains_key("x-app"));
         let sent: Value = serde_json::from_slice(&received[0].body).unwrap();
@@ -3776,7 +3764,7 @@ async fn real_claude_code_uses_a_per_credential_company_gateway_and_metered_paye
             "anthropic".into(),
             "claude-haiku-5-5".into(),
             "metered_api".into(),
-            stand_in::TWO.into()
+            samples::KEY.into()
         )]
     );
 }
