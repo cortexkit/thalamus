@@ -14,7 +14,7 @@
 //
 // Recording costs a serialization of the whole request before and after the render, so
 // the render timings of a recorded step are not those of an unrecorded one.
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, rename, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 
@@ -87,13 +87,15 @@ export function createRecorder(stateDir: string | undefined, now: () => number =
       return join(current.dir, encodeURIComponent(session));
     },
     // Write one render's record under `dir`. Never awaited by a render; a record that
-    // can't be written is reported and dropped.
+    // can't be written is reported and dropped. The record is written under another name
+    // and renamed when it is whole, so a `.json` file that exists is a complete record.
     write(dir: string, record: Omit<StepRecord, "n">) {
       const n = (counts.get(record.session) ?? 0) + 1;
       counts.set(record.session, n);
       const name = `${String(n).padStart(6, "0")}-${record.at_ms}.json`;
       void mkdir(dir, { recursive: true, mode: 0o700 })
-        .then(() => writeFile(join(dir, name), JSON.stringify({ ...record, n }), { mode: 0o600 }))
+        .then(() => writeFile(join(dir, `${name}.part`), JSON.stringify({ ...record, n }), { mode: 0o600 }))
+        .then(() => rename(join(dir, `${name}.part`), join(dir, name)))
         .catch(onError);
     },
   };

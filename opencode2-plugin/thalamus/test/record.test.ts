@@ -71,11 +71,12 @@ test("a recorded render writes the request as it was handed over and as it left,
   const left = requestText(event);
   assert.notEqual(left, handed, "the render changed the request");
 
-  // The record is written after the hook returns.
+  // The record is written after the hook returns, and has its name once it is whole.
   const dir = join(out, "ses_1");
-  for (let waited = 0; waited < 200 && !readdirSync(out).includes("ses_1"); waited++) await new Promise((resolve) => setTimeout(resolve, 5));
-  for (let waited = 0; waited < 200 && readdirSync(dir).length === 0; waited++) await new Promise((resolve) => setTimeout(resolve, 5));
-  const files = readdirSync(dir);
+  const written = () => (readdirSync(out).includes("ses_1") ? readdirSync(dir).filter((name) => name.endsWith(".json")) : []);
+  for (let waited = 0; waited < 2_000 && written().length === 0; waited++) await new Promise((resolve) => setTimeout(resolve, 5));
+  const files = written();
+  assert.deepEqual(readdirSync(dir), files, "nothing is left beside the record");
   assert.equal(files.length, 1);
   assert.match(files[0]!, /^000001-\d+\.json$/);
   const record = JSON.parse(readFileSync(join(dir, files[0]!), "utf8")) as StepRecord;
