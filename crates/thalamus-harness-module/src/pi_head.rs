@@ -109,6 +109,9 @@ struct HostedPi {
     /// The session file the module started Pi on.
     session_file: PathBuf,
     attach: tokio::sync::watch::Sender<AttachState>,
+    /// When this instance took the Pi's RPC pipe on; none while it hasn't yet, and once
+    /// a session was first bound to the Pi since.
+    adopted_at: Option<std::time::Instant>,
 }
 
 /// The answer to an attach of a held Pi the module hasn't adopted yet: the extension waits
@@ -503,6 +506,7 @@ impl PiHeadHost {
                 rpc: Some(rpc),
                 session_file,
                 attach,
+                adopted_at: Some(std::time::Instant::now()),
             },
         );
         state
@@ -550,6 +554,7 @@ impl PiHeadHost {
                 rpc: None,
                 session_file,
                 attach,
+                adopted_at: None,
             },
         );
     }
@@ -762,6 +767,7 @@ impl PiHeadHost {
                 pi.identity.clone(),
             )
         };
+        let held = identity.is_some();
         if let Some(identity) = identity {
             self.held_keys.lock().unwrap().insert(key.into(), identity);
         }
@@ -785,6 +791,20 @@ impl PiHeadHost {
             current.cwd = cwd.to_owned();
             (current.reference.clone(), abandoned)
         };
+        // A held Pi outlives module restarts, and nothing can be handed to it until its
+        // extension opens the session again in this instance. Said once per adoption, with
+        // how long that took, so the log shows how long sends to it waited.
+        let adopted_at = self
+            .hosted
+            .lock()
+            .unwrap()
+            .get_mut(token)
+            .and_then(|pi| pi.adopted_at.take());
+        if let Some(adopted_at) = adopted_at.filter(|_| held) {
+            tracing::info!(target: "pi_head", session = %reference, key,
+                since_adoption_ms = adopted_at.elapsed().as_millis() as u64,
+                "a held Pi's session is bound to it in this module instance");
+        }
         self.abandon_handed(&reference, abandoned);
         let listener = self.listener.read().unwrap().clone();
         let changed = reference.clone();
@@ -1866,10 +1886,13 @@ impl Host for PiHeadHost {
     /// never by a runner launch, and its extension attaches the session. So a relaunch
     /// (after a module restart, or to resume a parked session) succeeds only while the
     /// session's Pi is attached, and resumes that attachment. Without one it is refused
-    /// for good (`resume_unsupported`): restart recovery then parks the session and ends
-    /// the runs the restart cut off, instead of retrying a launch that can never happen
-    /// while every operation on the session waits for it. The session carries on when
-    /// its Pi attaches again.
+    /// for good (`resume_unsupported`) rather than retried, since every operation on the
+    /// session would wait for a launch that can never happen. What follows depends on the
+    /// Pi. A session whose Pi no holder keeps is parked by restart recovery, which ends the
+    /// runs the restart cut off. A session whose Pi a holder keeps (one this instance
+    /// adopted) is left as it is, its runs open and ending only from the Pi's own evidence
+    /// ([`Self::awaiting_reattach`]): its extension opens the session here again, and a send
+    /// accepted meanwhile waits for that.
     async fn launch(
         &self,
         key: &str,
@@ -1903,6 +1926,15 @@ impl Host for PiHeadHost {
                 json!({"ok":false,"error":"resume_unsupported","message":"the Pi head is not attached; it resumes when its Pi attaches"}),
             ),
         }
+    }
+
+    /// Pi refuses a resume (`resume_unsupported`) only because the session isn't attached:
+    /// on a held Pi, its extension is answered `not_admitted` on its next request (its
+    /// watch polls all the time) and opens the session again.
+    fn awaiting_reattach(&self, refusal: &str) -> Option<&'static str> {
+        (refusal == "resume_unsupported").then_some(
+            "the held Pi's session isn't attached in this module instance yet; its extension opens it again on its next request, and sends wait for that",
+        )
     }
 
     /// Pi assigns an entry's id only when it appends it, so a steer can't have its ids
