@@ -482,6 +482,10 @@ other synthetic notes keep only the uncoded `tag_read` host fact. Compaction ent
 carry those three facts on pages and notices only after this process's Setup read
 `compaction-host-parts/v1` in the provider's catalog. The marks are outside every
 checksum and part digest; providers without the declaration receive the old bytes.
+Claude Code compaction entries use the journal's same part keys and only its two
+interrupt codes. Image notes remain unmarked there: they represent the person's
+attachment and must survive summaries, including a message whose only content is an
+image. Other Claude Code host facts remain read-only facts, not compaction marks.
 Pi marks nothing. Raw
 `session.history` entries carry no host facts. The facts are computed at each read and
 never stored, and model requests don't change.

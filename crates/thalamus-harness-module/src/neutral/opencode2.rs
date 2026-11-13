@@ -150,6 +150,7 @@ pub fn entry(
 /// each tool call's result, by the key [`tool`] reads them under.
 pub fn inputs<'a>(mid: &str, entry: Option<&Entry>, known: &'a Known) -> InputsRef<'a> {
     InputsRef {
+        host_parts: None,
         sent: known.sent.contains(mid),
         notice: known.notices.get(mid),
         speaks_for: known.speaks_for.get(mid),

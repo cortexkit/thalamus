@@ -742,6 +742,18 @@ impl Runner {
         };
         // Only the messages being mapped can be notices here.
         let mids: Vec<&str> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
+        if session.harness == crate::claude_code::HARNESS {
+            let reader = self.store.read(session_ref, |tx| tx.content_reader())?;
+            known.host_parts = reader
+                .host_parts(&mids)
+                .map_err(unavailable)?
+                .into_iter()
+                .filter_map(|(mid, parts)| {
+                    let parts = crate::neutral::claude_code::interrupt_parts(parts);
+                    (!parts.is_empty()).then_some((mid, parts))
+                })
+                .collect();
+        }
         let codec = super::store::entry_codec::for_session(session)
             .map_err(|_| unavailable("the entry codec is unreadable"))?;
         let candidates: Vec<&str> = rows

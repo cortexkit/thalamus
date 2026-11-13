@@ -6,6 +6,72 @@ use serde_json::{json, Value};
 use super::rig::{mid, surface, Rig, Shape};
 use crate::runner::store::entry_codec::opencode2::*;
 
+#[test]
+fn published_host_row_samples_decode_with_the_pinned_contracts_and_agree() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/host-rows-v1");
+    let load = |name: &str| -> Value {
+        serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap()
+    };
+    let page = load("opencode2-entries.json");
+    let legacy = load("opencode2-entries-legacy.json");
+    let typed: cortexkit_role_compaction::read::ReadPage =
+        serde_json::from_value(page.clone()).unwrap();
+    assert_eq!(without_marks(page), legacy);
+    for entry in typed.entries {
+        assert_eq!(
+            entry.digest,
+            cortexkit_role_compaction::read::entry_digest(
+                entry.role.clone(),
+                entry.notice.as_ref(),
+                &entry.parts
+            )
+        );
+        let code = entry.host_parts[0].host_code.as_deref().unwrap();
+        let read = load(&format!("{code}-read.json"));
+        let _: cortexkit_role_llm_runner::read::ReadMessage =
+            serde_json::from_value(read.clone()).unwrap();
+        assert_eq!(read["mid"], entry.mid);
+        assert_eq!(
+            read["host_parts"],
+            serde_json::to_value(&entry.host_parts).unwrap()
+        );
+        let display = load(&format!("{code}-display.json"));
+        let _: cortexkit_role_llm_runner::display::DisplayRow =
+            serde_json::from_value(display.clone()).unwrap();
+        assert_eq!(display["parts"][0]["text"], read["message"]["text"]);
+        assert_eq!(display["parts"][0]["host_code"], code);
+        let tag = load(&format!("{code}-tag-read.json"));
+        let _: cortexkit_role_llm_runner::read::TagReadAnswer =
+            serde_json::from_value(tag.clone()).unwrap();
+        assert_eq!(tag["entry"]["mid"], read["mid"]);
+        assert_eq!(tag["host_code"], code);
+        let notice = load(&format!("{code}-notice.json"));
+        let _: cortexkit_role_compaction::notice::NoticeRequest =
+            serde_json::from_value(notice.clone()).unwrap();
+        assert!(notice["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["mid"] == read["mid"] && row["host_parts"] == read["host_parts"]));
+    }
+    let page = load("claude-code-entries.json");
+    let _: cortexkit_role_compaction::read::ReadPage =
+        serde_json::from_value(page.clone()).unwrap();
+    let notice = load("claude-code-notice.json");
+    let _: cortexkit_role_compaction::notice::NoticeRequest =
+        serde_json::from_value(notice.clone()).unwrap();
+    assert_eq!(
+        page["entries"][0]["host_parts"],
+        json!([{"part": "1", "host_code": "interrupted"}])
+    );
+    assert!(notice["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["mid"] == page["entries"][0]["mid"]
+            && entry["host_parts"] == page["entries"][0]["host_parts"]));
+}
+
 fn rows() -> Vec<Value> {
     [CONTINUED_AFTER_INTERRUPTION_TEXT, CONTINUED_AFTER_OUTPUT_LIMIT_TEXT,
         CONTINUED_AFTER_RESTART_TEXT].into_iter().enumerate().map(|(n, text)| {

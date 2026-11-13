@@ -189,6 +189,7 @@ pub fn entry(
                 entry = entry.with_notice(notice.clone());
             }
             entry.speaks_for = known.speaks_for.get(mid).cloned();
+            entry.host_parts = known.host_parts.get(mid).cloned().unwrap_or_default();
         }
         Role::Assistant => {
             if let Some(usage) = usage(&row["usage"]) {
@@ -214,6 +215,7 @@ pub fn inputs<'a>(
     results: &HashMap<String, &'a Value>,
 ) -> InputsRef<'a> {
     InputsRef {
+        host_parts: known.host_parts.get(mid),
         sent: false,
         notice: known.notices.get(mid),
         speaks_for: known.speaks_for.get(mid),
@@ -225,6 +227,24 @@ pub fn inputs<'a>(
             })
             .collect(),
     }
+}
+
+/// Keep only whole-block interrupt facts identified by the journal, exactly as reads
+/// identify them. Image notes stand for a person's attachment: summaries must keep
+/// them, and a message holding only an image must still count as a turn.
+pub(crate) fn interrupt_parts(
+    parts: Vec<cortexkit_role_llm_runner::read::HostPart>,
+) -> Vec<cortexkit_role_compaction::read::HostPart> {
+    use cortexkit_role_llm_runner::display::host_codes::{INTERRUPTED, INTERRUPTED_FOR_TOOL_USE};
+    parts
+        .into_iter()
+        .filter_map(|part| {
+            let code = part
+                .host_code
+                .filter(|code| matches!(code.as_str(), INTERRUPTED | INTERRUPTED_FOR_TOOL_USE))?;
+            Some(cortexkit_role_compaction::read::HostPart::new(part.part).with_host_code(code))
+        })
+        .collect()
 }
 
 /// A text part with id `id`, or none for an empty text: it carries nothing.

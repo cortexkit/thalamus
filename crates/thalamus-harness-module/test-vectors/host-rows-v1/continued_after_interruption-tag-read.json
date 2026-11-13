@@ -1,0 +1,30 @@
+{
+  "entry": {
+    "created_at": 1794557812651,
+    "host_parts": [
+      {
+        "host_code": "continued_after_interruption",
+        "part": "text"
+      }
+    ],
+    "message": {
+      "id": "msg_1d3fb1faa001I14zE807MWOSvy",
+      "text": "The previous response was interrupted. Continue from where you left off without repeating completed content.",
+      "time": {
+        "created": 1794557812651
+      },
+      "type": "synthetic"
+    },
+    "mid": "msg_1d3fb1faa001I14zE807MWOSvy",
+    "ordinal": 3,
+    "role": "user",
+    "time": {
+      "created": 1794557812651
+    },
+    "tool_calls": [],
+    "written_at": 1794557812651
+  },
+  "host": true,
+  "host_code": "continued_after_interruption",
+  "part": 0
+}
