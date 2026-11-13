@@ -326,9 +326,11 @@ impl Rig {
 
     async fn call(&self, binding: &super::Binding, method: &str, params: Value) -> Value {
         let body = json!({"method": method, "params": params}).to_string();
-        let text = self
-            .runner
-            .dispatch(binding, body.as_bytes())
+        // Boxed: a dispatch is a large future, and every helper and test body that awaits
+        // this call would otherwise carry a copy of it. An unoptimised build keeps one such
+        // copy per call site on the test thread's stack, and a test with many calls ran out
+        // of the default 2 MiB.
+        let text = Box::pin(self.runner.dispatch(binding, body.as_bytes()))
             .await
             .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"));
         serde_json::from_str(&text).unwrap()

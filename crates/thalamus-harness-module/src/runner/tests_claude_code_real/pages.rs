@@ -457,7 +457,8 @@ impl Case {
         params: Value,
     ) -> Value {
         let body = json!({"method": method, "params": params}).to_string();
-        let reply = match rig.runner.dispatch(binding, body.as_bytes()).await {
+        // Boxed for the reason `Rig::call` gives: every case awaits this many times.
+        let reply = match Box::pin(rig.runner.dispatch(binding, body.as_bytes())).await {
             Ok(text) => serde_json::from_str(&text).unwrap(),
             Err(refusal) => {
                 self.expect(
