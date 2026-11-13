@@ -394,7 +394,6 @@ async fn a_restart_into_the_same_build_keeps_the_hosts_unless_one_speaks_an_unse
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restart_into_another_build_keeps_the_hosts_only_when_it_answers_restart() {
-    use std::os::unix::fs::PermissionsExt;
     let data = tempfile::tempdir().unwrap();
     let root = data.path();
     let plugin = configured_opencode2(root);
@@ -403,8 +402,11 @@ async fn a_restart_into_another_build_keeps_the_hosts_only_when_it_answers_resta
     std::fs::write(&running, "this build").unwrap();
     let next = |name: &str, body: &str| {
         let path = root.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        thalamus_harness::test_support::write_executable(
+            &path,
+            format!("#!/bin/sh\n{body}\n").as_bytes(),
+        )
+        .unwrap();
         path
     };
     let asked = root.join("asked");

@@ -1820,19 +1820,7 @@ async fn abandoning_a_refused_launch_removes_only_the_folder_it_made() {
     let launched = |key: &'static str, native: &'static str| {
         let host = host.clone();
         let launch = launch(dir.path(), Some(native));
-        async move {
-            // The version check runs the script just written; another test's process
-            // started meanwhile may still hold it open for writing (`ETXTBSY`).
-            for _ in 0..50 {
-                match host.launch(key, &launch, None).await {
-                    Err(refused) if refused.to_string().contains("os error 26") => {
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                    }
-                    other => return other.unwrap(),
-                }
-            }
-            panic!("the version check never ran");
-        }
+        async move { host.launch(key, &launch, None).await.unwrap() }
     };
 
     let made = launched("made", "cctest-abandon-made").await;

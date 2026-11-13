@@ -214,10 +214,18 @@ impl Rig {
         // The daemon launches this copy, so the module, and every holder and keeper that
         // re-executes its image, runs from inside the test's data folder.
         let module_exe = root.join("bin").join(staged.file_name().unwrap());
-        std::fs::copy(&staged, &module_exe).unwrap();
+        thalamus_harness::test_support::write_executable(
+            &module_exe,
+            std::fs::File::open(&staged).unwrap(),
+        )
+        .unwrap();
         let scope_fixture = ckdev_binary(env!("CARGO_BIN_EXE_harness-native-fixture"));
         let fixture_exe = root.join("bin").join(scope_fixture.file_name().unwrap());
-        std::fs::copy(scope_fixture, &fixture_exe).unwrap();
+        thalamus_harness::test_support::write_executable(
+            &fixture_exe,
+            std::fs::File::open(scope_fixture).unwrap(),
+        )
+        .unwrap();
         let mut config = match module_config {
             Value::Object(config) => config,
             other => panic!("the module configuration is an object, not {other}"),

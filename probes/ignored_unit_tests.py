@@ -829,9 +829,15 @@ LIVE_CANARIES = {
     "thalamus-harness-module vault_relay::tests::relay::canary_reads_through_a_running_relay",
 }
 
+# Explicit Linux fork/exec stress proof: five minutes of concurrent fixture writers
+# and unrelated children, rather than a timing-sensitive assertion in ordinary CI.
+LOCAL_STRESS = {
+    "thalamus-harness test_support::executable_tests::executable_writer_survives_concurrent_fork_exec_stress",
+}
+
 
 REGISTERED = (
-    CORPUS_REPLAYS | LOCAL_HOST_BINARY | LOCAL_BENCHMARKS | LOCAL_CAPACITY | MODULE_PROCESSES | LIVE_CANARIES
+    CORPUS_REPLAYS | LOCAL_HOST_BINARY | LOCAL_BENCHMARKS | LOCAL_CAPACITY | MODULE_PROCESSES | LIVE_CANARIES | LOCAL_STRESS
 )
 
 # Test modules that compile only on Linux (`#![cfg(target_os = "linux")]`): they start and
@@ -840,6 +846,7 @@ REGISTERED = (
 # design, so they are checked only on Linux. A new Linux-only module not named here shows up
 # on other systems as VANISHED, which is the safe way for this list to be out of date.
 LINUX_ONLY_MODULES = (
+    "thalamus-harness test_support::executable_tests::executable_writer_survives_concurrent_fork_exec_stress",
     "harness-llm-runner-conformance::live ",
     "thalamus-harness-claude host::tests::",
     "thalamus-harness-claude mcp::tests::live::",

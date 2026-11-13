@@ -162,10 +162,8 @@ fn write_wrapper(root: &Path, claude: &Path, home: &Path, user: Option<&str>) ->
         .map(|user| format!("export USER={}\n", sh_quote(user)))
         .unwrap_or_default();
     let script = root.join("claude-signed-in");
-    std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\n\
+    let contents = format!(
+        "#!/bin/sh\n\
              launch_key=\"$ANTHROPIC_API_KEY\"\n\
              unset ANTHROPIC_API_KEY\n\
              export ANTHROPIC_CUSTOM_HEADERS=\"{header}: $launch_key\"\n\
@@ -173,17 +171,14 @@ fn write_wrapper(root: &Path, claude: &Path, home: &Path, user: Option<&str>) ->
              export HOME={home}\n\
              {user}\
              exec {claude} \"$@\"\n",
-            header = gateway::LAUNCH_KEY_HEADER,
-            home = sh_quote(&home.to_string_lossy()),
-            claude = sh_quote(&claude.to_string_lossy()),
-        ),
-    )
-    .unwrap();
+        header = gateway::LAUNCH_KEY_HEADER,
+        home = sh_quote(&home.to_string_lossy()),
+        claude = sh_quote(&claude.to_string_lossy()),
+    );
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    thalamus_harness::test_support::write_executable(&script, contents.as_bytes()).unwrap();
+    #[cfg(not(unix))]
+    std::fs::write(&script, contents).unwrap();
     script
 }
 
