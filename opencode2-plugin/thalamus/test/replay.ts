@@ -41,7 +41,9 @@ export function recordedSessions(dir: string): RecordedSession[] {
     }
   };
   walk(dir, "");
-  for (const session of sessions) session.records.sort((a, b) => a.n - b.n);
+  // In the order they were rendered. `n` starts again when the plugin is loaded again (a
+  // server restart in the middle of a session), so the time comes first.
+  for (const session of sessions) session.records.sort((a, b) => a.at_ms - b.at_ms || a.n - b.n);
   return sessions;
 }
 
