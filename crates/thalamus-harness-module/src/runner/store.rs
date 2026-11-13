@@ -1349,7 +1349,7 @@ impl Store {
                             .refusal_health
                             .lock()
                             .unwrap_or_else(|p| p.into_inner());
-                        let next = index.next(tx, session_ref, &endings)?;
+                        let next = index.next_or_none(tx, session_ref, &endings);
                         Some((index, next))
                     } else {
                         None
@@ -1479,7 +1479,7 @@ impl Store {
                     .refusal_health
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
-                let refusal = refusal_index.next(tx, session_ref, &endings)?;
+                let refusal = refusal_index.next_or_none(tx, session_ref, &endings);
                 let appended = handle.flush()? || lifetime;
                 let native = native.map(|next| {
                     (

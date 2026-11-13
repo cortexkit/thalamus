@@ -305,6 +305,46 @@ async fn an_older_run_completing_after_three_newer_refusals_clears_the_streak() 
     assert_eq!(f.runner.refusing_steps_health(), (0, None));
 }
 
+/// The tally is worked out inside the store write that moves a session or ends a run. A
+/// session record that names no harness still commits, and is not counted.
+#[tokio::test]
+async fn a_session_record_without_a_harness_never_fails_its_write() {
+    let f = fixture();
+    let store = &f.runner.store;
+    store
+        .write("no-harness", |tx| {
+            tx.put_session(&json!({"lineage": "first"}), 1)
+        })
+        .unwrap();
+    // A move to another history line is one of the writes that reads the tally.
+    store
+        .write("no-harness", |tx| {
+            tx.put_session(&json!({"lineage": "second"}), 2)
+        })
+        .unwrap();
+    assert_eq!(f.runner.refusing_steps_health(), (0, None));
+}
+
+/// At start the tally reads each session's newest endings from the store. An ending whose
+/// stored error is not a JSON object is read as an ending that was no refusal; it never
+/// keeps the store from opening.
+#[tokio::test]
+async fn an_ending_whose_error_is_not_an_object_is_read_as_no_refusal() {
+    let mut f = fixture();
+    let reference = owner().session_ref().unwrap();
+    let run = refused(&f, &owner(), "odd-error", "plan_stale").await;
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            let mut ended: RunRecord = tx.run(&run)?.unwrap();
+            ended.error = Some(json!("a bare string"));
+            tx.put_run_state(&ended.run_id, &ended)
+        })
+        .unwrap();
+    f.restart();
+    assert_eq!(f.runner.refusing_steps_health(), (0, None));
+}
+
 #[test]
 fn refusal_health_names_the_most_common_reason_with_a_deterministic_tie() {
     let mut index = Index::default();

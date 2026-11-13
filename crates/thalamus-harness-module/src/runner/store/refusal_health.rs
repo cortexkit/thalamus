@@ -50,7 +50,7 @@ impl Index {
             let references = query.query_map([], |row| row.get::<_, String>(0))?;
             for reference in references {
                 let reference = reference?;
-                if let Some(next) = index.next(conn, &reference, &[])? {
+                if let Some(next) = index.next_or_none(conn, &reference, &[]) {
                     index.insert(&reference, next);
                 }
             }
@@ -58,16 +58,35 @@ impl Index {
         })?)
     }
 
+    /// The session's next tally, as [`Self::next`] works it out, or `None` when that
+    /// fails. This runs inside the store write that ended a run, and when the store
+    /// opens: a health count must never be what fails either. A session whose tally
+    /// can't be worked out leaves the count, with one line in the log.
+    pub(super) fn next_or_none(
+        &self,
+        conn: &rusqlite::Connection,
+        reference: &str,
+        endings: &[&crate::routing::RunEnd],
+    ) -> Option<Session> {
+        self.next(conn, reference, endings).unwrap_or_else(|error| {
+            tracing::warn!(target: "runner", session = reference, %error,
+                "the count of sessions that cannot take a model step leaves this session out: its endings could not be read");
+            None
+        })
+    }
+
     // Only startup or a newly live session needs to read old endings. Normal writes
     // advance the small tally in commit order, not the order runs were created in.
-    pub(super) fn next(
+    // A record it cannot make sense of in part (no harness named, an error that is not
+    // JSON) is read with a fallback, so it costs the tally a detail and no more.
+    fn next(
         &self,
         conn: &rusqlite::Connection,
         reference: &str,
         endings: &[&crate::routing::RunEnd],
     ) -> rusqlite::Result<Option<Session>> {
         let identity = conn.query_row(
-            &format!("SELECT json_extract(s.record,'$.harness'), COALESCE(json_extract(s.record,'$.host.native_id'),json_extract(s.record,'$.host.id'),'unknown') FROM harness_runner_session s WHERE s.session_ref=?1 AND json_valid(s.record) AND {} AND json_extract(s.record,'$.ended_reason') IS NULL AND NOT EXISTS(SELECT 1 FROM harness_runner_tombstone t WHERE t.session_ref=s.session_ref AND t.lineage=json_extract(s.record,'$.lineage'))", dead_lines::LIVE),
+            &format!("SELECT COALESCE(json_extract(s.record,'$.harness'),'unknown'), COALESCE(json_extract(s.record,'$.host.native_id'),json_extract(s.record,'$.host.id'),'unknown') FROM harness_runner_session s WHERE s.session_ref=?1 AND json_valid(s.record) AND {} AND json_extract(s.record,'$.ended_reason') IS NULL AND NOT EXISTS(SELECT 1 FROM harness_runner_tombstone t WHERE t.session_ref=s.session_ref AND t.lineage=json_extract(s.record,'$.lineage'))", dead_lines::LIVE),
             [reference],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         ).optional()?;
@@ -94,8 +113,7 @@ impl Index {
             let (state, error) = ending?;
             let error: Value = error
                 .as_deref()
-                .map(decode)
-                .transpose()?
+                .and_then(|text| decode(text).ok())
                 .unwrap_or(Value::Null);
             recent.push((state, error));
         }
