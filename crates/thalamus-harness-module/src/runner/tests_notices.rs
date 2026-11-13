@@ -30,11 +30,9 @@ fn notices(f: &Fixture) -> Arc<dyn NoticeSender> {
 
 fn notice(send_id: &str, text: &str, wakes: bool) -> ProviderNotice {
     ProviderNotice {
-        pushes: vec![],
         send_id: send_id.into(),
         text: text.into(),
         wakes,
-        keys: vec![],
     }
 }
 

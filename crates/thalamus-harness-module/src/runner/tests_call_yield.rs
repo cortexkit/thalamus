@@ -1040,6 +1040,53 @@ async fn a_handed_back_calls_result_reaches_the_session_after_a_restart() {
             .any(|(_, body)| body["name"] == "bash"),
         "the call was sent again"
     );
+    let page = f
+        .call(&owner(), "session.read", json!({"from_ordinal": 1}))
+        .await
+        .unwrap();
+    let text = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|entry| {
+            entry["message"]["text"]
+                .as_str()
+                .filter(|text| text.contains("LATE_WORK_DONE"))
+        })
+        .expect("the late-result notice is readable")
+        .to_owned();
+    drop(_tools);
+    let restarted = crate::head_tools::HeadTools::new(
+        f.runner.clone(),
+        Arc::new(crate::bridge::shim_v4::Transport::default()),
+        f.ledger.clone(),
+        Some(f.host.clone() as Arc<dyn host::Host>),
+    );
+    // A retry after restart keeps the same send identity even if the caller lost its
+    // acknowledgement after the runner stored the notice.
+    let crate::native_tools::NoticeTarget::Runner(sender) = restarted.notice_target(&reference)
+    else {
+        panic!("late results must use the runner's send path");
+    };
+    assert!(
+        sender
+            .send(
+                "aft",
+                &crate::native_tools::ProviderNotice {
+                    send_id: format!("call_yield:{key}"),
+                    text,
+                    wakes: true,
+                }
+            )
+            .await
+    );
+    let sends: Vec<Value> = f.runner.store.read(&reference, |tx| tx.sends()).unwrap();
+    assert_eq!(
+        sends.iter().filter(|send| send["sender"] == "aft").count(),
+        1,
+        "a late-result retry after restart made a second send: {sends:?}"
+    );
+    assert!(f.runner.waiting_notices().unwrap().is_empty());
 }
 
 // The same on real hosts: a real OpenCode 2.2.3 server and a real Pi 1.5.0, against a

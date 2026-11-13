@@ -109,7 +109,11 @@ For a Pi head, it also asks Prefrontal core for the head's plan when the head at
 4. **Tools.** The server's built-in tools are removed, so a session sees only its
    plan's tools. A call goes to the module (`/oc2/tools/execute`, then
    `/oc2/tools/wait` while it is pending), which runs it through the provider that
-   serves the tool, under the session's scope.
+   serves the tool, under the session's scope. Provider routes open on demand for
+   tool calls and late-results reads. Background-command notices arrive as ordinary
+   `session.send` calls; tool-route pushes are drained and dropped, with one warning
+   per route. A handed-back call's result reaches its session through the late-results
+   feed as a provider notice, keyed by the call so retries do not repeat delivery.
 5. **Stored messages.** OpenCode stores every message in its own database. The module's
    driver follows the server's event stream and records each finished message's id,
    number and digests, not its body. A delivery's receipt lands when its message

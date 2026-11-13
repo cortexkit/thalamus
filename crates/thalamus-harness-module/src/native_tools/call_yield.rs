@@ -353,11 +353,9 @@ pub(crate) async fn deliver_late_notice(
     drop(waiter);
     let outcome = bounded_late(Outcome::Completed { result });
     let notice = ProviderNotice {
-        pushes: vec![],
         send_id: format!("call_yield:{key}"),
         text: notice_text(&call.tool, &key, &outcome),
         wakes: true,
-        keys: Vec::new(),
     };
     let sent = target.send(&call.provider, &notice).await;
     if sent {

@@ -241,38 +241,15 @@ prompt.
   identity: a resend whose name is added, removed or changed is refused `send_id_reuse`
   naming `speaks_for`. Claude Code doesn't declare the group, so there both marks
   together are refused naming `notice`, and a name naming `speaks_for.name`.
-- **Provider notices.** A tool provider whose manifest declares `session-notices/v1`
-  (the `aft` module) pushes a session's notices, such as a background command's
-  completion, on the route the session's tool calls reach it by. Each one reaches the
-  session as a send from that provider with the `notice` mark, when the plan names the
-  provider as a sender. The module keeps that route open whether or not a tool call
-  runs, for every live session it hosts whose plan names the provider as a sender and
-  runs its tools. It opens the route when the module starts, when a tool call or a plan
-  change freezes the session's tools, and again whenever the route closes, as it does
-  when the provider or the module restarts: it waits 1 s before opening a closed route
-  again, and doubles the wait after each open that fails, up to 60 s. The route binds
-  exactly as the session's tool calls do, so the provider hands over the completions it
-  held while no route was open. Each push's key is recorded durably per session and
-  provider in the same transaction as its notice send. Repeated completions, running
-  reminders and watched lines are left out even when offered in different batches,
-  after a plan change recreates the session's tool routes, or after a module restart.
-  The remaining pushes keep their original order within each push kind and use AFT's
-  notice text templates.
-  Keys are recorded starting with `runner_provider_notice_keys` v1; its migration does
-  not backfill legacy batch send IDs. Older completions don't come back because AFT,
-  from its 0.64 release, marks every completion still pending when that release first
-  starts as delivered, without pushing it again.
-  After intake commits and releases the session lock, the module calls
-  `bash_ack_completions` on the same session's tool route with
-  `{"task_ids": ["<task id>", "..."]}`. It acknowledges only valid completions that
-  were stored, including ones the durable filter recognized from an earlier offer;
-  never a running reminder, watched line, malformed push or another session's push.
-  A notice held and then dropped because the plan never names its provider stays
-  unacknowledged. An acknowledgement failure leaves the send and its delivery alone;
-  the provider's next offer gives another chance, with no retry loop. While AFT does
-  not yet admit the acknowledgement tool, `unknown_tool` is expected and logged at
-  INFO once per module run; other acknowledgement failures warn with the session and
-  completion count. Retention erases the push keys with the session's runner content.
+- **Provider notices.** A tool provider sends background-command notices as ordinary
+  `session.send` calls with the `notice` mark, under its own sender grant. A session's
+  tool routes open on demand for tool calls or late-results reads, not for notices.
+  Pushes on a tool route are drained and dropped; the first push on each route logs a
+  warning naming its provider and frame kind. This build takes such notices only as
+  `session.send`.
+  A handed-back tool call's terminal result reaches the session through the
+  late-results feed as a notice from the provider. Its stable call key identifies the
+  send so a retry or module restart cannot deliver the result twice.
 - **Stop everything** (`stop_all`, both hosts). `session.stop_all {request_id, run_id?}`,
   from the owner or a plan sender granted `interrupt`, ends the addressed run (or the
   running one) as an immediate `run.cancel` does. Once that run's end is stored, it asks
