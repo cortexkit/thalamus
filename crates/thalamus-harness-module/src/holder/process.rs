@@ -614,8 +614,9 @@ struct PendingPlugin {
 struct State {
     /// Which step of a stop is under way, for the holder's log line at the host's end:
     /// `stdin` or `term` (the host's own orderly shutdown was asked for), `forced_ladder`
-    /// (the keeper was asked to signal it) or `keeper_lost_ladder`. None while no stop was
-    /// asked for, so an end then is logged as unexpected.
+    /// (the keeper was asked to signal it), or `keeper_lost_ladder` (the keeper died on
+    /// its own, so the holder signals the host itself, [`Holder::keeper_lost`]). None while
+    /// no stop was asked for, so an end then is logged as unexpected.
     stop_phase: Option<&'static str>,
     attached: Option<Attached>,
     /// The host's end, from the moment it ended. It is holder state, not a message in one
