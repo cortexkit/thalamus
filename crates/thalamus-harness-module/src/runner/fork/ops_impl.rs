@@ -309,7 +309,7 @@ impl Runner {
         let client = host
             .fork_client()
             .await
-            .map_err(|_| Refusal::transient("the OpenCode 2 server is unavailable"))?;
+            .map_err(|error| server_unavailable(fork, &error))?;
         let body = json!({
             "id": question_mid,
             "text": question,
@@ -440,7 +440,7 @@ impl Runner {
             let client = host
                 .fork_client()
                 .await
-                .map_err(|_| Refusal::transient("the OpenCode 2 server is unavailable"))?;
+                .map_err(|error| server_unavailable(fork, &error))?;
             let flight = fork_flight(
                 fork,
                 &ask_id,
@@ -825,6 +825,15 @@ impl Runner {
                 "a fork's stored answer could not be matched to its payer reports");
         }
     }
+}
+
+/// The refusal of a call on `fork` that needs the shared server while the host can't give
+/// it one. The caller is told only that it may ask again, so the host's own reason
+/// (`error`) is logged here.
+fn server_unavailable(fork: &ForkRecord, error: &Value) -> Refusal {
+    tracing::warn!(target: "runner", fork = %fork.fork_id, %error,
+        "a fork's call couldn't reach the OpenCode 2 server");
+    Refusal::transient("the OpenCode 2 server is unavailable")
 }
 
 /// Delete fork child session `child` from the server. A child the server no longer holds

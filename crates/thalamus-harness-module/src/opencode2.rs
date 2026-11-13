@@ -50,6 +50,8 @@ use thalamus_harness_opencode::{
 pub mod driver;
 pub mod endpoint;
 pub(crate) use endpoint::plugin_protocol;
+#[cfg(test)]
+mod ended_tests;
 pub(crate) mod held;
 #[cfg(test)]
 mod replace_tests;
@@ -382,8 +384,9 @@ struct Server {
 enum Reached {
     Client(Arc<Client>),
     /// The server `holder` kept ended: its runs end `interrupted` with `reason` before
-    /// anything else, and then `then` is the answer, if any, else the server is reached
-    /// again.
+    /// anything else, and then the server is reached again. `then` is set when the holder
+    /// was still running as its server's end was learned: the next reach waits for the
+    /// holder to be proven gone first, and `then` is the refusal if it isn't in time.
     EndRuns {
         holder: thalamus_harness::process_identity::ProcessIdentity,
         reason: &'static str,
@@ -1820,8 +1823,20 @@ impl Opencode2Host {
                     // Recorded before the claim is dropped: a caller the claim kept waiting
                     // then finds the runs ended and goes on to a new server.
                     *self.runs_ended_for.lock().unwrap() = Some(holder);
+                    // A holder that has told this instance of its server's end exits by
+                    // itself, and a new server starts only once it is proven gone. That
+                    // takes it a moment, so the wait is here, still under the claim, which
+                    // keeps every other caller from asking the exiting holder again. The
+                    // operation that found the ended server then goes on to a new one, and
+                    // is refused only when the holder outlives the wait.
+                    let gone = match &then {
+                        Some(_) => self.gone_within(self.stop_within()).await,
+                        None => Ok(()),
+                    };
                     drop(claim);
-                    if let Some(refusal) = then {
+                    if let (Some(refusal), Err(unproven)) = (then, gone) {
+                        tracing::warn!(target: "opencode2", %unproven,
+                            "the ended OpenCode 2 server's holder hasn't exited; no new server starts yet");
                         return Err(refusal);
                     }
                 }
@@ -2041,6 +2056,12 @@ impl Opencode2Host {
     async fn acquire(&self, server: &mut Option<Server>) -> Result<Reached, Value> {
         use crate::holder::classify::{classify, Classification};
         use crate::runner::held_ends::{reason_of, HOLDER_LOST};
+        // While a caller ends an ended server's runs and waits for its holder to exit,
+        // nobody asks that holder again: on its way out it may not answer, which would
+        // read as Unknown.
+        if let Some(wait) = self.ending_open() {
+            return Ok(wait);
+        }
         let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
         // A server whose plugin isn't this build's is stopped through its holder and
         // launched fresh with this build's plugin. Only it: no other host is touched.
@@ -2066,7 +2087,8 @@ impl Opencode2Host {
             Classification::Unknown(why) => return Err(self.mark_unknown(why)),
             Classification::Ended(attached, notice) => {
                 // It ended while no instance was attached; its holder exits now, and a new
-                // server starts once it and its keeper are proven gone.
+                // server starts once it and its keeper are proven gone, which the caller
+                // waits for after ending the runs (`client_for`).
                 let holder = attached.record.holder.identity.clone();
                 drop(attached);
                 self.mark_known();
@@ -2076,7 +2098,7 @@ impl Opencode2Host {
                     Some(refusal(
                         "host_unavailable",
                         format!(
-                            "the OpenCode 2 server ended ({}) while no module was attached; a new one starts once its holder has exited",
+                            "the OpenCode 2 server ended ({}) while no module was attached, and its holder hasn't exited yet; a new one starts once it has",
                             notice.reason.as_str()
                         ),
                     )),
@@ -2173,33 +2195,40 @@ impl Opencode2Host {
         if let Some(seam) = self.seams.after_replace_stop.get() {
             seam().await;
         }
+        if let Err(unproven) = self.gone_within(self.stop_within()).await {
+            return Err(self.mark_unknown(format!(
+                "its server, to be replaced ({why}), {unproven} after its stop"
+            )));
+        }
+        self.mark_known();
+        Ok(self.end_runs_once(holder, crate::runner::held_ends::PLUGIN_REPLACED, None))
+    }
+
+    /// Wait, for at most `within`, until the server's holder record reads Gone or there is
+    /// none: only then may a fresh server start. `Err` says why that isn't proven. A record
+    /// that can't be read proves nothing about the server it names, so the wait goes on. No
+    /// record is gone: a holder never removes its record, and a launch with no record is
+    /// what a start with none does anyway.
+    async fn gone_within(&self, within: std::time::Duration) -> Result<(), String> {
         let path = self.record_path();
-        let deadline = tokio::time::Instant::now() + self.stop_within();
+        let deadline = tokio::time::Instant::now() + within;
         loop {
-            // Only a record proven Gone, or none at all, lets a fresh server start. A record
-            // that can't be read proves nothing about the server it names, so the wait goes
-            // on. No record is gone: a holder never removes its record, and a launch with no
-            // record is what a start with none does anyway.
             let unproven = match crate::holder::record::read_record(&path) {
                 Ok(Some(record))
                     if crate::holder::record::absence(&record)
                         == crate::holder::record::Absence::Gone =>
                 {
-                    break
+                    return Ok(())
                 }
-                Ok(None) => break,
+                Ok(None) => return Ok(()),
                 Ok(Some(_)) => "isn't proven gone".to_owned(),
                 Err(error) => format!("can't be proven gone: its record can't be read ({error})"),
             };
             if tokio::time::Instant::now() >= deadline {
-                return Err(self.mark_unknown(format!(
-                    "its server, to be replaced ({why}), {unproven} after its stop"
-                )));
+                return Err(unproven);
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        self.mark_known();
-        Ok(self.end_runs_once(holder, crate::runner::held_ends::PLUGIN_REPLACED, None))
     }
 
     /// Keep `held` as the attached server.
@@ -2623,7 +2652,8 @@ impl Opencode2Host {
 
 /// How long a stop waits for the server's holder to report the server's end and exit: the
 /// keeper's ladder (SIGTERM, 500 ms, SIGKILL), the margin until the server is proven gone,
-/// and the holder's own exit.
+/// and the holder's own exit. The holder of a server that ended with no instance attached
+/// is given the same time to exit once an instance has learned of the end.
 const STOP_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// OpenCode 2's built-in tools, every one removed from the server: a session is offered
