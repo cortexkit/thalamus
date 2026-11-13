@@ -190,6 +190,125 @@ async fn a_keyed_tool_catalog_away_is_503_and_the_same_request_runs_once_afterwa
 }
 /// [`fixture`], with the module reaching tool providers through what `serve` makes of the
 /// fake provider's handle, so a test can change what a provider answers.
+/// The endpoint handler must take up an inherited call even when the provider has
+/// nothing to return for most of a minute after the module starts again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tools_execute_after_restart_keeps_reading_a_delayed_held_result() {
+    use crate::runner::store::tool_call_records::CallState;
+    use std::time::Duration;
+
+    let f = fixture();
+    open(&f, "pi-one").await;
+    let reference = reference("pi-one");
+    let key = "message/held-execute";
+    let call = json!({"session_id":"pi-one", "call_id":"held-execute",
+        "call_key":key, "tool":"bash", "args":{"command":"sleep 60"}});
+    f.provider
+        .result_formats
+        .lock()
+        .unwrap()
+        .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"held":{"reason":"running"}}),
+    );
+    // Dropping this runtime stops its detached tool task, not just its HTTP request.
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                tokio::select! {
+                    answer = head_request(&f.endpoint, "pi-one", shim_v4::PI_TOOLS_EXECUTE, call.clone()) =>
+                        panic!("the provider still holds the call: {answer:?}"),
+                    waited = tokio::time::timeout(Duration::from_secs(10), async {
+                        while !f.endpoint.runner.tool_call_record(&reference, key).unwrap()
+                            .is_some_and(|record| record.state == CallState::Held) {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                    }) => waited.expect("the earlier instance must dispatch and hold the call")
+                }
+            });
+        }).join().unwrap();
+    });
+    crate::native_tools::end_late_feeds(&f.endpoint.host.ledger());
+    tokio::task::yield_now().await;
+    let endpoint = restarted(&f);
+    let answer = async {
+        let mut path = shim_v4::PI_TOOLS_EXECUTE;
+        loop {
+            let answer = head_request(&endpoint, "pi-one", path, call.clone())
+                .await
+                .unwrap();
+            if answer["pending"] != true {
+                break answer;
+            }
+            path = shim_v4::PI_TOOLS_WAIT;
+        }
+    };
+    tokio::pin!(answer);
+    // The fixture's RPC pipe is real, so this delay uses the real clock.
+    tokio::select! {
+        answer = &mut answer => panic!("the provider has no result yet: {answer}"),
+        _ = tokio::time::sleep(Duration::from_secs(45)) => {}
+    }
+    let record = endpoint
+        .runner
+        .tool_call_record(&reference, key)
+        .unwrap()
+        .unwrap();
+    let scope: crate::management::SessionScope = serde_json::from_str(&record.scope).unwrap();
+    let owner = match &scope.owner {
+        subc_protocol::Principal::Reserved { module_id } => format!("reserved:{module_id}"),
+        other => panic!("unexpected owner: {other:?}"),
+    };
+    let entry = cortexkit_role_tool_provider::late_results::LateEntry::new(
+        "result",
+        owner,
+        &scope.scope_ref,
+        scope.epoch,
+        format!("reserved:{}", crate::MODULE_ID),
+        key,
+        "held-execute-finished",
+        1,
+    )
+    .with_result(json!({"content":[{"type":"text","text":"AFTER RESTART"}]}));
+    f.provider
+        .late
+        .lock()
+        .unwrap()
+        .push(serde_json::to_value(entry).unwrap());
+    let answer = tokio::time::timeout(Duration::from_secs(4), answer)
+        .await
+        .expect("PI_TOOLS_EXECUTE must keep an inherited call at the waiting pace");
+    assert_eq!(
+        answer["result"]["result"]["content"][0]["text"], "AFTER RESTART",
+        "{answer}"
+    );
+    assert_eq!(
+        endpoint
+            .runner
+            .tool_call_record(&reference, key)
+            .unwrap()
+            .unwrap()
+            .dispatches,
+        1
+    );
+    assert_eq!(
+        f.provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(module, body)| module == "aft" && body["name"] == "bash")
+            .count(),
+        1
+    );
+    assert_eq!(
+        head_request(&endpoint, "pi-one", shim_v4::PI_TOOLS_EXECUTE, call.clone()).await,
+        Ok(answer)
+    );
+}
+
 fn fixture_with(
     serve: impl FnOnce(fakes::ProviderHandle) -> Arc<dyn crate::native_tools::Provider>,
 ) -> Fixture {

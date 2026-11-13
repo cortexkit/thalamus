@@ -1178,6 +1178,146 @@ mod tests {
         Endpoint::new(f.runner.clone(), host)
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn tools_wait_after_restart_keeps_reading_a_delayed_held_result() {
+        check_tools_wait_after_restart(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tools_wait_after_restart_keeps_reading_a_delayed_unanswered_result() {
+        check_tools_wait_after_restart(true).await;
+    }
+
+    async fn check_tools_wait_after_restart(unanswered: bool) {
+        use crate::runner::store::tool_call_records::CallState;
+        use std::time::Duration;
+
+        let mut f = request_fixture(json!({})).await;
+        let reference = owner().session_ref().unwrap();
+        let key = "message/held-wait";
+        let call = json!({"session_id":f.host.only(), "call_id":"held-wait",
+            "call_key":key, "tool":"bash", "args":{"command":"sleep 60"}});
+        f.provider
+            .result_formats
+            .lock()
+            .unwrap()
+            .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
+        f.provider.tool_replies.lock().unwrap().insert(
+            ("aft".into(), "bash".into()),
+            json!({"held":{"reason":"running"}}),
+        );
+        if unanswered {
+            f.provider.execution_modes.lock().unwrap().push((
+                "aft".into(),
+                "bash".into(),
+                subc_protocol::manifest::ExecutionMode::Mutating,
+            ));
+            *f.provider.tool_gate.lock().unwrap() = Some(Arc::new(tokio::sync::Semaphore::new(0)));
+            f.provider.late_results.lock().unwrap().insert("aft".into());
+        }
+        let outstanding = if unanswered {
+            CallState::Dispatched
+        } else {
+            CallState::Held
+        };
+        // Destroy the earlier runtime so no old call task can collect the result.
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                runtime.block_on(async {
+                    let endpoint = endpoint_for(&f);
+                    tokio::select! {
+                        answer = endpoint.exchange(endpoint.token(), TOOLS_EXECUTE, call.clone()) =>
+                            panic!("the provider still holds the call: {answer:?}"),
+                        waited = tokio::time::timeout(Duration::from_secs(10), async {
+                            while !f.runner.tool_call_record(&reference, key).unwrap()
+                                .is_some_and(|record| record.state == outstanding)
+                                || !f.provider.requests.lock().unwrap().iter()
+                                    .any(|(_, body)| body["name"] == "bash") {
+                                tokio::time::sleep(Duration::from_millis(1)).await;
+                            }
+                        }) => waited.expect("the earlier instance must dispatch and hold the call")
+                    }
+                    assert_eq!(f.runner.tool_call_record(&reference, key).unwrap().unwrap().state, outstanding);
+                });
+            }).join().unwrap();
+        });
+        crate::native_tools::end_late_feeds(&f.ledger);
+        tokio::task::yield_now().await;
+        f.restart();
+        let endpoint = endpoint_for(&f);
+        let answer = async {
+            loop {
+                let (status, answer) = endpoint
+                    .exchange(endpoint.token(), TOOLS_WAIT, call.clone())
+                    .await;
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                if answer["pending"] != true {
+                    break answer;
+                }
+            }
+        };
+        tokio::pin!(answer);
+        tokio::select! {
+            answer = &mut answer => panic!("the provider has no result yet: {answer}"),
+            _ = tokio::time::sleep(Duration::from_secs(45)) => {}
+        }
+        let record = f.runner.tool_call_record(&reference, key).unwrap().unwrap();
+        let scope: crate::management::SessionScope = serde_json::from_str(&record.scope).unwrap();
+        let owner = match &scope.owner {
+            subc_protocol::Principal::Reserved { module_id } => format!("reserved:{module_id}"),
+            other => panic!("unexpected owner: {other:?}"),
+        };
+        let entry = cortexkit_role_tool_provider::late_results::LateEntry::new(
+            "result",
+            owner,
+            &scope.scope_ref,
+            scope.epoch,
+            format!("reserved:{}", crate::MODULE_ID),
+            key,
+            "held-wait-finished",
+            1,
+        )
+        .with_result(json!({"content":[{"type":"text","text":"AFTER RESTART"}]}));
+        f.provider
+            .late
+            .lock()
+            .unwrap()
+            .push(serde_json::to_value(entry).unwrap());
+        let answer = tokio::time::timeout(Duration::from_millis(4002), answer)
+            .await
+            .expect("TOOLS_WAIT must keep an inherited call at the waiting pace");
+        assert_eq!(
+            answer["result"]["result"]["content"][0]["text"], "AFTER RESTART",
+            "{answer}"
+        );
+        assert_eq!(
+            f.runner
+                .tool_call_record(&reference, key)
+                .unwrap()
+                .unwrap()
+                .dispatches,
+            1
+        );
+        assert_eq!(
+            f.provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(module, body)| module == "aft" && body["name"] == "bash")
+                .count(),
+            1
+        );
+        assert_eq!(
+            endpoint
+                .exchange(endpoint.token(), TOOLS_WAIT, call.clone())
+                .await
+                .1,
+            answer
+        );
+    }
+
     async fn request_fixture(fields: Value) -> Fixture {
         let f = fixture();
         f.provider

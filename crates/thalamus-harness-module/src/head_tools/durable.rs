@@ -1037,11 +1037,28 @@ impl HeadTools {
                 return;
             }
         };
+        // Another host's call is that host's tools' to take up.
+        let open: Vec<_> = open
+            .into_iter()
+            .filter(|(reference, record)| {
+                record.incarnation != self.incarnation && self.runner.runs_on(reference, &host)
+            })
+            .collect();
+        let mut providers: BTreeMap<String, Value> = BTreeMap::new();
+        for (_, record) in &open {
+            let counts = providers
+                .entry(record.provider.clone())
+                .or_insert_with(|| json!({"held":0,"dispatched_unanswered":0}));
+            let state = if record.state == CallState::Held {
+                "held"
+            } else {
+                "dispatched_unanswered"
+            };
+            counts[state] = json!(counts[state].as_u64().unwrap_or_default() + 1);
+        }
+        tracing::info!(target: "head_tools", calls = open.len(), providers = %json!(providers),
+            "plan tool calls inherited from an earlier module instance");
         for (reference, record) in open {
-            // Another host's call is that host's tools' to take up.
-            if record.incarnation == self.incarnation || !self.runner.runs_on(&reference, &host) {
-                continue;
-            }
             if record.state == CallState::Dispatched && pure(&record) {
                 let map_key = (reference.clone(), record.call_key.clone());
                 let Ok((settled, answer)) = self.claim(&map_key, Fingerprint::of_record(&record))
@@ -1132,6 +1149,12 @@ async fn await_late(
     let source = scope
         .as_ref()
         .and_then(|scope| late_source(&runner, &reference, &record.provider, scope));
+    if scope.is_none() || source.is_none() {
+        tracing::info!(target: "head_tools", session = %reference, provider = %record.provider,
+            call_key = %record.call_key,
+            reason = if scope.is_none() { "missing_scope" } else { "missing_source" },
+            "an inherited call cannot attach to its provider's late-results feed");
+    }
     let result = match (scope, source) {
         (Some(scope), Some(source)) => {
             let waiter = late_waiter(&ledger, &record.provider, &record.provider_key, source);
@@ -1363,6 +1386,89 @@ mod outcome_commit_tests {
                     .unwrap();
             });
         }
+    }
+
+    #[tokio::test]
+    async fn resume_logs_inherited_held_and_unanswered_calls_by_provider() {
+        let f = Fixture::new(ExecutionMode::Mutating).await;
+        f.call(&f.tools(), ToolOp::Execute).await;
+        let template = f.record();
+        for (key, state) in [
+            ("inherited-held", CallState::Held),
+            ("inherited-dispatched", CallState::Dispatched),
+        ] {
+            let mut record = template.clone();
+            record.call_key = key.into();
+            record.provider_key = key.into();
+            record.state = state;
+            record.outcome = None;
+            assert!(f.runner.record_tool_call(&f.reference, &record).unwrap());
+            if state == CallState::Held {
+                assert!(f
+                    .runner
+                    .tool_call_held(&f.reference, key, &record.incarnation, record.dispatches)
+                    .unwrap());
+            }
+        }
+        let log = crate::native_tools::test_log::Log::default();
+        let _guard = log.enter();
+        let _restarted = f.tools();
+        let events = log.events("plan tool calls inherited from an earlier module instance");
+        assert_eq!(events.len(), 1, "{events:?}");
+        let providers: Value =
+            serde_json::from_str(events[0]["providers"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            providers,
+            json!({"aft":{"held":1,"dispatched_unanswered":1}})
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_resumed_call_logs_a_missing_scope_or_source() {
+        let f = Fixture::new(ExecutionMode::Mutating).await;
+        f.call(&f.tools(), ToolOp::Execute).await;
+        let mut template = f.record();
+        template.state = CallState::Held;
+        let log = crate::native_tools::test_log::Log::default();
+        let _guard = log.enter();
+        for (reference, scope, reason) in [
+            (f.reference.clone(), "{}".to_owned(), "missing_scope"),
+            (
+                "unavailable-session".to_owned(),
+                template.scope.clone(),
+                "missing_source",
+            ),
+        ] {
+            let mut record = template.clone();
+            record.scope = scope;
+            let (settled, _answer) = watch::channel(None);
+            assert!(tokio::time::timeout(
+                Duration::from_millis(1),
+                await_late(
+                    f.runner.clone(),
+                    f.ledger.clone(),
+                    crate::MODULE_ID,
+                    reference.clone(),
+                    record,
+                    settled,
+                )
+            )
+            .await
+            .is_err());
+            let events =
+                log.events("an inherited call cannot attach to its provider's late-results feed");
+            let event = events
+                .last()
+                .expect("the missing attachment must be visible");
+            assert_eq!(event["session"], reference);
+            assert_eq!(event["provider"], "aft");
+            assert_eq!(event["reason"], reason);
+        }
+        assert_eq!(
+            log.events("an inherited call cannot attach to its provider's late-results feed")
+                .len(),
+            2
+        );
     }
 
     #[tokio::test(start_paused = true)]
