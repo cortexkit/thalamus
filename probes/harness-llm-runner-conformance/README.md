@@ -175,10 +175,9 @@ module on the same root and store.
 
 From the development machine, run `probes/harness-llm-runner-conformance/kit-shards.sh <full commit sha> [shards]`
 to check the complete pinned catalogue against OpenCode 2 and a real daemon before
-installing a Thalamus card built from that commit. The default is three parallel
-build-server jobs, about an hour, after one short job builds the existing `inventory`
-example to list all cases. It
-keeps detached checkouts under `${KIT_SHARD_ROOT:-$HOME/Work/Projects/CortexKit-scratch}`
+a build of that commit is placed. The default is three parallel build-server jobs,
+about an hour, after one short job builds the `inventory` example to list all cases.
+It keeps detached checkouts under `${KIT_SHARD_ROOT:-$HOME/Work/Projects/CortexKit-scratch}`
 and uses `${KIT_SUBCONSCIOUS_CHECKOUT:-$HOME/Work/Projects/CortexKit/subconscious}` as
 the daemon source. It prints a fresh local log directory and per-shard results;
 only a passing run ends with `KIT_SHARDS_OK <sha>`. `known-adapter-gaps.txt` records

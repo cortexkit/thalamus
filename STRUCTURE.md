@@ -110,11 +110,12 @@ where the network is reachable.
 
 ### The conformance kit
 
-Install a Thalamus card only after `probes/harness-llm-runner-conformance/kit-shards.sh <sha>`
-printed `KIT_SHARDS_OK <sha>` for the card's commit. It runs every published llm-runner
-kit case against a real OpenCode 2 under a real daemon. Run it on the development
-machine; it submits the build-server jobs itself. Three parallel shards take about
-an hour.
+A build is placed only after `probes/harness-llm-runner-conformance/kit-shards.sh <full commit sha>`
+printed `KIT_SHARDS_OK <sha>` for its commit. It runs every case of the pinned
+llm-runner conformance kit against a real OpenCode 2 under a real daemon, split over
+parallel build-server jobs, and passes only when every case ran once, each failure is
+listed in `known-adapter-gaps.txt` and the module never exited abnormally. Run it on
+the development machine; it submits the jobs itself. Three shards take about an hour.
 
 ### CI
 
@@ -149,6 +150,7 @@ python3 -m unittest probes/test_rollback_floor_check.py
 python3 -m unittest probes/test_process_signal_refusals.py
 python3 -m unittest discover -s probes/opencode -p 'test_*.py'
 python3 -m unittest probes/test_scan_controls.py probes/test_ckdev_test_names.py
+python3 -m unittest discover -s probes/harness-llm-runner-conformance -p 'test_kit_shards.py'
 ```
 
 The Node suites use Node 24. The real-daemon tests build `ck-subc` in the subconscious

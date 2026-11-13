@@ -227,6 +227,13 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 -m unittest probes/test_scan_controls.py probes/test_ckdev_test_names.py
 
+      # The sharded conformance-kit launcher decides whether a commit may be placed.
+      # Its splitting, report parsing and verdict run here on planted results; the kit
+      # itself runs outside CI, on the build servers.
+      - name: Conformance kit launcher tests
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest discover -s probes/harness-llm-runner-conformance -p 'test_kit_shards.py'
+
       # Each real-daemon test runs `cargo build --locked --bin ck-subc` in the checkout
       # above. On a cold cache that compiles the daemon's whole dependency tree inside the
       # test, and the tests running beside it queue on Cargo's lock, so a test can spend

@@ -70,7 +70,7 @@ for ((index=1; index<=shards; index++)); do
     inner="$(printf '%s\n' \
         'set -euo pipefail' \
         "test \"\$(git rev-parse HEAD)\" = $quoted_sha" \
-        'export CARGO_NET_OFFLINE=false KIT_HOST=opencode2 KIT_KEEP_LOGS=1' \
+        'export CARGO_NET_OFFLINE=false KIT_HOST=opencode2' \
         "KIT_SUBCONSCIOUS_SOURCE=\"\$(cd $sibling && pwd -P)\"; export KIT_SUBCONSCIOUS_SOURCE" \
         'export TMPDIR="${TMPDIR:-/tmp}"' \
         'LINUX_FILTERED_EVIDENCE="$(mktemp -d "$TMPDIR/thalamus-kitshard.XXXXXX")"; export LINUX_FILTERED_EVIDENCE' \
