@@ -46,6 +46,9 @@ pub struct LaunchSpec {
     /// The host speaks line records on its stdin and stdout, which the holder keeps.
     #[serde(default)]
     pub rpc: bool,
+    /// Allow this long after SIGTERM before asking the keeper to force a stop. Not for RPC hosts.
+    #[serde(default)]
+    pub term_grace: Option<std::time::Duration>,
     /// Where the host's stderr goes, capped, instead of the holder's host log.
     #[serde(default)]
     pub stderr: Option<super::process::StderrLog>,
@@ -136,6 +139,9 @@ pub fn launch(
     holder_exe: &Path,
     spec: &LaunchSpec,
 ) -> Result<HolderLaunch, LaunchError> {
+    if spec.rpc && spec.term_grace.is_some() {
+        return Err(io::Error::other("rpc and term_grace cannot be set together").into());
+    }
     if !record::valid_host_id(&spec.host_id) {
         return Err(io::Error::other(format!("invalid host id {:?}", spec.host_id)).into());
     }
@@ -187,6 +193,7 @@ pub fn launch(
             control: spec.control.clone(),
             inventory: spec.inventory.clone(),
             rpc: spec.rpc,
+            term_grace: spec.term_grace,
             managed_head: spec.pi.as_ref().map(|pi| pi.head.clone()),
             stderr: spec.stderr.clone(),
         };

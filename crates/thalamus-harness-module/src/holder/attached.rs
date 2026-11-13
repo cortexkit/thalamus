@@ -50,6 +50,8 @@ pub(crate) type PluginAnswerer = Arc<
 
 #[derive(Default)]
 struct Replies {
+    /// The first stop request, timed locally; holder notices carry no timing fields.
+    stop_requested: Option<std::time::Instant>,
     /// Requests waiting for their answer, by id.
     waiting: HashMap<u64, tokio::sync::oneshot::Sender<Result<Value, ClientError>>>,
     /// Answers that arrived before their request was registered.
@@ -276,15 +278,20 @@ impl Attached {
     }
 
     /// Ask the holder to stop the host, fenced at this attachment's generation: the
-    /// keeper stops it by its pid with its ladder, and the holder's `exit` notice follows.
+    /// holder gives it its configured polite phase before the keeper's forced ladder,
+    /// and the holder's `exit` notice follows.
     pub(crate) async fn stop(&self, reason: &str) -> Result<(), String> {
-        let id = self
-            .writer
+        let mut writer = self.writer.lock().await;
+        self.replies
             .lock()
-            .await
+            .unwrap_or_else(|p| p.into_inner())
+            .stop_requested
+            .get_or_insert_with(std::time::Instant::now);
+        let id = writer
             .stop(reason)
             .await
             .map_err(|error| error.to_string())?;
+        drop(writer);
         self.answer(id, std::time::Duration::from_secs(10))
             .await
             .map(|_| ())
@@ -410,8 +417,11 @@ async fn read(
                 message,
             })) => reply(id, Err(ClientError::Refused { code, message })),
             Ok(Some(FromHolder::Exit(notice))) => {
-                tracing::warn!(target: "holder", reason = notice.reason.as_str(), status = ?notice.status,
-                    "a held host ended");
+                let requested = replies
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .stop_requested;
+                log_exit(&notice, requested);
                 ended.send_replace(Some(End::Exit(notice)));
             }
             Ok(Some(FromHolder::Revoked { generation })) => {
@@ -428,6 +438,109 @@ async fn read(
                 return;
             }
         }
+    }
+}
+
+/// The elapsed time ends at the notice, not at the keeper's later reap or holder exit.
+fn log_exit(notice: &ExitNotice, requested: Option<std::time::Instant>) {
+    use std::os::unix::process::ExitStatusExt;
+    let stop_ms = requested.map(|started| started.elapsed().as_millis());
+    let signal = notice
+        .status
+        .and_then(|raw| std::process::ExitStatus::from_raw(raw).signal());
+    if requested_normal_exit(notice, requested.is_some()) {
+        tracing::info!(target: "holder", reason = notice.reason.as_str(), status = ?notice.status,
+            ?stop_ms, "a held host ended after a requested stop");
+    } else {
+        let signal_name = signal.map(|signal| match signal {
+            libc::SIGTERM => "SIGTERM",
+            libc::SIGKILL => "SIGKILL",
+            libc::SIGINT => "SIGINT",
+            libc::SIGQUIT => "SIGQUIT",
+            libc::SIGABRT => "SIGABRT",
+            libc::SIGSEGV => "SIGSEGV",
+            libc::SIGHUP => "SIGHUP",
+            _ => "other signal",
+        });
+        tracing::warn!(target: "holder", reason = notice.reason.as_str(), status = ?notice.status,
+            ?stop_ms, ?signal, ?signal_name, "a held host ended");
+    }
+}
+
+fn requested_normal_exit(notice: &ExitNotice, requested: bool) -> bool {
+    requested
+        && notice.reason == super::record::ExitReason::Stopped
+        && notice.status.is_some_and(|raw| raw & 255 == 0)
+}
+
+#[cfg(test)]
+mod exit_log_tests {
+    use super::*;
+    use crate::holder::record::ExitReason;
+
+    type LogEvents = Vec<(tracing::Level, HashMap<String, String>)>;
+
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<LogEvents>>);
+
+    impl crate::test_tracing::Capture for Logs {
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Fields(HashMap<String, String>);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.insert(field.name().into(), format!("{value:?}"));
+                }
+            }
+            let mut fields = Fields(HashMap::new());
+            event.record(&mut fields);
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), fields.0));
+        }
+    }
+
+    #[test]
+    fn only_requested_normal_exits_are_info() {
+        let logs = Logs::default();
+        let _capture = crate::test_tracing::enter(logs.clone());
+        let requested = Some(std::time::Instant::now());
+        let mut notice = ExitNotice {
+            reason: ExitReason::Stopped,
+            status: Some(0),
+        };
+        log_exit(&notice, requested);
+        notice.status = Some(7 << 8);
+        log_exit(&notice, requested);
+        for status in [Some(libc::SIGKILL), Some(libc::SIGTERM), None] {
+            notice.status = status;
+            log_exit(&notice, requested);
+        }
+        notice.status = Some(0);
+        log_exit(&notice, None);
+        notice.reason = ExitReason::HostExited;
+        log_exit(&notice, requested);
+        let logs = logs.0.lock().unwrap();
+        assert_eq!(
+            logs.iter().map(|(level, _)| *level).collect::<Vec<_>>(),
+            [
+                tracing::Level::INFO,
+                tracing::Level::INFO,
+                tracing::Level::WARN,
+                tracing::Level::WARN,
+                tracing::Level::WARN,
+                tracing::Level::WARN,
+                tracing::Level::WARN
+            ]
+        );
+        assert_eq!(logs[2].1["signal_name"], "Some(\"SIGKILL\")");
+        assert_eq!(logs[3].1["signal_name"], "Some(\"SIGTERM\")");
+        assert!(logs[0].1["stop_ms"].starts_with("Some("));
+        assert_eq!(logs[5].1["stop_ms"], "None");
     }
 }
 

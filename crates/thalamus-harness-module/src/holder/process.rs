@@ -124,6 +124,9 @@ pub struct HolderSpec {
     /// under both [`EVENT_BUFFER`] and [`EVENT_BUFFER_BYTES`].
     #[serde(default)]
     pub rpc: bool,
+    /// Allow this long after SIGTERM before the keeper's forced ladder. Not for RPC hosts.
+    #[serde(default)]
+    pub term_grace: Option<Duration>,
     /// The hosted Pi head the host is: set in its environment as `THALAMUS_MANAGED_HEAD`,
     /// the marker its extension never removes.
     #[serde(default)]
@@ -211,6 +214,11 @@ fn run_inner() -> io::Result<i32> {
         Some(line) => serde_json::from_str(&line?).map_err(io::Error::other)?,
         None => return Err(io::Error::other("no launch spec on stdin")),
     };
+    if spec.rpc && spec.term_grace.is_some() {
+        return Err(io::Error::other(
+            "rpc and term_grace cannot be set together",
+        ));
+    }
     if !record::valid_host_id(&spec.host_id) {
         return Err(io::Error::other(format!(
             "invalid host id {:?}",
@@ -328,7 +336,7 @@ struct LaunchedHost {
 
 /// The host held by a pidfd opened while its keeper held it unreaped, verified against its
 /// recorded identity, or why it couldn't be. The only way the holder signals its host
-/// itself on Linux, once its keeper has died ([`Holder::keeper_lost`]).
+/// itself on Linux, for a polite stop or once its keeper has died ([`Holder::keeper_lost`]).
 #[cfg(target_os = "linux")]
 type HostPin = Pin<thalamus_harness::process_identity::PinnedProcess>;
 
@@ -604,6 +612,7 @@ struct PendingPlugin {
 
 #[derive(Default)]
 struct State {
+    stop_phase: Option<&'static str>,
     attached: Option<Attached>,
     /// The host's end, from the moment it ended. It is holder state, not a message in one
     /// connection's queue: a connection that closes with the notice still queued loses
@@ -680,6 +689,8 @@ impl State {
 }
 
 pub(super) struct Holder {
+    term_grace: Option<Duration>,
+    host_end: tokio::sync::Notify,
     host_id: String,
     secret: String,
     writer: RecordWriter,
@@ -763,8 +774,9 @@ impl Holder {
         Ok(())
     }
 
-    /// Have the keeper stop the host, for `reason`: SIGTERM to the host's pid, SIGKILL 500 ms
-    /// later, then reap. The host's end is then reported by the watcher like any other. A
+    /// Stop the host for `reason`. The keeper's forced ladder sends SIGTERM, then SIGKILL
+    /// 500 ms later and reaps. A launch with `term_grace` gets SIGTERM and an early-ending
+    /// wait first; only a host still running at its deadline needs the forced ladder. A
     /// host that speaks line records has its stdin closed first, its own orderly shutdown,
     /// and the keeper's ladder follows only if it is still running [`super::rpc::STDIN_GRACE`]
     /// after the stop was taken. The grace bounds closing the stdin too: a write the host
@@ -779,6 +791,7 @@ impl Holder {
                 return;
             }
             state.stopping = Some(reason);
+            state.stop_phase = Some(if self.rpc.is_some() { "stdin" } else { "term" });
         }
         if let Some(rpc) = self.rpc.clone() {
             let holder = self.clone();
@@ -791,6 +804,7 @@ impl Holder {
                     tokio::time::sleep(WATCH_POLL).await;
                 }
                 if !holder.state().ended {
+                    holder.state().stop_phase = Some("forced_ladder");
                     holder.close_owner();
                 }
                 if !closed {
@@ -799,6 +813,39 @@ impl Holder {
             });
             return;
         }
+        if let Some(grace) = self.term_grace {
+            let deadline = tokio::time::Instant::now() + grace;
+            let host = self.writer.snapshot().host.map(|host| host.identity);
+            {
+                let state = self.state();
+                if state.ended {
+                    return;
+                }
+                if let Some(host) = host {
+                    // Send once, only before the keeper's EXIT has been read. Without a
+                    // pidfd, reuse would require exit, keeper reap and pid reuse between
+                    // the identity read and kill, while an EXIT at least 500 ms old has
+                    // not been read here. Linux's verified pidfd closes that window.
+                    self.signal_lost_host(&host, TERM);
+                }
+            }
+            let holder = self.clone();
+            tokio::spawn(async move {
+                let ended = holder.host_end.notified();
+                tokio::pin!(ended);
+                ended.as_mut().enable();
+                if !holder.state().ended {
+                    let _ = tokio::time::timeout_at(deadline, ended).await;
+                }
+                let mut state = holder.state();
+                if !state.ended {
+                    state.stop_phase = Some("forced_ladder");
+                    holder.close_owner();
+                }
+            });
+            return;
+        }
+        self.state().stop_phase = Some("forced_ladder");
         self.close_owner();
     }
 
@@ -1125,7 +1172,11 @@ impl Holder {
     /// exit and the daemon's containment (the process group it ends with its terminal kill).
     async fn keeper_lost(&self) {
         log_line!("holder_keeper_lost: the keeper exited before its host");
-        self.state().stopping = Some(ExitReason::KeeperLost);
+        {
+            let mut state = self.state();
+            state.stopping = Some(ExitReason::KeeperLost);
+            state.stop_phase = Some("keeper_lost_ladder");
+        }
         if let Some(host) = self.writer.snapshot().host.map(|host| host.identity) {
             if self.signal_lost_host(&host, TERM) {
                 tokio::time::sleep(thalamus_host_supervisor::KEEPER_GRACE).await;
@@ -1150,7 +1201,7 @@ impl Holder {
         self.host_ended(ExitReason::KeeperLost, None);
     }
 
-    /// Signal the host after its keeper died: whether this holder can signal it at all.
+    /// Signal the host for a polite stop or after keeper loss: whether it can be signalled.
     #[cfg(target_os = "linux")]
     fn signal_lost_host(&self, host: &ProcessIdentity, signal: i32) -> bool {
         signal_pinned(
@@ -1163,12 +1214,12 @@ impl Holder {
         )
     }
 
-    /// Signal the host after its keeper died: whether this holder can signal it at all.
+    /// Signal the host for a polite stop or after keeper loss: whether it can be signalled.
     ///
     /// macOS has no handle for a process that isn't the caller's child, so the holder
     /// signals by pid after re-checking the host's identity. The gap is one identity read to
-    /// one `kill`, and only after the keeper died on its own. The alternative, asking the
-    /// daemon for its terminal kill of the whole containment, would end every other host.
+    /// one `kill`. A polite stop checks the holder's end state first; after keeper loss,
+    /// asking the daemon to kill the whole containment instead would end every other host.
     #[cfg(not(target_os = "linux"))]
     fn signal_lost_host(&self, host: &ProcessIdentity, signal: i32) -> bool {
         let _ = signal_process(host, signal);
@@ -1190,9 +1241,14 @@ impl Holder {
         }
         let mut state = self.state();
         state.ended = true;
-        // The keeper reaped the host, or the holder saw it proven gone: its inventory record
-        // names nothing any more. Removed under the state's lock, so a late announcement
-        // can't write it again.
+        log_line!(
+            "holder_host_ended: phase={} status={status:?}",
+            state.stop_phase.unwrap_or("unexpected")
+        );
+        self.host_end.notify_waiters();
+        // The keeper reported terminal status, or the holder saw the host proven gone:
+        // its inventory names no running host. Removed under the state's lock, so a late
+        // announcement can't write it again.
         self.remove_inventory();
         // The attached instance's connection writes the notice and then lets the holder
         // exit. Kept in the state whether or not it is handed on, so a connection that
@@ -1241,6 +1297,8 @@ async fn serve(
         None => None,
     };
     let holder = Arc::new(Holder {
+        term_grace: spec.term_grace,
+        host_end: tokio::sync::Notify::new(),
         proxy: proxy.as_ref().map(|(_, proxy)| proxy.clone()),
         inventory: spec.inventory.clone(),
         host_id: spec.host_id.clone(),

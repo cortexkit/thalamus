@@ -1283,12 +1283,19 @@ async fn run_inner(
             }
         },
         async {
-            if let Some(hosted) = take_pi() {
-                hosted.shutdown().await;
-            }
-            if let Some(opencode2) = &opencode2 {
-                opencode2.shutdown().await;
-            }
+            stop_held_together(
+                async {
+                    if let Some(hosted) = take_pi() {
+                        hosted.shutdown().await;
+                    }
+                },
+                async {
+                    if let Some(opencode2) = &opencode2 {
+                        opencode2.shutdown().await;
+                    }
+                },
+            )
+            .await;
         },
         async {
             if let Some(hosted) = take_pi() {
@@ -1428,6 +1435,37 @@ pub(crate) async fn stop_for(
         }
     }
 }
+
+/// Independent holders stop together so an unresponsive Pi cannot consume the server's
+/// opportunity to stop. The caller seals the runs before polling either future.
+pub(crate) async fn stop_held_together(
+    pi: impl std::future::Future<Output = ()>,
+    server: impl std::future::Future<Output = ()>,
+) {
+    tokio::join!(pi, server);
+}
+
+// Reserve the routing drain's five seconds plus five seconds for sealing runs. The held
+// hosts stop concurrently, so each responding holder's own steps must fit, not their sum.
+// Pi's longer notice wait and the server's separate absence wait are observation bounds:
+// an unresponsive holder is ultimately capped by the deadline around the whole stop.
+const HOST_STOP_RESERVE: std::time::Duration =
+    crate::routing::DRAIN_BUDGET.saturating_add(std::time::Duration::from_secs(5));
+const _: () = {
+    let pi = crate::holder::rpc::STDIN_GRACE
+        .saturating_add(thalamus_host_supervisor::KEEPER_GRACE)
+        .saturating_add(thalamus_host_supervisor::REAP_MARGIN)
+        .saturating_add(thalamus_host_supervisor::NOTICE_MARGIN);
+    assert!(
+        pi.saturating_add(HOST_STOP_RESERVE).as_millis() <= crate::drain::STOP_BOUND.as_millis()
+    );
+    assert!(
+        crate::opencode2::STOP_WITHIN
+            .saturating_add(HOST_STOP_RESERVE)
+            .as_millis()
+            <= crate::drain::STOP_BOUND.as_millis()
+    );
+};
 
 /// Where Claude Code's gateway sends model requests, and the vault their accounts are read
 /// from: Anthropic, with the module's own vault. A build with the `test-support` feature

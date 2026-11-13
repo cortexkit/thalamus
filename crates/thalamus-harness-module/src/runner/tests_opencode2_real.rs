@@ -11182,8 +11182,8 @@ async fn real_opencode2_a_run_the_stops_seal_missed_ends_runner_shutdown_at_the_
 }
 
 /// A stop that ends the hosts ends the shared server through its holder: the holder takes
-/// the stop fenced at this instance's generation, its keeper stops the server by its own
-/// pid with its ladder, writing a report of the server's direct children first, and the
+/// the stop fenced at this instance's generation, the server exits normally during its
+/// polite SIGTERM phase without a forced-ladder report, and the
 /// holder and keeper exit on their own. No signal reaches the module, the holder or any
 /// other process group: the holder exits normally, and the module (this test) runs on. The
 /// server's inventory record names the holder as its owner while it runs, so a start that
@@ -11232,7 +11232,9 @@ async fn real_opencode2_a_stop_ends_only_the_server_through_its_holder() {
         "{sweep:?}"
     );
 
+    let started = std::time::Instant::now();
     rig.running.shutdown().await;
+    let shutdown_time = started.elapsed();
     for (role, identity) in [
         ("server", Some(&host)),
         ("holder", Some(&record.holder.identity)),
@@ -11275,17 +11277,19 @@ async fn real_opencode2_a_stop_ends_only_the_server_through_its_holder() {
         after.exit_reason,
         Some(crate::holder::record::ExitReason::Stopped)
     );
-    let report: Value = serde_json::from_slice(
-        &std::fs::read(crate::holder::record::stop_report_path(
-            &dir,
-            crate::opencode2::held::HOST_ID,
-        ))
-        .unwrap(),
-    )
-    .unwrap();
+    println!("OpenCode 2.2.3 stop: server_raw_status={:?}, request_through_holder_exit={shutdown_time:?}", after.exit_status);
     assert!(
-        report.to_string().contains(&host.pid.to_string()),
-        "the stop report doesn't name the server: {report}"
+        after.exit_status.is_some_and(|raw| raw & 255 == 0),
+        "the server did not exit normally: {:?}",
+        after.exit_status
+    );
+    assert!(
+        shutdown_time < std::time::Duration::from_secs(5),
+        "the server exceeded its polite phase: {shutdown_time:?}"
+    );
+    assert!(
+        !crate::holder::record::stop_report_path(&dir, crate::opencode2::held::HOST_ID,).exists(),
+        "the holder requested a forced ladder for the server"
     );
     assert!(
         std::fs::read_dir(&inventory)

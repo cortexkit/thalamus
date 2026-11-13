@@ -441,6 +441,44 @@ async fn a_stop_keeps_held_runs_or_seals_them_before_any_host_stops() {
     );
 }
 
+#[tokio::test]
+async fn a_pending_pi_stop_does_not_keep_the_server_from_stopping_after_sealing() {
+    let f = fixture();
+    let sent = f
+        .call(&owner(), "session.send", send("hello", "a"))
+        .await
+        .unwrap();
+    let key = owner().session_ref().unwrap();
+    f.observe(&key).await;
+    let (started, server_started) = tokio::sync::oneshot::channel();
+    let stopped = crate::wire::stop_for(
+        crate::drain::Row::StopHosts,
+        Some(&f.runner),
+        || {},
+        crate::wire::stop_held_together(std::future::pending(), async {
+            let runs: Vec<RunRecord> = f.runner.store.read(&key, |tx| tx.runs()).unwrap();
+            let run = runs
+                .iter()
+                .find(|run| run.run_id == sent["run_id"])
+                .unwrap();
+            assert_eq!(
+                run.state, "interrupted",
+                "the server stopped before sealing"
+            );
+            started.send(()).unwrap();
+        }),
+        async { panic!("a terminal stop released its hosts") },
+        async {},
+    );
+    tokio::pin!(stopped);
+    tokio::select! {
+        _ = &mut stopped => panic!("the pending Pi stop completed"),
+        result = server_started => result.unwrap(),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) =>
+            panic!("the pending Pi stop kept the server from being asked to stop"),
+    }
+}
+
 /// A terminal stop whose seal runs past `SHUTDOWN_SEAL_BUDGET` (an operation holds a
 /// session's lock and never lets go) still stops the hosts, after the seal gave up and
 /// within the stop's bound. The run the seal didn't reach stays open: the next start ends

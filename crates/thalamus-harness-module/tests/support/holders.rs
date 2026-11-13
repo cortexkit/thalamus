@@ -955,6 +955,145 @@ fn stubborn_host_with_a_tool(rig: &Rig) -> LaunchSpec {
     }
 }
 
+fn term_host(rig: &Rig, grace: Duration, ignores_term: bool) -> LaunchSpec {
+    let python = rig.bin.join("host-python");
+    copy_executable(std::path::Path::new("/usr/bin/python3"), &python);
+    let ready = rig.root.join("term-ready");
+    let ended = rig.root.join("term-ended");
+    let handler = if ignores_term {
+        "signal.SIG_IGN"
+    } else {
+        "lambda *_: (time.sleep(1), pathlib.Path(sys.argv[2]).touch(), sys.exit(0))"
+    };
+    LaunchSpec {
+        program: python,
+        args: vec![
+            "-c".into(),
+            format!(
+                "import signal, time, pathlib, sys; signal.signal(signal.SIGTERM, {handler}); pathlib.Path(sys.argv[1]).touch(); signal.pause()"
+            ),
+            ready.to_str().unwrap().into(),
+            ended.to_str().unwrap().into(),
+        ],
+        term_grace: Some(grace),
+        ..rig.spec(600)
+    }
+}
+
+#[test]
+fn a_term_grace_host_exits_normally_before_its_grace_without_a_forced_ladder() {
+    let rig = Rig::new("holder-term-clean");
+    let grace = Duration::from_secs(5);
+    rig.launch(&term_host(&rig, grace, false)).unwrap();
+    let record = wait_for_host(&rig);
+    wait_until(Duration::from_secs(10), "the host's TERM handler", || {
+        rig.root.join("term-ready").exists()
+    });
+    runtime().block_on(async {
+        let mut attached = client::hello(&rig.credentials(), "instance-a", 1)
+            .await
+            .unwrap();
+        let started = Instant::now();
+        attached.stop("shutdown").await.unwrap();
+        let notice = tokio::time::timeout(grace + stop_bound(), attached.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let Some(FromHolder::Exit(notice)) = notice else {
+            panic!("not an exit notice: {notice:?}");
+        };
+        assert_eq!(notice.reason, ExitReason::Stopped);
+        assert_eq!(
+            notice.status,
+            Some(0),
+            "the TERM handler was killed instead of finishing"
+        );
+        assert!(rig.root.join("term-ended").exists());
+        println!(
+            "TERM host: request_to_notice={:?}, exit_marker_to_notice={:?}",
+            started.elapsed(),
+            std::fs::metadata(rig.root.join("term-ended"))
+                .unwrap()
+                .modified()
+                .unwrap()
+                .elapsed()
+                .unwrap()
+        );
+        assert!(
+            started.elapsed() < grace / 2,
+            "the polite wait did not end early"
+        );
+        wait_until(stop_bound(), "holder, keeper and host gone", || {
+            record::absence(&record) == Absence::Gone
+        });
+        assert!(
+            !record::stop_report_path(&rig.dir(), HOST_ID).exists(),
+            "the holder asked for a forced ladder despite the host's normal exit"
+        );
+        let log = std::fs::read_to_string(record::holder_log_path(&rig.dir(), HOST_ID)).unwrap();
+        assert!(log.contains("phase=term"), "{log}");
+    });
+}
+
+#[test]
+fn a_term_grace_host_that_ignores_term_reaches_the_forced_ladder_after_its_grace() {
+    let rig = Rig::new("holder-term-forced");
+    let grace = Duration::from_millis(300);
+    rig.launch(&term_host(&rig, grace, true)).unwrap();
+    let record = wait_for_host(&rig);
+    wait_until(Duration::from_secs(10), "the host to ignore TERM", || {
+        rig.root.join("term-ready").exists()
+    });
+    runtime().block_on(async {
+        let mut attached = client::hello(&rig.credentials(), "instance-a", 1)
+            .await
+            .unwrap();
+        let started = Instant::now();
+        attached.stop("shutdown").await.unwrap();
+        let notice = tokio::time::timeout(grace + stop_bound(), attached.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let Some(FromHolder::Exit(notice)) = notice else {
+            panic!("not an exit notice: {notice:?}")
+        };
+        assert_eq!(notice.status, Some(libc::SIGKILL));
+        assert!(started.elapsed() >= grace + thalamus_host_supervisor::KEEPER_GRACE);
+        wait_until(stop_bound(), "holder, keeper and host gone", || {
+            record::absence(&record) == Absence::Gone
+        });
+        let report: Value = serde_json::from_slice(
+            &std::fs::read(record::stop_report_path(&rig.dir(), HOST_ID)).unwrap(),
+        )
+        .unwrap();
+        let phases = report["phases"].as_array().unwrap();
+        assert_eq!(phases.len(), 2, "{report}");
+        assert_eq!(phases[0]["phase"], "before_sigterm");
+        assert_eq!(phases[1]["phase"], "before_sigkill");
+        let log = std::fs::read_to_string(record::holder_log_path(&rig.dir(), HOST_ID)).unwrap();
+        assert!(log.contains("phase=forced_ladder"), "{log}");
+    });
+}
+
+#[test]
+fn an_rpc_launch_cannot_also_name_a_term_grace() {
+    let rig = Rig::new("holder-rpc-term-refused");
+    let spec = LaunchSpec {
+        rpc: true,
+        term_grace: Some(Duration::from_secs(1)),
+        ..rig.spec(600)
+    };
+    let error = rig.launch(&spec).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("rpc and term_grace cannot be set together"),
+        "{error}"
+    );
+    assert!(rig.record().is_none());
+    assert!(rig.ours().is_empty());
+}
+
 fn wait_for_host(rig: &Rig) -> HolderRecord {
     wait_until(Duration::from_secs(10), "the host's record", || {
         rig.record().is_some_and(|record| record.host.is_some())
