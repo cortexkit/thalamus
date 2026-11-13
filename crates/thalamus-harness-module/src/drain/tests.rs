@@ -51,9 +51,10 @@ fn notice_body(reason: ProtocolReason, deadline_ms: u64) -> Vec<u8> {
     .unwrap()
 }
 
+/// The bound stays under the 25 s the daemon waits for a module at its own shutdown.
 #[test]
-fn the_stop_bound_is_25_seconds() {
-    assert_eq!(STOP_BOUND, Duration::from_secs(25));
+fn the_stop_bound_is_20_seconds() {
+    assert_eq!(STOP_BOUND, Duration::from_secs(20));
 }
 
 /// Each reason the daemon can send decodes to the SDK reason of the same wire name,

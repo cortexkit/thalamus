@@ -31,10 +31,12 @@ use subc_client_rs::RouteCloseReason;
 use tokio::time::Instant;
 
 /// How long a stop may take to seal its runs and stop its hosts, from the end of the
-/// control connection. The daemon waits at least this long for the module to exit: its
-/// drain budget (30 s unless configured) after the GOODBYE of a single module's stop or
-/// restart, and 25 s after it closed the connections at its own shutdown.
-pub(crate) const STOP_BOUND: Duration = Duration::from_secs(25);
+/// control connection. It is shorter than the daemon's shortest wait for the module to
+/// exit, so the stop's last writes are made before the daemon kills the module's process
+/// group: the daemon waits its drain budget (30 s unless configured) after the GOODBYE of
+/// a single module's stop or restart, and 25 s after it closed the connections at its own
+/// shutdown.
+pub(crate) const STOP_BOUND: Duration = Duration::from_secs(20);
 
 /// The `op` of the daemon's drain notice, as `subc_protocol::session::ModuleControlCommand`
 /// spells it.

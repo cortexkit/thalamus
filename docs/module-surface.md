@@ -68,7 +68,7 @@ heads and their sessions' runs as they are: the module neither seals those runs 
 stops those hosts. Only Claude Code's active runs end `interrupted`/`runner_shutdown`,
 and each `claude` is stopped. Every other reason, an
 unknown one, and a control connection that closes with no notice, end every active run
-`interrupted`/`runner_shutdown` and then stop every host, within 25 seconds of the end
+`interrupted`/`runner_shutdown` and then stop every host, within 20 seconds of the end
 of the control connection. The deadline a drain notice names is not that limit: it is
 how long the daemon waits for the module's routes to go quiet before it ends the
 connection.
