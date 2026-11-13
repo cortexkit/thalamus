@@ -14,9 +14,12 @@ pub use user_commands::UserCommandScript;
 pub mod call_yield;
 #[path = "held.rs"]
 pub mod held;
+#[path = "stop_all.rs"]
+pub mod stop_all;
 
 #[derive(Default)]
 pub struct State {
+    pub stop_all: BTreeMap<String, stop_all::Fixture>,
     pub midstream_models: std::collections::BTreeSet<String>,
     pub dispatch_keys: BTreeMap<String, Vec<String>>,
     pub dispatch_pins: BTreeMap<String, Option<String>>,
@@ -712,7 +715,20 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
     request.as_reader().read_to_end(&mut bytes).unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     let mut midstream = None;
-    let answer = if request.url() == "/native-late" {
+    let answer = if request.url() == "/stop-all" {
+        match stop_all::answer(&mut shared.0.lock().unwrap(), &body) {
+            Ok((failed, answer)) => {
+                let response = tiny_http::Response::from_string(answer.to_string())
+                    .with_status_code(if failed { 409 } else { 200 })
+                    .with_header(
+                        tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap(),
+                    );
+                let _ = request.respond(response);
+                return;
+            }
+            Err(error) => Err(error),
+        }
+    } else if request.url() == "/native-late" {
         let page = late_results(&shared.0.lock().unwrap(), &body);
         match page {
             Some(page) => Ok((page.to_string(), "application/json")),
