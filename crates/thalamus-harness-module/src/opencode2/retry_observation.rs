@@ -8,15 +8,20 @@ use serde_json::{json, Value};
 
 static ON: AtomicBool = AtomicBool::new(false);
 static ROWS: Mutex<Option<Vec<Value>>> = Mutex::new(None);
+static RECORDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-pub(crate) struct Recording;
+pub(crate) struct Recording {
+    _serial: tokio::sync::MutexGuard<'static, ()>,
+}
 
-pub(crate) fn start() -> Recording {
+pub(crate) async fn start() -> Recording {
+    // Recording starts before the host creates its native session id. Keep one async
+    // guard through shutdown so concurrent tests cannot clear each other's buffer.
+    let serial = RECORDING.lock().await;
     let mut rows = ROWS.lock().unwrap();
-    assert!(rows.is_none(), "one observation test at a time");
     *rows = Some(Vec::new());
     ON.store(true, Ordering::Release);
-    Recording
+    Recording { _serial: serial }
 }
 
 pub(crate) fn record(native: &str, build: impl FnOnce() -> Value) {

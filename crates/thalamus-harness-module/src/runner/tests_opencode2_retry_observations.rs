@@ -102,7 +102,7 @@ async fn cut(
     bound: u64,
     wait_for_idle: bool,
 ) {
-    let recording = retry_observation::start();
+    let recording = retry_observation::start().await;
     let mc = Arc::new(super::super::test_providers::Mc::default());
     mc.provides
         .lock()
@@ -286,7 +286,7 @@ async fn real_opencode2_observes_truncated_stream_unmanaged_at_a_pending_bound()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_observes_server_restart_after_output_began() {
-    let recording = retry_observation::start();
+    let recording = retry_observation::start().await;
     let rig = Rig::start("real-opencode2-restart-observation").await;
     let binding = rig.binding("ses_restartobserve");
     let run = started(
