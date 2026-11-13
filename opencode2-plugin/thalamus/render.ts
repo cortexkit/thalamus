@@ -412,6 +412,38 @@ function renderMessage(
   return { ...message, content: out };
 }
 
+// The text a finished tool result with no text of its own is numbered on: `[image]` when
+// everything it holds is an image, `[file]` otherwise (the view library's
+// `empty_result_label`). None for a result that has text or holds nothing.
+function emptyResultLabel(result: ResultValue): string | undefined {
+  if (result?.type !== "content" || result.value.length === 0 || result.value.some((item) => item.type === "text")) return undefined;
+  const images = result.value.every((item) => {
+    const source = (item as { media?: { source?: { mediaType?: unknown } } }).media?.source;
+    return typeof source?.mediaType === "string" && source.mediaType.startsWith("image/");
+  });
+  return images ? "[image]" : "[file]";
+}
+
+// `message` with the number each of its parts shows put in front of that part: `shown`
+// holds, for each content part, its number or null (`numberMessage`). It is `renderMessage`
+// for a message no view has edited: a text gets its prefix (an assistant's text cleaned
+// first), a tool result gets it where `renderResult` puts it, and every other part goes
+// out as OpenCode built it.
+export function renderNumbered(message: Message, shown: readonly (number | null)[], clean: Clean, epoch: number): Message {
+  const content = parts(message);
+  const ids = content.map((_, index) => (shown[index] == null ? null : String(index)));
+  const instructions = new Map<string, PlanPart>();
+  content.forEach((part, index) => {
+    const tag = shown[index];
+    if (tag == null) return;
+    const instruction: PlanPart = { id: String(index), tag, prefix: true };
+    const label = part.type === "tool-result" ? emptyResultLabel(part.result) : undefined;
+    if (label !== undefined) instruction.empty_result_label = label;
+    instructions.set(String(index), instruction);
+  });
+  return renderMessage({ message, owner: null, ids }, instructions, new Set(), clean, epoch) ?? message;
+}
+
 // A call whose arguments a view edited, without the thought signature a Gemini model put
 // on it. Nobody has seen whether Google checks a signature against the arguments it was
 // given with. With none, the call goes out signed `skip_thought_signature_validator`,

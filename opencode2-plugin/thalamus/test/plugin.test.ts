@@ -616,20 +616,22 @@ test("each rendered request reports its timing once, after the hook returns and 
     "/oc2/step/rendered": () => new Promise(() => {}),
     "/oc2/step/refused": {},
   });
-  const thalamus = createThalamus({ call: endpoint.call, now: () => clock });
+  const thalamus = createThalamus({ call: endpoint.call, now: () => clock, clean: async () => (text: string) => text });
   const event = request({ sessionID: "ses_1", tools: { board: {} }, messages: [{ role: "user", content: "hi" }, { role: "assistant", content: "yes" }] });
   await thalamus.context(context(), event);
   const reports = () => endpoint.calls.filter((c) => c.path === "/oc2/step/rendered").map((c) => c.body);
   assert.deepEqual(reports(), [], "the report goes out after the hook has returned");
   await new Promise((resolve) => setTimeout(resolve, 0));
-  const [{ parts_us, ...report }, ...more] = reports();
+  const [{ parts_us, joined, ...report }, ...more] = reports();
   assert.deepEqual(more, []);
+  // The session's first request has no earlier one to be joined from.
+  assert.deepEqual(joined, { not: "nothing_kept" });
   assert.deepEqual(report, { session_id: "ses_1", elapsed_ms: 30, wait_ms: 30, entries: 2, view_version: 4, cached: false });
   // Where the render's time went: each part the render did, in whole microseconds, in
   // the order it did them. A request without a compaction view reads no rows and
   // renders from no plan, so it reports only the parts every request has.
   const parts = parts_us as Record<string, number>;
-  const every = ["head", "rides", "notes", "tools", "digest"];
+  const every = ["head", "rides", "notes", "tools", "digest", "joined"];
   const viewed = ["media", "rows", "numbers", "below", "plan"];
   assert.deepEqual(Object.keys(parts).filter((name) => !viewed.includes(name)), every);
   for (const [name, micros] of Object.entries(parts)) assert.ok(Number.isSafeInteger(micros) && micros >= 0, name);

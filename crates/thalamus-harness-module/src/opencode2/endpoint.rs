@@ -922,6 +922,7 @@ impl Endpoint {
                 crate::logging::step_render(session, &value)?;
                 crate::logging::step_render_parts(session, &value);
                 crate::logging::step_numbers(session, &value);
+                crate::logging::step_joined(session, &value);
                 // The plan notes whose anchor message the request no longer rendered.
                 let missing: Vec<String> = value["plan_notes_missing"]
                     .as_array()

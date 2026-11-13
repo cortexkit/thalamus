@@ -1,0 +1,133 @@
+// A request joined from the session's last one (stitch.ts).
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { Message } from "../render.ts";
+import { createStitcher } from "../stitch.ts";
+import type { RenderedUnder } from "../stitch.ts";
+import { fake } from "./fakes.ts";
+
+const message = (value: object) => fake<Message>(value);
+const user = (id: string, text: string) => message({ id, role: "user", content: [{ type: "text", text }] });
+const reply = (id: string, text: string, call?: string) => message({
+  id, role: "assistant",
+  content: [{ type: "text", text }, ...(call ? [{ type: "tool-call", id: call, name: "read", input: {} }] : [])],
+});
+const result = (call: string, text: string) => message({ role: "tool", content: [{ type: "tool-result", id: call, name: "read", result: { type: "text", value: text } }] });
+
+const under: RenderedUnder = { numbered: true, view: 4, generation: 2, marker: null, epoch: 3 };
+const clean = (text: string) => text.replace(/^§\d+§ /, "");
+const asIs = { finish: (messages: readonly Message[]) => messages };
+const texts = (messages: readonly Message[]) => JSON.stringify(messages);
+
+test("a request is the messages sent before, as they were, and its new ones numbered on", () => {
+  const stitcher = createStitcher();
+  const first = [user("msg_1", "hi")];
+  const sent = [message({ id: "msg_1", role: "user", content: [{ type: "text", text: "§7§ hi" }] })];
+  stitcher.keep("ses", under, first, sent, 8);
+  // The model wrote a number of its own in front of its reply; it is cleaned off.
+  const handed = [...first, reply("msg_2", "§9§ reading", "call_1"), result("call_1", "contents"), user("msg_3", "thanks")];
+  const joined = stitcher.join("ses", under, handed, clean, asIs);
+  assert.ok("messages" in joined);
+  assert.equal(joined.tail, 3);
+  assert.equal(joined.messages[0], sent[0], "what was sent goes out as the same object");
+  assert.equal(texts(joined.messages.slice(1)), texts([
+    message({ id: "msg_2", role: "assistant", content: [{ type: "text", text: "§8§ reading" }, { type: "tool-call", id: "call_1", name: "read", input: {} }] }),
+    message({ role: "tool", content: [{ type: "tool-result", id: "call_1", name: "read", result: { type: "text", value: "§9§ contents" } }] }),
+    message({ id: "msg_3", role: "user", content: [{ type: "text", text: "§10§ thanks" }] }),
+  ]));
+});
+
+test("what the module delivered with the new messages is added to them once numbered", () => {
+  const stitcher = createStitcher();
+  const first = [user("msg_1", "hi")];
+  stitcher.keep("ses", under, first, first, 8);
+  const seen: string[] = [];
+  const joined = stitcher.join("ses", under, [...first, user("msg_2", "more")], clean, {
+    finish(messages) {
+      seen.push(texts(messages));
+      return [...messages, message({ role: "system", content: [{ type: "text", text: "a note" }] })];
+    },
+  });
+  assert.ok("messages" in joined);
+  assert.deepEqual(seen, [texts([message({ id: "msg_2", role: "user", content: [{ type: "text", text: "§8§ more" }] })])]);
+  assert.equal(joined.messages.length, 3);
+  assert.equal(joined.tail, 1);
+});
+
+test("a session without a compaction plan appends its new messages unnumbered", () => {
+  const stitcher = createStitcher();
+  const plain = { ...under, numbered: false, view: null };
+  const first = [user("msg_1", "hi")];
+  stitcher.keep("ses", plain, first, first, undefined);
+  const joined = stitcher.join("ses", plain, [...first, reply("msg_2", "hello")], clean, asIs);
+  assert.ok("messages" in joined);
+  assert.equal(texts(joined.messages.slice(1)), texts([reply("msg_2", "hello")]));
+});
+
+test("a request can't be joined when nothing is kept or what it was rendered under changed", () => {
+  const stitcher = createStitcher();
+  const first = [user("msg_1", "hi")];
+  const not = (other: RenderedUnder, handed: Message[] = first) => {
+    const joined = stitcher.join("ses", other, handed, clean, asIs);
+    return "not" in joined ? joined.not : undefined;
+  };
+  assert.equal(not(under), "nothing_kept");
+  stitcher.keep("ses", under, first, first, 8);
+  assert.equal(not(under), undefined, "the same request again joins, appending nothing");
+  assert.equal(not({ ...under, view: 5 }), "view_changed");
+  assert.equal(not({ ...under, generation: 3 }), "plan_changed");
+  assert.equal(not({ ...under, marker: "msg_mk" }), "marker_changed");
+  assert.equal(not({ ...under, epoch: 2 }), "epoch_changed");
+  assert.equal(not({ ...under, numbered: false }), "numbering_changed");
+  stitcher.forget("ses");
+  assert.equal(not(under), "nothing_kept");
+});
+
+test("a request that no longer starts with the kept messages can't be joined", () => {
+  const stitcher = createStitcher();
+  const kept = [user("msg_1", "hi"), reply("msg_2", "reading", "call_1"), result("call_1", "contents")];
+  stitcher.keep("ses", under, kept, kept, 10);
+  const not = (handed: Message[]) => {
+    const joined = stitcher.join("ses", under, handed, clean, asIs);
+    return "not" in joined ? joined.not : undefined;
+  };
+  // An undo took the last messages away, with or without new ones after it.
+  assert.equal(not(kept.slice(0, 1)), "earlier_messages_changed");
+  assert.equal(not([kept[0]!, reply("msg_9", "another"), result("call_9", "x")]), "earlier_messages_changed");
+  // Another result where the kept request's last one was.
+  assert.equal(not([kept[0]!, kept[1]!, result("call_2", "contents")]), "earlier_messages_changed");
+  // Another first message.
+  assert.equal(not([user("msg_0", "hi"), kept[1]!, kept[2]!]), "earlier_messages_changed");
+  assert.equal(not([...kept, user("msg_3", "next")]), undefined);
+});
+
+test("new messages aren't numbered when the last number given isn't known", () => {
+  const stitcher = createStitcher();
+  const first = [user("msg_1", "hi")];
+  const not = (handed: Message[]) => {
+    const joined = stitcher.join("ses", under, handed, clean, asIs);
+    return "not" in joined ? joined.not : undefined;
+  };
+  // The plan the kept request was rendered from didn't cover its newest message.
+  stitcher.keep("ses", under, first, first, undefined);
+  assert.equal(not([...first, user("msg_2", "more")]), "numbers_unknown");
+  assert.equal(not(first), undefined, "a request that appends nothing needs no number");
+  // The kept request ends in a call whose result it doesn't hold: the call's number isn't known.
+  const open = [...first, reply("msg_2", "reading", "call_1")];
+  stitcher.keep("ses", under, open, open, 10);
+  assert.equal(not([...open, result("call_1", "contents")]), "numbers_unknown");
+  // A result whose call is in neither the kept messages nor the new ones.
+  stitcher.keep("ses", under, first, first, 8);
+  assert.equal(not([...first, result("call_7", "contents")]), "result_without_call");
+});
+
+test("only the sessions used last are kept", () => {
+  const stitcher = createStitcher(2);
+  const one = [user("msg_1", "hi")];
+  for (const session of ["a", "b"]) stitcher.keep(session, under, one, one, 8);
+  // Using `a` again makes `b` the one used longest ago.
+  stitcher.keep("a", under, one, one, 8);
+  stitcher.keep("c", under, one, one, 8);
+  const kept = (session: string) => !("not" in stitcher.join(session, under, one, clean, asIs));
+  assert.deepEqual([kept("a"), kept("b"), kept("c")], [true, false, true]);
+});

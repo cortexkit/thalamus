@@ -217,6 +217,21 @@ export type StepRenderedBody = {
   // two differ, where. Counting is not used to render yet; this says whether it could be.
   // A difference is reported once per message, not at each request that still carries it.
   numbers?: import("./number.ts").NumbersCompared;
+  // Whether the request could have been joined from the session's last one (stitch.ts):
+  // the messages sent then, with this request's appended messages rendered after them.
+  // `not` says why it couldn't (`failed` with `error` when the attempt itself threw).
+  // Otherwise `tail` is how many messages it appended, and `differ` says where the joined
+  // request's bytes differ from the fully rendered one's, when they do: the position of
+  // the first differing message, and whether it lies in the part already sent or in the
+  // appended part. `earlier_changed` is set when a message of the last request changed
+  // although its first and last message stayed. Requests are not built this way yet.
+  joined?: {
+    not?: import("./stitch.ts").NotJoined | "failed";
+    error?: string;
+    tail?: number;
+    differ?: { at: number; in: "sent" | "appended" };
+    earlier_changed?: true;
+  };
   // The `after` of each plan note whose anchor message the request no longer carried.
   plan_notes_missing?: string[];
   // What a head's request handed OpenCode, for forks to rebuild it: the step answer's

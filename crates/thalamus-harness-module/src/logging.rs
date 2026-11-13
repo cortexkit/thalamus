@@ -79,8 +79,9 @@ pub(crate) fn step_render(session: &str, report: &serde_json::Value) -> Result<(
 /// request by counting on and comparing with the plan ([`step_numbers`]), rebuilding the
 /// rows kept below a compaction marker, rendering the messages from the plan, placing
 /// rides (messages sent to the agent that the module delivered with a tool's result, so
-/// they follow that result), placing plan notes, building the tool list, and digesting
-/// the request for a fork.
+/// they follow that result), placing plan notes, building the tool list, digesting the
+/// request for a fork, and joining the request from the last one to compare
+/// ([`step_joined`]).
 const RENDER_PARTS: [&str; 12] = [
     "headers", "body", "parse", "head", "media", "rows", "numbers", "below", "plan", "rides",
     "notes", "tools",
@@ -103,7 +104,7 @@ pub(crate) fn step_render_parts(session: &str, report: &serde_json::Value) {
         media_us = %media, rows_us = %rows, numbers_us = %numbers, below_us = %below,
         plan_us = %plan,
         rides_us = %rides, notes_us = %notes, tools_us = %tools, digest_us = %part("digest"),
-        "step render parts");
+        joined_us = %part("joined"), "step render parts");
 }
 
 /// Log what a render's report says about its numbers (`numbers`, which a plugin built
@@ -136,6 +137,47 @@ pub(crate) fn step_numbers(session: &str, report: &serde_json::Value) {
         kind = differ["kind"].as_str().unwrap_or_default(),
         module = %number(&differ["module"]), counted = %number(&differ["counted"]),
         "step numbers differ");
+}
+
+/// Log what a render's report says about joining (`joined`, which a plugin built before
+/// the member existed doesn't send). Besides rendering each request in full, the plugin
+/// builds it a second way: the messages it sent for the session's last request, as they
+/// were, with the newly appended ones rendered after them. It compares the two and sends
+/// only the full render. One line per report, `step joined session=<id> outcome=<o>`:
+/// - `outcome=same tail=<n>`: the joined request is the same bytes; it appended `n`
+///   messages;
+/// - `outcome=not reason=<why>`: it couldn't be joined (nothing kept yet, or the view,
+///   the plan or the compaction marker changed, or earlier messages did);
+/// - `outcome=differs tail=<n> at=<message> in=sent|appended`, a warning: the bytes
+///   differ, first at that message, in the part already sent or in the appended part;
+/// - `outcome=earlier_changed`, a warning: a message of the last request changed although
+///   its first and last message stayed, which joining doesn't look for;
+/// - `outcome=failed error=<name>`, a warning: the attempt itself threw.
+///
+/// Requests can't be built by joining while any session logs one of the warnings.
+pub(crate) fn step_joined(session: &str, report: &serde_json::Value) {
+    let joined = &report["joined"];
+    if !joined.is_object() {
+        return;
+    }
+    let tail = Ms(joined["tail"].as_u64());
+    if let Some(reason) = joined["not"].as_str() {
+        if reason == "failed" {
+            let error = joined["error"].as_str().unwrap_or("unknown");
+            tracing::warn!(target: "step_render", session, outcome = "failed", error, "step joined");
+        } else {
+            tracing::info!(target: "step_render", session, outcome = "not", reason, "step joined");
+        }
+    } else if joined["differ"].is_object() {
+        let differ = &joined["differ"];
+        tracing::warn!(target: "step_render", session, outcome = "differs", tail = %tail,
+            at = differ["at"].as_u64().unwrap_or_default(),
+            r#in = differ["in"].as_str().unwrap_or_default(), "step joined");
+    } else if joined["earlier_changed"] == true {
+        tracing::warn!(target: "step_render", session, outcome = "earlier_changed", tail = %tail, "step joined");
+    } else {
+        tracing::info!(target: "step_render", session, outcome = "same", tail = %tail, "step joined");
+    }
 }
 
 /// Log how the module spent one model request's exchange with the plugin, from the
@@ -398,6 +440,63 @@ pub(crate) mod tests {
         );
         super::step_numbers("ses_1", &serde_json::json!({"elapsed_ms": 4}));
         assert_eq!(lines.taken(), [], "a report without numbers logs nothing");
+    }
+
+    /// A report of a joined request logs one line: the same bytes and a reason not to
+    /// join as information, different bytes as a warning that says where.
+    #[test]
+    fn a_joined_report_logs_its_outcome() {
+        let (lines, _guard) = Lines::of(&["step joined"]);
+        let log = |joined: serde_json::Value| {
+            super::step_joined("ses_1", &serde_json::json!({"joined": joined}));
+            let mut logged = lines.taken();
+            assert_eq!(logged.len(), 1, "{logged:?}");
+            logged.remove(0).fields
+        };
+        assert_eq!(
+            log(serde_json::json!({"tail": 3})),
+            fields(&[("session", "ses_1"), ("outcome", "same"), ("tail", "3")])
+        );
+        assert_eq!(
+            log(serde_json::json!({"not": "view_changed"})),
+            fields(&[
+                ("session", "ses_1"),
+                ("outcome", "not"),
+                ("reason", "view_changed")
+            ])
+        );
+        assert_eq!(
+            log(serde_json::json!({"tail": 2, "differ": {"at": 41, "in": "appended"}})),
+            fields(&[
+                ("session", "ses_1"),
+                ("outcome", "differs"),
+                ("tail", "2"),
+                ("at", "41"),
+                ("in", "appended")
+            ])
+        );
+        assert_eq!(
+            log(serde_json::json!({"tail": 0, "earlier_changed": true})),
+            fields(&[
+                ("session", "ses_1"),
+                ("outcome", "earlier_changed"),
+                ("tail", "0")
+            ])
+        );
+        assert_eq!(
+            log(serde_json::json!({"not": "failed", "error": "TypeError"})),
+            fields(&[
+                ("session", "ses_1"),
+                ("outcome", "failed"),
+                ("error", "TypeError")
+            ])
+        );
+        super::step_joined("ses_1", &serde_json::json!({"elapsed_ms": 4}));
+        assert_eq!(
+            lines.taken(),
+            [],
+            "a report without the member logs nothing"
+        );
     }
 
     /// A model request's answer logs its phases once when it returns, the phases it

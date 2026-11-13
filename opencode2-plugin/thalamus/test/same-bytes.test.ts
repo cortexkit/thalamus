@@ -40,4 +40,28 @@ for (const [where, dir] of [["committed", committed], ["local", local]] as const
     assert.deepEqual(different.slice(0, 5), [], `${different.length} of ${same + different.length} recorded requests differ`);
     assert.ok(same > 0);
   });
+  // Each session's requests, replayed in order, are also joined from the request before
+  // (stitch.ts): what was sent then, plus the appended messages numbered by counting on.
+  // The hook reports how that compares with the full render it sent. A joined request
+  // must be the same bytes; one that can't be joined must say why.
+  test(`${where} step records: a request joined from the one before it is the fully rendered request`, async () => {
+    const outcomes = new Map<string, number>();
+    const wrong: string[] = [];
+    for (const session of sessions) {
+      const found = await replay(session, fullRender);
+      found.reports.forEach((report, index) => {
+        const joined = report.joined as { not?: string; error?: string; tail?: number; differ?: { at: number; in: string }; earlier_changed?: true } | undefined;
+        const outcome = joined === undefined ? "not reported"
+          : joined.not !== undefined ? `not joined: ${joined.not}${joined.error ? ` (${joined.error})` : ""}`
+          : joined.differ ? `joined, differs in the ${joined.differ.in} part`
+          : joined.earlier_changed ? "joined, an earlier message had changed" : "joined, same bytes";
+        outcomes.set(outcome, (outcomes.get(outcome) ?? 0) + 1);
+        if (joined?.differ || joined?.earlier_changed || joined?.not === "failed") wrong.push(`${session.name} request ${index + 1}: ${outcome}${joined.differ ? ` at message ${joined.differ.at}` : ""}`);
+      });
+    }
+    const tally = [...outcomes].sort((a, b) => b[1] - a[1]).map(([outcome, count]) => `${count} ${outcome}`).join("; ");
+    assert.deepEqual(wrong.slice(0, 8), [], tally);
+    assert.ok((outcomes.get("joined, same bytes") ?? 0) > 0, tally);
+    console.log(`${where}: ${tally}`);
+  });
 }

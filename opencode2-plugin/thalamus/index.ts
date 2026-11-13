@@ -28,6 +28,8 @@ import type {
 import { branchMessages, differingParts, FORK_BASE_UNAVAILABLE, rebuildFromMarker, servedDigest, servedParts, servedRows } from "./fork.ts";
 import { rememberHostMedia } from "./host-media.ts";
 import { createRecorder, requestText } from "./record.ts";
+import { createStitcher } from "./stitch.ts";
+import type { RenderedUnder } from "./stitch.ts";
 import type { Gathered, Recorder } from "./record.ts";
 import { compareWithPlan } from "./number.ts";
 import type { NumbersCompared } from "./number.ts";
@@ -149,6 +151,9 @@ type Timing = {
   record?: Gathered;
   // The request's numbers by counting on, compared with its plan's (`StepRenderedBody.numbers`).
   numbers?: NumbersCompared;
+  // Set by a render that can be compared with a request joined from the session's last
+  // one: makes the comparison (`joinedFromLast`). It is run after the hook has returned.
+  join?: () => Promise<StepRenderedBody["joined"]>;
 };
 
 // How one answered request to the module went, kept by the answer it returned: the
@@ -503,6 +508,15 @@ function inputSchema(tool: PlanTool) {
   return tool.input_schema ?? { type: "object", properties: {} };
 }
 
+// The position of the first message at which two requests' messages differ, or undefined
+// when they are the same bytes.
+function firstDifference(a: readonly Message[], b: readonly Message[]) {
+  if (JSON.stringify(a) === JSON.stringify(b)) return undefined;
+  let at = 0;
+  while (at < a.length && at < b.length && JSON.stringify(a[at]) === JSON.stringify(b[at])) at++;
+  return at;
+}
+
 // The view library's `clean_reply`, which removes from a reply the numbers the model
 // wrote into it itself.
 type Clean = (text: string) => string;
@@ -760,11 +774,22 @@ export function createThalamus({
     if (timing.missing.length) report.plan_notes_missing = timing.missing;
     if (timing.served) report.served = timing.served;
     setTimeout(() => {
-      Promise.resolve().then(() => call("/oc2/step/rendered", report, ROUTE_MS)).catch(() => {});
+      Promise.resolve().then(async () => {
+        // The comparison with a joined request is made here, once the request is on its
+        // way, so it adds nothing to the time the hook holds the request.
+        if (timing.join) {
+          const began = performance.now();
+          report.joined = await timing.join();
+          (report.parts_us ??= {}).joined = Math.round((performance.now() - began) * 1000);
+        }
+        return call("/oc2/step/rendered", report, ROUTE_MS);
+      }).catch(() => {});
     }, 0);
   }
 
   async function render(ctx: HostContext, event: SessionContext, timing: Timing) {
+    // The request as OpenCode handed it over, before anything below replaces its messages.
+    const handed: readonly Message[] = event.messages;
     const asked = now();
     const newest = newestId(event.messages);
     const surface = await surfaceOf(event.sessionID, true, event.model, newest, timing);
@@ -788,7 +813,10 @@ export function createThalamus({
     timing.view_version = Number.isSafeInteger(surface.view_version) ? surface.view_version! : null;
     // A fork's request is the head's last request rebuilt, with the fork's own messages
     // after it.
-    if (surface.fork) return renderFork(ctx, event, surface.fork, timing.record);
+    if (surface.fork) {
+      stitcher.forget(event.sessionID);
+      return renderFork(ctx, event, surface.fork, timing.record);
+    }
     // The lowering rules the plan's view renders by. A session without a view's epoch
     // renders by the rules every request was rendered by before epochs were recorded.
     const epoch = Number.isSafeInteger(surface.render_epoch) ? surface.render_epoch! : UNRECORDED_RENDER_EPOCH;
@@ -896,6 +924,62 @@ export function createThalamus({
       }
     }
     lap("digest");
+    const sent: readonly Message[] = event.messages;
+    timing.join = () => joinedFromLast(event.sessionID, handed, sent, surface, rows, marker, epoch);
+  }
+
+  // Whether this request could have been built from the session's last one: the messages
+  // that went out then, as they were, with the messages this request appends rendered
+  // after them (stitch.ts). The request has already been rendered in full, and that is
+  // what goes out; this joins it a second way and compares the two, to find out on real
+  // requests whether joining gives the same bytes before any request is built that way.
+  // It reports why a request couldn't be joined, or where the joined one differs: in the
+  // part already sent or in the appended part, and at which message. No content.
+  //
+  // Comparing costs a pass over the whole request, which joining itself is meant to
+  // avoid, so it is made after the hook has returned (`context`), and only while the
+  // question is open. It never throws: a failure is one of its answers.
+  const stitcher = createStitcher();
+  async function joinedFromLast(sessionID: string, handed: readonly Message[], sent: readonly Message[], surface: Surface,
+    rows: StoredRow[] | undefined, marker: string | null, epoch: number): Promise<StepRenderedBody["joined"]> {
+    try {
+      const cleaner = await clean();
+      const plan = surface.plan;
+      const under: RenderedUnder = {
+        numbered: plan !== undefined && plan !== null,
+        view: Number.isSafeInteger(surface.view_version) ? surface.view_version! : null,
+        generation: Number.isSafeInteger(surface.generation) ? surface.generation! : null,
+        marker,
+        epoch,
+      };
+      const items = plan?.items ?? surface.ride_plan?.items;
+      const drop = plan ? undefined : surface.ride_plan?.drop;
+      const joined = stitcher.join(sessionID, under, handed, cleaner, {
+        finish(messages) {
+          let finished = messages;
+          if (rows && drop && Object.keys(drop).length > 0) finished = withoutParts(finished, rows, drop);
+          if (rows && carriesRides(items)) finished = withRides(finished, rows, items, epoch);
+          return placePlanNotes(finished, surface.plan_notes).messages;
+        },
+      });
+      const before = stitcher.handed(sessionID);
+      // The plan gave numbers through its newest message. When that is the request's
+      // newest stored message, the next free number is known.
+      const newest = handed.findLast((message) => typeof message.id === "string" && message.id !== marker)?.id;
+      const next = plan && plan.through === newest ? plan.last_tag + 1 : undefined;
+      stitcher.keep(sessionID, under, handed, sent, next);
+      if ("not" in joined) return { not: joined.not };
+      const report: NonNullable<StepRenderedBody["joined"]> = { tail: joined.tail };
+      // The kept request's messages must still lead this one unchanged, which joining
+      // takes from its first and last message alone.
+      if (before && JSON.stringify(handed.slice(0, before.length)) !== JSON.stringify(before)) report.earlier_changed = true;
+      const at = firstDifference(joined.messages, sent);
+      if (at !== undefined) report.differ = { at, in: at < joined.messages.length - joined.tail ? "sent" : "appended" };
+      return report;
+    } catch (error) {
+      stitcher.forget(sessionID);
+      return { not: "failed", error: (error as { code?: string } | null)?.code ?? (error as Error | null)?.name ?? "unknown" };
+    }
   }
 
   // A fork's model request (llm-runner `fork_answer`), in the head's empty child session.

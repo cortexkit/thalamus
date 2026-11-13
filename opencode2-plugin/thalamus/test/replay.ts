@@ -65,6 +65,8 @@ export type Replayed = {
   // session's rows from the host.
   calls: Record<string, number>;
   host_reads: number;
+  // What the hook reported about each request it rendered (`StepRenderedBody`), in order.
+  reports: Record<string, unknown>[];
 };
 
 // A stand-in for OpenCode's `Media.Asset`. An image below a compaction marker is rebuilt
@@ -89,9 +91,10 @@ class RecordedMessage {
 // the same request to work on.
 export async function replay(session: RecordedSession, make: Make): Promise<Replayed> {
   let current: StepRecord | undefined;
-  const found: Replayed = { same: 0, different: [], calls: {}, host_reads: 0 };
-  const call = fake<ModuleCall>(async (path: string) => {
+  const found: Replayed = { same: 0, different: [], calls: {}, host_reads: 0, reports: [] };
+  const call = fake<ModuleCall>(async (path: string, body: Record<string, unknown>) => {
     found.calls[path] = (found.calls[path] ?? 0) + 1;
+    if (path === "/oc2/step/rendered") found.reports.push(body);
     if (path === "/oc2/surface") return current!.surface;
     if (path === "/oc2/rows") return { row_texts: current!.below };
     return {};
@@ -116,6 +119,8 @@ export async function replay(session: RecordedSession, make: Make): Promise<Repl
       found.different.push({ n: record.n, why: `the render threw ${(error as { code?: string })?.code ?? String(error)}` });
       continue;
     }
+    // The hook sends its report after it has returned.
+    await new Promise((resolve) => setTimeout(resolve, 0));
     const rendered = requestText(event);
     if (rendered === record.output) found.same += 1;
     else found.different.push({ n: record.n, why: firstDifference(record.output, rendered) });
