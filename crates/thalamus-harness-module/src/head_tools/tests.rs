@@ -1464,16 +1464,12 @@ mod plan_wait {
     use serde_json::{json, Value};
     use std::sync::Arc;
 
-    /// A finished background command's notice, as AFT's template words it.
+    /// A handed-back call's terminal notice under its stable call key.
     fn completed(task: &str) -> ProviderNotice {
         ProviderNotice {
-            pushes: vec![],
-            send_id: format!("bash_completed:{task}"),
-            text: format!(
-                "<system-reminder>\n[BACKGROUND BASH COMPLETED]\n- task {task} (exit 0)\n    ok\n</system-reminder>"
-            ),
+            send_id: format!("call_yield:{task}"),
+            text: format!("HANDED-BACK CALL FINISHED: {task}: ok"),
             wakes: true,
-            keys: vec![],
         }
     }
 

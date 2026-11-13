@@ -27,9 +27,15 @@ impl tracing::field::Visit for Fields {
 }
 impl crate::test_tracing::Capture for Log {
     fn event(&self, event: &tracing::Event<'_>) {
-        if *event.metadata().level() == tracing::Level::INFO {
+        if matches!(
+            *event.metadata().level(),
+            tracing::Level::INFO | tracing::Level::WARN
+        ) {
             let mut fields = Fields::default();
             event.record(&mut fields);
+            fields
+                .0
+                .insert("level".into(), event.metadata().level().to_string().into());
             self.0.lock().unwrap().push(fields.0);
         }
     }

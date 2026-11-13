@@ -35,6 +35,8 @@ pub(crate) struct FakeAft {
     pub targets: std::sync::Mutex<Vec<String>>,
     pub open_errors: std::sync::Mutex<OpenErrors>,
     pub catalog_errors: std::sync::Mutex<std::collections::HashMap<String, Value>>,
+    push_kind: std::sync::Mutex<&'static str>,
+    push_count: std::sync::atomic::AtomicUsize,
 }
 impl FakeAft {
     pub fn new(budget_ms: u64) -> Arc<Self> {
@@ -49,6 +51,8 @@ impl FakeAft {
             targets: std::sync::Mutex::new(vec![]),
             open_errors: std::sync::Mutex::new(Default::default()),
             catalog_errors: std::sync::Mutex::new(Default::default()),
+            push_kind: std::sync::Mutex::new("bash_completed"),
+            push_count: std::sync::atomic::AtomicUsize::new(1),
         })
     }
 }
@@ -89,6 +93,8 @@ impl Provider for FakeAft {
         let requests = self.requests.clone();
         let mode = self.mode.clone();
         let session = bind.map(|bind| bind.session.clone()).unwrap_or_default();
+        let push_kind = *self.push_kind.lock().unwrap();
+        let push_count = self.push_count.load(Ordering::SeqCst);
         let budget = self.budget_ms;
         let catalogs = self.catalogs.lock().unwrap().clone();
         let preset_catalogs = self.preset_catalogs.lock().unwrap().clone();
@@ -188,7 +194,8 @@ impl Provider for FakeAft {
                         "task-{}",
                         body["arguments"]["command"].as_str().unwrap_or("fake")
                     );
-                    let push = json!({"type":"bash_completed","task_id":task,"session_id":session,"status":"completed","exit_code":0,"command":"fake","output_preview":"NOTICE_MARKER","output_truncated":false,"tokens_skipped":false,"live_descendants":null});
+                    let push = json!({"type":push_kind,"task_id":task,"session_id":session,"status":"completed","exit_code":0,"command":"fake","output_preview":"NOTICE_MARKER","output_truncated":false,"tokens_skipped":false,"live_descendants":null,
+                        "elapsed_ms":300000,"pattern":"ready","matched_line":"ready","offset":7});
                     let response = Frame::build(
                         FrameType::Push,
                         Flags::new(false, Priority::Interactive, false),
@@ -198,8 +205,10 @@ impl Provider for FakeAft {
                         push.to_string().into_bytes(),
                     )
                     .unwrap();
-                    if write_frame(&mut owner, &response).await.is_err() {
-                        break;
+                    for _ in 0..push_count {
+                        if write_frame(&mut owner, &response).await.is_err() {
+                            return;
+                        }
                     }
                 }
             }
@@ -823,76 +832,20 @@ fn a_catalog_read_binds_the_hosted_harness() {
     assert_eq!(body["identity"]["session"], "catalog-preflight", "{body}");
 }
 
-/// A runner send path that records each notice it is given, after waiting on `gate`
-/// when one is set, and answers `accept`.
+/// A sender that records any unexpected notice delivery.
+#[derive(Default)]
 struct Recording {
     sent: std::sync::Mutex<Vec<(String, ProviderNotice)>>,
-    accept: bool,
-    gate: Option<Arc<tokio::sync::Semaphore>>,
-    /// How many notices it was asked to send, counted before the gate.
-    asked: std::sync::atomic::AtomicUsize,
-}
-
-impl Recording {
-    fn new(accept: bool, gate: Option<Arc<tokio::sync::Semaphore>>) -> Arc<Self> {
-        Arc::new(Self {
-            sent: Default::default(),
-            accept,
-            gate,
-            asked: Default::default(),
-        })
-    }
-
-    fn send_ids(&self) -> Vec<String> {
-        let sent = self.sent.lock().unwrap();
-        sent.iter()
-            .map(|(_, notice)| notice.send_id.clone())
-            .collect()
-    }
-
-    async fn until(&self, count: usize) {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while self.sent.lock().unwrap().len() < count {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("no notice {count} came: {:?}", self.send_ids()));
-    }
-
-    /// Wait until it was asked to send `count` notices, whether or not they got past the
-    /// gate.
-    async fn asked_for(&self, count: usize) {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while self.asked.load(Ordering::SeqCst) < count {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("notice {count} was never asked for"));
-    }
-
-    /// The keys of every notice recorded, in the order they were sent.
-    fn keys(&self) -> Vec<String> {
-        let sent = self.sent.lock().unwrap();
-        sent.iter()
-            .flat_map(|(_, notice)| notice.keys.iter().cloned())
-            .collect()
-    }
 }
 
 #[async_trait]
 impl NoticeSender for Recording {
     async fn send(&self, module_id: &str, notice: &ProviderNotice) -> bool {
-        self.asked.fetch_add(1, Ordering::SeqCst);
-        if let Some(gate) = &self.gate {
-            gate.acquire().await.unwrap().forget();
-        }
         self.sent
             .lock()
             .unwrap()
             .push((module_id.to_owned(), notice.clone()));
-        self.accept
+        true
     }
 }
 
@@ -941,7 +894,7 @@ async fn a_complete_request_with_a_lost_reply_or_unattributed_error_is_never_ret
     ] {
         let (_root, provider, lane, session) = pushing_lane().await;
         provider.mode.store(mode, Ordering::SeqCst);
-        let target = Recording::new(true, None);
+        let target = Arc::new(Recording::default());
         let outcome = lane
             .execute(
                 NoticeTarget::Runner(target),
@@ -990,167 +943,68 @@ async fn run_bash(
     assert!(matches!(outcome, Outcome::Completed { .. }), "{outcome:?}");
 }
 
-/// A provider names the session a push is for by the identity the route was bound with,
-/// which AFT echoes. A session the runner started from a send is bound under the
-/// runner's session id while its host runs it under its own, and its pushes still reach
-/// the runner, as a notice from the module whose route carried them.
+/// Every notice kind is drained, even beyond the route's channel capacity. The next
+/// call still uses that route, and none of its pushes reaches the session's sender.
 #[tokio::test]
-async fn a_push_for_the_bound_session_reaches_the_runner_when_its_host_names_it_otherwise() {
-    let (_root, _provider, lane, session) = pushing_lane().await;
-    let target = Recording::new(true, None);
-    run_bash(&lane, &target, &session, "call-1", "one").await;
-    target.until(1).await;
-    let (module, notice) = target.sent.lock().unwrap()[0].clone();
-    assert_eq!(module, "aft");
-    assert_eq!(notice.send_id, "bash_completed:task-one");
-    assert!(notice.wakes);
-    assert_eq!(
-        notice.text,
-        "<system-reminder>\n[BACKGROUND BASH COMPLETED]\n- task task-one (exit 0)\n    NOTICE_MARKER\n</system-reminder>"
-    );
-    lane.close().await;
-}
-
-/// A completion pushed again (as AFT does whenever a route to it opens) is reported
-/// once the runner took its notice, and again while the runner hasn't.
-#[tokio::test]
-async fn a_completion_pushed_again_is_reported_once_the_runner_took_it() {
-    let (_root, _provider, lane, session) = pushing_lane().await;
-    let target = Recording::new(true, None);
-    run_bash(&lane, &target, &session, "call-1", "same").await;
-    target.until(1).await;
-    run_bash(&lane, &target, &session, "call-2", "same").await;
-    run_bash(&lane, &target, &session, "call-3", "other").await;
-    target.until(2).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(
-        target.send_ids(),
-        ["bash_completed:task-same", "bash_completed:task-other"]
-    );
-    lane.close().await;
-
-    let (_root, _provider, lane, session) = pushing_lane().await;
-    let refusing = Recording::new(false, None);
-    run_bash(&lane, &refusing, &session, "call-1", "same").await;
-    refusing.until(1).await;
-    run_bash(&lane, &refusing, &session, "call-2", "same").await;
-    refusing.until(2).await;
-    assert_eq!(
-        refusing.send_ids(),
-        ["bash_completed:task-same", "bash_completed:task-same"]
-    );
-    lane.close().await;
-}
-
-/// The pushes waiting when the forwarder comes back for more are one batch, reported in
-/// one notice.
-#[tokio::test]
-async fn pushes_waiting_together_make_one_notice() {
-    let (_root, _provider, lane, session) = pushing_lane().await;
-    let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    let target = Recording::new(true, Some(gate.clone()));
-    // The first notice waits on the gate while two more completions come.
-    run_bash(&lane, &target, &session, "call-1", "first").await;
-    run_bash(&lane, &target, &session, "call-2", "second").await;
-    run_bash(&lane, &target, &session, "call-3", "third").await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    gate.add_permits(2);
-    target.until(2).await;
-    assert_eq!(
-        target.send_ids(),
-        [
-            "bash_completed:task-first",
-            "bash_completed:task-second,task-third"
-        ]
-    );
-    let text = target.sent.lock().unwrap()[1].1.text.clone();
-    assert!(
-        text.contains("- task task-second (exit 0)\n    NOTICE_MARKER\n- task task-third"),
-        "{text}"
-    );
-    lane.close().await;
-}
-
-/// Run `bash` as call `n`, whose command, and so its completion's task, is `c{n}`. The
-/// call must answer within five seconds.
-async fn run_numbered(lane: &Lane, target: &Arc<Recording>, session: &SessionHandle, n: usize) {
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        run_bash(
-            lane,
-            target,
-            session,
-            &format!("call-{n}"),
-            &format!("c{n}"),
-        ),
-    )
-    .await
-    .unwrap_or_else(|_| panic!("call {n} got no answer while a notice waited"));
-}
-
-/// The keys of the completions of the calls [`run_numbered`] ran as `0..=last`, in order.
-fn completions(last: usize) -> Vec<String> {
-    (0..=last)
-        .map(|n| format!("bash_completed:task-c{n}"))
-        .collect()
-}
-
-/// Wait until the notices `target` recorded report `count` keys between them.
-async fn keys_until(target: &Recording, count: usize) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while target.keys().len() < count {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("only {} keys came", target.keys().len()));
-}
-
-/// A notice being sent never holds up its route. The route hands each push over as it
-/// comes, so its tool calls keep answering while a notice waits (as one does for the
-/// session's plan to name its provider), even when more pushes come meanwhile than the
-/// route's own push queue holds (64). Once the wait is over, the pushes that came
-/// meanwhile are sent after the notice that waited, in the order they came.
-#[tokio::test]
-async fn tool_calls_keep_answering_while_a_notice_waits() {
-    let (_root, _provider, lane, session) = pushing_lane().await;
-    let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    let target = Recording::new(true, Some(gate.clone()));
-    run_numbered(&lane, &target, &session, 0).await;
-    target.asked_for(1).await;
-    for n in 1..=100 {
-        run_numbered(&lane, &target, &session, n).await;
+async fn pushed_notice_kinds_are_dropped_warn_once_and_leave_the_tool_route_answering() {
+    const WARNING: &str =
+        "a provider push was dropped: this build takes such notices only as session.send";
+    for kind in ["bash_completed", "bash_long_running", "bash_pattern_match"] {
+        let log = test_log::Log::default();
+        let _capture = log.enter();
+        let (_root, provider, lane, session) = pushing_lane().await;
+        *provider.push_kind.lock().unwrap() = kind;
+        provider.push_count.store(512, Ordering::SeqCst);
+        let target = Arc::new(Recording::default());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            run_bash(&lane, &target, &session, "before-push", "one").await;
+            while log.events(WARNING).is_empty() {
+                tokio::task::yield_now().await;
+            }
+            run_bash(&lane, &target, &session, "after-push", "two").await;
+            lane.close().await;
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{kind} blocked its tool route"));
+        assert!(
+            target.sent.lock().unwrap().is_empty(),
+            "{kind} became a notice"
+        );
+        let warnings = log.events(WARNING);
+        assert_eq!(warnings.len(), 1, "{kind}: {warnings:?}");
+        assert_eq!(warnings[0]["level"], "WARN");
+        assert_eq!(warnings[0]["provider"], "aft");
+        assert_eq!(warnings[0]["frame_kind"], kind);
+        let opens = provider.opens.lock().unwrap();
+        let bound: Vec<_> = opens.iter().filter(|(_, bind, _)| bind.is_some()).collect();
+        assert_eq!(bound.len(), 1, "{kind} replaced the tool route: {opens:?}");
+        assert_eq!(bound[0].1.as_ref().unwrap().session, "core-session");
+        assert!(!provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, body)| body["name"] == "bash_ack_completions"));
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        target.sent.lock().unwrap().is_empty(),
-        "a notice got past the gate"
-    );
-    gate.add_permits(1000);
-    keys_until(&target, 101).await;
-    assert_eq!(target.send_ids()[0], "bash_completed:task-c0");
-    assert_eq!(target.keys(), completions(100));
-    lane.close().await;
 }
 
-/// While a notice waits, the route's later pushes wait in memory, up to
-/// [`QUEUED_PUSHES`] of them; past that the newest are dropped, so a plan that never names
-/// the provider can't grow memory without limit. The route keeps answering throughout,
-/// and the pushes kept are sent once the wait is over.
+/// Repeated pushes do not become repeated notices or warnings within a lane.
 #[tokio::test]
-async fn pushes_past_the_queue_bound_are_dropped_while_a_notice_waits() {
+async fn repeated_pushes_are_dropped_without_repeating_the_route_warning() {
+    let log = test_log::Log::default();
+    let _capture = log.enter();
     let (_root, _provider, lane, session) = pushing_lane().await;
-    let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    let target = Recording::new(true, Some(gate.clone()));
-    run_numbered(&lane, &target, &session, 0).await;
-    target.asked_for(1).await;
-    for n in 1..=QUEUED_PUSHES + 4 {
-        run_numbered(&lane, &target, &session, n).await;
+    let target = Arc::new(Recording::default());
+    for call in ["call-1", "call-2", "call-3"] {
+        run_bash(&lane, &target, &session, call, "same").await;
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    gate.add_permits(1000);
-    keys_until(&target, 1 + QUEUED_PUSHES).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(target.keys(), completions(QUEUED_PUSHES));
     lane.close().await;
+    assert!(target.sent.lock().unwrap().is_empty());
+    assert_eq!(
+        log.events(
+            "a provider push was dropped: this build takes such notices only as session.send"
+        )
+        .len(),
+        1
+    );
 }

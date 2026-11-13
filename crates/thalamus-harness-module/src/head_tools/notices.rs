@@ -126,8 +126,7 @@ impl NoticeSender for RunnerNotices {
             else {
                 // The plan may name the provider once a pending plan change is accepted,
                 // so the notice waits for it rather than being lost in that gap, but no
-                // longer than the gap's own bound. A route sends its notices one at a
-                // time, so its later notices wait behind this one and keep their order.
+                // longer than the gap's own bound.
                 let ends = self.gap_ends(module_id, notice);
                 let now = Instant::now();
                 if now >= ends {
@@ -146,9 +145,9 @@ impl NoticeSender for RunnerNotices {
             if notice.wakes && grant.idle_start {
                 delivery.push("idle_start");
             }
-            // The daemon attested the provider when it opened the route the notice came
-            // on; the runner names the send's sender from this principal, never from the
-            // push. With no scope stamp, the send can't start a new session.
+            // The provider is the one recorded for the handed-back call. No daemon
+            // attestation of a launch scope is supplied: the send may join an existing
+            // session, but lacks the authority needed to create one.
             let binding = Binding {
                 identity: record.session_bind().identity,
                 principal: Some(subc_protocol::Principal::Reserved {
@@ -163,11 +162,7 @@ impl NoticeSender for RunnerNotices {
             let params = json!({
                 "prompt": notice.text, "send_id": notice.send_id,
                 "delivery": delivery, "notice": true});
-            match self
-                .runner
-                .send_provider_notice(&binding, params, module_id, notice)
-                .await
-            {
+            match self.runner.send_provider_notice(&binding, params).await {
                 Ok(_) => {
                     if let Some(since) = waiting {
                         tracing::info!(target: "head_tools", session = %self.reference, provider = module_id,

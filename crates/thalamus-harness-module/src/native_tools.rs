@@ -416,8 +416,13 @@ impl Provider for SubcProvider {
     }
 }
 
-mod bash_notices;
-pub use bash_notices::ProviderNotice;
+/// A handed-back tool call's late result, sent under its stable call key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderNotice {
+    pub send_id: String,
+    pub text: String,
+    pub wakes: bool,
+}
 mod call_yield;
 pub(crate) use call_yield::{
     deliver_late_notice, hand_back, HandedBack, NoticeDone, PERSON_MESSAGE, URGENT_NOTICE,
@@ -472,160 +477,24 @@ pub trait NoticeSender: Send + Sync {
     async fn send(&self, module_id: &str, notice: &ProviderNotice) -> bool;
 }
 
-/// How many of a route's pushes wait in memory for their notices to be sent. A notice can
-/// wait up to half an hour for the session's plan to name its provider, and the route's
-/// later pushes wait behind it here; past this many, the newest are dropped, so a plan
-/// that never names the provider can't grow memory without limit.
-const QUEUED_PUSHES: usize = 256;
-
-/// The provider a route's pushes come from, and the catalog preset that route calls its
-/// tools under (which the provider's completion acknowledgement names too).
-struct NoticeSource {
-    module_id: String,
-    preset: Option<String>,
-}
-
-/// Turn the pushes a route to `source`'s provider hands over for session `bound` into
-/// notices sent through `runner`, one at a time and in the order they came. One task only takes each
-/// push off the route as it arrives: the route's own push queue is small, and a route
-/// whose queue is full stops serving its tool calls until there is room, so the route
-/// must never wait on a notice being sent. A second task sends the notices. Both end once
-/// the route closes and every push it handed over has been sent or dropped. `ended` turns
-/// true once the route hands over no more pushes, so whoever keeps the route open for its
-/// notices learns that it closed.
-fn forward_notices(
-    mut pushes: mpsc::Receiver<Value>,
-    runner: NoticeTarget,
-    bound: String,
-    source: NoticeSource,
-    route: std::sync::Weak<dyn Route>,
-    notified: Arc<std::sync::Mutex<HashSet<String>>>,
-    ended: watch::Sender<bool>,
-) {
-    let NoticeSource { module_id, preset } = source;
-    let (queue, mut queued) = mpsc::channel(QUEUED_PUSHES);
-    let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let overflow = dropped.clone();
+/// Drain pushes independently of tool requests so a provider cannot block its route
+/// by filling the push channel. No push is queued or sent to a session.
+fn drain_pushes(mut pushes: mpsc::Receiver<Value>, module_id: String, ended: watch::Sender<bool>) {
     tokio::spawn(async move {
+        let mut warned = false;
         while let Some(push) = pushes.recv().await {
-            match queue.try_send(push) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    overflow.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => break,
+            if !warned {
+                let kind = push
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                tracing::warn!(target: "native_tools", provider = %module_id, frame_kind = kind,
+                    "a provider push was dropped: this build takes such notices only as session.send");
+                warned = true;
             }
         }
         ended.send_replace(true);
     });
-    tokio::spawn(async move {
-        // How many pushes were dropped while the queue was full: told once the sending
-        // that held the queue up is over, as one count rather than a warning per push.
-        let report_dropped = || {
-            let lost = dropped.swap(0, std::sync::atomic::Ordering::Relaxed);
-            if lost > 0 {
-                tracing::warn!(target: "native_tools", module_id = %module_id, session = %bound,
-                    dropped = lost, queued = QUEUED_PUSHES,
-                    "a provider's pushes were dropped: its notices waited and the queue was full");
-            }
-        };
-        while let Some(first) = queued.recv().await {
-            // Every push already waiting is one batch, and each kind of push in it becomes
-            // one notice, so completions that finished together reach the model together.
-            let mut batch = vec![first];
-            while let Ok(push) = queued.try_recv() {
-                batch.push(push);
-            }
-            report_dropped();
-            // Waiting for more pushes must not keep a dropped lane's route alive.
-            let Some(route) = route.upgrade() else {
-                break;
-            };
-            send_notice_batch(
-                &runner,
-                route.as_ref(),
-                &bound,
-                &module_id,
-                preset.as_deref(),
-                &batch,
-                &notified,
-            )
-            .await;
-        }
-        report_dropped();
-    });
-}
-
-/// `preset` is the catalog preset the lane's route calls its tools under, which the
-/// acknowledgement names too: a provider refuses a call on a scope-bound route that
-/// names none.
-pub(crate) async fn send_notice_batch(
-    runner: &NoticeTarget,
-    route: &dyn Route,
-    bound: &str,
-    module_id: &str,
-    preset: Option<&str>,
-    batch: &[Value],
-    notified: &std::sync::Mutex<HashSet<String>>,
-) {
-    for notice in bash_notices::notices(bound, batch, |_| false) {
-        let filtered = {
-            let notified = notified.lock().unwrap_or_else(|p| p.into_inner());
-            notice.unsent(|key| notified.contains(key))
-        };
-        if match filtered {
-            Some(filtered) => runner.send(module_id, &filtered).await,
-            None => true,
-        } {
-            notified
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .extend(notice.keys.iter().cloned());
-            ack_completions(route, bound, module_id, preset, &notice).await;
-        }
-    }
-}
-
-const ACK_COMPLETIONS: &str = "bash_ack_completions";
-static ACK_UNSUPPORTED_LOGGED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-fn completion_ack(task_ids: &[&str], preset: Option<&str>) -> Value {
-    let mut body = json!({"name": ACK_COMPLETIONS, "arguments": {"task_ids": task_ids}});
-    if let Some(preset) = preset {
-        body["preset"] = json!(preset);
-    }
-    body
-}
-
-async fn ack_completions(
-    route: &dyn Route,
-    session: &str,
-    module_id: &str,
-    preset: Option<&str>,
-    notice: &ProviderNotice,
-) {
-    let task_ids = notice.completion_ids();
-    if task_ids.is_empty() {
-        return;
-    }
-    // The runner has returned from its committed send, releasing the session lock.
-    // Include durable duplicates: a previous ack may have failed after intake.
-    match route
-        .request(completion_ack(&task_ids, preset), Duration::from_secs(10))
-        .await
-    {
-        Ok(_) => {}
-        Err(Outcome::ProviderError { code, .. }) if code == "unknown_tool" => {
-            if !ACK_UNSUPPORTED_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                tracing::info!(target: "native_tools", "the provider does not support completion acknowledgements yet");
-            }
-        }
-        Err(error) => {
-            tracing::warn!(target: "native_tools", session, module_id, count = task_ids.len(), ?error,
-                "completion acknowledgement failed; the provider may offer the completions again");
-        }
-    }
 }
 
 pub struct Lane {
@@ -1642,8 +1511,6 @@ struct OwnerLane {
     bind: Option<SessionBind>,
     /// The module that carries this lane's calls ([`OwnerContext::carrier`]).
     carrier: String,
-    /// An intake cache only: the runner's durable receipts survive replacing this lane.
-    notified: Arc<std::sync::Mutex<HashSet<String>>>,
     /// Whether the module's catalog declares `late_results`: it may settle a call later,
     /// so a call it hands back can still deliver its result ([`call_yield`]).
     late_results: bool,
@@ -1653,40 +1520,17 @@ struct OwnerLane {
 #[derive(Clone)]
 struct SlotRoute {
     route: Arc<dyn Route>,
-    /// Turns true once the route hands over no more pushes ([`forward_notices`]).
+    /// Turns true once the route hands over no more pushes ([`drain_pushes`]).
     ended: watch::Receiver<bool>,
 }
 impl SlotRoute {
-    /// Whether the route is done: it says it closed, or its pushes ended, after which it
-    /// can't carry a notice any more. A subc route's pushes end only when it closes.
+    /// Whether the route is done: it says it closed, or its push channel ended.
+    /// A subc route's pushes end only when it closes.
     fn closed(&self) -> bool {
         self.route.is_closed() || *self.ended.borrow()
     }
 }
 
-/// A session's route to a module, kept open for the notices the module pushes on it
-/// ([`Lane::keep_route`]). It holds the route only weakly: a lane that is let go or
-/// replaced closes its routes as it would without a keeper.
-pub(crate) struct KeptRoute {
-    route: Weak<dyn Route>,
-    ended: watch::Receiver<bool>,
-    /// The watch on the route's pushes stopped answering (its forwarder is gone).
-    lost: bool,
-}
-impl KeptRoute {
-    /// Whether the route closed, its pushes ended, or nothing holds it any more.
-    pub(crate) fn closed(&self) -> bool {
-        self.lost
-            || *self.ended.borrow()
-            || self.route.upgrade().is_none_or(|route| route.is_closed())
-    }
-    /// Wait until the route hands over no more pushes.
-    pub(crate) async fn ended(&mut self) {
-        if self.ended.wait_for(|ended| *ended).await.is_err() {
-            self.lost = true;
-        }
-    }
-}
 impl Lane {
     /// Freeze a session's tools from `selections`. `bind` is the session's own identity,
     /// which every module's tool routes bind with ([`tool_bind`]).
@@ -1825,40 +1669,6 @@ impl Lane {
     }
     pub fn registrations(&self) -> &[Registration] {
         &self.registrations
-    }
-    /// The modules this lane runs at least one tool of.
-    pub(crate) fn tool_modules(&self) -> Vec<String> {
-        self.entries
-            .iter()
-            .filter(|entry| !entry.tools.is_empty())
-            .map(|entry| entry.module_id.clone())
-            .collect()
-    }
-    /// Make sure this lane's route to `module_id` for `session` is open, opening it as a
-    /// tool call would ([`OwnerLane::open_route`]) when there is none or it closed. The
-    /// route is the one the session's tool calls use, bound with the same identity and
-    /// scope, so a provider that held pushes for the session while no route was open
-    /// hands them over on it, and they reach `runner` as notices.
-    pub(crate) async fn keep_route(
-        &self,
-        runner: NoticeTarget,
-        session: SessionHandle,
-        module_id: &str,
-    ) -> Result<KeptRoute, Outcome> {
-        let entry = self
-            .entries
-            .iter()
-            .find(|entry| entry.module_id == module_id && !entry.tools.is_empty())
-            .ok_or_else(|| Outcome::unavailable_for(module_id))?;
-        let open = entry
-            .open_route(runner, session)
-            .await
-            .map_err(|error| error.outcome)?;
-        Ok(KeptRoute {
-            route: Arc::downgrade(&open.route),
-            ended: open.ended,
-            lost: false,
-        })
     }
     pub fn held_calls(&self) -> Vec<cortexkit_role_llm_runner::run::HeldCall> {
         self.entries
@@ -2188,7 +1998,6 @@ impl OwnerLane {
             scope: context.scope,
             bind: context.bind,
             carrier: context.carrier,
-            notified: Arc::default(),
             late_results: catalog.declares(
                 cortexkit_role_tool_provider::catalog::session_capabilities::LATE_RESULTS,
             ),
@@ -2215,14 +2024,10 @@ impl OwnerLane {
             },
         )
     }
-    async fn execution_route(
-        &self,
-        runner: NoticeTarget,
-        session: SessionHandle,
-    ) -> Result<Arc<dyn Route>, Outcome> {
+    async fn execution_route(&self, session: SessionHandle) -> Result<Arc<dyn Route>, Outcome> {
         let mut backoff = Duration::from_secs(1);
         loop {
-            match self.open_route(runner.clone(), session.clone()).await {
+            match self.open_route(session.clone()).await {
                 Ok(open) => {
                     self.away.answered(&session.native_id.0, &self.module_id);
                     return Ok(open.route);
@@ -2247,14 +2052,8 @@ impl OwnerLane {
             }
         }
     }
-    /// The lane's route to this module, opened if there is none or the one there closed:
-    /// tool calls and kept notice routes ([`Lane::keep_route`]) share it, so one session
-    /// has one route to each module.
-    async fn open_route(
-        &self,
-        runner: NoticeTarget,
-        session: SessionHandle,
-    ) -> Result<SlotRoute, RouteOpenError> {
+    /// The lane's route to this module, opened on demand and reused across tool calls.
+    async fn open_route(&self, session: SessionHandle) -> Result<SlotRoute, RouteOpenError> {
         let mut slot = self.route.lock().await;
         if self.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Outcome::Cancelled.into());
@@ -2270,23 +2069,8 @@ impl OwnerLane {
             .open_detailed(&self.module_id, Some(&bind), Some(&self.scope))
             .await?;
         let route = opened.route.clone();
-        // A provider names the session a push is for by the identity the route was bound
-        // with, which it echoes; for a session the runner started from a send, the host's
-        // own session id is a different one.
-        let bound = tool_bind(&session.native_id.0, self.bind.as_ref()).session;
         let (ended, ended_watch) = watch::channel(false);
-        forward_notices(
-            opened.pushes,
-            runner,
-            bound,
-            NoticeSource {
-                module_id: self.module_id.clone(),
-                preset: self.preset.clone(),
-            },
-            Arc::downgrade(&route),
-            self.notified.clone(),
-            ended,
-        );
+        drain_pushes(opened.pushes, self.module_id.clone(), ended);
         let open = SlotRoute {
             route,
             ended: ended_watch,
@@ -2333,7 +2117,7 @@ impl OwnerLane {
         let route = tokio::select! {
             biased;
             _ = &mut cancelled => Err(Outcome::Cancelled),
-            route = self.execution_route(target.clone(), session.clone()) => route,
+            route = self.execution_route(session.clone()) => route,
         };
         let route = match route {
             Ok(route) => route,

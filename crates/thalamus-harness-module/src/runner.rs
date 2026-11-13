@@ -2388,7 +2388,7 @@ impl Runner {
         body: &[u8],
         deadline: tokio::time::Instant,
     ) -> Result<String, Refusal> {
-        self.dispatch_with_notice(binding, body, deadline, None)
+        self.dispatch_with_notice(binding, body, deadline, false)
             .await
     }
 
@@ -2397,7 +2397,7 @@ impl Runner {
         binding: &Binding,
         body: &[u8],
         deadline: tokio::time::Instant,
-        provider_notice: Option<(&str, &crate::native_tools::ProviderNotice)>,
+        provider_notice: bool,
     ) -> Result<String, Refusal> {
         let request: Value =
             serde_json::from_slice(body).map_err(|_| Refusal::invalid("method"))?;
@@ -2464,7 +2464,7 @@ impl Runner {
             })
         };
         if held_recovering {
-            if method == ops::SESSION_SEND && provider_notice.is_none() {
+            if method == ops::SESSION_SEND && !provider_notice {
                 return Box::pin(self.stored_during_recovery(binding, method, &params)).await;
             }
             if recovery_reads::stored_read(method) {
@@ -2485,7 +2485,7 @@ impl Runner {
                 .is_empty()
             {
                 self.wake.notify_one();
-                if method == ops::SESSION_SEND && provider_notice.is_none() {
+                if method == ops::SESSION_SEND && !provider_notice {
                     return Box::pin(self.stored_during_recovery(binding, method, &params)).await;
                 }
                 return Err(recovery_reads::recovering());
@@ -2601,9 +2601,10 @@ impl Runner {
             ops::SESSION_USER_COMMAND_STATUS => {
                 text(self.user_command_status(binding, &params, deadline).await?)
             }
-            ops::SESSION_SEND => text(match provider_notice {
-                Some(notice) => Box::pin(self.send_inner(binding, params, Some(notice))).await?,
-                None => Box::pin(self.send(binding, params)).await?,
+            ops::SESSION_SEND => text(if provider_notice {
+                Box::pin(self.send_inner(binding, params, true)).await?
+            } else {
+                Box::pin(self.send(binding, params)).await?
             }),
             ops::SESSION_UPLOAD_BEGIN
             | ops::SESSION_UPLOAD_APPEND

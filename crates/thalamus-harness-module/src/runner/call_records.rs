@@ -229,12 +229,6 @@ impl Runner {
         self.hosts.get(harness).cloned()
     }
 
-    /// The references of the sessions the store holds a record for, as
-    /// [`store::Store::session_refs`] lists them, ended and expired ones among them.
-    pub(crate) fn session_refs(&self) -> Result<Vec<String>, Error> {
-        self.store.session_refs()
-    }
-
     /// Call `key` was handed back on the person's steer: record `outcome`, its interim
     /// result, and that its late result is owed to the session as a notice, in one
     /// transaction ([`store::Tx::settle_yielded_call`]).

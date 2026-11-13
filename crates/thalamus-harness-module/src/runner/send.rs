@@ -812,24 +812,23 @@ impl Runner {
     }
 
     pub(super) async fn send(&self, binding: &Binding, params: Value) -> Result<Value, Refusal> {
-        self.send_inner(binding, params, None).await
+        self.send_inner(binding, params, false).await
     }
 
     pub(crate) async fn send_provider_notice(
         &self,
         binding: &Binding,
         params: Value,
-        provider: &str,
-        notice: &crate::native_tools::ProviderNotice,
     ) -> Result<Value, Refusal> {
         // Keep the ordinary dispatch admission, recovery and host catch-up before
-        // intake. The receipt keys are internal context, never a wire send member.
+        // intake. The internal marker preserves notice-specific recovery handling
+        // without adding a wire send member.
         let body = json!({"method": ops::SESSION_SEND, "params": params}).to_string();
         self.dispatch_with_notice(
             binding,
             body.as_bytes(),
             tokio::time::Instant::now() + super::events::RECOVERY_WAIT,
-            Some((provider, notice)),
+            true,
         )
         .await
         .map(|_| json!({}))
@@ -838,8 +837,8 @@ impl Runner {
     pub(super) async fn send_inner(
         &self,
         binding: &Binding,
-        mut params: Value,
-        provider_notice: Option<(&str, &crate::native_tools::ProviderNotice)>,
+        params: Value,
+        provider_notice: bool,
     ) -> Result<Value, Refusal> {
         let session_ref = binding.session_ref()?;
         // A template's `part_tag` slots render the numbers the session's next request
@@ -853,25 +852,7 @@ impl Runner {
             None => Ok(None),
         };
         let send_gate = self.send_gate(&session_ref).await;
-        // The send gate serializes intake even while host I/O releases the session
-        // lock. A replay on an old route cannot race a differently batched new offer.
-        let filtered = match provider_notice {
-            Some((provider, notice)) => {
-                let taken = self
-                    .store
-                    .snapshot(&session_ref, |tx| tx.provider_notice_keys(provider))?;
-                let Some(filtered) = notice.unsent(|key| taken.contains(key)) else {
-                    return Ok(json!({}));
-                };
-                params["prompt"] = json!(filtered.text);
-                params["send_id"] = json!(filtered.send_id);
-                Some((provider, filtered))
-            }
-            None => None,
-        };
-        let notice_keys = filtered
-            .as_ref()
-            .map(|(provider, notice)| (*provider, notice.keys.as_slice()));
+        // The send gate serializes intake even while host I/O releases the session lock.
         let mut _guard = Some(self.lock(&session_ref).await);
         let object = params.as_object().cloned().unwrap_or_default();
         // An unkeyed send is refused first, by who sent it, before any other check reads
@@ -957,18 +938,12 @@ impl Runner {
             if super::recovery_reads::local_only() {
                 // This is a stored receipt, not a new host-dependent mutation. A
                 // recovering replay must never awaken, observe, renumber a template
-                // or migrate a notice's receipt keys before returning that receipt.
-                if notice_keys.is_some() || record.is_none() {
+                // before returning that receipt. Internal notices still wait for host
+                // recovery before their caller can mark the late result dealt with.
+                if provider_notice || record.is_none() {
                     return Err(super::recovery_reads::recovering());
                 }
                 return self.recorded_reply(&session_ref, &existing.send_id);
-            }
-            if let Some((provider, keys)) = notice_keys {
-                // An older build's already-accepted send needs its per-push receipts
-                // recorded too, so a later offer in another batch cannot repeat it.
-                self.store.write(&session_ref, |tx| {
-                    tx.take_provider_notice_keys(provider, keys)
-                })?;
             }
             if record.is_none() {
                 return Err(Refusal::transient("session record missing"));
@@ -1132,7 +1107,6 @@ impl Runner {
                         retention,
                         fields,
                         ordered,
-                        notice_keys,
                         &mut _guard,
                     )
                     .await?;
@@ -1767,7 +1741,6 @@ impl Runner {
                 super::groups_for_harness(binding.harness()),
                 &object,
             )?,
-            None,
             guard,
         )
         .await
@@ -1786,7 +1759,6 @@ impl Runner {
         retention: Option<u64>,
         fields: BTreeMap<String, String>,
         ordered: Option<delivery::OrderedSend>,
-        notice_keys: Option<(&str, &[String])>,
         guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<Value, Refusal> {
         if let Some(reason) = &session.ended_reason {
@@ -1932,7 +1904,6 @@ impl Runner {
                 super::groups_for_harness(binding.harness()),
                 &object,
             )?,
-            notice_keys,
             guard,
         )
         .await
@@ -1960,7 +1931,6 @@ impl Runner {
         reference_slots: Option<super::output_refs::Catalog>,
         uploads: Vec<String>,
         marks: cortexkit_role_llm_runner::message_marks::MessageMarks,
-        notice_keys: Option<(&str, &[String])>,
         guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<Value, Refusal> {
         // `read` is the record a later send read before waiting on the host; the first
@@ -2236,9 +2206,6 @@ impl Runner {
                 }
             }
             tx.put_send(&send_id, &send)?;
-            if let Some((provider, keys)) = notice_keys {
-                tx.take_provider_notice_keys(provider, keys)?;
-            }
             tx.send_uploads(&send.delivery_id, &uploads)?;
             tx.event(json!({"event": "send_accepted", "send_id": send_id, "delivery": delivery, "run_id": run_id}));
             if joins {

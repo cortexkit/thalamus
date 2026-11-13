@@ -107,27 +107,19 @@ pub(crate) struct HeadTools {
     carrier: &'static str,
     calling: CallLanes,
     unnamed: notices::Unnamed,
-    /// These tools themselves, for the tasks they start that must not keep them alive.
-    me: std::sync::Weak<HeadTools>,
-    /// Each session's keeper, which keeps the session's routes to its notice providers
-    /// open, by session reference ([`keeper`]).
-    keepers: keeper::Keepers,
-    /// The modules the daemon lists as pushing session notices, as last read.
-    notice_modules: keeper::NoticeModules,
 }
 
 impl HeadTools {
     /// Plan tool calls for `host`'s sessions. With a host, the keyed calls an earlier run
     /// of the module sent and still waits for are taken up again at once
-    /// ([`HeadTools::resume`]), and each live session's routes to the providers that push
-    /// it notices are opened ([`HeadTools::keep_at_start`]).
+    /// ([`HeadTools::resume`]).
     pub(crate) fn new(
         runner: Arc<Runner>,
         transport: Arc<Transport>,
         ledger: SharedLedger,
         host: Option<Arc<dyn crate::runner::host::Host>>,
     ) -> Arc<Self> {
-        let tools = Arc::new_cyclic(|me| Self {
+        let tools = Arc::new(Self {
             runner,
             transport,
             ledger,
@@ -141,13 +133,9 @@ impl HeadTools {
             carrier: crate::MODULE_ID,
             calling: Arc::default(),
             unnamed: Arc::default(),
-            me: me.clone(),
-            keepers: Default::default(),
-            notice_modules: Default::default(),
         });
         tools.resume();
         tools.keep_letting_go();
-        tools.keep_at_start();
         tools
     }
 
@@ -171,9 +159,9 @@ impl HeadTools {
 
     /// Forget and close the lane of every session the runner no longer serves: one it
     /// ended, expired or deleted, or one whose host now runs it under another session id.
-    /// Closing a lane closes its routes to its providers and their push forwarders. A
+    /// Closing a lane closes its routes to its providers and their push drains. A
     /// lane with a call still running stays until that call's outcome is known, so this
-    /// never stops a call. The session's keeper is told to look again, and stops.
+    /// never stops a call.
     pub(crate) async fn let_go(&self) {
         let frozen: Vec<(String, String)> = self
             .lanes
@@ -199,7 +187,6 @@ impl HeadTools {
             if served {
                 continue;
             }
-            self.look_again(&reference);
             let lane = {
                 let calling = self.calling.lock().unwrap();
                 let mut lanes = self.lanes.lock().unwrap();
@@ -257,15 +244,11 @@ impl HeadTools {
     }
 
     /// Forget `session`'s lane, so its next call freezes it again from the plan in effect:
-    /// after a verified plan change, new tools run and dropped ones don't. The session's
-    /// keeper reads the changed plan, and keeps the new lane's notice routes open or stops.
+    /// after a verified plan change, new tools run and dropped ones don't.
     pub(crate) fn forget(&self, session: &str) {
         // A call still running in the lane keeps it until the call ends ([`CallLanes`]).
-        let forgotten = self.lanes.lock().unwrap().remove(session);
+        self.lanes.lock().unwrap().remove(session);
         self.modes.lock().unwrap().remove(session);
-        if let Some(forgotten) = forgotten {
-            self.keep(&forgotten.reference, keeper::Start::Wake);
-        }
     }
 
     /// This instance's name in the call records it writes: a record naming another was
@@ -282,27 +265,10 @@ impl HeadTools {
             .is_some_and(|key| matches!(self.runner.tool_call_record(reference, key), Ok(Some(_))))
     }
 
-    /// The session's tool lane, frozen on first use from the plan its record holds. A lane
-    /// a tool call freezes starts the session's keeper ([`keeper`]), which keeps the
-    /// lane's routes to the providers that push notices open between calls.
+    /// The session's tool lane, frozen on first use from the plan its record holds.
     async fn lane(&self, reference: &str, session: &str) -> Result<Arc<Lane>, &'static str> {
-        let (lane, frozen) = self.frozen_lane(reference, session).await?;
-        if frozen {
-            self.keep(reference, keeper::Start::Quiet);
-        }
-        Ok(lane)
-    }
-
-    /// The session's tool lane, frozen on first use from the plan its record holds, and
-    /// whether this call froze it. A tool call and the session's keeper both take the lane
-    /// from here, so they share it, and its one route to each provider.
-    async fn frozen_lane(
-        &self,
-        reference: &str,
-        session: &str,
-    ) -> Result<(Arc<Lane>, bool), &'static str> {
         if let Some(frozen) = self.lanes.lock().unwrap().get(session) {
-            return Ok((frozen.lane.clone(), false));
+            return Ok(frozen.lane.clone());
         }
         let record = self
             .runner
@@ -328,15 +294,13 @@ impl HeadTools {
         let mut lanes = self.lanes.lock().unwrap();
         Ok(match lanes.entry(session.into()) {
             // Another request froze it meanwhile.
-            std::collections::btree_map::Entry::Occupied(frozen) => {
-                (frozen.get().lane.clone(), false)
-            }
+            std::collections::btree_map::Entry::Occupied(frozen) => frozen.get().lane.clone(),
             std::collections::btree_map::Entry::Vacant(place) => {
                 let frozen = place.insert(Frozen {
                     reference: reference.to_owned(),
                     lane,
                 });
-                (frozen.lane.clone(), true)
+                frozen.lane.clone()
             }
         })
     }
@@ -598,7 +562,6 @@ enum Admitted {
 }
 
 mod durable;
-mod keeper;
 mod notices;
 #[cfg(test)]
 mod tests;

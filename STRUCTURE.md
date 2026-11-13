@@ -43,7 +43,7 @@ Inside `crates/thalamus-harness-module/src/`:
 | `opencode2.rs`, `opencode2/` | The OpenCode 2 host: the shared server, the driver that ingests its messages, and the endpoint its plugin calls. |
 | `holder.rs`, `holder/` | Holders: the process that keeps a host (the OpenCode 2 server, each hosted Pi head) across module restarts, its control protocol, its host-call listener and plugin listener, and the module's attachment to it (`holder/attached.rs`). |
 | `pi_head.rs`, `pi_head/`, `pi_hosted.rs`, `pi_hosted/` | Pi heads: the host, the attach endpoint, intake of a session's entries from Pi's journal (`pi_head/open/intake.rs`), core's plan at attach, and the supervisor for hosted heads. |
-| `head_tools.rs`, `native_tools.rs`, `native_tools/` | Plan tool catalogs and calls through tool providers. |
+| `head_tools.rs`, `native_tools.rs`, `native_tools/` | Plan tool catalogs and on-demand calls through tool providers, with the late-results feed and handed-back call notices. Tool-route pushes are drained and dropped. |
 | `routing.rs`, `routing/` | The routing relay for account choices. |
 | `session_events.rs`, `session_events/` | Session-event publication and `events_get`. |
 | `agent_streams.rs`, `agent_streams/` | Per-agent chat history streams to Engram's session-door: the frame format, the OpenCode 2 record and Pi/Claude Code file producers, the durable cursor, pacing, and the `agent_streams.restore` operation. |
