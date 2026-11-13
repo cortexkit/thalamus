@@ -703,12 +703,21 @@ mod supervised {
 
     /// A stand-in for Pi: notes its PID, asks the person a question the way an extension
     /// does in RPC mode, records the answer it gets on stdin, then runs until stdin ends.
+    /// The answer is the first line that is an `extension_ui_response`, not the first
+    /// line: the supervisor also asks a Pi for its state from time to time, and that
+    /// question can reach stdin before the answer does.
     const FAKE_PI: &str = r#"#!/bin/sh
 here=$(/usr/bin/dirname "$0")
 echo $$ >> "$here/pids"
 printf '%s\n' '{"type":"extension_ui_request","id":"q1","method":"confirm","title":"Proceed?"}'
-IFS= read -r answer
-printf '%s\n' "$answer" > "$here/answer-$$"
+while IFS= read -r line; do
+  case "$line" in
+    *'"extension_ui_response"'*)
+      printf '%s\n' "$line" > "$here/answer-$$"
+      break
+      ;;
+  esac
+done
 exec /bin/cat > /dev/null
 "#;
 
