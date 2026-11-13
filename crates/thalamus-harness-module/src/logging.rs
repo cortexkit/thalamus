@@ -75,13 +75,15 @@ pub(crate) fn step_render(session: &str, report: &serde_json::Value) -> Result<(
 /// The parts a render's report times, in the order a render does them: the request to
 /// the module until its response's headers, reading the response's body, parsing it;
 /// then the plugin's own work: checking the plan's tools and setting the system text,
-/// noting the request's media, reading the session's rows from the host, rebuilding the
+/// noting the request's media, reading the session's rows from the host, numbering the
+/// request by counting on and comparing with the plan ([`step_numbers`]), rebuilding the
 /// rows kept below a compaction marker, rendering the messages from the plan, placing
 /// rides (messages sent to the agent that the module delivered with a tool's result, so
 /// they follow that result), placing plan notes, building the tool list, and digesting
 /// the request for a fork.
-const RENDER_PARTS: [&str; 11] = [
-    "headers", "body", "parse", "head", "media", "rows", "below", "plan", "rides", "notes", "tools",
+const RENDER_PARTS: [&str; 12] = [
+    "headers", "body", "parse", "head", "media", "rows", "numbers", "below", "plan", "rides",
+    "notes", "tools",
 ];
 
 /// Log where a render's time went, when its report says (`parts_us`, microseconds by
@@ -94,13 +96,46 @@ pub(crate) fn step_render_parts(session: &str, report: &serde_json::Value) {
         return;
     };
     let part = |name: &str| Ms(parts.get(name).and_then(serde_json::Value::as_u64));
-    let [headers, body, parse, head, media, rows, below, plan, rides, notes, tools] =
+    let [headers, body, parse, head, media, rows, numbers, below, plan, rides, notes, tools] =
         RENDER_PARTS.map(&part);
     tracing::info!(target: "step_render", session, answer_chars = %part("answer_chars"),
         headers_us = %headers, body_us = %body, parse_us = %parse, head_us = %head,
-        media_us = %media, rows_us = %rows, below_us = %below, plan_us = %plan,
+        media_us = %media, rows_us = %rows, numbers_us = %numbers, below_us = %below,
+        plan_us = %plan,
         rides_us = %rides, notes_us = %notes, tools_us = %tools, digest_us = %part("digest"),
         "step render parts");
+}
+
+/// Log what a render's report says about its numbers (`numbers`, which a plugin built
+/// before the member existed doesn't send). The plugin numbers each request's messages a
+/// second way, by counting on from the request alone, and compares with the numbers of
+/// the plan the request was rendered from; requests are not rendered from that count yet.
+/// A report where the two agree logs `step numbers session=<id> compared=<n>` at debug
+/// level. One where they differ logs a warning naming the stored message, the position
+/// and kind of the part in its request message, and each side's number (`none` for a part
+/// one side gives no number): the count can't replace the plan's numbers while any
+/// session logs this.
+pub(crate) fn step_numbers(session: &str, report: &serde_json::Value) {
+    let numbers = &report["numbers"];
+    let Some(compared) = numbers["compared"].as_u64() else {
+        return;
+    };
+    let differ = &numbers["differ"];
+    if differ.is_null() {
+        tracing::debug!(target: "step_render", session, compared, "step numbers");
+        return;
+    }
+    let number = |value: &serde_json::Value| {
+        value
+            .as_u64()
+            .map_or_else(|| "none".to_owned(), |n| n.to_string())
+    };
+    tracing::warn!(target: "step_render", session, compared,
+        mid = differ["mid"].as_str().unwrap_or_default(),
+        part = differ["part"].as_u64().unwrap_or_default(),
+        kind = differ["kind"].as_str().unwrap_or_default(),
+        module = %number(&differ["module"]), counted = %number(&differ["counted"]),
+        "step numbers differ");
 }
 
 /// Log how the module spent one model request's exchange with the plugin, from the
@@ -327,6 +362,42 @@ pub(crate) mod tests {
         broken["wait_ms"] = serde_json::json!("soon");
         assert_eq!(super::step_render("ses_1", &broken), Err("invalid_request"));
         assert_eq!(lines.taken(), [], "a malformed report logs nothing");
+    }
+
+    /// A report whose counted numbers differ from the plan's logs one warning naming the
+    /// part and each side's number; one where they agree logs only at debug level, and a
+    /// report without the member logs nothing.
+    #[test]
+    fn a_report_whose_counted_numbers_differ_logs_where() {
+        let (lines, _guard) = Lines::of(&["step numbers", "step numbers differ"]);
+        let report = serde_json::json!({"numbers": {"compared": 9, "differ":
+            {"mid": "msg_a", "part": 0, "kind": "text", "module": null, "counted": 8}}});
+        super::step_numbers("ses_1", &report);
+        let logged = lines.taken();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert_eq!(logged[0].message, "step numbers differ");
+        assert_eq!(
+            logged[0].fields,
+            fields(&[
+                ("session", "ses_1"),
+                ("compared", "9"),
+                ("mid", "msg_a"),
+                ("part", "0"),
+                ("kind", "text"),
+                ("module", "none"),
+                ("counted", "8")
+            ])
+        );
+        super::step_numbers("ses_1", &serde_json::json!({"numbers": {"compared": 9}}));
+        let logged = lines.taken();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert_eq!(logged[0].message, "step numbers");
+        assert_eq!(
+            logged[0].fields,
+            fields(&[("session", "ses_1"), ("compared", "9")])
+        );
+        super::step_numbers("ses_1", &serde_json::json!({"elapsed_ms": 4}));
+        assert_eq!(lines.taken(), [], "a report without numbers logs nothing");
     }
 
     /// A model request's answer logs its phases once when it returns, the phases it

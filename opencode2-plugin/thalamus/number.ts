@@ -30,7 +30,8 @@
 // here are checked: the module compares them with its own count from the stored rows,
 // finds such a reply after the request that first sent it, and has the next request
 // render it again from the module's numbers.
-import type { Message, Part } from "./render.ts";
+import type { Message, Part, Traced } from "./render.ts";
+import type { HostPlan } from "./wire.ts";
 
 // The line OpenCode puts in front of an image or PDF that has a location on disk
 // (`attachmentContent`).
@@ -87,4 +88,52 @@ export function numberMessage(message: Message, next: number, calls: OpenCalls, 
     return null;
   });
   return { shown, next };
+}
+
+// Where counting on and the module's plan give a part different numbers: the stored
+// message, the position and kind of the part in the request message, and each side's
+// number (null for none). It names no content.
+export type NumbersDiffer = { mid: string; part: number; kind: string; module: number | null; counted: number | null };
+
+// What comparing a request's numbers found: how many parts were compared, and the first
+// difference, if any.
+export type NumbersCompared = { compared: number; differ?: NumbersDiffer };
+
+// Compare the numbers counting on gives a request's messages with the numbers `plan`,
+// the module's render plan, gives the same parts. `traced` is the request's messages from
+// its compaction marker on, each traced to its stored row (`trace`), and `marker` that
+// marker's id. A request doesn't say where its window's numbers start, so the first
+// compared part fixes the start and every later one must follow from it. A message the
+// plan no longer keeps has no number to compare with, but still counts.
+export function compareWithPlan(traced: readonly Traced[], plan: HostPlan, marker: string | null): NumbersCompared {
+  const numbers = new Map<string, number | null>();
+  const kept = new Set<string>();
+  for (const item of plan.items) {
+    if (item.item !== "entry") continue;
+    kept.add(item.mid);
+    for (const part of item.parts) numbers.set(`${item.mid}\u0000${part.id}`, part.tag ?? null);
+  }
+  const calls: OpenCalls = new Map();
+  let next = 0;
+  let start: number | undefined;
+  let compared = 0;
+  for (const { message, owner, ids } of traced) {
+    const mine = numberMessage(message, next, calls, marker);
+    if (!mine) return { compared, differ: { mid: owner ?? "", part: 0, kind: "tool-result", module: null, counted: null } };
+    next = mine.next;
+    if (owner === null || !kept.has(owner)) continue;
+    const content = partsOf(message);
+    for (let index = 0; index < content.length; index++) {
+      const id = ids[index];
+      const kind = content[index]!.type;
+      // The plan gives a call's number to its tool part; a request shows it on the result.
+      const theirs = id === null || id === undefined || kind === "tool-call" ? null : numbers.get(`${owner}\u0000${id}`) ?? null;
+      const ours = mine.shown[index] ?? null;
+      compared++;
+      if (theirs !== null && ours !== null) start ??= theirs - ours;
+      const counted = ours === null || start === undefined ? ours : ours + start;
+      if (theirs !== counted) return { compared, differ: { mid: owner, part: index, kind, module: theirs, counted } };
+    }
+  }
+  return { compared };
 }

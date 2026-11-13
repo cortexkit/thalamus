@@ -21,6 +21,7 @@ function module(routes: Record<string, unknown>) {
   const calls: Recorded[] = [];
   return {
     calls,
+    routes,
     call: fake<ModuleCall>(async function call(path: string, body: Record<string, unknown>) {
       calls.push({ path, body });
       const answer = routes[path];
@@ -629,7 +630,7 @@ test("each rendered request reports its timing once, after the hook returns and 
   // renders from no plan, so it reports only the parts every request has.
   const parts = parts_us as Record<string, number>;
   const every = ["head", "rides", "notes", "tools", "digest"];
-  const viewed = ["media", "rows", "below", "plan"];
+  const viewed = ["media", "rows", "numbers", "below", "plan"];
   assert.deepEqual(Object.keys(parts).filter((name) => !viewed.includes(name)), every);
   for (const [name, micros] of Object.entries(parts)) assert.ok(Number.isSafeInteger(micros) && micros >= 0, name);
   // A request the plugin refuses isn't a rendered request: it reports no timing.
@@ -689,6 +690,49 @@ test("rows kept below a compaction marker are rebuilt from OpenCode's own JSON t
   const old = createThalamus({ call: module({ "/oc2/surface": { ...plan, plan: markerPlan }, "/oc2/rows": { rows: [JSON.parse(failedRowText)] },
     "/oc2/step/refused": {} }).call, clean: async () => (text: string) => text });
   await assert.rejects(old.context(afterMarker(), markerRequest()), { code: "thalamus_rows_unavailable" });
+});
+
+test("a request reports whether counting on gives its parts the plan's numbers, and a difference once", async () => {
+  // A reply that failed while reasoning: OpenCode sends its reasoning as plain text. The
+  // module knows the item as reasoning, which takes no number; counted from the request
+  // alone it is a text, which does.
+  const rows = [
+    { id: "msg_u", type: "user", text: "hi" },
+    { id: "msg_a", type: "assistant", error: { type: "aborted" }, content: [{ type: "reasoning", text: "thinking" }, { type: "text", text: "ok" }] },
+    { id: "msg_v", type: "user", text: "again" },
+  ];
+  const items = [
+    { item: "entry", mid: "msg_u", parts: [{ id: "text", prefix: true, tag: 7 }] },
+    { item: "entry", mid: "msg_a", parts: [{ id: "0" }, { id: "1", prefix: true, tag: 8 }] },
+    { item: "entry", mid: "msg_v", parts: [{ id: "text", prefix: true, tag: 9 }] },
+  ];
+  const messages = [
+    { id: "msg_u", role: "user", content: [{ type: "text", text: "hi" }] },
+    { id: "msg_a", role: "assistant", content: [{ type: "text", text: "thinking" }, { type: "text", text: "ok" }] },
+    { id: "msg_v", role: "user", content: [{ type: "text", text: "again" }] },
+  ];
+  // What a request of the session's first `count` rows reports about its numbers.
+  const endpoint = module({ "/oc2/surface": {}, "/oc2/step/rendered": {} });
+  const thalamus = createThalamus({ call: endpoint.call, clean: async () => (text: string) => text });
+  const numbersOf = async (count: number) => {
+    const ctx = context();
+    ctx.rows = rows.slice(0, count);
+    endpoint.routes["/oc2/surface"] = { ...plan, view_version: 1, plan: { items: items.slice(0, count), drop: {}, through: rows[count - 1]!.id, last_tag: 9 } };
+    const event = request({ sessionID: "ses_n", tools: { board: {} }, model: { providerID: "probe", id: "probe" }, messages: messages.slice(0, count) });
+    await thalamus.context(ctx, event);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    return { numbers: endpoint.calls.filter((c) => c.path === "/oc2/step/rendered").at(-1)!.body.numbers, sent: JSON.stringify(event.messages) };
+  };
+  assert.deepEqual((await numbersOf(1)).numbers, { compared: 1 });
+  const differing = await numbersOf(2);
+  assert.deepEqual(differing.numbers, { compared: 2, differ: { mid: "msg_a", part: 0, kind: "text", module: null, counted: 8 } });
+  // The request itself is rendered from the plan, whatever the count says.
+  assert.ok(differing.sent.includes('"text":"thinking"') && differing.sent.includes("\u00a78\u00a7 ok"), differing.sent);
+  // The message stays in the request: its difference isn't reported a second time.
+  assert.deepEqual((await numbersOf(3)).numbers, { compared: 2 });
+  // Once the request is rid of it, a later difference is reported again.
+  assert.deepEqual((await numbersOf(1)).numbers, { compared: 1 });
+  assert.deepEqual((await numbersOf(2)).numbers, { compared: 2, differ: { mid: "msg_a", part: 0, kind: "text", module: null, counted: 8 } });
 });
 
 test("a request renders by its view's render epoch, and by the earliest without one", async () => {

@@ -212,6 +212,11 @@ export type StepRenderedBody = {
   // names them): the request to the module (`headers`, `body`, `parse`, and the answer's
   // length in `answer_chars`), then each part of the plugin's own work.
   parts_us?: Record<string, number>;
+  // The request's numbers as counting on gives them (number.ts), compared with the
+  // numbers of the plan it was rendered from: how many parts were compared and, when the
+  // two differ, where. Counting is not used to render yet; this says whether it could be.
+  // A difference is reported once per message, not at each request that still carries it.
+  numbers?: import("./number.ts").NumbersCompared;
   // The `after` of each plan note whose anchor message the request no longer carried.
   plan_notes_missing?: string[];
   // What a head's request handed OpenCode, for forks to rebuild it: the step answer's

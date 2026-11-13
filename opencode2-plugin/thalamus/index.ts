@@ -29,7 +29,9 @@ import { branchMessages, differingParts, FORK_BASE_UNAVAILABLE, rebuildFromMarke
 import { rememberHostMedia } from "./host-media.ts";
 import { createRecorder, requestText } from "./record.ts";
 import type { Gathered, Recorder } from "./record.ts";
-import { carriesRides, placePlanNotes, renderWithPlan, UNRECORDED_RENDER_EPOCH, withoutParts, withRides } from "./render.ts";
+import { compareWithPlan } from "./number.ts";
+import type { NumbersCompared } from "./number.ts";
+import { carriesRides, placePlanNotes, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutParts, withRides } from "./render.ts";
 import type { Message } from "./render.ts";
 import { restoreRow } from "./restore.ts";
 import { installRouting, rememberCache, rememberTurnNotes, toolCallStarted } from "./routing.ts";
@@ -39,6 +41,7 @@ import type {
   ConfirmAnswer,
   ConfirmBody,
   ForkStep,
+  HostPlan,
   ModuleCall,
   NotHosted,
   PlanTool,
@@ -144,6 +147,8 @@ type Timing = {
   parts_us?: Record<string, number>;
   // Set for a render that is being recorded (record.ts): what it gathers for its record.
   record?: Gathered;
+  // The request's numbers by counting on, compared with its plan's (`StepRenderedBody.numbers`).
+  numbers?: NumbersCompared;
 };
 
 // How one answered request to the module went, kept by the answer it returned: the
@@ -747,6 +752,7 @@ export function createThalamus({
       view_version: timing.view_version, cached: timing.cached,
     };
     if (timing.parts_us) report.parts_us = timing.parts_us;
+    if (timing.numbers) report.numbers = timing.numbers;
     if (recordDir !== undefined) {
       const { surface, rows, below } = timing.record!;
       recorder!.write(recordDir, { session: event.sessionID, at_ms: Date.now(), input: input!, output: requestText(event), surface, rows, below });
@@ -820,6 +826,8 @@ export function createThalamus({
       lap("media");
       rows = await stored();
       lap("rows");
+      timing.numbers = countedNumbers(event.sessionID, event.messages, rows, surface.plan);
+      lap("numbers");
       let messages: readonly Message[] = event.messages;
       // After a compaction marker, OpenCode builds the request only from the marker on.
       // The rows the view keeps below the marker are read back from OpenCode through
@@ -946,6 +954,33 @@ export function createThalamus({
     event.messages = asRequestMessages([...messages, ...branchMessages(event.messages, new Set([...fork.branch, fork.question]))]);
     event.tools = offeredTools;
     event.options = options;
+  }
+
+  // Number the request's messages by counting on (number.ts) and compare with the numbers
+  // of `plan`, which the request is rendered from. The request is still rendered from the
+  // plan: this only finds out, on real requests, whether counting gives the same numbers,
+  // before anything is rendered from it. The comparison covers the request from its
+  // compaction marker on, where it holds every stored message in order; the messages a
+  // view keeps from below the marker are not consecutive, and are never counted. A
+  // message that differs stays in the request for many steps, so a session's difference
+  // is reported when it is first seen and again only when it moves to another message.
+  const differing = new Map<string, string>();
+  function countedNumbers(sessionID: string, messages: readonly Message[], rows: readonly StoredRow[], plan: HostPlan): NumbersCompared | undefined {
+    let found: NumbersCompared;
+    try {
+      found = compareWithPlan(trace(messages, rows), plan, rows[0]?.type === "compaction" ? rows[0].id : null);
+    } catch {
+      // A request the render itself will refuse as stale; it says why.
+      return undefined;
+    }
+    if (!found.differ) {
+      differing.delete(sessionID);
+      return found;
+    }
+    const where = `${found.differ.mid}/${found.differ.part}`;
+    if (differing.get(sessionID) === where) return { compared: found.compared };
+    differing.set(sessionID, where);
+    return found;
   }
 
   // The rows the view keeps below compaction marker `marker`, oldest first, and whether
