@@ -1439,7 +1439,7 @@ impl Runner {
                         // Provisional, as for a send's run: the head reports a run whose
                         // prompt was handed to the host as active before it lands, and
                         // its stamp then. Landing overwrites it from the plan in effect.
-                        rich_ui: super::rich_ui::of_frozen(&session.frozen),
+                        rich_ui: super::rich_ui::for_start(&session),
                         route_decision_id: send.route_decision_id.clone(),
                         model: send.model.clone(),
                         // Provisional like the stamp: landing fixes it as the run starts.
@@ -1929,7 +1929,7 @@ impl Runner {
                             run.started_at = Some(now);
                             // The run's stamp is fixed now, from the plan in effect as it
                             // starts.
-                            run.rich_ui = super::rich_ui::of_frozen(&session.frozen);
+                            run.rich_ui = super::rich_ui::for_start(&session);
                             // So is its cache policy: a refresh accepted since the send
                             // reaches this run, and none accepted from now on does.
                             run.cache = super::cache_policy::of_frozen(&session.frozen);
@@ -2668,7 +2668,7 @@ impl Runner {
                 structured_output: None,
                 // Provisional, as for a send's run: landing fixes them from the plan in
                 // effect as the run starts.
-                rich_ui: super::rich_ui::of_frozen(&session.frozen),
+                rich_ui: super::rich_ui::for_start(&session),
                 route_decision_id: send.route_decision_id.clone(),
                 model: send.model.clone(),
                 cache: super::cache_policy::of_frozen(&session.frozen),
@@ -2697,14 +2697,14 @@ impl Runner {
                 != store::session_parts::row_bytes(&*original);
         // The runs ending at their step limit with a Claude Code call still waiting for its
         // result, and what the host's gate recorded when it refused those calls.
-        let cut_at_limit: Vec<&str> = runs
+        let cut_at_limit: Vec<String> = runs
             .iter()
             .filter(|run| {
                 changed_runs.contains(&run.run_id)
                     && run.state == cortexkit_role_llm_runner::run::states::MAX_STEPS
                     && open_calls.contains_key(&run.run_id)
             })
-            .map(|run| run.run_id.as_str())
+            .map(|run| run.run_id.clone())
             .collect();
         let refusals = if cut_at_limit.is_empty() {
             std::collections::HashMap::new()
@@ -2718,6 +2718,19 @@ impl Runner {
                 if let Some(stored) = tx.session::<SessionRecord>()? {
                     declared_before = Some(billing::declared_part(&stored));
                     carry_concurrent_writes(&original, &stored, &mut session);
+                }
+                if events.iter().any(|event| event["event"] == "run_started") {
+                    super::rich_ui::promote(&mut session);
+                    for event in events
+                        .iter_mut()
+                        .filter(|event| event["event"] == "run_started")
+                    {
+                        let run_id = event["run_id"].as_str().expect("run start names a run");
+                        if let Some(run) = runs.iter_mut().find(|run| run.run_id == run_id) {
+                            run.rich_ui = super::rich_ui::of_frozen(&session.frozen);
+                            *event = super::rich_ui::run_started(&run.run_id, run.rich_ui.as_ref());
+                        }
+                    }
                 }
                 tx.put_session(&session, now)?;
                 for index in &changed_sends {

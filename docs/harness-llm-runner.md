@@ -431,6 +431,14 @@ digest of when the message arrived (a Pi message its journal does not hold yet i
 served from the copy the runner keeps until it does). A body that no longer has that digest is refused,
 never served under the same id. Only finished messages are entries.
 
+Each run copies the session's rich UI stamp (`dialect`, `catalog_digest`) when it starts;
+its replies keep that stamp even after a plan change. A pending system-text answer can
+update the stamp of the same provider item before the rest of its plan applies when
+the runner's per-item text-byte hashes match and the resulting effective answers' stamps
+agree; the run-start transaction durably records only those stamps, not a plan application.
+The stamp describes the text already taught to the model, so identical text needs no
+rebuild; older records without per-item hashes keep their stamp until a change applies.
+
 Text a host writes into a session's messages on its own, which nobody sent, can be kept
 from the model and from readers alike. A session is recorded, when it is created, with
 the version of its host's rules for such text (`host_text_rules` on its stored launch;

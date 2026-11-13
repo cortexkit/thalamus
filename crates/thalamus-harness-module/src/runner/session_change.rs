@@ -157,10 +157,12 @@ pub(crate) struct PendingPlan {
     /// `host_relaunch_failed` instead of running on the old definitions.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub required: bool,
-    /// The rich UI stamp the new plan's answers agree on: runs that start after the
-    /// change applies carry it.
+    /// The rich UI stamp the new plan's answers agree on when the change applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rich_ui: Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
+    /// Per-item text provenance for stamp-only updates before the change applies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rich_ui_answers: Vec<super::rich_ui::Answer>,
     /// The new plan's composition, which the compaction item carries to every later
     /// Setup. Only the item's provider, preset, params and tag rendering are fixed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -598,6 +600,7 @@ impl Runner {
             failure: None,
             required: request.required(),
             rich_ui: admitted.rich_ui.clone(),
+            rich_ui_answers: admitted.rich_ui_answers.clone(),
             compaction_composition: spec
                 .compaction
                 .as_ref()
@@ -1024,6 +1027,12 @@ impl Runner {
         session.launch.bootstrap.make_mut().system = pending.system.as_deref().cloned();
         session.launch.selections = pending.selections.clone();
         super::rich_ui::freeze(session.frozen.make_mut(), pending.rich_ui.as_ref());
+        super::rich_ui::freeze_answers(
+            session.frozen.make_mut(),
+            &pending.rich_ui_answers,
+            Some(&pending.plan_identity),
+            pending.generation,
+        );
         session.plan_identity = Some(pending.plan_identity.clone());
         session.senders = pending.senders.clone();
         session.readers = pending.readers.clone();
