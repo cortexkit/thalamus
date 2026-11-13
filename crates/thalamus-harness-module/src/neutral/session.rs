@@ -427,16 +427,6 @@ pub struct Compaction {
 }
 
 impl Compaction {
-    fn host_parts_declared(&self, session_ref: &str) -> bool {
-        // Before this process sends Setup, omit the facts. A missing mark does not
-        // erase one the provider already read, and adding one later moves no digest.
-        self.host_parts
-            .lock()
-            .expect("host parts")
-            .get(session_ref)
-            .copied()
-            .unwrap_or(false)
-    }
     pub fn new(store: CompactionStore) -> Self {
         Self {
             store,
@@ -488,6 +478,18 @@ impl Compaction {
             .entry(session_ref.to_owned())
             .or_default()
             .clone()
+    }
+
+    fn host_parts_declared(&self, session_ref: &str) -> bool {
+        // Before this process sends Setup, omit host-part facts. Omitting a fact does
+        // not erase it from the provider's existing knowledge. Adding a host fact
+        // later changes neither the entry checksum nor any part digest.
+        self.host_parts
+            .lock()
+            .expect("host parts")
+            .get(session_ref)
+            .copied()
+            .unwrap_or(false)
     }
 
     /// The session's state, to be changed and saved ([`Self::save`]) under its lock.

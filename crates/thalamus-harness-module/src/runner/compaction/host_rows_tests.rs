@@ -6,6 +6,213 @@ use serde_json::{json, Value};
 use super::rig::{mid, surface, Rig, Shape};
 use crate::runner::store::entry_codec::opencode2::*;
 
+#[tokio::test]
+async fn pi_user_host_parts_cost_no_reader_lookup_on_reads_or_mapping() {
+    use crate::runner::store::harness_content::HarnessContent;
+    use std::sync::{atomic::AtomicUsize, Arc};
+
+    #[derive(Default)]
+    struct FactsReader(AtomicUsize);
+    impl HarnessContent for FactsReader {
+        fn profile(&self) -> &'static str {
+            crate::compaction::PI_SERIALIZER_PROFILE
+        }
+        fn messages(&self, _: &[&str]) -> Result<std::collections::HashMap<String, Value>, String> {
+            panic!("host-part facts must not read Pi bodies")
+        }
+        fn host_parts(
+            &self,
+            _: &[&str],
+        ) -> Result<
+            std::collections::HashMap<String, Vec<cortexkit_role_llm_runner::read::HostPart>>,
+            String,
+        > {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(Default::default())
+        }
+    }
+    let rows = Shape::Pi.prompt(0, 1_000);
+    let rig = Rig::new(Shape::Pi, rows.clone()).await;
+    let reader = Arc::new(FactsReader::default());
+    rig.runner
+        .store
+        .install_test_reader(&rig.key, reader.clone());
+    rig.runner.set_host_parts(true);
+    let session = rig.runner.session(&rig.key).unwrap().unwrap();
+    let row = &rows[0];
+    assert!(rig
+        .runner
+        .host_parts_of(
+            &rig.key,
+            &session,
+            row["id"].as_str().unwrap(),
+            "user",
+            row,
+            false
+        )
+        .unwrap()
+        .is_empty());
+    let known = rig
+        .runner
+        .compaction_known(&rig.key, &session, &rows)
+        .await
+        .unwrap();
+    assert!(known.host_parts.is_empty());
+    assert_eq!(
+        reader.0.load(Ordering::Relaxed),
+        0,
+        "Pi asked its journal for host facts"
+    );
+    assert_eq!(
+        crate::runner::store::entry_codec::for_session(&session)
+            .unwrap()
+            .host_parts(row),
+        Some(Vec::new())
+    );
+}
+
+#[test]
+fn claude_host_rows_map_raw_journal_facts_to_identical_frozen_page_and_notice_bytes() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/host-rows-v1");
+    let page_bytes = std::fs::read(dir.join("claude-code-entries.json")).unwrap();
+    let mut page: Value = serde_json::from_slice(&page_bytes).unwrap();
+    let original = page["entries"][0].clone();
+    let content: Vec<Value> = original["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|part| {
+            assert_eq!(part["kind"], "text");
+            json!({"type": "text", "text": part["text"]})
+        })
+        .collect();
+    let row = json!({"id": original["mid"], "type": "message", "role": "user",
+        "time": {"created": original["written_at"]}, "message": {"role": "user", "content": content}});
+    let mut known = crate::neutral::Known::default();
+    known.host_parts.insert(
+        original["mid"].as_str().unwrap().into(),
+        serde_json::from_value(json!([{"part": "1", "host_code": "interrupted"}])).unwrap(),
+    );
+    let mut entry = crate::neutral::claude_code::entry(
+        0,
+        &row,
+        original["ordinal"].as_u64().unwrap(),
+        &known,
+        &Default::default(),
+    )
+    .unwrap()
+    .unwrap();
+    crate::neutral::number(2, std::slice::from_mut(&mut entry));
+    // Numbering above also seals the checksum. Restore only the unrelated recorded
+    // token counts while comparing every mapper and serializer byte.
+    let restore_page_facts = |mut wire: Value, recorded: &Value| {
+        for (part, recorded) in wire["parts"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .zip(recorded["parts"].as_array().unwrap())
+        {
+            assert_eq!(part["id"], recorded["id"]);
+            if let Some(value) = recorded.get("tokens") {
+                part["tokens"] = value.clone();
+            }
+        }
+        wire
+    };
+    page["entries"][0] = restore_page_facts(serde_json::to_value(&entry).unwrap(), &original);
+    assert_eq!(
+        serde_json::to_string_pretty(&page).unwrap() + "\n",
+        String::from_utf8(page_bytes).unwrap()
+    );
+    let notice_bytes = std::fs::read(dir.join("claude-code-notice.json")).unwrap();
+    let mut notice: Value = serde_json::from_slice(&notice_bytes).unwrap();
+    let carried = notice["entries"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["mid"] == original["mid"])
+        .unwrap();
+    *carried = restore_page_facts(
+        serde_json::to_value(crate::neutral::compact(&entry)).unwrap(),
+        carried,
+    );
+    assert_eq!(
+        serde_json::to_string_pretty(&notice).unwrap() + "\n",
+        String::from_utf8(notice_bytes).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn fixed_claude_journal_facts_flow_through_entry_page_and_notice() {
+    use crate::runner::store::harness_content::HarnessContent;
+    use cortexkit_role_llm_runner::read::HostPart;
+    use std::sync::Arc;
+
+    struct JournalFacts;
+    impl HarnessContent for JournalFacts {
+        fn profile(&self) -> &'static str {
+            crate::compaction::ANTHROPIC_SERIALIZER_PROFILE
+        }
+        fn messages(&self, _: &[&str]) -> Result<std::collections::HashMap<String, Value>, String> {
+            panic!("the fixed host supplies message bodies")
+        }
+        fn host_parts(
+            &self,
+            mids: &[&str],
+        ) -> Result<std::collections::HashMap<String, Vec<HostPart>>, String> {
+            Ok(mids
+                .iter()
+                .filter(|id| **id == mid(1))
+                .map(|id| {
+                    (
+                        (*id).to_owned(),
+                        vec![
+                            HostPart::new("1").with_host_code("interrupted"),
+                            HostPart::new("2"),
+                        ],
+                    )
+                })
+                .collect())
+        }
+    }
+    let mut rig = Rig::new(Shape::ClaudeCode, Shape::ClaudeCode.prompt(0, 1_000)).await;
+    rig.runner
+        .store
+        .install_test_reader(&rig.key, Arc::new(JournalFacts));
+    rig.mc.unrecorded.store(false, Ordering::Relaxed);
+    rig.mc
+        .provides
+        .lock()
+        .unwrap()
+        .push(COMPACTION_HOST_PARTS_PROVIDES.into());
+    let (system, tools) = surface();
+    rig.step(&system, &tools).await;
+    let row = json!({"id": mid(1), "type": "message", "role": "user", "time": {"created": 2_000},
+        "message": {"role": "user", "content": [
+            {"type": "text", "text": "The person's stopped prompt.\n"},
+            {"type": "text", "text": "[Request interrupted by user]\n"},
+            {"type": "text", "text": "An uncoded host note that a summary must retain."}]}});
+    rig.push(row);
+    rig.step(&system, &tools).await;
+    rig.runner.compaction_notify(&rig.key).await.unwrap();
+    let page = page(&rig).await;
+    let notice = rig.mc.calls_to("compaction.notice").last().unwrap()["params"].clone();
+    let expected = json!([{"part": "1", "host_code": "interrupted"}]);
+    assert_eq!(page["entries"][1]["host_parts"], expected);
+    assert_eq!(notice["entries"][0]["host_parts"], expected);
+    let stopped = json!({"digest":"4d60cd1656735501c1c02a46fca2c8010edc06f7b4c6091745c86c67c2c7d180","host_parts":[{"host_code":"interrupted","part":"1"}],"mid":"msg_00000001","ordinal":2,"parts":[{"digest":"0a64833c84ebb9496db7dd023000d8ede2153750b973d666b1a246aec037f599","id":"0","kind":"text","tag":2,"text":"The person's stopped prompt.\n","tokens":{"count":14}},{"digest":"14dfd913950fb2263fb3d91573cacd0c6efd018502de1e474a545c17337133d9","id":"1","kind":"text","tag":3,"text":"[Request interrupted by user]\n","tokens":{"count":14}},{"digest":"96fdbffdbe0ffcd0498ffb962c7e279bf988788c4e0ccbf458cca78fd083354e","id":"2","kind":"text","tag":4,"text":"An uncoded host note that a summary must retain.","tokens":{"count":19}}],"role":"user","written_at":2000});
+    let first = json!({"digest":"c1afe98196ea4fd075a34faac1203a1c0a0995efcec45afee01f809e45edb30d","mid":"msg_00000000","ordinal":1,"parts":[{"digest":"70b0d76415869fe2f1dc5077911e1e505b78dd492d8ffd420301862d5bb0e447","id":"0","kind":"text","tag":1,"text":"[0] the each message window entries and maps request from into provider keeps plans runner reads request entries window provider window provider keeps plans cut entries keeps after keeps maps each message cut after each message view message cut after view reads into reads keeps from into provider an","tokens":{"count":83}}],"role":"user","written_at":1000});
+    let newest = json!({"digest":"4d60cd1656735501c1c02a46fca2c8010edc06f7b4c6091745c86c67c2c7d180","mid":"msg_00000001","ordinal":2});
+    assert_eq!(
+        page,
+        json!({"entries": [first, stopped], "head": {"newest": newest}, "token_family": "claude-v5/1", "token_family_exact": true})
+    );
+    assert_eq!(
+        notice,
+        json!({"conditions":{"context_window":1000000,"model":{"model":"claude-opus-5","provider":"anthropic"},"output_reserve":32000,"rules":{"history_edit_cost":"suffix","signed_parts":"none"},"system_tokens":{"count":5965,"exact":false},"tools_tokens":{"count":10047,"exact":false}},"entries":[stopped],"newest":newest,"seq":1,"token_family":"claude-v5/1","token_family_exact":true})
+    );
+}
+
 #[test]
 fn published_host_row_samples_decode_with_the_pinned_contracts_and_agree() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/host-rows-v1");

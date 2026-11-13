@@ -189,7 +189,21 @@ pub fn entry(
                 entry = entry.with_notice(notice.clone());
             }
             entry.speaks_for = known.speaks_for.get(mid).cloned();
-            entry.host_parts = known.host_parts.get(mid).cloned().unwrap_or_default();
+            entry.host_parts = known
+                .host_parts
+                .get(mid)
+                .map(|parts| {
+                    interrupt_parts(parts.clone())
+                        .into_iter()
+                        .filter_map(|part| {
+                            Some(
+                                cortexkit_role_compaction::read::HostPart::new(part.part)
+                                    .with_host_code(part.host_code?),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
         }
         Role::Assistant => {
             if let Some(usage) = usage(&row["usage"]) {
@@ -234,15 +248,15 @@ pub fn inputs<'a>(
 /// them, and a message holding only an image must still count as a turn.
 pub(crate) fn interrupt_parts(
     parts: Vec<cortexkit_role_llm_runner::read::HostPart>,
-) -> Vec<cortexkit_role_compaction::read::HostPart> {
+) -> Vec<cortexkit_role_llm_runner::read::HostPart> {
     use cortexkit_role_llm_runner::display::host_codes::{INTERRUPTED, INTERRUPTED_FOR_TOOL_USE};
     parts
         .into_iter()
-        .filter_map(|part| {
-            let code = part
-                .host_code
-                .filter(|code| matches!(code.as_str(), INTERRUPTED | INTERRUPTED_FOR_TOOL_USE))?;
-            Some(cortexkit_role_compaction::read::HostPart::new(part.part).with_host_code(code))
+        .filter(|part| {
+            matches!(
+                part.host_code.as_deref(),
+                Some(INTERRUPTED | INTERRUPTED_FOR_TOOL_USE)
+            )
         })
         .collect()
 }

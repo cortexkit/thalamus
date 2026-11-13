@@ -38,8 +38,9 @@ pub mod views;
 /// What the runner records about a session's messages that the host does not store.
 #[derive(Clone, Debug, Default)]
 pub struct Known {
-    /// Journal-derived host facts, keyed as the served message's parts are.
-    pub host_parts: HashMap<String, Vec<cortexkit_role_compaction::read::HostPart>>,
+    /// Raw journal-derived host facts, keyed as the served message's parts are. Each
+    /// host's entry mapping chooses which facts belong on its compaction entries.
+    pub host_parts: HashMap<String, Vec<cortexkit_role_llm_runner::read::HostPart>>,
     /// Message ids written by a runner send, including sends made before sender facts
     /// were recorded. Their words are never inferred to be a host continuation.
     pub sent: std::collections::HashSet<String>,

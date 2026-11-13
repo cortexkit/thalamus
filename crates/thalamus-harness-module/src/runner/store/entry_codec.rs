@@ -30,6 +30,7 @@ pub(crate) trait EntryCodec: Sync {
     fn describe(&self, value: &Value, tag_rendered: bool) -> Description;
     /// Host facts recoverable from this body alone, before excluding runner sends.
     /// `None` asks the harness's reader for facts that only its journal can identify.
+    /// `Some(empty)` says this body can carry none, so no journal lookup is needed.
     fn host_parts(&self, _value: &Value) -> Option<Vec<cortexkit_role_llm_runner::read::HostPart>> {
         None
     }
