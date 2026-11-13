@@ -111,13 +111,19 @@ terminal (§3.3).
 
 ### 3.1 Host code and configuration
 
-Place the host code the build expects beside what the running module uses, never over
-it: a running OpenCode 2 server reloads its plugin when the plugin's files change.
+1. Enable restart survival in both configurations. First set `carry_containment: true`
+   for the module in the daemon's `subc.jsonc`. It takes effect at the module's next
+   start. Then set top-level `carry_containment: true` in the module's configuration
+   file. Never enable the module's setting alone: it would leave hosts for the daemon
+   to stop while their turns are still recorded as running.
+2. Place the host code the build expects beside what the running module uses, never
+   over it: a running OpenCode 2 server reloads its plugin when the plugin's files
+   change.
 
-- The OpenCode 2 plugin: a new folder, named in `opencode2.plugin` of the configuration
-  the staged build will start with.
-- Hosted Pi heads: `pi-extension/thalamus/` as `<module data folder>/pi-extension-<first
-  nine hex digits of the commit>/`, a folder of its own for each commit.
+   - The OpenCode 2 plugin: a new folder, named in `opencode2.plugin` of the configuration
+     the staged build will start with.
+   - The extension for hosted Pi processes: `pi-extension/thalamus/` as `<module data folder>/pi-extension-<first
+     nine hex digits of the commit>/`, a folder of its own for each commit.
 
 A build compares the content of these folders, not their paths, so a new folder whose
 content is unchanged doesn't count as a plugin change. The configuration file itself
@@ -170,6 +176,11 @@ build starts with no host left from the old one:
   you expect (see [module surface](module-surface.md#5-health)). `store`, `lease` and
   `migration` must be ready.
 - The module's log in `<data home>/cortexkit/thalamus-harness/logs/` records the start.
+- Restart survival is enabled: the start log says `a restart keeps this module's hosts`
+  with `carry_containment=true`, and `health.check` reports `metrics.carry_containment`
+  as `true`. These report the module's setting; also check the daemon's setting from
+  §3.1. A start with the module's setting off logs `a restart stops this module's hosts`
+  with `carry_containment=false`.
 
 Signing or otherwise rewriting a placed file changes its bytes, so compare `--version`
 output, never file digests.

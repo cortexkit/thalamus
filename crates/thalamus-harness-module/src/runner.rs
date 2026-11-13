@@ -2025,6 +2025,11 @@ impl Runner {
             .store(enabled, std::sync::atomic::Ordering::SeqCst);
     }
 
+    pub(crate) fn carry_containment(&self) -> bool {
+        self.carry_containment
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn describe_restart_survival(&self, binding: &Binding, mut description: Value) -> Value {
         // The module's setting must mirror the daemon's: holders cannot keep hosts
         // alive if the daemon kills this module's entire descendant process tree
