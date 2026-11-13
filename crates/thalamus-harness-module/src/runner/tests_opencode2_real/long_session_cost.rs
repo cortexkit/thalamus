@@ -52,6 +52,8 @@ impl tracing::Subscriber for Measurements {
                     | "whole transcript read"
                     | "long writer call"
                     | "startup writer pass"
+                    | "SESSION_LOCK_HOLD"
+                    | "a pass handed the runner messages"
             )
         ) || phase == "moved_first"
             || *event.metadata().level() <= tracing::Level::WARN
@@ -370,6 +372,38 @@ fn process_sample(pid: u32) -> Value {
     json!({"pid": pid, "cpu_ticks": ticks, "rss_kib": rss})
 }
 
+fn thread_counters() -> Value {
+    let mut rows = Vec::new();
+    for task in std::fs::read_dir(format!("/proc/{}/task", std::process::id())).unwrap() {
+        let task = task.unwrap().path();
+        let Ok(stat) = std::fs::read_to_string(task.join("stat")) else {
+            continue;
+        };
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        if let (Some(user), Some(system)) = (fields.get(11), fields.get(12)) {
+            rows.push(json!({"tid": task.file_name().unwrap().to_str().unwrap(),
+                "name": std::fs::read_to_string(task.join("comm")).unwrap_or_default().trim(),
+                "user": user.parse::<u64>().unwrap(), "system": system.parse::<u64>().unwrap()}));
+        }
+    }
+    json!(rows)
+}
+
+fn owed_state(rig: &Rig, reference: &str) -> Value {
+    rig.store.with_conn(|conn| {
+        let (rows, owed, without_writing): (u64, u64, u64) = conn.query_row(
+            "SELECT count(*), coalesce(sum(mid<>''),0), coalesce(sum(mid<>'' AND json_extract(request,'$.writing') IS NULL),0) FROM harness_runner_output_ref_request WHERE session_ref=?1",
+            [reference], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let mut query = conn.prepare("SELECT mid,request FROM harness_runner_output_ref_request WHERE session_ref=?1 AND mid<>'' ORDER BY mid LIMIT 3")?;
+        let examples = query.query_map([reference], |r| Ok(json!({"mid": r.get::<_, String>(0)?,
+            "request": r.get::<_, String>(1)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(json!({"rows": rows, "owed": owed, "without_writing": without_writing, "examples": examples}))
+    }).unwrap()
+}
+
 fn host_log_offsets(root: &std::path::Path) -> BTreeMap<std::path::PathBuf, u64> {
     let mut found = BTreeMap::new();
     let mut dirs = vec![root.to_owned()];
@@ -437,8 +471,12 @@ async fn bounded_turn(rig: &Rig, binding: &super::super::Binding, label: &str) -
         "stderr": std::fs::read_link(format!("/proc/{host_pid}/fd/2")).ok()}),
     );
     let snapshots = || {
-        json!({"elapsed_us": start.elapsed().as_micros() as u64,
-        "module": process_sample(std::process::id()), "host": process_sample(host_pid)})
+        let mut value = json!({"elapsed_us": start.elapsed().as_micros() as u64,
+        "module": process_sample(std::process::id()), "host": process_sample(host_pid)});
+        if std::env::var_os("THALAMUS_LONG_PATCHED").is_some() {
+            value["threads"] = thread_counters();
+        }
+        value
     };
     emit(&format!("{label}_process_start"), snapshots());
     let mut last_sample = Instant::now();
@@ -476,6 +514,12 @@ async fn bounded_turn(rig: &Rig, binding: &super::super::Binding, label: &str) -
                 &format!("{label}_run_started"),
                 json!({"reply": reply, "processes": snapshots()}),
             );
+            if std::env::var_os("THALAMUS_LONG_PATCHED").is_some() {
+                emit(
+                    &format!("{label}_owed_at_run_start"),
+                    owed_state(rig, &binding.session_ref().unwrap()),
+                );
+            }
         } else if !run_id.is_null() && !matches!(reply["state"].as_str(), Some("active" | "paused"))
         {
             host_log_window(rig, &offsets, &native, label);
@@ -535,8 +579,10 @@ async fn entry_reads(rig: &Rig, head: &CostHead, size: usize, prefix: &str) {
 }
 
 async fn measure(size: usize) {
+    let patched_only = std::env::var_os("THALAMUS_LONG_PATCHED").is_some();
     let profile_only = std::env::var_os("THALAMUS_LONG_PROFILE").is_some();
-    let reduced = profile_only || std::env::var_os("THALAMUS_LONG_REDUCED").is_some();
+    let reduced =
+        patched_only || profile_only || std::env::var_os("THALAMUS_LONG_REDUCED").is_some();
     tracing::subscriber::set_global_default(Measurements).expect("run this measurement alone");
     assert_eq!(
         std::env::consts::OS,
@@ -545,7 +591,7 @@ async fn measure(size: usize) {
     );
     emit(
         "configuration",
-        json!({"size": size, "reduced": reduced, "profile_only": profile_only, "debug_assertions": cfg!(debug_assertions),
+        json!({"size": size, "reduced": reduced, "profile_only": profile_only, "patched_only": patched_only, "debug_assertions": cfg!(debug_assertions),
         "model": "loopback stand-in", "cadence_ms": 200, "runtime_workers": 2,
         "clock_ticks_per_second": String::from_utf8(std::process::Command::new("getconf").arg("CLK_TCK").output().unwrap().stdout).unwrap().trim(),
         "cgroup_memory_max": std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok()}),
@@ -611,6 +657,35 @@ async fn measure(size: usize) {
         peak
     });
     phase("arrival");
+    let owed_monitor = if patched_only {
+        emit(
+            "patched_arrival_begin",
+            json!({"process": process_sample(std::process::id()), "threads": thread_counters()}),
+        );
+        // Observe the OpenCode intake driver's committed output-reference work. A
+        // second resolver beside it would change the pass whose cost is measured.
+        let store = rig.store.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let monitor = std::thread::spawn(move || {
+            let mut prior = BTreeMap::new();
+            while !stopped.load(Ordering::SeqCst) {
+                let counts: BTreeMap<String, u64> = store.with_conn(|conn| {
+                    let mut query = conn.prepare("SELECT session_ref,count(*) FROM harness_runner_output_ref_request WHERE mid<>'' GROUP BY session_ref")?;
+                    let rows = query.query_map([], |r| Ok((r.get(0)?,r.get(1)?)))?;
+                    rows.collect()
+                }).unwrap();
+                if counts != prior {
+                    emit("owed_transition", json!({"counts": counts}));
+                    prior = counts;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        Some((stop, monitor))
+    } else {
+        None
+    };
     let started = Instant::now();
     let arrival = async {
         // Moved-head tests first call host_start on the already existing server
@@ -672,13 +747,18 @@ async fn measure(size: usize) {
         "small_step_answer": small_answers("arrival", &small_ref)}),
     );
     let reference = head.binding.session_ref().unwrap();
-    phase("store_size");
-    emit(
-        "store_size",
-        json!({"tables": store_rows(&rig, &reference),
-        "module_files_growth_bytes": disk_bytes(&rig).saturating_sub(before_disk),
-        "module_files_total_bytes": disk_bytes(&rig)}),
-    );
+    if patched_only {
+        emit("owed_after_arrival", owed_state(&rig, &reference));
+    }
+    if !patched_only {
+        phase("store_size");
+        emit(
+            "store_size",
+            json!({"tables": store_rows(&rig, &reference),
+            "module_files_growth_bytes": disk_bytes(&rig).saturating_sub(before_disk),
+            "module_files_total_bytes": disk_bytes(&rig)}),
+        );
+    }
     if !reduced {
         measured_read(&rig, &head.binding, "head", "session.head", json!({})).await;
         measured_read(
@@ -721,6 +801,36 @@ async fn measure(size: usize) {
     }
 
     let first = moved_turn(&rig, &head.binding, "moved_first").await;
+    if patched_only {
+        emit("owed_after_first_run", owed_state(&rig, &reference));
+        if first["state"] == "completed" && std::env::var_os("THALAMUS_LONG_FINAL").is_none() {
+            let later = Instant::now();
+            rig.runner
+                .record_opencode2_output_refs(&reference, &[])
+                .await;
+            emit(
+                "later_reference_pass",
+                json!({"wall_us": later.elapsed().as_micros() as u64,
+                "owed_after": owed_state(&rig, &reference)}),
+            );
+            moved_turn(&rig, &head.binding, "patched_warm").await;
+        } else if first["state"] != "completed" {
+            emit(
+                "later_reference_pass",
+                json!({"not_made": "first run did not complete"}),
+            );
+        }
+        if std::env::var_os("THALAMUS_LONG_FINAL").is_none() {
+            emit("owed_after_warm_run", owed_state(&rig, &reference));
+        }
+        if let Some((stop, monitor)) = owed_monitor {
+            stop.store(true, Ordering::SeqCst);
+            monitor.join().unwrap();
+        }
+        phase("shutdown");
+        rig.running.shutdown().await;
+        return;
+    }
     if profile_only {
         phase("shutdown");
         rig.running.shutdown().await;
