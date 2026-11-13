@@ -105,6 +105,7 @@ pub(crate) mod payer_queue;
 pub(crate) mod projections;
 pub(crate) mod provider_notice_keys;
 pub(crate) mod records;
+mod refusal_health;
 pub(crate) mod scenario_copies;
 
 /// A message a send delivered: `(message id, the send's sender, its template, whether the
@@ -348,6 +349,7 @@ pub(crate) struct Store {
     /// Per session: a counter bumped after each committed write that appended events.
     signals: Arc<Mutex<HashMap<String, watch::Sender<u64>>>>,
     native_sessions: Arc<Mutex<native_sessions::Index>>,
+    refusal_health: Arc<Mutex<refusal_health::Index>>,
     /// How many times the event log was read, so tests can prove an idle subscription
     /// costs nothing.
     event_reads: Arc<AtomicU64>,
@@ -370,6 +372,8 @@ pub(crate) struct Tx<'a> {
     /// Runs this transaction wrote in a terminal state, with how each ended: routing
     /// hears of them once the transaction commits.
     finished_runs: std::cell::RefCell<std::collections::BTreeMap<String, crate::routing::RunEnd>>,
+    /// First transitions to a terminal state, in this transaction's write order.
+    new_endings: std::cell::RefCell<Vec<String>>,
     /// Runs this transaction stored a finished, error-free model step for: once it
     /// commits, routing's relay hears that each went on ([`crate::routing::Relay::answered`]).
     answered_runs: std::cell::RefCell<std::collections::BTreeSet<String>>,
@@ -432,6 +436,7 @@ impl<'a> Tx<'a> {
             events: Vec::new(),
             step_hints: None,
             finished_runs: Default::default(),
+            new_endings: Default::default(),
             answered_runs: Default::default(),
             high_water: None,
             lifetime_changed: Default::default(),
@@ -1099,6 +1104,7 @@ impl Store {
                     events: Vec::new(),
                     step_hints: None,
                     finished_runs: Default::default(),
+                    new_endings: Default::default(),
                     answered_runs: Default::default(),
                     high_water: None,
                     lifetime_changed: Default::default(),
@@ -1156,12 +1162,14 @@ impl Store {
             store.with_conn_fenced(|tx| Tx::detached(tx, "").install_retention_fences())?;
         }
         let native_sessions = Arc::new(Mutex::new(native_sessions::Index::load(&store)?));
+        let refusal_health = Arc::new(Mutex::new(refusal_health::Index::load(&store)?));
         let opened = Self {
             db: store,
             content,
             high_water: None,
             signals: Arc::default(),
             native_sessions,
+            refusal_health,
             routing: Arc::default(),
             payer: Arc::default(),
             step_publisher: Arc::default(),
@@ -1309,6 +1317,7 @@ impl Store {
                         claude_code_step_key: self.claude_code_step_key.load(Ordering::Relaxed),
                     }),
                     finished_runs: Default::default(),
+                    new_endings: Default::default(),
                     answered_runs: Default::default(),
                     high_water: self.high_water.as_deref(),
                     lifetime_changed: Default::default(),
@@ -1322,6 +1331,11 @@ impl Store {
                 line_changed.set(handle.line_changed.get());
                 let lifetime = handle.lifetime_changed.get();
                 let finished = handle.finished_runs.take();
+                let ending_ids = handle.new_endings.take();
+                let endings: Vec<_> = ending_ids
+                    .iter()
+                    .filter_map(|id| finished.get(id))
+                    .collect();
                 let answered = handle.answered_runs.take();
                 let hints = handle.step_hints.as_ref().map(|hints| hints.pending.take());
                 let turns = match &hints {
@@ -1329,6 +1343,17 @@ impl Store {
                     None => Vec::new(),
                 };
                 let native = handle.native_session.take();
+                let refusal =
+                    if !endings.is_empty() || lifetime || native.is_some() || line_changed.get() {
+                        let index = self
+                            .refusal_health
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        let next = index.next(tx, session_ref, &endings)?;
+                        Some((index, next))
+                    } else {
+                        None
+                    };
                 let appended = handle.flush()?;
                 // Hold publication until the commit returns, in writer order. Readers
                 // see neither an uncommitted host move nor an older move published late.
@@ -1340,6 +1365,7 @@ impl Store {
                         next,
                     )
                 });
+
                 Ok((
                     value,
                     appended || lifetime,
@@ -1347,12 +1373,16 @@ impl Store {
                     hints,
                     turns,
                     native,
+                    refusal,
                 ))
             })
             .map_err(|error| typed_store_error(changed.into_inner(), error));
         drop(timing);
-        let (value, appended, (answered, finished), hints, turns, native) = result?;
+        let (value, appended, (answered, finished), hints, turns, native, refusal) = result?;
         if let Some((mut index, next)) = native {
+            index.update(session_ref, next);
+        }
+        if let Some((mut index, next)) = refusal {
             index.update(session_ref, next);
         }
         if line_changed.get() {
@@ -1424,6 +1454,7 @@ impl Store {
                     events: Vec::new(),
                     step_hints: None,
                     finished_runs: Default::default(),
+                    new_endings: Default::default(),
                     answered_runs: Default::default(),
                     high_water: self.high_water.as_deref(),
                     lifetime_changed: Default::default(),
@@ -1437,8 +1468,18 @@ impl Store {
                 line_changed.set(handle.line_changed.get());
                 let lifetime = handle.lifetime_changed.get();
                 let finished = handle.finished_runs.take();
+                let ending_ids = handle.new_endings.take();
+                let endings: Vec<_> = ending_ids
+                    .iter()
+                    .filter_map(|id| finished.get(id))
+                    .collect();
                 let answered = handle.answered_runs.take();
                 let native = handle.native_session.take();
+                let refusal_index = self
+                    .refusal_health
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let refusal = refusal_index.next(tx, session_ref, &endings)?;
                 let appended = handle.flush()? || lifetime;
                 let native = native.map(|next| {
                     (
@@ -1448,7 +1489,8 @@ impl Store {
                         next,
                     )
                 });
-                out = Some((value, appended, (answered, finished), native));
+                let refusal = (refusal_index, refusal);
+                out = Some((value, appended, (answered, finished), native, refusal));
                 Ok(())
             })
             .map_err(|error| crate::removals::describe(&error));
@@ -1457,11 +1499,13 @@ impl Store {
         if line_changed.get() {
             self.lines_changed.raise(session_ref);
         }
-        let (value, appended, (answered, finished), native) =
+        let (value, appended, (answered, finished), native, (mut refusal_index, refusal)) =
             out.expect("a removal that committed ran its erase");
         if let Some((mut index, next)) = native {
             index.update(session_ref, next);
         }
+        refusal_index.update(session_ref, refusal);
+        drop(refusal_index);
         self.finish_routing(session_ref, answered, finished);
         if let Some(payer) = &payer {
             payer.committed();
@@ -1715,6 +1759,7 @@ impl Store {
             events: Vec::new(),
             step_hints: None,
             finished_runs: Default::default(),
+            new_endings: Default::default(),
             answered_runs: Default::default(),
             high_water: None,
             lifetime_changed: Default::default(),

@@ -1293,22 +1293,10 @@ impl Runner {
                 refusal_stale = true;
             }
         }
-        let refusal_error = refusal.as_ref().filter(|_| refusal_live).map(|refusal| {
-            // A step refused because the provider manages no view of the session ends
-            // its run `error` with `compaction_unavailable`.
-            let error = (refusal.reason == super::steps::COMPACTION_UNAVAILABLE)
-                .then(|| super::steps::compaction_unavailable(&session))
-                .flatten()
-                .unwrap_or_else(|| {
-                    cortexkit_role_llm_runner::run::RunError::new(
-                        "runner",
-                        format!("the model step was refused: {}", refusal.reason),
-                        "step_refused",
-                    )
-                    .with_reason(refusal.reason.clone())
-                });
-            (refusal.run_id.clone(), error)
-        });
+        let refusal_error = refusal
+            .as_ref()
+            .filter(|_| refusal_live)
+            .map(|refusal| (refusal.run_id.clone(), refusal.run_error(&session)));
         let mut refusal_reported = false;
         // Receipt reconciliation reads only the message named by an uncertain handoff.
         // A failed point read is not evidence that the handoff did not land.

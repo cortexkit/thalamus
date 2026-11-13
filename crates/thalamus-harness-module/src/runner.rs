@@ -1742,6 +1742,39 @@ pub(crate) struct StepRefusal {
     pub reason: String,
 }
 
+impl StepRefusal {
+    fn run_error(&self, session: &SessionRecord) -> cortexkit_role_llm_runner::run::RunError {
+        (self.reason == steps::COMPACTION_UNAVAILABLE)
+            .then(|| steps::compaction_unavailable(session))
+            .flatten()
+            .unwrap_or_else(|| {
+                cortexkit_role_llm_runner::run::RunError::new(
+                    "runner",
+                    format!("the model step was refused: {}", self.reason),
+                    "step_refused",
+                )
+                .with_reason(self.reason.clone())
+            })
+    }
+
+    /// Interpret stored endings that prevented a model request in one place, beside
+    /// the ordinary step-refusal constructor. Compaction and host relaunch failures
+    /// can also end a run before the host receives its prompt or takes its first step.
+    fn ending_reason<'a>(state: &str, error: &'a Value) -> Option<&'a str> {
+        if state != "error" {
+            return None;
+        }
+        match error["provider_code"].as_str()? {
+            "step_refused" => error["reason"].as_str(),
+            steps::COMPACTION_UNAVAILABLE => Some(steps::COMPACTION_UNAVAILABLE),
+            cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED => {
+                Some(cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// What the runner needs to host compaction providers: each session's provider state,
 /// the per-session routes to the providers, and module-level routes to other provider
 /// modules (step-transform hooks).
