@@ -2337,6 +2337,7 @@ impl Opencode2Host {
                 record: prepared.inventory_record.clone(),
             }),
             rpc: false,
+            term_grace: Some(TERM_GRACE),
             stderr: None,
         };
         let image = crate::holder::image().map_err(|error| unavailable(&error))?;
@@ -2593,8 +2594,9 @@ impl Opencode2Host {
     }
 
     /// Stop the server, for a stop that ends the hosts: its holder is sent a stop fenced at
-    /// this instance's generation, the keeper stops the server by its pid with its ladder,
-    /// and the holder and keeper exit. Neither the watcher nor an operation still in flight
+    /// this instance's generation, the holder gives the server its SIGTERM grace before
+    /// asking the keeper for its forced ladder, and the holder and keeper exit.
+    /// Neither the watcher nor an operation still in flight
     /// starts another. A server whose state is Unknown is never signalled: the daemon's end
     /// of the module's containment ends it.
     pub async fn shutdown(&self) {
@@ -2651,11 +2653,17 @@ impl Opencode2Host {
     }
 }
 
-/// How long a stop waits for the server's holder to report the server's end and exit: the
-/// keeper's ladder (SIGTERM, 500 ms, SIGKILL), the margin until the server is proven gone,
-/// and the holder's own exit. The holder of a server that ended with no instance attached
-/// is given the same time to exit once an instance has learned of the end.
-const STOP_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+/// The server's opportunity to finish its SIGTERM cleanup before the forced ladder.
+const TERM_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Each observation wait after requesting a stop: the polite SIGTERM phase, the keeper's
+/// forced ladder, the reap margin and the holder's exit. The notice wait is followed by a
+/// separate absence wait with this same bound; it returns immediately if all are gone.
+/// An already-ended detached holder gets the same bound to exit after adoption.
+pub(crate) const STOP_WITHIN: std::time::Duration = TERM_GRACE
+    .saturating_add(thalamus_host_supervisor::KEEPER_GRACE)
+    .saturating_add(thalamus_host_supervisor::REAP_MARGIN)
+    .saturating_add(thalamus_host_supervisor::NOTICE_MARGIN);
 
 /// OpenCode 2's built-in tools, every one removed from the server: a session is offered
 /// only the tools its plan names, which run in the module.

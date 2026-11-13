@@ -69,7 +69,9 @@ stops those hosts. Only Claude Code's active runs end `interrupted`/`runner_shut
 and each `claude` is stopped. Every other reason, an
 unknown one, and a control connection that closes with no notice, end every active run
 `interrupted`/`runner_shutdown` and then stop every host, within 20 seconds of the end
-of the control connection. The deadline a drain notice names is not that limit: it is
+of the control connection. After sealing the runs, the hosted Pi heads and the shared
+OpenCode 2 server are asked to stop at the same time, so one that does not answer cannot
+use up the other's opportunity to stop. The deadline a drain notice names is not that limit: it is
 how long the daemon waits for the module's routes to go quiet before it ends the
 connection.
 
@@ -157,8 +159,27 @@ naming the file and setting, when any of that fails, and also refuses a name alr
 listed or a session file another head runs. A name is up to 40 lowercase letters, digits, `-` and
 `_`, starting with a letter or digit. The command works whether the module runs or
 not; a running module reads the list every two seconds, starts added heads and stops
-removed ones through their holders (stdin closed; 5 s later SIGTERM to Pi's pid, then
-SIGKILL 500 ms after).
+removed ones through their holders. Pi's polite phase closes stdin and allows up to
+5 seconds for Pi to exit. Only if Pi still runs does its keeper send SIGTERM to Pi's
+own process, wait 500 ms, send SIGKILL and reap it.
+
+The shared OpenCode 2 server's holder instead sends SIGTERM to the server's verified
+process and allows up to 5 seconds for its cleanup. The wait ends as soon as the holder
+learns that the server exited. If it still runs at the deadline, its keeper sends
+SIGTERM again, waits 500 ms, sends SIGKILL and reaps it. Neither stop signals a process
+group. The keeper reports a normal exit before its later reap; a clean stop notice
+does not wait out the keeper's 500 ms ladder on the already-ended process.
+
+These polite phases are distinct from waiting for the holder's notice: the module
+allows 8.5 seconds for the server's notice (5 seconds polite phase, 500 ms forced
+ladder, 2 seconds reap margin and 1 second for the holder's exit), followed by a
+separate wait of up to 8.5 seconds for the holder, keeper and server to be proven gone.
+That second wait returns immediately when they are already gone. Pi's notice and
+absence wait shares a 20-second bound. All of these observation waits, sealing the
+runs and the final routing drain remain inside the module's single 20-second stop
+budget described above; none extends it. Requested stops log the time to the host's
+exit notice, not the later keeper reap or holder exit. A normal requested exit is
+informational; a signal exit or an unexpected exit is a warning.
 
 For each listed head, the module runs
 

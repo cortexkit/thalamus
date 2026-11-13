@@ -1160,6 +1160,7 @@ async fn launch(record: &HeadRecord, settings: &Settings) -> Result<HeldHead, St
             record: held.inventory_record,
         }),
         rpc: true,
+        term_grace: None,
         stderr: Some(crate::holder::process::StderrLog {
             path: held.stderr_log,
             limit: held.stderr_limit,
