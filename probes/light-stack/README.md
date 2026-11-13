@@ -41,18 +41,24 @@ global Ctrl+G command closes it. Built-in slash completion needs a second Enter
 to execute a selected command. A single Enter after a plugin command with
 arguments executes that command directly.
 
-Evidence is written to `.cortexkit/internal-docs/investigations/light-stack-*`.
-When using `functions.bash`, list each JSON/text artifact in its `return_paths`
-option to copy that file from the completed remote job back to this worktree.
-Raw PTY bytes remain only in job scratch. Run verification in a job containing
-all required captures: ignored files returned to the local worktree are not
-uploaded automatically to later jobs. For evidence-only verification, temporarily
-stage copies under an unignored directory inside `probes/light-stack/`, copy them
-back into the remote investigations directory before invoking `verify.py`, then
-remove the local staging directory without committing it. `verify.py` checks recorded observations, not an
-exhaustive capability claim. Run its redaction option before carrying earlier
-discovery captures out of the worktree: the generated service password is
-private fixture authentication, not a real user's credential.
+Evidence is written to `.cortexkit/internal-docs/investigations/light-stack-*`,
+a folder git ignores. A build-server job starts from the tracked tree, so it
+neither returns those files nor receives them by itself:
+
+- To keep a job's captures, name each JSON or text file among the files the
+  job copies back when it ends. Raw terminal bytes stay in the job's scratch
+  folder.
+- `verify.py` needs every capture present in the job it runs in. To verify
+  captures from earlier jobs, copy them into a folder inside
+  `probes/light-stack/` that git does not ignore, have the job copy them into
+  its investigations folder before it calls `verify.py`, and delete the local
+  copies afterwards. Never commit them.
+
+`verify.py` checks the recorded observations; it is not an exhaustive claim
+about what a host supports. Run it with `--redact` before a capture leaves the
+worktree: each capture holds the password OpenCode generated for the fixture's
+own local service. It is no person's credential, but it has no place in a
+shared file.
 
 The dated report in that directory distinguishes measured results from APIs shown
 only in type declarations, and marks surfaces that were not exercised as unmeasured. A green driver exit means recording completed; it is
