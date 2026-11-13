@@ -234,7 +234,7 @@ async fn warm_first_hinted_question_keeps_the_hint_when_describe_answers_within_
     live.discover().await.unwrap();
     fake.describe_changed.notified().await;
     let relay = Relay::new(live.clone());
-    let question = tokio::spawn(async move {
+    let question = async move {
         let hint = relay.warm_hint(Some("private-first-hint")).await;
         relay
             .select_with_hint(
@@ -249,15 +249,22 @@ async fn warm_first_hinted_question_keeps_the_hint_when_describe_answers_within_
                 || 100,
             )
             .await
-    });
-    tokio::task::yield_now().await;
+    };
+    tokio::pin!(question);
+    // Poll before answering describe so the question cannot accidentally start
+    // after the capabilities have already become known.
+    std::future::poll_fn(|cx| {
+        assert!(
+            std::future::Future::poll(question.as_mut(), cx).is_pending(),
+            "the hinted question did not wait for the in-flight read"
+        );
+        std::task::Poll::Ready(())
+    })
+    .await;
     tokio::time::advance(Duration::from_millis(100)).await;
     release.notify_one();
     describe_finished(&live).await;
-    assert!(matches!(
-        question.await.unwrap().admission,
-        Admission::Chosen(_)
-    ));
+    assert!(matches!(question.await.admission, Admission::Chosen(_)));
     let requests = fake.requests.lock().unwrap();
     assert_eq!(
         requests[0].body["params"]["warm_credential"],
