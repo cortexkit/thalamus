@@ -32,12 +32,35 @@ const stale = () => Object.assign(new Error("plan_stale"), { code: "plan_stale" 
 export const blockId = (block: ContentBlock | undefined, index: number) => (block?.type === "toolCall" && typeof block.id === "string" ? block.id : String(index));
 const isText = (block: ContentBlock | undefined): block is TextBlock => block?.type === "text";
 
+export const UNRECORDED_RENDER_EPOCH = 1;
+export const RENDER_EPOCH_RESULT_EDITS = 3;
+
+export function checkRenderEpoch(epoch: number): void {
+  if (epoch > RENDER_EPOCH_RESULT_EDITS) throw Object.assign(new Error("render_epoch_unsupported"), { code: "render_epoch_unsupported" });
+}
+
 // A tool result's content with `instruction` applied: replaced text, kept attachments
 // (image blocks, by their index), then the prefix in front of the result text.
-function renderResult(message: ToolResultMessage, instruction: Instruction) {
+function renderResult(message: ToolResultMessage, instruction: Instruction, epoch: number) {
   const stored: string | ContentBlock[] = message.content;
   let blocks: ContentBlock[] = typeof stored === "string" ? [{ type: "text", text: stored }] : [...(stored ?? [])];
-  for (const { field, value } of instruction.replace ?? []) {
+  if (epoch >= RENDER_EPOCH_RESULT_EDITS) {
+    const output = instruction.replace?.find((edit) => edit.field === "output");
+    const attachments = instruction.replace?.find((edit) => edit.field === "attachments");
+    const keep = attachments ? new Set(attachments.value) : undefined;
+    if (keep && [...keep].some((id) => !blocks.some((block, at) => block.type === "image" && String(at) === id))) throw stale();
+    let wrote = false;
+    // Attachment ids refer to the stored list, not the list after text is removed.
+    blocks = blocks.flatMap<ContentBlock>((block, at) => {
+      if (!isText(block)) return !keep || keep.has(String(at)) ? [block] : [];
+      if (!output) return [block];
+      if (wrote) return [];
+      wrote = true;
+      return [{ ...block, text: output.value as string }];
+    });
+    if (output && !wrote) blocks.unshift({ type: "text", text: output.value as string });
+  }
+  for (const { field, value } of epoch >= RENDER_EPOCH_RESULT_EDITS ? [] : instruction.replace ?? []) {
     if (field === "output") {
       const first = blocks.findIndex(isText);
       blocks = blocks.filter((block) => !isText(block));
@@ -110,7 +133,8 @@ function inserted(item: PlanInsert) {
 // (`owners`), which rides are keyed by. Throws `plan_stale` when the rows no longer hold
 // what the plan names.
 export function renderWithPlan(rows: readonly Row[], plan: HostPlan,
-  { clean, toMessages }: { clean: (text: string) => string; toMessages: ToMessages }) {
+  { clean, toMessages, epoch = UNRECORDED_RENDER_EPOCH }: { clean: (text: string) => string; toMessages: ToMessages; epoch?: number }) {
+  checkRenderEpoch(epoch);
   const at = new Map(rows.map((row, index) => [row.id, index]));
   const through = plan.through == null ? -1 : at.get(plan.through);
   if (through === undefined) throw stale();
@@ -133,7 +157,7 @@ export function renderWithPlan(rows: readonly Row[], plan: HostPlan,
         const id = blockId(block, blockIndex);
         if (block?.type !== "toolCall" || dropped.has(id)) continue;
         const result = own?.get(block.id);
-        if (result) emit(renderResult(result.message, instructions.get(id) ?? {}), result.id, row.id);
+        if (result) emit(renderResult(result.message, instructions.get(id) ?? {}, epoch), result.id, row.id);
       }
     }
   };

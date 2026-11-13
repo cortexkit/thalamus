@@ -549,3 +549,27 @@ test("a request rendered after a wait for the module is byte-identical to one re
     assert.deepEqual(outage.module.calls, [{ at_ms: 7, model: "probe" }]);
   }
 });
+
+
+test("a step forwards the stored view render epoch and an absent epoch keeps Pi's old bytes", async () => {
+  const image = { type: "image", mimeType: "image/png", data: "AAAA" };
+  const entries: TestEntry[] = [
+    { type: "message", id: "a", parentId: null, message: { role: "assistant", content: [{ type: "toolCall", id: "call", name: "read", arguments: {} }] } },
+    { type: "message", id: "r", parentId: "a", message: { role: "toolResult", toolCallId: "call", content: [{ type: "text", text: "first" }, image, { type: "text", text: "last" }, image] } },
+  ];
+  const plan = { items: carrying("a", "call", [], { replace: [{ field: "output", value: "summary" }, { field: "attachments", value: ["3"] }] }), through: "r", last_tag: 0 };
+  const render = async (extra: object) => {
+    const step = makeStep({ connection: connection({ answer: { plan, ...extra } }), helpers: { toMessages }, clean });
+    return (await step.render({}, manager(entries)))[1].content;
+  };
+  assert.deepEqual(await render({}), [{ type: "text", text: "summary" }]);
+  assert.deepEqual(await render({ render_epoch: 2 }), [{ type: "text", text: "summary" }]);
+  assert.deepEqual(await render({ render_epoch: 3 }), [{ type: "text", text: "summary" }, image]);
+});
+
+test("a step refuses an unknown render epoch by name", async () => {
+  const module = connection({ answer: { render_epoch: 4 } });
+  const step = makeStep({ connection: module, helpers: { toMessages }, clean });
+  await assert.rejects(step.render({}, manager([])), { code: "render_epoch_unsupported" });
+  assert.equal(module.refusals[0].reason, "render_epoch_unsupported");
+});

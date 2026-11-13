@@ -1085,3 +1085,93 @@ fn a_moved_session_refuses_a_view_that_cuts_before_its_move_and_keeps_its_own() 
         )
         .expect("a session that didn't move takes a view with no cut");
 }
+
+#[test]
+fn render_epoch_two_survives_until_a_new_view_applies() {
+    let entries = entries();
+    let rules = rules(SignedParts::None);
+    let first = View::seal(1, vec![drop(1, "u2", "text")]);
+    let mut views: Views =
+        serde_json::from_value(json!({"applied":first,"plan_version":4,"render_epoch":2})).unwrap();
+    assert_eq!(views.applied_render_epoch(), 2);
+    let next = View::seal(2, vec![drop(1, "u2", "text"), drop(2, "u1", "text")]);
+    views
+        .accept(
+            next,
+            &entries,
+            None,
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none(),
+        )
+        .unwrap();
+    assert_eq!(views.applied_render_epoch(), 2);
+    assert_eq!(
+        views.at_step_boundary(
+            &entries,
+            None,
+            &rules,
+            cortexkit_compaction_view::rules::Floor::none()
+        ),
+        None
+    );
+    assert_eq!(views.applied_render_epoch(), 3);
+    let read: Views = serde_json::from_value(serde_json::to_value(&views).unwrap()).unwrap();
+    assert_eq!(read.applied_render_epoch(), 3);
+}
+
+#[test]
+fn view_handover_uses_the_library_attachment_id_check() {
+    let rows = vec![
+        json!({"id":"a","type":"assistant","time":{"created":1},"content":[
+            {"type":"tool","id":"call","name":"read","state":{"status":"completed","input":{},"content":[
+                {"type":"text","text":"first"}, {"type":"image","mimeType":"image/png","data":"AA=="},
+                {"type":"text","text":"last"}, {"type":"image","mimeType":"image/png","data":"BB=="}
+            ]}}
+        ]}),
+    ];
+    let entries = opencode2::entries(&rows, 1, &Known::default()).unwrap();
+    let part = &entries[0].parts[0];
+    for (ids, valid) in [
+        (json!(["3"]), true),
+        (json!(["2"]), false),
+        (json!(["99"]), false),
+        (json!(["3", "3"]), false),
+    ] {
+        let view = View::seal(
+            1,
+            vec![Edit::new(
+                1,
+                EditOp::Replace {
+                    mid: "a".into(),
+                    part: part.id.clone(),
+                    field: "attachments".into(),
+                    value: ids.clone(),
+                    expect: part.digest.clone(),
+                },
+            )],
+        );
+        let mut views = std::sync::Arc::new(Views::default());
+        let accepted = Views::accept_shared(
+            &mut views,
+            Some("provider"),
+            view,
+            &entries,
+            None,
+            &rules(SignedParts::None),
+            cortexkit_compaction_view::rules::Floor::none(),
+        );
+        if valid {
+            assert_eq!(accepted, Ok(()), "{ids}");
+        } else {
+            assert_eq!(
+                accepted,
+                Err(Fit::Refused(ViewRefusal::BadField {
+                    mid: "a".into(),
+                    part: part.id.clone(),
+                    field: "attachments".into()
+                })),
+                "{ids}"
+            );
+        }
+    }
+}

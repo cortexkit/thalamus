@@ -476,13 +476,13 @@ pub trait GatewaySessions: Send + Sync {
 
     /// The session's compaction step for one main-thread request, rendered at `at_ms` by
     /// this machine's clock, asked once every message of the request is known: the render
-    /// plan, `None` when the session's plan names no compaction provider, or the code the
+    /// plan and its applied view's render epoch, `None` when the session's plan names no compaction provider, or the code the
     /// runner refused the step with, which it has already recorded against the run.
     async fn compaction_step(
         &self,
         _session_ref: &str,
         _at_ms: u64,
-    ) -> Result<Option<crate::neutral::plan::HostPlan>, String> {
+    ) -> Result<Option<(crate::neutral::plan::HostPlan, u32)>, String> {
         Ok(None)
     }
 

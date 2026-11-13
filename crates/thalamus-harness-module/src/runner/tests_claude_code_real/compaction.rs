@@ -1531,3 +1531,117 @@ async fn real_claude_code_reads_its_unchanged_file_again_without_a_rewrite() {
     assert_eq!(resumed[..before_restart.len()], before_restart[..]);
     assert!(resumed.len() > before_restart.len(), "{resumed:?}");
 }
+
+async fn image_result_view(keep_one: bool) {
+    use cortexkit_role_compaction::view::{Edit, EditOp, View};
+    let rig = Rig::start_with(
+        if keep_one {
+            "real-cc-result-both"
+        } else {
+            "real-cc-result-output"
+        },
+        None,
+        &turn_plans(),
+    )
+    .await;
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(&rig.runner, &rig.store, &mc);
+    let _gateway = rig.through_gateway().await;
+    let binding = rig.binding("cc-result-view");
+    let provider = provider(&binding);
+    let mut managed = plan();
+    managed["compaction_item"] = json!({"provider":"magic-context","preset":"head"});
+    const SECOND_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    let mut content = vec![
+        json!({"type":"text","text":"SCREENSHOT_ORIGINAL_TEXT"}),
+        json!({"type":"image","mimeType":"image/png","data":super::media::PNG}),
+    ];
+    if keep_one {
+        content.push(json!({"type":"image","mimeType":"image/png","data":SECOND_PNG}));
+    }
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("prefrontal-core".into(), "echo".into()),
+        json!({"content":content}),
+    );
+    turn_started_in_time(&rig, &binding, json!({"prompt":"[[script:cc-echo]] take a screenshot", "send_id":"image-1", "model":model(), "plan":managed})).await;
+    let page = full_page(&rig, &provider).await;
+    let (entry, part) = page["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|entry| {
+            let part = entry["parts"]
+                .as_array()?
+                .iter()
+                .find(|part| part["output"] == "SCREENSHOT_ORIGINAL_TEXT")?;
+            Some((entry, part))
+        })
+        .unwrap_or_else(|| panic!("no image result tool part: {page}"));
+    let attachments = part["attachments"].as_array().unwrap();
+    assert_eq!(attachments.len(), if keep_one { 2 } else { 1 }, "{part}");
+    let tag = part["tag"].as_u64().unwrap();
+    let summary = format!("\u{a7}{tag}\u{a7} SCREENSHOT_SUMMARIZED_TEXT");
+    let replace = |field: &str, value: Value| {
+        Edit::new(
+            1,
+            EditOp::Replace {
+                mid: entry["mid"].as_str().unwrap().into(),
+                part: part["id"].as_str().unwrap().into(),
+                field: field.into(),
+                value,
+                expect: part["digest"].as_str().unwrap().into(),
+            },
+        )
+    };
+    let mut edits = vec![replace("output", json!(summary))];
+    if keep_one {
+        edits.push(replace("attachments", json!([attachments[1]["id"]])));
+    }
+    let accepted = rig
+        .call(
+            &provider,
+            "session.apply_view",
+            json!({"view":View::seal(1, edits)}),
+        )
+        .await;
+    assert_eq!(accepted["answer"], "accepted", "{accepted}");
+    let from = raw_bodies(&rig).len();
+    turn_started_in_time(&rig, &binding, json!({"prompt":"[[script:cc-turn-3]] describe the edited screenshot", "send_id":"image-2"})).await;
+    let requests = bodies_from(&rig, from);
+    assert_eq!(requests.len(), 1);
+    let request: Value = serde_json::from_str(&requests[0]).unwrap();
+    let results: Vec<_> = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .filter(|block| block["type"] == "tool_result")
+        .collect();
+    assert_eq!(results.len(), 1, "{request}");
+    let image = if keep_one {
+        SECOND_PNG
+    } else {
+        super::media::PNG
+    };
+    assert_eq!(
+        results[0]["content"],
+        json!([
+            {"type":"text","text":summary},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":image}}
+        ])
+    );
+}
+
+/// Replacing just the text leaves the stored image inside the real host's tool result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_tool_result_view_replaces_output_only() {
+    image_result_view(false).await;
+}
+
+/// Both edits select images from the stored result, not the already replaced text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_tool_result_view_replaces_output_and_keeps_one_attachment() {
+    image_result_view(true).await;
+}

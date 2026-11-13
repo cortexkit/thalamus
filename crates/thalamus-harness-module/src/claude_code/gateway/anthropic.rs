@@ -303,9 +303,13 @@ fn rendered_part(
 /// (its `content`), the attachments it keeps, its number in front of its text, then the
 /// sends that rode it, as the OpenCode 2 plugin renders a result (`renderResult`, then
 /// `withRides`).
-fn rendered_result(block: Vec<u8>, part: &PlanPart) -> Result<Vec<u8>, String> {
-    let mut block = block;
-    for replace in &part.replace {
+fn rendered_result(block: Vec<u8>, part: &PlanPart, epoch: u32) -> Result<Vec<u8>, String> {
+    let mut block = if epoch >= 3 {
+        result_edits(&block, part)?
+    } else {
+        block
+    };
+    for replace in part.replace.iter().filter(|_| epoch < 3) {
         let field = replace.field.as_str();
         match field {
             "output" => {
@@ -334,6 +338,103 @@ fn rendered_result(block: Vec<u8>, part: &PlanPart) -> Result<Vec<u8>, String> {
         block = edits.apply(&block).map_err(walk)?;
     }
     Ok(block)
+}
+
+/// Apply both result fields against the stored content, before text removal can change
+/// an attachment's position. Unedited blocks retain their original JSON bytes.
+fn result_edits(block: &[u8], part: &PlanPart) -> Result<Vec<u8>, String> {
+    let mut output = None;
+    let mut keep = None;
+    for replace in &part.replace {
+        match replace.field.as_str() {
+            "output" => output = Some(&replace.value),
+            "attachments" => {
+                keep = Some(
+                    replace
+                        .value
+                        .as_array()
+                        .ok_or("the plan's kept attachments are not a list")?
+                        .iter()
+                        .map(|id| {
+                            id.as_str()
+                                .ok_or("the plan's attachment id is not a string")
+                        })
+                        .collect::<Result<HashSet<_>, _>>()?,
+                );
+            }
+            "delivered" => {}
+            field if field.starts_with("input.") => {}
+            field => return Err(format!("the plan replaces tool result field {field}")),
+        }
+    }
+    let fields = fields(block).map_err(walk)?;
+    let content = scan::member(&fields, "content");
+    let items = match content.filter(|c| scan::is_array(block, &c.value)) {
+        Some(content) => scan::array(block, &content.value).map_err(walk)?,
+        None => {
+            if keep.as_ref().is_some_and(|keep| !keep.is_empty()) {
+                return Err("the plan keeps an attachment the result does not hold".into());
+            }
+            return match output {
+                Some(output) => with_member(
+                    block,
+                    "content",
+                    &serde_json::to_vec(output).map_err(|e| e.to_string())?,
+                ),
+                None => Ok(block.to_vec()),
+            };
+        }
+    };
+    if let Some(keep) = &keep {
+        let existing: HashSet<_> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| kind(&block[(*item).clone()]).as_deref() != Some("text"))
+            .map(|(at, _)| at.to_string())
+            .collect();
+        if keep.iter().any(|id| !existing.contains(*id)) {
+            return Err("the plan keeps an attachment the result does not hold".into());
+        }
+    }
+    let Some(output) = output else {
+        return match part.replace.iter().find(|edit| edit.field == "attachments") {
+            Some(edit) => kept_attachments(block, &edit.value),
+            None => Ok(block.to_vec()),
+        };
+    };
+    let output = serde_json::to_vec(output).map_err(|e| e.to_string())?;
+    let mut wrote = false;
+    let mut kept_attachment = false;
+    let mut blocks = Vec::new();
+    for (at, item) in items.iter().enumerate() {
+        let item = &block[item.clone()];
+        if kind(item).as_deref() == Some("text") {
+            if !wrote {
+                blocks.push(with_member(item, "text", &output)?);
+                wrote = true;
+            }
+        } else if keep
+            .as_ref()
+            .is_none_or(|keep| keep.contains(at.to_string().as_str()))
+        {
+            kept_attachment = true;
+            blocks.push(item.to_vec());
+        }
+    }
+    // An output with no remaining attachment keeps the host's established scalar form.
+    if !kept_attachment {
+        return with_member(block, "content", &output);
+    }
+    if !wrote {
+        let mut text = br#"{"type":"text","text":"#.to_vec();
+        text.extend(output);
+        text.push(b'}');
+        blocks.insert(0, text);
+    }
+    let mut content = b"[".to_vec();
+    content.extend(blocks.join(&b","[..]));
+    content.push(b']');
+    with_member(block, "content", &content)
 }
 
 /// The result keeping, of its content's items, its text and those at the positions
@@ -482,7 +583,11 @@ pub(super) fn render_anthropic(
     messages: &[Message],
     known: &[KnownMessage],
     plan: &HostPlan,
+    epoch: u32,
 ) -> Result<Vec<Out>, String> {
+    if epoch > crate::neutral::views::RENDER_EPOCH {
+        return Err("render_epoch_unsupported".into());
+    }
     if messages.len() != known.len() {
         return Err("the request's messages and their entries don't pair".to_owned());
     }
@@ -561,7 +666,7 @@ pub(super) fn render_anthropic(
         match slot {
             Slot::Inserted(inserted) => out.push(inserted),
             Slot::Message(at) => {
-                if let Some(bytes) = rendered_message(messages, known, &modes, at)? {
+                if let Some(bytes) = rendered_message(messages, known, &modes, at, epoch)? {
                     out.push(Out {
                         bytes,
                         role: messages[at].role.clone(),
@@ -609,6 +714,7 @@ fn rendered_message(
     known: &[KnownMessage],
     modes: &HashMap<usize, Mode<'_>>,
     at: usize,
+    epoch: u32,
 ) -> Result<Option<Vec<u8>>, String> {
     let message = &messages[at];
     let clean = message.role == "assistant";
@@ -620,7 +726,7 @@ fn rendered_message(
             match result_fate(messages, known, modes, at, &block)? {
                 Fate::Keep => blocks.push(block),
                 Fate::Drop => {}
-                Fate::Apply(part) => blocks.push(rendered_result(block, part)?),
+                Fate::Apply(part) => blocks.push(rendered_result(block, part, epoch)?),
             }
             continue;
         }

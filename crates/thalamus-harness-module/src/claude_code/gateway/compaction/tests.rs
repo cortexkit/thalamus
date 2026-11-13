@@ -94,8 +94,13 @@ impl GatewaySessions for Host {
         &self,
         _session_ref: &str,
         _at_ms: u64,
-    ) -> Result<Option<HostPlan>, String> {
-        self.step.lock().unwrap().clone().transpose()
+    ) -> Result<Option<(HostPlan, u32)>, String> {
+        self.step
+            .lock()
+            .unwrap()
+            .clone()
+            .transpose()
+            .map(|plan| plan.map(|plan| (plan, 1)))
     }
 
     async fn compaction_refused(&self, _session_ref: &str, code: &str, why: &str) {

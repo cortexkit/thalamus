@@ -733,6 +733,7 @@ impl Endpoint {
                 Ok(Ok(json!({
                     "plan": serde_json::to_value(&step.plan).map_err(|_| "shim_unavailable")?,
                     "view_version": step.view_version,
+                    "render_epoch": step.render_epoch,
                 })))
             }
             Ok(None) => {

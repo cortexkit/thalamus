@@ -64,6 +64,12 @@ export const UNRECORDED_RENDER_EPOCH = 1;
 // in its own shape: a replaced output stays a failed result, the number prefix goes in
 // front of its text, and the sends riding it follow that text.
 export const RENDER_EPOCH_ERROR_RESULTS = 2;
+// Output and attachment edits are one edit of the stored result from this epoch on.
+export const RENDER_EPOCH_RESULT_EDITS = 3;
+
+export function checkRenderEpoch(epoch: number): void {
+  if (epoch > RENDER_EPOCH_RESULT_EDITS) throw Object.assign(new Error("render_epoch_unsupported"), { code: "render_epoch_unsupported" });
+}
 // restore.ts also marks a restored failed call's result part `resultType: "error"`.
 export type ResultPart = Omit<ToolResultPart, "result"> & { readonly result: ResultValue; readonly resultType?: "error" };
 // A content part as this plugin handles it: OpenCode's own, or a tool result restore.ts
@@ -322,10 +328,12 @@ function errorText(value: unknown): string {
 // summarized and its image left out, say). A replaced output leaves the result as its
 // text alone, so an `attachments` replacement that comes after it finds no attachment to
 // filter: it puts back the ones it keeps, taken from the result as OpenCode built it,
-// and with none kept it changes nothing.
+// and with none kept it changes nothing. This is retained only below epoch 3; newer
+// views apply both fields to the stored result together.
 function renderResult(part: ResultPart, instruction: PlanPart, epoch: number): ResultPart {
   let result: ResultValue = part.result;
-  for (const { field, value } of instruction.replace ?? []) {
+  if (epoch >= RENDER_EPOCH_RESULT_EDITS) result = editedResult(part.result, instruction, epoch);
+  for (const { field, value } of epoch >= RENDER_EPOCH_RESULT_EDITS ? [] : instruction.replace ?? []) {
     if (field === "output") {
       result = isRestoredError(result)
         ? { ...result, error: value }
@@ -365,6 +373,38 @@ function renderResult(part: ResultPart, instruction: PlanPart, epoch: number): R
     }
   }
   return { ...part, result };
+}
+
+// Select attachments by their stored positions, before removing any text items. Text
+// takes the first text item's place; images before it must not move behind it.
+function editedResult(stored: ResultValue, instruction: PlanPart, epoch: number): ResultValue {
+  const edits = instruction.replace ?? [];
+  for (const { field } of edits) {
+    if (!["output", "attachments", "delivered"].includes(field) && !field.startsWith("input.")) throw stale(`tool result field ${field}`);
+  }
+  const output = edits.find((edit) => edit.field === "output");
+  const attachments = edits.find((edit) => edit.field === "attachments");
+  const keep = attachments ? new Set(attachments.value) : undefined;
+  const blocks = stored?.type === "content" ? stored.value : [];
+  if (keep && [...keep].some((id) => !blocks.some((item, at) => item.type !== "text" && String(at) === id))) throw stale("tool result field attachments");
+  if (stored?.type !== "content") {
+    if (!output) return stored;
+    return isRestoredError(stored) ? { ...stored, error: output.value }
+      : isOwnError(stored, epoch) ? { type: "error", value: output.value } : { type: "text", value: output.value };
+  }
+  if (!output && !keep) return stored;
+  let wrote = false;
+  const value = blocks.flatMap<(typeof blocks)[number]>((item, at) => {
+    if (item.type !== "text") return !keep || keep.has(String(at)) ? [item] : [];
+    if (!output) return [item];
+    if (wrote) return [];
+    wrote = true;
+    return [{ ...item, text: output.value } as ToolTextContent];
+  });
+  if (output && !wrote) value.unshift({ type: "text", text: output.value } as ToolTextContent);
+  // Keep the host's established plain text form when no attachment needs the list.
+  if (output && value.every((item) => item.type === "text")) return { type: "text", value: output.value };
+  return { ...stored, value };
 }
 
 // One message with its parts' instructions applied. Parts the plan drops are left out;
@@ -529,6 +569,7 @@ export function renderWithPlan(
   clean: Clean,
   epoch: number = UNRECORDED_RENDER_EPOCH,
 ): Message[] {
+  checkRenderEpoch(epoch);
   const traced = trace(messages, rows);
   const position = new Map(rows.map((row, index) => [row.id, index]));
   const through = plan.through == null ? -1 : position.get(plan.through);

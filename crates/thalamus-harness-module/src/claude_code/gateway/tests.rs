@@ -265,8 +265,13 @@ impl GatewaySessions for Sessions {
         &self,
         _session_ref: &str,
         _at_ms: u64,
-    ) -> Result<Option<crate::neutral::plan::HostPlan>, String> {
-        self.step.lock().unwrap().clone().transpose()
+    ) -> Result<Option<(crate::neutral::plan::HostPlan, u32)>, String> {
+        self.step
+            .lock()
+            .unwrap()
+            .clone()
+            .transpose()
+            .map(|plan| plan.map(|plan| (plan, 1)))
     }
 
     async fn compaction_refused(&self, _session_ref: &str, code: &str, why: &str) {
@@ -1994,7 +1999,7 @@ pub(crate) async fn measured_compaction_step(
         .map_or(0, |since| {
             u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
         });
-    let plan = sessions
+    let (plan, render_epoch) = sessions
         .compaction_step(session, at_ms)
         .await
         .map_err(|code| format!("the runner refused the step: {code}"))?
@@ -2002,7 +2007,7 @@ pub(crate) async fn measured_compaction_step(
     parts.push(("compaction_step", meter.stop()));
 
     let meter = Meter::start(clocks);
-    let mut out = anthropic::render_anthropic(&messages, &known, &plan)?;
+    let mut out = anthropic::render_anthropic(&messages, &known, &plan, render_epoch)?;
     anthropic::place_notes(&mut out, &[], &[])?;
     parts.push(("render_anthropic", meter.stop()));
 

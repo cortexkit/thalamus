@@ -1457,7 +1457,7 @@ impl ClaudeCodeHost {
         &self,
         session_ref: &str,
         at_ms: u64,
-    ) -> Result<Option<crate::neutral::plan::HostPlan>, String> {
+    ) -> Result<Option<(crate::neutral::plan::HostPlan, u32)>, String> {
         let runner = self.runner().ok_or("the runner isn't attached")?;
         let surface = runner
             .surface_in_effect(session_ref)
@@ -1482,7 +1482,7 @@ impl ClaudeCodeHost {
             )
             .await
         {
-            Ok(step) => Ok(step.map(|step| step.plan)),
+            Ok(step) => Ok(step.map(|step| (step.plan, step.render_epoch))),
             Err(refusal) => {
                 tracing::warn!(target: "claude_code", session = %session_ref, code = %refusal.code,
                     message = %refusal.message, "a model step was refused");
@@ -4138,7 +4138,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         &self,
         session_ref: &str,
         at_ms: u64,
-    ) -> Result<Option<crate::neutral::plan::HostPlan>, String> {
+    ) -> Result<Option<(crate::neutral::plan::HostPlan, u32)>, String> {
         ClaudeCodeHost::compaction_step(self, session_ref, at_ms).await
     }
 

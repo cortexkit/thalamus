@@ -217,6 +217,15 @@ A Pi head runs the same runner with a different host:
 
 ## Compaction
 
+Across all three hosts, a view's tool-result `output` and `attachments` replacements
+are one edit of the stored result, in either order: replaced output occupies the first
+text item's place (the front if none) and removes the other text items, while an
+attachment edit keeps only the listed stored ids; an unedited field stays as stored,
+so output alone keeps every attachment in its stored position.
+Unknown attachment ids are refused, and each applied view retains its host's original
+render epoch across restarts, so these rules reach only newly applied views and never
+change the bytes of a request already sent under an older view.
+
 Magic Context is the compaction provider a plan names in its `compaction_item`. For
 each such session the runner:
 

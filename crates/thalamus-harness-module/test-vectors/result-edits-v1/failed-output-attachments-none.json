@@ -1,0 +1,25 @@
+{
+  "name": "failed-output-attachments-none",
+  "stored": {
+    "status": "error",
+    "content": "first"
+  },
+  "edits": [
+    {
+      "field": "output",
+      "value": "summary"
+    },
+    {
+      "field": "attachments",
+      "value": []
+    }
+  ],
+  "rendered": {
+    "content": [
+      {
+        "type": "text",
+        "text": "summary"
+      }
+    ]
+  }
+}

@@ -1923,7 +1923,7 @@ mod tests {
     }
 
     /// A view applied now is served under the module's newest render epoch, which must be
-    /// the one from which the plugin renders OpenCode's own failed result in its shape,
+    /// the one from which the plugin applies result field edits together,
     /// and a view no epoch was recorded for under the one the plugin renders as before.
     /// Both sides ship as source, so this is where they meet.
     #[test]
@@ -1935,7 +1935,7 @@ mod tests {
             u64::from(UNRECORDED_RENDER_EPOCH)
         );
         assert_eq!(
-            declared_ms(render, "RENDER_EPOCH_ERROR_RESULTS"),
+            declared_ms(render, "RENDER_EPOCH_RESULT_EDITS"),
             u64::from(RENDER_EPOCH)
         );
     }

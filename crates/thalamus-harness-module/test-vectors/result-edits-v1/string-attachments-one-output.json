@@ -1,0 +1,22 @@
+{
+  "name": "string-attachments-one-output",
+  "stored": {
+    "status": "completed",
+    "content": "first"
+  },
+  "edits": [
+    {
+      "field": "attachments",
+      "value": [
+        "0"
+      ]
+    },
+    {
+      "field": "output",
+      "value": "summary"
+    }
+  ],
+  "rendered": {
+    "refused": "unknown_attachment"
+  }
+}

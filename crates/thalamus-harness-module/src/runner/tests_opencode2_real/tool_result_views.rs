@@ -207,7 +207,11 @@ async fn check_view(label: &str, replacement: Replacement, below_marker: bool) {
             {"type": "text", "text": replacement_value},
             image("image/gif", GIF)
         ]),
-        Replacement::OutputAndNoImages | Replacement::Output => json!(replacement_value),
+        Replacement::OutputAndNoImages => json!(replacement_value),
+        Replacement::Output => json!([
+            {"type": "text", "text": replacement_value},
+            image("image/png", PNG)
+        ]),
     };
     assert_eq!(
         result_in(&latest_request(&rig, "VIEW_BEFORE_MARKER"), call_id),
@@ -283,8 +287,7 @@ async fn real_opencode2_tool_result_view_removes_attachments_only() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_tool_result_view_replaces_output_only() {
-    // Today's behaviour on OpenCode 2: replacing output alone makes a text-only
-    // result, so the request no longer carries the original image.
+    // A newly applied view replaces only text: the stored image must stay.
     check_view("real-oc2-view-output", Replacement::Output, false).await;
 }
 
