@@ -742,12 +742,22 @@ impl Endpoint {
                     phases.mark("compaction");
                     // A run's first request that keeps the surface tells of a change waiting
                     // under `notes_until_rebuild` (`runner::plan_notes`). Then what this
-                    // request renders first is kept for the next run's comparison.
+                    // request renders first is kept for the next run's comparison. A note
+                    // the request owes before its run's starting message is recorded (the
+                    // intake that stored the prompt is still settling its run) is answered
+                    // `session_busy`, which the plugin asks again, so the run's first
+                    // request carries the note like every later one.
                     if first && surface["install"] != true {
                         self.runner
                             .deliver_plan_note(reference, route.as_deref(), form)
                             .await
-                            .map_err(|_| "shim_unavailable")?;
+                            .map_err(|refusal| {
+                                if refusal.code == crate::runner::plan_notes::NOTE_PLACE_UNKNOWN {
+                                    crate::bridge::shim_v4::SESSION_BUSY
+                                } else {
+                                    "shim_unavailable"
+                                }
+                            })?;
                     }
                     let rendered = self.first_of(reference, plan.as_ref())?;
                     self.runner
