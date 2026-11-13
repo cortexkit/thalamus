@@ -242,8 +242,9 @@ async fn check_view(label: &str, replacement: Replacement, below_marker: bool) {
             );
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
-        // OpenCode now loads only the marker and newer rows. The plugin must restore
-        // the kept tool result and apply both edits through its stored-row path too.
+        // OpenCode now loads only the marker and newer rows, so the request no longer
+        // holds the tool result. The plugin puts it back from the copy the module keeps
+        // of each row below the marker, and must apply both edits to that copy too.
         let status = rig
             .turn(
                 &binding,
