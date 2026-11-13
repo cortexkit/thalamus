@@ -112,12 +112,13 @@ pub const UNRECORDED_PLAN_VERSION: u32 = 2;
 /// The newest host render epoch, used for a view applied now.
 pub const RENDER_EPOCH: u32 = 3;
 
-/// Output and attachment edits apply together to the stored result on all three hosts
-/// from this epoch on.
+/// The epoch from which a view's output and attachment edits of one tool result apply
+/// together to the stored result, on all three hosts.
 ///
-/// Epoch 2 numbers OpenCode 2's own failed tool result (`{type: "error", value}`), appends
-/// messages delivered with that result, and keeps its shape when a view replaces its
-/// output (`opencode2-plugin/thalamus/render.ts`).
+/// The epoch before it, 2, is OpenCode 2's alone: its own failed tool result
+/// (`{type: "error", value}`) keeps that shape when a view replaces its output, takes
+/// its part number in front of its text, and is followed by the sends that rode it
+/// (`opencode2-plugin/thalamus/render.ts`).
 pub const RENDER_EPOCH_RESULT_EDITS: u32 = 3;
 
 /// The host lowering rules of a view applied by a build that didn't record them, and of
