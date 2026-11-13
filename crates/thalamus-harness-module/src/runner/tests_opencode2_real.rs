@@ -14383,6 +14383,9 @@ mod compaction_moved;
 #[path = "tests_opencode2_host_rows.rs"]
 mod host_rows;
 
+#[path = "tests_opencode2_retry_observations.rs"]
+mod retry_observations;
+
 /// An OpenCode 2 route whose effects each find themselves already committed on a repeat
 /// of the identical request is answered the same when the module stopped after the
 /// route's effects and before keeping its answer: the plugin's retry under the same

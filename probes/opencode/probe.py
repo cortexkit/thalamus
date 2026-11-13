@@ -81,7 +81,8 @@ class Mock(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         # Headers too, by lowercase name: a session's prompt-cache identity travels in them.
         headers = {name.lower(): value for name, value in self.headers.items()}
-        self.requests.append({"path": self.path, "body": body, "headers": headers})
+        capture = {"path": self.path, "body": body, "headers": headers}
+        self.requests.append(capture)
         answer = {"id": "chatcmpl-probe", "object": "chat.completion", "created": 1,
                   "model": "probe", "choices": [{"index": 0, "message": {"role": "assistant", "content": "PROBE_DONE"},
                                                    "finish_reason": "stop"}],
@@ -207,6 +208,12 @@ class Mock(BaseHTTPRequestHandler):
                              "role": "assistant", "content": "A partial answer."}, "finish_reason": None}]}
                 self.wfile.write(("data: " + json.dumps(piece) + "\n\n").encode())
                 self.wfile.flush()
+                capture["stream_cut"] = {"at_ms": time.time_ns() // 1_000_000,
+                                         "kind": "truncated" if "TRUNCATED_STREAM" in asked else "eof"}
+                if "TRUNCATED_STREAM" in asked:
+                    # Keep-alive must not turn a short HTTP body into a read timeout.
+                    self.close_connection = True
+                    self.connection.shutdown(socket.SHUT_RDWR)
                 return
             if "LIVE_EVENTS" in text:
                 reasoning = {"id": "chatcmpl-probe", "object": "chat.completion.chunk", "created": 1,

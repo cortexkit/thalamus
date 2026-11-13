@@ -379,6 +379,11 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::host_rows::real_opencode2_continuation_host_rows_and_model_request_bytes",
     "thalamus-harness-module runner::tests_opencode2_real::host_rows::real_opencode2_output_limit_stores_a_coded_host_row_before_the_guard",
     "thalamus-harness-module runner::tests_claude_code_real::compaction::host_rows::real_claude_code_interrupt_compaction_facts_and_model_request_bytes",
+    "thalamus-harness-module runner::tests_opencode2_real::retry_observations::real_opencode2_observes_retry_after_run_error_managed",
+    "thalamus-harness-module runner::tests_opencode2_real::retry_observations::real_opencode2_observes_retry_after_run_error_unmanaged",
+    "thalamus-harness-module runner::tests_opencode2_real::retry_observations::real_opencode2_observes_truncated_stream_managed_at_a_pending_bound",
+    "thalamus-harness-module runner::tests_opencode2_real::retry_observations::real_opencode2_observes_truncated_stream_unmanaged_at_a_pending_bound",
+    "thalamus-harness-module runner::tests_opencode2_real::retry_observations::real_opencode2_observes_server_restart_after_output_began",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_sends_an_upload_in_the_prompt_and_reads_it_back",
     # A stored photo reads back with media: "media_refs" as the descriptors media_ref, on
     # session.read and raw session.history, and its bytes by that ref's digest.
