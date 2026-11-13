@@ -997,6 +997,13 @@ async fn run_inner(
                     // Whether the daemon keeps this module's containment, and its held hosts, across
                     // a restart: it decides what the stop does on a drain `restart` (`crate::drain`).
                     carry_containment = crate::config::carry_containment(&root)?;
+                    if carry_containment {
+                        tracing::info!(target: "lifecycle", carry_containment,
+                            "a restart keeps this module's hosts");
+                    } else {
+                        tracing::info!(target: "lifecycle", carry_containment,
+                            "a restart stops this module's hosts");
+                    }
                     // The Claude Code host (when configured) is registered with the runner here;
                     // its gateway address and MCP server are wired in where those start, below.
                     let OpenedRunner {
@@ -2344,6 +2351,151 @@ async fn control(frame: &Frame, health: &Health) -> Result<Frame, Error> {
 mod runner_wire_tests {
     use super::*;
     use serde_json::json;
+
+    async fn carry_containment_start(enabled: bool, expected_message: &str) {
+        use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+        use subc_transport::connection_file::{ConnectionInfo, Endpoint};
+        use tokio::net::TcpListener;
+
+        // The shared capture observes this thread; keep startup on the test's current-thread runtime.
+        let (lines, _capture) = crate::logging::tests::Lines::of(&[
+            "a restart keeps this module's hosts",
+            "a restart stops this module's hosts",
+        ]);
+        assert!(std::env::var_os("THALAMUS_HARNESS_CONFIG").is_none());
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("config.json"),
+            serde_json::to_vec(&json!({"carry_containment": enabled})).unwrap(),
+        )
+        .unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let connection_path = root.path().join("connection.json");
+        let key = vec![7; 32];
+        let daemon_id = [9; 16];
+        let version = "carry-containment-test";
+        connection_file::write_atomic(
+            &connection_path,
+            &ConnectionInfo {
+                schema: 1,
+                wire_version: Some(2),
+                endpoints: vec![Endpoint {
+                    host: "127.0.0.1".into(),
+                    port: listener.local_addr().unwrap().port(),
+                }],
+                key: key.clone(),
+                daemon_id,
+                pid: std::process::id(),
+                daemon_ver: version.into(),
+            },
+        )
+        .unwrap();
+        let task = tokio::spawn(run_inner(connection_path, |_| {}));
+        let (mut control, _) = listener.accept().await.unwrap();
+        subc_transport::authenticate_server(
+            &mut control,
+            &key,
+            &daemon_id,
+            version,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let hello = read_frame(&mut control).await.unwrap().unwrap();
+        assert_eq!(hello.header.ty, FrameType::Hello);
+        let ack = ModuleHelloAckBody {
+            negotiated_ver: 2,
+            subc_ops: vec![],
+            subc_capabilities: vec![],
+            machine_id: None,
+            storage: Some(
+                serde_json::to_value(StorageDescriptor {
+                    module_id: crate::MODULE_ID.into(),
+                    storage_namespace: crate::MODULE_ID.into(),
+                    isolation: Isolation::Module,
+                    backend: StorageBackend::Sqlite {
+                        path: root.path().join("store.db").display().to_string(),
+                    },
+                })
+                .unwrap(),
+            ),
+        };
+        write_frame(
+            &mut control,
+            &Frame::build(
+                FrameType::HelloAck,
+                flags(),
+                0,
+                0,
+                hello.header.corr,
+                serde_json::to_vec(&ack).unwrap(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        loop {
+            let request = Frame::build(
+                FrameType::Request,
+                flags(),
+                0,
+                0,
+                1,
+                serde_json::to_vec(&json!({"op": "health.check"})).unwrap(),
+            )
+            .unwrap();
+            write_frame(&mut control, &request).await.unwrap();
+            let response = loop {
+                tokio::select! {
+                    frame = read_frame(&mut control) => break frame.unwrap().unwrap(),
+                    accepted = listener.accept() => {
+                        // Refuse optional services' connections; only module control is served here.
+                        drop(accepted.unwrap().0);
+                    }
+                }
+            };
+            let response: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+            if response["metrics"].get("placement_live_runs").is_some() {
+                assert_eq!(response["metrics"]["carry_containment"], json!(enabled));
+                break;
+            }
+        }
+        drop(control);
+        drop(listener);
+        task.await.unwrap().unwrap();
+        let logged = lines.taken();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert_eq!(logged[0].target, "lifecycle");
+        assert_eq!(logged[0].message, expected_message);
+        assert_eq!(
+            logged[0].fields,
+            crate::logging::tests::fields(&[("carry_containment", &enabled.to_string())])
+        );
+        println!(
+            "{} carry_containment={}",
+            logged[0].message, logged[0].fields["carry_containment"]
+        );
+    }
+
+    #[tokio::test]
+    async fn carry_containment_true_is_logged_once_at_start() {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            carry_containment_start(true, "a restart keeps this module's hosts"),
+        )
+        .await
+        .expect("module startup did not finish");
+    }
+
+    #[tokio::test]
+    async fn carry_containment_false_is_logged_once_at_start() {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            carry_containment_start(false, "a restart stops this module's hosts"),
+        )
+        .await
+        .expect("module startup did not finish");
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bind_and_ping_answer_while_compatibility_digest_work_is_blocked() {

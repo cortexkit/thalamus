@@ -332,6 +332,14 @@ A stopped agent stream degrades the module with the detail `agent stream stopped
 <session_ref>: <code>`, proven by
 `health::tests::a_stopped_agent_stream_degrades_naming_its_session_and_code`.
 
+When the runner is ready, the metrics also report `carry_containment` as a boolean
+beside `placement_live_runs`, for example `{"carry_containment":true}`. It is the
+module's setting read at start, not a readiness component: `false` is valid and never
+degrades health. It does not confirm the daemon's matching setting. Enable both as
+described in [the placement steps](deploy-and-rollback.md#31-host-code-and-configuration).
+Proven by `health::tests::carry_containment_true_is_reported_without_degrading_health`
+and `health::tests::carry_containment_false_is_reported_without_degrading_health`.
+
 `opencode_sign_in` degrades when a configured sign-in failed at the shared OpenCode 2
 server's last start. Its reason lists every failure, naming the sign-in's optional
 `plugin` config field (or `(unspecified)`), provider and method, for example

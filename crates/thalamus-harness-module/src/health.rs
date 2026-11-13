@@ -384,6 +384,7 @@ impl Health {
         {
             metrics["recovery"] = runner.recovery_status();
             metrics["placement_live_runs"] = serde_json::json!(runner.placement_live_runs());
+            metrics["carry_containment"] = json!(runner.carry_containment());
             if let Some(payer) = runner.payer() {
                 metrics["payer"] = payer.health_detail();
             }
@@ -442,6 +443,35 @@ fn log_error_change(component: &'static str, old: &Option<String>, new: &Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn carry_containment_is_informational(enabled: bool) {
+        let fixture = crate::runner::stand_in::fixture();
+        let health = Health::default();
+        health.storage(None);
+        health.connected(true);
+        health.runner(&fixture.runner);
+        fixture.runner.set_carry_containment(enabled);
+        let (status, detail, metrics) = health.report();
+        assert_eq!(metrics["carry_containment"], json!(enabled));
+        assert!(metrics["components"].get("carry_containment").is_none());
+        assert_eq!(status, HealthStatus::Ok);
+        assert_eq!(detail, None);
+        println!(
+            "health metrics: {}",
+            json!({"carry_containment": metrics["carry_containment"]})
+        );
+    }
+
+    #[tokio::test]
+    async fn carry_containment_true_is_reported_without_degrading_health() {
+        carry_containment_is_informational(true);
+    }
+
+    #[tokio::test]
+    async fn carry_containment_false_is_reported_without_degrading_health() {
+        carry_containment_is_informational(false);
+    }
+
     #[test]
     fn health_separates_components_and_never_fails() {
         let health = Health::default();
