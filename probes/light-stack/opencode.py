@@ -55,14 +55,44 @@ term = Terminal([binary], env, root / 'work', root / 'raw.bin', columns=160 if f
 pids = set()
 
 
+# Every process this run starts inherits this variable, and nothing else has it.
+MARKER = ('LIGHT_STACK_RUN=' + env['LIGHT_STACK_RUN']).encode()
+
+
+def carries_marker(pid):
+    try:
+        return MARKER in Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')
+    except OSError:
+        return False
+
+
 def record_pids():
-    marker = ('LIGHT_STACK_RUN=' + env['LIGHT_STACK_RUN']).encode()
     for path in Path('/proc').glob('[0-9]*/environ'):
-        try:
-            if marker in path.read_bytes().split(b'\0'):
-                pids.add(int(path.parent.name))
-        except (OSError, PermissionError):
-            pass
+        if carries_marker(int(path.parent.name)):
+            pids.add(int(path.parent.name))
+
+
+def stop_own(pid):
+    """Ask one recorded process to stop, only if it is still this run's process.
+
+    A recorded id may belong to another job's process by now: the build server
+    is shared, and an id is reused once its process is gone. The handle is taken
+    first and names one process for good, so the marker check and the signal
+    can't land on two different processes.
+    """
+    if pid <= 1:
+        return
+    try:
+        handle = os.pidfd_open(pid)
+    except OSError:
+        return
+    try:
+        if carries_marker(pid):
+            signal.pidfd_send_signal(handle, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    finally:
+        os.close(handle)
 
 
 def get(url, timeout=2, auth=None):
@@ -173,10 +203,7 @@ finally:
     result['recorded_pids'] = sorted(pids)
     term.close()
     for pid in pids - {term.process.pid}:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+        stop_own(pid)
     server.shutdown()
     server.server_close()
     for name, value in result.get('files', {}).items():
