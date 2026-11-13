@@ -11,6 +11,7 @@ use subc_protocol::BindIdentity;
 
 mod account_wait;
 mod agent_streams;
+mod long_session_cost;
 pub(super) mod plan_view_record;
 mod tool_result_views;
 

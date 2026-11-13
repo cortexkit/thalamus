@@ -812,6 +812,11 @@ LOCAL_BENCHMARKS = {
 # Explicit capacity proofs, run on Linux with --ignored --nocapture. 175,000 synthetic
 # rows exceed SQLite's single-value limit (prints time, peak RSS and database/WAL size).
 LOCAL_CAPACITY = {
+    # Real OpenCode 2.2.3 imported-history measurements, one size per isolated Linux
+    # release test process, with a loopback model and output capture.
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::opencode2_runner_cost_at_48000_messages",
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::opencode2_runner_cost_at_123000_messages",
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::opencode2_runner_cost_at_240000_messages",
     "thalamus-harness-module runner::store::entries::tests::stores_175000_entries_beyond_single_value_limit_and_pages",
     # Deleting a million rows of tables nothing reads at module start, in short batches
     # (prints the total time and the longest batch).
