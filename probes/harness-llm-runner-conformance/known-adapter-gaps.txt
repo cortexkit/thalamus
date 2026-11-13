@@ -1,0 +1,4 @@
+# Case name # reason
+step_events_one_per_recorded_step # the kit adapter does not implement native step-event observations
+step_events_match_durable_position # the kit adapter does not implement native step-event observations
+step_events_after_durability # the kit adapter does not implement native step-event observations

@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Inventory, evidence transport and fail-closed decisions for kit-shards.sh."""
+
+import collections
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+CASE = r"[A-Za-z_][A-Za-z_0-9]*"
+PACKET = "KIT_SHARD_EVIDENCE "
+OUTCOMES = ("PASS", "FAIL", "SKIP", "N/A")
+
+
+def inventory(text):
+    """Check the catalogue's declared length, not just the rows we recognized."""
+    counts = re.findall(r"^Published kit [^\n]+: (\d+) cases\.", text, re.M)
+    names = re.findall(r"^\| `(" + CASE + r")` \|", text, re.M)
+    if len(counts) != 1 or not names or len(names) != int(counts[0]):
+        raise ValueError("inventory is missing, incomplete or has an unknown format")
+    if len(names) != len(set(names)):
+        raise ValueError("inventory contains duplicate cases")
+    return names
+
+
+def split_cases(names, shards):
+    if not names or len(names) != len(set(names)):
+        raise ValueError("case list must be nonempty and unique")
+    if not 1 <= shards <= len(names):
+        raise ValueError("shards must be between 1 and the number of kit cases")
+    return [names[index::shards] for index in range(shards)]
+
+
+def known_gaps(text):
+    gaps = {}
+    for number, line in enumerate(text.splitlines(), 1):
+        name, separator, reason = line.partition("#")
+        name = name.strip()
+        if not name:
+            continue
+        if not re.fullmatch(CASE, name) or not separator or not reason.strip():
+            raise ValueError(f"known gaps line {number}: expected case # reason")
+        if name in gaps:
+            raise ValueError(f"duplicate known gap: {name}")
+        gaps[name] = reason.strip()
+    return gaps
+
+
+def parse_report(text):
+    if not isinstance(text, str):
+        raise ValueError("report is not text")
+    rows = []
+    for line in text.splitlines():
+        fields = line.split(None, 1)
+        if not fields or fields[0] not in OUTCOMES:
+            continue
+        match = re.fullmatch(r"(PASS|FAIL|SKIP|N/A)\s+(" + CASE + r")(?::.*|\s+.*)?", line)
+        if not match:
+            raise ValueError(f"malformed report line: {line}")
+        rows.append((match[2], match[1], line))
+    if not rows:
+        raise ValueError("report contains no case results")
+    return rows
+
+
+def parse_packet(text):
+    packets = [line[len(PACKET):] for line in text.splitlines() if line.startswith(PACKET)]
+    if len(packets) != 1:
+        raise ValueError(f"expected one evidence packet, got {len(packets)}")
+    packet = json.loads(packets[0])
+    if not isinstance(packet, dict):
+        raise ValueError("evidence packet is not an object")
+    return packet
+
+
+def decide(names, assignments, gaps, shards, sha):
+    """Return printable summaries and all failures; never discard duplicate rows."""
+    errors = []
+    summaries = []
+    executed = collections.Counter()
+    for name in sorted(set(gaps) - set(names)):
+        errors.append(f"known gap is not in the inventory: {name}")
+    for index, (assigned, shard) in enumerate(zip(assignments, shards), 1):
+        label = f"shard {index}"
+        summaries.append(f"{label}: commit {shard.get('commit', 'unavailable')}")
+        try:
+            if shard.get("job_exit") != 0:
+                errors.append(f"{label}: job failed (exit {shard.get('job_exit', 'missing')})")
+            if shard.get("commit") != sha:
+                errors.append(f"{label}: commit does not match {sha}")
+            rows = parse_report(shard["report"])
+            counts = collections.Counter(row[1] for row in rows)
+            summaries.append(f"{label}: cases executed {len(rows)}; " + ", ".join(
+                f"{counts[outcome]} {outcome}" for outcome in OUTCOMES))
+            for name, outcome, line in rows:
+                executed[name] += 1
+                if outcome in ("FAIL", "SKIP"):
+                    summaries.append(f"{label}: {line}")
+                if outcome == "FAIL" and name not in gaps:
+                    errors.append(f"{label}: unknown failure: {name}")
+                if outcome == "PASS" and name in gaps:
+                    errors.append(f"{label}: {name}: no longer a gap, remove it")
+            actual = collections.Counter(row[0] for row in rows)
+            if actual != collections.Counter(assigned):
+                errors.append(f"{label}: report cases do not match its assigned cases")
+            abnormal = shard["abnormal_exits"]
+            summaries.append(f"{label}: abnormal module exits {abnormal}")
+            if type(abnormal) is not int or abnormal != 0:
+                errors.append(f"{label}: abnormal module exits must be 0")
+            if shard["cases_executed"] != len(rows):
+                errors.append(f"{label}: FILTERED_KIT_CASES_EXECUTED disagrees with report")
+            # A known case failure makes filtered-kit exit 1. Other exits, or a
+            # missing final marker, can mean a build, preflight or teardown failed.
+            expected = "failed" if counts["FAIL"] else "passed"
+            if (shard["filtered_exit"] != (1 if counts["FAIL"] else 0)
+                    or shard["filtered_result"] != expected
+                    or shard["suite_exit"] not in (0, 101)):
+                errors.append(f"{label}: filtered runner did not complete normally")
+        except (KeyError, TypeError, ValueError) as error:
+            errors.append(f"{label}: missing or invalid evidence: {error}")
+    if len(shards) != len(assignments):
+        errors.append("not every shard produced a result")
+    for name in sorted(set(names) - set(executed)):
+        errors.append(f"case missing from every shard: {name}")
+    for name, count in sorted(executed.items()):
+        if name not in names:
+            errors.append(f"case not in inventory: {name}")
+        if count != 1:
+            errors.append(f"case run {count} times: {name}")
+    return summaries, errors
+
+
+def git(*args, cwd=None):
+    return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+
+def preflight(sha, shards, root, subconscious, gaps_path):
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+        raise ValueError("commit must be a full 40-character SHA")
+    if git("rev-parse", "--verify", sha + "^{commit}").lower() != sha.lower():
+        raise ValueError("SHA must name a commit, not a tag object")
+    if not re.fullmatch(r"[1-9][0-9]*", shards) or int(shards) > sys.maxsize:
+        raise ValueError("shards must be a positive integer")
+    known_gaps(Path(gaps_path).read_text())
+    repo = Path(git("rev-parse", "--show-toplevel")).resolve()
+    common = Path(git("rev-parse", "--git-common-dir")).resolve()
+    for path in (root, subconscious, str(repo)):
+        if "\n" in path or "\r" in path:
+            raise ValueError("paths must not contain newlines")
+    source = Path(subconscious).resolve()
+    if not source.is_dir() or Path(git("rev-parse", "--show-toplevel", cwd=source)).resolve() != source:
+        raise ValueError("KIT_SUBCONSCIOUS_CHECKOUT must name a git checkout")
+    for index in range(1, int(shards) + 1):
+        path = Path(root).resolve() / f"thalamus-kitshard-{index}"
+        if not os.path.lexists(path):
+            continue
+        if path.is_symlink() or not path.is_dir() or path == repo:
+            raise ValueError(f"not a reusable shard worktree: {path}")
+        if Path(git("rev-parse", "--show-toplevel", cwd=path)).resolve() != path:
+            raise ValueError(f"not a git worktree root: {path}")
+        actual_common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=path))
+        if actual_common.resolve() != common:
+            raise ValueError(f"worktree belongs to a different repository: {path}")
+        if git("status", "--porcelain", "--untracked-files=no", cwd=path):
+            raise ValueError(f"worktree has tracked changes: {path}")
+
+
+def collect(evidence, log, filtered_exit):
+    root = Path(evidence)
+    text = Path(log).read_text(errors="replace")
+
+    def marker(name):
+        values = re.findall(r"^" + name + r" (.+)$", text, re.M)
+        if len(values) != 1:
+            raise ValueError(f"missing or duplicate {name}")
+        return values[0]
+
+    packet = {
+        "commit": git("rev-parse", "HEAD"),
+        "report": (root / "kit-report.txt").read_text(),
+        "abnormal_exits": sum("exited abnormally" in line for line in
+                              (root / "cut-trace.log").read_text().splitlines()),
+        "cases_executed": int(marker("FILTERED_KIT_CASES_EXECUTED")),
+        "filtered_result": marker("FILTERED_KIT_RESULT"),
+        "suite_exit": int(marker("FILTERED_KIT_SUITE_EXIT")),
+        "filtered_exit": int(filtered_exit),
+    }
+    print(PACKET + json.dumps(packet))
+
+
+def main():
+    action, *args = sys.argv[1:]
+    if action == "preflight":
+        preflight(*args)
+    elif action == "split":
+        log, shards, destination = args
+        names = inventory(Path(log).read_text(errors="replace"))
+        assignments = split_cases(names, int(shards))
+        root = Path(destination)
+        (root / "plan.json").write_text(json.dumps({"cases": names, "shards": assignments}))
+        for index, cases in enumerate(assignments, 1):
+            (root / f"cases-{index}.txt").write_text(",".join(cases) + "\n")
+        print(f"Inventory: {len(names)} unique cases, {shards} round-robin shards")
+    elif action == "collect":
+        collect(*args)
+    elif action == "summarize":
+        directory, sha, gaps_path = args
+        root = Path(directory)
+        plan = json.loads((root / "plan.json").read_text())
+        shards = []
+        for index in range(1, len(plan["shards"]) + 1):
+            try:
+                shard = parse_packet((root / f"shard-{index}.log").read_text(errors="replace"))
+            except (OSError, ValueError) as error:
+                print(f"shard {index}: {error}")
+                shard = {}
+            shard["job_exit"] = int((root / f"shard-{index}.exit").read_text())
+            shards.append(shard)
+        summaries, errors = decide(plan["cases"], plan["shards"],
+                                   known_gaps(Path(gaps_path).read_text()), shards, sha)
+        print("\n".join(summaries))
+        if errors:
+            print("\n".join("ERROR: " + error for error in errors))
+            return 1
+    else:
+        raise ValueError(f"unknown command: {action}")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f"kit-shards: {error}")

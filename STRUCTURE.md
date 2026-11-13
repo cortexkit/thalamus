@@ -108,6 +108,14 @@ Its last line, `LINUX_GATE_OK <sha>`, is printed only when every step passed.
 `probes/pin_reachability.py` fetches from GitHub, so the gate leaves it out; run it
 where the network is reachable.
 
+### The conformance kit
+
+Install a Thalamus card only after `probes/harness-llm-runner-conformance/kit-shards.sh <sha>`
+printed `KIT_SHARDS_OK <sha>` for the card's commit. It runs every published llm-runner
+kit case against a real OpenCode 2 under a real daemon. Run it on the development
+machine; it submits the build-server jobs itself. Three parallel shards take about
+an hour.
+
 ### CI
 
 `.github/workflows/ci.yml` runs on pushes to `master` and `train/**`, on pull requests,
