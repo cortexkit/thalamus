@@ -20,16 +20,20 @@
 //!   to new runs and dispatch, every active run is sealed, and only then are the hosts
 //!   stopped.
 //!
-//! Either row must finish by [`stop_deadline`]: the notice's deadline when one came, and
-//! otherwise [`STOP_BOUND`] from the end of the connection.
+//! Either row must finish by [`stop_deadline`]: [`STOP_BOUND`] after the control
+//! connection ended, whether or not a notice came. The notice's `deadline_ms` is not that
+//! time. It says how long the daemon waits for this module's routes to go quiet before it
+//! ends the connection, and the time the daemon gives the module to exit starts only then.
 
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use subc_client_rs::RouteCloseReason;
 use tokio::time::Instant;
 
-/// How long a stop may take to seal its runs and stop its hosts when the daemon sent no
-/// drain notice, so gave no deadline: the control link closed while the module lives.
+/// How long a stop may take to seal its runs and stop its hosts, from the end of the
+/// control connection. The daemon waits at least this long for the module to exit: its
+/// drain budget (30 s unless configured) after the GOODBYE of a single module's stop or
+/// restart, and 25 s after it closed the connections at its own shutdown.
 pub(crate) const STOP_BOUND: Duration = Duration::from_secs(25);
 
 /// The `op` of the daemon's drain notice, as `subc_protocol::session::ModuleControlCommand`
@@ -40,8 +44,10 @@ const DRAINING_OP: &str = "module.draining";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Notice {
     pub reason: RouteCloseReason,
-    /// The wall-clock time by which the module must be done. It is a "no later than":
-    /// the daemon stops the module at its own deadline whatever this module does.
+    /// The wall-clock time until which the daemon waits for this module's routes to go
+    /// quiet. After it, or as soon as they are quiet, the daemon ends the control
+    /// connection. It is not the time by which the module must have exited
+    /// ([`stop_deadline`]).
     pub deadline: SystemTime,
 }
 
@@ -126,24 +132,14 @@ pub(crate) fn row_checked(
     }
 }
 
-/// When a stop must be done, on the monotonic clock: the drain notice's deadline when one
-/// came, and otherwise [`STOP_BOUND`] after `now`. A notice whose deadline has already
-/// passed leaves no time at all, since the daemon stops the module at that deadline
-/// anyway. `wall_now` is the wall-clock reading taken with `now`.
-pub(crate) fn stop_deadline(
-    notice: Option<&Notice>,
-    now: Instant,
-    wall_now: SystemTime,
-) -> Instant {
-    match notice {
-        Some(notice) => {
-            now + notice
-                .deadline
-                .duration_since(wall_now)
-                .unwrap_or(Duration::ZERO)
-        }
-        None => now + STOP_BOUND,
-    }
+/// When a stop must be done: [`STOP_BOUND`] after `now`, the end of the control
+/// connection.
+///
+/// The drain notice's deadline plays no part. The daemon ends the connection at that
+/// deadline, or a little before it, so a stop bounded by it would have no time left: its
+/// runs would stay unsealed and its hosts would be left to their holders.
+pub(crate) fn stop_deadline(now: Instant) -> Instant {
+    now + STOP_BOUND
 }
 
 /// The drain notice this connection received, if any.
@@ -165,12 +161,17 @@ impl Default for Drain {
 }
 
 impl Drain {
-    /// The daemon has started draining this module, for `reason`, to be done by
-    /// `deadline`: this module's counterpart of `ModuleHandler::on_draining`. It only
-    /// records the notice; the stop itself runs once the control connection ends. A later
-    /// notice replaces an earlier one, since it is the daemon's latest word on this stop.
+    /// The daemon has started draining this module, for `reason`, and waits until
+    /// `deadline` at most for its routes to go quiet: this module's counterpart of
+    /// `ModuleHandler::on_draining`. It only records the notice; the stop itself runs once
+    /// the control connection ends. A later notice replaces an earlier one, since it is the
+    /// daemon's latest word on this stop.
     pub(crate) async fn on_draining(&self, reason: RouteCloseReason, deadline: SystemTime) {
-        tracing::info!(target: "lifecycle", ?reason, "the daemon is draining this module");
+        let routes_wait_ms = deadline
+            .duration_since(SystemTime::now())
+            .unwrap_or(Duration::ZERO)
+            .as_millis();
+        tracing::info!(target: "lifecycle", ?reason, routes_wait_ms, "the daemon is draining this module");
         *self.notice.lock().unwrap_or_else(|p| p.into_inner()) = Some(Notice { reason, deadline });
         self.noticed.send_replace(true);
     }

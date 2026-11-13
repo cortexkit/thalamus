@@ -125,12 +125,6 @@ fn an_unknown_reason_is_terminal_and_keeps_its_deadline() {
         UNIX_EPOCH + Duration::from_millis(1_800_000_007_000)
     );
     assert_eq!(row(Some(&notice.reason), true), Row::StopHosts);
-    let now = Instant::now();
-    let wall_now = UNIX_EPOCH + Duration::from_millis(1_800_000_000_000);
-    assert_eq!(
-        stop_deadline(Some(&notice), now, wall_now),
-        now + Duration::from_secs(7)
-    );
 }
 
 /// Route lifecycle pushes also carry a `reason`, and are not drain notices. Neither is a
@@ -150,33 +144,13 @@ fn other_pushes_are_not_drain_notices() {
     }
 }
 
-/// A stop ends by the notice's deadline when one came, at once when that deadline has
-/// passed, and [`STOP_BOUND`] after the connection ended when there was no notice.
+/// A stop has [`STOP_BOUND`] from the end of the control connection. No drain notice is
+/// asked: the daemon ends the connection at the notice's deadline (2.5 s after the notice
+/// at its own shutdown), so a stop bounded by that deadline would have no time.
 #[test]
-fn the_stop_deadline_is_the_notices_or_the_stop_bound() {
+fn a_stop_has_the_stop_bound_from_the_end_of_the_connection() {
     let now = Instant::now();
-    let wall_now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-    let notice = |deadline: SystemTime| Notice {
-        reason: RouteCloseReason::Disable,
-        deadline,
-    };
-    assert_eq!(
-        stop_deadline(
-            Some(&notice(wall_now + Duration::from_secs(40))),
-            now,
-            wall_now
-        ),
-        now + Duration::from_secs(40)
-    );
-    assert_eq!(
-        stop_deadline(
-            Some(&notice(wall_now - Duration::from_secs(1))),
-            now,
-            wall_now
-        ),
-        now
-    );
-    assert_eq!(stop_deadline(None, now, wall_now), now + STOP_BOUND);
+    assert_eq!(stop_deadline(now), now + STOP_BOUND);
 }
 
 #[tokio::test]

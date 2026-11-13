@@ -1194,14 +1194,10 @@ async fn run_inner(
     };
     drop(recovery_jobs);
     // The drain notice, when the daemon sent one, and the carried-containment setting
-    // decide whether this stop keeps the held hosts; either way it ends by the notice's
-    // deadline, or `STOP_BOUND` from here when no notice came.
+    // decide whether this stop keeps the held hosts; either way it ends `STOP_BOUND` from
+    // here, the end of the control connection.
     let notice = drain.notice();
-    let stop_deadline = crate::drain::stop_deadline(
-        notice.as_ref(),
-        tokio::time::Instant::now(),
-        std::time::SystemTime::now(),
-    );
+    let stop_deadline = crate::drain::stop_deadline(tokio::time::Instant::now());
     // A restart keeps the held hosts only while the instance the daemon starts next can
     // adopt them: the build now at this module's placed path says so, by its own
     // measurement when it is this build, and by its `stage-compatibility` answer when a

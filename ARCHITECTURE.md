@@ -348,8 +348,9 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   to new runs and dispatch, every active run ends `interrupted`/`runner_shutdown` (the
   seal takes at most 5 s), and only then is each host stopped, for a held host through
   a stop its holder accepts only from the newest module instance; a run the seal didn't reach ends `runner_shutdown` at the
-  next start, from the holder's record of that stop. Either way the stop ends by the
-  notice's deadline, or 25 s after the connection closed when no notice came; then the
+  next start, from the holder's record of that stop. Either way the stop ends
+  within 25 s of the end of the control connection, whatever deadline the notice named
+  (that deadline is how long the daemon waits for the module's routes to go quiet); then the
   ledger is swept again (as at a start for a stop that keeps the hosts, every in-flight
   delivery otherwise) and high-water closed. A daemon shutdown or any other terminal end
   kills the whole containment, holders and hosts included, even when the module itself
