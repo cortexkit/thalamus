@@ -3,7 +3,7 @@ use super::{store, Binding, Refusal, Runner, SessionRecord};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use cortexkit_role_llm_runner::{ops, output_refs as wire};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, Weak};
 use std::time::Duration;
 
@@ -268,6 +268,9 @@ fn retries<T>(runner: &Weak<Runner>, f: impl FnOnce(&mut Retries) -> T) -> T {
     f(&mut all[at])
 }
 
+/// How many replies' resolved references one store write records.
+pub(super) const WRITE_BATCH: usize = 500;
+
 /// Write the sets each reply in `resolved` resolved to (none for a reply the host no
 /// longer has) and clear what it owed, and keep the writing request found for each reply
 /// in `kept`. A reply whose work a rewind removed since it was read owes nothing and gets
@@ -416,10 +419,13 @@ impl Runner {
         });
     }
 
-    /// Resolve the reference work `session_ref` owes and write what resolved in one
-    /// transaction, answering whether none is left owed. Each reply is resolved on its
-    /// own, so one that fails holds up no other; it stays owed, along with the request
-    /// that wrote it once that is found.
+    /// Resolve the reference work `session_ref` owes and write what resolved, answering
+    /// whether none is left owed. Each reply is resolved on its own, so one that fails
+    /// holds up no other; it stays owed, along with the request that wrote it once that
+    /// is found. What resolved is written [`WRITE_BATCH`] replies at a time: the store
+    /// has one writer for every session, and a session moved in whole owes this work for
+    /// all its replies at once (61,500 of them at 123,000 messages), which one write
+    /// would keep every other session's writes waiting behind.
     async fn opencode2_output_refs(
         &self,
         session_ref: &str,
@@ -441,6 +447,17 @@ impl Runner {
         let owed = self
             .store
             .snapshot(session_ref, |tx| tx.owed_output_refs())?;
+        // The handed rows by message id, the first row winning as a search from the
+        // front would. Looked up once per owed reply: a session moved in whole hands a
+        // pass every row it has and owes work for most of its replies, and a search of
+        // the rows for each of them took minutes of one thread at 123,000 messages,
+        // with the session's sends waiting behind the pass.
+        let mut given_rows: HashMap<&str, &Value> = HashMap::with_capacity(rows.len());
+        for row in rows {
+            if let Some(id) = row["id"].as_str() {
+                given_rows.entry(id).or_insert(row);
+            }
+        }
         let mut catalogs: BTreeMap<String, Catalog> = BTreeMap::new();
         let mut resolved = Vec::new();
         let mut kept = Vec::new();
@@ -452,7 +469,7 @@ impl Runner {
                     .snapshot(session_ref, |tx| tx.output_ref_catalog(&work.plan_id))?;
                 catalogs.insert(work.plan_id.clone(), catalog);
             }
-            let given = rows.iter().find(|row| row["id"].as_str() == Some(&mid));
+            let given = given_rows.get(mid.as_str()).copied();
             let found = work.writing.is_some();
             match self
                 .opencode2_reply_refs(
@@ -475,6 +492,15 @@ impl Runner {
                         kept.push((mid, work));
                     }
                 }
+            }
+            if resolved.len() + kept.len() >= WRITE_BATCH {
+                self.store
+                    .write(session_ref, |tx| store_resolved(tx, &resolved, &kept))?;
+                resolved.clear();
+                kept.clear();
+                // Between writes other sessions' writes and this thread's other tasks
+                // get their turn.
+                tokio::task::yield_now().await;
             }
         }
         if !resolved.is_empty() || !kept.is_empty() {
