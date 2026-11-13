@@ -145,9 +145,9 @@ impl NoticeSender for RunnerNotices {
             if notice.wakes && grant.idle_start {
                 delivery.push("idle_start");
             }
-            // The provider is the one recorded for the handed-back call. No daemon
-            // attestation of a launch scope is supplied: the send may join an existing
-            // session, but lacks the authority needed to create one.
+            // The provider is the one recorded for the handed-back call. The send carries
+            // no scope stamp from the daemon, which only a caller's own route has, so it
+            // can join an existing session but can never start a new one.
             let binding = Binding {
                 identity: record.session_bind().identity,
                 principal: Some(subc_protocol::Principal::Reserved {
