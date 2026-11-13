@@ -1252,6 +1252,9 @@ struct SizedHost;
 
 #[async_trait::async_trait]
 impl crate::runner::host::Host for SizedHost {
+    fn starts_sessions(&self) -> bool {
+        true
+    }
     async fn model_limits(
         &self,
         _key: &str,

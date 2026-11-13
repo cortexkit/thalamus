@@ -60,6 +60,9 @@ struct JournalHost {
 
 #[async_trait::async_trait]
 impl host::Host for JournalHost {
+    fn starts_sessions(&self) -> bool {
+        false
+    }
     async fn catch_up(&self, _key: &str, _session: &SessionId) -> Result<(), crate::Error> {
         let (Some(runner), Some(reference)) = (
             self.runner.get().and_then(Weak::upgrade),
@@ -485,6 +488,9 @@ struct IntakeHost {
 
 #[async_trait::async_trait]
 impl host::Host for IntakeHost {
+    fn starts_sessions(&self) -> bool {
+        true
+    }
     async fn catch_up(&self, _key: &str, session: &SessionId) -> Result<(), crate::Error> {
         let Some(runner) = self.runner.get().and_then(Weak::upgrade) else {
             return Ok(());

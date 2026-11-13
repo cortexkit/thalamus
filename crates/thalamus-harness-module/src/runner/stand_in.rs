@@ -392,6 +392,9 @@ impl host::Host for StandInHost {
             .fetch_add(page.len(), Ordering::SeqCst);
         Ok((page, (end < ids.len()).then(|| end.to_string())))
     }
+    fn starts_sessions(&self) -> bool {
+        true
+    }
     fn reinstalls_in_place(&self) -> bool {
         self.in_place.load(Ordering::SeqCst)
     }

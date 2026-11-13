@@ -220,12 +220,11 @@ each such session the runner:
   gives a session already under way its provider, and again at the session's first step
   after every module start: the model and its limits, the route's rules, the newest
   entry, the applied view and the most one page of a read holds (512 entries, 1 MiB),
-  with no content. A Pi or Claude
-  Code session's Setup also names `child_harness: "opencode2"`: Pi's host can't create
-  sessions, and a Claude Code session always runs as a full Claude Code launch with
-  the plan's tools, never as the one-off, tool-free request a summarizer needs, so the
-  provider's child sessions (its summarizers) run on OpenCode 2, which the module hosts
-  beside them;
+  with no content. An OpenCode 2 or Claude Code session names no `child_harness`:
+  the provider's child sessions (its summarizers) run on the session's own harness.
+  Pi's host can't yet start a session from a send, so its Setup names another hosted
+  harness that can, preferring OpenCode 2, then any other in name order. If none can,
+  Setup names none and the runner logs a warning without refusing the session;
 - sends a **notice** after each durable change to the transcript, one at a time, with
   the entries written or changed since the last one. The first notice after a Setup
   carries only what is newer than the entry Setup named or changed since: the provider

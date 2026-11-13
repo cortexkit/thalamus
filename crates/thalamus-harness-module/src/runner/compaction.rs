@@ -109,6 +109,20 @@ fn unavailable(message: impl Into<String>) -> Refusal {
 }
 
 impl Runner {
+    /// Leave a provider's child sessions on their parent's harness when its host can
+    /// start them from a send. Otherwise name a hosted host that can, preferring
+    /// OpenCode 2, then any other in name order. Name none if no hosted host can.
+    fn child_harness(&self, harness: &str) -> Option<&str> {
+        if self.hosts.get(harness)?.starts_sessions() {
+            return None;
+        }
+        self.hosts
+            .get_key_value(crate::opencode2::HARNESS)
+            .filter(|(_, host)| host.starts_sessions())
+            .or_else(|| self.hosts.iter().find(|(_, host)| host.starts_sessions()))
+            .map(|(name, _)| name.as_str())
+    }
+
     /// The session's provider, preset, model and the model's limits, or `None` when its
     /// plan names no compaction provider.
     ///
@@ -173,7 +187,11 @@ impl Runner {
         // Only a provider whose auth plugin reports its cache touches gives the runner a
         // clock that can prove the cache expired (`cache_policy`).
         let detects_cache_expiry = self.lists_cache_provider(&session.harness, &model.provider);
+        let child_harness = self.child_harness(&session.harness).map(str::to_owned);
         Ok(Some(Facts {
+            harness: session.harness.clone(),
+            child_sessions_available: self.host_for(session)?.starts_sessions()
+                || child_harness.is_some(),
             provider: item.provider.clone(),
             preset: item.preset.clone(),
             model,
@@ -183,7 +201,7 @@ impl Runner {
             notes_tokens: None,
             fills: Default::default(),
             detects_cache_expiry,
-            child_harness: child_harness(&session.harness).map(str::to_owned),
+            child_harness,
             signed_floor,
             reported_floor,
         }))
@@ -1901,20 +1919,6 @@ fn transcript_unreadable(unreadable: crate::neutral::Unreadable) -> Refusal {
         ),
         Some(json!({"mid": unreadable.message})),
     )
-}
-
-/// The harness a session on `harness` names in Setup for the sessions its provider creates
-/// for its work, such as summarizer children (`child_harness`, W5.1), or `None` to leave
-/// them on the session's own harness. The runner names one only when the session's own
-/// host can't create sessions, and the provider never guesses it from host names. Pi's
-/// host here runs only the sessions a Pi process attaches, so it can't start one for a
-/// provider; this module also hosts OpenCode 2, whose host can, so a Pi session's children
-/// run there. A Claude Code session's run there too: a Claude Code session is started with
-/// the plan's tools and Claude Code's own launch around it, so it is no clean one-shot
-/// session without tools, which a summarizer needs. OpenCode 2 sessions create their own.
-fn child_harness(harness: &str) -> Option<&'static str> {
-    (harness == crate::pi_head::HARNESS || harness == crate::claude_code::HARNESS)
-        .then_some(crate::opencode2::HARNESS)
 }
 
 /// The fill of each step among `rows`, a session's host rows on `harness`, whose usage

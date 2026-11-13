@@ -8,9 +8,9 @@ use serde_json::{json, Value};
 use super::rig::{surface, Rig, Shape};
 
 /// The Setup the session's first step sent.
-async fn first_setup(shape: Shape) -> Value {
+async fn first_setup(shape: Shape, hosted: &[Shape]) -> Value {
     let (system, tools) = surface();
-    let mut rig = Rig::new(shape, shape.turns(0, 2, 1, 1_000)).await;
+    let mut rig = Rig::with_hosts(shape, shape.turns(0, 2, 1, 1_000), hosted).await;
     // The rig keeps no log of the provider's calls unless asked.
     rig.mc
         .unrecorded
@@ -26,28 +26,135 @@ async fn first_setup(shape: Shape) -> Value {
 /// one, and this module hosts OpenCode 2 beside it.
 #[tokio::test]
 async fn a_pi_sessions_setup_names_opencode2_for_its_providers_children() {
-    let setup = first_setup(Shape::Pi).await;
+    let setup = first_setup(Shape::Pi, &[Shape::Pi, Shape::ClaudeCode, Shape::Opencode2]).await;
     assert_eq!(setup["child_harness"], "opencode2", "{setup}");
+}
+
+/// Without OpenCode 2, a Pi session's children use another hosted host that can start
+/// them from a send.
+#[tokio::test]
+async fn a_pi_sessions_setup_names_claude_code_when_no_opencode2_is_hosted() {
+    let setup = first_setup(Shape::Pi, &[Shape::Pi, Shape::ClaudeCode]).await;
+    assert_eq!(setup["child_harness"], "claude-code", "{setup}");
+}
+
+/// A Pi-only runner names no child harness when no hosted host can start a session.
+#[tokio::test]
+async fn a_pi_only_sessions_setup_names_no_child_harness() {
+    let setup = first_setup(Shape::Pi, &[Shape::Pi]).await;
+    assert!(setup.get("child_harness").is_none(), "{setup}");
+}
+
+#[derive(Debug)]
+struct SetupWarning {
+    level: tracing::Level,
+    target: String,
+    fields: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Clone, Default)]
+struct SetupWarnings(std::sync::Arc<std::sync::Mutex<Vec<SetupWarning>>>);
+
+impl crate::test_tracing::Capture for SetupWarnings {
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Fields(std::collections::BTreeMap<String, String>);
+        impl tracing::field::Visit for Fields {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.insert(field.name().into(), value.into());
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name().into(), format!("{value:?}"));
+            }
+        }
+        let mut fields = Fields(Default::default());
+        event.record(&mut fields);
+        if fields.0.get("message").is_some_and(|message| {
+            message.contains("no hosted harness can start a session from a send")
+        }) {
+            self.0.lock().unwrap().push(SetupWarning {
+                level: *event.metadata().level(),
+                target: event.metadata().target().into(),
+                fields: fields.0,
+            });
+        }
+    }
+}
+
+/// Only a Setup with no host able to start the provider's children warns. Reads of
+/// the same session's facts must not repeat that warning.
+#[tokio::test]
+async fn setup_warns_once_when_no_host_can_start_its_providers_children() {
+    let log = SetupWarnings::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    let count = || log.0.lock().unwrap().len();
+    let mut reference = String::new();
+    for (shape, hosted) in [
+        (Shape::Pi, vec![Shape::Pi]),
+        (Shape::Pi, vec![Shape::Pi, Shape::ClaudeCode]),
+        (Shape::ClaudeCode, vec![Shape::ClaudeCode]),
+        (Shape::Opencode2, vec![Shape::Opencode2]),
+    ] {
+        let rig = Rig::with_hosts(shape, shape.turns(0, 2, 1, 1_000), &hosted).await;
+        rig.mc
+            .unrecorded
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let session = rig.runner.session(&rig.key).unwrap().unwrap();
+        let before_facts = count();
+        let facts = rig
+            .runner
+            .compaction_facts(&session)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(count(), before_facts, "facts warned for {hosted:?}");
+        let route = rig.runner.compaction_route(&session, &facts).unwrap();
+        let warnings_per_setup = usize::from(hosted == [Shape::Pi]);
+        // Call Setup directly on this current-thread runtime so the observer sees it.
+        for _ in 0..2 {
+            let before_setup = count();
+            rig.compaction()
+                .sessions
+                .setup(&rig.key, &facts, route.as_ref(), &[], rig.at_ms)
+                .await
+                .unwrap();
+            assert_eq!(count(), before_setup + warnings_per_setup, "{hosted:?}");
+            rig.runner.compaction_facts(&session).await.unwrap();
+            assert_eq!(count(), before_setup + warnings_per_setup, "facts warned");
+        }
+        assert_eq!(rig.mc.calls_to("compaction.setup").len(), 2);
+        if hosted == [Shape::Pi] {
+            reference = rig.key.clone();
+        }
+    }
+    let warnings = log.0.lock().unwrap();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    for warning in warnings.iter() {
+        assert_eq!(warning.level, tracing::Level::WARN);
+        assert_eq!(warning.target, "runner");
+        assert_eq!(warning.fields["session"], reference);
+        assert_eq!(warning.fields["harness"], "pi");
+        assert_eq!(
+            warning.fields["message"],
+            "no hosted harness can start a session from a send, so the compaction provider's child sessions (summarizers) cannot start"
+        );
+    }
 }
 
 /// An OpenCode 2 session's Setup names no harness for its provider's children: its own
 /// host creates them, and an absent `child_harness` means the session's own harness.
 #[tokio::test]
 async fn an_opencode2_sessions_setup_names_no_child_harness() {
-    let setup = first_setup(Shape::Opencode2).await;
+    let setup = first_setup(Shape::Opencode2, &[Shape::Opencode2]).await;
     assert!(setup.get("child_harness").is_none(), "{setup}");
 }
 
-/// A Claude Code session's Setup names OpenCode 2 for its provider's child sessions: a
-/// Claude Code session runs with the plan's tools inside Claude Code's own launch, no
-/// clean one-shot session without tools such as a summarizer needs. It takes anchored
-/// views: the gateway renders the signed parts a `new_signed: "strip"` view leaves out of
-/// the plan as dropped. Its rules are the model's, as on every host (the real Claude Code
-/// test checks a Claude 5 model's).
+/// A Claude Code session's children stay on its own host, even when OpenCode 2 is hosted.
+/// Setup also declares `view_anchor`, so the provider may name `built_through` and
+/// `new_signed` in its views.
 #[tokio::test]
-async fn a_claude_code_sessions_setup_names_opencode2_for_its_providers_children() {
-    let setup = first_setup(Shape::ClaudeCode).await;
-    assert_eq!(setup["child_harness"], "opencode2", "{setup}");
+async fn a_claude_code_sessions_setup_names_no_child_harness() {
+    let setup = first_setup(Shape::ClaudeCode, &[Shape::ClaudeCode, Shape::Opencode2]).await;
+    assert!(setup.get("child_harness").is_none(), "{setup}");
     assert_eq!(setup["view_anchor"], true, "{setup}");
 }
 

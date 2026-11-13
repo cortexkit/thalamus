@@ -15,6 +15,9 @@ struct ListingHost {
 
 #[async_trait::async_trait]
 impl crate::runner::host::Host for ListingHost {
+    fn starts_sessions(&self) -> bool {
+        false
+    }
     fn renders_compaction(&self) -> bool {
         true
     }

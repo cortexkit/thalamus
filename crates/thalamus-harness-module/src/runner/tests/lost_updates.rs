@@ -75,6 +75,9 @@ struct PausingHost {
 
 #[async_trait::async_trait]
 impl host::Host for PausingHost {
+    fn starts_sessions(&self) -> bool {
+        true
+    }
     async fn catch_up(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
         self.inner.catch_up(key, session).await
     }

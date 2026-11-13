@@ -586,11 +586,13 @@ Every model request is rendered from the applied view. A turn whose provider man
 view of the session (its Setup was refused or went unanswered, and no view is applied)
 ends `error` with `compaction_unavailable` before any model call.
 
-A Pi or Claude Code session's Setup names `child_harness: "opencode2"`, so the provider
-creates the sessions it runs for the session's work (its summarizers) on OpenCode 2:
-Pi's host can't create sessions, and a Claude Code session always runs as a full Claude
-Code launch with the plan's tools, never as the one-off, tool-free request a summarizer
-needs. OpenCode 2 sessions name none. Every Setup sends `view_anchor: true`, which tells
+An OpenCode 2 or Claude Code session's Setup names no `child_harness`: the provider's
+child sessions (its summarizers) run on the session's own harness. Pi's host can't yet
+start a session from a send, so its Setup names another hosted harness that can,
+preferring OpenCode 2, then any other in name order. If none can, Setup names none and
+the runner logs a warning without refusing the session.
+
+Every Setup sends `view_anchor: true`, which tells
 the provider it may send views with `built_through` and `new_signed`: the runner checks a view's checksum over its `built_through` and `new_signed` and plans
 a `new_signed: "strip"` view through the view library's `plan_view`, so the provider may
 send both members; on Claude Code the gateway leaves the signed parts such a plan drops
