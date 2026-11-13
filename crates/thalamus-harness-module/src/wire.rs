@@ -361,7 +361,7 @@ pub fn open_ledger(
     // The chain versions can move between the start's preflight and the lease it now
     // holds, so they are read again before any chain migrates. A refusal drops the store,
     // and its lease with it.
-    crate::preflight::recheck_store(&descriptor)?;
+    crate::preflight::recheck_store(&store)?;
     let path = match &descriptor.backend {
         cortexkit_store_types::StorageBackend::Sqlite { path } => PathBuf::from(path),
         _ => unreachable!(),

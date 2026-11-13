@@ -188,11 +188,41 @@ pub fn check_store(descriptor: &StorageDescriptor) -> Result<StoreVersions, Vec<
 }
 
 /// The store's chain versions read again once this instance holds the lease, before any
-/// chain migrates: they can move between the preflight and the lease. A read that still
-/// fails passes, since every chain refuses a store ahead of it when it migrates.
-pub fn recheck_store(descriptor: &StorageDescriptor) -> Result<(), Refusal> {
-    match cortexkit_store::read_schema_versions(descriptor) {
-        Ok(Some(versions)) => {
+/// chain migrates: they can move between the preflight and the lease. A read that fails
+/// passes, since every chain refuses a store ahead of it when it migrates.
+///
+/// It reads through `store`, the connection this instance has just opened, and never
+/// through [`cortexkit_store::read_schema_versions`]. That function opens and closes the
+/// store's files itself, and POSIX file locks belong to the process: closing any
+/// descriptor of a file drops every lock the process holds on it. Called here, it would
+/// drop the lock SQLite keeps on the store's shared-memory file for as long as the store
+/// is open, without SQLite knowing. The next process to open the store (a backup, a
+/// reader) would then take the shared memory for unused and reset it under this one,
+/// which dies with a bus error at its next read or write.
+pub fn recheck_store(store: &cortexkit_store::SqliteStore) -> Result<(), Refusal> {
+    let read = store.with_conn(|connection| {
+        let recorded: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'cortexkit_schema_version')",
+            [],
+            |row| row.get(0),
+        )?;
+        let mut versions = BTreeMap::new();
+        if recorded {
+            let mut statement = connection.prepare(
+                "SELECT namespace, MAX(version) FROM cortexkit_schema_version GROUP BY namespace",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+            })?;
+            for row in rows {
+                let (namespace, version) = row?;
+                versions.insert(namespace, version);
+            }
+        }
+        Ok(versions)
+    });
+    match read {
+        Ok(versions) => {
             let problems = ahead(&versions);
             if problems.is_empty() {
                 Ok(())
@@ -200,7 +230,7 @@ pub fn recheck_store(descriptor: &StorageDescriptor) -> Result<(), Refusal> {
                 Err(Refusal(problems))
             }
         }
-        Ok(None) | Err(_) => Ok(()),
+        Err(_) => Ok(()),
     }
 }
 
