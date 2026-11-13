@@ -50,10 +50,15 @@ for ((index=1; index<=shards; index++)); do
 done
 
 printf -v quoted_sha '%q' "$sha"
-inventory_command="set -euo pipefail; export CARGO_NET_OFFLINE=false; test \"\$(git rev-parse HEAD)\" = $quoted_sha; cargo run --locked --manifest-path probes/harness-llm-runner-conformance/Cargo.toml --example inventory"
+# Build first, then print with Cargo silent: Cargo's progress lines go to the error
+# stream, and one landing in the middle of a catalogue row would spoil that row.
+# The two streams are also kept apart here, for the same reason.
+inventory_manifest=probes/harness-llm-runner-conformance/Cargo.toml
+inventory_command="set -euo pipefail; export CARGO_NET_OFFLINE=false; test \"\$(git rev-parse HEAD)\" = $quoted_sha; cargo build --locked --manifest-path $inventory_manifest --example inventory >&2; cargo run --quiet --locked --manifest-path $inventory_manifest --example inventory"
 if ! ck motor run --vcpus 8 --net --timeout 5400 --sibling "$subconscious" \
-    --cwd "${worktrees[0]}" -- "$inventory_command" >"$logs/inventory.log" 2>&1; then
-    echo "kit-shards: inventory job failed; see $logs/inventory.log" >&2
+    --cwd "${worktrees[0]}" -- "$inventory_command" \
+    >"$logs/inventory.log" 2>"$logs/inventory.err"; then
+    echo "kit-shards: inventory job failed; see $logs/inventory.err" >&2
     exit 1
 fi
 python3 "$helper" split "$logs/inventory.log" "$shards" "$logs"
