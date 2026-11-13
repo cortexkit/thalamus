@@ -233,7 +233,16 @@ impl Tx<'_> {
                 now as i64
             ],
         )?;
-        if added == 0 || harness != PI {
+        if added == 0 {
+            // The queue is keyed by attempt id, so this report changed nothing. A plugin
+            // that sends a second request under the first one's attempt id loses the
+            // second one's row here.
+            tracing::warn!(target: "payer", session = %self.session_ref, attempt_id = %report.attempt_id,
+                outcome = %report.outcome,
+                "a billing report repeats an attempt id still waiting for its row; ignored");
+            return Ok(());
+        }
+        if harness != PI {
             return Ok(());
         }
         let Some(response) = &report.provider_response_id else {
@@ -620,16 +629,28 @@ impl Runner {
     /// Take a routing report of `session_ref` that is a billing report, and say whether it
     /// was one. A billing report is never handed on to routing, whatever becomes of it.
     pub(crate) fn take_billing_report(&self, session_ref: &str, report: &Value) -> bool {
+        // Every billing report taken is logged with its attempt id, also the ones that
+        // write no row: when a request ends up without a payer row, these lines say
+        // whether its report never arrived or arrived and was set aside.
         let report = match Report::read(report) {
             Read::NotBilling => return false,
-            Read::Early => return true,
+            Read::Early => {
+                tracing::info!(target: "payer", session = %session_ref,
+                    attempt_id = report[names::ATTEMPT_ID].as_str().unwrap_or_default(),
+                    "a billing report without an outcome was taken as its request's early part; the part sent when the request ends writes the row");
+                return true;
+            }
             Read::Malformed(member) => {
                 tracing::warn!(target: "payer", session = %session_ref, member,
+                    attempt_id = report[names::ATTEMPT_ID].as_str().unwrap_or_default(),
                     "a billing report lacks a member its payer row needs, or has it in the wrong type; dropped");
                 return true;
             }
             Read::Billing(report) => report,
         };
+        tracing::info!(target: "payer", session = %session_ref, attempt_id = %report.attempt_id,
+            attempt = report.attempt, kind = %report.request_kind, outcome = %report.outcome,
+            "a billing report was taken");
         let Some(payer) = self.payer() else {
             return true;
         };
