@@ -112,8 +112,9 @@ terminal (§3.3).
 ### 3.1 Host code and configuration
 
 1. Enable restart survival in both configurations. First set `carry_containment: true`
-   for the module in the daemon's `subc.jsonc`. It takes effect at the module's next
-   start. Then set top-level `carry_containment: true` in the module's configuration
+   for the module in the daemon's `subc.jsonc`. The daemon has to read the changed file
+   (a rescan is enough; it needs no restart), and the setting then applies from the
+   module's next start. Then set top-level `carry_containment: true` in the module's configuration
    file. Never enable the module's setting alone: it would leave hosts for the daemon
    to stop while their turns are still recorded as running.
 2. Place the host code the build expects beside what the running module uses, never
