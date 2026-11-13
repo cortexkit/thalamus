@@ -45,15 +45,10 @@ opt-level = 3
 # fetches the whole sibling workspace and resolves its internal path deps inside the
 # fetched tree, so it is reproducible from any location.
 #
-# The subc wire group (subc-protocol, subc-transport, subc-client-rs, and the
-# subc-control crate subc-client-rs pulls in) comes from crates.io, not from git.
-# It used to be pinned to one subconscious git revision, because subc-client-rs was
-# only available from git and its own `subc-protocol` was a path dependency inside
-# that tree: taking subc-protocol from anywhere else would have compiled two
-# incompatible copies of the wire types. Now the whole group is published, each
-# crate depends on the others by registry version, and cargo unifies them into one
-# copy per crate. `cargo tree -i subc-protocol` must show exactly one version from
-# one source; a second copy is a type split even when it compiles.
+# The subc wire group comes from crates.io and shares one protocol line across
+# the workspace. Two lines link incompatible copies of the wire types; two copies
+# of subc-os also split its cached launch nonce, whose pipe can be read only once
+# per process. probes/no_duplicate_subc.py refuses duplicate subc package versions.
 #
 # Take the versions as a set. subc-client-rs states which subc-protocol it speaks,
 # so moving one without the others either fails to resolve or splits the types.
@@ -73,26 +68,20 @@ opt-level = 3
 # tree hash at the old and new revs rather than the full tree, since the consumed
 # code can be identical while docs differ.
 #
-# subc-protocol 0.34.5 is the first release whose module manifest carries the optional
-# `display_name` the apps show on their Permissions pages, and subc-client-rs 0.34.3 is
-# the first client release built on it. The 0.35 and 0.36 protocol lines are not taken
-# here: the published role crates this workspace links (tool-provider, tool-display,
-# claustrum-client) are built on the 0.34 protocol, so a newer line would link a
-# second copy of the wire types.
-subc-protocol = "=0.34.5"
-subc-transport = "=0.15.0"
-subc-client-rs = "=0.34.3"
+subc-protocol = "=0.36.3"
+subc-transport = "=0.17.0"
+subc-client-rs = "=0.38.5"
 subc-os = "0.1.26"
 # Claude Code's asynchronous compaction: compaction-provider is the gateway's contract
 # with Magic Context, and llm-runner defines the history reads and message tags the
 # gateway serves as the session's runner (the gateway assigns the tags itself).
 cortexkit-role-compaction-provider = "=0.7.14"
-cortexkit-role-tool-provider = "=0.15.3"
+cortexkit-role-tool-provider = "=0.15.5"
 cortexkit-role-step-transform-provider = "=0.5.0"
 cortexkit-role-agent-data = "0.1"
 cortexkit-agent-identity = "=0.1.2"
 cortexkit-project-identity = "=0.1.4"
-cortexkit-role-llm-runner = "=0.8.42"
+cortexkit-role-llm-runner = "=0.8.45"
 # The daemon's own project-root canonicalization: the spelling every route bind presents.
 cortexkit-paths = "=0.1.2"
 # The host step keys Astrocyte records (`pi_step_ref`, `claude_code_step_ref`). Step
@@ -109,7 +98,7 @@ cortexkit-usage-steps = "=0.2.7"
 broca-ck = { git = "https://github.com/cortexkit/broca.git", rev = "75959eec1d6bb3c07f22c91cb09a1244f919fda2" }
 broca-provider = { git = "https://github.com/cortexkit/broca.git", rev = "75959eec1d6bb3c07f22c91cb09a1244f919fda2" }
 cortexkit-anthropic-policy = "=0.1.0"
-cortexkit-claustrum-client = "=0.8.0"
+cortexkit-claustrum-client = "=0.10.0"
 
 # The mode-3 compaction contract (Magic Context's spec 1, revision 5): its wire types and
 # the view library runners render with. Pinned to Magic Context's settled code until SUBC

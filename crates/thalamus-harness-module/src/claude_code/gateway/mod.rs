@@ -53,6 +53,7 @@ pub(crate) mod tests;
 #[cfg(feature = "test-support")]
 pub use credential::TestUpstreams;
 pub use credential::{UpstreamSource, Vault};
+mod vault_upstream;
 pub use forward::{AuthScheme, GatewayAuth, GatewayUpstream, Upstream};
 #[cfg(all(test, feature = "test-support"))]
 pub(crate) use pass_through::ANSWERED;
@@ -900,8 +901,8 @@ async fn serve(
             .send(&chosen.lease.upstream, path, headers, outbound.clone())
             .await?;
         let status = response.status().as_u16();
-        // Gateway key state (invalid_key) needs the gateway vault contract before a
-        // vault failure report is defined. Until then only routing hears its refusal.
+        // Gateway refusals go to routing's key admission, never the subscription's
+        // refresh-and-retry path.
         if matches!(status, 401 | 403) && !chosen.lease.upstream.gateway() {
             state.vault.report_auth_failure(&chosen.lease, status).await;
         }
@@ -937,6 +938,26 @@ async fn serve(
         status.as_u16(),
         response.headers(),
     );
+    let (response, provider_code) =
+        match vault_upstream::auth_response(response, &chosen.lease).await {
+            Ok(response) => response,
+            Err(error) => {
+                // The HTTP refusal is authoritative even if its body never supplies a
+                // readable provider code. Do not lose that fact when refusing the body.
+                if chosen.by.routed() {
+                    let sequence = state.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                    state
+                        .sessions
+                        .gateway_credential_refused(
+                            &hosted.session_ref,
+                            sequence,
+                            gateway_auth_refusal(&chosen, status, None),
+                        )
+                        .await;
+                }
+                return Err(error);
+            }
+        };
     let now = std::time::SystemTime::now();
     let retry_after_secs = if chosen.lease.upstream.gateway() {
         credential::gateway_retry_wait_secs(status.as_u16(), response.headers(), now)
@@ -952,17 +973,7 @@ async fn serve(
         let sessions = state.sessions.clone();
         let session_ref = hosted.session_ref.clone();
         if chosen.lease.upstream.gateway() && matches!(status.as_u16(), 401 | 403) {
-            let refusal = crate::routing::GatewayCredentialRefused {
-                account: crate::routing::Choice {
-                    account_id: chosen.lease.account.account_id.clone(),
-                    credential_id: chosen.lease.account.credential_id.clone(),
-                },
-                status: if status == StatusCode::UNAUTHORIZED {
-                    crate::routing::GatewayAuthRefusal::Unauthorized
-                } else {
-                    crate::routing::GatewayAuthRefusal::Forbidden
-                },
-            };
+            let refusal = gateway_auth_refusal(&chosen, status, provider_code);
             // Deliver before the response can end the run and release its admission.
             sessions
                 .gateway_credential_refused(&session_ref, sequence, refusal)
@@ -1004,18 +1015,48 @@ async fn serve(
     )
 }
 
+fn gateway_auth_refusal(
+    chosen: &credential::Chosen,
+    status: StatusCode,
+    provider_code: Option<String>,
+) -> crate::routing::GatewayCredentialRefused {
+    crate::routing::GatewayCredentialRefused {
+        account: chosen
+            .lease
+            .account
+            .routing
+            .clone()
+            .unwrap_or_else(|| crate::routing::Choice {
+                account_id: chosen.lease.account.account_id.clone(),
+                credential_id: chosen.lease.account.credential_id.clone(),
+                method: None,
+                provider: None,
+            }),
+        status: if status == StatusCode::UNAUTHORIZED {
+            crate::routing::GatewayAuthRefusal::Unauthorized
+        } else {
+            crate::routing::GatewayAuthRefusal::Forbidden
+        },
+        provider_code,
+    }
+}
+
 /// The provider's `response` as Claude Code gets it: streamed through with the tool calls
 /// renamed to Claude Code's names (`offered` holds the plan's), and the session told of
 /// each call, each finished answer and each live frame as it passes.
-fn respond(
+fn respond<B>(
     state: &State,
     hosted: &HostedSession,
-    response: Response<Incoming>,
+    response: Response<B>,
     offered: std::collections::BTreeSet<String>,
     attempt: Option<Arc<payer::Attempt>>,
     model: &str,
     started_at_ms: u64,
-) -> Result<Response<GatewayBody>, Refusal> {
+) -> Result<Response<GatewayBody>, Refusal>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin + Send + 'static,
+    B::Error: Into<BoxError>,
+{
     use crate::bridge::shim_v4::{StepEnding, StepTiming};
     let status = response.status();
     let encoded = response

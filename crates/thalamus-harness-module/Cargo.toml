@@ -88,12 +88,12 @@ sha2 = { workspace = true, features = ["compress"] }
 hmac = "0.12"
 subtle = "2.6"
 hyper-rustls = { workspace = true }
-# The Claude Code gateway sends each request with a Claude subscription read from the
-# vault: the vault client reads the token, and the shared Anthropic policy names the
-# headers and betas an OAuth request carries and tells an exhausted account from a
-# throttle, as the auth plugins of the other hosts do.
+# The vault supplies subscriptions and explicitly routed gateway credentials. The
+# shared Anthropic policy supplies OAuth headers and distinguishes quota from throttle.
 cortexkit-anthropic-policy = { workspace = true }
 cortexkit-claustrum-client = { workspace = true }
+# The manifest and gateway share routing's auth spelling; declaration tests use its parser.
+cortexkit-role-routing = "=0.7.16"
 tokio = { workspace = true }
 async-trait = { workspace = true }
 # Validates structured output (llm-runner §9.4) with JSON Schema draft 2020-12. No
@@ -108,9 +108,6 @@ jiff = { version = "0.2.39", default-features = false, features = ["std", "tzdb-
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
-# cortexkit-role-routing defines the routing role (CONTRACT.md in that crate). The
-# manifest's routing declaration is checked against its own parser and spelling tables.
-cortexkit-role-routing = "=0.7.11"
 # The contract's published session_ref vectors, which head-backup stream names
 # are checked against.
 cortexkit-role-llm-runner = { workspace = true, features = ["test-vectors"] }

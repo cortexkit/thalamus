@@ -168,6 +168,7 @@ mod tests {
             credential_id: CREDENTIAL_ID.to_owned(),
             account_id: ACCOUNT_ID.to_owned(),
             plan_tier: None,
+            routing: None,
         };
         let lease = vault.lease(&account, true).await.unwrap();
         assert_eq!(lease.token.bytes(), TOKEN.as_bytes());
@@ -175,6 +176,7 @@ mod tests {
             credential_id: "oauth:anthropic:real".to_owned(),
             account_id: ACCOUNT_ID.to_owned(),
             plan_tier: None,
+            routing: None,
         };
         assert!(vault.lease(&other, true).await.is_err());
     }

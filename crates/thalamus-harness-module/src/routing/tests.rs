@@ -120,6 +120,16 @@ impl Provider for Fake {
 
 #[tokio::test]
 async fn account_for_sends_session_and_fresh_admissions_without_a_caller() {
+    assert_eq!(
+        Admission::Chosen(Choice {
+            account_id: "a".into(),
+            credential_id: "c".into(),
+            method: Some(GATEWAY_METHOD.into()),
+            provider: Some("anthropic-gw-acme".into()),
+        })
+        .choice(),
+        json!({"account_id":"a","credential_id":"c"})
+    );
     let fake = Fake::new();
     let relay = Relay::new(fake.clone());
     for _ in 0..2 {
@@ -651,6 +661,8 @@ async fn a_gateway_rate_limit_reaches_routing_as_account_limit_exhausted() {
     let account = Choice {
         account_id: "a".into(),
         credential_id: "c".into(),
+        method: None,
+        provider: None,
     };
     let headers: BTreeMap<String, String> = [("retry-after".to_owned(), "30".to_owned())].into();
     relay.rate_limited(
@@ -680,6 +692,8 @@ async fn a_gateway_rate_limit_reaches_routing_as_account_limit_exhausted() {
             account: Choice {
                 account_id: "a".into(),
                 credential_id: "other".into(),
+                method: None,
+                provider: None,
             },
             limit_window: None,
             resets_at: None,
@@ -2178,6 +2192,8 @@ async fn a_fork_admission_asks_for_the_heads_account_and_is_released_on_its_own(
     let requested = Choice {
         account_id: "a".into(),
         credential_id: "c".into(),
+        method: None,
+        provider: None,
     };
     let admitted = relay
         .fork_account_for(ForkAccountRequest {
@@ -2447,8 +2463,11 @@ async fn typed_gateway_credential_refusal_requires_the_matching_live_gateway_adm
             account: Choice {
                 account_id: "a".into(),
                 credential_id: "c".into(),
+                method: Some(method.into()),
+                provider: None,
             },
             status: GatewayAuthRefusal::Unauthorized,
+            provider_code: Some("authentication_error".into()),
         };
         relay.gateway_credential_refused("missing", 1, &refused);
         let mut other = refused.clone();
@@ -2470,7 +2489,7 @@ async fn typed_gateway_credential_refusal_requires_the_matching_live_gateway_adm
             let admission = observations[0]["admission_id"].as_str().unwrap();
             assert_eq!(
                 observations[0],
-                json!({"kind":"credential_refused", "admission_id":admission, "event_id":format!("{admission}:3:credential_refused")})
+                json!({"kind":"credential_refused", "admission_id":admission, "event_id":format!("{admission}:3:credential_refused"), "provider_code":"authentication_error"})
             );
         }
         assert_eq!(observations.last().unwrap()["kind"], "run_finished");
@@ -2792,6 +2811,8 @@ async fn a_usage_limit_builds_the_run_error_with_the_time_it_carried() {
             account: Choice {
                 account_id: "a".into(),
                 credential_id: "c".into(),
+                method: None,
+                provider: None,
             },
             limit_window: None,
             resets_at: Some((7_000, ResetSource::Header)),

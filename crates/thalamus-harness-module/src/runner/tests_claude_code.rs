@@ -2100,6 +2100,8 @@ async fn a_runs_first_request_is_admitted_for_it_before_its_prompt_lands() {
     let routed = Choice {
         account_id: "a".into(),
         credential_id: "c".into(),
+        method: None,
+        provider: None,
     };
     assert_eq!(admit().await, Admission::Chosen(routed.clone()));
     // The gateway has an account before any reply or served report exists. Routing

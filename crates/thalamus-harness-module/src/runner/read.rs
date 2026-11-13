@@ -2101,6 +2101,7 @@ impl Runner {
                 // Only a run paused for an account limit has one, and this runner
                 // never pauses for that: such a run ends with an account wait.
                 resume_not_before_ms: None,
+                awaits: None,
             });
             if let Some(error) = last_run_error(&run) {
                 meta = meta.with_last_run_error(error);

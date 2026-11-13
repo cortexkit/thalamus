@@ -7,26 +7,34 @@ against a company endpoint.
 
 ## Credential integration boundary
 
-`claude_code::gateway::UpstreamSource` supplies an `Upstream` for a chosen credential id.
-The production source currently returns only `Subscription`; the existing scoped vault
-read still supplies its OAuth token. There is no `llm-gateway` vault reader and no
-`anthropic.messages/gateway` routing declaration yet. Those require the vault and routing
-contract releases first: the vault must publish scoped gateway metadata and routing
-must accept the `gateway` auth method before this host declares it. Gateway metered
-billing also requires a catalog entry that prices metered requests for the
-`(anthropic, gateway)` provider/auth-method pair. The `test-support` source
-`TestUpstreams` supplies company
-endpoints for synthetic credentials without changing either production decoder.
+The gateway uses routing's `account.method`, not the provider id's spelling, to
+recognize a company gateway. It verifies the selected credential in the module-scoped
+vault inventory: active, readable, in `llm-gateway`, serving Anthropic, and matching
+the answer's provider and account. An absent vault account id uses the credential id.
+The scoped read supplies both the one secret and its endpoint metadata. Missing,
+malformed or refused gateway metadata fails closed; no subscription is substituted.
+Without routing or an active run, only a subscription can be selected locally.
 
-`Upstream::Gateway(GatewayUpstream)` holds the planned non-secret endpoint fields:
+The manifest statically declares `anthropic.messages/gateway` runner-wide and for
+Claude Code only. Every harness has its own narrowing entry: OpenCode 2 retains its
+four `(wire_api, auth_method)` pairs and providers, Pi remains Anthropic OAuth only, and Claude Code has OAuth
+and gateway with `explicit_providers: ["anthropic"]`. Routing matches a gateway to
+that provider limit by what it serves, not by its own provider id. There is no
+configuration switch. `UpstreamSource` and `test-support`'s `TestUpstreams` override
+subscription metadata for stand-ins; production company metadata always comes from
+the scoped read. Fusiform's model catalog must price metered Anthropic requests
+authenticated with the `gateway` method.
+
+`Upstream::Gateway(GatewayUpstream)` holds the endpoint fields:
 
 - `base_url`: HTTPS, or HTTP on a loopback IP or `localhost`; a host and optional port
   and path prefix, without userinfo, query, fragment or trailing slash;
-- `hosts`: exactly the endpoint's host;
+- `hosts`: an allowlist that must contain the endpoint's host (IPv6 brackets accepted);
 - `auth`: a header name and `AuthScheme::Bearer` or `AuthScheme::Raw`;
 - `headers`: fixed, non-secret header names and string values.
 
 The credential secret is separate and is sent only in `auth.header`, marked sensitive.
+Fixed header values are also marked sensitive and redacted in debug output.
 Reserved transport headers, OAuth app/beta/version overrides, the auth header itself and
 inline JSON configuration are refused in fixed headers. **Fixed `x-api-key` is always
 refused.** A string cannot distinguish a placeholder from a second secret. Cloudflare's
@@ -46,14 +54,19 @@ rendering and response stream validation are unchanged.
 A gateway 401/403 makes a typed `GatewayCredentialRefused` report. Routing emits its
 existing `credential_refused` observation only when the still-held admission names that
 exact credential/account and the `gateway` auth method. It does not refresh an OAuth
-token or report an OAuth vault failure. A gateway 429 uses `account_limit_exhausted`,
+token or report an OAuth vault failure. A bounded auth-error response is read before
+reporting; its structured `error.code` or `error.type`, when usable, is passed as
+`provider_code`, never the free-form message. Its bytes reach Claude Code unchanged.
+A gateway 429 uses `account_limit_exhausted`,
 including retry milliseconds, seconds or an HTTP-date when supplied. Other responses
 reach Claude Code unchanged.
 
-The payer row uses the catalog provider **`anthropic`**, the model id as sent,
+The payer row uses the served catalog provider **`anthropic`**, the model id as sent,
 `charge_basis: metered_api`, and the gateway credential id as `auth_selection`. A plan
-stated on that exact credential retains `subscription_included` instead. The company
-provider id is not the pricing provider.
+stated on that exact credential retains `subscription_included` instead. Pricing
+and the transcript join use that catalog provider; `auth_selection` identifies the
+gateway key, so no second provider-id member is added. A missing
+request-id header retains the existing response-message-id fallback for the row.
 
 ## Managed policy
 

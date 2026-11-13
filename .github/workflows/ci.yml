@@ -182,6 +182,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 probes/no_external_path_deps.py
 
+      - name: One version of each subc package
+        if: ${{ !cancelled() }}
+        run: python3 probes/no_duplicate_subc.py
+
       # The two test steps above have a gap between them exactly one thing wide: the
       # first skips ignored tests, the second runs them but only under tests/. A test
       # marked ignored inside lib or bins therefore runs in neither, and the

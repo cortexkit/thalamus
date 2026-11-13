@@ -40,14 +40,25 @@ pub enum Upstream {
     SubscriptionStandIn(Uri),
 }
 
-/// The non-secret fields planned for the vault's gateway credential, beside its secret.
-/// No vault reader accepts these fields until the gateway credential contract ships.
-#[derive(Clone, Debug)]
+/// Routing metadata read beside the gateway's secret. Fixed header values are never
+/// printed, even when an operator mistakenly puts sensitive material in one.
+#[derive(Clone)]
 pub struct GatewayUpstream {
     pub base_url: String,
     pub auth: GatewayAuth,
     pub headers: std::collections::BTreeMap<String, String>,
     pub hosts: Vec<String>,
+}
+
+impl std::fmt::Debug for GatewayUpstream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GatewayUpstream")
+            .field("base_url", &self.base_url)
+            .field("auth", &self.auth)
+            .field("headers", &"[redacted]")
+            .field("hosts", &self.hosts)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -104,8 +115,13 @@ impl GatewayUpstream {
         if base.scheme_str() != Some("https") && !(base.scheme_str() == Some("http") && loopback) {
             return Err("gateway_transport_refused: HTTPS required except on loopback".into());
         }
-        if self.hosts.len() != 1 || !self.hosts[0].eq_ignore_ascii_case(host) {
-            return Err("gateway_hosts_mismatch: hosts must contain only the base_url host".into());
+        if !self.hosts.iter().any(|allowed| {
+            allowed
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .eq_ignore_ascii_case(host)
+        }) {
+            return Err("gateway_hosts_mismatch: base_url host is not allowed".into());
         }
         let auth = HeaderName::from_bytes(self.auth.header.as_bytes())
             .map_err(|_| "gateway_auth_header_invalid")?;
@@ -417,8 +433,9 @@ fn gateway_headers(
     for (name, value) in &gateway.headers {
         let name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| Refusal::credential("gateway_fixed_header_invalid"))?;
-        let value = HeaderValue::from_str(value)
+        let mut value = HeaderValue::from_str(value)
             .map_err(|_| Refusal::credential("gateway_fixed_header_invalid"))?;
+        value.set_sensitive(true);
         headers.insert(name, value);
     }
     headers.insert("accept-encoding", HeaderValue::from_static("identity"));
