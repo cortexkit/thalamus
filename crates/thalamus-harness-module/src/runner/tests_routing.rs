@@ -7,6 +7,7 @@ use super::*;
 use crate::routing::tests::Fake;
 use crate::routing::Relay;
 use std::sync::atomic::Ordering::SeqCst;
+use std::time::Duration;
 
 /// The runner's clock when the host's final attempt fails, in Unix milliseconds.
 const FAILED_AT: u64 = 1_767_225_600_000;
@@ -930,10 +931,24 @@ async fn an_unknown_provider_id_is_no_refusal_to_tell_a_plugin() {
 struct Scripted {
     asked: std::sync::Mutex<Vec<Value>>,
     answers: std::sync::Mutex<std::collections::VecDeque<Result<Value, Value>>>,
+    capabilities: std::sync::Mutex<Option<std::collections::BTreeSet<String>>>,
+    wait_for_capabilities: std::sync::atomic::AtomicBool,
+    hang_account: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
 impl crate::routing::Provider for Scripted {
+    fn capabilities(&self, _: &str) -> Option<std::collections::BTreeSet<String>> {
+        self.capabilities.lock().unwrap().clone()
+    }
+    async fn wait_capabilities(&self, _: &str) -> Option<std::collections::BTreeSet<String>> {
+        if self.wait_for_capabilities.load(SeqCst) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Some(["account_warm_credential".into()].into())
+        } else {
+            self.capabilities.lock().unwrap().clone()
+        }
+    }
     async fn call(
         &self,
         _: &str,
@@ -944,6 +959,9 @@ impl crate::routing::Provider for Scripted {
             return Ok(json!({}));
         }
         self.asked.lock().unwrap().push(params);
+        if self.hang_account.load(SeqCst) {
+            return std::future::pending().await;
+        }
         self.answers
             .lock()
             .unwrap()
@@ -1046,6 +1064,201 @@ async fn an_expired_admission_is_asked_again_under_the_next_attempt() {
         [derived(0), derived(1), derived(1)],
         "the retry didn't ask under the kept attempt"
     );
+}
+
+#[tokio::test]
+async fn warm_hint_retries_keep_the_first_hint_even_across_a_relay_restart() {
+    let (f, session, routing) = scripted(vec![chosen("a"), chosen("a"), chosen("a")]).await;
+    *routing.capabilities.lock().unwrap() = Some(["account_warm_credential".into()].into());
+    let mut request = account_for("warm-retry");
+    request["warm_credential"] = json!("oauth:anthropic:first-made-up");
+    assert_eq!(
+        f.runner.route_account(&session, &request).await["account_id"],
+        "a"
+    );
+    request["warm_credential"] = json!("oauth:anthropic:second-made-up");
+    f.runner.route_account(&session, &request).await;
+    *routing.capabilities.lock().unwrap() = None;
+    f.runner.set_routing(Relay::new(routing.clone()));
+    request.as_object_mut().unwrap().remove("warm_credential");
+    f.runner.route_account(&session, &request).await;
+    let asked = routing.asked.lock().unwrap();
+    assert_eq!(asked.len(), 3);
+    assert_eq!(asked[0], asked[1]);
+    assert_eq!(asked[1], asked[2]);
+    assert_eq!(asked[0]["warm_credential"], "oauth:anthropic:first-made-up");
+}
+
+#[tokio::test(start_paused = true)]
+async fn warm_wait_uses_the_account_questions_existing_deadline() {
+    let (f, session, routing) = scripted(vec![]).await;
+    routing.wait_for_capabilities.store(true, SeqCst);
+    routing.hang_account.store(true, SeqCst);
+    let mut request = account_for("warm-shared-deadline");
+    request["warm_credential"] = json!("x");
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        f.runner.route_account(&session, &request).await,
+        Value::Null
+    );
+    assert_eq!(started.elapsed(), crate::routing::TIMEOUT);
+    assert_eq!(routing.asked.lock().unwrap()[0]["warm_credential"], "x");
+}
+
+#[tokio::test(start_paused = true)]
+async fn warm_waits_decision_is_frozen_before_a_retry_and_relay_restart() {
+    let (f, session, routing) = scripted(vec![chosen("a"), chosen("a"), chosen("a")]).await;
+    routing.wait_for_capabilities.store(true, SeqCst);
+    let mut request = account_for("warm-wait-frozen");
+    request["warm_credential"] = json!("x");
+    let started = tokio::time::Instant::now();
+    f.runner.route_account(&session, &request).await;
+    assert_eq!(started.elapsed(), Duration::from_millis(100));
+    routing.wait_for_capabilities.store(false, SeqCst);
+    request["warm_credential"] = json!("y");
+    f.runner.route_account(&session, &request).await;
+    f.runner.set_routing(Relay::new(routing.clone()));
+    request.as_object_mut().unwrap().remove("warm_credential");
+    f.runner.route_account(&session, &request).await;
+    let asked = routing.asked.lock().unwrap();
+    assert_eq!(asked.len(), 3);
+    assert_eq!(asked[0]["warm_credential"], "x");
+    assert_eq!(asked[0], asked[1]);
+    assert_eq!(asked[1], asked[2]);
+}
+
+#[tokio::test]
+async fn warm_hint_unknown_on_first_attempt_stays_absent_after_discovery_and_restart() {
+    let (f, session, routing) = scripted(vec![chosen("a"), chosen("a"), chosen("a")]).await;
+    let mut request = account_for("warm-unknown");
+    request["warm_credential"] = json!("oauth:anthropic:made-up");
+    f.runner.route_account(&session, &request).await;
+    *routing.capabilities.lock().unwrap() = Some(["account_warm_credential".into()].into());
+    f.runner.route_account(&session, &request).await;
+    f.runner.set_routing(Relay::new(routing.clone()));
+    request["warm_credential"] = json!("oauth:anthropic:changed");
+    f.runner.route_account(&session, &request).await;
+    let asked = routing.asked.lock().unwrap();
+    assert_eq!(asked.len(), 3);
+    assert_eq!(asked[0], asked[1]);
+    assert_eq!(asked[1], asked[2]);
+    assert!(!asked[0]
+        .as_object()
+        .unwrap()
+        .contains_key("warm_credential"));
+}
+
+#[tokio::test]
+async fn warm_hint_rows_are_rollback_readable_and_old_rows_mean_no_hint() {
+    let (f, session, routing) = scripted(vec![chosen("a"), chosen("a")]).await;
+    *routing.capabilities.lock().unwrap() = Some(["account_warm_credential".into()].into());
+    let mut request = account_for("warm-new-row");
+    request["warm_credential"] = json!("oauth:anthropic:made-up");
+    f.runner.route_account(&session, &request).await;
+    let (epoch, plan) = f.runner.answer_scope(&session);
+    let row = f
+        .runner
+        .store
+        .read(&session, |tx| {
+            tx.request_answer(
+                ADMISSION_ATTEMPT,
+                "warm-new-row",
+                epoch.as_deref(),
+                plan.as_deref(),
+            )
+        })
+        .unwrap()
+        .unwrap();
+    // The old reader deserializes into Value, not a deny_unknown_fields struct,
+    // then reads only attempt. Exercise those exact operations on the new row.
+    let old_shape: Value = serde_json::from_str(&row.to_string()).unwrap();
+    assert_eq!(
+        old_shape["attempt"]
+            .as_u64()
+            .map_or(0, |attempt| attempt as u32),
+        0
+    );
+    assert_eq!(old_shape["warm_credential"], "oauth:anthropic:made-up");
+    assert_eq!(
+        routing.asked.lock().unwrap()[0]["warm_credential"],
+        old_shape["warm_credential"]
+    );
+    f.runner
+        .store
+        .write(&session, |tx| {
+            tx.keep_request_answer(
+                ADMISSION_ATTEMPT,
+                "warm-old-row",
+                &json!({"attempt":2}),
+                epoch.as_deref(),
+                plan.as_deref(),
+                crate::now().0,
+            )
+        })
+        .unwrap();
+    request["request_id"] = json!("warm-old-row");
+    f.runner.route_account(&session, &request).await;
+    let asked = routing.asked.lock().unwrap();
+    assert_eq!(
+        asked[1]["admission_id"],
+        crate::routing::admission_id(&session, "warm-old-row", 2)
+    );
+    assert!(asked[1].get("warm_credential").is_none());
+}
+
+#[tokio::test]
+async fn warm_hint_is_not_forwarded_for_a_model_other_than_the_runs_own() {
+    let (f, session, routing) = scripted(vec![chosen("a")]).await;
+    *routing.capabilities.lock().unwrap() = Some(["account_warm_credential".into()].into());
+    let mut request = account_for("warm-other-model");
+    request["model"] = json!("other");
+    request["warm_credential"] = json!("x");
+    f.runner.route_account(&session, &request).await;
+    assert!(routing.asked.lock().unwrap()[0]
+        .get("warm_credential")
+        .is_none());
+}
+
+#[tokio::test]
+async fn warm_hint_malformed_endpoint_requests_still_ask_and_warn_without_the_value() {
+    let log = crate::routing::tests::RoutingLog::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    let cases = [
+        None,
+        Some(json!("")),
+        Some(json!("private-sentinel-".repeat(20))),
+        Some(json!(42)),
+        Some(Value::Null),
+        Some(json!("x")),
+    ];
+    let (f, session, routing) = scripted(cases.iter().map(|_| chosen("a")).collect()).await;
+    *routing.capabilities.lock().unwrap() = Some(["account_warm_credential".into()].into());
+    for (i, hint) in cases.into_iter().enumerate() {
+        let mut request = account_for(&format!("warm-malformed-{i}"));
+        if let Some(hint) = hint {
+            request["warm_credential"] = hint;
+        }
+        assert_eq!(
+            f.runner.route_account(&session, &request).await["account_id"],
+            "a"
+        );
+        assert_eq!(
+            routing.asked.lock().unwrap()[i]
+                .get("warm_credential")
+                .cloned(),
+            if i == 5 { Some(json!("x")) } else { None }
+        );
+    }
+    let warnings: Vec<_> = log
+        .at(tracing::Level::WARN)
+        .into_iter()
+        .filter(|line| line["message"].contains("warm_credential"))
+        .collect();
+    assert_eq!(warnings.len(), 4, "{warnings:?}");
+    assert!(warnings
+        .iter()
+        .all(|line| line.get("session_ref") == Some(&session)));
+    assert!(!format!("{warnings:?}").contains("private-sentinel"));
 }
 
 /// Routing refuses an admission id it holds for a different request `admission_conflict`,

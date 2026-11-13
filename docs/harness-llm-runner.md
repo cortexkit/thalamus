@@ -328,6 +328,34 @@ prompt.
   one step whose usage nobody reported: Claude Code writes its own error row for the
   request the gateway answered itself.
 
+## Auth-plugin account questions
+
+OpenCode 2 and Pi auth plugins ask their session's routing accessor with
+`accountFor({provider, modelId, warmCredentialId?, refusals?})`; OpenCode 2 also
+accepts `hold_wait_max_s`. The accessor relays these to the module's
+`/oc2/routing` or `/pi/routing` endpoint as
+`{op: "account_for", provider, model, warm_credential?, hold_wait_max_s?, refusals?}`
+(OpenCode 2 also includes `session_id`; Pi uses its attached session scope).
+A non-empty string `warmCredentialId` becomes `warm_credential`; other values
+are silently omitted by the accessor. The module accepts only a non-empty string
+of at most 256 bytes, warning without the value when a supplied hint is malformed.
+
+The hint names the credential the session is already warm on: switching accounts
+can miss the provider's prompt cache and rewrite the whole conversation. The module
+forwards it on `route.account_for` only for the run's own model and only when routing
+advertises `account_warm_credential`. Routing alone decides whether it matters.
+Capabilities are learned by a background `role.describe` on the existing routing
+route, started at module startup and when a routing identity is first discovered.
+A question without a hint never waits for describe. A question with a valid hint
+can wait up to 300 ms for a pending read, within the account question's overall
+two-second routing budget, not in addition to it. If support is still unknown at
+that bound, the hint is omitted and one warning per routing identity records that
+fact without the value. A failed read is retried only on a later question after
+30 seconds; questions during that spacing do not wait.
+For a retried plugin request id, the first hint decision (including no hint) is kept
+with its admission attempt, so a retry after a module restart repeats the same
+question even if capabilities or the plugin's hint changed.
+
 ## Session cache policy (`cache_policy`)
 
 On OpenCode 2 a caller may ask how a session's prompt cache lives and is kept warm
@@ -671,7 +699,7 @@ part of it costs only a cache read.
   record, under the attempt's own run id.
 - **Accounts.** When routing admitted the head's account, each attempt asks routing for
   that account itself (`requested_account`, `hold_wait_max_s: 0`, a `fork:` conversation
-  key and admission id) when the plugin asks for its model request, before any model
+  key and admission id, without a `warm_credential` hint) when the plugin asks for its model request, before any model
   call. Another account, credential or tier, or a hold, is refused `fork_account_held`;
   any other routing refusal `fork_account_blocked`. Every admission is released with
   `run_finished`.

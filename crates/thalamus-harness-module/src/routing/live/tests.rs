@@ -28,6 +28,11 @@ struct Fake {
     requests: Mutex<Vec<Request>>,
     replies: Mutex<VecDeque<Reply>>,
     changed: tokio::sync::Notify,
+    describes: AtomicUsize,
+    describe_changed: tokio::sync::Notify,
+    describe_release: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    describe_answer: Mutex<Option<Value>>,
+    record_describe: AtomicBool,
 }
 impl Fake {
     fn new(module: &str) -> Arc<Self> {
@@ -40,6 +45,13 @@ impl Fake {
             requests: Mutex::new(vec![]),
             replies: Mutex::new(VecDeque::new()),
             changed: tokio::sync::Notify::new(),
+            describes: AtomicUsize::new(0),
+            describe_changed: tokio::sync::Notify::new(),
+            describe_release: Mutex::new(None),
+            describe_answer: Mutex::new(Some(
+                json!({"role":"routing","version":1,"ops":[],"consumers":[],"requirement_fields":[],"detail_supported":false,"capabilities":["account_warm_credential","future_group"]}),
+            )),
+            record_describe: AtomicBool::new(false),
         })
     }
     async fn requested(&self, count: usize) {
@@ -76,6 +88,31 @@ impl Connection for Fake {
         body: Vec<u8>,
         options: CallOptions,
     ) -> Result<Vec<u8>, Failure> {
+        let decoded: Value = serde_json::from_slice(&body).unwrap();
+        if decoded["method"] == "role.describe" {
+            if self.record_describe.load(Ordering::SeqCst) {
+                super::super::tests::warm_vector("role-describe-request.json", &body);
+            }
+            assert_eq!(decoded, json!({"method":"role.describe","params":{}}));
+            assert_eq!(
+                binding,
+                BindIdentity::new(crate::MODULE_ID, "account-routing")
+            );
+            assert!(options.consumer_identity.is_some());
+            self.describes.fetch_add(1, Ordering::SeqCst);
+            self.describe_changed.notify_one();
+            let release = self.describe_release.lock().unwrap().clone();
+            if let Some(release) = release {
+                release.notified().await;
+            }
+            return self
+                .describe_answer
+                .lock()
+                .unwrap()
+                .clone()
+                .map(|answer| json!({"result":answer}).to_string().into_bytes())
+                .ok_or(Failure::Transport);
+        }
         self.requests.lock().unwrap().push(Request {
             target,
             binding,
@@ -129,7 +166,7 @@ fn live(connections: Vec<Result<Arc<dyn Connection>, Failure>>) -> (Arc<Live>, A
                 calls: calls.clone(),
                 connections: Mutex::new(connections.into()),
             }),
-            cached: Mutex::new(Cached::default()),
+            cached: Arc::new(Mutex::new(Cached::default())),
             connecting: tokio::sync::Mutex::new(()),
             discovering: tokio::sync::Mutex::new(()),
         }),
@@ -142,6 +179,271 @@ fn refused(code: &str) -> Failure {
 /// The daemon's refusal `code`, before routing's handler saw the call.
 fn daemon(code: &str) -> Failure {
     Failure::Daemon(json!({"code":code,"detail":null}))
+}
+
+async fn describe_finished(live: &Live) {
+    tokio::time::timeout(TIMEOUT, async {
+        while live.cached.lock().unwrap().advertisement.fetching.is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("describe finished");
+}
+
+#[tokio::test(start_paused = true)]
+async fn warm_unhinted_question_never_waits_and_records_the_describe_request() {
+    let fake = Fake::new("warm-router");
+    fake.record_describe.store(true, Ordering::SeqCst);
+    let release = Arc::new(tokio::sync::Notify::new());
+    *fake.describe_release.lock().unwrap() = Some(release.clone());
+    let (live, _) = live(vec![Ok(fake.clone())]);
+    let relay = Relay::new(live.clone());
+    live.discover().await.unwrap();
+    tokio::time::timeout(TIMEOUT, fake.describe_changed.notified())
+        .await
+        .expect("describe started");
+    assert_eq!(fake.describes.load(Ordering::SeqCst), 1);
+    let started = tokio::time::Instant::now();
+    assert_eq!(relay.warm_hint(None).await, None);
+    let answer = relay
+        .account_for("s", "r", "anthropic", "opus", None, || 100)
+        .await;
+    assert_eq!(answer, json!({"account_id":"a","credential_id":"c"}));
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert!(
+        live.cached.lock().unwrap().advertisement.fetching.is_some(),
+        "account answer waited for describe"
+    );
+    assert_eq!(fake.describes.load(Ordering::SeqCst), 1);
+    release.notify_one();
+    describe_finished(&live).await;
+    assert_eq!(relay.warm_hint(Some("x")).await.as_deref(), Some("x"));
+    assert!(live
+        .capabilities("warm-router")
+        .unwrap()
+        .contains("future_group"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn warm_first_hinted_question_keeps_the_hint_when_describe_answers_within_the_bound() {
+    let fake = Fake::new("warm-first-read");
+    let release = Arc::new(tokio::sync::Notify::new());
+    *fake.describe_release.lock().unwrap() = Some(release.clone());
+    let (live, _) = live(vec![Ok(fake.clone())]);
+    live.discover().await.unwrap();
+    fake.describe_changed.notified().await;
+    let relay = Relay::new(live.clone());
+    let question = async move {
+        let hint = relay.warm_hint(Some("private-first-hint")).await;
+        relay
+            .select_with_hint(
+                "s",
+                "r",
+                "anthropic",
+                "opus",
+                None,
+                hint.as_deref(),
+                None,
+                None,
+                || 100,
+            )
+            .await
+    };
+    tokio::pin!(question);
+    // Poll before answering describe so the question cannot accidentally start
+    // after the capabilities have already become known.
+    std::future::poll_fn(|cx| {
+        assert!(
+            std::future::Future::poll(question.as_mut(), cx).is_pending(),
+            "the hinted question did not wait for the in-flight read"
+        );
+        std::task::Poll::Ready(())
+    })
+    .await;
+    tokio::time::advance(Duration::from_millis(100)).await;
+    release.notify_one();
+    describe_finished(&live).await;
+    assert!(matches!(question.await.admission, Admission::Chosen(_)));
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(
+        requests[0].body["params"]["warm_credential"],
+        "private-first-hint"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn warm_hinted_question_stops_waiting_at_three_hundred_ms_and_warns_once() {
+    let log = super::super::tests::RoutingLog::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    let fake = Fake::new("warm-bounded-read");
+    *fake.describe_release.lock().unwrap() = Some(Arc::new(tokio::sync::Notify::new()));
+    let (live, _) = live(vec![Ok(fake.clone())]);
+    live.discover().await.unwrap();
+    fake.describe_changed.notified().await;
+    let relay = Relay::new(live);
+    for _ in 0..2 {
+        let started = tokio::time::Instant::now();
+        let hint = relay.warm_hint(Some("private-bounded-hint")).await;
+        assert_eq!(hint, None);
+        let answer = relay
+            .select_with_hint(
+                "s",
+                "r",
+                "anthropic",
+                "opus",
+                None,
+                hint.as_deref(),
+                None,
+                None,
+                || 100,
+            )
+            .await;
+        assert!(matches!(answer.admission, Admission::Chosen(_)));
+        assert_eq!(started.elapsed(), Duration::from_millis(300));
+    }
+    assert!(fake
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|request| request.body["params"].get("warm_credential").is_none()));
+    let warnings: Vec<_> = log
+        .at(tracing::Level::WARN)
+        .into_iter()
+        .filter(|line| line.get("module").map(String::as_str) == Some("warm-bounded-read"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(
+        warnings[0]["message"],
+        "a warm-account hint was left out: routing's capabilities were not known in time"
+    );
+    assert!(!format!("{warnings:?}").contains("private-bounded-hint"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn warm_start_prefetches_capabilities_without_an_account_question() {
+    let fake = Fake::new("warm-start-read");
+    let (live, _) = live(vec![Ok(fake.clone())]);
+    let relay = Relay::new(live.clone());
+    tokio::time::timeout(Duration::from_millis(1), fake.describe_changed.notified())
+        .await
+        .expect("startup initiated describe without an account question");
+    describe_finished(&live).await;
+    assert!(fake.requests.lock().unwrap().is_empty());
+    assert_eq!(fake.describes.load(Ordering::SeqCst), 1);
+    assert_eq!(relay.warm_hint(Some("x")).await.as_deref(), Some("x"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn warm_describe_failure_retries_only_on_work_after_thirty_seconds_and_warns_once() {
+    let log = super::super::tests::RoutingLog::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    let fake = Fake::new("warm-router-failure");
+    *fake.describe_answer.lock().unwrap() = None;
+    let (live, _) = live(vec![Ok(fake.clone())]);
+    assert!(live.target().await.unwrap().1.is_none());
+    describe_finished(&live).await;
+    let first = live.cached.lock().unwrap().advertisement.attempted.unwrap();
+    assert_eq!(fake.describes.load(Ordering::SeqCst), 1);
+    let relay = Relay::new(live.clone());
+    let started = tokio::time::Instant::now();
+    assert_eq!(relay.warm_hint(Some("x")).await, None);
+    assert_eq!(
+        started.elapsed(),
+        Duration::ZERO,
+        "failed-read retry spacing waited"
+    );
+    assert_eq!(fake.describes.load(Ordering::SeqCst), 1);
+    assert!(live.target().await.unwrap().1.is_none());
+    assert_eq!(fake.describes.load(Ordering::SeqCst), 1);
+    assert!(advertisement::read(
+        &live,
+        "warm-router-failure",
+        first + Duration::from_secs(31)
+    )
+    .is_none());
+    describe_finished(&live).await;
+    assert_eq!(fake.describes.load(Ordering::SeqCst), 2);
+    live.cached.lock().unwrap().advertisement.attempted =
+        Some(std::time::Instant::now() - Duration::from_secs(31));
+    live.discover().await.unwrap();
+    assert_eq!(
+        fake.describes.load(Ordering::SeqCst),
+        2,
+        "observation discovery retried describe"
+    );
+    live.target().await.unwrap();
+    describe_finished(&live).await;
+    assert_eq!(fake.describes.load(Ordering::SeqCst), 3);
+    let warnings: Vec<_> = log
+        .at(tracing::Level::WARN)
+        .into_iter()
+        .filter(|line| line.get("module").map(String::as_str) == Some("warm-router-failure"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    fake.replies
+        .lock()
+        .unwrap()
+        .push_back(Reply::Fail(daemon("target_unavailable")));
+    assert!(live
+        .call("warm-router-failure", "route.account_for", json!({}))
+        .await
+        .is_err());
+    live.discover().await.unwrap();
+    describe_finished(&live).await;
+    assert_eq!(fake.describes.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        log.at(tracing::Level::WARN)
+            .into_iter()
+            .filter(|line| line.get("module").map(String::as_str) == Some("warm-router-failure"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn warm_describe_identity_change_resets_known_groups_and_fetches_again() {
+    let fake = Fake::new("warm-router-old");
+    let (live, _) = live(vec![Ok(fake.clone())]);
+    assert!(live.target().await.unwrap().1.is_none());
+    describe_finished(&live).await;
+    assert!(live
+        .capabilities("warm-router-old")
+        .unwrap()
+        .contains("account_warm_credential"));
+    *fake.module.lock().unwrap() = "warm-router-new".into();
+    fake.replies
+        .lock()
+        .unwrap()
+        .push_back(Reply::Fail(daemon("target_unavailable")));
+    assert!(live
+        .call("warm-router-old", "route.account_for", json!({}))
+        .await
+        .is_err());
+    let (module, names) = live.target().await.unwrap();
+    assert_eq!(module, "warm-router-new");
+    assert!(names.is_none());
+    describe_finished(&live).await;
+    assert_eq!(fake.describes.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn warm_describe_timeout_and_unreadable_answers_leave_capabilities_unknown() {
+    let fake = Fake::new("warm-router-timeout");
+    *fake.describe_release.lock().unwrap() = Some(Arc::new(tokio::sync::Notify::new()));
+    let (live, _) = live(vec![Ok(fake.clone())]);
+    live.discover().await.unwrap();
+    tokio::time::timeout(TIMEOUT, fake.describe_changed.notified())
+        .await
+        .expect("describe started");
+    tokio::time::advance(Duration::from_secs(5)).await;
+    describe_finished(&live).await;
+    assert!(live.cached.lock().unwrap().advertisement.known.is_none());
+    assert!(advertisement::decode(
+        br#"{"result":{"role":"routing","version":1,"capabilities":[7]}}"#
+    )
+    .is_none());
 }
 
 #[test]

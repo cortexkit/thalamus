@@ -43,6 +43,17 @@ test("an_attached_head_relays_account_for_and_returns_routings_choice", async ()
   assert.equal(r.requests[2].deadline, MAX_DEADLINE_MS, "no call waits past the cap");
 });
 
+test("only_a_nonempty_warm_credential_hint_is_forwarded_without_changing_the_account_question", async () => {
+  const r = rig(() => ({ choice: { account_id: "acct" } }));
+  const handle = routing("attached")!;
+  for (const hint of ["x", undefined, "", 42, null, {}]) {
+    assert.deepEqual(await handle.accountFor({ provider: "anthropic", modelId: "m", refusals: true,
+      ...(hint === undefined ? {} : { warmCredentialId: hint as string }) }), { account_id: "acct" });
+    assert.deepEqual(r.requests.at(-1)!.payload, { op: "account_for", provider: "anthropic", model: "m", refusals: true,
+      ...(hint === "x" ? { warm_credential: "x" } : {}) });
+  }
+});
+
 test("a_plugin_that_asks_for_refusals_is_told_of_one_and_no_other_plugin_is", async () => {
   let answer: unknown = { choice: null, refused: { code: "account_selection_refused", routing_code: "account_selection_unavailable", retry_after_secs: 30, extra: "dropped" } };
   const r = rig(() => answer);

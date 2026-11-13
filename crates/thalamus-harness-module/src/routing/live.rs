@@ -108,6 +108,7 @@ impl Connect for DaemonConnector {
 struct Cached {
     connection: Option<Arc<dyn Connection>>,
     provider: Option<String>,
+    advertisement: advertisement::Advertisement,
 }
 
 pub(super) struct Live {
@@ -116,7 +117,7 @@ pub(super) struct Live {
     module_id: &'static str,
     identity: Option<ConsumerIdentity>,
     connector: Box<dyn Connect>,
-    cached: Mutex<Cached>,
+    cached: Arc<Mutex<Cached>>,
     connecting: tokio::sync::Mutex<()>,
     discovering: tokio::sync::Mutex<()>,
 }
@@ -149,7 +150,7 @@ impl Live {
                 launch_nonce: nonce.value().into(),
             }),
             connector: Box::new(DaemonConnector(connection)),
-            cached: Mutex::new(Cached::default()),
+            cached: Arc::new(Mutex::new(Cached::default())),
             connecting: tokio::sync::Mutex::new(()),
             discovering: tokio::sync::Mutex::new(()),
         }
@@ -190,7 +191,9 @@ impl Live {
             .as_ref()
             .is_some_and(|current| Arc::ptr_eq(current, connection))
         {
-            *cached = Cached::default();
+            cached.connection = None;
+            cached.provider = None;
+            cached.advertisement.reset();
         }
     }
 
@@ -203,13 +206,16 @@ impl Live {
             && cached.provider.as_deref() == Some(module)
         {
             cached.provider = None;
+            cached.advertisement.reset();
         }
     }
 }
 
-#[async_trait]
-impl Provider for Live {
-    async fn discover(&self) -> Result<String, Undiscovered> {
+impl Live {
+    async fn target_for(
+        &self,
+        account_question: bool,
+    ) -> Result<(String, Option<BTreeSet<String>>), Undiscovered> {
         // Without the launch identity routing can't be asked at all: the module wasn't
         // started by a daemon that routes its accounts.
         if self.identity.is_none() {
@@ -220,14 +226,24 @@ impl Provider for Live {
             .connection()
             .await
             .map_err(|_| Undiscovered::Unavailable)?;
-        if let Some(module) = self
+        let known = self
             .cached
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .provider
-            .clone()
-        {
-            return Ok(module);
+            .clone();
+        if let Some(module) = known {
+            let names = if account_question {
+                self.capabilities(&module)
+            } else {
+                self.cached
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .advertisement
+                    .known
+                    .clone()
+            };
+            return Ok((module, names));
         }
         let mut flight = InFlight {
             live: self,
@@ -252,7 +268,28 @@ impl Provider for Live {
         {
             cached.provider = Some(module.clone());
         }
-        Ok(module)
+        drop(cached);
+        let names = self.capabilities(&module);
+        Ok((module, names))
+    }
+}
+
+#[async_trait]
+impl Provider for Live {
+    fn capabilities(&self, module: &str) -> Option<BTreeSet<String>> {
+        advertisement::read(self, module, std::time::Instant::now())
+    }
+
+    async fn discover(&self) -> Result<String, Undiscovered> {
+        self.target_for(false).await.map(|(module, _)| module)
+    }
+
+    async fn target(&self) -> Result<(String, Option<BTreeSet<String>>), Undiscovered> {
+        self.target_for(true).await
+    }
+
+    async fn wait_capabilities(&self, module: &str) -> Option<BTreeSet<String>> {
+        advertisement::wait(self, module).await
     }
 
     async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, CallFailure> {
@@ -319,3 +356,5 @@ impl Provider for Live {
 
 #[cfg(test)]
 mod tests;
+
+mod advertisement;
