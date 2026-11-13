@@ -49,6 +49,8 @@ use thalamus_harness_opencode::{
 
 pub mod driver;
 pub mod endpoint;
+#[cfg(test)]
+pub(crate) mod retry_observation;
 pub(crate) use endpoint::plugin_protocol;
 #[cfg(test)]
 mod ended_tests;

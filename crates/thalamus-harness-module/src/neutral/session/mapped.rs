@@ -70,6 +70,8 @@ pub struct Scope {
 /// needlessly, never reuse a stale entry.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Inputs {
+    pub host_parts: Option<Vec<cortexkit_role_llm_runner::read::HostPart>>,
+    pub sent: bool,
     pub notice: Option<NoticeOrigin>,
     pub speaks_for: Option<SpeaksFor>,
     pub generated_under: Option<AppliedView>,
@@ -80,6 +82,8 @@ pub struct Inputs {
 /// them, so a kept entry is checked without copying anything.
 #[derive(Debug, Default)]
 pub struct InputsRef<'a> {
+    pub host_parts: Option<&'a Vec<cortexkit_role_llm_runner::read::HostPart>>,
+    pub sent: bool,
     pub notice: Option<&'a NoticeOrigin>,
     pub speaks_for: Option<&'a SpeaksFor>,
     pub generated_under: Option<&'a AppliedView>,
@@ -89,6 +93,8 @@ pub struct InputsRef<'a> {
 impl Inputs {
     fn matches(&self, now: &InputsRef<'_>) -> bool {
         self.notice.as_ref() == now.notice
+            && self.host_parts.as_ref() == now.host_parts
+            && self.sent == now.sent
             && self.speaks_for.as_ref() == now.speaks_for
             && self.generated_under.as_ref() == now.generated_under
             && self.calls.len() == now.calls.len()
@@ -103,6 +109,8 @@ impl Inputs {
 impl InputsRef<'_> {
     fn to_owned(&self) -> Inputs {
         Inputs {
+            host_parts: self.host_parts.cloned(),
+            sent: self.sent,
             notice: self.notice.cloned(),
             speaks_for: self.speaks_for.cloned(),
             generated_under: self.generated_under.cloned(),
@@ -484,6 +492,40 @@ pub fn approximate_bytes(value: &Value) -> usize {
             .sum(),
         _ => 0,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn host_parts_changes_invalidate_kept_entry_inputs_even_when_not_compaction_marks() {
+    use cortexkit_role_llm_runner::read::HostPart;
+
+    let facts = vec![
+        HostPart::new("image-note"),
+        HostPart::new("marker").with_host_code("interrupted"),
+    ];
+    let kept = InputsRef {
+        host_parts: Some(&facts),
+        ..Default::default()
+    }
+    .to_owned();
+    let same = facts.clone();
+    assert!(kept.matches(&InputsRef {
+        host_parts: Some(&same),
+        ..Default::default()
+    }));
+    let mut moved_image_note = facts.clone();
+    moved_image_note[0].part = "another-image-note".into();
+    let mut changed_code = facts.clone();
+    changed_code[1].host_code = Some("interrupted_for_tool_use".into());
+    let mut reordered = facts.clone();
+    reordered.reverse();
+    for changed in [Vec::new(), moved_image_note, changed_code, reordered] {
+        assert!(!kept.matches(&InputsRef {
+            host_parts: Some(&changed),
+            ..Default::default()
+        }));
+    }
+    assert!(!kept.matches(&InputsRef::default()));
 }
 
 #[cfg(test)]

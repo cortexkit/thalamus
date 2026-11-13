@@ -493,6 +493,13 @@ impl Endpoint {
         // reply) with the answer it gave, rather than running again. The plugin's request
         // id is optional here.
         let model_step = path == SURFACE && value["step"] == true;
+        #[cfg(test)]
+        if path == SURFACE {
+            super::retry_observation::record(
+                &session,
+                || json!({"kind": "surface_request", "step": value["step"], "newest": value["newest"]}),
+            );
+        }
         let result = match crate::runner::answers::request_id(&value)
             .filter(|_| answered_once(path))
             .map(str::to_owned)
@@ -520,6 +527,13 @@ impl Endpoint {
         if (model_step || matches!(path, TOOLS_EXECUTE | TOOLS_WAIT))
             && result == Err(crate::runner::steps::RECOVERING)
         {
+            #[cfg(test)]
+            if path == SURFACE {
+                super::retry_observation::record(
+                    &session,
+                    || json!({"kind": "surface_answer", "http_status": 503, "reason": "recovering"}),
+                );
+            }
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 json!({"error": "recovering"}),
@@ -527,6 +541,18 @@ impl Endpoint {
         }
         if let Err(reason) = &result {
             tracing::warn!(target: "opencode2", %session, %path, %reason, "OpenCode 2 plugin request refused");
+        }
+        #[cfg(test)]
+        if path == SURFACE {
+            super::retry_observation::record(&session, || match &result {
+                Ok(answer) => json!({"kind": "surface_answer", "http_status": 200,
+                    "accepted": answer.get("accepted"), "reason": answer.get("reason"),
+                    "refused": answer.get("refused"), "managed": answer.get("managed"),
+                    "limits": answer.get("limits"), "reported_run": answer["report"]["run_id"]}),
+                Err(reason) => {
+                    json!({"kind": "surface_answer", "http_status": 200, "accepted": false, "reason": reason})
+                }
+            });
         }
         (
             StatusCode::OK,
@@ -622,6 +648,11 @@ impl Endpoint {
                         reference,
                         self.runner.active_run_id(reference),
                     );
+                #[cfg(test)]
+                super::retry_observation::record(
+                    session,
+                    || json!({"kind": "surface_decision", "first": first, "active_run_after_decision": self.runner.active_run_id(reference)}),
+                );
                 // The provider and model the request goes to, and the plan-note form that
                 // route carries (`runner::plan_notes`).
                 let provider = value["provider"].as_str().filter(|p| !p.is_empty());

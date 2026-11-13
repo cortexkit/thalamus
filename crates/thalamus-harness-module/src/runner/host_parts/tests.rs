@@ -32,7 +32,7 @@ fn a_rows_named_parts_are_marked_and_nothing_else() {
             {"type": "other", "part": "2", "kind": "image", "host": true},
         ])
     );
-    for role in ["assistant", "system", "synthetic"] {
+    for role in ["assistant", "system"] {
         let mut other = row(role);
         mark_row(&mut other, &facts);
         assert_eq!(other, row(role), "{role}");

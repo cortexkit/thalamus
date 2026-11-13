@@ -5,6 +5,9 @@
 //! marker, a module restart and a `--resume`, refusing what it can't render, and leaving a
 //! session whose plan names no compaction provider as it was.
 use super::*;
+
+#[path = "compaction/host_rows.rs"]
+mod host_rows;
 use crate::runner::test_providers::{attach_to_runner, Mc};
 use std::collections::BTreeMap;
 use std::time::Duration;

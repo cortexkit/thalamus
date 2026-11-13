@@ -450,8 +450,20 @@ output. Please continue and produce a user-visible response.]` (`host_code`
 `no_visible_output`), which it writes as a meta row of its own and merges into the user
 message before that answer. `session.read` with `include_display_facts`
 lists them as `host_parts` by stored part key, and the display row marks the same parts
-`host`. On OpenCode 2 a `tag_read` answer resolving into a native `synthetic` message says
-`host`; OpenCode 2's user messages have no per-part flag to mark. Pi marks nothing. Raw
+`host`. On OpenCode 2, only a native `synthetic` row whose entire text equals one of
+OpenCode 2.2.3's three fixed continuation sentences carries a code:
+`continued_after_interruption`, `continued_after_output_limit` or
+`continued_after_restart`. A delivery receipt naming a runner send excludes the row,
+even if its words match. Reads, display rows and `tag_read` name the same text part;
+other synthetic notes keep only the uncoded `tag_read` host fact. Compaction entries
+carry those three facts on pages and notices only after this process's Setup read
+`compaction-host-parts/v1` in the provider's catalog. The marks are outside every
+checksum and part digest; providers without the declaration receive the old bytes.
+Claude Code compaction entries use the journal's same part keys and only its two
+interrupt codes. Image notes remain unmarked there: they represent the person's
+attachment and must survive summaries, including a message whose only content is an
+image. Other Claude Code host facts remain read-only facts, not compaction marks.
+Pi marks nothing. Raw
 `session.history` entries carry no host facts. The facts are computed at each read and
 never stored, and model requests don't change.
 

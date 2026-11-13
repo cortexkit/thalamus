@@ -417,6 +417,8 @@ pub struct Compaction {
     /// here: its stored `ready` doesn't count ([`Self::load`]) and its next step calls
     /// Setup again, as the contract requires after a runner restart (S1, F3).
     setups: Mutex<HashMap<String, Option<String>>>,
+    /// Host-part support fixed by each session's Setup in this process, never stored.
+    host_parts: Mutex<HashMap<String, bool>>,
     /// Set by tests that compare requests built from kept entries with requests built
     /// afresh, on the runner that builds them afresh: the view library's plan is then
     /// also run again rather than taken from the estimate.
@@ -440,6 +442,7 @@ impl Compaction {
             declared: Mutex::new(HashMap::new()),
             statement_seqs: Mutex::new(HashMap::new()),
             setups: Mutex::new(HashMap::new()),
+            host_parts: Mutex::new(HashMap::new()),
             #[cfg(test)]
             fresh: std::sync::atomic::AtomicBool::new(false),
         }
@@ -475,6 +478,18 @@ impl Compaction {
             .entry(session_ref.to_owned())
             .or_default()
             .clone()
+    }
+
+    fn host_parts_declared(&self, session_ref: &str) -> bool {
+        // Before this process sends Setup, omit host-part facts. Omitting a fact does
+        // not erase it from the provider's existing knowledge. Adding a host fact
+        // later changes neither the entry checksum nor any part digest.
+        self.host_parts
+            .lock()
+            .expect("host parts")
+            .get(session_ref)
+            .copied()
+            .unwrap_or(false)
     }
 
     /// The session's state, to be changed and saved ([`Self::save`]) under its lock.
@@ -663,6 +678,14 @@ impl Compaction {
             .statement_seq_declared(&facts.provider, route)
             .await
             .then(new_statement_epoch);
+        let host_parts = self
+            .declares(
+                &facts.provider,
+                route,
+                cortexkit_role_compaction::COMPACTION_HOST_PARTS_PROVIDES,
+            )
+            .await
+            .unwrap_or(false);
         let named = Named::of(entries);
         let newest = named.newest().cloned();
         let (applied, statement_seq) = {
@@ -712,6 +735,10 @@ impl Compaction {
         let _guard = self.lock(session_ref).lock_owned().await;
         let mut stored = self.load(session_ref)?;
         stored.setup.entry_speaks_for = entry_speaks_for;
+        self.host_parts
+            .lock()
+            .expect("host parts")
+            .insert(session_ref.to_owned(), host_parts);
         stored.setup.signed_floor = signed_floor;
         stored.setup.notes_tokens = notes_declared.unwrap_or_else(|error| {
             tracing::info!(target: "runner", session_ref, provider = %facts.provider, %error,
@@ -1327,10 +1354,12 @@ impl Compaction {
                 let counting = self.counts.counting(&facts.model);
                 let speaks_for = stored.setup.entry_speaks_for;
                 let was_dirty = stored.outbox.dirty;
+                let entries =
+                    super::host_parts_as_declared(entries, self.host_parts_declared(session_ref));
                 let notice =
                     stored
                         .outbox
-                        .next(entries, applied, conditions, Some(&counting), speaks_for);
+                        .next(&entries, applied, conditions, Some(&counting), speaks_for);
                 // Suppressing a redundant write also settles its stored obligation.
                 if notice.is_some() || was_dirty != stored.outbox.dirty {
                     self.save(session_ref, &mut stored)?;
@@ -1967,11 +1996,12 @@ impl Compaction {
         let mut stored = self
             .load(session_ref)
             .map_err(|e| Refusal::new("internal", e, None))?;
+        let entries = super::host_parts_as_declared(entries, self.host_parts_declared(session_ref));
         let Some(served) = super::serve::serve(
             caller,
             method,
             request,
-            entries,
+            &entries,
             window,
             &facts.rules(),
             facts.check_floor(),
