@@ -82,6 +82,7 @@ impl Runner {
                         value["provider"].as_str().unwrap_or(""),
                         value["model"].as_str().unwrap_or(""),
                         hold_wait_max_s,
+                        value.get("warm_credential"),
                         super::answers::request_id(value),
                         |selection| refusals && selection.refusal().is_some(),
                     )
@@ -171,6 +172,7 @@ impl Runner {
             provider,
             model,
             hold_wait_max_s,
+            None,
             request_id,
             |_| withholds,
         )
@@ -181,12 +183,14 @@ impl Runner {
     /// [`Self::admit_account`] with the times and code of routing's refusal kept beside
     /// the admission, for a caller that passes them on. `withholds` decides from routing's
     /// answer whether the caller sends nothing on it.
+    #[allow(clippy::too_many_arguments)]
     async fn admit_selection(
         &self,
         session: &str,
         provider: &str,
         model: &str,
         hold_wait_max_s: Option<u64>,
+        warm_credential: Option<&Value>,
         request_id: Option<&str>,
         withholds: impl FnOnce(&crate::routing::Selection) -> bool,
     ) -> crate::routing::Selection {
@@ -224,6 +228,8 @@ impl Runner {
             Some(route) if route.model == model => route.provider.as_str(),
             _ => provider,
         };
+        let warm_credential = warm_credential
+            .filter(|_| run.model.as_ref().is_some_and(|route| route.model == model));
         // A run started under the caller's routing decision checked it with routing at
         // its start: its later requests for that same provider and model reuse that
         // answer, and any request it still makes carries the decision.
@@ -241,18 +247,23 @@ impl Runner {
                     provider,
                     model,
                     hold_wait_max_s,
+                    warm_credential,
                     request_id,
                 )
                 .await
             }
             (None, _) => {
+                let hint = relay
+                    .warm_hint(crate::routing::warm_credential(session, warm_credential))
+                    .await;
                 relay
-                    .select(
+                    .select_with_hint(
                         session,
                         &run.run_id,
                         provider,
                         model,
                         hold_wait_max_s,
+                        hint.as_deref(),
                         run.route_decision_id.as_deref(),
                         None,
                         || self.now(),
@@ -295,18 +306,64 @@ impl Runner {
         provider: &str,
         model: &str,
         hold_wait_max_s: Option<u64>,
+        warm_credential: Option<&Value>,
         request_id: &str,
     ) -> crate::routing::Selection {
-        let mut attempt = self.admission_attempt(session, request_id);
+        // A restarted module has unknown capabilities again. Replaying an admission
+        // must nevertheless repeat its original hint, including an explicit absence.
+        let (epoch, plan) = self.answer_scope(session);
+        let kept = self.store.read(session, |tx| {
+            tx.request_answer(
+                ADMISSION_ATTEMPT,
+                request_id,
+                epoch.as_deref(),
+                plan.as_deref(),
+            )
+        });
+        let hint = match kept {
+            Ok(Some(_)) => None,
+            Ok(None) => {
+                relay
+                    .warm_hint(crate::routing::warm_credential(session, warm_credential))
+                    .await
+            }
+            Err(_) => return crate::routing::Selection::of(Admission::Unavailable("store")),
+        };
+        let question = self.store.write(session, |tx| {
+            if let Some(kept) = tx.request_answer(
+                ADMISSION_ATTEMPT,
+                request_id,
+                epoch.as_deref(),
+                plan.as_deref(),
+            )? {
+                return Ok((
+                    kept["attempt"].as_u64().unwrap_or(0) as u32,
+                    kept["warm_credential"].as_str().map(str::to_owned),
+                ));
+            }
+            tx.keep_request_answer(
+                ADMISSION_ATTEMPT,
+                request_id,
+                &json!({"attempt": 0, "warm_credential": hint}),
+                epoch.as_deref(),
+                plan.as_deref(),
+                crate::now().0,
+            )?;
+            Ok((0, hint))
+        });
+        let Ok((mut attempt, hint)) = question else {
+            return crate::routing::Selection::of(Admission::Unavailable("store"));
+        };
         let mut asked = 0;
         loop {
             let selection = relay
-                .select(
+                .select_with_hint(
                     session,
                     &run.run_id,
                     provider,
                     model,
                     hold_wait_max_s,
+                    hint.as_deref(),
                     run.route_decision_id.as_deref(),
                     Some(crate::routing::admission_id(session, request_id, attempt)),
                     || self.now(),
@@ -319,37 +376,25 @@ impl Runner {
                 return selection;
             }
             attempt += 1;
-            self.keep_admission_attempt(session, request_id, attempt);
+            if !self.keep_admission_attempt(session, request_id, attempt, hint.as_deref()) {
+                return crate::routing::Selection::of(Admission::Unavailable("store"));
+            }
         }
     }
 
-    /// The attempt kept for plugin request `request_id`'s admission, 0 when none is: kept
-    /// among the session's request answers, so it lasts as long as an answer would and
-    /// is never read across a restore or a plan change.
-    fn admission_attempt(&self, session: &str, request_id: &str) -> u32 {
-        let (epoch, plan) = self.answer_scope(session);
-        self.store
-            .read(session, |tx| {
-                tx.request_answer(
-                    ADMISSION_ATTEMPT,
-                    request_id,
-                    epoch.as_deref(),
-                    plan.as_deref(),
-                )
-            })
-            .ok()
-            .flatten()
-            .and_then(|kept| kept["attempt"].as_u64())
-            .map_or(0, |attempt| attempt as u32)
-    }
-
-    fn keep_admission_attempt(&self, session: &str, request_id: &str, attempt: u32) {
+    fn keep_admission_attempt(
+        &self,
+        session: &str,
+        request_id: &str,
+        attempt: u32,
+        hint: Option<&str>,
+    ) -> bool {
         let (epoch, plan) = self.answer_scope(session);
         if let Err(error) = self.store.write(session, |tx| {
             tx.keep_request_answer(
                 ADMISSION_ATTEMPT,
                 request_id,
-                &json!({"attempt": attempt}),
+                &json!({"attempt": attempt, "warm_credential": hint}),
                 epoch.as_deref(),
                 plan.as_deref(),
                 crate::now().0,
@@ -357,7 +402,9 @@ impl Runner {
         }) {
             tracing::warn!(target: "routing", session_ref = session, %error,
                 "an account request's admission attempt could not be kept");
+            return false;
         }
+        true
     }
 
     /// The store's restore epoch and the session's plan identity, which a kept answer

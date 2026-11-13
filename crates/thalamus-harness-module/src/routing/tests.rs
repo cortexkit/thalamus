@@ -22,6 +22,7 @@ pub(crate) struct Fake {
     pub calls: Mutex<Vec<(String, String, Value)>>,
     pub answer: Mutex<Result<Value, Value>>,
     pub module: Mutex<Option<String>>,
+    pub capabilities: Mutex<Option<BTreeSet<String>>>,
     /// Discovery fails as when the daemon can't be reached.
     pub unreachable: std::sync::atomic::AtomicBool,
     account_pending: std::sync::atomic::AtomicBool,
@@ -42,6 +43,7 @@ impl Fake {
                 json!({"account":{"account_id":"a","credential_id":"c"}}),
             )),
             module: Mutex::new(Some("router".into())),
+            capabilities: Mutex::new(Some(BTreeSet::from(["account_warm_credential".into()]))),
             unreachable: std::sync::atomic::AtomicBool::new(false),
             account_pending: std::sync::atomic::AtomicBool::new(false),
             account_daemon: Mutex::new(None),
@@ -75,6 +77,9 @@ impl Fake {
 }
 #[async_trait]
 impl Provider for Fake {
+    fn capabilities(&self, _: &str) -> Option<BTreeSet<String>> {
+        self.capabilities.lock().unwrap().clone()
+    }
     async fn discover(&self) -> Result<String, Undiscovered> {
         if self.unreachable.load(Ordering::Relaxed) {
             return Err(Undiscovered::Unavailable);
@@ -1025,7 +1030,7 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
 /// Every log line the relay writes under its `routing` target, in order: its level and
 /// its fields by name.
 #[derive(Clone, Default)]
-struct RoutingLog(Arc<Mutex<Vec<Line>>>);
+pub(crate) struct RoutingLog(Arc<Mutex<Vec<Line>>>);
 
 impl crate::test_tracing::Capture for RoutingLog {
     fn event(&self, event: &tracing::Event<'_>) {
@@ -1056,7 +1061,10 @@ impl RoutingLog {
     }
 
     /// Every line logged so far at `level`, as its fields by name.
-    fn at(&self, level: tracing::Level) -> Vec<std::collections::BTreeMap<String, String>> {
+    pub(crate) fn at(
+        &self,
+        level: tracing::Level,
+    ) -> Vec<std::collections::BTreeMap<String, String>> {
         self.0
             .lock()
             .unwrap()
@@ -2178,6 +2186,189 @@ async fn the_plugins_hold_cap_is_forwarded_only_when_it_sent_one() {
         calls[1].2.get("hold_wait_max_s").is_none(),
         "routing keeps its default"
     );
+}
+
+#[tokio::test]
+async fn warm_hint_is_validated_gated_and_never_logged() {
+    let log = RoutingLog::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    let cases = [
+        None,
+        Some(json!("")),
+        Some(json!("private-too-long-".repeat(20))),
+        Some(json!("é".repeat(129))),
+        Some(json!({"private":"do-not-log"})),
+        Some(json!(7)),
+        Some(Value::Null),
+        Some(json!("oauth:anthropic:private-valid-hint")),
+        Some(json!("v".repeat(256))),
+    ];
+    for (i, value) in cases.iter().enumerate() {
+        let hint = relay
+            .warm_hint(warm_credential("warm-validation-session", value.as_ref()))
+            .await;
+        let result = relay
+            .select_with_hint(
+                "warm-validation-session",
+                "r",
+                "anthropic",
+                "opus",
+                Some(30),
+                hint.as_deref(),
+                None,
+                Some(format!("sample-admission-{i}")),
+                || 100,
+            )
+            .await;
+        assert!(matches!(result.admission, Admission::Chosen(_)));
+        let params = fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(_, op, _)| op == "route.account_for")
+            .unwrap()
+            .2
+            .clone();
+        let expected = if i >= 7 {
+            value.as_ref().cloned()
+        } else {
+            None
+        };
+        assert_eq!(params.get("warm_credential").cloned(), expected);
+        assert_eq!(params["hold_wait_max_s"], 30);
+        assert_eq!(params["provider"], "anthropic");
+        assert_eq!(params["model"], "opus");
+    }
+    let warnings: Vec<_> = log
+        .at(tracing::Level::WARN)
+        .into_iter()
+        .filter(|line| {
+            line.get("session_ref").map(String::as_str) == Some("warm-validation-session")
+        })
+        .collect();
+    assert_eq!(warnings.len(), 6, "{warnings:?}");
+    for line in warnings {
+        assert!(line["message"].contains("warm_credential"));
+        assert!(!format!("{line:?}").contains("private"));
+        assert!(!format!("{line:?}").contains('é'));
+    }
+    let info = log.at(tracing::Level::INFO);
+    assert!(!format!("{info:?}").contains("private-valid-hint"));
+    let answers: Vec<_> = info
+        .iter()
+        .filter(|line| {
+            line["message"] == "account request answered"
+                && line.get("session_ref").map(String::as_str) == Some("warm-validation-session")
+        })
+        .collect();
+    assert_eq!(answers.len(), 9);
+    assert!(answers
+        .iter()
+        .all(|line| line.contains_key("warm_hint_present")));
+    for names in [None, Some(BTreeSet::new())] {
+        *fake.capabilities.lock().unwrap() = names;
+        assert_eq!(relay.warm_hint(Some("x")).await, None);
+        let result = relay
+            .select_with_hint(
+                "s",
+                "r",
+                "anthropic",
+                "opus",
+                None,
+                relay.warm_hint(Some("x")).await.as_deref(),
+                None,
+                None,
+                || 100,
+            )
+            .await;
+        assert!(matches!(result.admission, Admission::Chosen(_)));
+        assert!(fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(_, op, _)| op == "route.account_for")
+            .unwrap()
+            .2
+            .get("warm_credential")
+            .is_none());
+    }
+}
+
+pub(crate) fn warm_vector(name: &str, bytes: &[u8]) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("test-vectors/routing-warm-credential-v1");
+    if std::env::var_os("THALAMUS_WRITE_WARM_VECTORS").is_some() {
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(name), bytes).unwrap();
+    } else {
+        assert_eq!(std::fs::read(root.join(name)).unwrap(), bytes, "{name}");
+    }
+}
+
+#[test]
+fn warm_samples_have_checksums() {
+    use sha2::{Digest, Sha256};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("test-vectors/routing-warm-credential-v1");
+    let sums = std::fs::read_to_string(root.join("SHA256SUMS")).unwrap();
+    assert_eq!(sums.lines().count(), 3);
+    for line in sums.lines() {
+        let (digest, name) = line.split_once("  ").unwrap();
+        assert_eq!(
+            digest,
+            format!(
+                "{:x}",
+                Sha256::digest(std::fs::read(root.join(name)).unwrap())
+            )
+        );
+    }
+}
+
+#[tokio::test]
+async fn warm_account_params_are_recorded_from_the_real_serializer() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    for hint in [Some("oauth:anthropic:made-up-cache"), None] {
+        let hint = relay.warm_hint(hint).await;
+        relay
+            .select_with_hint(
+                "made-up-session",
+                "made-up-run",
+                "anthropic",
+                "made-up-model",
+                Some(30),
+                hint.as_deref(),
+                None,
+                Some("made-up-admission".into()),
+                || 100,
+            )
+            .await;
+        let params = fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(_, op, _)| op == "route.account_for")
+            .unwrap()
+            .2
+            .clone();
+        assert_eq!(params.get("warm_credential").is_some(), hint.is_some());
+        warm_vector(
+            if hint.is_some() {
+                "account-with-hint.json"
+            } else {
+                "account-without-hint.json"
+            },
+            &serde_json::to_vec(&params).unwrap(),
+        );
+    }
 }
 
 /// A fork attempt's account request carries exactly the head's frozen route, its own

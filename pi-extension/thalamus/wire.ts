@@ -211,7 +211,7 @@ export type MarkerAnswer = {
 // report, relayed under the head's session scope. `refused` is routing's refusal, answered
 // only to a question that set `refusals`.
 export type RoutingBody =
-  | { op: "account_for"; provider: unknown; model: unknown; refusals?: true }
+  | { op: "account_for"; provider: unknown; model: unknown; warm_credential?: string; refusals?: true }
   | { op: "report"; sequence: number; report: unknown };
 export type RoutingChoice = {
   account_id: string;

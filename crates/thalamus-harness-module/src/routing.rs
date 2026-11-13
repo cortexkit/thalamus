@@ -125,6 +125,16 @@ pub(crate) trait Provider: Send + Sync {
     async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, CallFailure>;
     /// The routing module to ask, or why there is none to ask.
     async fn discover(&self) -> Result<String, Undiscovered>;
+    /// A snapshot of the router's advertised optional groups. Reading it never waits
+    /// for a describe response; unknown groups remain available to later readers.
+    fn capabilities(&self, _module: &str) -> Option<BTreeSet<String>> {
+        None
+    }
+    async fn target(&self) -> Result<(String, Option<BTreeSet<String>>), Undiscovered> {
+        let module = self.discover().await?;
+        let capabilities = self.capabilities(&module);
+        Ok((module, capabilities))
+    }
 }
 
 /// Why no routing module could be asked.
@@ -502,6 +512,21 @@ pub(crate) struct Selection {
 /// admitted and the first admission already moved that pin, the retry still expecting the
 /// old pin would be refused `pin_generation_conflict`.
 pub(crate) const DERIVED_ADMISSION_IDS: bool = true;
+
+/// A malformed optional hint must not prevent an account question. Credential ids
+/// name accounts, so the warning deliberately records no value.
+pub(crate) fn warm_credential<'a>(session: &str, value: Option<&'a Value>) -> Option<&'a str> {
+    let value = value?;
+    if let Some(id) = value
+        .as_str()
+        .filter(|id| !id.is_empty() && id.len() <= 256)
+    {
+        return Some(id);
+    }
+    tracing::warn!(target: "routing", session_ref = session,
+        "account_for warm_credential is not a nonempty string of at most 256 bytes; left out");
+    None
+}
 
 /// The admission id for attempt `attempt` (from 0) of plugin request `request_id` of
 /// `session`: a UUID made from a SHA-256 of the three, the same on every retry of the
@@ -993,6 +1018,50 @@ impl Relay {
         admission_id: Option<String>,
         now: impl Fn() -> u64,
     ) -> Selection {
+        self.select_with_hint(
+            session,
+            run,
+            provider,
+            model,
+            hold_wait_max_s,
+            None,
+            decision_id,
+            admission_id,
+            now,
+        )
+        .await
+    }
+
+    /// Freeze this decision before asking an idempotent admission. An account switch
+    /// can rewrite a whole conversation's prompt cache; only a declaring router may
+    /// receive the credential the session is already warm on.
+    pub(crate) async fn warm_hint(&self, hint: Option<&str>) -> Option<String> {
+        let hint = hint?;
+        let (_, capabilities) = tokio::time::timeout(TIMEOUT, self.provider.target())
+            .await
+            .ok()?
+            .ok()?;
+        capabilities
+            .as_ref()
+            .is_some_and(|names| {
+                names.contains(cortexkit_role_routing::capabilities::ACCOUNT_WARM_CREDENTIAL)
+            })
+            .then(|| hint.to_owned())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn select_with_hint(
+        self: &Arc<Self>,
+        session: &str,
+        run: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: Option<u64>,
+        warm_credential: Option<&str>,
+        decision_id: Option<&str>,
+        admission_id: Option<String>,
+        now: impl Fn() -> u64,
+    ) -> Selection {
         let counters = &self.counters.account_for;
         counters.total.fetch_add(1, Ordering::Relaxed);
         let mut expired = false;
@@ -1006,7 +1075,7 @@ impl Relay {
         };
         let id = admission_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let result = tokio::time::timeout(TIMEOUT, async {
-            let module = self.provider.discover().await.map_err(|why| match why {
+            let (module, _) = self.provider.target().await.map_err(|why| match why {
                 Undiscovered::NoRouter => AccountForError::NoRouter,
                 Undiscovered::Unavailable => AccountForError::Unavailable,
             })?;
@@ -1018,6 +1087,9 @@ impl Relay {
             // prompt cache expires); without it routing keeps its default.
             if let Some(seconds) = hold_wait_max_s {
                 params["hold_wait_max_s"] = json!(seconds);
+            }
+            if let Some(credential) = warm_credential {
+                params["warm_credential"] = json!(credential);
             }
             if let Some(decision) = decision_id {
                 params["decision_id"] = json!(decision);
@@ -1212,7 +1284,7 @@ impl Relay {
             _ => (None, None),
         };
         tracing::info!(target: "routing", session_ref = session, run_id = run, provider, model,
-            outcome, account_id, credential_id, routing_code = refused.as_deref(),
+            outcome, account_id, credential_id, warm_hint_present = warm_credential.is_some(), routing_code = refused.as_deref(),
             admission_id = %id,
             "account request answered");
         if admission.choice().is_null()
