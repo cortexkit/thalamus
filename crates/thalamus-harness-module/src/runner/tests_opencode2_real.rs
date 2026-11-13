@@ -54,6 +54,21 @@ struct RigVault {
     accessor: bool,
 }
 
+/// With `THALAMUS_STEP_RECORDS_DIR` set, have the rig's plugin record every model
+/// request's render under `<that folder>/<label>/`: the request as the plugin was handed
+/// it, what it rendered it from and the request as it left (the plugin's `record.ts`).
+/// The plugin's tests replay those records. The switch is the file the plugin reads in
+/// its server's state folder.
+fn record_steps(root: &std::path::Path, label: &str) {
+    let Some(out) = std::env::var_os("THALAMUS_STEP_RECORDS_DIR") else {
+        return;
+    };
+    let state = root.join("opencode2-server/state");
+    std::fs::create_dir_all(&state).unwrap();
+    let switch = json!({"until_ms": u64::MAX / 2, "dir": std::path::Path::new(&out).join(label)});
+    std::fs::write(state.join("thalamus-step-records.json"), switch.to_string()).unwrap();
+}
+
 /// The stand-in model: an OpenAI-compatible server on loopback that answers each turn
 /// (`TOOL_TURN` asks for one `bash` call first) and records every request it receives.
 fn stand_in_model(repo: &std::path::Path) -> (Kill, u16) {
@@ -282,6 +297,7 @@ impl Rig {
             .start_server()
             .await
             .unwrap_or_else(|error| panic!("the OpenCode 2 server did not start: {error}"));
+        record_steps(&root, label);
         Self {
             runner,
             running,

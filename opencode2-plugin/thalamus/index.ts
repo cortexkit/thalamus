@@ -27,6 +27,8 @@ import type {
 } from "./host.ts";
 import { branchMessages, differingParts, FORK_BASE_UNAVAILABLE, rebuildFromMarker, servedDigest, servedParts, servedRows } from "./fork.ts";
 import { rememberHostMedia } from "./host-media.ts";
+import { createRecorder, requestText } from "./record.ts";
+import type { Gathered, Recorder } from "./record.ts";
 import { carriesRides, placePlanNotes, renderWithPlan, UNRECORDED_RENDER_EPOCH, withoutParts, withRides } from "./render.ts";
 import type { Message } from "./render.ts";
 import { restoreRow } from "./restore.ts";
@@ -78,8 +80,13 @@ export type Waiting = {
 // which the module gives each server it starts and which outlives the server. A server
 // without one keeps none.
 export function outboxDirOf(env: NodeJS.ProcessEnv) {
+  const state = stateDirOf(env);
+  return state === undefined ? undefined : join(state, "thalamus-outbox");
+}
+// The server's own state folder, when it has one.
+function stateDirOf(env: NodeJS.ProcessEnv) {
   const state = env.XDG_STATE_HOME;
-  return typeof state === "string" && isAbsolute(state) ? join(state, "thalamus-outbox") : undefined;
+  return typeof state === "string" && isAbsolute(state) ? state : undefined;
 }
 // One tool request's wait. The module answers each `execute` or `wait` within its own
 // slice (under a minute), `pending` while the call still runs, so no request outlives
@@ -135,6 +142,8 @@ type Timing = {
   served?: NonNullable<StepRenderedBody["served"]>;
   // Where the render's time went, in microseconds by part (`StepRenderedBody.parts_us`).
   parts_us?: Record<string, number>;
+  // Set for a render that is being recorded (record.ts): what it gathers for its record.
+  record?: Gathered;
 };
 
 // How one answered request to the module went, kept by the answer it returned: the
@@ -510,6 +519,8 @@ export type ThalamusOptions = {
   clean?: () => Promise<Clean>;
   onError?: (error: unknown) => void;
   now?: () => number;
+  // Writes step records while its switch file says so (record.ts); none records nothing.
+  recorder?: Recorder;
 };
 
 // A registration OpenCode answers for a tool transform, which removes it.
@@ -522,6 +533,7 @@ export function createThalamus({
   clean = libraryClean,
   onError = (error) => process.stderr.write(`thalamus: ${(error as Error | undefined)?.message ?? error}\n`),
   now = Date.now,
+  recorder,
 }: ThalamusOptions) {
   // Each tool's definition as the server offers it, so a changed one is registered
   // again. OpenCode keeps one definition per name for the whole server. A definition is
@@ -705,8 +717,13 @@ export function createThalamus({
     // The request's render is timed from here to the hook's return; `timing` gets the
     // part spent waiting on the module's answer, which includes any wait on the session's
     // compaction provider, and the view the request rendered from.
+    // A recorded render keeps the request as it was handed over, taken before the render
+    // is timed and before anything changes it.
+    const recordDir = recorder?.wanted(event.sessionID);
+    const input = recordDir === undefined ? undefined : requestText(event);
     const started = now();
     const timing: Timing = { wait_ms: 0, view_version: null, missing: [], cached: false };
+    if (recordDir !== undefined) timing.record = {};
     try {
       await render(ctx, event, timing);
     } catch (error) {
@@ -730,6 +747,10 @@ export function createThalamus({
       view_version: timing.view_version, cached: timing.cached,
     };
     if (timing.parts_us) report.parts_us = timing.parts_us;
+    if (recordDir !== undefined) {
+      const { surface, rows, below } = timing.record!;
+      recorder!.write(recordDir, { session: event.sessionID, at_ms: Date.now(), input: input!, output: requestText(event), surface, rows, below });
+    }
     if (timing.missing.length) report.plan_notes_missing = timing.missing;
     if (timing.served) report.served = timing.served;
     setTimeout(() => {
@@ -742,6 +763,13 @@ export function createThalamus({
     const newest = newestId(event.messages);
     const surface = await surfaceOf(event.sessionID, true, event.model, newest, timing);
     timing.wait_ms = now() - asked;
+    if (timing.record) timing.record.surface = surface;
+    // The session's stored rows, as OpenCode answers them now.
+    const stored = async () => {
+      const answered = await ctx.session.context({ sessionID: event.sessionID });
+      if (timing.record) timing.record.rows = answered;
+      return answered;
+    };
     // Each part of the render after the module's answer is timed: `lap` ends the part
     // called `name` now and adds its microseconds to the report.
     const parts = (timing.parts_us ??= {});
@@ -754,7 +782,7 @@ export function createThalamus({
     timing.view_version = Number.isSafeInteger(surface.view_version) ? surface.view_version! : null;
     // A fork's request is the head's last request rebuilt, with the fork's own messages
     // after it.
-    if (surface.fork) return renderFork(ctx, event, surface.fork);
+    if (surface.fork) return renderFork(ctx, event, surface.fork, timing.record);
     // The lowering rules the plan's view renders by. A session without a view's epoch
     // renders by the rules every request was rendered by before epochs were recorded.
     const epoch = Number.isSafeInteger(surface.render_epoch) ? surface.render_epoch! : UNRECORDED_RENDER_EPOCH;
@@ -790,7 +818,7 @@ export function createThalamus({
     if (surface.plan) {
       rememberHostMedia(event.messages);
       lap("media");
-      rows = await ctx.session.context({ sessionID: event.sessionID });
+      rows = await stored();
       lap("rows");
       let messages: readonly Message[] = event.messages;
       // After a compaction marker, OpenCode builds the request only from the marker on.
@@ -800,6 +828,7 @@ export function createThalamus({
         marker = rows[0].id;
         const below = await keptBelow(event.sessionID, rows[0].id);
         timing.cached = below.cached;
+        if (timing.record) timing.record.below = below.texts;
         messages = [...below.rows.flatMap((row) => restoreRow(row, event.model)), ...messages];
         rows = [...below.rows, ...rows];
       }
@@ -812,7 +841,7 @@ export function createThalamus({
     // rides-only plan's `drop` names, on this request and every later one.
     const drop = surface.plan ? undefined : surface.ride_plan?.drop;
     if (drop && Object.keys(drop).length > 0) {
-      rows ??= await ctx.session.context({ sessionID: event.sessionID });
+      rows ??= await stored();
       event.messages = asRequestMessages(withoutParts(event.messages, rows, drop));
     }
     // The sends the module delivered with a tool result follow that result, on this
@@ -821,7 +850,7 @@ export function createThalamus({
     // answers a session without one.
     const items = surface.plan?.items ?? surface.ride_plan?.items;
     if (carriesRides(items)) {
-      rows ??= await ctx.session.context({ sessionID: event.sessionID });
+      rows ??= await stored();
       event.messages = asRequestMessages(withRides(event.messages, rows, items, epoch));
     }
     lap("rides");
@@ -867,7 +896,7 @@ export function createThalamus({
   // the digest recorded when it was served. Only an exact rebuild goes out, with the
   // fork's earlier questions and answers and its new question after it; anything else is
   // refused `fork_base_unavailable`, so a fork never sends near-identical bytes.
-  async function renderFork(ctx: HostContext, event: SessionContext, fork: ForkStep) {
+  async function renderFork(ctx: HostContext, event: SessionContext, fork: ForkStep, record?: Gathered) {
     const base = fork.surface;
     const epoch = Number.isSafeInteger(base.render_epoch) ? base.render_epoch! : UNRECORDED_RENDER_EPOCH;
     // The auth plugin writes the head's turn notes into the fork's request too, as it did
@@ -879,12 +908,15 @@ export function createThalamus({
     const tools = Array.isArray(base.tools) ? base.tools.filter((tool) => typeof tool?.name === "string") : [];
     const offered: SessionContext["tools"] = event.tools ?? {};
     if (tools.some((tool) => !offered[tool.name])) throw failure(FORK_BASE_UNAVAILABLE);
-    const cut = servedRows(await ctx.session.context({ sessionID: fork.head }), { newest: fork.newest, marker: fork.marker });
+    const headRows = await ctx.session.context({ sessionID: fork.head });
+    if (record) record.rows = headRows;
+    const cut = servedRows(headRows, { newest: fork.newest, marker: fork.marker });
     if (!cut) throw failure(FORK_BASE_UNAVAILABLE);
     let rows: StoredRow[] = cut;
     let messages: readonly Message[] = rebuildFromMarker(cut, event.model);
     if (fork.marker !== null) {
       const below = await keptBelow(fork.head, fork.marker);
+      if (record) record.below = below.texts;
       messages = [...below.rows.flatMap((row) => restoreRow(row, event.model)), ...messages];
       rows = [...below.rows, ...rows];
     }
@@ -922,10 +954,10 @@ export function createThalamus({
   // OpenCode served it, and a row is parsed here from that text, so its objects keep
   // OpenCode's own key order: a message rebuilt from it is the same bytes OpenCode built
   // for that row before the marker.
-  const kept = new Map<string, { marker: string; rows: StoredRow[] }>();
+  const kept = new Map<string, { marker: string; rows: StoredRow[]; texts: string[] }>();
   async function keptBelow(sessionID: string, marker: string) {
     const cached = kept.get(sessionID);
-    if (cached?.marker === marker) return { rows: cached.rows, cached: true };
+    if (cached?.marker === marker) return { rows: cached.rows, texts: cached.texts, cached: true };
     const answer = await call("/oc2/rows", { session_id: sessionID, marker });
     const texts = answer?.row_texts;
     if (!Array.isArray(texts) || !texts.every((text) => typeof text === "string")) throw failure("thalamus_rows_unavailable");
@@ -935,8 +967,8 @@ export function createThalamus({
     } catch {
       throw failure("thalamus_rows_unavailable");
     }
-    kept.set(sessionID, { marker, rows });
-    return { rows, cached: false };
+    kept.set(sessionID, { marker, rows, texts });
+    return { rows, texts, cached: false };
   }
 
   // OpenCode writes a compaction marker only when the module asks it to (the module
@@ -1034,7 +1066,7 @@ export function setupWith(ctx: HostContext, makeCall: () => ModuleCall) {
   let broken: Error | undefined;
   try {
     const call = makeCall();
-    thalamus = createThalamus({ call });
+    thalamus = createThalamus({ call, recorder: createRecorder(stateDirOf(process.env)) });
     // Auth plugins on this server choose accounts through routing, per session.
     installRouting(call);
   } catch (error) {

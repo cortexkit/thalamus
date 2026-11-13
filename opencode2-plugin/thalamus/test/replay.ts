@@ -1,0 +1,122 @@
+// Replaying step records (record.ts): each recorded model request is rendered again from
+// what its render was handed, and the request it leaves is compared with the recorded one
+// byte for byte. It is how a change to the render is shown to leave every request a
+// session already sent as it was.
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
+import type { HostContext, RequestMessage, SessionContext } from "../host.ts";
+import { rememberHostMedia, resetHostMediaForTests } from "../host-media.ts";
+import { requestText } from "../record.ts";
+import type { StepRecord } from "../record.ts";
+import type { ModuleCall } from "../wire.ts";
+import { fake } from "./fakes.ts";
+
+// The hook under replay: what `createThalamus` returns, as far as a replay uses it.
+export type Rendering = { context(ctx: HostContext, event: SessionContext): Promise<unknown> };
+// Builds the hook for one session's replay around the stand-in module's `call`.
+export type Make = (call: ModuleCall) => Rendering;
+
+// One recorded session: its records in the order they were rendered.
+export type RecordedSession = { name: string; records: StepRecord[] };
+
+// The recorded sessions under `dir`. A session is either a folder of record files, as the
+// plugin writes them (`<dir>/.../<session>/<n>-<at>.json`), or one packed file
+// `<name>.jsonl.gz` holding a record per line.
+export function recordedSessions(dir: string): RecordedSession[] {
+  const sessions: RecordedSession[] = [];
+  const walk = (folder: string, name: string) => {
+    const entries = readdirSync(folder).sort();
+    const records = entries.filter((entry) => entry.endsWith(".json"))
+      .map((entry) => JSON.parse(readFileSync(join(folder, entry), "utf8")) as StepRecord);
+    if (records.length) sessions.push({ name, records });
+    for (const entry of entries) {
+      const path = join(folder, entry);
+      if (entry.endsWith(".jsonl.gz")) {
+        const lines = gunzipSync(readFileSync(path)).toString("utf8").split("\n").filter((line) => line !== "");
+        sessions.push({ name: join(name, entry.slice(0, -".jsonl.gz".length)), records: lines.map((line) => JSON.parse(line) as StepRecord) });
+      } else if (statSync(path).isDirectory()) {
+        walk(path, join(name, entry));
+      }
+    }
+  };
+  walk(dir, "");
+  for (const session of sessions) session.records.sort((a, b) => a.n - b.n);
+  return sessions;
+}
+
+// Where two texts first differ, with a little of each around it, for a failure's message.
+export function firstDifference(expected: string, actual: string) {
+  let at = 0;
+  while (at < expected.length && at < actual.length && expected[at] === actual[at]) at++;
+  const around = (text: string) => JSON.stringify(text.slice(Math.max(0, at - 80), at + 80));
+  return `at character ${at} of ${expected.length} (rendered ${actual.length}): recorded ${around(expected)}, rendered ${around(actual)}`;
+}
+
+// What replaying one session found.
+export type Replayed = {
+  // Records whose replayed request equals the recorded one.
+  same: number;
+  // Records that differ, or whose render threw, each with why.
+  different: { n: number; why: string }[];
+  // The stand-in's count of what the hook asked for, by route, and of its reads of the
+  // session's rows from the host.
+  calls: Record<string, number>;
+  host_reads: number;
+};
+
+// A stand-in for OpenCode's `Media.Asset`. An image below a compaction marker is rebuilt
+// as an instance of OpenCode's own class, which the plugin learns from a request that
+// carries one (host-media.ts). A record holds requests as JSON, where an asset is its
+// plain fields, so a replay teaches the plugin this class first: it has the same fields,
+// and so the same JSON.
+class RecordedAsset {
+  readonly source: unknown;
+  constructor(encoded: { source: unknown }) {
+    this.source = encoded.source;
+  }
+}
+class RecordedMessage {
+  readonly role = "user";
+  readonly content = [{ type: "media", media: new RecordedAsset({ source: { type: "base64", data: "", mediaType: "image/png" } }) }];
+}
+
+// Render `session`'s records again in order through one hook and compare each with its
+// recorded request. The stand-in module answers a step with the record's own answer and
+// the host answers the record's own rows, so a render that asks for neither still gets
+// the same request to work on.
+export async function replay(session: RecordedSession, make: Make): Promise<Replayed> {
+  let current: StepRecord | undefined;
+  const found: Replayed = { same: 0, different: [], calls: {}, host_reads: 0 };
+  const call = fake<ModuleCall>(async (path: string) => {
+    found.calls[path] = (found.calls[path] ?? 0) + 1;
+    if (path === "/oc2/surface") return current!.surface;
+    if (path === "/oc2/rows") return { row_texts: current!.below };
+    return {};
+  });
+  const ctx = fake<HostContext>({
+    session: {
+      async context() {
+        found.host_reads += 1;
+        return current!.rows ?? [];
+      },
+    },
+  });
+  resetHostMediaForTests();
+  rememberHostMedia([fake<RequestMessage>(new RecordedMessage())]);
+  const hook = make(call);
+  for (const record of session.records) {
+    current = record;
+    const event = fake<SessionContext>({ sessionID: record.session, ...JSON.parse(record.input) });
+    try {
+      await hook.context(ctx, event);
+    } catch (error) {
+      found.different.push({ n: record.n, why: `the render threw ${(error as { code?: string })?.code ?? String(error)}` });
+      continue;
+    }
+    const rendered = requestText(event);
+    if (rendered === record.output) found.same += 1;
+    else found.different.push({ n: record.n, why: firstDifference(record.output, rendered) });
+  }
+  return found;
+}

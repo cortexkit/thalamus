@@ -1,0 +1,38 @@
+# Step records
+
+Each `<test>.<k>.jsonl.gz` holds one recorded session: every model request the plugin
+rendered for it, one record per line, in order. A record is what the plugin's own
+recorder wrote (`../../record.ts`): the request as the `context` hook received it, the
+module's answer, the stored rows the render read, and the request as the hook left it.
+
+They were recorded on a real OpenCode 2.2.3 server by the module's real-host tests
+(`runner::tests_opencode2_real`), whose model is a stand-in. They hold no conversation
+of a person.
+
+- `../same-bytes.test.ts` renders every recorded request again and requires the
+  recorded bytes.
+- `../number.test.ts` numbers every recorded request's messages from the request alone
+  and requires the numbers the module's plan gave them.
+
+## Recording them again
+
+Record when a change to the module or the plugin is meant to change what a request
+holds. Run the real-host tests with `THALAMUS_STEP_RECORDS_DIR` naming an empty folder,
+then pack it:
+
+```sh
+THALAMUS_STEP_RECORDS_DIR=<folder> THALAMUS_OPENCODE2_BIN=<opencode> \
+  cargo nextest run --locked -p thalamus-harness-module --features test-support --lib \
+  --run-ignored only -E 'test(/tests_opencode2_real/) and not test(/long_session_cost/)'
+python3 pack.py <folder> .
+```
+
+`pack.py` leaves out a test whose records are larger than 3 MB together and names it:
+the tests that measure a request's cost on sessions of a thousand messages and more
+record hundreds of megabytes.
+
+## Recordings of live sessions
+
+A recording of a live agent holds its conversation. It is never committed and never
+leaves the machine it was made on. Both tests also replay a folder named by
+`THALAMUS_STEP_RECORDS`.
