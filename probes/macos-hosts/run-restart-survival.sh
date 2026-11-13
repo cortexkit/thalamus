@@ -37,6 +37,10 @@ for name in sys.stdin.buffer.read().split(b"\0"):
   fi
   mkdir -p "$destination"
   git -C "$repository" archive "$revision" | tar -x -C "$destination"
+  # tar gives every file the commit's time, and cargo decides what to rebuild by file
+  # time. A commit made before the last build here finished would then look already
+  # built, and the rig would test the previous commit's code. Stamp the sources now.
+  find "$destination" -path "$destination/target" -prune -o -type f -exec touch {} +
   git -C "$destination" init -q
   git -C "$repository" rev-parse --path-format=absolute --git-path objects > "$destination/.git/objects/info/alternates"
   git -C "$destination" update-ref --no-deref HEAD "$revision"
