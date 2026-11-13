@@ -68,6 +68,10 @@ pub(crate) struct StandInHost {
     /// Take the next delivery without storing its message or confirming it landed, as a
     /// host that parks a prompt until it runs it does.
     pub park_next_delivery: Mutex<bool>,
+    /// While set, every delivery is refused before the ledger records it, as by a host
+    /// that can't take one for the session yet (a held Pi whose extension hasn't opened
+    /// the session again).
+    pub refuse_deliveries: std::sync::atomic::AtomicBool,
     /// Pause one point read so a test can act while the runner waits on the host.
     pub pause_next_message: Mutex<
         Option<(
@@ -167,6 +171,7 @@ impl StandInHost {
             fail_withdraw: Mutex::new(false),
             hold_next_handoff: Mutex::new(false),
             park_next_delivery: Mutex::new(false),
+            refuse_deliveries: std::sync::atomic::AtomicBool::new(false),
             pause_next_message: Mutex::new(None),
             pause_next_refused_prompt: Mutex::new(None),
             point_reads: std::sync::atomic::AtomicUsize::new(0),
@@ -566,6 +571,9 @@ impl host::Host for StandInHost {
         })
     }
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
+        if self.refuse_deliveries.load(Ordering::SeqCst) {
+            return Err(DeliverError::SessionGone);
+        }
         if self.keys.lock().unwrap().get(key) != Some(&request.session.0) {
             return Err(DeliverError::NotAdmitted);
         }

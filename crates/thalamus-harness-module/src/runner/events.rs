@@ -919,10 +919,17 @@ impl Runner {
                 }
             }
             Err(failure) if !failure.permanent => return Err(failure.into()),
-            Err(failure) => {
-                tracing::info!(target: "runner", session_ref, reason = %failure.reason,
-                    "a session on a held host resumes once its host knows it again");
-            }
+            Err(failure) => match self.host_for(&session)?.awaiting_reattach(&failure.reason) {
+                Some(waiting) => {
+                    tracing::info!(target: "runner", session_ref, code = %failure.reason, "{waiting}");
+                }
+                // Nothing says this session resumes: it stays as it is, and its runs end
+                // only from its host's evidence.
+                None => {
+                    tracing::warn!(target: "runner", session_ref, code = %failure.reason,
+                        "a session on a held host was refused its resume for good; it is left as it is, its runs ending only from its host's evidence");
+                }
+            },
         }
         self.drain_deferred_interrupts(session_ref, guard).await?;
         // Recovery is done once the session resumed: it seals nothing, so its first
@@ -1650,6 +1657,14 @@ impl Runner {
                         .record(&DeliveryId(send.delivery_id.clone()))?
                     {
                         Some(receipt) => receipt,
+                        // A host its holder keeps, and that isn't known to have ended,
+                        // took nothing: the hand-over was refused before its ledger
+                        // recorded the delivery, so the prompt is provably not lost. Such
+                        // a host can't take it only until it knows the session again (a
+                        // held Pi whose extension hasn't opened the session in this
+                        // instance yet), and its runs end only from its own evidence.
+                        // The send waits as it is, and a later observation hands it over.
+                        None if holder_managed && state != host::HostState::Ended => continue,
                         None => {
                             send.delivered = Some(Delivered::new("unknown"));
                             changed_sends.push(index);

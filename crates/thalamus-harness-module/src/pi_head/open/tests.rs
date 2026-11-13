@@ -8,6 +8,7 @@ mod agent_streams;
 mod export;
 mod intake;
 mod moved;
+mod reopen;
 
 struct Source {
     calls: AtomicUsize,

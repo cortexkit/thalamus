@@ -280,6 +280,13 @@ pub trait Host: Send + Sync {
     ) -> bool {
         false
     }
+    /// When a held session's resume after a restart ([`Host::holder_managed`]) is refused
+    /// with `refusal` only because the session isn't attached in this module instance yet,
+    /// and the host's own side attaches it again by itself: what the log says about it.
+    /// `None` for any other refusal, which says nothing about the session ever resuming.
+    fn awaiting_reattach(&self, _refusal: &str) -> Option<&'static str> {
+        None
+    }
     /// One page of the native session `native`'s history on this host, newest first, read
     /// from `cursor` (`None` for the newest page): what a session of a restored store is
     /// checked against ([`super::restored::reconcile`]). A host that can't list a

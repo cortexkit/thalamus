@@ -775,3 +775,177 @@ async fn a_held_hosts_end_settles_the_delivery_handed_to_it() {
     assert_eq!(ended["state"], "interrupted", "{ended}");
     assert_eq!(ended["reason"], "host_gone_at_start", "{ended}");
 }
+
+/// The owner's send `wire_send_id`, as its record stands.
+fn send_record(f: &Fixture, wire_send_id: &str) -> SendRecord {
+    let key = owner().session_ref().unwrap();
+    let sends: Vec<SendRecord> = f.runner.store.read(&key, |tx| tx.sends()).unwrap();
+    let id = json!(wire_send_id).to_string();
+    sends
+        .into_iter()
+        .find(|send| send.send_id.ends_with(&format!(",{id}]")))
+        .expect("the send's record")
+}
+
+/// How many times the held host was given `text`: still in its inbox, or stored.
+fn given_to_host(f: &Fixture, text: &str) -> usize {
+    f.host
+        .sessions
+        .lock()
+        .unwrap()
+        .values()
+        .fold(0, |count, s| {
+            count
+                + s.inbox.iter().filter(|(_, _, given)| given == text).count()
+                + s.rows
+                    .iter()
+                    .filter(|row| row.to_string().contains(text))
+                    .count()
+        })
+}
+
+/// A turn on the held host that finished, then a send `held` accepted while the session's
+/// first history intake ran, which holds a send that would start a run: recorded with its
+/// run pending, never handed to the host, so the ledger has no receipt of it.
+async fn recorded_and_never_handed(f: &Fixture) -> SendRecord {
+    let key = owner().session_ref().unwrap();
+    f.call(&owner(), "session.send", send("first turn", "first"))
+        .await
+        .unwrap();
+    f.observe(&key).await;
+    f.host.answer(&f.host.only(), "first answer");
+    f.observe(&key).await;
+    assert!(f.runner.begin_intake(&key));
+    f.call(&owner(), "session.send", send("held prompt", "held"))
+        .await
+        .unwrap();
+    let held = send_record(f, "held");
+    assert!(f
+        .ledger
+        .lock()
+        .unwrap()
+        .record(&DeliveryId(held.delivery_id.clone()))
+        .unwrap()
+        .is_none());
+    assert_eq!(run_state(f, &json!(held.run_id)), "pending");
+    held
+}
+
+/// A send the last instance recorded and never handed over waits, after the restart,
+/// while its held host doesn't know the session yet (as a held Pi doesn't until its
+/// extension opens the session again): its prompt is kept, it isn't recorded as lost and
+/// its run stays open. Once the host knows the session again, the prompt goes over, once.
+#[tokio::test]
+async fn a_send_never_handed_before_a_restart_waits_for_its_held_host_to_know_the_session() {
+    let mut f = held_fixture();
+    let key = owner().session_ref().unwrap();
+    let held = recorded_and_never_handed(&f).await;
+
+    // The module restarts. The held host outlived it but doesn't know the session yet, so
+    // the recovery's resume is refused for good, as an adopted Pi's is.
+    let known = std::mem::take(&mut *f.host.keys.lock().unwrap());
+    *f.host.refuse.lock().unwrap() = Some(json!({"ok": false, "error": "resume_unsupported"}));
+    f.restart();
+    f.runner.recover().await.unwrap();
+    f.observe(&key).await;
+    let waiting = send_record(&f, "held");
+    assert_eq!(waiting.prompt.as_deref(), Some("held prompt"));
+    assert!(
+        waiting.delivered.is_none(),
+        "a send never handed over was recorded as {:?}",
+        waiting.delivered
+    );
+    assert_eq!(run_state(&f, &json!(held.run_id)), "pending");
+    assert_eq!(given_to_host(&f, "held prompt"), 0);
+
+    // The host knows the session again: the prompt goes over, and its run starts.
+    *f.host.keys.lock().unwrap() = known;
+    f.observe(&key).await;
+    assert!(matches!(
+        receipt(&f, &json!(held.run_id)).state,
+        ReceiptState::HandedToHost | ReceiptState::Landed { .. }
+    ));
+    assert_eq!(status(&f, &json!(held.run_id)).await["state"], "active");
+    assert_ne!(
+        delivered(&f, &json!(held.run_id)).as_deref(),
+        Some("unknown")
+    );
+    assert_eq!(given_to_host(&f, "held prompt"), 1);
+}
+
+/// A send never handed over on a held session that has ended is recorded as lost
+/// (`unknown`) and its run ends, as on any host: an ended session takes nothing more.
+#[tokio::test]
+async fn a_send_never_handed_on_an_ended_held_session_is_recorded_lost() {
+    let f = held_fixture();
+    let key = owner().session_ref().unwrap();
+    let held = recorded_and_never_handed(&f).await;
+    f.runner
+        .store
+        .write(&key, |tx| {
+            let mut session: SessionRecord = tx.session()?.unwrap();
+            session.ended_reason = Some("closed".into());
+            tx.put_session(&session, f.runner.now())
+        })
+        .unwrap();
+    // The intake's end observes the session.
+    f.runner.end_intake(&key).await;
+    assert_eq!(
+        delivered(&f, &json!(held.run_id)).as_deref(),
+        Some("unknown")
+    );
+    assert_eq!(run_state(&f, &json!(held.run_id)), "interrupted");
+    assert_eq!(given_to_host(&f, "held prompt"), 0);
+}
+
+/// A send never handed over whose hand-over the host refuses before its ledger records
+/// it, observed once the session's first history intake ends, on `f`. Answers the send.
+async fn hand_over_refused(f: &Fixture) -> SendRecord {
+    let key = owner().session_ref().unwrap();
+    let held = recorded_and_never_handed(f).await;
+    f.host
+        .refuse_deliveries
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // The intake's end observes the session, which tries the hand-over again.
+    f.runner.end_intake(&key).await;
+    held
+}
+
+/// On a host its holder keeps, a hand-over the host can't take yet leaves the send
+/// waiting, untouched, and the next observation after the host takes deliveries again
+/// hands it over.
+#[tokio::test]
+async fn a_refused_hand_over_on_a_held_host_leaves_the_send_waiting() {
+    let f = held_fixture();
+    let key = owner().session_ref().unwrap();
+    let held = hand_over_refused(&f).await;
+    let waiting = send_record(&f, "held");
+    assert_eq!(waiting.prompt.as_deref(), Some("held prompt"));
+    assert!(waiting.delivered.is_none(), "{:?}", waiting.delivered);
+    assert_eq!(run_state(&f, &json!(held.run_id)), "pending");
+    assert_eq!(given_to_host(&f, "held prompt"), 0);
+
+    f.host
+        .refuse_deliveries
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    f.observe(&key).await;
+    assert_eq!(status(&f, &json!(held.run_id)).await["state"], "active");
+    assert_eq!(given_to_host(&f, "held prompt"), 1);
+}
+
+/// The same refused hand-over on a host no holder keeps records the send as lost
+/// (`unknown`) and ends its run `handoff_failed`: only a held host's own evidence ends a
+/// held run, and this host is not held.
+#[tokio::test]
+async fn a_refused_hand_over_on_a_host_no_holder_keeps_is_recorded_lost() {
+    let f = fixture();
+    let held = hand_over_refused(&f).await;
+    assert_eq!(
+        delivered(&f, &json!(held.run_id)).as_deref(),
+        Some("unknown")
+    );
+    let ended = status(&f, &json!(held.run_id)).await;
+    assert_eq!(ended["state"], "interrupted", "{ended}");
+    assert_eq!(ended["reason"], "handoff_failed", "{ended}");
+    assert_eq!(given_to_host(&f, "held prompt"), 0);
+}
