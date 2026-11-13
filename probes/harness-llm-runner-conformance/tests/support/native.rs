@@ -731,7 +731,7 @@ pub fn record_native_message_schema(root: &Path, name: &str) -> Result<(), Harne
 }
 
 /// The module store's reference for kit session `name`.
-fn session_reference(name: &str) -> Result<String, HarnessError> {
+pub(super) fn session_reference(name: &str) -> Result<String, HarnessError> {
     let binding = thalamus_harness_module::runner::Binding {
         identity: subc_protocol::BindIdentity::new(harness(), bound_name(name)),
         principal: None,
