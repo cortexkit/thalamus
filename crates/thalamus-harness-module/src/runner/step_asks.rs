@@ -94,6 +94,33 @@ impl Runner {
             Ok(false) => {}
             Err(_) => return Some("unknown"),
         }
+        self.session_asks(session_ref)
+    }
+
+    /// Why the first model request of the run a prompt starts must ask the module, when
+    /// the prompt is admitted: `plan` while a plan change is pending or due (a run's
+    /// first request is where it is offered, reconciled and told of in a note), or what
+    /// [`Runner::step_asks`] names except `send`: a send that waits for a tool result
+    /// has none to ride at a run's start. `None` when the run starts with nothing to do
+    /// at its first request, which then appends the prompt to the session's last request
+    /// like any other.
+    pub(crate) fn run_start_asks(&self, session_ref: &str) -> Option<&'static str> {
+        match self.session(session_ref) {
+            Ok(Some(session)) => {
+                let change = &session.change;
+                if change.pending.is_some() || change.flush_requested || change.reconcile.is_some()
+                {
+                    return Some("plan");
+                }
+            }
+            Ok(None) | Err(_) => return Some("unknown"),
+        }
+        self.session_asks(session_ref)
+    }
+
+    /// What makes the session's next request ask whether or not it carries a tool
+    /// result.
+    fn session_asks(&self, session_ref: &str) -> Option<&'static str> {
         // Read from the newest accepted plan, as fork admission reads it, so a plan
         // change that adds a fork caller during a run counts from the next tool call.
         match self.store.read(session_ref, |tx| tx.fork_callers()) {
@@ -146,6 +173,48 @@ mod tests {
         assert_eq!(rig.runner.step_asks(&rig.key), Some("view"));
         rig.step(&system, &tools).await;
         assert_eq!(rig.runner.step_asks(&rig.key), None);
+    }
+
+    /// A run's first request has something to ask for while the session's Setup is owed,
+    /// while a view waits and while a plan change is pending; a send that waits for a
+    /// tool result is no reason at a run's start, though it is for the request that
+    /// follows a tool result.
+    #[tokio::test]
+    async fn a_runs_first_request_asks_for_what_a_run_start_owes() {
+        let shape = Shape::Opencode2;
+        let (system, tools) = surface();
+        let mut rig = Rig::new(shape, shape.turns(0, 6, 3, 1_000)).await;
+        rig.index();
+        assert_eq!(rig.runner.run_start_asks(&rig.key), Some("setup"));
+        rig.step(&system, &tools).await;
+        assert_eq!(rig.runner.run_start_asks(&rig.key), None);
+
+        let kept = rig.next() - 6;
+        rig.hand_over(kept).await;
+        assert_eq!(rig.runner.run_start_asks(&rig.key), Some("view"));
+        rig.step(&system, &tools).await;
+        assert_eq!(rig.runner.run_start_asks(&rig.key), None);
+
+        let flush = |requested: bool| {
+            rig.runner
+                .store
+                .write(&rig.key, |tx| {
+                    let mut session: SessionRecord = tx.session()?.unwrap();
+                    session.change.flush_requested = requested;
+                    tx.put_session(&session, 1)?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        flush(true);
+        assert_eq!(rig.runner.run_start_asks(&rig.key), Some("plan"));
+        assert_eq!(rig.runner.step_asks(&rig.key), None);
+        flush(false);
+        assert_eq!(rig.runner.run_start_asks(&rig.key), None);
+        assert_eq!(
+            rig.runner.run_start_asks("no-such-session"),
+            Some("unknown")
+        );
     }
 
     /// A session whose plan names a fork caller asks at every request, from the moment

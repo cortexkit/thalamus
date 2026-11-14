@@ -3281,18 +3281,14 @@ async fn real_opencode2_a_short_answers_request_is_the_full_answers_request() {
         );
     }
     // Either way, each request says whether it had anything to ask the module for. A
-    // session's first request knows nothing yet, the request that follows the tool's
-    // result has nothing to ask for and misses nothing, and a turn's first request asks.
+    // session's first request knows nothing yet. The request that follows the tool's
+    // result has nothing to ask for and misses nothing, and neither has a later turn's
+    // first request: its prompt's admission said nothing waits at the run's start.
     for asked in &asked {
         let must: Vec<&Value> = asked.iter().map(|asked| &asked["must"]).collect();
         assert_eq!(
             must,
-            [
-                &json!("no_facts"),
-                &Value::Null,
-                &json!("run_start"),
-                &json!("run_start")
-            ],
+            [&json!("no_facts"), &Value::Null, &Value::Null, &Value::Null],
             "{asked:?}"
         );
         assert!(
@@ -3310,13 +3306,14 @@ async fn real_opencode2_a_short_answers_request_is_the_full_answers_request() {
     );
 }
 
-/// With `unasked_steps` on, a model request that follows a tool result goes out without
-/// asking the module, when the module said ahead that nothing waits for it. The same
+/// With `unasked_steps` on, a model request goes out without asking the module when the
+/// module said ahead that nothing waits for it: one that follows a tool result (the tool
+/// call's answer says so), and a run's first (the prompt's admission says so). The same
 /// three turns (the second and third each with a tool call) run on a module that
-/// answers every request short and on one that lets such a request go. Every message of
-/// every request the model received must be the same bytes on both; on the second, each
-/// request that follows a tool result must report that it went out unasked, and the
-/// module must have been asked for a surface by the other three requests only.
+/// answers every request short and on one that lets such requests go. Every message of
+/// every request the model received must be the same bytes on both; on the second, every
+/// request after the session's first must report that it went out unasked, and the
+/// module must have been asked for a surface by that first request only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_request_after_a_tool_result_goes_out_without_asking() {
@@ -3422,8 +3419,8 @@ async fn real_opencode2_a_request_after_a_tool_result_goes_out_without_asking() 
         "{:?}",
         received[1][4]
     );
-    // Asked every time, no request says it went out unasked; the two that follow a tool
-    // result had nothing to ask for.
+    // Asked every time, no request says it went out unasked; every one after the
+    // session's first had nothing to ask for.
     let went_unasked = |asked: &[Value]| -> Vec<bool> {
         asked
             .iter()
@@ -3431,20 +3428,22 @@ async fn real_opencode2_a_request_after_a_tool_result_goes_out_without_asking() 
             .collect()
     };
     assert_eq!(went_unasked(&asked[0]), [false; 5], "{:?}", asked[0]);
-    for n in [2, 4] {
+    for n in 1..5 {
         assert!(asked[0][n].get("must").is_none(), "{:?}", asked[0]);
+        assert!(asked[0][n].get("missed").is_none(), "{:?}", asked[0]);
     }
+    assert_eq!(asked[0][0]["must"], "no_facts", "{:?}", asked[0]);
     assert_eq!(
         went_unasked(&asked[1]),
-        [false, false, true, false, true],
+        [false, true, true, true, true],
         "{:?}",
         asked[1]
     );
     assert_eq!(
         surfaces,
-        [5, 3],
+        [5, 1],
         "requests that asked the module for a surface: all five with every request asking, \
-         and with unasked steps the three that don't follow a tool result"
+         and with unasked steps the session's first only"
     );
 }
 
@@ -3900,7 +3899,6 @@ async fn real_opencode2_a_persons_text_file_reaches_the_model_as_numbered_text()
         ),
     ] {
         let binding = rig.binding(session);
-        let reference = binding.session_ref().unwrap();
         let mut managed = plan(&["prefrontal-core"]);
         managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
         managed["senders"] = json!([{"module": "occipital", "idle_start": true, "person": true}]);
@@ -3970,17 +3968,37 @@ async fn real_opencode2_a_persons_text_file_reaches_the_model_as_numbered_text()
         };
         let referenced = entry("media_refs").await;
         let mid = referenced["mid"].as_str().unwrap().to_owned();
-        let tag: u64 = rig
-            .store
-            .with_read(|conn| {
-                conn.query_row(
-                    "SELECT number FROM runner_part_number WHERE session_ref=?1 AND mid=?2 AND part='file:0'",
-                    rusqlite::params![reference, mid],
-                    |row| row.get::<_, i64>(0),
-                )
+        // The number the runner gives the file's part, as the session's compaction
+        // provider reads it. (The record of shown numbers is written only by a request
+        // that asks the module, so it may not hold this one yet.)
+        let mut provider = binding.clone();
+        provider.role_versions = Some(std::collections::BTreeMap::from([(
+            "compaction-runner".to_owned(),
+            "v1".to_owned(),
+        )]));
+        provider.principal = Some(subc_protocol::Principal::Reserved {
+            module_id: "magic-context".into(),
+        });
+        let page = rig
+            .call(
+                &provider,
+                "session.entries",
+                json!({"select": {"by": "after"}, "detail": "full"}),
+            )
+            .await;
+        let tag = page["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|entry| entry["mid"] == mid.as_str())
+            .and_then(|entry| {
+                entry["parts"]
+                    .as_array()?
+                    .iter()
+                    .find(|part| part["id"] == "file:0")?["tag"]
+                    .as_u64()
             })
-            .unwrap_or_else(|error| panic!("{session}: the file was never numbered: {error}"))
-            as u64;
+            .unwrap_or_else(|| panic!("{session}: the file was never numbered: {page}"));
         // The next turn's request shows the file as text under that number.
         let request = rig
             .captures()

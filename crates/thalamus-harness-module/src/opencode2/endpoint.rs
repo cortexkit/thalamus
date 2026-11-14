@@ -668,12 +668,17 @@ impl Endpoint {
                 if step {
                     self.restore_request_guards(reference)?;
                 }
-                let first = !step
-                    || runs_first_request(
+                // A request that follows a tool result is never its run's first, whatever
+                // the module has seen of the run: the run's first request may have gone
+                // out without asking (`runner::step_asks`).
+                let first = !step || {
+                    let unseen = runs_first_request(
                         &mut self.stepped.lock().unwrap_or_else(|p| p.into_inner()),
                         reference,
                         self.runner.active_run_id(reference),
                     );
+                    unseen && value["after_tool"] != true
+                };
                 // The provider and model the request goes to, and the plan-note form that
                 // route carries (`runner::plan_notes`).
                 let provider = value["provider"].as_str().filter(|p| !p.is_empty());
@@ -877,6 +882,10 @@ impl Endpoint {
                     .set_up(set_up)
                     .act(self.host.config.unasked_steps && self.host.config.short_answers);
                     surface["asks"] = serde_json::to_value(asks).map_err(|_| "shim_unavailable")?;
+                } else {
+                    // A prompt is being admitted: whether the first request of the run it
+                    // starts has anything to ask for (`Runner::run_start_asks`).
+                    surface["run_start"] = json!({"asks": self.runner.run_start_asks(reference)});
                 }
                 Ok(surface)
             }

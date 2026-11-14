@@ -99,9 +99,10 @@ export type PlanNote = { after: string; texts: string[] };
 // messages in from OpenCode first only when it doesn't store that one yet.
 // `held` is what the plugin still holds of the session's last request, and the numbers it
 // counts for the messages this one appends (stitch.ts).
+// `after_tool` says the request follows a tool result, so it is not its run's first.
 export type SurfaceBody = {
   session_id: string; step?: true; at_ms?: number; model?: string; provider?: string; newest?: string;
-  held?: import("./stitch.ts").Held;
+  held?: import("./stitch.ts").Held; after_tool?: true;
 };
 export type Surface = {
   managed: true;
@@ -115,6 +116,9 @@ export type Surface = {
   plan?: HostPlan;
   // What the plugin can check by itself until the next answered step (asks.ts).
   asks?: import("./asks.ts").AsksAnswer;
+  // On a prompt's admission: why the first request of the run it starts must ask the
+  // module (`asks`, the module's `Runner::run_start_asks`), or null when it need not.
+  run_start?: { asks?: string | null };
   // The answer to the request's `held` (the module's `opencode2::short_answer`). `same`
   // says the plugin's kept request is still what this one starts with and its counted
   // numbers are the plan's: `tail` is then the plan's items for the appended messages.

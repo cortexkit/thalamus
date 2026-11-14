@@ -34,6 +34,34 @@ test("a request asks until the module has said what it can check alone, and at e
   assert.equal(asks.decide("ses", loop, true, M).must, "no_facts");
 });
 
+test("a run's first request need not ask once the prompt's admission said nothing waits, and that is used up by one request", () => {
+  const asks = createAsks();
+  // A session the plugin knows nothing of keeps asking, whatever an admission says.
+  asks.admitted("ses", { asks: null });
+  assert.equal(asks.decide("ses", prompt, true, M).must, "no_facts");
+  asks.sent("ses", asks.decide("ses", prompt, true, M), {}, M, F);
+  // The next run: its prompt's admission said nothing waits.
+  asks.admitted("ses", { asks: null });
+  const first = asks.decide("ses", prompt, true, M);
+  assert.equal(first.must, undefined);
+  asks.sent("ses", first, undefined, M, {});
+  // Used up: a later prompt whose admission said nothing (OpenCode continuing a reply
+  // by itself has no admission at all) asks as before.
+  assert.equal(asks.decide("ses", prompt, true, M).must, "run_start");
+  // An admission that names a reason makes the run's first request ask, with the reason.
+  asks.admitted("ses", { asks: "plan" });
+  assert.equal(asks.decide("ses", prompt, true, M).must, "waits:run:plan");
+  asks.sent("ses", asks.decide("ses", prompt, true, M), {}, M, F);
+  // An answer without the member (a module built before this) changes nothing.
+  asks.admitted("ses", undefined);
+  assert.equal(asks.decide("ses", prompt, true, M).must, "run_start");
+  asks.admitted("ses", {});
+  assert.equal(asks.decide("ses", prompt, true, M).must, "run_start");
+  // Another model, a limit and the room still make such a request ask.
+  asks.admitted("ses", { asks: null });
+  assert.equal(asks.decide("ses", prompt, true, "openai/gpt-6").must, "model");
+});
+
 test("a run with a limit asks at every request", () => {
   const asks = createAsks();
   asks.sent("ses", asks.decide("ses", prompt, true, M), { every_step: true }, M, F);

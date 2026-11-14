@@ -154,10 +154,34 @@ impl Runner {
                 return Err(unknown_tag());
             }
         }
-        let (mid, part) = sessions
+        let recorded = sessions
             .numbered(&session_ref, request.tag, at)
-            .map_err(|error| Refusal::transient(&error))?
-            .ok_or_else(unknown_tag)?;
+            .map_err(|error| Refusal::transient(&error))?;
+        let (mid, part) = match recorded {
+            Some(named) => named,
+            // The call's request showed the number and no request had recorded it by
+            // then: only a request that asks the module records the numbers it shows,
+            // and a request that goes out without asking gives what it appends the next
+            // numbers counted on, as the runner numbers the same messages. So the number
+            // names the part that holds it now among the messages before the call's
+            // own, which no undo can have changed while the call runs.
+            None => {
+                let (mut entries, _) = self.compaction_entries(&session_ref, &session).await?;
+                if let Some(call) = entries.iter().position(|entry| entry.mid == call_mid) {
+                    entries.truncate(call);
+                }
+                entries
+                    .iter()
+                    .find_map(|entry| {
+                        let part = entry
+                            .parts
+                            .iter()
+                            .find(|part| part.tag == Some(request.tag))?;
+                        Some((entry.mid.clone(), part.id.clone()))
+                    })
+                    .ok_or_else(unknown_tag)?
+            }
+        };
         // The named message comes before the call, so an undo that removed it removed
         // the call too.
         let ordinal = on_path(&mid)?.ok_or_else(unknown_call)?;

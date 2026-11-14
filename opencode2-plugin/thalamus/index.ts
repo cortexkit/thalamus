@@ -28,7 +28,7 @@ import type {
 import { branchMessages, differingParts, FORK_BASE_UNAVAILABLE, rebuildFromMarker, servedDigest, servedParts, servedRows } from "./fork.ts";
 import { rememberHostMedia } from "./host-media.ts";
 import { createRecorder, requestText } from "./record.ts";
-import { createAsks, factsOf } from "./asks.ts";
+import { createAsks, factsOf, followsToolResult } from "./asks.ts";
 import { createStitcher } from "./stitch.ts";
 import type { Appended, Held, Prepared, RenderedUnder } from "./stitch.ts";
 import type { Gathered, Recorder } from "./record.ts";
@@ -439,7 +439,10 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
     if (path === "/oc2/step/refused") return report(session, "refused", fields!);
     if (path === "/oc2/step/rendered") return report(session, "rendered", fields!);
     const step = path === "/oc2/surface" && fields!.step === true;
-    if (step) namedOf(session).answered = false;
+    // Until a step of the run is answered, a refusal names no run: the module takes it as
+    // the run in progress when it was made. That holds from a prompt's admission on, since
+    // the run it starts may send its first request without asking.
+    if (path === "/oc2/surface") namedOf(session).answered = false;
     // Every request says the plugin keeps a report queue.
     const answer = await send(path, JSON.stringify({ ...withRequestId(body) as object, outbox: 1 }), ms, retryOf(path, body), session);
     if (step) {
@@ -731,7 +734,8 @@ export function createThalamus({
   // the newest stored message the request carries: when the module already stores it,
   // it has nothing to bring in from OpenCode before answering.
   async function surfaceOf(sessionID: string, step = false, model: SessionContext["model"] | undefined = undefined,
-    newest: string | undefined = undefined, timing: Timing | undefined = undefined, held: Held | undefined = undefined) {
+    newest: string | undefined = undefined, timing: Timing | undefined = undefined, held: Held | undefined = undefined,
+    afterTool = false) {
     // A request's `at_ms` is when it is rendered, by OpenCode's clock: its reply is
     // stamped later, which is how the module knows the view it was produced under.
     const body: SurfaceBody = step ? { session_id: sessionID, step: true, at_ms: Date.now() } : { session_id: sessionID };
@@ -739,6 +743,7 @@ export function createThalamus({
     if (step && typeof model?.providerID === "string" && model.providerID) body.provider = model.providerID;
     if (step && newest !== undefined) body.newest = newest;
     if (step && held !== undefined) body.held = held;
+    if (step && afterTool) body.after_tool = true;
     const until = now() + (step ? STEP_MS : ROUTE_MS);
     let answer = await call("/oc2/surface", body, until - now());
     let failed = moduleFailure(answer);
@@ -764,7 +769,10 @@ export function createThalamus({
   // A request's tool list is fixed before its `context` hook runs, so the session's plan
   // tools are registered when each prompt is admitted, ahead of the run's requests.
   async function admit(ctx: HostContext, sessionID: string) {
-    await ensure(ctx, (await surfaceOf(sessionID)).tools);
+    const surface = await surfaceOf(sessionID);
+    // What the module said about the first request of the run this prompt starts.
+    asks.admitted(sessionID, surface.run_start);
+    await ensure(ctx, surface.tools);
   }
 
   // Each model request of a hosted session carries exactly its plan's system text and
@@ -853,7 +861,8 @@ export function createThalamus({
     // it would have missed by not asking is reported.
     const joinable = !("not" in prepared) && prepared.held !== undefined;
     const route = `${event.model?.providerID ?? ""}/${event.model?.id ?? ""}`;
-    const decided = asks.decide(event.sessionID, joinable ? handed.slice(handed.length - (prepared as Prepared).tail) : [], joinable, route);
+    const appended = joinable ? handed.slice(handed.length - (prepared as Prepared).tail) : [];
+    const decided = asks.decide(event.sessionID, appended, joinable, route);
     const reported: NonNullable<StepRenderedBody["asked"]> = decided.must === undefined ? { bytes: decided.bytes } : { must: decided.must, bytes: decided.bytes };
     timing.asked = reported;
     // Nothing to ask for, and the module said to act on that: the request goes out now,
@@ -867,12 +876,17 @@ export function createThalamus({
       asks.sent(event.sessionID, decided, undefined, route, {});
       return renderShort(ctx, event, handed, kept, { tail: [] }, held, newest, timing);
     }
-    const surface = await surfaceOf(event.sessionID, true, event.model, newest, timing, "not" in prepared ? undefined : prepared.held);
+    // A request that follows a tool result says so: it is never its run's first, even when
+    // the run's first one went out without asking.
+    const surface = await surfaceOf(event.sessionID, true, event.model, newest, timing, "not" in prepared ? undefined : prepared.held,
+      followsToolResult(appended));
     timing.wait_ms = now() - asked;
     if (decided.must === undefined) {
       // What the answer held that the request would not have had, and which of the
       // members it would have used again from the last asked step are no longer the same.
-      const changed = asks.changed(event.sessionID, factsOf(surface));
+      // A run's first request belongs to a new run, which is no difference to report.
+      const afterTool = followsToolResult(appended);
+      const changed = asks.changed(event.sessionID, factsOf(surface)).filter((name) => afterTool || name !== "run");
       const missed = [missedByNotAsking(surface), changed.length ? `changed:${changed.join("+")}` : undefined].filter((part) => part !== undefined);
       if (missed.length) reported.missed = missed.join(",");
     }

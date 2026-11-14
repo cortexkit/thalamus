@@ -56,6 +56,9 @@ type Session = {
   waits: string | undefined;
   // Whether the last asked step's answer said to act on the decision.
   act: boolean;
+  // The module, admitting the last prompt, said the run it starts has nothing to ask for
+  // at its first request. Used up by the next request.
+  runStart: boolean;
 };
 
 // Whether `tail`, the messages a request appends, is a reply and the results of its tool
@@ -77,7 +80,7 @@ export function createAsks() {
       const must: MustAsk | undefined = !state ? "no_facts"
         : state.waits !== undefined ? `waits:${state.waits}`
         : !joinable ? "nothing_to_join"
-        : !followsToolResult(tail) ? "run_start"
+        : !followsToolResult(tail) && !state.runStart ? "run_start"
         : state.model !== model ? "model"
         : state.everyStep ? "limit"
         : state.room !== undefined && state.grown + bytes >= state.room ? "room"
@@ -105,6 +108,7 @@ export function createAsks() {
       const state = sessions.get(session);
       if (decided.must === undefined && state) {
         state.grown += decided.bytes;
+        state.runStart = false;
         return;
       }
       if (!answer) {
@@ -119,6 +123,7 @@ export function createAsks() {
         grown: 0,
         waits: undefined,
         act: answer.act === true,
+        runStart: false,
       });
     },
     // A tool call of the session settled, and its answer said what waits, if anything.
@@ -126,6 +131,15 @@ export function createAsks() {
     toolSettled(session: string, waits: string | undefined) {
       const state = sessions.get(session);
       if (state && waits !== undefined) state.waits = waits;
+    },
+    // A prompt of the session was admitted, and the module's answer said whether the
+    // first request of the run it starts has anything to ask for (`run_start.asks`: a
+    // reason, or null for none). An answer that says nothing leaves that request asking.
+    admitted(session: string, answer: { asks?: unknown } | undefined) {
+      const state = sessions.get(session);
+      if (!state) return;
+      if (typeof answer?.asks === "string") state.waits = `run:${answer.asks}`;
+      state.runStart = answer !== undefined && answer !== null && answer.asks === null;
     },
     forget(session: string) {
       sessions.delete(session);
