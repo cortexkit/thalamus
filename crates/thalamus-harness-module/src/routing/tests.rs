@@ -558,7 +558,13 @@ async fn served_success_replay_keeps_event_id_but_another_reply_is_distinct() {
     let o = fake.observations(2).await;
     assert_eq!(o.len(), 2, "a pending reply is not sent twice");
     assert_eq!(o[1]["attempt_outcome"], json!({"status":"served"}));
-    holding(&relay, 0).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while relay.outbox.held() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("delivered observations leave the outbox");
     // Routing's replay rule is per event id, not per admission. A delivered replay
     // retains its id and has no new effect; another completed reply has its own id.
     relay.report("s", 7, &report);
