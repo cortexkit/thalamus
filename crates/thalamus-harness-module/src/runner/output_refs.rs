@@ -528,12 +528,38 @@ impl Runner {
                     .filter_map(|record| record.tag.as_deref()?.parse().ok())
                     .filter(|number| shown.contains(*number))
                     .collect();
+            // The session's entries before the reply, numbered as the runner numbers them
+            // now: mapped only for a reply that names a number with no record.
+            let mut counted: Option<Vec<cortexkit_role_compaction::read::Entry>> = None;
             for number in wanted {
-                let Some((source_mid, part)) = compaction
+                let recorded = compaction
                     .sessions
                     .numbered(session_ref, number, *rendered_at)
-                    .map_err(|error| Refusal::transient(&error))?
-                else {
+                    .map_err(|error| Refusal::transient(&error))?;
+                let named = match recorded {
+                    Some(named) => Some(named),
+                    // The request showed the number, and no request had recorded it by
+                    // then. Only a request that asks the module records the numbers it
+                    // shows, and it shows more than it recorded: the numbers its host
+                    // gives the messages newer than the module's plan, and every number a
+                    // later request of the run gives what it appends without asking. Each
+                    // of those numbers is the next one counted on, which is how the
+                    // runner numbers the same messages. So the number names the part that
+                    // holds it among the messages stored before the reply.
+                    None => {
+                        if counted.is_none() {
+                            counted = Some(
+                                self.compaction_entries_before(session_ref, session, mid)
+                                    .await?,
+                            );
+                        }
+                        counted.iter().flatten().find_map(|entry| {
+                            let part = entry.parts.iter().find(|part| part.tag == Some(number))?;
+                            Some((entry.mid.clone(), part.id.clone()))
+                        })
+                    }
+                };
+                let Some((source_mid, part)) = named else {
                     continue;
                 };
                 let source = if source_mid == mid {

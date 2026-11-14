@@ -211,13 +211,30 @@ impl Runner {
     /// after its applied view's cut ([`crate::neutral::views::WindowBase`]) when it has
     /// one, else every finished message on its active path, mapped from the host's own
     /// store by that harness's mapping (`crate::neutral::opencode2`, `crate::neutral::pi`).
-    async fn compaction_entries(
+    pub(super) async fn compaction_entries(
         &self,
         session_ref: &str,
         session: &SessionRecord,
     ) -> Result<(Vec<Entry>, Option<WindowBase>), Refusal> {
         self.compaction_entries_as(session_ref, session, Read::Window(None))
             .await
+    }
+
+    /// The session's numbered entries stored before message `mid`, as the runner numbers
+    /// them now ([`Self::compaction_entries`]); none when `mid` isn't among them.
+    pub(super) async fn compaction_entries_before(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        mid: &str,
+    ) -> Result<Vec<Entry>, Refusal> {
+        let (mut entries, _) = self.compaction_entries(session_ref, session).await?;
+        let before = entries
+            .iter()
+            .position(|entry| entry.mid == mid)
+            .unwrap_or(0);
+        entries.truncate(before);
+        Ok(entries)
     }
 
     /// [`Self::compaction_entries`], read as `read` says.

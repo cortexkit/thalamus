@@ -181,6 +181,96 @@ async fn references_a_failure_left_are_resolved_later_against_their_own_request(
     assert!(!owes(&runner), "the finished work is still owed");
 }
 
+/// A reply names a number its request showed that no request had recorded: the request
+/// gave it to a message it appended without asking the module, which records nothing.
+/// The number names the part that holds it when the runner counts the session's messages
+/// stored before the reply. A number held by a part stored after the reply, and a number
+/// no part holds, resolve to nothing.
+#[tokio::test]
+async fn a_shown_number_with_no_record_names_the_part_counted_before_the_reply() {
+    use crate::runner::compaction::rig::{surface, Rig, Shape};
+    let shape = Shape::Opencode2;
+    let (system, tools) = surface();
+    let mut rig = Rig::new(shape, shape.turns(0, 2, 2, 1_000)).await;
+    rig.index();
+    // A request that asks: it records the numbers it shows, and shows every later one.
+    rig.step(&system, &tools).await;
+    let last = |rig: &Rig| {
+        let rows = rig.host.rows.lock().unwrap();
+        rows.last().unwrap()["id"].as_str().unwrap().to_owned()
+    };
+    // A reply with a tool result, appended by a request that did not ask; then the reply
+    // under test; then another reply with a tool result, stored after it.
+    rig.reply();
+    let source = last(&rig);
+    let created = rig.at_ms + 50;
+    rig.push(reply("msg_reply", created, "pending"));
+    rig.push(json!({"id": "msg_later", "type": "assistant",
+        "time": {"created": created + 100, "completed": created + 150},
+        "content": [{"type": "tool", "id": "call_later", "name": "bash", "state": {
+            "status": "completed", "content": [{"type": "text", "text": "LATER"}]}}]}));
+    rig.index();
+    let (runner, key) = (rig.runner.clone(), rig.key.clone());
+    let session = runner.session(&key).unwrap().unwrap();
+    let (entries, _) = runner.compaction_entries(&key, &session).await.unwrap();
+    // The tool result's number in each of the two replies, as the runner counts them.
+    let tool_number = |mid: &str| {
+        let entry = entries
+            .iter()
+            .find(|entry| entry.mid == mid)
+            .unwrap_or_else(|| panic!("{mid} isn't among the session's entries"));
+        let tool = entry
+            .parts
+            .iter()
+            .rev()
+            .find_map(|part| part.tag.map(|tag| (tag, part.id.clone())));
+        tool.unwrap_or_else(|| panic!("{mid} has no numbered part"))
+    };
+    let ((before, _), (after, _)) = (tool_number(&source), tool_number("msg_later"));
+    let compaction = runner.compaction().unwrap();
+    assert_eq!(
+        compaction.sessions.numbered(&key, before, created).unwrap(),
+        None,
+        "no request recorded the number"
+    );
+    let text = format!("See $$tc({before}), $$tc({after}) and $$tc(999999).");
+    let reply = reply("msg_reply", created, &text);
+    runner
+        .store
+        .write(&key, |tx| {
+            super::super::output_refs::record(tx, &session, &reply)
+        })
+        .unwrap();
+    runner
+        .record_opencode2_output_refs(&key, std::slice::from_ref(&reply))
+        .await;
+    let sets = runner
+        .store
+        .snapshot(&key, |tx| tx.output_ref_descriptors("msg_reply"))
+        .unwrap();
+    let set = sets.first().expect("the reply's references were recorded");
+    let records = runner
+        .store
+        .snapshot(&key, |tx| tx.output_ref_records(&set.set_id))
+        .unwrap()
+        .unwrap();
+    let states: Vec<&str> = records.iter().map(|record| record.state.as_str()).collect();
+    assert_eq!(states[0], "resolved", "{states:?}");
+    assert!(
+        records[0]
+            .call_key
+            .as_deref()
+            .is_some_and(|call| call.starts_with(&format!("{source}/"))),
+        "{:?}",
+        records[0].call_key
+    );
+    assert_ne!(
+        states[1], "resolved",
+        "a part stored after the reply: {states:?}"
+    );
+    assert_ne!(states[2], "resolved", "a number no part holds: {states:?}");
+}
+
 /// Wait until no reply of the session owes reference work: with no new message, only a
 /// retry the runner runs by itself can finish it.
 async fn wait_until_nothing_is_owed(runner: &Runner) {
