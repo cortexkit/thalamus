@@ -4342,7 +4342,9 @@ async fn real_opencode2_tool_result_send_rides_the_next_tool_result() {
         );
     }
     // The tool call's answer told the plugin a send waits, so the request carrying the
-    // result had to ask the module, and said so.
+    // result had to ask the module, and said so. With `unasked_steps` on, the send lands
+    // when the call is answered, so nothing waits; the request still asks, because this
+    // session shows no numbers and so has no kept request to join to.
     let native = native_of(&rig, &binding);
     let asked = || -> Vec<Value> {
         recording
@@ -4361,7 +4363,12 @@ async fn real_opencode2_tool_result_send_rides_the_next_tool_result() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    assert_eq!(asked()[1], "waits:send", "{:?}", asked());
+    let waits = if std::env::var_os("THALAMUS_UNASKED_STEPS").is_some() {
+        "nothing_to_join"
+    } else {
+        "waits:send"
+    };
+    assert_eq!(asked()[1], waits, "{:?}", asked());
     // The send reads back delivered, and the session holds it as an entry of its own,
     // delivered with the call it rode.
     let again = rig.call(&provider, "session.send", reminder).await;
@@ -4391,6 +4398,159 @@ async fn real_opencode2_tool_result_send_rides_the_next_tool_result() {
         "the reminder became a message of its own: {own:?}"
     );
     rig.running.shutdown().await;
+}
+
+/// With `unasked_steps` on, a `tool_result` send accepted while a tool call runs lands on
+/// that call when the module answers it, and the call's answer carries its text: the
+/// request that follows goes out without asking the module, with the text right after the
+/// result. The same two turns run on a module that answers every request short, where
+/// that request must ask because a send waits. Every message of every request the model
+/// received must be the same bytes on both, and on both the send reads back delivered
+/// with the call it rode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_send_rides_the_result_of_a_request_that_goes_out_without_asking() {
+    let recording = crate::opencode2::retry_observation::start().await;
+    let mut received: Vec<Vec<Vec<String>>> = Vec::new();
+    let mut asked: Vec<Vec<Value>> = Vec::new();
+    for unasked in [false, true] {
+        let mc = Arc::new(super::test_providers::Mc::default());
+        let label = format!("real-opencode2-answered-ride-{unasked}");
+        let rig = if unasked {
+            Rig::start_unasked(&label, Some(mc.clone())).await
+        } else {
+            Rig::start_short(&label, Some(mc.clone()), true).await
+        };
+        rig.provider.tool_replies.lock().unwrap().insert(
+            ("aft".into(), "bash".into()),
+            json!({"content": [{"type": "text", "text": "ANSWERED_RIDE_OUTPUT"}]}),
+        );
+        let binding = rig.binding(if unasked {
+            "ses_answeredride0002"
+        } else {
+            "ses_answeredride0001"
+        });
+        let mut managed = plan(&["aft", "prefrontal-core"]);
+        managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+        managed["senders"] = json!([{"module": "magic-context"}]);
+        // A first turn, so the plugin holds a request to append to.
+        let status = rig
+            .turn(
+                &binding,
+                json!({"prompt": "A first turn, with no tool.", "send_id": "ride-turn-0",
+                    "model": model(), "plan": managed}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{status}");
+        // The second turn's tool call is held in the tool provider while the send arrives.
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+        let started = rig
+            .call(
+                &binding,
+                "session.send",
+                json!({"prompt": "EACH_TOOL, then answer.", "send_id": "ride-turn-1"}),
+            )
+            .await;
+        let run_id = started["run_id"].clone();
+        assert!(!run_id.is_null(), "{started}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !rig
+            .provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(module, body)| module == "aft" && body["name"] == "bash")
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the tool call never started"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let mut provider = binding.clone();
+        provider.principal = Some(subc_protocol::Principal::Reserved {
+            module_id: "magic-context".into(),
+        });
+        let reminder = json!({"prompt": "ANSWERED_RIDE_TEXT", "send_id": "answered-ride-1",
+            "delivery": ["tool_result"]});
+        let accepted = rig.call(&provider, "session.send", reminder.clone()).await;
+        assert!(accepted.get("code").is_none(), "{accepted}");
+        gate.add_permits(1);
+        let status = settle(&rig.runner, &binding, &run_id, 120).await;
+        assert_eq!(status["state"], "completed", "{status}");
+
+        let requests: Vec<Vec<String>> = rig
+            .captured_messages()
+            .into_iter()
+            .map(|messages| {
+                messages
+                    .into_iter()
+                    .filter(|message| {
+                        serde_json::from_str::<Value>(message).unwrap()["role"] != "system"
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            requests.len(),
+            3,
+            "one request, then a tool call and its answer: {requests:?}"
+        );
+        let native = native_of(&rig, &binding);
+        let reports = || -> Vec<Value> {
+            recording
+                .rows(&native)
+                .into_iter()
+                .filter(|row| row["kind"] == "step_report")
+                .map(|row| row["asked"].clone())
+                .collect()
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        while reports().len() < requests.len() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a render went unreported: {:?}",
+                reports()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        // The send reads back delivered with the call it rode.
+        let again = rig.call(&provider, "session.send", reminder).await;
+        assert_eq!(again["delivered"]["as"], "step", "{again}");
+        assert!(
+            again["delivered"]["ref"]
+                .as_str()
+                .is_some_and(|call_key| call_key.contains('/')),
+            "{again}"
+        );
+        received.push(requests);
+        asked.push(reports());
+        rig.running.shutdown().await;
+    }
+    assert_eq!(
+        received[0], received[1],
+        "a request that carried a send without asking differs from the one the module answered"
+    );
+    let carrying = received[1][2].join("\n");
+    assert!(
+        carrying.contains("ANSWERED_RIDE_OUTPUT\\n\\nANSWERED_RIDE_TEXT"),
+        "the request sent the tool result without the send after it: {carrying}"
+    );
+    assert_eq!(
+        carrying.matches("ANSWERED_RIDE_TEXT").count(),
+        1,
+        "the send went out apart from the tool result: {carrying}"
+    );
+    // Answered short, the request that carries the result asks because a send waits.
+    // Left to go, it has nothing to ask for: the tool call's answer brought the send.
+    assert_eq!(asked[0][2]["must"], "waits:send", "{:?}", asked[0]);
+    assert!(
+        asked[1][2]["must"].is_null() && asked[1][2]["unasked_at_ms"].is_u64(),
+        "the request that carried the send asked the module: {:?}",
+        asked[1]
+    );
 }
 
 /// A send whose list names `tool_result` first and then `steer` and `idle_start`,

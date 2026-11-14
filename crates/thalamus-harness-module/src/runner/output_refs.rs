@@ -583,7 +583,7 @@ impl Runner {
 
     /// Message `mid` of `session` as its host holds it, or `None` when the host no longer
     /// has it.
-    async fn host_message(
+    pub(super) async fn host_message(
         &self,
         session: &SessionRecord,
         mid: &str,

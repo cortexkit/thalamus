@@ -7,18 +7,20 @@ import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import type { HostContext, RequestMessage, SessionContext } from "../host.ts";
 import { rememberHostMedia, resetHostMediaForTests } from "../host-media.ts";
-import { createAsks } from "../asks.ts";
-import type { Asks } from "../asks.ts";
 import { requestText } from "../record.ts";
 import type { StepRecord } from "../record.ts";
-import type { ModuleCall } from "../wire.ts";
+import type { ModuleCall, Ride } from "../wire.ts";
 import { fake } from "./fakes.ts";
 
 // The hook under replay: what `createThalamus` returns, as far as a replay uses it.
-export type Rendering = { context(ctx: HostContext, event: SessionContext): Promise<unknown> };
-// Builds the hook for one session's replay around the stand-in module's `call`. `asks` is
-// the replay's own record of what the module said must ask, for a hook that takes one.
-export type Make = (call: ModuleCall, asks: Asks) => Rendering;
+// `toolAnswered` takes what a settled tool call's answer said; a replay runs no tool, so
+// it says there what the module's answer would have said.
+export type Rendering = {
+  context(ctx: HostContext, event: SessionContext): Promise<unknown>;
+  toolAnswered(session: string, call: string | undefined, reply: { step_asks?: string; rides?: Ride[] }): void;
+};
+// Builds the hook for one session's replay around the stand-in module's `call`.
+export type Make = (call: ModuleCall) => Rendering;
 
 // One recorded session: its records in the order they were rendered.
 export type RecordedSession = { name: string; records: StepRecord[] };
@@ -106,22 +108,40 @@ function heldAnswer(held: Record<string, unknown>, surface: Record<string, any>)
   return { same: true as const, tail };
 }
 
-// Whether the module, answering the tool call that record `next`'s request follows, would
-// have said that request must ask (the module's `runner::step_asks`, written again here
-// for the stand-in): its answer differs from the last one in something a request that
-// does not ask would use again, or it delivers something only an answer carries (a plan
-// change, a message riding a tool result, an edit or a drop among the new messages).
-// `before` is the record before it, whose plan the new messages are appended to.
-function moduleSaysAsk(asked: Record<string, any> | undefined, before: Record<string, any>, next: Record<string, any>) {
-  if (asked === undefined || next.fork || before.fork || next.install === true || next.plan === undefined || before.plan === undefined) return true;
+// What the module's answers to the tool calls that record `next`'s request follows would
+// have said (the module's `runner::step_asks` and `Runner::answered_rides`, written again
+// here for the stand-in): that the request must ask, or the sends delivered with each
+// call's result, by call id.
+//
+// The request must ask when the module's answer to it differs from the last one in
+// something a request that does not ask would use again, or when it delivers something
+// only an answer carries: a plan change, or an edit or a drop among the new messages. A
+// send that rides a new tool result needs no asking: the call's own answer carries it.
+// `before` is the record before `next`, whose plan the new messages are appended to; the
+// call a ride's tool part belongs to is read from `next`'s stored rows, where the part's
+// id is its place in its message.
+function toolAnswers(asked: Record<string, any> | undefined, before: Record<string, any>, record: StepRecord): "ask" | Map<string, Ride[]> {
+  const next = record.surface as Record<string, any>;
+  if (asked === undefined || next.fork || before.fork || next.install === true || next.plan === undefined || before.plan === undefined) return "ask";
   const facts = (surface: Record<string, any>) => JSON.stringify([surface.generation, surface.view_version, surface.render_epoch,
     surface.ride_plan, surface.limits, surface.turn_notes, surface.plan_notes, surface.cache, surface.store_epoch]);
-  if (facts(asked) !== facts(next)) return true;
+  if (facts(asked) !== facts(next)) return "ask";
   const had: any[] = before.plan.items;
   const has: any[] = next.plan.items;
-  if (has.length < had.length || had.some((item, index) => item.mid !== has[index].mid || item.item !== has[index].item)) return true;
-  return has.slice(had.length).some((item) => item.item !== "entry" || item.mid in (next.plan.drop ?? {})
-    || item.parts.some((part: any) => (part.replace ?? []).length > 0 || (part.rides ?? []).length > 0));
+  if (has.length < had.length || had.some((item, index) => item.mid !== has[index].mid || item.item !== has[index].item)) return "ask";
+  const rows = Array.isArray(record.rows) ? record.rows as { id?: string; content?: { id?: string }[] }[] : [];
+  const rides = new Map<string, Ride[]>();
+  for (const item of has.slice(had.length)) {
+    if (item.item !== "entry" || item.mid in (next.plan.drop ?? {})) return "ask";
+    for (const part of item.parts) {
+      if ((part.replace ?? []).length > 0) return "ask";
+      if (!(part.rides ?? []).length) continue;
+      const call = rows.find((row) => row.id === item.mid)?.content?.[Number(part.id)]?.id;
+      if (typeof call !== "string") return "ask";
+      rides.set(call, part.rides);
+    }
+  }
+  return rides;
 }
 
 // A stand-in for OpenCode's `Media.Asset`. An image below a compaction marker is rebuilt
@@ -147,7 +167,7 @@ class RecordedMessage {
 // With `unasked`, the stand-in module also tells the hook to act on what it works out
 // (`asks.act`): a request that follows a tool result and has nothing to ask for goes out
 // without a call to the module. Before each record, the replay says what the module's
-// answer to the tool call would have said (`moduleSaysAsk`).
+// answers to the tool calls would have said (`toolAnswers`).
 export async function replay(session: RecordedSession, make: Make, short: ShortAnswers = "off", unasked = false): Promise<Replayed> {
   let current: StepRecord | undefined;
   const found: Replayed = { same: 0, different: [], calls: {}, host_reads: 0, reports: [], renders: [] };
@@ -188,13 +208,13 @@ export async function replay(session: RecordedSession, make: Make, short: ShortA
   });
   resetHostMediaForTests();
   rememberHostMedia([fake<RequestMessage>(new RecordedMessage())]);
-  const asks = createAsks();
-  const hook = make(call, asks);
+  const hook = make(call);
   let before: StepRecord | undefined;
   for (const record of session.records) {
-    if (unasked && before !== undefined
-      && moduleSaysAsk(lastAsked, before.surface as Record<string, any>, record.surface as Record<string, any>)) {
-      asks.toolSettled(record.session, "replay");
+    if (unasked && before !== undefined) {
+      const answers = toolAnswers(lastAsked, before.surface as Record<string, any>, record);
+      if (answers === "ask") hook.toolAnswered(record.session, undefined, { step_asks: "replay" });
+      else for (const [id, rides] of answers) hook.toolAnswered(record.session, id, { rides });
     }
     current = record;
     before = record;

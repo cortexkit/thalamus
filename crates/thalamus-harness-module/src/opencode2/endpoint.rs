@@ -960,6 +960,14 @@ impl Endpoint {
                 // when that request has something to ask the module for
                 // (`runner::step_asks`). Read now, not kept with the call's record.
                 if path != TOOLS_CANCEL && answer.is_object() && answer["pending"] != true {
+                    // The request that follows may go out without asking, so a send that
+                    // waits for a tool result lands on this call now, and the answer
+                    // carries what rides this call's result.
+                    let rides_unread = self.host.config.unasked_steps
+                        && self.host.config.short_answers
+                        && self
+                            .answer_rides(reference, session, &value, &mut answer)
+                            .await;
                     // `fresh`: this module instance has answered no model request of the
                     // session yet (it started while the session's run was under way). The
                     // next request is then the first it sees, where it sends the provider
@@ -974,6 +982,9 @@ impl Endpoint {
                     .then_some("fresh");
                     if let Some(why) = fresh.or_else(|| self.runner.step_asks(reference)) {
                         answer["step_asks"] = json!(why);
+                    }
+                    if rides_unread {
+                        answer["step_asks"] = json!("unknown");
                     }
                 }
                 Ok(answer)
@@ -1291,6 +1302,44 @@ impl Endpoint {
     }
 }
 
+impl Endpoint {
+    /// Puts in a settled tool call's `answer` the sends that ride that call's result
+    /// (`rides`, as a render plan lists them on the tool part), after landing on it the
+    /// sends that wait for a tool result (`Runner::answered_rides`). `call` is the
+    /// plugin's request, which names the call by its key. Nothing here fails the call:
+    /// it answers `true` when the rides can't be read, and the caller then tells the
+    /// plugin that the next request must ask, whose plan lists them.
+    async fn answer_rides(
+        &self,
+        reference: &str,
+        session: &str,
+        call: &Value,
+        answer: &mut Value,
+    ) -> bool {
+        let Some(call_key) = call["call_key"].as_str() else {
+            return false;
+        };
+        let completed = answer["accepted"] != false && answer["result"]["outcome"] == "completed";
+        match self
+            .runner
+            .answered_rides(reference, call_key, completed)
+            .await
+        {
+            Ok(rides) => {
+                if !rides.is_empty() {
+                    answer["rides"] = Value::Array(rides);
+                }
+                false
+            }
+            Err(error) => {
+                tracing::warn!(target: "opencode2", %session, %call_key, %error,
+                    "the sends riding a tool call's result could not be read");
+                true
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1300,6 +1349,12 @@ mod tests {
     include!("compaction_away_tests.rs");
 
     fn endpoint_for(f: &Fixture) -> Arc<Endpoint> {
+        endpoint_answering(f, false)
+    }
+
+    /// The endpoint of `f`'s session; with `unasked`, on a host that answers short and
+    /// lets a request with nothing to ask for go out without asking.
+    fn endpoint_answering(f: &Fixture, unasked: bool) -> Arc<Endpoint> {
         let reference = owner().session_ref().unwrap();
         let record = f.runner.session(&reference).unwrap().unwrap();
         let host = Arc::new(Opencode2Host::new(
@@ -1307,8 +1362,8 @@ mod tests {
             crate::opencode2::Config {
                 executable: "/not-executed/opencode".into(),
                 plugin: "/not-loaded/plugin".into(),
-                short_answers: false,
-                unasked_steps: false,
+                short_answers: unasked,
+                unasked_steps: unasked,
                 providers: json!({}),
                 hosts: Default::default(),
             },
@@ -1680,6 +1735,89 @@ mod tests {
             .await;
         assert_eq!(status, StatusCode::OK, "{answer}");
         assert!(answer.get("step_asks").is_none(), "{answer}");
+    }
+
+    /// On a host that lets requests go out without asking, a send that waits for a tool
+    /// result lands on the call the module is answering, and that call's answer carries
+    /// it: the plan lists it on the call's tool part, nothing waits any more, and the
+    /// answer says nothing must be asked. The same call answered again (the plugin asks
+    /// again when an answer is lost) carries the same send. A send that arrives after
+    /// that lands on the reply's next call. On a host that asks before every request,
+    /// nothing lands at an answer and the answer says a send waits.
+    #[tokio::test]
+    async fn a_tool_answer_carries_the_send_that_rides_its_result() {
+        for unasked in [true, false] {
+            let f = request_fixture(json!({})).await;
+            let endpoint = endpoint_answering(&f, unasked);
+            let reference = owner().session_ref().unwrap();
+            let first = step(&endpoint, &f).await;
+            assert!(first.get("refused").is_none(), "{first}");
+            // The reply as the host holds it while its calls run.
+            f.host.push(json!({"id": "m0900", "type": "assistant", "time": {"created": 900},
+                "content": [{"type": "text", "text": "a step"},
+                    {"type": "tool", "id": "call-1", "name": "bash", "state": {"status": "running"}},
+                    {"type": "tool", "id": "call-2", "name": "bash", "state": {"status": "running"}}]}));
+            let send = |id: &str, text: &str| json!({"prompt": text, "send_id": id, "delivery": ["tool_result"]});
+            let accepted = f
+                .call(&owner(), "session.send", send("ride-1", "FIRST RIDE"))
+                .await
+                .unwrap();
+            assert!(accepted.get("delivered").is_none(), "{accepted}");
+            let call = |id: &str| {
+                json!({"session_id":f.host.only(), "request_id":uuid::Uuid::new_v4(),
+                    "call_id":id, "call_key":format!("m0900/{id}"), "tool":"bash",
+                    "args":{"command":"true"}})
+            };
+            let texts = |answer: &Value| -> Vec<String> {
+                answer["rides"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|ride| ride["text"].as_str().unwrap_or_default().to_owned())
+                    .collect()
+            };
+            let (status, answer) = endpoint
+                .exchange(endpoint.token(), TOOLS_EXECUTE, call("call-1"))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            if !unasked {
+                assert!(answer.get("rides").is_none(), "{answer}");
+                assert_eq!(answer["step_asks"], "send", "{answer}");
+                assert!(f.runner.send_waits_for_a_result(&reference).unwrap());
+                continue;
+            }
+            assert_eq!(texts(&answer), ["FIRST RIDE"], "{answer}");
+            assert!(answer.get("step_asks").is_none(), "{answer}");
+            assert!(!f.runner.send_waits_for_a_result(&reference).unwrap());
+            let plan =
+                serde_json::to_value(f.runner.request_ride_plan(&reference).unwrap()).unwrap();
+            assert_eq!(plan["items"][0]["mid"], "m0900", "{plan}");
+            assert_eq!(plan["items"][0]["parts"][0]["id"], "1", "{plan}");
+            assert_eq!(
+                plan["items"][0]["parts"][0]["rides"], answer["rides"],
+                "{plan}"
+            );
+            let again = f
+                .call(&owner(), "session.send", send("ride-1", "FIRST RIDE"))
+                .await
+                .unwrap();
+            assert_eq!(again["delivered"]["as"], "step", "{again}");
+            assert_eq!(again["delivered"]["ref"], "m0900/call-1", "{again}");
+            // The call's answer, asked for again, carries the same send.
+            let (_, repeated) = endpoint
+                .exchange(endpoint.token(), TOOLS_EXECUTE, call("call-1"))
+                .await;
+            assert_eq!(texts(&repeated), ["FIRST RIDE"], "{repeated}");
+            // A send that arrives before the reply's second call is answered rides that one.
+            f.call(&owner(), "session.send", send("ride-2", "SECOND RIDE"))
+                .await
+                .unwrap();
+            let (_, second) = endpoint
+                .exchange(endpoint.token(), TOOLS_EXECUTE, call("call-2"))
+                .await;
+            assert_eq!(texts(&second), ["SECOND RIDE"], "{second}");
+            assert!(second.get("step_asks").is_none(), "{second}");
+        }
     }
 
     /// A run's first request can go out without asking, so the first request of a run

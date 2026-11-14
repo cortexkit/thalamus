@@ -162,6 +162,9 @@ enum Carried<'a> {
     /// As the host named it from the request; `None` when the request sends no tool
     /// result for the first time.
     Named(Option<&'a RequestCarrier>),
+    /// The call the host is answering now ([`Runner::land_answered_rides`]): no request
+    /// has carried its result yet.
+    Answered(&'a RequestCarrier),
 }
 
 /// A landed send as a host that renders its requests in the module places it: the
@@ -328,7 +331,9 @@ impl Runner {
         session_ref: &str,
         model: Option<&str>,
     ) -> Result<(), Error> {
-        self.land_rides(session_ref, model, Carried::Stored).await
+        self.land_rides(session_ref, model, Carried::Stored)
+            .await
+            .map(|_| ())
     }
 
     /// [`Self::land_request_rides`] for a host that renders its requests in the module and
@@ -344,6 +349,117 @@ impl Runner {
     ) -> Result<(), Error> {
         self.land_rides(session_ref, model, Carried::Named(carrier))
             .await
+            .map(|_| ())
+    }
+
+    /// Land the sends waiting for a tool result on the call the host is about to answer,
+    /// `carrier`, and say whether any landed. For a host whose plugin sends a request that
+    /// follows a tool result without asking the module first: the call's answer is the
+    /// last moment the module is in the path before that request, so the sends land here
+    /// and the answer carries them ([`Self::rides_on_call`]).
+    ///
+    /// Only sends that land as plain rides do. While one of the waiting sends would go
+    /// out as a turn note, nothing lands: which notes a request lists follows its plan
+    /// (`turn_notes`), so that request asks, and they land there.
+    pub(crate) async fn land_answered_rides(
+        self: &Arc<Self>,
+        session_ref: &str,
+        carrier: &RequestCarrier,
+    ) -> Result<bool, Error> {
+        self.land_rides(session_ref, None, Carried::Answered(carrier))
+            .await
+    }
+
+    /// What the answer to the settled tool call `call_key` (`<message id>/<call id>`, as
+    /// OpenCode 2's plugin names a call) carries for the request that follows: the sends
+    /// riding that call's result ([`Self::rides_on_call`]), after the sends waiting for a
+    /// tool result have landed on it when the call `completed`
+    /// ([`Self::land_answered_rides`]). A send lands only on a completed call, as it does
+    /// at a request.
+    ///
+    /// A landing records the call's place in its message, which is read here from that
+    /// one message on the host: a reply's parts up to a call are stored and final once
+    /// the call runs, while the runner's own intake of the reply may still be behind.
+    /// A send that can't land (the call isn't found there, or the record can't be
+    /// written) keeps waiting, so the request that follows asks, and it lands there.
+    pub(crate) async fn answered_rides(
+        self: &Arc<Self>,
+        session_ref: &str,
+        call_key: &str,
+        completed: bool,
+    ) -> Result<Vec<Value>, Error> {
+        let Some((mid, call_id)) = call_key.split_once('/') else {
+            return Ok(Vec::new());
+        };
+        if completed && self.send_waits_for_a_result(session_ref)? {
+            let place = match self.session(session_ref).map_err(|r| r.message)? {
+                Some(session) => self
+                    .host_message(&session, mid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|message| {
+                        message["content"]
+                            .as_array()?
+                            .iter()
+                            .position(|item| item["type"] == "tool" && item["id"] == call_id)
+                    })
+                    .and_then(|place| u32::try_from(place).ok()),
+                None => None,
+            };
+            match place {
+                Some(part) => {
+                    let carrier = RequestCarrier {
+                        mid: mid.to_owned(),
+                        part,
+                        call_key: call_key.to_owned(),
+                        result: (mid.to_owned(), part),
+                    };
+                    if let Err(error) = self.land_answered_rides(session_ref, &carrier).await {
+                        tracing::warn!(target: "runner", session = %session_ref, %call_key, %error,
+                            "a send waiting for a tool result could not land on the call being answered");
+                    }
+                }
+                None => {
+                    tracing::warn!(target: "runner", session = %session_ref, %call_key,
+                        "the call being answered was not found in its stored reply; a waiting send lands at the next request");
+                }
+            }
+        }
+        self.rides_on_call(session_ref, mid, call_key)
+    }
+
+    /// The sends riding the result of the call `call_key` of message `mid`, in delivery
+    /// order, as a render plan lists them on that tool part (the view library's rides):
+    /// what a tool call's answer carries, so the plugin appends each one's text to that
+    /// result as a request rendered from a plan does. Read through the index of the
+    /// message's landed sends. A send that went out as a turn note isn't a ride.
+    pub(crate) fn rides_on_call(
+        &self,
+        session_ref: &str,
+        mid: &str,
+        call_key: &str,
+    ) -> Result<Vec<Value>, Error> {
+        let Some(session) = self.session(session_ref).map_err(|r| r.message)? else {
+            return Ok(Vec::new());
+        };
+        let sends: Vec<SendRecord> = self
+            .store
+            .read(session_ref, |tx| tx.tool_result_sends_on(&[mid]))?;
+        let on_call: Vec<(&SendRecord, &Landing)> = landings(&sends, &session.lineage)
+            .into_iter()
+            .filter(|(send, landing)| {
+                landing.call_key == call_key && !super::turn_notes::is_note(send)
+            })
+            .collect();
+        let Some(plan) = ride_plan(&session.harness, &on_call, |_| Some(0))? else {
+            return Ok(Vec::new());
+        };
+        let items = serde_json::to_value(&plan.items)?;
+        Ok(items[0]["parts"][0]["rides"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default())
     }
 
     async fn land_rides(
@@ -351,7 +467,7 @@ impl Runner {
         session_ref: &str,
         model: Option<&str>,
         carried: Carried<'_>,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let landed = {
             let mut guard = Some(self.lock(session_ref).await);
             let mut passes = 1;
@@ -375,7 +491,7 @@ impl Runner {
         if landed {
             self.compaction_wrote(session_ref);
         }
-        Ok(())
+        Ok(landed)
     }
 
     /// Every send the session's history carries on a tool result, in landing order, for a
@@ -497,6 +613,11 @@ impl Runner {
         let boundary = Boundary::default()
             .with_tool_result()
             .with_run_in_progress();
+        // A call being answered names no model: its result goes to the model of the
+        // session's newest request.
+        let answered = matches!(carried, Carried::Answered(_));
+        let current = session.turn_notes.current.clone();
+        let model = if answered { current.as_deref() } else { model };
         // A turn note is possible here only for a send whose own text may take system
         // authority, and only on a model the auth plugin said takes notes.
         let notes_supported = session.turn_notes.supports(model);
@@ -508,9 +629,13 @@ impl Runner {
         if waiting.is_empty() {
             return Ok(false);
         }
+        // A call's answer carries plain rides only (`land_answered_rides`).
+        if answered && waiting.iter().any(|(_, mode)| *mode != Mode::ToolResult) {
+            return Ok(false);
+        }
         let (mid, part, call_key, message) = match carried {
             Carried::Named(None) => return Ok(false),
-            Carried::Named(Some(named)) => {
+            Carried::Named(Some(named)) | Carried::Answered(named) => {
                 (named.mid.clone(), named.part, named.call_key.clone(), None)
             }
             Carried::Stored => {
@@ -558,8 +683,9 @@ impl Runner {
             )
         })?;
         // An earlier request already carried these results: a later one sends them
-        // again, not for the first time.
-        if session.tool_result_step.as_deref() == Some(mid.as_str()) {
+        // again, not for the first time. A call being answered has had its result
+        // carried by none.
+        if !answered && session.tool_result_step.as_deref() == Some(mid.as_str()) {
             return Ok(false);
         }
         // Only a run in progress carries them, read through its own index.
@@ -628,7 +754,11 @@ impl Runner {
         if changed.is_empty() {
             return Ok(false);
         }
-        session.tool_result_step = Some(mid.clone());
+        // A landing on a call being answered leaves the reply open to the request that
+        // carries its results: a send that arrives after this answer can still land there.
+        if !answered {
+            session.tool_result_step = Some(mid.clone());
+        }
         session.last_activity = now;
         // Readers hear of each landed send as a notice on the message holding the result
         // it rode (see `notices`): on OpenCode 2 the assistant message whose tool item
@@ -636,7 +766,9 @@ impl Runner {
         // recorded, since the extension asks only once the session's entries are in, and
         // where a host that named the carrier says the result stands.
         let carrying = match (carried, &message) {
-            (Carried::Named(Some(named)), _) => Some(named.result.clone()),
+            (Carried::Named(Some(named)) | Carried::Answered(named), _) => {
+                Some(named.result.clone())
+            }
             (_, Some(message)) if session.harness == "pi" => {
                 let calls = super::call_identity::pi_calls(message).count();
                 let found =

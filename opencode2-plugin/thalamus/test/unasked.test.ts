@@ -12,8 +12,9 @@
 //
 // The records are the same-bytes test's (`step-records/`, and a folder of live sessions'
 // records named by `THALAMUS_STEP_RECORDS`). The replay stands in for the module: it
-// says before each request what the module's answer to the tool call would have said
-// (`replay.ts`, `moduleSaysAsk`).
+// says before each request what the module's answers to the tool calls would have said
+// (`replay.ts`, `toolAnswers`), the sends delivered with a call's result among them, so
+// a request that carries such a send goes out unasked too.
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -24,7 +25,7 @@ import type { Make } from "./replay.ts";
 
 const committed = join(import.meta.dirname, "step-records");
 const local = process.env.THALAMUS_STEP_RECORDS;
-const hook: Make = (call, asks) => createThalamus({ call, asks });
+const hook: Make = (call) => createThalamus({ call });
 
 // The most the hook may hold a request that has nothing to ask for, at the 99th
 // percentile, in milliseconds.

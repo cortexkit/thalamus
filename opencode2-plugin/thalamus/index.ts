@@ -29,7 +29,6 @@ import { branchMessages, differingParts, FORK_BASE_UNAVAILABLE, rebuildFromMarke
 import { rememberHostMedia } from "./host-media.ts";
 import { createRecorder, requestText } from "./record.ts";
 import { createAsks, factsOf, followsToolResult } from "./asks.ts";
-import type { Asks } from "./asks.ts";
 import { createStitcher } from "./stitch.ts";
 import type { Appended, Held, Prepared, RenderedUnder } from "./stitch.ts";
 import type { Gathered, Recorder } from "./record.ts";
@@ -57,6 +56,7 @@ import type {
   StepRenderedBody,
   Surface,
   SurfaceBody,
+  ToolReply,
 } from "./wire.ts";
 
 // A call without a declared reply limit gets this long before the plugin gives up on
@@ -564,10 +564,6 @@ export type ThalamusOptions = {
   now?: () => number;
   // Writes step records while its switch file says so (record.ts); none records nothing.
   recorder?: Recorder;
-  // What the module said about which requests must ask it (asks.ts). The plugin makes
-  // its own; a replay passes one in, to say what a settled tool call's answer said
-  // without running the tool.
-  asks?: Asks;
 };
 
 // A registration OpenCode answers for a tool transform, which removes it.
@@ -581,7 +577,6 @@ export function createThalamus({
   onError = (error) => process.stderr.write(`thalamus: ${(error as Error | undefined)?.message ?? error}\n`),
   now = Date.now,
   recorder,
-  asks = createAsks(),
 }: ThalamusOptions) {
   // Each tool's definition as the server offers it, so a changed one is registered
   // again. OpenCode keeps one definition per name for the whole server. A definition is
@@ -604,6 +599,32 @@ export function createThalamus({
     lastAsked.delete(session);
     lastAsked.set(session, { turn_notes: surface.turn_notes, plan_notes: surface.plan_notes, cache: surface.cache, limits: surface.limits });
     if (lastAsked.size > LAST_ASKED_KEPT) lastAsked.delete(lastAsked.keys().next().value!);
+  };
+  // Per session, what the module said about which requests must ask it (asks.ts).
+  const asks = createAsks();
+  // Per session, the sends the module delivered with the results of the tool calls
+  // answered since the session's last request, by call id (`ToolReply.rides`). The next
+  // request carries those results for the first time and appends each send's text to
+  // its result. A request that asks is told the same rides in the module's plan, so
+  // these are for the request that doesn't ask. Kept for the sessions answered most
+  // lately.
+  const answeredRides = new Map<string, Map<string, Ride[]>>();
+  const ANSWERED_RIDES_KEPT = 256;
+  const keepRides = (session: string, call: string, rides: Ride[]) => {
+    const calls = answeredRides.get(session) ?? new Map<string, Ride[]>();
+    answeredRides.delete(session);
+    calls.set(call, rides);
+    answeredRides.set(session, calls);
+    if (answeredRides.size > ANSWERED_RIDES_KEPT) answeredRides.delete(answeredRides.keys().next().value!);
+  };
+  // What a settled tool call's answer said for the request that follows it: whether
+  // that request must ask the module (`step_asks`), and the sends delivered with this
+  // call's result (`rides`). Also called by a replay of recorded requests, which runs no
+  // tool and says here what the module's answer would have said.
+  const toolAnswered = (session: string, call: string | undefined, reply: Pick<ToolReply, "step_asks" | "rides"> | null | undefined) => {
+    asks.toolSettled(session, typeof reply?.step_asks === "string" ? reply.step_asks : undefined);
+    const rides = (Array.isArray(reply?.rides) ? reply.rides : []).filter((ride) => typeof ride?.text === "string");
+    if (call !== undefined && rides.length > 0) keepRides(session, call, rides);
   };
   // The registration the server offers `registered` from.
   let registration: Registration | undefined;
@@ -662,7 +683,7 @@ export function createThalamus({
               Math.min(TOOL_REQUEST_MS, remaining));
           }
           settled = true;
-          if (session_id !== undefined) asks.toolSettled(session_id, typeof reply?.step_asks === "string" ? reply.step_asks : undefined);
+          if (session_id !== undefined) toolAnswered(session_id, call_id || undefined, reply);
           if (reply?.accepted === false) throw failure(reply.reason ?? "tool_refused");
           const outcome = reply?.result;
           if (outcome?.outcome === "completed") return toolResult(outcome.result);
@@ -799,6 +820,8 @@ export function createThalamus({
     if (recordDir !== undefined) timing.record = {};
     try {
       await render(ctx, event, timing);
+      // The request carries the results of every call answered before it.
+      answeredRides.delete(event.sessionID);
     } catch (error) {
       const thrown = error as { code?: unknown; message?: unknown } | null | undefined;
       const code = typeof thrown?.code === "string" ? thrown.code : "thalamus_step_failed";
@@ -878,7 +901,7 @@ export function createThalamus({
       reported.unasked_at_ms = Date.now();
       if (held.under.generation !== null) reported.generation = held.under.generation;
       asks.sent(event.sessionID, decided, undefined, route, {});
-      return renderShort(ctx, event, handed, kept, { tail: [] }, held, newest, timing);
+      return renderShort(ctx, event, handed, kept, { tail: [] }, held, newest, timing, answeredRides.get(event.sessionID));
     }
     // A request that follows a tool result says so: it is never its run's first, even when
     // the run's first one went out without asking.
@@ -1058,9 +1081,12 @@ export function createThalamus({
   // read from OpenCode and no plan is rendered.
   // `surface` is the module's short answer, or for a request that goes out without
   // asking, what the last answer said about the run.
+  // `answered` is, for a request that goes out without asking, the sends the module
+  // delivered with the tool calls answered since the last request (`answeredRides`).
   async function renderShort(ctx: HostContext, event: SessionContext, handed: readonly Message[],
     surface: Pick<Surface, "turn_notes" | "plan_notes" | "cache" | "limits" | "serve_id">,
-    answer: { tail: PlanItem[] }, prepared: Prepared, newest: string | undefined, timing: Timing) {
+    answer: { tail: PlanItem[] }, prepared: Prepared, newest: string | undefined, timing: Timing,
+    answered?: ReadonlyMap<string, readonly Ride[]>) {
     const began = performance.now();
     const { under, head } = prepared;
     timing.view_version = under.view;
@@ -1077,7 +1103,7 @@ export function createThalamus({
     }
     if (prepared.tail > 0) rememberHostMedia(event.messages.slice(-prepared.tail));
     let missing: string[] = [];
-    const messages = prepared.render(await clean(), appendedFrom(answer.tail, surface.plan_notes, under.epoch, (anchors) => { missing = anchors; }));
+    const messages = prepared.render(await clean(), appendedFrom(answer.tail, surface.plan_notes, under.epoch, (anchors) => { missing = anchors; }, answered));
     event.system = head!.system as SessionContext["system"];
     event.tools = head!.tools as SessionContext["tools"];
     event.messages = asRequestMessages(messages);
@@ -1102,10 +1128,12 @@ export function createThalamus({
 
   // What the appended messages need beyond their numbers, taken from the module's plan
   // items for them (`Surface.held.tail`): the sends the module delivered with each tool
-  // result, which the plan lists on the tool part, found here by the part's number; and
+  // result, which the plan lists on the tool part, found here by the part's number, or
+  // which the tool calls' answers listed (`answered`, by call id); and
   // the plan notes that follow a prompt among them. `missing` is told the notes whose
   // message isn't among the appended ones.
-  function appendedFrom(tail: readonly PlanItem[], notes: Surface["plan_notes"], epoch: number, missing?: (anchors: string[]) => void): Appended {
+  function appendedFrom(tail: readonly PlanItem[], notes: Surface["plan_notes"], epoch: number, missing?: (anchors: string[]) => void,
+    answered?: ReadonlyMap<string, readonly Ride[]>): Appended {
     return {
       finish(messages, calls) {
         const byNumber = new Map<number, Ride[]>();
@@ -1120,6 +1148,11 @@ export function createThalamus({
         for (const [call, number] of calls) {
           const listed = byNumber.get(number);
           if (listed) byCall.set(call, listed);
+        }
+        // What the tool calls' own answers said rides their results; the module's items
+        // say the same of a call they name.
+        for (const [call, listed] of answered ?? []) {
+          if (!byCall.has(call)) byCall.set(call, [...listed]);
         }
         const placed = placePlanNotes(withRidesByCall(messages, byCall, epoch), notes);
         missing?.(placed.missing);
@@ -1381,7 +1414,7 @@ export function createThalamus({
     throw failure("pre_user_unavailable");
   }
 
-  return { context, gate, prompt, ensure, compaction };
+  return { context, gate, prompt, ensure, compaction, toolAnswered };
 }
 
 // What a permission prompt is answered with on a hosted session. Nobody watches the
