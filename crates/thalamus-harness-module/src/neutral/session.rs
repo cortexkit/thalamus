@@ -408,6 +408,9 @@ pub struct Compaction {
     /// The view each session's latest step answers rendered with, which names the view
     /// behind the prompt size a notice or ride reports ([`prompt_view`]).
     steps: prompt_view::RenderedSteps,
+    /// When the session's latest requests that did not ask the module were rendered
+    /// ([`Self::request_unasked`]).
+    unasked: prompt_view::UnaskedRequests,
     pub(crate) plan_note_previews: crate::runner::plan_notes::Previews,
     /// Whether each compaction provider declares a capability read from the daemon's
     /// catalog between Setups, by provider and capability, and when the catalog said so
@@ -443,6 +446,7 @@ impl Compaction {
             mapped: mapped::MappedWindows::default(),
             counts: super::counts::Cache::default(),
             steps: prompt_view::RenderedSteps::default(),
+            unasked: prompt_view::UnaskedRequests::default(),
             plan_note_previews: Default::default(),
             declared: Mutex::new(HashMap::new()),
             statement_seqs: Mutex::new(HashMap::new()),
@@ -585,6 +589,7 @@ impl Compaction {
         self.away.forget(session_ref);
         self.mapped.forget(session_ref);
         self.steps.forget(session_ref);
+        self.unasked.forget(session_ref);
         self.statement_seqs
             .lock()
             .expect("statement stamps")
@@ -1079,6 +1084,14 @@ impl Compaction {
         Ok(())
     }
 
+    /// A model request of the session, rendered at `at_ms` by the host's clock, went out
+    /// without asking the module, as its host's plugin reports afterwards. Memory only:
+    /// the next size reading uses it to tell which kept request wrote which reply
+    /// ([`measured_anchor`]).
+    pub fn request_unasked(&self, session_ref: &str, at_ms: u64) {
+        self.unasked.record(session_ref, at_ms);
+    }
+
     /// Whether this process has had the session's Setup answered. A session an earlier
     /// process set up reads as not set up: its next step sends Setup again
     /// ([`Self::setups`]).
@@ -1568,7 +1581,33 @@ impl Compaction {
                 .unwrap_or(0),
         });
         let mut before = before.clone();
-        before.request_tokens = measured_estimate(entries, &facts.fills, &requests, estimate);
+        // The measured reply the size is anchored on, found once: the plan the estimate
+        // was made under is what a request that didn't ask was rendered under, and a
+        // ride below may replace it.
+        let marks = self.unasked.of(session_ref);
+        let grown = |reply: usize, from: u64, to: u64| {
+            let plan = planned.as_ref().ok()?;
+            let before = entries[reply].ordinal;
+            Some(super::plan::entries_tokens_sized(
+                entries,
+                plan,
+                sizes,
+                &|entry| {
+                    entry.ordinal < before && entry.written_at > from && entry.written_at <= to
+                },
+            ))
+        };
+        let anchor = measured_anchor(
+            entries,
+            &facts.fills,
+            &requests,
+            &Unasked {
+                marks: &marks,
+                view: applied.as_ref(),
+                grown: &grown,
+            },
+        );
+        before.request_tokens = measured_from(anchor, estimate);
         drop(estimating);
         let ride = super::rides::ride(&before);
         let rode: Vec<String> = ride
@@ -1779,8 +1818,7 @@ impl Compaction {
         let withheld = withheld(&stored.views, || {
             over_limit_ride
                 && !brought_view
-                && measured_estimate(entries, &facts.fills, &requests, estimate)
-                    > before.usable_tokens
+                && measured_from(anchor, estimate) > before.usable_tokens
         });
         let saving = span("step_state");
         self.save(session_ref, &mut stored)?;
@@ -2135,34 +2173,101 @@ fn log_refused(
         "refused a compaction view; the provider's next notice says why");
 }
 
+/// What a size reading knows of the session's requests that went out without asking the
+/// module, which keep no estimate of their own.
+pub(super) struct Unasked<'a> {
+    /// When each was rendered, by the host's clock, oldest first.
+    pub marks: &'a [u64],
+    /// The view the step's estimate was planned under. `grown` holds only for a kept
+    /// request that names the same one.
+    pub view: Option<&'a AppliedView>,
+    /// The estimate, under that plan, of the entries before entry `reply` that were
+    /// written after `from` and no later than `to`. `None` when the estimate had no plan.
+    pub grown: &'a dyn Fn(usize, u64, u64) -> Option<u64>,
+}
+
+impl Unasked<'static> {
+    /// No request went out without asking: every reply's request kept its own estimate.
+    #[cfg(test)]
+    pub(super) fn none() -> Self {
+        fn nothing(_: usize, _: u64, _: u64) -> Option<u64> {
+            None
+        }
+        Unasked {
+            marks: &[],
+            view: None,
+            grown: &nothing,
+        }
+    }
+}
+
+/// The reply a size reading is anchored on: the prompt size the provider measured for
+/// the newest reply in `entries` that has one in `fills` ([`StepFills::reading`]), with
+/// the runner's own estimate of the request that wrote that reply. `None` when no reply
+/// offers both.
+///
+/// A request that asked the module keeps its estimate in `requests`. One that did not
+/// keeps nothing, so the latest kept request at or before its reply is an earlier one,
+/// and the newest mark between the two says so. Its estimate is then that earlier
+/// request's plus what was written between the two renders, which is everything it
+/// appended: both went out under the same plan, system text and notes, since those change
+/// only where a request asks. That holds while the step's estimate is planned under the
+/// view the kept request names; under another view the reading goes on to an older
+/// reply, as it does past a reply with nothing measured.
+fn measured_anchor(
+    entries: &[Entry],
+    fills: &StepFills,
+    requests: &[Rendered],
+    unasked: &Unasked<'_>,
+) -> Option<(u64, u64)> {
+    entries.iter().enumerate().rev().find_map(|(index, entry)| {
+        let prompt = fills.reading(entry)?;
+        let kept = requests
+            .iter()
+            .rev()
+            .find(|request| request.at_ms <= entry.written_at)?;
+        let then = kept.estimate?;
+        let rendered = unasked
+            .marks
+            .iter()
+            .rev()
+            .find(|at| **at > kept.at_ms && **at <= entry.written_at);
+        match rendered {
+            None => Some((prompt, then)),
+            Some(at) if kept.view.as_ref() == unasked.view => {
+                let grown = (unasked.grown)(index, kept.at_ms, *at)?;
+                Some((prompt, then.saturating_add(grown)))
+            }
+            Some(_) => None,
+        }
+    })
+}
+
 /// The size of the request a step is about to send, in tokens, anchored on what the
-/// provider measured. `estimate` is the runner's own estimate of it (bytes over four,
-/// which can be far off for a given model's tokenizer and for what its host leaves out
-/// of a request). When the newest reply in `entries` with a fill reading in `fills` (its
-/// request's measured prompt size, [`StepFills::reading`]) has that request's own
-/// estimate kept in `requests`, the answer is that measured size plus how much the
-/// runner's estimate grew since: the error common to both estimates cancels, and parts a
-/// view dropped since count as shrinking. Otherwise the estimate itself.
+/// provider measured ([`measured_anchor`]). `estimate` is the runner's own estimate of it
+/// (bytes over four, which can be far off for a given model's tokenizer and for what its
+/// host leaves out of a request). With an anchor, the answer is the measured size plus
+/// how much the runner's estimate grew since the anchor's request: the error common to
+/// both estimates cancels, and parts a view dropped since count as shrinking. Otherwise
+/// the estimate itself.
+fn measured_from(anchor: Option<(u64, u64)>, estimate: u64) -> u64 {
+    match anchor {
+        Some((prompt, then)) if estimate >= then => prompt.saturating_add(estimate - then),
+        Some((prompt, then)) => prompt.saturating_sub(then - estimate),
+        None => estimate,
+    }
+}
+
+/// [`measured_from`] the anchor [`measured_anchor`] finds.
+#[cfg(test)]
 fn measured_estimate(
     entries: &[Entry],
     fills: &StepFills,
     requests: &[Rendered],
     estimate: u64,
+    unasked: &Unasked<'_>,
 ) -> u64 {
-    let measured = entries.iter().rev().find_map(|entry| {
-        let prompt = fills.reading(entry)?;
-        let then = requests
-            .iter()
-            .rev()
-            .find(|request| request.at_ms <= entry.written_at)?
-            .estimate?;
-        Some((prompt, then))
-    });
-    match measured {
-        Some((prompt, then)) if estimate >= then => prompt.saturating_add(estimate - then),
-        Some((prompt, then)) => prompt.saturating_sub(then - estimate),
-        None => estimate,
-    }
+    measured_from(measured_anchor(entries, fills, requests, unasked), estimate)
 }
 
 /// The highest number of a moved session's parts after its first cut, or the

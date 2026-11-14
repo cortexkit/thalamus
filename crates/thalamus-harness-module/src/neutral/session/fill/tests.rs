@@ -10,7 +10,7 @@ use cortexkit_role_compaction::setup::ModelRef;
 use serde_json::{json, Value};
 
 use super::{answering_prompt, Fill, StepFills};
-use crate::neutral::session::{measured_estimate, Facts};
+use crate::neutral::session::{measured_estimate, Facts, Unasked};
 use crate::neutral::views::Rendered;
 use crate::neutral::{number, opencode2, pi, Known};
 
@@ -335,7 +335,7 @@ fn a_request_is_sized_from_the_newest_steps_fill_reading() {
         request(95, 410_000),
     ];
     assert_eq!(
-        measured_estimate(&entries, &fills, &kept, 412_000),
+        measured_estimate(&entries, &fills, &kept, 412_000, &Unasked::none()),
         511_500 + 12_000,
         "a3's fallback run, grown by what the estimate grew since a3's request"
     );
@@ -347,7 +347,8 @@ fn a_request_is_sized_from_the_newest_steps_fill_reading() {
             &mapped(handoff),
             &opencode2::fills(handoff),
             &[request(35, 400_000)],
-            401_000
+            401_000,
+            &Unasked::none(),
         ),
         HANDOFF_FILL + 1_000,
         "a2's fallback run"

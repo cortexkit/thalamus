@@ -139,6 +139,33 @@ pub fn request_tokens_sized(
     sizes: Option<&PartSizes>,
     notes: NoteSize,
 ) -> u64 {
+    let bytes = history_bytes(entries, plan, sizes, true, &|_| true)
+        .saturating_sub(notes.history_bytes)
+        .saturating_add(notes.bytes);
+    u64::try_from(bytes / 4).unwrap_or(u64::MAX)
+}
+
+/// How much of [`request_tokens_sized`]'s estimate the entries `wanted` picks make up, in
+/// tokens: what the same request would be smaller by without them, under the same plan.
+pub fn entries_tokens_sized(
+    entries: &[Entry],
+    plan: &HostPlan,
+    sizes: Option<&PartSizes>,
+    wanted: &dyn Fn(&Entry) -> bool,
+) -> u64 {
+    u64::try_from(history_bytes(entries, plan, sizes, false, wanted) / 4).unwrap_or(u64::MAX)
+}
+
+/// The bytes a request's history takes for the entries `wanted` picks: the parts the plan
+/// keeps of each entry it lists, and every part of an entry newer than the plan covers.
+/// With `inserts`, also what the plan inserts, which belongs to no entry.
+fn history_bytes(
+    entries: &[Entry],
+    plan: &HostPlan,
+    sizes: Option<&PartSizes>,
+    inserts: bool,
+    wanted: &dyn Fn(&Entry) -> bool,
+) -> usize {
     let sizes = sizes.filter(|sizes| sizes.cover(entries));
     // Each part's size: the entry's index among `entries` and the part's among its parts.
     let part = |index: usize, at: usize| match sizes {
@@ -154,13 +181,18 @@ pub fn request_tokens_sized(
     for item in &plan.items {
         match item {
             PlanItem::Insert { texts, images, .. } => {
-                bytes += texts.iter().map(String::len).sum::<usize>();
-                bytes += images.iter().map(encoded).sum::<usize>();
+                if inserts {
+                    bytes += texts.iter().map(String::len).sum::<usize>();
+                    bytes += images.iter().map(encoded).sum::<usize>();
+                }
             }
             PlanItem::Entry { mid, parts, .. } => {
                 let Some(&index) = by_mid.get(mid.as_str()) else {
                     continue;
                 };
+                if !wanted(&entries[index]) {
+                    continue;
+                }
                 bytes += entries[index]
                     .parts
                     .iter()
@@ -180,6 +212,7 @@ pub fn request_tokens_sized(
         .iter()
         .enumerate()
         .filter(|(_, entry)| covered.is_none_or(|through| entry.ordinal > through))
+        .filter(|(_, entry)| wanted(entry))
         .filter(|(_, entry)| {
             !plan
                 .items
@@ -195,10 +228,7 @@ pub fn request_tokens_sized(
             None => encoded(&entry.parts),
         })
         .sum::<usize>();
-    let bytes = bytes
-        .saturating_sub(notes.history_bytes)
-        .saturating_add(notes.bytes);
-    u64::try_from(bytes / 4).unwrap_or(u64::MAX)
+    bytes
 }
 
 /// A value's size, JSON-encoded, in bytes: counted as it is written, without keeping the

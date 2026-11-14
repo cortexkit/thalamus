@@ -1606,6 +1606,15 @@ impl Runner {
             .handed = Some(Handed { generation, at_ms });
     }
 
+    /// A model request of the session went out without asking the module, rendered at
+    /// `at_ms` by the host's clock: its host's plugin says so afterwards. Kept in memory
+    /// for the session's next size reading.
+    pub(crate) fn request_unasked(&self, session_ref: &str, at_ms: u64) {
+        if let Some(compaction) = self.compaction() {
+            compaction.sessions.request_unasked(session_ref, at_ms);
+        }
+    }
+
     /// The newest model request of the session this process handed over
     /// ([`Self::request_handed`]).
     pub(crate) fn handed_request(&self, session_ref: &str) -> Option<Handed> {

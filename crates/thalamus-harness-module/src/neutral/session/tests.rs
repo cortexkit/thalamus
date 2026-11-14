@@ -1350,25 +1350,111 @@ fn a_request_is_sized_from_the_providers_measure_plus_the_change_since() {
     ];
     let fills = super::StepFills::default();
     assert_eq!(
-        super::measured_estimate(&entries, &fills, &kept, 2_500),
+        super::measured_estimate(&entries, &fills, &kept, 2_500, &super::Unasked::none()),
         1_300,
         "it grew by 300"
     );
     assert_eq!(
-        super::measured_estimate(&entries, &fills, &kept, 2_000),
+        super::measured_estimate(&entries, &fills, &kept, 2_000, &super::Unasked::none()),
         800,
         "a view dropped 200"
     );
     assert_eq!(
-        super::measured_estimate(&entries, &fills, &[request(40, None)], 2_500),
+        super::measured_estimate(
+            &entries,
+            &fills,
+            &[request(40, None)],
+            2_500,
+            &super::Unasked::none()
+        ),
         2_500,
         "no estimate was kept for the request that wrote the reply"
     );
     entries[reply].usage = None;
     assert_eq!(
-        super::measured_estimate(&entries, &fills, &kept, 2_500),
+        super::measured_estimate(&entries, &fills, &kept, 2_500, &super::Unasked::none()),
         2_500,
         "nothing measured"
+    );
+}
+
+/// A reply whose request went out without asking the module has no estimate kept for
+/// that request: the latest kept one is an earlier request's. The mark the plugin's
+/// report left says so, and the request's estimate is the earlier one's plus what was
+/// written between the two renders. Under another view than the kept request names, the
+/// reading goes on to an older reply whose own request is kept. Without a mark the
+/// earlier estimate is taken as the reply's own, which reads high.
+#[test]
+fn a_reply_to_a_request_that_did_not_ask_is_sized_from_what_it_appended() {
+    use cortexkit_role_compaction::view::AppliedView;
+    let rows = vec![
+        json!({"id": "u1", "type": "user", "time": {"created": 1}, "text": "hello"}),
+        json!({"id": "a1", "type": "assistant", "time": {"created": 20},
+               "content": [{"type": "text", "text": "first"}]}),
+        json!({"id": "a2", "type": "assistant", "time": {"created": 40},
+               "content": [{"type": "text", "text": "second"}]}),
+    ];
+    let mut entries = opencode2::entries(&rows, 1, &Known::default()).unwrap();
+    number(0, &mut entries);
+    let measured = |prompt: u64| {
+        let mut usage = cortexkit_role_compaction::read::StepUsage::default();
+        usage.prompt_tokens = Some(prompt);
+        Some(usage)
+    };
+    entries[1].usage = measured(1_000);
+    entries[2].usage = measured(1_400);
+    let view = |version: u64| -> AppliedView {
+        serde_json::from_value(json!({"version": version, "checksum": format!("view-{version}")}))
+            .unwrap()
+    };
+    // One request asked, at 10, estimated at 2,000 under view 1. The reply at 20 is its
+    // own; the reply at 40 was written by a request rendered at 30 that did not ask.
+    let kept = [crate::neutral::views::Rendered {
+        at_ms: 10,
+        view: Some(view(1)),
+        shown: None,
+        estimate: Some(2_000),
+    }];
+    let fills = super::StepFills::default();
+    let asked: std::cell::RefCell<Vec<(usize, u64, u64)>> = Default::default();
+    let grown = |reply: usize, from: u64, to: u64| {
+        asked.borrow_mut().push((reply, from, to));
+        Some(300)
+    };
+    let under = view(1);
+    let reading = |marks: &[u64], under: Option<&AppliedView>| {
+        super::measured_estimate(
+            &entries,
+            &fills,
+            &kept,
+            2_500,
+            &super::Unasked {
+                marks,
+                view: under,
+                grown: &grown,
+            },
+        )
+    };
+    assert_eq!(
+        reading(&[30], Some(&under)),
+        1_600,
+        "1,400 measured for a request estimated at 2,000 + 300; 200 more since"
+    );
+    assert_eq!(
+        *asked.borrow(),
+        [(2, 10, 30)],
+        "what was written before the reply, after the kept request and up to the mark"
+    );
+    let other = view(2);
+    assert_eq!(
+        reading(&[30], Some(&other)),
+        1_500,
+        "another view: the older reply, whose own request is kept, anchors it"
+    );
+    assert_eq!(
+        reading(&[], Some(&under)),
+        1_900,
+        "no mark: the earlier request's estimate is taken as the reply's own"
     );
 }
 

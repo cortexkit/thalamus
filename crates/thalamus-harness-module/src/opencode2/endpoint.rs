@@ -995,6 +995,10 @@ impl Endpoint {
                     session,
                     || json!({"kind": "step_report", "joined": value["joined"], "asked": value["asked"]}),
                 );
+                // A request that went out without asking says when it was rendered.
+                if let Some(at_ms) = value["asked"]["unasked_at_ms"].as_u64() {
+                    self.runner.request_unasked(reference, at_ms);
+                }
                 // The plan notes whose anchor message the request no longer rendered.
                 let missing: Vec<String> = value["plan_notes_missing"]
                     .as_array()

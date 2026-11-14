@@ -80,6 +80,50 @@ impl RenderedSteps {
     }
 }
 
+/// How many of a session's latest requests that went out without asking are kept. Only
+/// the ones since the newest measured reply's kept request matter to a size reading.
+pub const UNASKED_KEPT: usize = 32;
+
+/// When each session's latest model requests that did not ask the module were rendered,
+/// by the host's clock, oldest first. The host's plugin reports each after it has gone
+/// out. Kept in memory only: a reading taken without them errs high
+/// (`measured_anchor` in the session module).
+#[derive(Default)]
+pub struct UnaskedRequests(Mutex<HashMap<String, VecDeque<u64>>>);
+
+impl UnaskedRequests {
+    /// A request of `session_ref` rendered at `at_ms` went out without asking.
+    pub fn record(&self, session_ref: &str, at_ms: u64) {
+        let mut sessions = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let marks = sessions.entry(session_ref.to_owned()).or_default();
+        if marks.back().is_some_and(|last| *last >= at_ms) {
+            return;
+        }
+        marks.push_back(at_ms);
+        while marks.len() > UNASKED_KEPT {
+            marks.pop_front();
+        }
+    }
+
+    /// The render times kept for `session_ref`, oldest first.
+    pub fn of(&self, session_ref: &str) -> Vec<u64> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session_ref)
+            .map(|marks| marks.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Drop what is kept of `session_ref`, an erased session.
+    pub fn forget(&self, session_ref: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_ref);
+    }
+}
+
 /// A session's latest step answers, oldest first ([`RenderedSteps::of`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Recent(Vec<RenderedStep>);

@@ -417,6 +417,76 @@ fn pi_render_case() -> Value {
            "plan": plan, "expected": expected_texts(&entries, &view)})
 }
 
+/// The share of a request's estimate that chosen entries make up is what the request
+/// loses without them: an entry the view cut makes up none of it, and neither does the
+/// view's inserted head, which belongs to no entry.
+#[test]
+fn the_estimate_of_chosen_entries_is_what_the_request_loses_without_them() {
+    let rows = |last: bool| {
+        let mut rows = vec![
+            json!({"id": "u0", "type": "user", "time": {"created": 1}, "text": "x".repeat(4_000)}),
+            json!({"id": "a0", "type": "assistant", "time": {"created": 2},
+                "content": [{"type": "text", "text": "y".repeat(8_000)}]}),
+            json!({"id": "u1", "type": "user", "time": {"created": 3}, "text": "q".repeat(2_000)}),
+        ];
+        if last {
+            rows.push(
+                json!({"id": "a1", "type": "assistant", "time": {"created": 4},
+                "content": [{"type": "text", "text": "w".repeat(12_000)}]}),
+            );
+        }
+        rows
+    };
+    let numbered = |rows: Vec<Value>| {
+        let mut entries = opencode2::entries(&rows, 1, &Known::default()).unwrap();
+        number(0, &mut entries);
+        entries
+    };
+    let view = View::seal(
+        1,
+        vec![
+            Edit::new(
+                1,
+                EditOp::Cut {
+                    through: "u0".into(),
+                },
+            ),
+            Edit::new(
+                1,
+                EditOp::Insert {
+                    at: InsertAt::Start,
+                    message: InsertedMessage::new("head", Role::User, vec!["z".repeat(400)]),
+                },
+            ),
+        ],
+    );
+    let estimate = |entries: &[cortexkit_role_compaction::read::Entry]| {
+        let plan = host_plan(entries, Some(&view), PLAN_VERSION, None, &unbound(), None).unwrap();
+        (
+            super::request_tokens_sized(entries, &plan, None, Default::default()),
+            plan,
+        )
+    };
+    let entries = numbered(rows(true));
+    let (with, plan) = estimate(&entries);
+    let (without, _) = estimate(&numbered(rows(false)));
+    let of = |mid: &'static str| {
+        super::entries_tokens_sized(&entries, &plan, None, &move |entry| entry.mid == mid)
+    };
+    assert!(of("a1") > 2_900, "{}", of("a1"));
+    assert!(
+        with.abs_diff(without + of("a1")) <= 1,
+        "{with} {without} {}",
+        of("a1")
+    );
+    assert_eq!(of("u0"), 0, "the view cut it");
+    let all = super::entries_tokens_sized(&entries, &plan, None, &|_| true);
+    assert!(
+        (90..=110).contains(&(with - all)),
+        "the inserted head: {with} {all}"
+    );
+}
+
 /// A request's estimate counts the history its view renders: what a cut leaves out
 /// isn't sent, so it isn't counted, while the view's inserted head is.
 #[test]
