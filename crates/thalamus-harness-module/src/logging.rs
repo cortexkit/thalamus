@@ -193,6 +193,37 @@ pub(crate) fn step_joined(session: &str, report: &serde_json::Value) {
     }
 }
 
+/// Log what a render's report says about asking (`asked`, which a plugin built before
+/// the member existed doesn't send). The plugin asks the module before every model
+/// request. It also works out, from what the module told it ahead, whether the request
+/// had anything to ask for (`runner::step_asks`), and when it had not, what the answer
+/// held that it would have missed. One line per report, `step asked session=<id>`:
+/// - `must=<why> bytes=<n>`: the request had to ask (a run's first request, a run with a
+///   limit, something waiting, a request grown past its room, nothing to join from);
+/// - `must=- bytes=<n>`: it had nothing to ask for, and the answer held nothing new;
+/// - `must=- bytes=<n> missed=<what>`, a warning: it had nothing to ask for by what it
+///   was told, and the answer held something: `held:<why>` (the answer wasn't "what you
+///   hold, plus the new messages": `view_changed` is a view handed over after the last
+///   tool call was answered), `ride` (a send landed), `rode:<causes>` (the step asked the
+///   compaction provider for a view) or `install` (a plan change).
+///
+/// A request can go out without asking only while `missed` names nothing but a view or
+/// a send that arrived after the last tool call's answer, which then waits one request.
+pub(crate) fn step_asked(session: &str, report: &serde_json::Value) {
+    let asked = &report["asked"];
+    if !asked.is_object() {
+        return;
+    }
+    let must = asked["must"].as_str().unwrap_or("-");
+    let bytes = Ms(asked["bytes"].as_u64());
+    match asked["missed"].as_str() {
+        Some(missed) => {
+            tracing::warn!(target: "step_render", session, must, bytes = %bytes, missed, "step asked");
+        }
+        None => tracing::info!(target: "step_render", session, must, bytes = %bytes, "step asked"),
+    }
+}
+
 /// Log how the module spent one model request's exchange with the plugin, from the
 /// request's arrival to its answer's return, in microseconds: `admit_us` before the
 /// route's handler is called (the checks every plugin request passes), `handler_us` in
@@ -453,6 +484,42 @@ pub(crate) mod tests {
         );
         super::step_numbers("ses_1", &serde_json::json!({"elapsed_ms": 4}));
         assert_eq!(lines.taken(), [], "a report without numbers logs nothing");
+    }
+
+    /// A report of whether a request had anything to ask logs one line, with why it had
+    /// to ask or `-`, and what a request with nothing to ask would have missed.
+    #[test]
+    fn an_asked_report_logs_why_or_what_was_missed() {
+        let (lines, _guard) = Lines::of(&["step asked"]);
+        let log = |asked: serde_json::Value| {
+            super::step_asked("ses_1", &serde_json::json!({"asked": asked}));
+            let mut logged = lines.taken();
+            assert_eq!(logged.len(), 1, "{logged:?}");
+            logged.remove(0).fields
+        };
+        assert_eq!(
+            log(serde_json::json!({"must": "run_start", "bytes": 412})),
+            fields(&[
+                ("session", "ses_1"),
+                ("must", "run_start"),
+                ("bytes", "412")
+            ])
+        );
+        assert_eq!(
+            log(serde_json::json!({"bytes": 9001})),
+            fields(&[("session", "ses_1"), ("must", "-"), ("bytes", "9001")])
+        );
+        assert_eq!(
+            log(serde_json::json!({"bytes": 77, "missed": "held:view_changed"})),
+            fields(&[
+                ("session", "ses_1"),
+                ("must", "-"),
+                ("bytes", "77"),
+                ("missed", "held:view_changed")
+            ])
+        );
+        super::step_asked("ses_1", &serde_json::json!({}));
+        assert_eq!(lines.taken(), [], "a report that says nothing logs nothing");
     }
 
     /// A report of a joined request logs one line: the same bytes and a reason not to

@@ -113,6 +113,8 @@ export type Surface = {
   // A plan change offered for install on this request, which the plugin confirms.
   install?: boolean;
   plan?: HostPlan;
+  // What the plugin can check by itself until the next answered step (asks.ts).
+  asks?: import("./asks.ts").AsksAnswer;
   // The answer to the request's `held` (the module's `opencode2::short_answer`). `same`
   // says the plugin's kept request is still what this one starts with and its counted
   // numbers are the plan's: `tail` is then the plan's items for the appended messages.
@@ -180,7 +182,9 @@ export type ToolOutcome =
   | { outcome: "cancelled" }
   | { outcome: "outcome_unknown"; code: string }
   | { outcome: "session_scope_missing" };
-export type ToolReply = { pending?: boolean; accepted?: boolean; reason?: string; result?: ToolOutcome };
+// `step_asks`, on a settled call's answer, names what waits that only a step's answer
+// delivers, so the model request after the call must ask the module (asks.ts).
+export type ToolReply = { pending?: boolean; accepted?: boolean; reason?: string; result?: ToolOutcome; step_asks?: string };
 
 // POST /oc2/pre_user (bridge::shim_v4, the pre-user route): the person's text through
 // the session's pre-user hooks. `blocks` is null when the module's deadline passed before
@@ -237,6 +241,10 @@ export type StepRenderedBody = {
   // the first differing message, and whether it lies in the part already sent or in the
   // appended part. `earlier_changed` is set when a message of the last request changed
   // although its first and last message stayed. Requests are not built this way yet.
+  // Whether the request had anything to ask the module for (asks.ts): `must` says why it
+  // had to ask, and is left out for a request that had nothing to ask for. For such a
+  // request `missed` says what the module's answer held that it would not have had.
+  asked?: { must?: string; missed?: string; bytes: number };
   joined?: {
     not?: import("./stitch.ts").NotJoined | "failed";
     error?: string;

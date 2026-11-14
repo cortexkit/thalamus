@@ -28,6 +28,7 @@ import type {
 import { branchMessages, differingParts, FORK_BASE_UNAVAILABLE, rebuildFromMarker, servedDigest, servedParts, servedRows } from "./fork.ts";
 import { rememberHostMedia } from "./host-media.ts";
 import { createRecorder, requestText } from "./record.ts";
+import { createAsks, factsOf } from "./asks.ts";
 import { createStitcher } from "./stitch.ts";
 import type { Appended, Held, Prepared, RenderedUnder } from "./stitch.ts";
 import type { Gathered, Recorder } from "./record.ts";
@@ -156,6 +157,9 @@ type Timing = {
   // Set by a render that can be compared with a request joined from the session's last
   // one: makes the comparison (`joinedFromLast`). It is run after the hook has returned.
   join?: () => Promise<StepRenderedBody["joined"]>;
+  // Whether the request had anything to ask the module for, and what the answer held
+  // that a request with nothing to ask would have missed.
+  asked?: StepRenderedBody["asked"];
   // Set by a request that went out joined (`renderShort`): what it reports as served,
   // worked out after the hook has returned.
   serve?: () => StepRenderedBody["served"];
@@ -580,6 +584,8 @@ export function createThalamus({
   // whichever session registered that name last; the call's own session's definition is
   // read from here instead, so another session's plan never changes how long it waits.
   const allowed = new Map<string, Map<string, PlanTool>>();
+  // Per session, what the module said about which requests must ask it (asks.ts).
+  const asks = createAsks();
   // The registration the server offers `registered` from.
   let registration: Registration | undefined;
   // Registrations to remove once a later one is in place: the one it replaces, and any
@@ -613,6 +619,7 @@ export function createThalamus({
         // The auth plugins read the running call through the routing accessor's
         // `tool_wait()`, to keep the session's cache warm while it waits.
         const finished = toolCallStarted(session_id);
+        let settled = false;
         try {
           // The reply limit is the one the call's own session's plan declares; the
           // registered definition stands in only for a session no request was seen of.
@@ -635,11 +642,16 @@ export function createThalamus({
             reply = await call("/oc2/tools/wait", { session_id, call_id, call_key },
               Math.min(TOOL_REQUEST_MS, remaining));
           }
+          settled = true;
+          if (session_id !== undefined) asks.toolSettled(session_id, typeof reply?.step_asks === "string" ? reply.step_asks : undefined);
           if (reply?.accepted === false) throw failure(reply.reason ?? "tool_refused");
           const outcome = reply?.result;
           if (outcome?.outcome === "completed") return toolResult(outcome.result);
           throw failure(JSON.stringify(outcome ?? { outcome: "invalid_reply" }));
         } finally {
+          // A call whose answer never came (a deadline, a cancel, the module away) may
+          // have left something waiting that nobody said.
+          if (!settled && session_id !== undefined) asks.toolSettled(session_id, "tool_answer_unknown");
           finished();
           context?.signal?.removeEventListener?.("abort", cancel);
         }
@@ -770,7 +782,9 @@ export function createThalamus({
         // `detail` names what failed, such as which message a trace couldn't account for,
         // so the module's log can say it; message ids only, never message text.
         const detail = typeof thrown?.message === "string" ? thrown.message.slice(0, 300) : undefined;
-        await call("/oc2/step/refused", { session_id: event.sessionID, reason: code, detail }).catch(() => {});
+        // A request refused although it had nothing to ask the module for says so.
+        const unasked = timing.asked && timing.asked.must === undefined ? { unasked: true } : {};
+        await call("/oc2/step/refused", { session_id: event.sessionID, reason: code, detail, ...unasked }).catch(() => {});
       }
       throw error;
     }
@@ -785,6 +799,7 @@ export function createThalamus({
     };
     if (timing.parts_us) report.parts_us = timing.parts_us;
     if (timing.numbers) report.numbers = timing.numbers;
+    if (timing.asked) report.asked = timing.asked;
     if (recordDir !== undefined) {
       const { surface, rows, below } = timing.record!;
       recorder!.write(recordDir, { session: event.sessionID, at_ms: Date.now(), input: input!, output: requestText(event), surface, rows, below });
@@ -822,8 +837,24 @@ export function createThalamus({
     // What this request appends to the session's last one, and the numbers counting gives
     // it, worked out from the request alone before the module is asked.
     const prepared = stitcher.prepare(event.sessionID, undefined, handed);
+    // Whether this request has anything to ask the module for. It asks either way; what
+    // it would have missed by not asking is reported.
+    const joinable = !("not" in prepared) && prepared.held !== undefined;
+    const route = `${event.model?.providerID ?? ""}/${event.model?.id ?? ""}`;
+    const decided = asks.decide(event.sessionID, joinable ? handed.slice(handed.length - (prepared as Prepared).tail) : [], joinable, route);
+    const reported: NonNullable<StepRenderedBody["asked"]> = decided.must === undefined ? { bytes: decided.bytes } : { must: decided.must, bytes: decided.bytes };
+    timing.asked = reported;
     const surface = await surfaceOf(event.sessionID, true, event.model, newest, timing, "not" in prepared ? undefined : prepared.held);
     timing.wait_ms = now() - asked;
+    if (decided.must === undefined) {
+      // What the answer held that the request would not have had, and which of the
+      // members it would have used again from the last asked step are no longer the same.
+      const changed = asks.changed(event.sessionID, factsOf(surface));
+      const missed = [missedByNotAsking(surface), changed.length ? `changed:${changed.join("+")}` : undefined].filter((part) => part !== undefined);
+      if (missed.length) reported.missed = missed.join(",");
+    }
+    // A fork's request is rebuilt from its head's and never joined: it keeps nothing.
+    asks.sent(event.sessionID, decided, surface.fork ? undefined : surface.asks, route, factsOf(surface));
     // A short answer: the module found the kept request still leads this one, and left
     // out what the plugin holds. The request goes out joined.
     if (!("not" in prepared) && surface.held?.same === true && surface.plan === undefined) {
@@ -963,6 +994,18 @@ export function createThalamus({
     const sent: readonly Message[] = event.messages;
     const head = { system: event.system, tools: event.tools };
     timing.join = () => joinedFromLast(event.sessionID, handed, sent, head, prepared, surface, rows, marker, epoch);
+  }
+
+  // What the module's answer to a step holds that a request with nothing to ask would
+  // not have had: the answer was not "the same as you hold" (a view applied, the plan
+  // changed, the numbers differ), a send landed on a tool result, the step asked the
+  // compaction provider for a view, or a plan change is offered.
+  function missedByNotAsking(surface: Surface): string | undefined {
+    if (surface.install === true) return "install";
+    if (surface.asks?.rode?.length) return `rode:${surface.asks.rode.join("+")}`;
+    if (surface.held?.same !== true) return `held:${surface.held ? (surface.held as { why?: string }).why ?? "unknown" : "unanswered"}`;
+    const rides = surface.held.tail.some((item) => item.item === "entry" && item.parts.some((part) => Array.isArray(part.rides) && part.rides.length > 0));
+    return rides ? "ride" : undefined;
   }
 
   // The request built from a short answer: the system text, the tools and the messages

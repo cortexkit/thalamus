@@ -70,6 +70,19 @@ pub struct Endpoint {
     row_texts: std::sync::Mutex<std::collections::HashMap<String, KeptTexts>>,
 }
 
+/// What a model request's compaction step planned: the plan the request renders from,
+/// the size its check gave the request against the model's usable window (both in
+/// tokens), and why it asked the provider for a view first, when it did.
+struct Planned {
+    plan: crate::neutral::plan::HostPlan,
+    sized: (u64, u64),
+    rode: Vec<String>,
+}
+
+fn plan_of(planned: &Option<Planned>) -> Option<&crate::neutral::plan::HostPlan> {
+    planned.as_ref().map(|planned| &planned.plan)
+}
+
 /// The JSON text OpenCode wrote for each row one session keeps below compaction marker
 /// `marker`, by message id.
 #[derive(Default)]
@@ -313,7 +326,7 @@ impl Endpoint {
         session: &str,
         surface: &mut Value,
         value: &Value,
-    ) -> Result<Result<Option<crate::neutral::plan::HostPlan>, Value>, &'static str> {
+    ) -> Result<Result<Option<Planned>, Value>, &'static str> {
         let digest = crate::runner::store::transcript::digest(
             &json!({"system": surface["system_text"], "tools": surface["tools"]}),
         );
@@ -343,7 +356,11 @@ impl Endpoint {
                 surface["view_version"] = json!(step.view_version);
                 // The lowering rules the plugin renders this view's requests by.
                 surface["render_epoch"] = json!(step.render_epoch);
-                Ok(Ok(Some(step.plan)))
+                Ok(Ok(Some(Planned {
+                    plan: step.plan,
+                    sized: (step.request_tokens, step.usable_tokens),
+                    rode: step.rode,
+                })))
             }
             Ok(None) => Ok(Ok(None)),
             Err(refusal) if refusal.code == crate::runner::steps::RECOVERING => {
@@ -697,8 +714,8 @@ impl Endpoint {
                         .step_plan(reference, session, &mut surface, &value)
                         .await;
                     phases.provider(self.runner.take_step_waits(reference));
-                    let mut plan = match planned? {
-                        Ok(plan) => plan,
+                    let mut planned = match planned? {
+                        Ok(planned) => planned,
                         Err(refused) => return Ok(refused),
                     };
                     // A run's first request that already rewrites from the history's first
@@ -706,7 +723,7 @@ impl Endpoint {
                     // this request, and the compaction step runs again on the new surface,
                     // which rides with `surface_change` before the request goes out.
                     if first && surface["install"] != true {
-                        let rendered = self.first_of(reference, plan.as_ref())?;
+                        let rendered = self.first_of(reference, plan_of(&planned))?;
                         if self
                             .runner
                             .reconcile_on_first_change(
@@ -723,12 +740,12 @@ impl Endpoint {
                                 .await
                                 .map_err(|_| "shim_unavailable")?;
                             surface["managed"] = json!(true);
-                            let planned = self
+                            let again = self
                                 .step_plan(reference, session, &mut surface, &value)
                                 .await;
                             phases.provider(self.runner.take_step_waits(reference));
-                            plan = match planned? {
-                                Ok(plan) => plan,
+                            planned = match again? {
+                                Ok(planned) => planned,
                                 Err(refused) => return Ok(refused),
                             };
                         }
@@ -743,7 +760,7 @@ impl Endpoint {
                             .await
                             .map_err(|_| "shim_unavailable")?;
                     }
-                    let rendered = self.first_of(reference, plan.as_ref())?;
+                    let rendered = self.first_of(reference, plan_of(&planned))?;
                     self.runner
                         .record_request_first(reference, rendered)
                         .await
@@ -831,10 +848,17 @@ impl Endpoint {
                         super::short_answer::answer(
                             &value["held"],
                             &mut surface,
-                            plan.as_ref(),
+                            plan_of(&planned),
                             self.host.config.short_answers,
                         );
                     }
+                    // What the plugin can check by itself until the next answered step.
+                    let asks = crate::runner::step_asks::Asks::of(
+                        planned.as_ref().map(|planned| planned.sized),
+                        planned.map(|planned| planned.rode).unwrap_or_default(),
+                        surface["limits"].is_object(),
+                    );
+                    surface["asks"] = serde_json::to_value(asks).map_err(|_| "shim_unavailable")?;
                 }
                 Ok(surface)
             }
@@ -875,7 +899,8 @@ impl Endpoint {
                     }
                 }
                 let host: Arc<dyn crate::runner::host::Host> = self.host.clone();
-                self.tools
+                let mut answer = self
+                    .tools
                     .call(
                         crate::native_tools::NoticeTarget::Host(host, key.to_owned()),
                         reference,
@@ -887,7 +912,27 @@ impl Endpoint {
                         },
                         &value,
                     )
-                    .await
+                    .await?;
+                // A call that has settled is followed by a model request: its answer says
+                // when that request has something to ask the module for
+                // (`runner::step_asks`). Read now, not kept with the call's record.
+                if path != TOOLS_CANCEL && answer.is_object() && answer["pending"] != true {
+                    // `fresh`: this module instance has answered no step of the session's
+                    // run (it started while the run was under way). The run's next request
+                    // is then the first it sees, where it sends the provider its Setup.
+                    let active = self.runner.active_run_id(reference);
+                    let stepped = self
+                        .stepped
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(reference)
+                        .cloned();
+                    let fresh = (active.is_none() || stepped != active).then_some("fresh");
+                    if let Some(why) = fresh.or_else(|| self.runner.step_asks(reference)) {
+                        answer["step_asks"] = json!(why);
+                    }
+                }
+                Ok(answer)
             }
             PRE_USER => {
                 // A turn the person typed starts afresh: the last run's step limit is over.
@@ -924,7 +969,10 @@ impl Endpoint {
                     .chars()
                     .take(300)
                     .collect();
-                tracing::warn!(target: "opencode2", session = %reference, %reason, %detail,
+                // `unasked`: by what the module had told the plugin, this request had
+                // nothing to ask for (`runner::step_asks`), and it was refused all the same.
+                let unasked = value["unasked"] == true;
+                tracing::warn!(target: "opencode2", session = %reference, %reason, %detail, unasked,
                     "the plugin refused a model request; its run ends with the reason");
                 self.runner.refuse_step(reference, reason);
                 Ok(json!({}))
@@ -934,10 +982,11 @@ impl Endpoint {
                 crate::logging::step_render_parts(session, &value);
                 crate::logging::step_numbers(session, &value);
                 crate::logging::step_joined(session, &value);
+                crate::logging::step_asked(session, &value);
                 #[cfg(test)]
                 super::retry_observation::record(
                     session,
-                    || json!({"kind": "step_report", "joined": value["joined"]}),
+                    || json!({"kind": "step_report", "joined": value["joined"], "asked": value["asked"]}),
                 );
                 // The plan notes whose anchor message the request no longer rendered.
                 let missing: Vec<String> = value["plan_notes_missing"]

@@ -362,6 +362,13 @@ pub struct StepPlan {
     /// The runner's own estimate of the request the plan renders, in tokens, kept with
     /// the request ([`Compaction::rendered`]) so a later step can measure against it.
     pub estimate: u64,
+    /// The size the step's own check gave the request, in tokens (the estimate anchored
+    /// on what the provider measured), and the model's usable window it was held
+    /// against: a request over it asks the provider for a view first.
+    pub request_tokens: u64,
+    pub usable_tokens: u64,
+    /// Why the step asked the provider for a view before the request, when it did.
+    pub rode: Vec<String>,
 }
 
 /// What a host's own compaction writes when it runs ([`Compaction::marker_to_write`]).
@@ -1072,6 +1079,12 @@ impl Compaction {
         Ok(())
     }
 
+    /// Whether the provider handed over a view that is accepted and not applied yet: it
+    /// applies at the session's next step boundary.
+    pub fn view_waits(&self, session_ref: &str) -> Result<bool, String> {
+        Ok(self.read(session_ref)?.views.pending.is_some())
+    }
+
     /// The id of the last message the applied view's cut leaves out, if it has a cut.
     pub fn applied_cut(&self, session_ref: &str) -> Result<Option<String>, String> {
         Ok(self
@@ -1548,6 +1561,10 @@ impl Compaction {
         before.request_tokens = measured_estimate(entries, &facts.fills, &requests, estimate);
         drop(estimating);
         let ride = super::rides::ride(&before);
+        let rode: Vec<String> = ride
+            .iter()
+            .flat_map(|ride| ride.causes.iter().map(|cause| format!("{cause:?}")))
+            .collect();
         let ridden = match &ride {
             Some(ride) => {
                 let _span = span("ride");
@@ -1787,6 +1804,9 @@ impl Compaction {
             render_epoch: stored.views.applied_render_epoch(),
             managed,
             estimate,
+            request_tokens: before.request_tokens,
+            usable_tokens: before.usable_tokens,
+            rode,
         })
     }
 

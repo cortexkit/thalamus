@@ -246,7 +246,77 @@ fn ride_plan(
     }))
 }
 
+/// The live sends of `session` that a model request sending a tool result for the first
+/// time would carry, by their position in `sends`, each with the mode it lands in.
+/// `notes_supported` says whether the request's model takes turn notes, which decides the
+/// mode of a send that may go as one; `boundary` is the request's boundary.
+fn waiting_for_a_result(
+    session: &SessionRecord,
+    sends: &[SendRecord],
+    notes_supported: bool,
+    describe: &cortexkit_role_llm_runner::describe::RoleDescribe,
+    boundary: Boundary,
+    now: u64,
+) -> Vec<(usize, Mode)> {
+    sends
+        .iter()
+        .enumerate()
+        .filter(|(_, send)| {
+            send.lineage == session.lineage
+                && send.state == SendState::Accepted
+                && send.delivery.is_empty()
+                && send.prompt.is_some()
+        })
+        .filter_map(|(index, send)| {
+            let ordered = send.ordered.as_ref()?;
+            if ordered.withdraw_requested || ordered.expires_at_ms.is_some_and(|at| now >= at) {
+                return None;
+            }
+            let note = notes_supported
+                && send
+                    .prompt
+                    .as_deref()
+                    .is_some_and(|text| super::turn_notes::eligible(ordered, text));
+            let boundary = if note {
+                super::delivery::turn_note_boundary(boundary)
+            } else {
+                boundary
+            };
+            match cortexkit_role_llm_runner::delivery_order::choose(
+                &super::delivery::declared_modes(&ordered.modes, describe),
+                &boundary,
+            ) {
+                Some(mode @ (Mode::ToolResult | Mode::TurnSystem | Mode::TurnSystemCleared)) => {
+                    Some((index, mode))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 impl Runner {
+    /// Whether a send of the session waits for a model request that sends a tool result
+    /// for the first time, on a model that takes turn notes or not: what
+    /// [`Self::land_request_rides`] would find to land at such a request now.
+    pub(crate) fn send_waits_for_a_result(&self, session_ref: &str) -> Result<bool, Error> {
+        let Some(session) = self.session(session_ref).map_err(|r| r.message)? else {
+            return Ok(false);
+        };
+        let sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
+        if sends.is_empty() {
+            return Ok(false);
+        }
+        let boundary = Boundary::default()
+            .with_tool_result()
+            .with_run_in_progress();
+        let describe = self.delivery_describe(&session.harness);
+        let now = self.now();
+        Ok([false, true].into_iter().any(|notes| {
+            !waiting_for_a_result(&session, &sends, notes, &describe, boundary, now).is_empty()
+        }))
+    }
+
     /// Land the `tool_result` and turn-note sends waiting for this model request (see the
     /// module's doc and `turn_notes`). `model` is the model the request goes to, as
     /// the plugin names it. Called before the request's plan is built, so the plan lists
@@ -433,41 +503,8 @@ impl Runner {
         let describe = self.delivery_describe(&session.harness);
         // Only sends still waiting can land.
         let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
-        let waiting: Vec<(usize, Mode)> = sends
-            .iter()
-            .enumerate()
-            .filter(|(_, send)| {
-                send.lineage == session.lineage
-                    && send.state == SendState::Accepted
-                    && send.delivery.is_empty()
-                    && send.prompt.is_some()
-            })
-            .filter_map(|(index, send)| {
-                let ordered = send.ordered.as_ref()?;
-                if ordered.withdraw_requested || ordered.expires_at_ms.is_some_and(|at| now >= at) {
-                    return None;
-                }
-                let note = notes_supported
-                    && send
-                        .prompt
-                        .as_deref()
-                        .is_some_and(|text| super::turn_notes::eligible(ordered, text));
-                let boundary = if note {
-                    super::delivery::turn_note_boundary(boundary)
-                } else {
-                    boundary
-                };
-                match cortexkit_role_llm_runner::delivery_order::choose(
-                    &super::delivery::declared_modes(&ordered.modes, &describe),
-                    &boundary,
-                ) {
-                    Some(
-                        mode @ (Mode::ToolResult | Mode::TurnSystem | Mode::TurnSystemCleared),
-                    ) => Some((index, mode)),
-                    _ => None,
-                }
-            })
-            .collect();
+        let waiting =
+            waiting_for_a_result(session, &sends, notes_supported, &describe, boundary, now);
         if waiting.is_empty() {
             return Ok(false);
         }

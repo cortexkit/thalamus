@@ -3134,6 +3134,8 @@ async fn real_opencode2_a_short_answers_request_is_the_full_answers_request() {
     // names the rig's own folders), and what each request's render reported about joining.
     let mut received: Vec<Vec<Vec<String>>> = Vec::new();
     let mut joined: Vec<Vec<Value>> = Vec::new();
+    // What each request's render reported about asking the module.
+    let mut asked: Vec<Vec<Value>> = Vec::new();
     for short in [false, true] {
         let mc = Arc::new(super::test_providers::Mc::default());
         let label = format!("real-opencode2-short-answers-{short}");
@@ -3185,14 +3187,15 @@ async fn real_opencode2_a_short_answers_request_is_the_full_answers_request() {
         );
         // A render's report is sent after its request has gone out.
         let native = native_of(&rig, &binding);
-        let reports = || -> Vec<Value> {
+        let reported = |member: &str| -> Vec<Value> {
             recording
                 .rows(&native)
                 .into_iter()
                 .filter(|row| row["kind"] == "step_report")
-                .map(|row| row["joined"].clone())
+                .map(|row| row[member].clone())
                 .collect()
         };
+        let reports = || reported("joined");
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
         while reports().len() < requests.len() {
             assert!(
@@ -3204,6 +3207,7 @@ async fn real_opencode2_a_short_answers_request_is_the_full_answers_request() {
         }
         received.push(requests);
         joined.push(reports());
+        asked.push(reported("asked"));
         rig.running.shutdown().await;
     }
     assert_eq!(
@@ -3243,6 +3247,30 @@ async fn real_opencode2_a_short_answers_request_is_the_full_answers_request() {
             "request {} didn't go out joined: {:?}",
             n + 1,
             joined[1]
+        );
+    }
+    // Either way, each request says whether it had anything to ask the module for. A
+    // session's first request knows nothing yet, the request that follows the tool's
+    // result has nothing to ask for and misses nothing, and a turn's first request asks.
+    for asked in &asked {
+        let must: Vec<&Value> = asked.iter().map(|asked| &asked["must"]).collect();
+        assert_eq!(
+            must,
+            [
+                &json!("no_facts"),
+                &Value::Null,
+                &json!("run_start"),
+                &json!("run_start")
+            ],
+            "{asked:?}"
+        );
+        assert!(
+            asked.iter().all(|asked| asked.get("missed").is_none()),
+            "{asked:?}"
+        );
+        assert!(
+            asked[1]["bytes"].as_u64().is_some_and(|bytes| bytes > 0),
+            "{asked:?}"
         );
     }
     println!(
@@ -4055,6 +4083,7 @@ async fn real_opencode2_module_messages_name_their_send_ids() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_tool_result_send_rides_the_next_tool_result() {
+    let recording = crate::opencode2::retry_observation::start().await;
     let rig = Rig::start("real-opencode2-tool-result").await;
     rig.provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
@@ -4125,6 +4154,27 @@ async fn real_opencode2_tool_result_send_rides_the_next_tool_result() {
             "the reminder went out apart from the tool result: {messages}"
         );
     }
+    // The tool call's answer told the plugin a send waits, so the request carrying the
+    // result had to ask the module, and said so.
+    let native = native_of(&rig, &binding);
+    let asked = || -> Vec<Value> {
+        recording
+            .rows(&native)
+            .into_iter()
+            .filter(|row| row["kind"] == "step_report")
+            .map(|row| row["asked"]["must"].clone())
+            .collect()
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while asked().len() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a render went unreported: {:?}",
+            asked()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(asked()[1], "waits:send", "{:?}", asked());
     // The send reads back delivered, and the session holds it as an entry of its own,
     // delivered with the call it rode.
     let again = rig.call(&provider, "session.send", reminder).await;

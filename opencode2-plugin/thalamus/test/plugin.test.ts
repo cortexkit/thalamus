@@ -622,10 +622,12 @@ test("each rendered request reports its timing once, after the hook returns and 
   const reports = () => endpoint.calls.filter((c) => c.path === "/oc2/step/rendered").map((c) => c.body);
   assert.deepEqual(reports(), [], "the report goes out after the hook has returned");
   await new Promise((resolve) => setTimeout(resolve, 0));
-  const [{ parts_us, joined, ...report }, ...more] = reports();
+  const [{ parts_us, joined, asked, ...report }, ...more] = reports();
   assert.deepEqual(more, []);
-  // The session's first request has no earlier one to be joined from.
+  // The session's first request has no earlier one to be joined from, and the module
+  // has said nothing yet about which requests must ask it.
   assert.deepEqual(joined, { not: "nothing_kept" });
+  assert.deepEqual(asked, { must: "no_facts", bytes: 0 });
   assert.deepEqual(report, { session_id: "ses_1", elapsed_ms: 30, wait_ms: 30, entries: 2, view_version: 4, cached: false });
   // Where the render's time went: each part the render did, in whole microseconds, in
   // the order it did them. A request without a compaction view reads no rows and
