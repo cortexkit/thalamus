@@ -1569,6 +1569,7 @@ impl Drop for Unproven<'_> {
 }
 
 async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
+    protocol::send_lines_at_once(&stream);
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read);
     // Any local user can connect. Until a connection proves it holds the secret it is held

@@ -9686,8 +9686,9 @@ static STEP_ANSWERS: std::sync::Mutex<Vec<std::collections::BTreeMap<String, Str
     std::sync::Mutex::new(Vec::new());
 
 /// The fields of every `step render` and `step joined` line the module logs, which carry
-/// what the plugin reported about each request's render, kept by [`StepAnswers`] with the
-/// line's message under `message`.
+/// what the plugin reported about each request's render, and of every `step exchange`
+/// line, which says how the module spent the exchange around its answer. Kept by
+/// [`StepAnswers`] with the line's message under `message`.
 static STEP_RENDERS: std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>> =
     std::sync::Mutex::new(Vec::new());
 
@@ -9720,7 +9721,9 @@ impl tracing::Subscriber for StepAnswers {
         event.record(&mut fields);
         match fields.0.get("message").map(String::as_str) {
             Some("step answer") => STEP_ANSWERS.lock().unwrap().push(fields.0),
-            Some("step render" | "step joined") => STEP_RENDERS.lock().unwrap().push(fields.0),
+            Some("step render" | "step render parts" | "step joined" | "step exchange") => {
+                STEP_RENDERS.lock().unwrap().push(fields.0)
+            }
             _ => {}
         }
     }
@@ -9865,6 +9868,48 @@ async fn opencode2_step_compaction_cost_by_window_size() {
             ("plugin own work ms", &own),
         ] {
             let (median, p95) = median_p95(values);
+            eprintln!(
+                "{label} {name}: median={median} p95={p95} requests={}",
+                values.len()
+            );
+        }
+        // The way between the two, in microseconds: the plugin's time until the answer's
+        // head came back, and inside it the holder's time receiving the request's body
+        // and waiting for the module.
+        for (name, field) in [
+            ("plugin until the answer's head us", "headers_us"),
+            ("holder receiving the body us", "holder_body_us"),
+            ("holder waiting for the module us", "holder_forward_us"),
+        ] {
+            let values: Vec<u64> = lines
+                .iter()
+                .filter(|line| line["message"] == "step render parts")
+                .filter_map(|line| line[field].parse().ok())
+                .collect();
+            let (median, p95) = if values.is_empty() {
+                (0, 0)
+            } else {
+                median_p95(&values)
+            };
+            eprintln!(
+                "{label} {name}: median={median} p95={p95} requests={}",
+                values.len()
+            );
+        }
+        // The module's side of each exchange, in microseconds: the whole of it, the
+        // handler that builds the answer, and keeping the answer in the store before it
+        // is sent, which a restart answers a repeated request from.
+        for (name, field) in [
+            ("module exchange us", "elapsed_us"),
+            ("module handler us", "handler_us"),
+            ("module keeping the answer us", "keep_us"),
+        ] {
+            let values: Vec<u64> = lines
+                .iter()
+                .filter(|line| line["message"] == "step exchange")
+                .map(|line| ms(line, field))
+                .collect();
+            let (median, p95) = median_p95(&values);
             eprintln!(
                 "{label} {name}: median={median} p95={p95} requests={}",
                 values.len()

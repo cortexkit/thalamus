@@ -82,7 +82,10 @@ pub(crate) fn step_render(session: &str, report: &serde_json::Value) -> Result<(
 /// they follow that result), placing plan notes, building the tool list, digesting the
 /// request for a fork, and joining the request from the last one to compare
 /// ([`step_joined`]). A request built from a short answer does none of the parts after
-/// `parse`: all of its building is the one part `short`.
+/// `parse`: all of its building is the one part `short`. `holder_body` and
+/// `holder_forward` lie inside `headers`: what the holder in front of the module says
+/// the request spent there, receiving its body and waiting for the module's answer
+/// (`holder::plugin`).
 const RENDER_PARTS: [&str; 12] = [
     "headers", "body", "parse", "head", "media", "rows", "numbers", "below", "plan", "rides",
     "notes", "tools",
@@ -105,7 +108,9 @@ pub(crate) fn step_render_parts(session: &str, report: &serde_json::Value) {
         media_us = %media, rows_us = %rows, numbers_us = %numbers, below_us = %below,
         plan_us = %plan,
         rides_us = %rides, notes_us = %notes, tools_us = %tools, digest_us = %part("digest"),
-        joined_us = %part("joined"), short_us = %part("short"), "step render parts");
+        joined_us = %part("joined"), short_us = %part("short"),
+        holder_body_us = %part("holder_body"), holder_forward_us = %part("holder_forward"),
+        "step render parts");
 }
 
 /// Log what a render's report says about its numbers (`numbers`, which a plugin built

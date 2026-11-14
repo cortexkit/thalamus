@@ -733,6 +733,10 @@ fn a_stop_is_fenced_by_the_attached_generation() {
     let runtime = runtime();
     runtime.block_on(async {
         let mut attached = client::hello(&credentials, "instance-a", 3).await.unwrap();
+        // A plugin's request and its answer are small lines on this connection, each
+        // sent at once: held back behind an earlier line, a model request waited 40 ms
+        // for it on Linux.
+        assert!(attached.sends_lines_at_once());
         for (generation, refusal) in [(2, "stale_generation"), (4, "not_attached")] {
             match client::stop_once(&credentials, generation, "disable").await {
                 Err(client::ClientError::Refused { code, .. }) => assert_eq!(code, refusal),

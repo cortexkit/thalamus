@@ -365,6 +365,16 @@ pub mod code {
     pub const NOT_SENT: &str = "not_sent";
 }
 
+/// Have `stream` send each line when it is written (`TCP_NODELAY`). A control connection
+/// carries small lines both ways at any time: the host's events one way, requests and
+/// their answers both ways. Left as it is, the system holds a small line back while an
+/// earlier one is unacknowledged, and the other end delays that acknowledgement when it
+/// has nothing to send. A setting that can't be made is left as it was: the connection
+/// still works.
+pub fn send_lines_at_once(stream: &tokio::net::TcpStream) {
+    let _ = stream.set_nodelay(true);
+}
+
 /// Write `message` as one line.
 pub async fn send<W: tokio::io::AsyncWrite + Unpin, M: Serialize>(
     writer: &mut W,

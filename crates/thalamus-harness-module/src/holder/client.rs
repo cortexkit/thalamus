@@ -326,6 +326,7 @@ type Writer = tokio::net::tcp::OwnedWriteHalf;
 /// Connect, read the challenge, and answer: the protocol this build chose and the proof.
 async fn open(credentials: &Credentials) -> Result<(Reader, Writer, String, String), ClientError> {
     let stream = tokio::net::TcpStream::connect(&credentials.endpoint).await?;
+    protocol::send_lines_at_once(&stream);
     let (read, write) = stream.into_split();
     let mut reader = BufReader::new(read);
     let Some(FromHolder::Challenge {
@@ -522,6 +523,14 @@ pub async fn plugin_response_once(
     match expect(&mut reader).await? {
         FromHolder::Reply { result, .. } => Ok(result["taken"].as_bool().unwrap_or(false)),
         other => Err(ClientError::Unexpected(format!("{other:?}"))),
+    }
+}
+
+impl Attachment {
+    /// Whether this end of the connection sends each line when it is written
+    /// ([`protocol::send_lines_at_once`]).
+    pub fn sends_lines_at_once(&self) -> bool {
+        self.writer.as_ref().nodelay().unwrap_or(false)
     }
 }
 

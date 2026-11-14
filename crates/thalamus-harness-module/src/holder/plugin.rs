@@ -39,6 +39,13 @@ pub struct PluginLink {
     pub withhold_token: bool,
 }
 
+/// The response headers that tell the plugin how long its request spent in the holder, in
+/// microseconds: receiving the request's body after its head, and waiting for the attached
+/// module instance's answer. With the time the plugin measures around the whole request
+/// and the time the module logs for its own part, they show where a slow request waited.
+pub const BODY_MICROS_HEADER: &str = "x-thalamus-holder-body-us";
+pub const FORWARD_MICROS_HEADER: &str = "x-thalamus-holder-forward-us";
+
 /// An answer for the plugin.
 #[derive(Debug)]
 pub struct PluginAnswer {
@@ -99,6 +106,8 @@ async fn handle(
             PluginAnswer::json(401, serde_json::json!({"error": "unauthorized"})).into_response(),
         );
     }
+    // The request's head has arrived; its body may still be on its way.
+    let head_at = std::time::Instant::now();
     let method = request.method().to_string();
     let path = request
         .uri()
@@ -126,13 +135,24 @@ async fn handle(
             )
         }
     };
+    let body_micros = head_at.elapsed().as_micros();
+    let forwarded_at = std::time::Instant::now();
     let Some(answer) = holder.forward_plugin(method, path, headers, &body) else {
         return Ok(PluginAnswer::recovering().into_response());
     };
-    Ok(answer
+    let mut response = answer
         .await
         .unwrap_or_else(|_| PluginAnswer::recovering())
-        .into_response())
+        .into_response();
+    for (name, micros) in [
+        (BODY_MICROS_HEADER, body_micros),
+        (FORWARD_MICROS_HEADER, forwarded_at.elapsed().as_micros()),
+    ] {
+        response
+            .headers_mut()
+            .insert(name, header::HeaderValue::from(micros as u64));
+    }
+    Ok(response)
 }
 
 /// Serve the plugin on `listener` for as long as the holder runs.

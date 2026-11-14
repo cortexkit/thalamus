@@ -165,7 +165,14 @@ type Timing = {
 // How one answered request to the module went, kept by the answer it returned: the
 // microseconds until the response's headers arrived, to read its body and to parse it,
 // and the body's length in characters.
-type Exchange = { headers_us: number; body_us: number; parse_us: number; chars: number };
+// `holder` is what the holder in front of the module says the request spent there: receiving
+// the request's body after its head, and waiting for the module's answer.
+type Exchange = { headers_us: number; body_us: number; parse_us: number; chars: number; holder?: { body_us: number; forward_us: number } };
+// A response header's whole number of microseconds, when it carries one.
+function micros(response: Response, name: string) {
+  const value = Number(response.headers?.get?.(name) ?? NaN);
+  return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
 const exchanges = new WeakMap<object, Exchange>();
 // The microseconds since `from`, a `performance.now()` reading.
 const microsSince = (from: number) => Math.round((performance.now() - from) * 1000);
@@ -278,7 +285,10 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
       const parsing = performance.now();
       const answer = JSON.parse(body);
       if (answer !== null && typeof answer === "object") {
-        exchanges.set(answer, { headers_us, body_us, parse_us: microsSince(parsing), chars: body.length });
+        const exchange: Exchange = { headers_us, body_us, parse_us: microsSince(parsing), chars: body.length };
+        const [held, forwarded] = [micros(response, "x-thalamus-holder-body-us"), micros(response, "x-thalamus-holder-forward-us")];
+        if (held !== undefined && forwarded !== undefined) exchange.holder = { body_us: held, forward_us: forwarded };
+        exchanges.set(answer, exchange);
       }
       return answer;
     } catch (error) {
@@ -718,6 +728,7 @@ export function createThalamus({
     const exchange = answer !== null && typeof answer === "object" ? exchanges.get(answer) : undefined;
     if (timing && exchange) {
       timing.parts_us = { headers: exchange.headers_us, body: exchange.body_us, parse: exchange.parse_us, answer_chars: exchange.chars };
+      if (exchange.holder) Object.assign(timing.parts_us, { holder_body: exchange.holder.body_us, holder_forward: exchange.holder.forward_us });
     }
     const surface = answer as Surface | NotHosted | undefined;
     if (surface?.managed !== true) throw failure("thalamus_session_not_hosted");
