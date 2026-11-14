@@ -13,11 +13,13 @@ import type { ModuleCall, Ride } from "../wire.ts";
 import { fake } from "./fakes.ts";
 
 // The hook under replay: what `createThalamus` returns, as far as a replay uses it.
-// `toolAnswered` takes what a settled tool call's answer said; a replay runs no tool, so
-// it says there what the module's answer would have said.
+// `toolAnswered` takes what a settled tool call's answer said, and `promptAdmitted` what
+// a prompt's admission said about its run's first request. A replay runs no tool and
+// admits no prompt, so it says there what the module would have said.
 export type Rendering = {
   context(ctx: HostContext, event: SessionContext): Promise<unknown>;
   toolAnswered(session: string, call: string | undefined, reply: { step_asks?: string; rides?: Ride[] }): void;
+  promptAdmitted(session: string, runStart: { asks: string | null }): void;
 };
 // Builds the hook for one session's replay around the stand-in module's `call`.
 export type Make = (call: ModuleCall) => Rendering;
@@ -165,8 +167,8 @@ class RecordedMessage {
 // the host answers the record's own rows, so a render that asks for neither still gets
 // the same request to work on.
 // With `unasked`, the stand-in module also tells the hook to act on what it works out
-// (`asks.act`): a request that follows a tool result and has nothing to ask for goes out
-// without a call to the module. Before each record, the replay says what the module's
+// (`asks.act`): a request that has nothing to ask for, after a tool result or at a run's
+// start, goes out without a call to the module. Before each record, the replay says what the module's
 // answers to the tool calls would have said (`toolAnswers`).
 export async function replay(session: RecordedSession, make: Make, short: ShortAnswers = "off", unasked = false): Promise<Replayed> {
   let current: StepRecord | undefined;
@@ -215,6 +217,10 @@ export async function replay(session: RecordedSession, make: Make, short: ShortA
       const answers = toolAnswers(lastAsked, before.surface as Record<string, any>, record);
       if (answers === "ask") hook.toolAnswered(record.session, undefined, { step_asks: "replay" });
       else for (const [id, rides] of answers) hook.toolAnswered(record.session, id, { rides });
+      // A request that ends with a prompt is its run's first: the prompt's admission said
+      // whether it has anything to ask for.
+      const handed = (JSON.parse(record.input) as { messages?: { role?: string }[] }).messages ?? [];
+      if (handed.at(-1)?.role === "user") hook.promptAdmitted(record.session, { asks: answers === "ask" ? "replay" : null });
     }
     current = record;
     before = record;

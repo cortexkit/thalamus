@@ -626,6 +626,10 @@ export function createThalamus({
     const rides = (Array.isArray(reply?.rides) ? reply.rides : []).filter((ride) => typeof ride?.text === "string");
     if (call !== undefined && rides.length > 0) keepRides(session, call, rides);
   };
+  // What the module said, admitting a prompt, about the first request of the run the
+  // prompt starts: a reason it must ask, or none (`Surface.run_start`). Also called by a
+  // replay of recorded requests, which admits no prompt.
+  const promptAdmitted = (session: string, runStart: Surface["run_start"]) => asks.admitted(session, runStart);
   // The registration the server offers `registered` from.
   let registration: Registration | undefined;
   // Registrations to remove once a later one is in place: the one it replaces, and any
@@ -796,8 +800,7 @@ export function createThalamus({
   // tools are registered when each prompt is admitted, ahead of the run's requests.
   async function admit(ctx: HostContext, sessionID: string) {
     const surface = await surfaceOf(sessionID);
-    // What the module said about the first request of the run this prompt starts.
-    asks.admitted(sessionID, surface.run_start);
+    promptAdmitted(sessionID, surface.run_start);
     await ensure(ctx, surface.tools);
   }
 
@@ -1415,7 +1418,7 @@ export function createThalamus({
     throw failure("pre_user_unavailable");
   }
 
-  return { context, gate, prompt, ensure, compaction, toolAnswered };
+  return { context, gate, prompt, ensure, compaction, toolAnswered, promptAdmitted };
 }
 
 // What a permission prompt is answered with on a hosted session. Nobody watches the
