@@ -104,7 +104,9 @@ export type NumbersCompared = { compared: number; differ?: NumbersDiffer };
 // its compaction marker on, each traced to its stored row (`trace`), and `marker` that
 // marker's id. A request doesn't say where its window's numbers start, so the first
 // compared part fixes the start and every later one must follow from it. A message the
-// plan no longer keeps has no number to compare with, but still counts.
+// plan no longer keeps has no number to compare with, but still counts. So does a part
+// the plan leaves out of a message it keeps (`plan.drop`): its number stays its own and
+// is shown nowhere.
 export function compareWithPlan(traced: readonly Traced[], plan: HostPlan, marker: string | null): NumbersCompared {
   const numbers = new Map<string, number | null>();
   const kept = new Set<string>();
@@ -113,6 +115,8 @@ export function compareWithPlan(traced: readonly Traced[], plan: HostPlan, marke
     kept.add(item.mid);
     for (const part of item.parts) numbers.set(`${item.mid}\u0000${part.id}`, part.tag ?? null);
   }
+  const dropped = new Set<string>();
+  for (const [mid, ids] of Object.entries(plan.drop ?? {})) for (const id of ids) dropped.add(`${mid}\u0000${id}`);
   const calls: OpenCalls = new Map();
   let next = 0;
   let start: number | undefined;
@@ -126,6 +130,7 @@ export function compareWithPlan(traced: readonly Traced[], plan: HostPlan, marke
     for (let index = 0; index < content.length; index++) {
       const id = ids[index];
       const kind = content[index]!.type;
+      if (typeof id === "string" && dropped.has(`${owner}\u0000${id}`)) continue;
       // The plan gives a call's number to its tool part; a request shows it on the result.
       const theirs = id === null || id === undefined || kind === "tool-call" ? null : numbers.get(`${owner}\u0000${id}`) ?? null;
       const ours = mine.shown[index] ?? null;

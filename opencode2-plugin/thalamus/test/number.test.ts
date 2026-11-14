@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { StoredRow } from "../host.ts";
-import { numberMessage } from "../number.ts";
+import { compareWithPlan, numberMessage } from "../number.ts";
 import type { OpenCalls } from "../number.ts";
 import { trace } from "../render.ts";
 import type { Message } from "../render.ts";
@@ -179,3 +179,39 @@ for (const [where, dir] of [["committed", committed], ["local", local]] as const
     assert.ok(requests > 0 && compared > 0);
   });
 }
+
+test("a part the plan leaves out of a kept message uses its number and is not a difference", () => {
+  // One reply with two tool calls; the view drops the first call and keeps the second.
+  const traced = [
+    { message: message({ role: "user", id: "msg_1", content: [{ type: "text", text: "go" }] }), owner: "msg_1", ids: ["0"] },
+    {
+      message: message({ role: "assistant", id: "msg_2", content: [
+        { type: "tool-call", id: "call_a", name: "ask", input: {} }, { type: "tool-call", id: "call_b", name: "board", input: {} },
+      ] }),
+      owner: "msg_2", ids: ["0", "1"],
+    },
+    {
+      message: message({ role: "tool", content: [
+        { type: "tool-result", id: "call_a", name: "ask", result: { type: "text", value: "a" } },
+        { type: "tool-result", id: "call_b", name: "board", result: { type: "text", value: "b" } },
+      ] }),
+      owner: "msg_2", ids: ["0", "1"],
+    },
+    { message: message({ role: "user", id: "msg_3", content: [{ type: "text", text: "more" }] }), owner: "msg_3", ids: ["0"] },
+  ];
+  const plan = (second: number, third: number): HostPlan => ({
+    items: [
+      { item: "entry", ordinal: 1, mid: "msg_1", parts: [{ id: "0", tag: 40, prefix: true }] },
+      { item: "entry", ordinal: 2, mid: "msg_2", parts: [{ id: "1", tag: second, prefix: true }] },
+      { item: "entry", ordinal: 3, mid: "msg_3", parts: [{ id: "0", tag: third, prefix: true }] },
+    ],
+    drop: { msg_2: ["0"] },
+    through: "msg_3",
+    last_tag: third,
+  });
+  // The dropped call keeps number 41, so the kept one is 42 and the next message 43. The
+  // dropped call and its result are not compared; the other four parts are.
+  assert.deepEqual(compareWithPlan(traced, plan(42, 43), null), { compared: 4 });
+  // Had the module given the dropped call's number away, the kept call would differ.
+  assert.deepEqual(compareWithPlan(traced, plan(41, 42), null).differ, { mid: "msg_2", part: 1, kind: "tool-result", module: 41, counted: 42 });
+});
