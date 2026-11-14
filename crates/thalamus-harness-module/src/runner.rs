@@ -419,7 +419,26 @@ pub const GROUPS_PI: &[&str] = &[
     // transient failure or on a rate limit no limit report covered, and
     // `credential_refused` for a refused API key.
     groups::ADMISSION_REPORTS,
+    // An interrupted run's reason is recorded with the run when it is sealed, by the
+    // same code for every host (`runner::events`), and served on `run.result`,
+    // `run.status` and the head. The contract also requires this group of a runner that
+    // declares `restart_survival`, which a hosted Pi head's describe does while its host
+    // is kept across a restart ([`Runner::describe_restart_survival`]).
+    groups::INTERRUPT_REASON,
 ];
+/// `description` (a host's `role.describe`) with `restart_survival` declared. The
+/// contract accepts that capability only beside `interrupt_reason` and `live_events`,
+/// so every host whose sessions can be kept across a restart lists both in its groups;
+/// a describe that lacks one is refused whole by the reader, not just the capability.
+fn with_restart_survival(mut description: Value) -> Value {
+    description["capabilities"]
+        .as_array_mut()
+        .expect("describe capabilities")
+        .push(json!(
+            cortexkit_role_llm_runner::capabilities::RESTART_SURVIVAL
+        ));
+    description
+}
 /// Whether OpenCode 2 and Pi sessions name their turn notes `turn_system_cleared`, the
 /// llm-runner contract's name since 0.8.29 for a template reminder sent as a system
 /// message the provider clears at the next user message (`runner::turn_notes`).
@@ -2031,7 +2050,7 @@ impl Runner {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    fn describe_restart_survival(&self, binding: &Binding, mut description: Value) -> Value {
+    fn describe_restart_survival(&self, binding: &Binding, description: Value) -> Value {
         // The module's setting must mirror the daemon's: holders cannot keep hosts
         // alive if the daemon kills this module's entire descendant process tree
         // instead of preserving its operating-system containment across a restart.
@@ -2051,12 +2070,7 @@ impl Runner {
                 )
             })
         {
-            description["capabilities"]
-                .as_array_mut()
-                .expect("describe capabilities")
-                .push(json!(
-                    cortexkit_role_llm_runner::capabilities::RESTART_SURVIVAL
-                ));
+            return with_restart_survival(description);
         }
         description
     }

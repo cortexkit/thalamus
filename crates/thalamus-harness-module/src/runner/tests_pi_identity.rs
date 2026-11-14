@@ -44,6 +44,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "notice_yield",
         "stop_all",
         "admission_reports",
+        "interrupt_reason",
     ];
     assert_eq!(GROUPS_PI, declared);
     let mut capabilities: Vec<String> =
@@ -73,6 +74,25 @@ fn pi_describe_lists_exactly_the_head_groups() {
             .collect::<Vec<_>>(),
         ["interrupt"]
     );
+}
+
+/// A host whose sessions are kept across a restart declares `restart_survival` on top
+/// of its own describe. A reader refuses the whole describe when a capability that one
+/// requires is missing, so each such host's describe must stay valid with it added: Pi's
+/// once lacked `interrupt_reason`, and core could not read a Pi agent's describe while
+/// its host was kept.
+#[test]
+fn a_kept_hosts_describe_is_valid_with_restart_survival_declared() {
+    for (host, describe) in [("Pi", describe_pi()), ("OpenCode 2", describe_opencode2())] {
+        let kept = with_restart_survival(describe);
+        match cortexkit_role_llm_runner::describe::check_describe(&kept) {
+            Ok(contract) => assert!(
+                contract.declares(cortexkit_role_llm_runner::capabilities::RESTART_SURVIVAL),
+                "{host}"
+            ),
+            Err(problems) => panic!("{host}'s describe is invalid when kept: {problems:?}"),
+        }
+    }
 }
 
 #[tokio::test]
