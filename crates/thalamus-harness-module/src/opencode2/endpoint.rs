@@ -645,6 +645,16 @@ impl Endpoint {
                 // the request carries, there is nothing to bring in and the OpenCode server
                 // is not asked. `fresh` is whether this request's pass found anything new.
                 let mut fresh = false;
+                // For a test that counts which model requests asked the module: each names
+                // the newest stored message it carries, and one asked again while the
+                // module is busy names the same.
+                #[cfg(test)]
+                if step {
+                    super::retry_observation::record(
+                        session,
+                        || json!({"kind": "step_surface", "newest": value["newest"]}),
+                    );
+                }
                 if step {
                     let newest = value["newest"].as_str().filter(|mid| !mid.is_empty());
                     if self.bring_in_needed(session, newest) {

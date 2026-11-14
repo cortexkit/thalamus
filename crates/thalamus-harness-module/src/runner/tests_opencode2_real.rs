@@ -3316,7 +3316,7 @@ async fn real_opencode2_a_short_answers_request_is_the_full_answers_request() {
 /// answers every request short and on one that lets such a request go. Every message of
 /// every request the model received must be the same bytes on both; on the second, each
 /// request that follows a tool result must report that it went out unasked, and the
-/// module must have been asked for a surface exactly that many times less.
+/// module must have been asked for a surface by the other three requests only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_request_after_a_tool_result_goes_out_without_asking() {
@@ -3403,7 +3403,12 @@ async fn real_opencode2_a_request_after_a_tool_result_goes_out_without_asking() 
                 .map(|row| row["asked"].clone())
                 .collect(),
         );
-        surfaces.push(rows("surface_decision").len());
+        // A request asked again while the module is busy counts once.
+        let asking: std::collections::BTreeSet<String> = rows("step_surface")
+            .into_iter()
+            .map(|row| row["newest"].to_string())
+            .collect();
+        surfaces.push(asking.len());
         rig.running.shutdown().await;
     }
     assert_eq!(
@@ -3436,15 +3441,10 @@ async fn real_opencode2_a_request_after_a_tool_result_goes_out_without_asking() 
         asked[1]
     );
     assert_eq!(
-        surfaces[0],
-        surfaces[1] + 2,
-        "the module was asked for a surface {} times with every request asking, {} times otherwise",
-        surfaces[0],
-        surfaces[1]
-    );
-    println!(
-        "surfaces asked for: {} with every request asking, {} with unasked steps",
-        surfaces[0], surfaces[1]
+        surfaces,
+        [5, 3],
+        "requests that asked the module for a surface: all five with every request asking, \
+         and with unasked steps the three that don't follow a tool result"
     );
 }
 
