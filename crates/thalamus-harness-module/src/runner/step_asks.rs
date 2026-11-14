@@ -14,7 +14,10 @@
 //!   session's run was under way, or the provider refused the last one): the next step
 //!   sends Setup;
 //! - the module has answered no step of the run yet (the host's endpoint knows this,
-//!   and says `fresh`).
+//!   and says `fresh`);
+//! - the session's plan names callers that may fork it. A fork answers from the head's
+//!   last request as the module answered it ([`fork::state::Served`]), so every request
+//!   of such a session is answered by the module.
 //!
 //! So each settled tool call's answer says whether one of them holds
 //! ([`Runner::step_asks`]), and each answered step says what the plugin can check alone
@@ -70,11 +73,20 @@ impl Asks {
 impl Runner {
     /// Why the session's next model request must ask the module before it goes out, when
     /// something waits that only a step's answer delivers: `send`, `setup`, `view` or
-    /// `cache`. `unknown` when it couldn't be read, which asks as well.
+    /// `cache`; or `forks`, when the session can be forked and each of its requests is
+    /// therefore answered by the module. `unknown` when it couldn't be read, which asks
+    /// as well.
     pub(crate) fn step_asks(&self, session_ref: &str) -> Option<&'static str> {
         match self.send_waits_for_a_result(session_ref) {
             Ok(true) => return Some("send"),
             Ok(false) => {}
+            Err(_) => return Some("unknown"),
+        }
+        // Read from the newest accepted plan, as fork admission reads it, so a plan
+        // change that adds a fork caller during a run counts from the next tool call.
+        match self.store.read(session_ref, |tx| tx.fork_callers()) {
+            Ok(Some(callers)) if !callers.is_empty() => return Some("forks"),
+            Ok(_) => {}
             Err(_) => return Some("unknown"),
         }
         if let Some(compaction) = self.compaction() {
@@ -121,6 +133,32 @@ mod tests {
         rig.hand_over(kept).await;
         assert_eq!(rig.runner.step_asks(&rig.key), Some("view"));
         rig.step(&system, &tools).await;
+        assert_eq!(rig.runner.step_asks(&rig.key), None);
+    }
+
+    /// A session whose plan names a fork caller asks at every request, from the moment
+    /// the plan is accepted, and stops when the plan names none.
+    #[tokio::test]
+    async fn a_session_that_can_be_forked_asks_at_every_request() {
+        let shape = Shape::Opencode2;
+        let (system, tools) = surface();
+        let mut rig = Rig::new(shape, shape.turns(0, 6, 3, 1_000)).await;
+        rig.index();
+        rig.step(&system, &tools).await;
+        assert_eq!(rig.runner.step_asks(&rig.key), None);
+
+        let callers = |callers: &[String]| {
+            rig.runner
+                .store
+                .write(&rig.key, |tx| {
+                    tx.put_fork_callers(callers)?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        callers(&["callosum".to_owned()]);
+        assert_eq!(rig.runner.step_asks(&rig.key), Some("forks"));
+        callers(&[]);
         assert_eq!(rig.runner.step_asks(&rig.key), None);
     }
 
