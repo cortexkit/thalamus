@@ -487,6 +487,24 @@ function appendTo(result: ResultValue, text: string, epoch: number): ResultValue
   return result;
 }
 
+// `messages` with each ride's text after its tool's result, the result found by its call
+// id: `rides` lists, by call id, the sends the module delivered with that call's result.
+// It is `withRides` for messages whose calls are known without their stored rows.
+export function withRidesByCall(messages: readonly Message[], rides: ReadonlyMap<string, readonly Ride[]>, epoch: number): readonly Message[] {
+  if (rides.size === 0) return messages;
+  return messages.map((message) => {
+    if (message.role !== "tool" || !Array.isArray(message.content)) return message;
+    let changed = false;
+    const content = (message.content as readonly Part[]).map((part) => {
+      const listed = part.type === "tool-result" ? rides.get(part.id) : undefined;
+      if (listed === undefined || part.type !== "tool-result") return part;
+      changed = true;
+      return { ...part, result: appendTo(part.result, rideText(listed), epoch) };
+    });
+    return changed ? { ...message, content } : message;
+  });
+}
+
 // Where a plan's items list a tool part: its message id and contract part id.
 const placeOf = (mid: string, part: string) => `${mid}\u0000${part}`;
 

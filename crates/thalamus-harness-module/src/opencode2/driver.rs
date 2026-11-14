@@ -1889,6 +1889,7 @@ impl TestDriver {
             super::Config {
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
+                short_answers: false,
                 providers: serde_json::json!({}),
                 hosts: Default::default(),
             },
@@ -2034,6 +2035,7 @@ mod tests {
             super::super::Config {
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
+                short_answers: false,
                 providers: json!({}),
                 hosts: Default::default(),
             },
@@ -2081,6 +2083,7 @@ mod tests {
             super::super::Config {
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
+                short_answers: false,
                 providers: json!({}),
                 hosts: Default::default(),
             },
@@ -2168,6 +2171,7 @@ mod tests {
             super::super::Config {
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
+                short_answers: false,
                 providers: json!({}),
                 hosts: Default::default(),
             },

@@ -63,6 +63,7 @@ impl Rig {
         let config = crate::opencode2::Config {
             executable,
             plugin: repo.join("opencode2-plugin/thalamus"),
+            short_answers: false,
             providers: json!({
                 "model": "probe/probe",
                 "enabled_providers": ["probe"],

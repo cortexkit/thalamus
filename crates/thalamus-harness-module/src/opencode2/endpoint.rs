@@ -824,6 +824,17 @@ impl Endpoint {
                     if let Some(generation) = surface["generation"].as_u64() {
                         self.runner.request_handed(reference, generation);
                     }
+                    // A plugin that still holds the session's last request says so, and
+                    // is told the plan's items for the messages this one appends. Last,
+                    // so everything above works on the whole surface.
+                    if value["held"].is_object() {
+                        super::short_answer::answer(
+                            &value["held"],
+                            &mut surface,
+                            plan.as_ref(),
+                            self.host.config.short_answers,
+                        );
+                    }
                 }
                 Ok(surface)
             }
@@ -923,6 +934,11 @@ impl Endpoint {
                 crate::logging::step_render_parts(session, &value);
                 crate::logging::step_numbers(session, &value);
                 crate::logging::step_joined(session, &value);
+                #[cfg(test)]
+                super::retry_observation::record(
+                    session,
+                    || json!({"kind": "step_report", "joined": value["joined"]}),
+                );
                 // The plan notes whose anchor message the request no longer rendered.
                 let missing: Vec<String> = value["plan_notes_missing"]
                     .as_array()
@@ -1188,6 +1204,7 @@ mod tests {
             crate::opencode2::Config {
                 executable: "/not-executed/opencode".into(),
                 plugin: "/not-loaded/plugin".into(),
+                short_answers: false,
                 providers: json!({}),
                 hosts: Default::default(),
             },
@@ -1789,6 +1806,7 @@ mod tests {
             crate::opencode2::Config {
                 executable: "/not-executed/opencode".into(),
                 plugin: "/not-loaded/plugin".into(),
+                short_answers: false,
                 providers: json!({}),
                 hosts: Default::default(),
             },

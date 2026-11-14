@@ -230,6 +230,7 @@ mod relay {
                 crate::opencode2::Config {
                     executable: "/opt/opencode".into(),
                     plugin: "/opt/plugin".into(),
+                    short_answers: false,
                     providers: json!({}),
                     hosts: crate::opencode2::Hosts {
                         env: configured.clone(),
@@ -299,6 +300,7 @@ mod relay {
             crate::opencode2::Config {
                 executable: "/opt/opencode".into(),
                 plugin: "/opt/plugin".into(),
+                short_answers: false,
                 providers: json!({}),
                 hosts: crate::opencode2::Hosts {
                     env: configured,

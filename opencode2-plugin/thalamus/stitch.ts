@@ -43,19 +43,63 @@ type Kept = {
   // The numbers of the calls whose results the request didn't carry yet, or undefined
   // when there were such calls and their numbers aren't known.
   calls: OpenCalls | undefined;
+  // The system text and the tools the request went out with, for a request joined
+  // without the module sending them again.
+  head: Head | undefined;
 };
+
+// A request's system text and tools as they were sent.
+export type Head = { system: unknown; tools: unknown };
+
+// The numbers one appended message was given: the message's id (a tool message has
+// none), and the numbers its own parts took, in order. A tool call's number is given in
+// the assistant message that holds the call.
+export type Numbered = { id: string | undefined; given: number[] };
 
 // What rendering the appended messages needs beyond their numbers.
 export type Appended = {
   // The appended messages with what must be left out of them and what the module
-  // delivered with their tool results, applied to messages already numbered.
-  finish(messages: readonly Message[]): readonly Message[];
+  // delivered with their tool results, applied to messages already numbered. `calls`
+  // gives the number of each call the appended messages hold, by call id.
+  finish(messages: readonly Message[], calls: ReadonlyMap<string, number>): readonly Message[];
 };
 
-// Why a request can't be joined from what was kept.
+// Why a request can't be joined from what was kept: one of these, or the module's reason
+// for answering a request in full (`Surface.held`).
 export type NotJoined =
   | "nothing_kept" | "view_changed" | "plan_changed" | "marker_changed" | "epoch_changed" | "numbering_changed"
-  | "earlier_messages_changed" | "numbers_unknown" | "result_without_call";
+  | "earlier_messages_changed" | "numbers_unknown" | "result_without_call" | (string & {});
+
+// What a plugin that holds a session's last request tells the module about the next one
+// (`SurfaceBody.held`): the plan generation, compaction view and render epoch the kept
+// request was rendered under, the newest stored message it covers, the numbers counting
+// gives the messages this request appends (those that take any), and the first number
+// still free after them. `view` is null for a session whose compaction provider has
+// applied no view yet.
+export type Held = {
+  generation: number; view: number | null; epoch: number; through: string;
+  tail: { mid: string; tags: number[] }[]; next: number;
+};
+
+// A request that can be joined from the kept one: the appended messages and their
+// numbers, worked out from the request alone, before anything is rendered or asked.
+export type Prepared = {
+  under: RenderedUnder;
+  // The system text and tools the kept request went out with.
+  head: Head | undefined;
+  // How many messages the request appends.
+  tail: number;
+  // The first number still free after them, when numbers are known.
+  next: number | undefined;
+  numbered: readonly Numbered[];
+  // What to tell the module, when the session shows numbers and the kept request holds
+  // a stored message and went out with a known system text and tools.
+  held: Held | undefined;
+  // Whether the kept request holds the stored message `id`.
+  holds(id: string): boolean;
+  // The request's messages: the ones already sent, then the appended ones rendered.
+  render(clean: (text: string) => string, appended: Appended): Message[];
+};
 
 const same = (a: RenderedUnder, b: RenderedUnder): NotJoined | undefined =>
   a.numbered !== b.numbered ? "numbering_changed"
@@ -96,42 +140,67 @@ export const SESSIONS_KEPT = 64;
 export function createStitcher(sessionsKept: number = SESSIONS_KEPT) {
   const kept = new Map<string, Kept>();
   return {
-    // The request `handed` joined from what was kept for `session`: the messages already
-    // sent, then the appended ones rendered. `tail` is how many it appends. Or why it
-    // can't be joined.
-    join(session: string, under: RenderedUnder, handed: readonly Message[], clean: (text: string) => string, appended: Appended):
-      { messages: Message[]; tail: number } | { not: NotJoined } {
+    // Whether the request `handed` can be joined from what is kept for `session`, and if
+    // so everything joining it needs. `under` is what this request renders under, or
+    // undefined when that isn't known yet (the module hasn't been asked): the request is
+    // then prepared under what the kept one was rendered under, which the module confirms
+    // or not (`Held`).
+    prepare(session: string, under: RenderedUnder | undefined, handed: readonly Message[]): Prepared | { not: NotJoined } {
       const last = kept.get(session);
       if (!last) return { not: "nothing_kept" };
-      const changed = same(last.under, under);
+      const rendersUnder = under ?? last.under;
+      const changed = same(last.under, rendersUnder);
       if (changed) return { not: changed };
       const held = last.handed.length;
       if (handed.length < held || !sameMessage(handed[0], last.handed[0]) || !sameMessage(handed[held - 1], last.handed[held - 1])) {
         return { not: "earlier_messages_changed" };
       }
       const tail = handed.slice(held);
-      let rendered: readonly Message[] = tail;
-      if (under.numbered && tail.length > 0) {
-        if (last.next === undefined || last.calls === undefined) return { not: "numbers_unknown" };
-        const calls: OpenCalls = new Map(last.calls);
-        let next = last.next;
-        const numbered: Message[] = [];
+      let next = last.next;
+      const calls: OpenCalls = new Map(last.calls);
+      const shown: (number | null)[][] = [];
+      const numbered: Numbered[] = [];
+      if (rendersUnder.numbered && tail.length > 0) {
+        if (next === undefined || last.calls === undefined) return { not: "numbers_unknown" };
         for (const message of tail) {
-          const numbers = numberMessage(message, next, calls, under.marker);
+          const numbers = numberMessage(message, next, calls, rendersUnder.marker);
           if (!numbers) return { not: "result_without_call" };
+          const first = next;
+          numbered.push({ id: message.id, given: Array.from({ length: numbers.next - first }, (_, index) => first + index) });
+          shown.push(numbers.shown);
           next = numbers.next;
-          numbered.push(renderNumbered(message, numbers.shown, clean, under.epoch));
         }
-        rendered = numbered;
       }
-      return { messages: [...last.sent, ...appended.finish(rendered)], tail: tail.length };
+      const { view, generation, marker, epoch } = rendersUnder;
+      const through = last.handed.findLast((message) => typeof message.id === "string" && message.id !== marker)?.id;
+      const tells = rendersUnder.numbered && last.next !== undefined && last.calls !== undefined
+        && last.head !== undefined && generation !== null && through !== undefined;
+      return {
+        under: rendersUnder,
+        head: last.head,
+        tail: tail.length,
+        next,
+        numbered,
+        held: tells
+          ? {
+            generation, view, epoch, through, next: next!,
+            tail: numbered.flatMap(({ id, given }) => (id !== undefined && given.length > 0 ? [{ mid: id, tags: given }] : [])),
+          }
+          : undefined,
+        holds: (id) => last.handed.some((message) => message.id === id),
+        render(clean, appended) {
+          const rendered = shown.length === 0 ? tail : tail.map((message, index) => renderNumbered(message, shown[index]!, clean, rendersUnder.epoch));
+          return [...last.sent, ...appended.finish(rendered, calls)];
+        },
+      };
     },
-    // Keep a request for the session's next one: what was handed over and what went out.
-    // `next` is the first number still free after it, when that is known.
-    keep(session: string, under: RenderedUnder, handed: readonly Message[], sent: readonly Message[], next: number | undefined) {
+    // Keep a request for the session's next one: what was handed over, what went out,
+    // and the system text and tools it went out with. `next` is the first number still
+    // free after it, when that is known.
+    keep(session: string, under: RenderedUnder, handed: readonly Message[], sent: readonly Message[], next: number | undefined, head?: Head) {
       // Set last, so the map's order is the order of use.
       kept.delete(session);
-      kept.set(session, { under, handed, sent, next, calls: unanswered(handed).size === 0 ? new Map() : undefined });
+      kept.set(session, { under, handed, sent, next, calls: unanswered(handed).size === 0 ? new Map() : undefined, head });
       while (kept.size > sessionsKept) kept.delete(kept.keys().next().value!);
     },
     // The messages kept as handed over for `session`'s last request.

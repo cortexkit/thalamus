@@ -29,11 +29,11 @@ import { branchMessages, differingParts, FORK_BASE_UNAVAILABLE, rebuildFromMarke
 import { rememberHostMedia } from "./host-media.ts";
 import { createRecorder, requestText } from "./record.ts";
 import { createStitcher } from "./stitch.ts";
-import type { RenderedUnder } from "./stitch.ts";
+import type { Appended, Held, Prepared, RenderedUnder } from "./stitch.ts";
 import type { Gathered, Recorder } from "./record.ts";
 import { compareWithPlan } from "./number.ts";
 import type { NumbersCompared } from "./number.ts";
-import { carriesRides, placePlanNotes, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutParts, withRides } from "./render.ts";
+import { carriesRides, placePlanNotes, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutParts, withRides, withRidesByCall } from "./render.ts";
 import type { Message } from "./render.ts";
 import { restoreRow } from "./restore.ts";
 import { installRouting, rememberCache, rememberTurnNotes, toolCallStarted } from "./routing.ts";
@@ -46,9 +46,11 @@ import type {
   HostPlan,
   ModuleCall,
   NotHosted,
+  PlanItem,
   PlanTool,
   PreUserAnswer,
   Refused,
+  Ride,
   Route,
   StepRenderedBody,
   Surface,
@@ -154,6 +156,10 @@ type Timing = {
   // Set by a render that can be compared with a request joined from the session's last
   // one: makes the comparison (`joinedFromLast`). It is run after the hook has returned.
   join?: () => Promise<StepRenderedBody["joined"]>;
+  // Set by a request that went out joined (`renderShort`): what it reports as served,
+  // worked out after the hook has returned.
+  serve?: () => StepRenderedBody["served"];
+  joined?: StepRenderedBody["joined"];
 };
 
 // How one answered request to the module went, kept by the answer it returned: the
@@ -691,13 +697,14 @@ export function createThalamus({
   // the newest stored message the request carries: when the module already stores it,
   // it has nothing to bring in from OpenCode before answering.
   async function surfaceOf(sessionID: string, step = false, model: SessionContext["model"] | undefined = undefined,
-    newest: string | undefined = undefined, timing: Timing | undefined = undefined) {
+    newest: string | undefined = undefined, timing: Timing | undefined = undefined, held: Held | undefined = undefined) {
     // A request's `at_ms` is when it is rendered, by OpenCode's clock: its reply is
     // stamped later, which is how the module knows the view it was produced under.
     const body: SurfaceBody = step ? { session_id: sessionID, step: true, at_ms: Date.now() } : { session_id: sessionID };
     if (step && typeof model?.id === "string" && model.id) body.model = model.id;
     if (step && typeof model?.providerID === "string" && model.providerID) body.provider = model.providerID;
     if (step && newest !== undefined) body.newest = newest;
+    if (step && held !== undefined) body.held = held;
     const until = now() + (step ? STEP_MS : ROUTE_MS);
     let answer = await call("/oc2/surface", body, until - now());
     let failed = moduleFailure(answer);
@@ -782,6 +789,15 @@ export function createThalamus({
           report.joined = await timing.join();
           (report.parts_us ??= {}).joined = Math.round((performance.now() - began) * 1000);
         }
+        if (timing.joined) report.joined = timing.joined;
+        if (timing.serve) {
+          try {
+            const served = timing.serve();
+            if (served) report.served = served;
+          } catch (error) {
+            onError(error);
+          }
+        }
         return call("/oc2/step/rendered", report, ROUTE_MS);
       }).catch(() => {});
     }, 0);
@@ -792,8 +808,17 @@ export function createThalamus({
     const handed: readonly Message[] = event.messages;
     const asked = now();
     const newest = newestId(event.messages);
-    const surface = await surfaceOf(event.sessionID, true, event.model, newest, timing);
+    // What this request appends to the session's last one, and the numbers counting gives
+    // it, worked out from the request alone before the module is asked.
+    const prepared = stitcher.prepare(event.sessionID, undefined, handed);
+    const surface = await surfaceOf(event.sessionID, true, event.model, newest, timing, "not" in prepared ? undefined : prepared.held);
     timing.wait_ms = now() - asked;
+    // A short answer: the module found the kept request still leads this one, and left
+    // out what the plugin holds. The request goes out joined.
+    if (!("not" in prepared) && surface.held?.same === true && surface.plan === undefined) {
+      if (timing.record) timing.record.surface = surface;
+      return renderShort(ctx, event, handed, surface, surface.held, prepared, newest, timing);
+    }
     if (timing.record) timing.record.surface = surface;
     // The session's stored rows, as OpenCode answers them now.
     const stored = async () => {
@@ -925,7 +950,81 @@ export function createThalamus({
     }
     lap("digest");
     const sent: readonly Message[] = event.messages;
-    timing.join = () => joinedFromLast(event.sessionID, handed, sent, surface, rows, marker, epoch);
+    const head = { system: event.system, tools: event.tools };
+    timing.join = () => joinedFromLast(event.sessionID, handed, sent, head, prepared, surface, rows, marker, epoch);
+  }
+
+  // The request built from a short answer: the system text, the tools and the messages
+  // sent for the session's last request, as they were, then the appended messages with
+  // the numbers counting gave them, which the module found to be the plan's. Nothing is
+  // read from OpenCode and no plan is rendered.
+  async function renderShort(ctx: HostContext, event: SessionContext, handed: readonly Message[], surface: Surface,
+    answer: { tail: PlanItem[] }, prepared: Prepared, newest: string | undefined, timing: Timing) {
+    const began = performance.now();
+    const { under, head } = prepared;
+    timing.view_version = under.view;
+    rememberTurnNotes(event.sessionID, surface.turn_notes);
+    rememberCache(event.sessionID, surface.cache);
+    // The session's tools are the ones its last request offered (the plan generation is
+    // the same). As on a full render, a tool OpenCode no longer has registered is
+    // registered for the next request, and this one is refused.
+    const tools = [...(allowed.get(event.sessionID)?.values() ?? [])];
+    const offered: SessionContext["tools"] = event.tools ?? {};
+    if (tools.some((tool) => !offered[tool.name])) {
+      await ensure(ctx, tools);
+      throw failure("thalamus_plan_tools_unregistered");
+    }
+    if (prepared.tail > 0) rememberHostMedia(event.messages.slice(-prepared.tail));
+    let missing: string[] = [];
+    const messages = prepared.render(await clean(), appendedFrom(answer.tail, surface.plan_notes, under.epoch, (anchors) => { missing = anchors; }));
+    event.system = head!.system as SessionContext["system"];
+    event.tools = head!.tools as SessionContext["tools"];
+    event.messages = asRequestMessages(messages);
+    // A note whose message is among those already sent was placed when that one was.
+    timing.missing = missing.filter((after) => !prepared.holds(after));
+    const cap = surface.limits?.max_output_tokens;
+    if (Number.isSafeInteger(cap) && cap! > 0) {
+      const own = event.options?.maxTokens;
+      event.options = { ...event.options, maxTokens: Number.isSafeInteger(own) && own! > 0 ? Math.min(own!, cap!) : cap! };
+    }
+    stitcher.keep(event.sessionID, under, handed, event.messages, prepared.next, head);
+    timing.joined = { tail: prepared.tail, short: true };
+    (timing.parts_us ??= {}).short = Math.round((performance.now() - began) * 1000);
+    if (Number.isSafeInteger(surface.serve_id)) {
+      const request = { system: event.system, messages: event.messages, tools: event.tools, model: event.model, options: event.options };
+      timing.serve = () => ({
+        serve_id: surface.serve_id!, digest: servedDigest(request), parts: servedParts(request),
+        newest: newest ?? null, marker: under.marker, model: event.model,
+      });
+    }
+  }
+
+  // What the appended messages need beyond their numbers, taken from the module's plan
+  // items for them (`Surface.held.tail`): the sends the module delivered with each tool
+  // result, which the plan lists on the tool part, found here by the part's number; and
+  // the plan notes that follow a prompt among them. `missing` is told the notes whose
+  // message isn't among the appended ones.
+  function appendedFrom(tail: readonly PlanItem[], notes: Surface["plan_notes"], epoch: number, missing?: (anchors: string[]) => void): Appended {
+    return {
+      finish(messages, calls) {
+        const byNumber = new Map<number, Ride[]>();
+        for (const item of tail) {
+          if (item.item !== "entry") continue;
+          for (const part of item.parts) {
+            const listed = (Array.isArray(part.rides) ? part.rides : []).filter((ride) => typeof ride?.text === "string");
+            if (listed.length > 0 && part.tag != null) byNumber.set(part.tag, listed);
+          }
+        }
+        const byCall = new Map<string, Ride[]>();
+        for (const [call, number] of calls) {
+          const listed = byNumber.get(number);
+          if (listed) byCall.set(call, listed);
+        }
+        const placed = placePlanNotes(withRidesByCall(messages, byCall, epoch), notes);
+        missing?.(placed.missing);
+        return placed.messages;
+      },
+    };
   }
 
   // Whether this request could have been built from the session's last one: the messages
@@ -940,7 +1039,13 @@ export function createThalamus({
   // avoid, so it is made after the hook has returned (`context`), and only while the
   // question is open. It never throws: a failure is one of its answers.
   const stitcher = createStitcher();
-  async function joinedFromLast(sessionID: string, handed: readonly Message[], sent: readonly Message[], surface: Surface,
+  //
+  // The appended messages are finished from the module's answer to `held`, when the
+  // module was told what the plugin holds (`prepared`): the way a short answer's request
+  // is built. A session the module wasn't told about (one that shows no numbers) is
+  // finished from its stored rows instead.
+  async function joinedFromLast(sessionID: string, handed: readonly Message[], sent: readonly Message[],
+    head: { system: unknown; tools: unknown }, prepared: Prepared | { not: string }, surface: Surface,
     rows: StoredRow[] | undefined, marker: string | null, epoch: number): Promise<StepRenderedBody["joined"]> {
     try {
       const cleaner = await clean();
@@ -954,25 +1059,38 @@ export function createThalamus({
       };
       const items = plan?.items ?? surface.ride_plan?.items;
       const drop = plan ? undefined : surface.ride_plan?.drop;
-      const joined = stitcher.join(sessionID, under, handed, cleaner, {
-        finish(messages) {
-          let finished = messages;
-          if (rows && drop && Object.keys(drop).length > 0) finished = withoutParts(finished, rows, drop);
-          if (rows && carriesRides(items)) finished = withRides(finished, rows, items, epoch);
-          return placePlanNotes(finished, surface.plan_notes).messages;
-        },
-      });
+      let joined: { messages: Message[]; tail: number } | { not: string };
+      if (surface.held && !("not" in prepared)) {
+        joined = surface.held.same
+          ? { messages: prepared.render(cleaner, appendedFrom(surface.held.tail, surface.plan_notes, epoch)), tail: prepared.tail }
+          : { not: surface.held.why };
+      } else {
+        const again = stitcher.prepare(sessionID, under, handed);
+        joined = "not" in again ? again : {
+          tail: again.tail,
+          messages: again.render(cleaner, {
+            finish(messages) {
+              let finished = messages;
+              if (rows && drop && Object.keys(drop).length > 0) finished = withoutParts(finished, rows, drop);
+              if (rows && carriesRides(items)) finished = withRides(finished, rows, items, epoch);
+              return placePlanNotes(finished, surface.plan_notes).messages;
+            },
+          }),
+        };
+      }
       const before = stitcher.handed(sessionID);
       // The plan gave numbers through its newest message. When that is the request's
       // newest stored message, the next free number is known.
       const newest = handed.findLast((message) => typeof message.id === "string" && message.id !== marker)?.id;
       const next = plan && plan.through === newest ? plan.last_tag + 1 : undefined;
-      stitcher.keep(sessionID, under, handed, sent, next);
+      stitcher.keep(sessionID, under, handed, sent, next, head);
       if ("not" in joined) return { not: joined.not };
       const report: NonNullable<StepRenderedBody["joined"]> = { tail: joined.tail };
       // The kept request's messages must still lead this one unchanged, which joining
       // takes from its first and last message alone.
       if (before && JSON.stringify(handed.slice(0, before.length)) !== JSON.stringify(before)) report.earlier_changed = true;
+      // A short answer's request goes out with the kept system text and tools.
+      if (surface.held?.same === true && !("not" in prepared) && JSON.stringify(prepared.head) !== JSON.stringify(head)) report.head_changed = true;
       const at = firstDifference(joined.messages, sent);
       if (at !== undefined) report.differ = { at, in: at < joined.messages.length - joined.tail ? "sent" : "appended" };
       return report;

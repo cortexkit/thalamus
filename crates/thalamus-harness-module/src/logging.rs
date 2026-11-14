@@ -81,7 +81,8 @@ pub(crate) fn step_render(session: &str, report: &serde_json::Value) -> Result<(
 /// rides (messages sent to the agent that the module delivered with a tool's result, so
 /// they follow that result), placing plan notes, building the tool list, digesting the
 /// request for a fork, and joining the request from the last one to compare
-/// ([`step_joined`]).
+/// ([`step_joined`]). A request built from a short answer does none of the parts after
+/// `parse`: all of its building is the one part `short`.
 const RENDER_PARTS: [&str; 12] = [
     "headers", "body", "parse", "head", "media", "rows", "numbers", "below", "plan", "rides",
     "notes", "tools",
@@ -104,7 +105,7 @@ pub(crate) fn step_render_parts(session: &str, report: &serde_json::Value) {
         media_us = %media, rows_us = %rows, numbers_us = %numbers, below_us = %below,
         plan_us = %plan,
         rides_us = %rides, notes_us = %notes, tools_us = %tools, digest_us = %part("digest"),
-        joined_us = %part("joined"), "step render parts");
+        joined_us = %part("joined"), short_us = %part("short"), "step render parts");
 }
 
 /// Log what a render's report says about its numbers (`numbers`, which a plugin built
@@ -144,14 +145,18 @@ pub(crate) fn step_numbers(session: &str, report: &serde_json::Value) {
 /// builds it a second way: the messages it sent for the session's last request, as they
 /// were, with the newly appended ones rendered after them. It compares the two and sends
 /// only the full render. One line per report, `step joined session=<id> outcome=<o>`:
-/// - `outcome=same tail=<n>`: the joined request is the same bytes; it appended `n`
-///   messages;
+/// - `outcome=same tail=<n> short=false`: the joined request is the same bytes; it
+///   appended `n` messages;
+/// - `outcome=same tail=<n> short=true`: the joined request is the one that went out,
+///   from a short answer (`opencode2::short_answer`), with no full render beside it;
 /// - `outcome=not reason=<why>`: it couldn't be joined (nothing kept yet, or the view,
 ///   the plan or the compaction marker changed, or earlier messages did);
 /// - `outcome=differs tail=<n> at=<message> in=sent|appended`, a warning: the bytes
 ///   differ, first at that message, in the part already sent or in the appended part;
 /// - `outcome=earlier_changed`, a warning: a message of the last request changed although
 ///   its first and last message stayed, which joining doesn't look for;
+/// - `outcome=head_changed`, a warning: the system text or the tools kept from the last
+///   request aren't this request's, under the same plan generation;
 /// - `outcome=failed error=<name>`, a warning: the attempt itself threw.
 ///
 /// Requests can't be built by joining while any session logs one of the warnings.
@@ -175,8 +180,11 @@ pub(crate) fn step_joined(session: &str, report: &serde_json::Value) {
             r#in = differ["in"].as_str().unwrap_or_default(), "step joined");
     } else if joined["earlier_changed"] == true {
         tracing::warn!(target: "step_render", session, outcome = "earlier_changed", tail = %tail, "step joined");
+    } else if joined["head_changed"] == true {
+        tracing::warn!(target: "step_render", session, outcome = "head_changed", tail = %tail, "step joined");
     } else {
-        tracing::info!(target: "step_render", session, outcome = "same", tail = %tail, "step joined");
+        let short = joined["short"] == true;
+        tracing::info!(target: "step_render", session, outcome = "same", tail = %tail, short, "step joined");
     }
 }
 
@@ -455,7 +463,21 @@ pub(crate) mod tests {
         };
         assert_eq!(
             log(serde_json::json!({"tail": 3})),
-            fields(&[("session", "ses_1"), ("outcome", "same"), ("tail", "3")])
+            fields(&[
+                ("session", "ses_1"),
+                ("outcome", "same"),
+                ("tail", "3"),
+                ("short", "false")
+            ])
+        );
+        assert_eq!(
+            log(serde_json::json!({"tail": 1, "short": true})),
+            fields(&[
+                ("session", "ses_1"),
+                ("outcome", "same"),
+                ("tail", "1"),
+                ("short", "true")
+            ])
         );
         assert_eq!(
             log(serde_json::json!({"not": "view_changed"})),
@@ -481,6 +503,14 @@ pub(crate) mod tests {
                 ("session", "ses_1"),
                 ("outcome", "earlier_changed"),
                 ("tail", "0")
+            ])
+        );
+        assert_eq!(
+            log(serde_json::json!({"tail": 2, "head_changed": true})),
+            fields(&[
+                ("session", "ses_1"),
+                ("outcome", "head_changed"),
+                ("tail", "2")
             ])
         );
         assert_eq!(

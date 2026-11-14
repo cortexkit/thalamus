@@ -97,7 +97,12 @@ export type PlanNote = { after: string; texts: string[] };
 // goes, which decides the plan-note form the module chooses. `newest` is the id of the
 // newest stored message the request carries; the module brings the session's new
 // messages in from OpenCode first only when it doesn't store that one yet.
-export type SurfaceBody = { session_id: string; step?: true; at_ms?: number; model?: string; provider?: string; newest?: string };
+// `held` is what the plugin still holds of the session's last request, and the numbers it
+// counts for the messages this one appends (stitch.ts).
+export type SurfaceBody = {
+  session_id: string; step?: true; at_ms?: number; model?: string; provider?: string; newest?: string;
+  held?: import("./stitch.ts").Held;
+};
 export type Surface = {
   managed: true;
   // The step's refusal code, such as `compaction_unavailable` or `tool_result_unrecorded`.
@@ -108,6 +113,13 @@ export type Surface = {
   // A plan change offered for install on this request, which the plugin confirms.
   install?: boolean;
   plan?: HostPlan;
+  // The answer to the request's `held` (the module's `opencode2::short_answer`). `same`
+  // says the plugin's kept request is still what this one starts with and its counted
+  // numbers are the plan's: `tail` is then the plan's items for the appended messages.
+  // With short answers on, such an answer has no `system_text`, `tools` or `plan`: the
+  // plugin sends the request joined from what it holds. Otherwise `why` says what
+  // differs, and the answer is the full one.
+  held?: { same: true; tail: PlanItem[] } | { same: false; why: string };
   view_version?: number;
   // The lowering rules the plan's view renders by (`StepPlan::render_epoch`): the ones
   // it was first served under. Absent with no plan.
@@ -229,6 +241,12 @@ export type StepRenderedBody = {
     not?: import("./stitch.ts").NotJoined | "failed";
     error?: string;
     tail?: number;
+    // Set when the request that went out was the joined one, from a short answer: there
+    // was then no full render to compare it with.
+    short?: true;
+    // Set when the system text or the tools kept from the session's last request are not
+    // the ones this request was rendered with, although the plan generation is the same.
+    head_changed?: true;
     differ?: { at: number; in: "sent" | "appended" };
     earlier_changed?: true;
   };

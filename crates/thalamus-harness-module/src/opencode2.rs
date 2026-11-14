@@ -49,12 +49,15 @@ use thalamus_harness_opencode::{
 
 pub mod driver;
 pub mod endpoint;
+#[cfg(test)]
+pub(crate) mod retry_observation;
 pub(crate) use endpoint::plugin_protocol;
 #[cfg(test)]
 mod ended_tests;
 pub(crate) mod held;
 #[cfg(test)]
 mod replace_tests;
+pub(crate) mod short_answer;
 pub(crate) mod stored_media;
 #[cfg(test)]
 mod unknown_tests;
@@ -86,6 +89,13 @@ pub struct Config {
     /// Auth plugins, their variables and login entries for the server.
     #[serde(default)]
     pub hosts: Hosts,
+    /// Whether a model request whose plugin still holds the session's last request is
+    /// answered without the system text, the tools and the plan, which the plugin then
+    /// takes from what it holds ([`short_answer`]). Off, such a request is answered in
+    /// full, and also told what the short answer would have been, so the plugin can
+    /// compare the two.
+    #[serde(default)]
+    pub short_answers: bool,
 }
 
 /// The server's plugins loaded before the module's own (the person's auth plugins), the
@@ -3622,6 +3632,7 @@ mod tests {
             Config {
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
+                short_answers: false,
                 providers: json!({}),
                 hosts: Hosts::default(),
             },
@@ -3712,6 +3723,7 @@ mod tests {
             Config {
                 executable: root.path().join("opencode"),
                 plugin: root.path().join("plugin"),
+                short_answers: false,
                 providers: json!({}),
                 hosts: Default::default(),
             },
@@ -3768,6 +3780,7 @@ mod tests {
             Config {
                 executable: root.path().join("opencode"),
                 plugin: root.path().join("plugin"),
+                short_answers: false,
                 providers: json!({}),
                 hosts: Default::default(),
             },
@@ -3909,6 +3922,7 @@ mod tests {
                 Config {
                     executable: root.join("opencode"),
                     plugin: root.join("plugin"),
+                    short_answers: false,
                     providers: json!({}),
                     hosts: Hosts {
                         plugins: vec![root.join("auth")],
@@ -4181,6 +4195,7 @@ mod tests {
             Config {
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
+                short_answers: false,
                 providers: json!({}),
                 hosts: Default::default(),
             },
@@ -4277,6 +4292,7 @@ mod tests {
             Config {
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
+                short_answers: false,
                 providers: json!({}),
                 hosts: Default::default(),
             },
@@ -4320,6 +4336,7 @@ mod tests {
             Config {
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
+                short_answers: false,
                 providers: json!({}),
                 hosts: Default::default(),
             },

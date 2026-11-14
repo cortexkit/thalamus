@@ -374,6 +374,9 @@ LOCAL_HOST_BINARY = {
     # session.read and raw session.history, and its bytes by that ref's digest.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_stored_photo_reads_as_a_media_ref_whose_bytes_media_read_serves",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reply_references_resolve_to_shown_outputs",
+    # The same server, twice: three turns on a module that answers each model request in
+    # full and on one that answers short. The model must receive the same bytes.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_short_answers_request_is_the_full_answers_request",
     # The same server: a compaction provider's read of entries before its view's window
     # (the message its cut names, a page from that message on, other named messages, or
     # the numbers the runner showed the model for parts of those messages) is answered

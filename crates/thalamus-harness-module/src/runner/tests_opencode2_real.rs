@@ -206,6 +206,29 @@ impl Rig {
         claude: bool,
         vault: Option<bool>,
     ) -> Self {
+        Self::start_answering(label, mc, hosts, claude, vault, None).await
+    }
+
+    /// A rig whose module answers a model request short or in full
+    /// (`opencode2.short_answers`), whatever `THALAMUS_SHORT_ANSWERS` says.
+    async fn start_short(
+        label: &str,
+        mc: Option<Arc<super::test_providers::Mc>>,
+        short: bool,
+    ) -> Self {
+        Self::start_answering(label, mc, Default::default(), false, None, Some(short)).await
+    }
+
+    /// `short`: whether the module answers short (`opencode2.short_answers`); `None`
+    /// takes it from `THALAMUS_SHORT_ANSWERS`, so the whole suite can run either way.
+    async fn start_answering(
+        label: &str,
+        mc: Option<Arc<super::test_providers::Mc>>,
+        hosts: crate::opencode2::Hosts,
+        claude: bool,
+        vault: Option<bool>,
+        short: Option<bool>,
+    ) -> Self {
         // The module's warnings, such as a failed read of the session, print with the
         // test output; `THALAMUS_TEST_LOG_LEVEL` (for example `info`) prints more.
         let level = std::env::var("THALAMUS_TEST_LOG_LEVEL")
@@ -263,6 +286,8 @@ impl Rig {
             plugin: repo.join("opencode2-plugin/thalamus"),
             providers,
             hosts,
+            short_answers: short
+                .unwrap_or_else(|| std::env::var_os("THALAMUS_SHORT_ANSWERS").is_some()),
         };
         let provider = FakeProvider::with_modules(&["aft", "prefrontal-core"]);
         provider
@@ -3094,6 +3119,138 @@ async fn real_opencode2_a_model_change_applies_a_waiting_plan_change() {
     assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
     rig.running.shutdown().await;
 }
+/// With short answers on, a model request whose plugin still holds the session's last
+/// request goes out joined from it: the module answers without system text, tools or
+/// plan, and the plugin sends what it sent before plus the new messages, numbered by its
+/// own count. The same three turns (the first with a tool call) run on a module that
+/// answers in full and on one that answers short. Every message of every request the
+/// model received must be the same bytes on both, and on the second, each turn's first
+/// request after the first turn must have gone out joined, as its render reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_short_answers_request_is_the_full_answers_request() {
+    let recording = crate::opencode2::retry_observation::start().await;
+    // What the stand-in model received, without each request's system message (its text
+    // names the rig's own folders), and what each request's render reported about joining.
+    let mut received: Vec<Vec<Vec<String>>> = Vec::new();
+    let mut joined: Vec<Vec<Value>> = Vec::new();
+    for short in [false, true] {
+        let mc = Arc::new(super::test_providers::Mc::default());
+        let label = format!("real-opencode2-short-answers-{short}");
+        let rig = Rig::start_short(&label, Some(mc.clone()), short).await;
+        rig.provider.tool_replies.lock().unwrap().insert(
+            ("aft".into(), "bash".into()),
+            json!({"content": [{"type": "text", "text": "SHORT_ANSWER_OUTPUT"}]}),
+        );
+        // Its own session on each rig: the reports are kept by session id.
+        let binding = rig.binding(if short {
+            "ses_shortanswers002"
+        } else {
+            "ses_shortanswers001"
+        });
+        let mut managed = plan(&["aft", "prefrontal-core"]);
+        managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+        for (n, prompt) in [
+            "TOOL_TURN, then answer.",
+            "A second turn, with no tool.",
+            "A third turn, with no tool.",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut send = json!({"prompt": prompt, "send_id": format!("short-{n}")});
+            if n == 0 {
+                send["model"] = model();
+                send["plan"] = managed.clone();
+            }
+            let status = rig.turn(&binding, send).await;
+            assert_eq!(status["state"], "completed", "{status}");
+        }
+        let requests: Vec<Vec<String>> = rig
+            .captured_messages()
+            .into_iter()
+            .map(|messages| {
+                messages
+                    .into_iter()
+                    .filter(|message| {
+                        serde_json::from_str::<Value>(message).unwrap()["role"] != "system"
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            requests.len(),
+            4,
+            "a tool call and its answer, then one request a turn: {requests:?}"
+        );
+        // A render's report is sent after its request has gone out.
+        let native = native_of(&rig, &binding);
+        let reports = || -> Vec<Value> {
+            recording
+                .rows(&native)
+                .into_iter()
+                .filter(|row| row["kind"] == "step_report")
+                .map(|row| row["joined"].clone())
+                .collect()
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        while reports().len() < requests.len() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a render went unreported: {:?}",
+                reports()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        received.push(requests);
+        joined.push(reports());
+        rig.running.shutdown().await;
+    }
+    assert_eq!(
+        received[0], received[1],
+        "a request built from a short answer differs from the fully rendered one"
+    );
+    // The numbers are in the requests: the tool's result shows its call's number.
+    assert!(
+        received[1][3]
+            .iter()
+            .any(|message| message.contains("SHORT_ANSWER_OUTPUT")),
+        "{:?}",
+        received[1][3]
+    );
+    // Answered in full, no request goes out joined; each one from the second on is
+    // compared with its join, which is the same bytes.
+    assert!(
+        joined[0].iter().all(|report| report["short"] != true),
+        "{:?}",
+        joined[0]
+    );
+    for (n, report) in joined[0].iter().enumerate().skip(2) {
+        assert!(
+            report["tail"].is_u64() && report.get("differ").is_none(),
+            "request {} wasn't joined to the same bytes: {report}",
+            n + 1
+        );
+    }
+    // Answered short, the first request has nothing to join from, and each later turn's
+    // request goes out joined. (The request after the tool call does too, unless it
+    // came before the first one's render had been kept.)
+    assert!(joined[1][0]["short"] != true, "{:?}", joined[1]);
+    for n in [2, 3] {
+        assert_eq!(
+            joined[1][n],
+            json!({"tail": 2, "short": true}),
+            "request {} didn't go out joined: {:?}",
+            n + 1,
+            joined[1]
+        );
+    }
+    println!(
+        "joined, answered in full: {:?}; answered short: {:?}",
+        joined[0], joined[1]
+    );
+}
+
 /// A reply's output reference resolves to the tool output its own request showed the
 /// model under that number (llm-runner `output_refs`). The session's compaction provider
 /// manages it, so its requests show part numbers; the provider reads the tool result's
@@ -9528,6 +9685,12 @@ fn lengthen_texts(value: &mut Value, extra: &str) {
 static STEP_ANSWERS: std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>> =
     std::sync::Mutex::new(Vec::new());
 
+/// The fields of every `step render` and `step joined` line the module logs, which carry
+/// what the plugin reported about each request's render, kept by [`StepAnswers`] with the
+/// line's message under `message`.
+static STEP_RENDERS: std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// A tracing subscriber that keeps the fields of the module's `step answer` lines, which
 /// an OpenCode 2 head logs on whichever thread serves the plugin's step, in
 /// [`STEP_ANSWERS`], and drops every other event.
@@ -9555,8 +9718,10 @@ impl tracing::Subscriber for StepAnswers {
         }
         let mut fields = Visit(Default::default());
         event.record(&mut fields);
-        if fields.0.get("message").map(String::as_str) == Some("step answer") {
-            STEP_ANSWERS.lock().unwrap().push(fields.0);
+        match fields.0.get("message").map(String::as_str) {
+            Some("step answer") => STEP_ANSWERS.lock().unwrap().push(fields.0),
+            Some("step render" | "step joined") => STEP_RENDERS.lock().unwrap().push(fields.0),
+            _ => {}
         }
     }
 
@@ -9634,6 +9799,9 @@ async fn opencode2_step_compaction_cost_by_window_size() {
             head.turn(&rig).await;
         }
         STEP_ANSWERS.lock().unwrap().clear();
+        // A render's report follows its request, so the warm-up's last one may still come.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        STEP_RENDERS.lock().unwrap().clear();
         let mut measured: [Vec<u64>; 5] = Default::default();
         for n in 0..turns {
             if n > 0 && n % COST_EVERY == 0 {
@@ -9672,6 +9840,44 @@ async fn opencode2_step_compaction_cost_by_window_size() {
                 values.iter().sum::<u64>()
             );
         }
+        // The plugin's side of the same requests, from its reports: the whole hook, its
+        // wait for the module's answer, and the rest, which is the plugin's own work;
+        // and how many of the requests went out joined from a short answer.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let lines = std::mem::take(&mut *STEP_RENDERS.lock().unwrap());
+        let renders: Vec<_> = lines
+            .iter()
+            .filter(|line| line["message"] == "step render")
+            .collect();
+        let ms = |line: &std::collections::BTreeMap<String, String>, field: &str| {
+            line[field].parse::<u64>().unwrap()
+        };
+        let hook: Vec<u64> = renders.iter().map(|line| ms(line, "elapsed_ms")).collect();
+        let wait: Vec<u64> = renders.iter().map(|line| ms(line, "wait_ms")).collect();
+        let own: Vec<u64> = hook
+            .iter()
+            .zip(&wait)
+            .map(|(hook, wait)| hook - wait)
+            .collect();
+        for (name, values) in [
+            ("plugin hook elapsed_ms", &hook),
+            ("plugin wait for the module ms", &wait),
+            ("plugin own work ms", &own),
+        ] {
+            let (median, p95) = median_p95(values);
+            eprintln!(
+                "{label} {name}: median={median} p95={p95} requests={}",
+                values.len()
+            );
+        }
+        let short = lines
+            .iter()
+            .filter(|line| {
+                line["message"] == "step joined"
+                    && line.get("short").map(String::as_str) == Some("true")
+            })
+            .count();
+        eprintln!("{label} requests that went out joined from a short answer: {short}");
     }
     rig.running.shutdown().await;
 }

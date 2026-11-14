@@ -67,7 +67,40 @@ export type Replayed = {
   host_reads: number;
   // What the hook reported about each request it rendered (`StepRenderedBody`), in order.
   reports: Record<string, unknown>[];
+  // For each record, in order: how often its render read the session's rows from the
+  // host, and whether the stand-in module answered it short.
+  renders: { host_reads: number; short: boolean }[];
 };
+
+// How the stand-in module answers a request that says what its plugin holds (`held`):
+// not at all (as a module built before short answers), with what the short answer would
+// be beside the full one, or with the short answer itself.
+export type ShortAnswers = "off" | "beside" | "on";
+
+// The module's answer to a request's `held`, from the full answer it recorded: the
+// module's own rule (`opencode2::short_answer` in the module), written again here for
+// the stand-in. The plan items after the message the plugin's kept request ends with,
+// when the request renders under the same plan generation, view and epoch, none of
+// those items is edited, and the plugin's counted numbers are the plan's.
+function heldAnswer(held: Record<string, unknown>, surface: Record<string, any>) {
+  const differs = (why: string) => ({ same: false as const, why });
+  const plan = surface.plan;
+  if (!plan) return differs("no_plan");
+  if (surface.install === true) return differs("plan_offered");
+  if (held.generation == null || held.generation !== surface.generation) return differs("plan_changed");
+  if (held.view === undefined || held.view !== (surface.view_version ?? null)) return differs("view_changed");
+  if (held.epoch == null || held.epoch !== surface.render_epoch) return differs("epoch_changed");
+  const at = plan.items.findIndex((item: any) => item.item === "entry" && item.mid === held.through);
+  if (typeof held.through !== "string" || at < 0) return differs("through_not_planned");
+  const tail: any[] = plan.items.slice(at + 1);
+  const untouched = tail.every((item) => item.item === "entry" && !(item.mid in (plan.drop ?? {}))
+    && item.parts.every((part: any) => (part.replace ?? []).length === 0));
+  if (!untouched) return differs("tail_edited");
+  const planned = tail.map((item) => ({ mid: item.mid, tags: item.parts.flatMap((part: any) => (part.tag == null ? [] : [part.tag])) }))
+    .filter((message) => message.tags.length > 0);
+  if (JSON.stringify(planned) !== JSON.stringify(held.tail) || held.next !== plan.last_tag + 1) return differs("numbers_differ");
+  return { same: true as const, tail };
+}
 
 // A stand-in for OpenCode's `Media.Asset`. An image below a compaction marker is rebuilt
 // as an instance of OpenCode's own class, which the plugin learns from a request that
@@ -89,13 +122,21 @@ class RecordedMessage {
 // recorded request. The stand-in module answers a step with the record's own answer and
 // the host answers the record's own rows, so a render that asks for neither still gets
 // the same request to work on.
-export async function replay(session: RecordedSession, make: Make): Promise<Replayed> {
+export async function replay(session: RecordedSession, make: Make, short: ShortAnswers = "off"): Promise<Replayed> {
   let current: StepRecord | undefined;
-  const found: Replayed = { same: 0, different: [], calls: {}, host_reads: 0, reports: [] };
+  const found: Replayed = { same: 0, different: [], calls: {}, host_reads: 0, reports: [], renders: [] };
   const call = fake<ModuleCall>(async (path: string, body: Record<string, unknown>) => {
     found.calls[path] = (found.calls[path] ?? 0) + 1;
     if (path === "/oc2/step/rendered") found.reports.push(body);
-    if (path === "/oc2/surface") return current!.surface;
+    if (path === "/oc2/surface") {
+      const surface = current!.surface as Record<string, any>;
+      if (short === "off" || body.step !== true || body.held == null || surface.fork) return surface;
+      const held = heldAnswer(body.held as Record<string, unknown>, surface);
+      if (!held.same || short === "beside") return { ...surface, held };
+      const { system_text: _text, tools: _tools, plan: _plan, ...rest } = surface;
+      found.renders.at(-1)!.short = true;
+      return { ...rest, held };
+    }
     if (path === "/oc2/rows") return { row_texts: current!.below };
     return {};
   });
@@ -103,6 +144,7 @@ export async function replay(session: RecordedSession, make: Make): Promise<Repl
     session: {
       async context() {
         found.host_reads += 1;
+        found.renders.at(-1)!.host_reads += 1;
         return current!.rows ?? [];
       },
     },
@@ -112,6 +154,7 @@ export async function replay(session: RecordedSession, make: Make): Promise<Repl
   const hook = make(call);
   for (const record of session.records) {
     current = record;
+    found.renders.push({ host_reads: 0, short: false });
     const event = fake<SessionContext>({ sessionID: record.session, ...JSON.parse(record.input) });
     try {
       await hook.context(ctx, event);
