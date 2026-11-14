@@ -82,6 +82,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
+    time::Instant,
 };
 use tokio::{net::TcpListener, sync::Semaphore};
 
@@ -670,18 +671,93 @@ fn hosted_with_key(
     Ok(hosted)
 }
 
+/// How long the gateway spent on each part of one model request before forwarding it, in
+/// microseconds. Claude Code has no hook of ours inside its process, so this work is all
+/// the time the module adds to a request. It is logged once per forwarded request
+/// ([`Spent::log`]), so the live log shows which part grows with the conversation.
+#[derive(Default)]
+struct Spent {
+    /// Decoding the request body as JSON.
+    parse: u64,
+    /// The main-thread checks and renaming the plan's tools to their plain names.
+    names: u64,
+    /// Asking the session for the plan to render this request from.
+    plan: u64,
+    /// Rendering the messages from the session's compaction view ([`compaction::messages`]):
+    /// matching each message to its stored entry, and, after Claude Code compacted its
+    /// own history at our request (it then sends only what follows its compaction
+    /// boundary), putting back the earlier messages the view still keeps. Zero on a
+    /// session without a compaction provider.
+    view: u64,
+    /// Placing the plan's system text, tools, notes and output cap.
+    render: u64,
+    /// What follows the rendering: telling the session which notes found no place, and
+    /// taking out two kinds of text Claude Code adds to a request by itself: the
+    /// continuation it writes when a run stops at its output cap
+    /// ([`request::strip_held_continuations`]) and its notes about attached images
+    /// ([`request::strip_image_notes`]).
+    strips: u64,
+    /// Asking the session which of the model's signed reasoning blocks no request may
+    /// carry any more ([`GatewaySessions::signed_floor`]), and taking those blocks out
+    /// ([`request::strip_signed`]).
+    floor: u64,
+    /// The last check of the request that is about to be sent.
+    check: u64,
+}
+
+impl Spent {
+    /// The time since `mark` in microseconds; `mark` moves to now.
+    fn lap(mark: &mut Instant) -> u64 {
+        let now = Instant::now();
+        let spent = micros(now.duration_since(*mark));
+        *mark = now;
+        spent
+    }
+
+    /// Log the parts, with what the request held: `messages` in the request as Claude
+    /// Code sent it, its size and the size sent on, whether it was rendered from a
+    /// compaction view, the whole time since the request's body arrived, and the time
+    /// spent choosing an account when one was chosen.
+    fn log(
+        &self,
+        hosted: &HostedSession,
+        messages: usize,
+        bytes: (usize, usize),
+        view: bool,
+        whole: u64,
+        account: Option<u64>,
+    ) {
+        tracing::info!(target: "claude_code", session = %hosted.session_ref,
+            messages, request_bytes = bytes.0, sent_bytes = bytes.1, view,
+            whole_us = whole, parse_us = self.parse, names_us = self.names,
+            plan_us = self.plan, view_us = self.view, render_us = self.render,
+            strips_us = self.strips, floor_us = self.floor, check_us = self.check,
+            account_us = ?account,
+            "gateway step");
+    }
+}
+
+/// `duration` in whole microseconds.
+fn micros(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+}
+
 async fn serve(
     state: &State,
     hosted: &HostedSession,
     parts: &hyper::http::request::Parts,
     body: Bytes,
 ) -> Result<Response<GatewayBody>, Refusal> {
+    let begun = Instant::now();
+    let mut mark = begun;
+    let mut spent = Spent::default();
     let value: Value = if parts.method == hyper::Method::POST {
         serde_json::from_slice(&body)
             .map_err(|_| Refusal::invalid("the request body is not JSON"))?
     } else {
         Value::Null
     };
+    spent.parse = Spent::lap(&mut mark);
     request::main_thread(parts, &value, false).map_err(Refusal::not_served)?;
     if request::main_thread(
         parts,
@@ -703,6 +779,7 @@ async fn serve(
         .and_then(Value::as_str)
         .ok_or_else(|| Refusal::invalid("the request names no model"))?;
     let request = request::to_model_names(&body).map_err(|error| Refusal::invalid(&error))?;
+    spent.names = Spent::lap(&mut mark);
     let plan = state
         .sessions
         .render_plan(
@@ -714,6 +791,7 @@ async fn serve(
             },
         )
         .await;
+    spent.plan = Spent::lap(&mut mark);
     // Kept only for the tests' record of what each request would have been sent as.
     #[cfg(test)]
     let written = request.body.clone();
@@ -762,7 +840,10 @@ async fn serve(
                 ),
                 None => (request.body.as_slice(), rendering),
             };
-            match render::render(input, &value, &top) {
+            spent.view = Spent::lap(&mut mark);
+            let rendered = render::render(input, &value, &top);
+            spent.render = Spent::lap(&mut mark);
+            match rendered {
                 Ok(rendered) => {
                     if let Some((written, sent)) = rendered.thinking_budget {
                         state
@@ -844,6 +925,7 @@ async fn serve(
         }
         _ => sent,
     };
+    spent.strips = Spent::lap(&mut mark);
     // The signed reasoning the session's signed floor retires goes the same way, by its
     // own bytes wherever the rendering left its block. A request rendered from the view's
     // plan already left it out.
@@ -858,7 +940,9 @@ async fn serve(
         }
         true => sent,
     };
+    spent.floor = Spent::lap(&mut mark);
     outbound::check(&sent).map_err(|error| Refusal::invalid(&error))?;
+    spent.check = Spent::lap(&mut mark);
     #[cfg(test)]
     FORWARDED.lock().unwrap_or_else(|p| p.into_inner()).push((
         hosted.session_ref.clone(),
@@ -871,6 +955,11 @@ async fn serve(
         .path_and_query()
         .map_or("/v1/messages", |path| path.as_str());
     let outbound = Bytes::from(sent);
+    let messages = value
+        .get("messages")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let sizes = (body.len(), outbound.len());
     let started_at_ms = step_now_ms();
     if let Some(generation) = handed {
         state.sessions.forwarded(&hosted.session_ref, generation);
@@ -879,6 +968,14 @@ async fn serve(
     // no vault and chosen by no routing; the checks above have run all the same.
     #[cfg(feature = "test-support")]
     if state.pass_through {
+        spent.log(
+            hosted,
+            messages,
+            sizes,
+            notes_out,
+            micros(begun.elapsed()),
+            None,
+        );
         let response = pass_through::send(state, hosted, parts, path, outbound).await?;
         return respond(
             state,
@@ -892,6 +989,15 @@ async fn serve(
     }
     let mut chosen =
         credential::choose(&*state.sessions, &state.vault, &hosted.session_ref, model).await?;
+    let account = Spent::lap(&mut mark);
+    spent.log(
+        hosted,
+        messages,
+        sizes,
+        notes_out,
+        micros(begun.elapsed()),
+        Some(account),
+    );
     let mut renewed = false;
     let response = loop {
         let headers =
