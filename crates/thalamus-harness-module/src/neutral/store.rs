@@ -743,6 +743,25 @@ impl CompactionStore {
         })?)
     }
 
+    /// Every message and part `number` was ever given in the session, oldest first.
+    pub fn numbered_ever(
+        &self,
+        session_ref: &str,
+        number: u64,
+    ) -> Result<Vec<(String, String)>, crate::Error> {
+        let number = i64::try_from(number).unwrap_or(i64::MAX);
+        Ok(self.store.with_read(|conn| {
+            conn.prepare_cached(
+                "SELECT mid,part FROM runner_part_number \
+                 WHERE session_ref=?1 AND number=?2 ORDER BY since_ms",
+            )?
+            .query_map(params![session_ref, number], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect()
+        })?)
+    }
+
     /// The highest statement stamp the session has reserved, 0 when none: every stamp
     /// it ever sent is at most this.
     pub fn statement_seq_reserved(&self, session_ref: &str) -> Result<u64, crate::Error> {

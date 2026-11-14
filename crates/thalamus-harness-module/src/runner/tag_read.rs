@@ -159,27 +159,57 @@ impl Runner {
             .map_err(|error| Refusal::transient(&error))?;
         let (mid, part) = match recorded {
             Some(named) => named,
-            // The call's request showed the number and no request had recorded it by
-            // then: only a request that asks the module records the numbers it shows,
-            // and a request that goes out without asking gives what it appends the next
-            // numbers counted on, as the runner numbers the same messages. So the number
-            // names the part that holds it now among the messages before the call's
-            // own, which no undo can have changed while the call runs.
+            // The call's request showed the number, and no request had recorded it by
+            // then. Only a request that asks the module records the numbers it shows, and
+            // a request that goes out without asking gives what it appends the next
+            // numbers counted on, as the runner numbers the same messages. The number
+            // then names the one part that holds it among the messages before the
+            // call's own: an undo that reached one of those removed the call too.
             None => {
-                let (mut entries, _) = self.compaction_entries(&session_ref, &session).await?;
-                if let Some(call) = entries.iter().position(|entry| entry.mid == call_mid) {
-                    entries.truncate(call);
+                let call_ordinal = on_path(call_mid)?;
+                let before_call = |mid: &str| -> Result<bool, Refusal> {
+                    Ok(mid != call_mid
+                        && on_path(mid)?
+                            .is_some_and(|ordinal| call_ordinal.is_none_or(|call| ordinal < call)))
+                };
+                // A later request that asked has recorded it since.
+                let mut named = None;
+                for (mid, part) in sessions
+                    .numbered_ever(&session_ref, request.tag)
+                    .map_err(|error| Refusal::transient(&error))?
+                {
+                    if before_call(&mid)? {
+                        named = Some((mid, part));
+                        break;
+                    }
                 }
-                entries
-                    .iter()
-                    .find_map(|entry| {
-                        let part = entry
-                            .parts
-                            .iter()
-                            .find(|part| part.tag == Some(request.tag))?;
-                        Some((entry.mid.clone(), part.id.clone()))
-                    })
-                    .ok_or_else(unknown_tag)?
+                match named {
+                    Some(named) => named,
+                    // Or none has: the part is found by numbering the session's entries
+                    // as the runner numbers them now. A session whose entries can't be
+                    // mapped has no such part to name.
+                    None => {
+                        let (entries, _) = self
+                            .compaction_entries(&session_ref, &session)
+                            .await
+                            .map_err(|_| unknown_tag())?;
+                        let mut counted = None;
+                        for entry in &entries {
+                            let Some(part) = entry
+                                .parts
+                                .iter()
+                                .find(|part| part.tag == Some(request.tag))
+                            else {
+                                continue;
+                            };
+                            if before_call(&entry.mid)? {
+                                counted = Some((entry.mid.clone(), part.id.clone()));
+                            }
+                            break;
+                        }
+                        counted.ok_or_else(unknown_tag)?
+                    }
+                }
             }
         };
         // The named message comes before the call, so an undo that removed it removed

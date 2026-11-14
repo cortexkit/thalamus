@@ -13,8 +13,8 @@
 //! - this module instance hasn't had the session's Setup answered (it started while the
 //!   session's run was under way, or the provider refused the last one): the next step
 //!   sends Setup;
-//! - the module has answered no step of the run yet (the host's endpoint knows this,
-//!   and says `fresh`);
+//! - this module instance has answered no request of the session yet (the host's
+//!   endpoint knows this, and says `fresh`);
 //! - the session's plan names callers that may fork it. A fork answers from the head's
 //!   last request as the module answered it ([`fork::state::Served`]), so every request
 //!   of such a session is answered by the module.
@@ -116,6 +116,25 @@ impl Runner {
             Ok(None) | Err(_) => return Some("unknown"),
         }
         self.session_asks(session_ref)
+    }
+
+    /// Whether the session's active run already holds a stored reply: a model request of
+    /// that run is then not its first, whatever the module has seen of the run. A run's
+    /// first request may have gone out without asking, and a later one that asks need not
+    /// follow a tool result (it can carry a message that joined the run). `false` while
+    /// no run is active.
+    pub(crate) fn run_has_a_reply(&self, session_ref: &str) -> Result<bool, Refusal> {
+        let Some(session) = self.session(session_ref)? else {
+            return Ok(false);
+        };
+        let Some(run) = self.active_run_id(session_ref) else {
+            return Ok(false);
+        };
+        Ok(self.store.read(session_ref, |tx| {
+            Ok(tx
+                .last_assistant_index_of_run(&session.lineage, &run)?
+                .is_some())
+        })?)
     }
 
     /// What makes the session's next request ask whether or not it carries a tool

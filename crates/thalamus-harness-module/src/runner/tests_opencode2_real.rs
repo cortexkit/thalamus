@@ -14632,16 +14632,37 @@ async fn real_opencode2_tag_read_answers_a_person_message_through_a_cut() {
         .cloned()
         .unwrap_or_else(|| panic!("no person entry: {facts}"));
     let person_mid = person["mid"].as_str().unwrap().to_owned();
-    let tag: u64 = rig
-        .store
-        .with_read(|conn| {
-            conn.query_row(
-                "SELECT number FROM runner_part_number WHERE session_ref=?1 AND mid=?2 AND part='text'",
-                rusqlite::params![reference, person_mid],
-                |row| row.get::<_, i64>(0),
-            )
+    // The number the runner gives the person's words, as the session's compaction
+    // provider reads it. (The record of shown numbers is written only by a request that
+    // asks the module, so it may not hold this one yet.)
+    let mut reader = binding.clone();
+    reader.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    reader.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let numbered = rig
+        .call(
+            &reader,
+            "session.entries",
+            json!({"select": {"by": "after"}, "detail": "full"}),
+        )
+        .await;
+    let tag = numbered["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|entry| entry["mid"] == person_mid.as_str())
+        .and_then(|entry| {
+            entry["parts"]
+                .as_array()?
+                .iter()
+                .find(|part| part["id"] == "text")?["tag"]
+                .as_u64()
         })
-        .unwrap() as u64;
+        .unwrap_or_else(|| panic!("the person's words were never numbered: {numbered}"));
     // The citing turn's request showed the person's words under that number.
     let shown = rig
         .captures()
@@ -14833,16 +14854,36 @@ async fn real_opencode2_tag_read_of_a_native_synthetic_message_says_host_with_th
         .cloned()
         .unwrap_or_else(|| panic!("no synthetic entry: {read}"));
     let note_mid = note["mid"].as_str().unwrap().to_owned();
-    let tag: u64 = rig
-        .store
-        .with_read(|conn| {
-            conn.query_row(
-                "SELECT number FROM runner_part_number WHERE session_ref=?1 AND mid=?2 AND part='text'",
-                rusqlite::params![reference, note_mid],
-                |row| row.get::<_, i64>(0),
-            )
+    // The number the runner gives the note, as the session's compaction provider reads
+    // it: the record of shown numbers is written only by a request that asks the module.
+    let mut reader = binding.clone();
+    reader.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    reader.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let numbered = rig
+        .call(
+            &reader,
+            "session.entries",
+            json!({"select": {"by": "after"}, "detail": "full"}),
+        )
+        .await;
+    let tag = numbered["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|entry| entry["mid"] == note_mid.as_str())
+        .and_then(|entry| {
+            entry["parts"]
+                .as_array()?
+                .iter()
+                .find(|part| part["id"] == "text")?["tag"]
+                .as_u64()
         })
-        .unwrap() as u64;
+        .unwrap_or_else(|| panic!("the note was never numbered: {numbered}"));
     let shown = rig
         .captures()
         .into_iter()

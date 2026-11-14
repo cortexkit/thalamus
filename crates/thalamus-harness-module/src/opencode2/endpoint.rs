@@ -62,6 +62,9 @@ pub struct Endpoint {
     /// The run whose first model request each session last served, by session
     /// reference: a pending plan change is offered only on a run's first request.
     stepped: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// The sessions this module instance has answered a model request of, by session
+    /// reference. Never restored from the store: it says what this instance has seen.
+    answered: std::sync::Mutex<std::collections::HashSet<String>>,
     /// The run whose last allowed model step each session is in, by session reference:
     /// a tool call that step asks for is not run (runner contract `max_steps`).
     final_steps: std::sync::Mutex<std::collections::HashMap<String, String>>,
@@ -269,6 +272,7 @@ impl Endpoint {
             tools,
             token: secret(),
             stepped: Default::default(),
+            answered: Default::default(),
             final_steps: Default::default(),
             row_texts: Default::default(),
         })
@@ -668,16 +672,28 @@ impl Endpoint {
                 if step {
                     self.restore_request_guards(reference)?;
                 }
-                // A request that follows a tool result is never its run's first, whatever
-                // the module has seen of the run: the run's first request may have gone
-                // out without asking (`runner::step_asks`).
+                if step {
+                    self.answered
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(reference.to_owned());
+                }
+                // A request that follows a tool result is never its run's first, and
+                // neither is one whose run already holds a reply, whatever the module has
+                // seen of the run: the run's first request may have gone out without
+                // asking (`runner::step_asks`).
                 let first = !step || {
                     let unseen = runs_first_request(
                         &mut self.stepped.lock().unwrap_or_else(|p| p.into_inner()),
                         reference,
                         self.runner.active_run_id(reference),
                     );
-                    unseen && value["after_tool"] != true
+                    unseen
+                        && value["after_tool"] != true
+                        && !self
+                            .runner
+                            .run_has_a_reply(reference)
+                            .map_err(|_| "shim_unavailable")?
                 };
                 // The provider and model the request goes to, and the plan-note form that
                 // route carries (`runner::plan_notes`).
@@ -944,17 +960,18 @@ impl Endpoint {
                 // when that request has something to ask the module for
                 // (`runner::step_asks`). Read now, not kept with the call's record.
                 if path != TOOLS_CANCEL && answer.is_object() && answer["pending"] != true {
-                    // `fresh`: this module instance has answered no step of the session's
-                    // run (it started while the run was under way). The run's next request
-                    // is then the first it sees, where it sends the provider its Setup.
-                    let active = self.runner.active_run_id(reference);
-                    let stepped = self
-                        .stepped
+                    // `fresh`: this module instance has answered no model request of the
+                    // session yet (it started while the session's run was under way). The
+                    // next request is then the first it sees, where it sends the provider
+                    // its Setup and takes the request's size. A run whose requests so far
+                    // all went out without asking is not that: the instance knows the
+                    // session from the run before.
+                    let fresh = (!self
+                        .answered
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .get(reference)
-                        .cloned();
-                    let fresh = (active.is_none() || stepped != active).then_some("fresh");
+                        .contains(reference))
+                    .then_some("fresh");
                     if let Some(why) = fresh.or_else(|| self.runner.step_asks(reference)) {
                         answer["step_asks"] = json!(why);
                     }
@@ -1624,6 +1641,87 @@ mod tests {
         assert!(f
             .runner
             .session(&owner().session_ref().unwrap())
+            .unwrap()
+            .unwrap()
+            .change
+            .pending
+            .is_some());
+    }
+
+    /// A settled tool call's answer says `fresh` until this module instance has answered a
+    /// model request of the session, and never after: a later run whose requests go out
+    /// without asking is not new to the instance.
+    #[tokio::test]
+    async fn a_tool_answer_says_fresh_only_until_the_instance_answers_a_request() {
+        let f = request_fixture(json!({})).await;
+        let endpoint = endpoint_for(&f);
+        let call = |id: &str| {
+            json!({"session_id":f.host.only(), "request_id":uuid::Uuid::new_v4(),
+                "call_id":id, "call_key":format!("message/{id}"), "tool":"bash",
+                "args":{"command":"true"}})
+        };
+        let (status, answer) = endpoint
+            .exchange(endpoint.token(), TOOLS_EXECUTE, call("before"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["step_asks"], "fresh", "{answer}");
+        let first = step(&endpoint, &f).await;
+        assert!(first.get("refused").is_none(), "{first}");
+        let (status, answer) = endpoint
+            .exchange(endpoint.token(), TOOLS_EXECUTE, call("after"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert!(answer.get("step_asks").is_none(), "{answer}");
+        // The instance has answered a request of the session. Forgetting which run it
+        // answered last, as a new run does, doesn't make the session fresh again.
+        endpoint.stepped.lock().unwrap().clear();
+        let (status, answer) = endpoint
+            .exchange(endpoint.token(), TOOLS_EXECUTE, call("next-run"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert!(answer.get("step_asks").is_none(), "{answer}");
+    }
+
+    /// A run's first request can go out without asking, so the first request of a run
+    /// that the module answers may be a later one, and it need not follow a tool result:
+    /// here it carries a message that joined the run. A plan change that arrived during
+    /// the run is offered at the next run's first request, never at this one.
+    #[tokio::test]
+    async fn a_request_of_a_run_that_holds_a_reply_is_not_its_first() {
+        let f = request_fixture(json!({})).await;
+        let endpoint = endpoint_for(&f);
+        let reference = owner().session_ref().unwrap();
+        // The run's first request went out without asking; its reply is stored, and the
+        // turn goes on.
+        f.host.push(json!({"id": "m0900", "type": "assistant",
+            "time": {"created": 900, "completed": 900}, "finish": "tool-calls",
+            "content": [{"type": "text", "text": "a step"}]}));
+        f.observe(&reference).await;
+        assert!(f.runner.holds_message(&reference, "m0900").unwrap());
+        assert!(f.runner.active_run_id(&reference).is_some());
+        assert!(f.runner.run_has_a_reply(&reference).unwrap());
+        f.provider
+            .texts
+            .lock()
+            .unwrap()
+            .insert("prefrontal-core".into(), "Changed system".into());
+        f.call(
+            &owner(),
+            "session.refresh",
+            json!({"generation":1,"policy":"immediately",
+            "plan":crate::pi_head::open::tests::head_plan(false, false, false)}),
+        )
+        .await
+        .unwrap();
+        let answer = step(&endpoint, &f).await;
+        assert_ne!(
+            answer["install"], true,
+            "a pending change was offered in the middle of the run: {answer}"
+        );
+        assert_eq!(answer["system_text"], "Original system", "{answer}");
+        assert!(f
+            .runner
+            .session(&reference)
             .unwrap()
             .unwrap()
             .change

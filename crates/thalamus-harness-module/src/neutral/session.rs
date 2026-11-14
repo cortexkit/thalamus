@@ -1030,6 +1030,18 @@ impl Compaction {
             .map_err(|error| error.to_string())
     }
 
+    /// Every message and part `number` was ever given, oldest first
+    /// ([`super::store::CompactionStore::numbered_ever`]).
+    pub fn numbered_ever(
+        &self,
+        session_ref: &str,
+        number: u64,
+    ) -> Result<Vec<(String, String)>, String> {
+        self.store
+            .numbered_ever(session_ref, number)
+            .map_err(|error| error.to_string())
+    }
+
     /// When a request first numbered any part of message `mid`
     /// ([`super::store::CompactionStore::first_numbered_at`]).
     pub fn first_numbered_at(&self, session_ref: &str, mid: &str) -> Result<Option<u64>, String> {
