@@ -43,6 +43,8 @@ pub(crate) enum Differs {
     /// OpenCode sends the reasoning of a reply that failed as plain text, which the
     /// plugin then counts and the plan doesn't.
     NumbersDiffer,
+    /// The answer doesn't carry the plan the step built, item for item.
+    PlanNotAnswered,
 }
 
 impl Differs {
@@ -56,6 +58,7 @@ impl Differs {
             Differs::ThroughNotPlanned => "through_not_planned",
             Differs::TailEdited => "tail_edited",
             Differs::NumbersDiffer => "numbers_differ",
+            Differs::PlanNotAnswered => "plan_not_answered",
         }
     }
 }
@@ -129,11 +132,30 @@ pub(crate) fn tail<'a>(
     Ok(tail)
 }
 
+/// The last `count` items of the plan `surface` carries (`plan.items`), which holds
+/// `planned` items when it is the plan the step built.
+///
+/// The appended messages' items are taken from the answer, never from the plan the step
+/// built: by now the answer's plan has lost the rides of the session's turn notes
+/// (`Runner::answer_turn_notes`). The auth plugin places a turn note itself, and a ride
+/// left on a tool part would have the plugin append the note's text to that tool result
+/// as well, where it would stay in every later request.
+fn answered_tail(surface: &Value, planned: usize, count: usize) -> Result<Vec<Value>, Differs> {
+    let items = surface["plan"]["items"]
+        .as_array()
+        .filter(|items| items.len() == planned)
+        .ok_or(Differs::PlanNotAnswered)?;
+    Ok(items[planned - count..].to_vec())
+}
+
 /// Put the answer to the request's `held` member in `surface`. With `short` set, an
 /// answer that is the same also drops what the plugin holds: the system text, the tools
 /// and the plan.
 pub(crate) fn answer(held: &Value, surface: &mut Value, plan: Option<&HostPlan>, short: bool) {
-    match tail(held, surface, plan) {
+    let planned = plan.map_or(0, |plan| plan.items.len());
+    let items =
+        tail(held, surface, plan).and_then(|items| answered_tail(surface, planned, items.len()));
+    match items {
         Ok(items) => {
             surface["held"] = json!({"same": true, "tail": items});
             if short {
@@ -177,6 +199,13 @@ mod tests {
             "system_text": "text", "tools": [{"name": "board"}], "plan": {"items": []}})
     }
 
+    /// [`surface`] carrying `plan`, as a step's answer carries the plan it built.
+    fn answering(plan: &HostPlan) -> Value {
+        let mut surface = surface();
+        surface["plan"] = serde_json::to_value(plan).unwrap();
+        surface
+    }
+
     fn held() -> Value {
         json!({"generation": 4, "view": 7, "epoch": 3, "through": "msg_a", "next": 10,
             "tail": [{"mid": "msg_b", "tags": [6, 7]}, {"mid": "msg_c", "tags": [8, 9]}]})
@@ -196,7 +225,7 @@ mod tests {
     fn a_plugin_that_holds_the_request_is_answered_its_appended_items() {
         let plan = three();
         assert_eq!(tail(&held(), &surface(), Some(&plan)), Ok(&plan.items[1..]));
-        let mut shadowed = surface();
+        let mut shadowed = answering(&plan);
         answer(&held(), &mut shadowed, Some(&plan), false);
         assert_eq!(
             shadowed["held"],
@@ -206,7 +235,7 @@ mod tests {
             shadowed["system_text"].is_string() && shadowed["plan"].is_object(),
             "without short answers the answer carries everything as before"
         );
-        let mut short = surface();
+        let mut short = answering(&plan);
         answer(&held(), &mut short, Some(&plan), true);
         assert_eq!(short["held"], shadowed["held"]);
         for held_by_plugin in ["system_text", "tools", "plan"] {
@@ -224,6 +253,50 @@ mod tests {
             tail(&at_the_end, &surface(), Some(&plan)),
             Ok(&plan.items[3..])
         );
+    }
+
+    /// A turn note lands on a tool result as a ride, and the auth plugin places it. By
+    /// the time the request's `held` member is answered, the note's ride has been taken
+    /// out of the answer's plan, and the appended items must not bring it back: the
+    /// plugin appends every ride it is given to its tool result.
+    #[test]
+    fn a_turn_notes_ride_taken_out_of_the_answers_plan_is_not_among_the_appended_items() {
+        let mut plan = three();
+        let noted: PlanItem = serde_json::from_value(json!({"item": "entry", "ordinal": 3,
+            "mid": "msg_c", "parts": [
+                {"id": "0", "tag": 8, "prefix": true},
+                {"id": "1", "tag": 9, "prefix": true, "rides": [
+                    {"index": 0, "sender": "magic-context", "send_id": "note-1",
+                        "text_bytes": 11},
+                    {"index": 1, "sender": "prefrontal-core", "send_id": "send-1",
+                        "text_bytes": 19}]}]}))
+        .unwrap();
+        plan.items[2] = noted;
+        for short in [false, true] {
+            let mut answered = answering(&plan);
+            // What `Runner::answer_turn_notes` leaves of the part's rides.
+            let rides = answered["plan"]["items"][2]["parts"][1]["rides"]
+                .as_array_mut()
+                .unwrap();
+            assert_eq!(rides.remove(0)["send_id"], "note-1");
+            answer(&held(), &mut answered, Some(&plan), short);
+            assert_eq!(answered["held"]["same"], true, "{answered}");
+            let rides = &answered["held"]["tail"][1]["parts"][1]["rides"];
+            assert_eq!(
+                rides.as_array().map(Vec::len),
+                Some(1),
+                "short={short}: the appended items carry {rides}"
+            );
+            assert_eq!(rides[0]["send_id"], "send-1");
+        }
+        // An answer that doesn't carry the step's plan item for item is answered in full.
+        let mut other = surface();
+        answer(&held(), &mut other, Some(&plan), true);
+        assert_eq!(
+            other["held"],
+            json!({"same": false, "why": "plan_not_answered"})
+        );
+        assert!(other["plan"].is_object() && other["system_text"].is_string());
     }
 
     /// Anything the plugin's kept request wasn't rendered under is answered in full, and
