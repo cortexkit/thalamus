@@ -56,8 +56,9 @@ impl Notices {
         )
         .await
         .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
-        // Attach uses the source's original plan; refresh adds the notice sender
-        // before the first turn, just as a running head accepts a plan change.
+        // The session is adopted with the plan the Pi head attached under, which
+        // names no sender. A plan change before the first turn then names the notice
+        // sender, as it would reach a head that is already running.
         named["senders"] = json!([{"module": "aft", "idle_start": true}]);
         let refreshed = call_as(
             runner,
