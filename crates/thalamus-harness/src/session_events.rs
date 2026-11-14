@@ -279,10 +279,8 @@ token!(
     /// The scope's name within its owner, matching `^[A-Za-z0-9_.:-]{1,128}$`.
     ScopeRef,
     |v| {
-        (1..=SCOPE_REF_MAX_LEN).contains(&v.len())
-            && v
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+        let allowed = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-');
+        (1..=SCOPE_REF_MAX_LEN).contains(&v.len()) && v.bytes().all(allowed)
     },
     "scope ref must match ^[A-Za-z0-9_.:-]{1,128}$"
 );
@@ -292,10 +290,8 @@ token!(
     /// alphabet keeps prose (messages, paths, credentials) out of the field.
     Detail,
     |v| {
-        (1..=DETAIL_MAX_LEN).contains(&v.len())
-            && v
-                .bytes()
-                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
+        let allowed = |b: u8| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_');
+        (1..=DETAIL_MAX_LEN).contains(&v.len()) && v.bytes().all(allowed)
     },
     "detail must match ^[a-z0-9_]{1,64}$"
 );

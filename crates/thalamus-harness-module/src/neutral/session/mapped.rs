@@ -227,12 +227,15 @@ impl MappedWindows {
 
     /// Whether entries are kept and reused. Only tests that build requests afresh, to
     /// compare them with requests built from kept entries, turn it off.
+    #[cfg(not(test))]
     pub fn enabled(&self) -> bool {
-        #[cfg(test)]
-        if self.fresh.load(std::sync::atomic::Ordering::SeqCst) {
-            return false;
-        }
         true
+    }
+
+    /// [`Self::enabled`] in a test build, where [`Self::set_fresh`] can turn it off.
+    #[cfg(test)]
+    pub fn enabled(&self) -> bool {
+        !self.fresh.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     #[cfg(test)]

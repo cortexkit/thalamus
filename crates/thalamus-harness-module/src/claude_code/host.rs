@@ -1222,12 +1222,17 @@ impl ClaudeCodeHost {
         }
     }
 
+    /// Whether the host learns of model requests from its gateway.
+    #[cfg(not(all(test, feature = "test-support")))]
     fn observes_gateway(&self) -> bool {
-        #[cfg(all(test, feature = "test-support"))]
-        if self.direct_model_standin.load(Ordering::SeqCst) {
-            return false;
-        }
         true
+    }
+
+    /// [`Self::observes_gateway`] in a test build, where a fixture can send requests
+    /// straight to a model stand-in ([`Self::use_direct_model_standin`]).
+    #[cfg(all(test, feature = "test-support"))]
+    fn observes_gateway(&self) -> bool {
+        !self.direct_model_standin.load(Ordering::SeqCst)
     }
 
     /// The module's MCP server for the sessions' plan tools. No process starts before

@@ -460,12 +460,15 @@ impl Compaction {
     }
 
     /// Whether a step may take its plan from the one its estimate ran.
+    #[cfg(not(test))]
     fn reuses_plans(&self) -> bool {
-        #[cfg(test)]
-        if self.fresh.load(std::sync::atomic::Ordering::SeqCst) {
-            return false;
-        }
         true
+    }
+
+    /// [`Self::reuses_plans`] in a test build, where a test can turn it off.
+    #[cfg(test)]
+    fn reuses_plans(&self) -> bool {
+        !self.fresh.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn lock(&self, session_ref: &str) -> Arc<tokio::sync::Mutex<()>> {
