@@ -223,6 +223,83 @@ async fn a_call_an_undo_removed_is_unknown() {
     );
 }
 
+impl Seeded {
+    /// The seeded session's one run, as stored.
+    fn run(&self) -> RunRecord {
+        let runs = self
+            .f
+            .runner
+            .store
+            .read(&self.reference, |tx| tx.runs::<RunRecord>())
+            .unwrap();
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        runs.into_iter().next().unwrap()
+    }
+
+    /// Intake took in message `mid`, holding call `call`, for the seeded run.
+    fn took_in(&self, mid: &str, call: &str) {
+        let run = self.run().run_id;
+        let record = cortexkit_role_llm_runner::tool_calls::RunToolCall::new(
+            call,
+            "peer_send",
+            json!({}),
+            "succeeded",
+            2,
+        )
+        .with_position(0);
+        self.f
+            .runner
+            .store
+            .write(&self.reference, |tx| {
+                tx.upsert_call(&run, mid, &record).map(|_| ())
+            })
+            .unwrap();
+    }
+}
+
+/// A request that goes out without asking the module records no number, so nothing
+/// numbers the reply that held the call. The call is still known as removed: intake
+/// recorded it for its run, that run has ended, and its message is gone from the
+/// session's history. Without that, the number would resolve as if the call were still
+/// one of the session's.
+#[tokio::test]
+async fn a_call_an_undo_removed_is_unknown_when_no_request_numbered_its_reply() {
+    let s = seeded().await;
+    s.numbered(1_000, TAG, s.mid(), "text");
+    s.rendered(1_000, vec![TAG], TAG);
+    s.called("msg_undone/call_1", 1_500);
+    s.took_in("msg_undone", "call_1");
+    assert!(s.run().terminal(), "{:?}", s.run());
+    assert_eq!(
+        code(s.tag_read(&owner(), TAG, "msg_undone/call_1").await),
+        errors::UNKNOWN_CALL
+    );
+}
+
+/// While the call's run is under way no undo can have removed the call: a reply intake
+/// has seen but not stored yet (it is still being written) keeps its call, and the
+/// number its request showed resolves.
+#[tokio::test]
+async fn a_call_of_a_run_under_way_resolves_before_its_reply_is_stored() {
+    let s = seeded().await;
+    s.numbered(1_000, TAG, s.mid(), "text");
+    s.rendered(1_000, vec![TAG], TAG);
+    s.called("msg_writing/call_1", 1_500);
+    s.took_in("msg_writing", "call_1");
+    let mut run = s.run();
+    run.state = "active".into();
+    run.ended_at = None;
+    s.f.runner
+        .store
+        .write(&s.reference, |tx| tx.put_run(&run.run_id, &run))
+        .unwrap();
+    let answer = s
+        .tag_read(&owner(), TAG, "msg_writing/call_1")
+        .await
+        .unwrap();
+    assert_eq!(answer["entry"], s.person, "{answer}");
+}
+
 /// A message a call's request showed, then cut from later requests by a compaction view,
 /// still resolves for that call: numbers are kept through cuts. A call made after the
 /// cut, whose request didn't show the number, gets `unknown_tag` for it.

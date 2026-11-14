@@ -12,7 +12,9 @@
 //! session is busy for the whole step).
 //!
 //! A call an undo removed is no longer one of the session's own calls and is refused
-//! `unknown_call`; the runner keeps nothing of the messages an undo removed. A number
+//! `unknown_call`; the runner keeps nothing of the messages an undo removed. It is
+//! known as removed by what outlives the undo: the numbers a request recorded for the
+//! call's message, or, when no request recorded any, the call's ended run. A number
 //! the call's request didn't show, or one this runner never gave, is refused
 //! `unknown_tag`.
 use super::*;
@@ -132,8 +134,27 @@ impl Runner {
                 .store
                 .snapshot(&session_ref, |tx| tx.entry_ordinal(&session.lineage, mid))?)
         };
-        if call_numbered_at.is_some() && on_path(call_mid)?.is_none() {
-            return Err(unknown_call());
+        if on_path(call_mid)?.is_none() {
+            // A message off the history is either a reply still being written, which
+            // intake hasn't stored yet, or one an undo removed. A request that asked the
+            // module numbered the call's message, which proves it was stored. A request
+            // that went out without asking recorded no number, so the call's run decides:
+            // intake recorded the call for its run when it took the message in, a run
+            // ends only after its last reply is stored, and an undo can't land while a
+            // run is under way. A call of an ended run whose message is gone was removed.
+            let run_ended = || -> Result<bool, Refusal> {
+                Ok(self.store.snapshot(&session_ref, |tx| {
+                    let Some(run) = tx.run_of_call_message(call_mid)? else {
+                        return Ok(false);
+                    };
+                    Ok(tx
+                        .run_state::<RunRecord>(&run)?
+                        .is_some_and(|run| run.terminal()))
+                })?)
+            };
+            if call_numbered_at.is_some() || run_ended()? {
+                return Err(unknown_call());
+            }
         }
 
         // When the request that made the call was rendered: at or before the call's

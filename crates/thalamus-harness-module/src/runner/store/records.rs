@@ -700,6 +700,20 @@ impl Tx<'_> {
                 }),
         )
     }
+    /// The run whose calls include one made in message `mid`, as intake recorded it when
+    /// it took the message in ([`Tx::upsert_call`]), or `None` when intake recorded no
+    /// call of that message. A run's recorded calls outlive an undo that removes their
+    /// message, so this still answers for a message that is gone. The table has no index
+    /// by message, so the session's call rows are walked: for an occasional lookup only.
+    pub(crate) fn run_of_call_message(&self, mid: &str) -> rusqlite::Result<Option<String>> {
+        self.tx
+            .query_row(
+                "SELECT run_id FROM harness_runner_call WHERE session_ref=?1 AND native_mid=?2 LIMIT 1",
+                params![self.session_ref, mid],
+                |row| row.get(0),
+            )
+            .optional()
+    }
     pub(super) fn record_rows<T: DeserializeOwned>(
         &self,
         sql: &str,
