@@ -12432,6 +12432,199 @@ async fn real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request(
     rig.running.shutdown().await;
 }
 
+/// A turn note that lands on a tool result of a request the plugin joins from its last
+/// one is placed by the auth plugin only, as on a fully rendered request: its text is
+/// never also appended to the tool result. The same two turns run on a module that
+/// answers in full and on one that answers short, on a session that renders from a
+/// compaction plan (only such a session is answered short), with the stand-in auth
+/// plugin of [`real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request`]
+/// reporting from the start that the model takes notes. A template reminder is sent
+/// while the first turn's tool call is held, so it lands on that call's result, in the
+/// request that follows it. Every message the model received must be the same bytes on
+/// both, and on the second the request the note landed in must have gone out joined.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_turn_note_on_a_joined_request_is_not_appended_to_its_tool_result() {
+    let recording = crate::opencode2::retry_observation::start().await;
+    let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let template: cortexkit_role_llm_runner::delivery_order::Template =
+        serde_json::from_value(json!({"id": "note", "text": "NOTE {n}",
+            "slots": {"n": {"type": "integer", "min": 1, "max": 9}}}))
+        .unwrap();
+    let digest = cortexkit_role_llm_runner::delivery_order::template_digest(&template);
+    // What the stand-in model received, without each request's first system message (its
+    // text names the rig's own folders), and what each request's render reported about
+    // joining.
+    let mut received: Vec<Vec<Vec<String>>> = Vec::new();
+    let mut joined: Vec<Vec<Value>> = Vec::new();
+    for short in [false, true] {
+        let label = format!("real-opencode2-joined-turn-note-{short}");
+        let folder = crate::tests::scratch::scratch(&label);
+        std::fs::write(folder.join("supported.json"), r#"{"probe": true}"#).unwrap();
+        let hosts = crate::opencode2::Hosts {
+            plugins: vec![repo.join("tests/fixtures/turn-notes-auth-opencode2")],
+            env: std::collections::BTreeMap::from([(
+                "THALAMUS_TEST_TURN_NOTES".to_owned(),
+                folder.to_string_lossy().into_owned(),
+            )]),
+            ..Default::default()
+        };
+        let provider = Arc::new(super::test_providers::Mc::default());
+        let rig = Rig::start_answering(
+            &label,
+            Some(provider),
+            hosts,
+            false,
+            None,
+            Some((short, false)),
+        )
+        .await;
+        rig.provider.tool_replies.lock().unwrap().insert(
+            ("aft".into(), "bash".into()),
+            json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+        );
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+        // Its own session on each rig: the reports are kept by session id.
+        let binding = rig.binding(if short {
+            "ses_joinedturnnote02"
+        } else {
+            "ses_joinedturnnote01"
+        });
+        let reference = binding.session_ref().unwrap();
+        let mut managed = plan(&["aft", "prefrontal-core"]);
+        managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+        managed["senders"] = json!([{"module": "magic-context", "templates": [template.clone()]}]);
+        let mut mc = binding.clone();
+        mc.principal = Some(subc_protocol::Principal::Reserved {
+            module_id: "magic-context".into(),
+        });
+        let started = rig
+            .call(
+                &binding,
+                "session.send",
+                json!({"prompt": "TOOL_TURN with a turn note.", "send_id": "turn-1",
+                    "model": model(), "plan": managed}),
+            )
+            .await;
+        let run_id = started["run_id"].clone();
+        assert!(!run_id.is_null(), "{started}");
+        // The tool call is held, and the stand-in has reported that the model takes notes.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let calls = rig
+                .provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(module, body)| module == "aft" && body["name"] == "bash")
+                .count();
+            let supported = rig
+                .runner
+                .session(&reference)
+                .unwrap()
+                .and_then(|session| session.turn_notes.models.get("probe").copied());
+            if calls >= 1 && supported == Some(true) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the tool call never started, or the stand-in never reported: calls={calls} supported={supported:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let note = json!({"send_id": "note-1", "delivery": ["turn_system_cleared", "tool_result"],
+            "template": {"id": "note", "digest": digest, "slots": {"n": 1}}});
+        let accepted = rig.call(&mc, "session.send", note.clone()).await;
+        assert!(accepted.get("code").is_none(), "{accepted}");
+        gate.add_permits(1);
+        let status = settle(&rig.runner, &binding, &run_id, 120).await;
+        assert_eq!(status["state"], "completed", "{status}");
+        // A later turn sends the note's history again.
+        let later = rig
+            .turn(
+                &binding,
+                json!({"prompt": "A later question.", "send_id": "turn-2"}),
+            )
+            .await;
+        assert_eq!(later["state"], "completed", "{later}");
+        let receipt = rig.call(&mc, "session.send", note).await;
+        assert_eq!(receipt["delivered"]["as"], "step", "{receipt}");
+        let sends: Vec<super::SendRecord> =
+            rig.runner.store.read(&reference, |tx| tx.sends()).unwrap();
+        assert!(
+            sends
+                .iter()
+                .any(|send| send.send_id.ends_with("\"note-1\"]")
+                    && send.delivery == "turn_system_cleared"),
+            "the reminder did not go out as a turn note: {:?}",
+            sends
+                .iter()
+                .map(|send| (&send.send_id, &send.delivery))
+                .collect::<Vec<_>>()
+        );
+        let requests: Vec<Vec<String>> = rig
+            .captured_messages()
+            .into_iter()
+            .map(|messages| messages.into_iter().skip(1).collect())
+            .collect();
+        assert_eq!(
+            requests.len(),
+            3,
+            "a tool call, its answer, and the later turn: {requests:?}"
+        );
+        // From the request it landed in, the model receives the note once: as the system
+        // message the auth plugin placed, never inside the tool result.
+        for request in &requests[1..] {
+            let text = request.join("\n");
+            assert_eq!(text.matches("NOTE 1").count(), 1, "short={short}: {text}");
+            assert!(
+                text.contains("PROBE_TOOL") && !text.contains("PROBE_TOOL\\n\\nNOTE 1"),
+                "short={short}: the note is in its tool result: {text}"
+            );
+        }
+        // A render's report is sent after its request has gone out.
+        let native = native_of(&rig, &binding);
+        let reports = || -> Vec<Value> {
+            recording
+                .rows(&native)
+                .into_iter()
+                .filter(|row| row["kind"] == "step_report")
+                .map(|row| row["joined"].clone())
+                .collect()
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        while reports().len() < requests.len() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a render went unreported: {:?}",
+                reports()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        received.push(requests);
+        joined.push(reports());
+        rig.running.shutdown().await;
+    }
+    assert_eq!(
+        received[0], received[1],
+        "a request built from a short answer differs from the fully rendered one"
+    );
+    // Answered in full, the request the note landed in is compared with its join, which
+    // is the same bytes; answered short, it goes out joined.
+    assert!(
+        joined[0][1]["tail"].is_u64() && joined[0][1].get("differ").is_none(),
+        "the request the note landed in wasn't joined to the same bytes: {:?}",
+        joined[0]
+    );
+    assert_eq!(
+        joined[1][1]["short"], true,
+        "the request the note landed in didn't go out joined: {:?}",
+        joined[1]
+    );
+}
+
 /// A stand-in for an auth plugin that applies the session cache policy, written into the
 /// folder `THALAMUS_TEST_CACHE_POLICY` names and loaded into the shared server the way the
 /// real auth plugins are (`opencode2.hosts.plugins`). On each primary model request it
