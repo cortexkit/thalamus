@@ -9924,14 +9924,15 @@ static STEP_ANSWERS: std::sync::Mutex<Vec<std::collections::BTreeMap<String, Str
 
 /// The fields of every `step render` and `step joined` line the module logs, which carry
 /// what the plugin reported about each request's render, and of every `step exchange`
-/// line, which says how the module spent the exchange around its answer. Kept by
+/// line, which says how the module spent the exchange around its answer, and `step asked`
+/// lines, which say whether the request went out without asking the module. Kept by
 /// [`StepAnswers`] with the line's message under `message`.
 static STEP_RENDERS: std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>> =
     std::sync::Mutex::new(Vec::new());
 
-/// A tracing subscriber that keeps the fields of the module's `step answer` lines, which
-/// an OpenCode 2 head logs on whichever thread serves the plugin's step, in
-/// [`STEP_ANSWERS`], and drops every other event.
+/// A tracing subscriber that keeps the module's `step answer` fields in [`STEP_ANSWERS`]
+/// and its render, asking and exchange reports in [`STEP_RENDERS`], whichever thread
+/// serves the plugin's step. Other events are dropped.
 struct StepAnswers;
 
 impl tracing::Subscriber for StepAnswers {
@@ -9958,9 +9959,10 @@ impl tracing::Subscriber for StepAnswers {
         event.record(&mut fields);
         match fields.0.get("message").map(String::as_str) {
             Some("step answer") => STEP_ANSWERS.lock().unwrap().push(fields.0),
-            Some("step render" | "step render parts" | "step joined" | "step exchange") => {
-                STEP_RENDERS.lock().unwrap().push(fields.0)
-            }
+            Some(
+                "step render" | "step render parts" | "step joined" | "step exchange"
+                | "step asked",
+            ) => STEP_RENDERS.lock().unwrap().push(fields.0),
             _ => {}
         }
     }
@@ -10160,6 +10162,255 @@ async fn opencode2_step_compaction_cost_by_window_size() {
             })
             .count();
         eprintln!("{label} requests that went out joined from a short answer: {short}");
+    }
+    rig.running.shutdown().await;
+}
+
+/// The plugin's hook time for requests that ask the module and requests after a tool
+/// result that go out unasked, with short answers and unasked steps enabled. Three heads
+/// hold the same 1,400-message history (about 3 KB per message) under the same compaction
+/// provider as [`opencode2_step_compaction_cost_by_window_size`], keeping the newest 100,
+/// 500 or 1,000 messages on [`wide_model`]. Each turn prompts, calls `bash` once, receives
+/// its result and replies; a new view cuts back to the window every `COST_EVERY` measured
+/// turns. After 3 warm-up tool turns, `THALAMUS_COST_TURNS` (100 by default) are measured
+/// per size; `THALAMUS_COST_WINDOWS` (comma-separated) selects sizes. Prints request counts
+/// and median/p95/p99 hook and module-wait times, plus unasked render-part sums.
+/// Run alone in release mode: it owns the process's tracing subscriber. With OpenCode
+/// 2.2.3 in `THALAMUS_OPENCODE2_BIN` and the release holder in `THALAMUS_TEST_HOLDER_IMAGE`:
+/// `THALAMUS_COST_TURNS=60 cargo test --locked --release -p thalamus-harness-module
+/// --features test-support --lib -- --ignored --exact
+/// runner::tests_opencode2_real::opencode2_unasked_step_cost_by_window_size --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measurement: OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN, release mode, --nocapture"]
+async fn opencode2_unasked_step_cost_by_window_size() {
+    const SIZE: usize = 1_400;
+    const WARM_UP: usize = 3;
+    tracing::subscriber::set_global_default(StepAnswers)
+        .expect("another tracing subscriber is installed: run this measurement alone");
+    let turns: usize = std::env::var("THALAMUS_COST_TURNS")
+        .ok()
+        .and_then(|turns| turns.parse().ok())
+        .unwrap_or(100);
+    assert!(turns > 0, "the measurement needs at least one turn");
+    let windows: Vec<usize> = std::env::var("THALAMUS_COST_WINDOWS")
+        .map(|sizes| {
+            sizes
+                .split(',')
+                .map(|size| size.trim().parse().unwrap())
+                .collect()
+        })
+        .unwrap_or_else(|_| vec![100, 500, 1_000]);
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_unasked("opencode2-unasked-step-cost", Some(mc.clone())).await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "UNASKED_COST_TOOL_RESULT"}]}),
+    );
+    let (mut prompt, mut reply) = cost_shapes(&rig).await;
+    let prose: String = (0..3_000)
+        .map(|n| ["alpha ", "beta ", "gamma ", "delta "][n % 4])
+        .collect::<String>()[..3_000]
+        .to_owned();
+    lengthen_texts(&mut prompt, &format!(" {prose}"));
+    lengthen_texts(&mut reply, &format!(" {prose}"));
+    let id = |window: usize| format!("ses_uncostwin{window:04}");
+    for window in &windows {
+        seed_cost_history(&rig, &id(*window), &prompt, &reply, SIZE);
+    }
+    let mut rig = rig;
+    rig.restart().await;
+    super::test_providers::attach_to_runner(&rig.runner, &rig.store, &mc);
+    let percentiles = |values: &[u64]| {
+        if values.is_empty() {
+            return "n/a/n/a/n/a".to_owned();
+        }
+        let (median, p95) = median_p95(values);
+        let mut sorted = values.to_vec();
+        sorted.sort_unstable();
+        let p99 = sorted[((sorted.len() as f64 - 1.0) * 0.99).round() as usize];
+        format!("{median}/{p95}/{p99}")
+    };
+    eprintln!(
+        "opencode2 unasked cost: window kind requests hook_ms(median/p95/p99) module_wait_ms(median/p95/p99) unasked_parts_us(median/p95/p99)"
+    );
+    for window in windows {
+        // CostHead's usual plan has no bash tool. Adopt the same compaction provider
+        // with aft in this head's plan so every measured turn can make its tool call.
+        let binding = rig.binding(&id(window));
+        let mut managed = plan(&["aft", "prefrontal-core"]);
+        managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+        let started = rig
+            .call(
+                &binding,
+                "harness.host_start",
+                json!({"send_id": "start", "plan": managed, "model": wide_model()}),
+            )
+            .await;
+        assert_eq!(started["started"], true, "{started}");
+        rig.call(
+            &binding,
+            "session.adopt",
+            json!({"send_id": "adopt", "plan": managed}),
+        )
+        .await;
+        let mut provider = binding.clone();
+        provider.role_versions = Some(std::collections::BTreeMap::from([(
+            "compaction-runner".to_owned(),
+            "v1".to_owned(),
+        )]));
+        provider.principal = Some(subc_protocol::Principal::Reserved {
+            module_id: "magic-context".into(),
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(900);
+        loop {
+            let read = rig
+                .call(
+                    &binding,
+                    "session.read",
+                    json!({"from_ordinal": SIZE, "limit": 1}),
+                )
+                .await;
+            if read["messages"][0]["ordinal"] == json!(SIZE) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "history not taken in: {read}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        let mut head = CostHead {
+            binding,
+            provider,
+            total: SIZE,
+            version: 0,
+            turns: 0,
+        };
+        let native = native_of(&rig, &head.binding);
+        head.hand_over_keeping(&rig, window).await;
+        let mut measured: [Vec<(u64, u64, u64)>; 2] = Default::default();
+        let mut post_tool_unasked = 0;
+        for n in 0..WARM_UP + turns {
+            if n > WARM_UP && (n - WARM_UP).is_multiple_of(COST_EVERY) {
+                head.hand_over_keeping(&rig, window).await;
+            }
+            STEP_RENDERS.lock().unwrap().clear();
+            // EACH_TOOL makes the stand-in call once in every turn; TOOL_TURN alone
+            // would stop calling after the history contains its first tool result.
+            let status = rig
+                .turn_within(
+                    &head.binding,
+                    json!({"prompt": format!("TOOL_TURN EACH_TOOL unasked cost {n}"), "send_id": format!("uc{n}")}),
+                    if n == 0 { 900 } else { 120 },
+                )
+                .await;
+            assert_eq!(status["state"], "completed", "{status}");
+            // Reports are asynchronous. Drain both complete reports before starting
+            // another turn, so warm-up or late reports cannot enter another sample.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                let reported = STEP_RENDERS
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|line| {
+                        line["message"] == "step asked"
+                            && line["session"].trim_matches('"') == native
+                    })
+                    .count();
+                if reported == 2 {
+                    break;
+                }
+                assert!(
+                    reported < 2 && tokio::time::Instant::now() < deadline,
+                    "window={window} turn={n}: expected two reports, got {reported}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let lines = std::mem::take(&mut *STEP_RENDERS.lock().unwrap());
+            let rows = |message: &str| {
+                lines
+                    .iter()
+                    .filter(|line| {
+                        line["message"] == message && line["session"].trim_matches('"') == native
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let renders = rows("step render");
+            let parts = rows("step render parts");
+            let asked = rows("step asked");
+            assert_eq!(renders.len(), 2, "{lines:?}");
+            assert_eq!(parts.len(), 2, "{lines:?}");
+            assert_eq!(asked.len(), 2, "{lines:?}");
+            let read = rig
+                .call(
+                    &head.binding,
+                    "session.read",
+                    json!({"from_ordinal": head.total, "limit": 100}),
+                )
+                .await;
+            // Tool turns store more than a prompt/reply pair; use their actual newest
+            // ordinal so the next view still keeps exactly the requested window.
+            head.total = read["messages"].as_array().unwrap().last().unwrap()["ordinal"]
+                .as_u64()
+                .unwrap() as usize;
+            if n < WARM_UP {
+                continue;
+            }
+            for i in 0..2 {
+                let unasked = asked[i].get("unasked").map(String::as_str) == Some("true");
+                assert!(
+                    !unasked || i == 1,
+                    "a run's first request must ask: {asked:?}"
+                );
+                if i == 1 {
+                    post_tool_unasked += usize::from(unasked);
+                    if !unasked {
+                        eprintln!(
+                            "opencode2 unasked fallback: window={window} turn={} must={} asked={:?}",
+                            n - WARM_UP, asked[i]["must"], asked[i]
+                        );
+                    }
+                }
+                // elapsed_ms is the finest whole-hook figure the plugin reports;
+                // wait_ms includes the module wait (left at zero on the unasked path).
+                // The phase sum is NOT a finer whole-hook clock: it omits preparation.
+                // Exclude nested holder timings and joined_us (done after hook return).
+                let parts_us = parts[i]
+                    .iter()
+                    .filter(|(key, _)| {
+                        key.ends_with("_us") && !key.starts_with("holder_") && *key != "joined_us"
+                    })
+                    .filter_map(|(_, value)| value.parse::<u64>().ok())
+                    .sum();
+                measured[usize::from(unasked)].push((
+                    renders[i]["elapsed_ms"].parse().unwrap(),
+                    renders[i]["wait_ms"].parse().unwrap(),
+                    parts_us,
+                ));
+            }
+        }
+        for (kind, samples) in ["ASKED", "UNASKED"].into_iter().zip(&measured) {
+            let hook: Vec<_> = samples.iter().map(|sample| sample.0).collect();
+            let wait: Vec<_> = samples.iter().map(|sample| sample.1).collect();
+            let parts: Vec<_> = samples.iter().map(|sample| sample.2).collect();
+            eprintln!(
+                "opencode2 unasked cost: {window} {kind} {} {} {} {}",
+                samples.len(),
+                percentiles(&hook),
+                percentiles(&wait),
+                if kind == "UNASKED" {
+                    percentiles(&parts)
+                } else {
+                    "-".into()
+                }
+            );
+        }
+        eprintln!("opencode2 unasked coverage: window={window} post_tool_unasked={post_tool_unasked}/{turns}");
+        assert!(
+            post_tool_unasked * 10 >= turns * 9,
+            "window={window}: only {post_tool_unasked}/{turns} post-tool requests went unasked; see fallback must= reasons"
+        );
     }
     rig.running.shutdown().await;
 }

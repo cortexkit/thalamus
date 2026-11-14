@@ -762,6 +762,9 @@ LOCAL_BENCHMARKS = {
     # with OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN (with its requests to the server per
     # turn), and a Pi head through Pi's step route. Release mode, --nocapture, run alone.
     "thalamus-harness-module runner::tests_opencode2_real::opencode2_step_compaction_cost_by_window_size",
+    # The plugin's whole hook and module wait for asked and unasked tool-result requests,
+    # with the same history/windows, short answers and unasked steps on. Release, alone.
+    "thalamus-harness-module runner::tests_opencode2_real::opencode2_unasked_step_cost_by_window_size",
     "thalamus-harness-module pi_head::open::tests::pi_step_compaction_cost_by_window_size",
     # How much memory a kept OpenCode 2 transcript takes per byte of its JSON, and against
     # the estimate its budget counts, read from the process's resident memory on Linux.
