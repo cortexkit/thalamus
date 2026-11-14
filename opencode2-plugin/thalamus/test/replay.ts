@@ -7,6 +7,8 @@ import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import type { HostContext, RequestMessage, SessionContext } from "../host.ts";
 import { rememberHostMedia, resetHostMediaForTests } from "../host-media.ts";
+import { createAsks } from "../asks.ts";
+import type { Asks } from "../asks.ts";
 import { requestText } from "../record.ts";
 import type { StepRecord } from "../record.ts";
 import type { ModuleCall } from "../wire.ts";
@@ -14,8 +16,9 @@ import { fake } from "./fakes.ts";
 
 // The hook under replay: what `createThalamus` returns, as far as a replay uses it.
 export type Rendering = { context(ctx: HostContext, event: SessionContext): Promise<unknown> };
-// Builds the hook for one session's replay around the stand-in module's `call`.
-export type Make = (call: ModuleCall) => Rendering;
+// Builds the hook for one session's replay around the stand-in module's `call`. `asks` is
+// the replay's own record of what the module said must ask, for a hook that takes one.
+export type Make = (call: ModuleCall, asks: Asks) => Rendering;
 
 // One recorded session: its records in the order they were rendered.
 export type RecordedSession = { name: string; records: StepRecord[] };
@@ -68,8 +71,9 @@ export type Replayed = {
   // What the hook reported about each request it rendered (`StepRenderedBody`), in order.
   reports: Record<string, unknown>[];
   // For each record, in order: how often its render read the session's rows from the
-  // host, and whether the stand-in module answered it short.
-  renders: { host_reads: number; short: boolean }[];
+  // host, whether the stand-in module answered it short, how often it called the module
+  // before it returned (by route), and how long the hook held the request.
+  renders: { host_reads: number; short: boolean; calls: Record<string, number>; hook_ms: number }[];
 };
 
 // How the stand-in module answers a request that says what its plugin holds (`held`):
@@ -102,6 +106,24 @@ function heldAnswer(held: Record<string, unknown>, surface: Record<string, any>)
   return { same: true as const, tail };
 }
 
+// Whether the module, answering the tool call that record `next`'s request follows, would
+// have said that request must ask (the module's `runner::step_asks`, written again here
+// for the stand-in): its answer differs from the last one in something a request that
+// does not ask would use again, or it delivers something only an answer carries (a plan
+// change, a message riding a tool result, an edit or a drop among the new messages).
+// `before` is the record before it, whose plan the new messages are appended to.
+function moduleSaysAsk(asked: Record<string, any> | undefined, before: Record<string, any>, next: Record<string, any>) {
+  if (asked === undefined || next.fork || before.fork || next.install === true || next.plan === undefined || before.plan === undefined) return true;
+  const facts = (surface: Record<string, any>) => JSON.stringify([surface.generation, surface.view_version, surface.render_epoch,
+    surface.ride_plan, surface.limits, surface.turn_notes, surface.plan_notes, surface.cache, surface.store_epoch]);
+  if (facts(asked) !== facts(next)) return true;
+  const had: any[] = before.plan.items;
+  const has: any[] = next.plan.items;
+  if (has.length < had.length || had.some((item, index) => item.mid !== has[index].mid || item.item !== has[index].item)) return true;
+  return has.slice(had.length).some((item) => item.item !== "entry" || item.mid in (next.plan.drop ?? {})
+    || item.parts.some((part: any) => (part.replace ?? []).length > 0 || (part.rides ?? []).length > 0));
+}
+
 // A stand-in for OpenCode's `Media.Asset`. An image below a compaction marker is rebuilt
 // as an instance of OpenCode's own class, which the plugin learns from a request that
 // carries one (host-media.ts). A record holds requests as JSON, where an asset is its
@@ -122,14 +144,29 @@ class RecordedMessage {
 // recorded request. The stand-in module answers a step with the record's own answer and
 // the host answers the record's own rows, so a render that asks for neither still gets
 // the same request to work on.
-export async function replay(session: RecordedSession, make: Make, short: ShortAnswers = "off"): Promise<Replayed> {
+// With `unasked`, the stand-in module also tells the hook to act on what it works out
+// (`asks.act`): a request that follows a tool result and has nothing to ask for goes out
+// without a call to the module. Before each record, the replay says what the module's
+// answer to the tool call would have said (`moduleSaysAsk`).
+export async function replay(session: RecordedSession, make: Make, short: ShortAnswers = "off", unasked = false): Promise<Replayed> {
   let current: StepRecord | undefined;
   const found: Replayed = { same: 0, different: [], calls: {}, host_reads: 0, reports: [], renders: [] };
+  // While a render runs: its own tally. A report sent after the hook returned counts for
+  // the replay, never for the render.
+  let rendering: Replayed["renders"][number] | undefined;
+  let lastAsked: Record<string, any> | undefined;
   const call = fake<ModuleCall>(async (path: string, body: Record<string, unknown>) => {
     found.calls[path] = (found.calls[path] ?? 0) + 1;
+    if (rendering) rendering.calls[path] = (rendering.calls[path] ?? 0) + 1;
     if (path === "/oc2/step/rendered") found.reports.push(body);
     if (path === "/oc2/surface") {
-      const surface = current!.surface as Record<string, any>;
+      const recorded = current!.surface as Record<string, any>;
+      lastAsked = recorded;
+      // Every request of a run with a step or output limit asks; the room is never the
+      // reason here.
+      const surface = unasked && !recorded.fork
+        ? { ...recorded, asks: { act: true, every_step: recorded.limits != null, room_bytes: Number.MAX_SAFE_INTEGER } }
+        : recorded;
       if (short === "off" || body.step !== true || body.held == null || surface.fork) return surface;
       const held = heldAnswer(body.held as Record<string, unknown>, surface);
       if (!held.same || short === "beside") return { ...surface, held };
@@ -151,19 +188,37 @@ export async function replay(session: RecordedSession, make: Make, short: ShortA
   });
   resetHostMediaForTests();
   rememberHostMedia([fake<RequestMessage>(new RecordedMessage())]);
-  const hook = make(call);
+  const asks = createAsks();
+  const hook = make(call, asks);
+  let before: StepRecord | undefined;
   for (const record of session.records) {
+    if (unasked && before !== undefined
+      && moduleSaysAsk(lastAsked, before.surface as Record<string, any>, record.surface as Record<string, any>)) {
+      asks.toolSettled(record.session, "replay");
+    }
     current = record;
-    found.renders.push({ host_reads: 0, short: false });
+    before = record;
+    const render: Replayed["renders"][number] = { host_reads: 0, short: false, calls: {}, hook_ms: 0 };
+    found.renders.push(render);
     const event = fake<SessionContext>({ sessionID: record.session, ...JSON.parse(record.input) });
+    rendering = render;
+    const began = performance.now();
     try {
       await hook.context(ctx, event);
     } catch (error) {
+      rendering = undefined;
       found.different.push({ n: record.n, why: `the render threw ${(error as { code?: string })?.code ?? String(error)}` });
       continue;
     }
-    // The hook sends its report after it has returned.
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    render.hook_ms = performance.now() - began;
+    rendering = undefined;
+    // The hook sends its report after it has returned, and after comparing the request
+    // with a joined one when it does that. The next render starts once the report is
+    // sent, so each render's tally holds its own calls only.
+    const reports = found.reports.length;
+    for (let turn = 0; turn < 200 && found.reports.length === reports; turn++) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
     const rendered = requestText(event);
     if (rendered === record.output) found.same += 1;
     else found.different.push({ n: record.n, why: firstDifference(record.output, rendered) });

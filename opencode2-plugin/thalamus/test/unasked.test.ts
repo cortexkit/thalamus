@@ -1,0 +1,68 @@
+// The guards on a model request that has nothing to ask the module for.
+//
+// Most model requests only append to the one before: the plugin holds that request and
+// joins the new messages to it. With the module's leave (`asks.act`), such a request goes
+// out without a call to the module. These tests replay every recorded request that way
+// and hold each one that went out unasked to three things:
+//
+// - it is the recorded request, byte for byte;
+// - while the hook held it, the plugin called nobody: not the module, and not OpenCode
+//   for the session's rows;
+// - the hook returned inside the time budget.
+//
+// The records are the same-bytes test's (`step-records/`, and a folder of live sessions'
+// records named by `THALAMUS_STEP_RECORDS`). The replay stands in for the module: it
+// says before each request what the module's answer to the tool call would have said
+// (`replay.ts`, `moduleSaysAsk`).
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import { createThalamus } from "../index.ts";
+import { recordedSessions, replay } from "./replay.ts";
+import type { Make } from "./replay.ts";
+
+const committed = join(import.meta.dirname, "step-records");
+const local = process.env.THALAMUS_STEP_RECORDS;
+const hook: Make = (call, asks) => createThalamus({ call, asks });
+
+// The most the hook may hold a request that has nothing to ask for, at the 99th
+// percentile, in milliseconds.
+const BUDGET_MS = 10;
+
+for (const [where, dir] of [["committed", committed], ["local", local]] as const) {
+  if (dir === undefined || !existsSync(dir)) continue;
+  const sessions = recordedSessions(dir);
+  test(`${where} step records: a request with nothing to ask for is the recorded request, calls nobody and returns inside ${BUDGET_MS} ms`, async () => {
+    let same = 0;
+    let unasked = 0;
+    const different: string[] = [];
+    const called: string[] = [];
+    const held: number[] = [];
+    for (const session of sessions) {
+      const found = await replay(session, hook, "on", true);
+      same += found.same;
+      for (const { n, why } of found.different) different.push(`${session.name} #${n}: ${why}`);
+      // The hook says in its report which requests it sent without asking, so a request
+      // that calls the module after deciding not to ask is still held to calling nobody.
+      assert.equal(found.reports.length, found.renders.length, `${session.name}: a report for each request`);
+      found.renders.forEach((render, index) => {
+        const asked = found.reports[index].asked as { unasked_at_ms?: number } | undefined;
+        if (typeof asked?.unasked_at_ms !== "number") return;
+        unasked += 1;
+        held.push(render.hook_ms);
+        const routes = Object.entries(render.calls).map(([route, count]) => `${route} x${count}`);
+        if (render.host_reads > 0) routes.push(`the session's rows x${render.host_reads}`);
+        if (routes.length) called.push(`${session.name} request ${index + 1}: ${routes.join(", ")}`);
+      });
+    }
+    assert.deepEqual(different.slice(0, 5), [], `${different.length} of ${same + different.length} recorded requests differ`);
+    assert.deepEqual(called.slice(0, 5), [], `${called.length} of ${unasked} unasked requests called someone while the hook held them`);
+    assert.ok(unasked > 0, "no request went out without asking");
+    held.sort((a, b) => a - b);
+    const at = (share: number) => held[Math.min(held.length - 1, Math.floor(held.length * share))];
+    const line = `${unasked} of ${same} requests went out without asking; hook time median ${at(0.5).toFixed(2)} ms, p99 ${at(0.99).toFixed(2)} ms, longest ${held.at(-1)!.toFixed(2)} ms`;
+    assert.ok(at(0.99) <= BUDGET_MS, line);
+    console.log(`${where}, unasked: ${line}`);
+  });
+}

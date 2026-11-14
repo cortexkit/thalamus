@@ -29,6 +29,7 @@ import { branchMessages, differingParts, FORK_BASE_UNAVAILABLE, rebuildFromMarke
 import { rememberHostMedia } from "./host-media.ts";
 import { createRecorder, requestText } from "./record.ts";
 import { createAsks, factsOf, followsToolResult } from "./asks.ts";
+import type { Asks } from "./asks.ts";
 import { createStitcher } from "./stitch.ts";
 import type { Appended, Held, Prepared, RenderedUnder } from "./stitch.ts";
 import type { Gathered, Recorder } from "./record.ts";
@@ -563,6 +564,10 @@ export type ThalamusOptions = {
   now?: () => number;
   // Writes step records while its switch file says so (record.ts); none records nothing.
   recorder?: Recorder;
+  // What the module said about which requests must ask it (asks.ts). The plugin makes
+  // its own; a replay passes one in, to say what a settled tool call's answer said
+  // without running the tool.
+  asks?: Asks;
 };
 
 // A registration OpenCode answers for a tool transform, which removes it.
@@ -576,6 +581,7 @@ export function createThalamus({
   onError = (error) => process.stderr.write(`thalamus: ${(error as Error | undefined)?.message ?? error}\n`),
   now = Date.now,
   recorder,
+  asks = createAsks(),
 }: ThalamusOptions) {
   // Each tool's definition as the server offers it, so a changed one is registered
   // again. OpenCode keeps one definition per name for the whole server. A definition is
@@ -587,8 +593,6 @@ export function createThalamus({
   // whichever session registered that name last; the call's own session's definition is
   // read from here instead, so another session's plan never changes how long it waits.
   const allowed = new Map<string, Map<string, PlanTool>>();
-  // Per session, what the module said about which requests must ask it (asks.ts).
-  const asks = createAsks();
   // Per session, what the module's answer to the last request that asked said about the
   // run: a request that goes out without asking uses them again, since they change only
   // where a request asks. Only these members are kept, never the answer's system text,

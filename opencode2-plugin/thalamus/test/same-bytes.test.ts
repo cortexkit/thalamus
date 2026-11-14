@@ -21,7 +21,7 @@ const committed = join(import.meta.dirname, "step-records");
 const local = process.env.THALAMUS_STEP_RECORDS;
 
 // Today's render: a hook with no state of its own beyond what every render keeps.
-const fullRender: Make = (call) => createThalamus({ call });
+const fullRender: Make = (call, asks) => createThalamus({ call, asks });
 
 for (const [where, dir] of [["committed", committed], ["local", local]] as const) {
   if (dir === undefined || !existsSync(dir)) continue;
