@@ -13,8 +13,10 @@ fi
 sha="$1"
 shards="${2-3}"
 # KIT_SHORT_ANSWERS, when set, runs every case on a module that answers model requests
-# short (`opencode2.short_answers`); the pass line then says so.
-short_answers="${KIT_SHORT_ANSWERS:+ KIT_SHORT_ANSWERS=1}"
+# short (`opencode2.short_answers`); the pass line then says so. KIT_UNASKED_STEPS, when
+# set, also lets a request with nothing to ask the module for go out without asking
+# (`opencode2.unasked_steps`, which needs short answers and turns them on here).
+short_answers="${KIT_SHORT_ANSWERS:+ KIT_SHORT_ANSWERS=1}${KIT_UNASKED_STEPS:+ KIT_UNASKED_STEPS=1}"
 shard_root="${KIT_SHARD_ROOT:-$HOME/Work/Projects/CortexKit-scratch}"
 subconscious="${KIT_SUBCONSCIOUS_CHECKOUT:-$HOME/Work/Projects/CortexKit/subconscious}"
 here="$(cd "$(dirname "$0")" && pwd -P)"
@@ -108,4 +110,6 @@ for ((index=1; index<=shards; index++)); do
     printf '%s\n' "$status" >"$logs/shard-$index.exit"
 done
 python3 "$helper" summarize "$logs" "$sha" "$logs/known-adapter-gaps.txt"
-printf 'KIT_SHARDS_OK %s%s\n' "$sha" "${KIT_SHORT_ANSWERS:+ short_answers=on}"
+answers="${KIT_SHORT_ANSWERS:+ short_answers=on}"
+if [[ -n ${KIT_UNASKED_STEPS:-} ]]; then answers=" short_answers=on unasked_steps=on"; fi
+printf 'KIT_SHARDS_OK %s%s\n' "$sha" "$answers"

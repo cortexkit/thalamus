@@ -747,7 +747,14 @@ impl Subject {
         // the request from that kept request plus the new messages. Only a session that
         // renders from a compaction plan is answered that way, so the opt-in changes the
         // cases whose plan names a compaction provider and no others.
-        if std::env::var_os("KIT_SHORT_ANSWERS").is_some() {
+        // `KIT_UNASKED_STEPS` also turns on `opencode2.unasked_steps`: a model request
+        // that follows a tool result then goes out without asking the module, when the
+        // module said nothing waits for it. It builds on short answers, so both go on.
+        let unasked = std::env::var_os("KIT_UNASKED_STEPS").is_some();
+        if unasked {
+            opencode2["unasked_steps"] = json!(true);
+        }
+        if unasked || std::env::var_os("KIT_SHORT_ANSWERS").is_some() {
             opencode2["short_answers"] = json!(true);
         }
         // A run opted into the cleared-ride cases loads the cleared-note auth stand-in

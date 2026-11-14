@@ -189,6 +189,8 @@ Set `KIT_SHORT_ANSWERS=1` to run every case with the module's `opencode2.short_a
 switch on; the pass line then ends `short_answers=on`. The switch changes only sessions
 that render from a compaction plan, so it changes the cases whose plan names a compaction
 provider; the real OpenCode 2 tests (`THALAMUS_SHORT_ANSWERS=1`) cover it more widely.
+Set `KIT_UNASKED_STEPS=1` to run them with `opencode2.unasked_steps` on as well (it turns
+short answers on too); the pass line then ends `short_answers=on unasked_steps=on`.
 
 From the Thalamus checkout, on a 16-vCPU Linux job with network access:
 
