@@ -76,8 +76,10 @@ export type Replayed = {
   reports: Record<string, unknown>[];
   // For each record, in order: how often its render read the session's rows from the
   // host, whether the stand-in module answered it short, how often it called the module
-  // before it returned (by route), and how long the hook held the request.
-  renders: { host_reads: number; short: boolean; calls: Record<string, number>; hook_ms: number }[];
+  // before it returned (by route), how long the hook held the request, and how many
+  // messages the request left the hook with. (Past a compaction marker OpenCode hands
+  // over only the messages after it, and the request still carries the kept ones.)
+  renders: { host_reads: number; short: boolean; calls: Record<string, number>; hook_ms: number; messages: number }[];
 };
 
 // How the stand-in module answers a request that says what its plugin holds (`held`):
@@ -224,7 +226,7 @@ export async function replay(session: RecordedSession, make: Make, short: ShortA
     }
     current = record;
     before = record;
-    const render: Replayed["renders"][number] = { host_reads: 0, short: false, calls: {}, hook_ms: 0 };
+    const render: Replayed["renders"][number] = { host_reads: 0, short: false, calls: {}, hook_ms: 0, messages: 0 };
     found.renders.push(render);
     const event = fake<SessionContext>({ sessionID: record.session, ...JSON.parse(record.input) });
     rendering = render;
@@ -238,6 +240,7 @@ export async function replay(session: RecordedSession, make: Make, short: ShortA
     }
     render.hook_ms = performance.now() - began;
     rendering = undefined;
+    render.messages = Array.isArray(event.messages) ? event.messages.length : 0;
     // The hook sends its report after it has returned, and after comparing the request
     // with a joined one when it does that. The next render starts once the report is
     // sent, so each render's tally holds its own calls only.

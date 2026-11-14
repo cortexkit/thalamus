@@ -380,6 +380,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_turn_note_on_a_joined_request_is_not_appended_to_its_tool_result",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_request_after_a_tool_result_goes_out_without_asking",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_send_rides_the_result_of_a_request_that_goes_out_without_asking",
+    # The same server: a head of a thousand short messages under a view takes two tool
+    # turns. Its recorded requests are the long session the plugin's tests replay.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_thousand_message_head_takes_tool_turns",
     # The same server: a compaction provider's read of entries before its view's window
     # (the message its cut names, a page from that message on, other named messages, or
     # the numbers the runner showed the model for parts of those messages) is answered

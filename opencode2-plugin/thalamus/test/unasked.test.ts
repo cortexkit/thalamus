@@ -40,6 +40,11 @@ for (const [where, dir] of [["committed", committed], ["local", local]] as const
     const different: string[] = [];
     const called: string[] = [];
     const held: number[] = [];
+    // The largest request that went out unasked, in messages, and the hook's time for
+    // the largest ones: the budget is for a long session, not only for the short ones.
+    let largest = 0;
+    const large: number[] = [];
+    const LARGE = 1_000;
     for (const session of sessions) {
       const found = await replay(session, hook, "on", true);
       same += found.same;
@@ -52,6 +57,8 @@ for (const [where, dir] of [["committed", committed], ["local", local]] as const
         if (typeof asked?.unasked_at_ms !== "number") return;
         unasked += 1;
         held.push(render.hook_ms);
+        largest = Math.max(largest, render.messages);
+        if (render.messages >= LARGE) large.push(render.hook_ms);
         const routes = Object.entries(render.calls).map(([route, count]) => `${route} x${count}`);
         if (render.host_reads > 0) routes.push(`the session's rows x${render.host_reads}`);
         if (routes.length) called.push(`${session.name} request ${index + 1}: ${routes.join(", ")}`);
@@ -62,8 +69,15 @@ for (const [where, dir] of [["committed", committed], ["local", local]] as const
     assert.ok(unasked > 0, "no request went out without asking");
     held.sort((a, b) => a - b);
     const at = (share: number) => held[Math.min(held.length - 1, Math.floor(held.length * share))];
-    const line = `${unasked} of ${same} requests went out without asking; hook time median ${at(0.5).toFixed(2)} ms, p99 ${at(0.99).toFixed(2)} ms, longest ${held.at(-1)!.toFixed(2)} ms`;
+    large.sort((a, b) => a - b);
+    const line = `${unasked} of ${same} requests went out without asking; hook time median ${at(0.5).toFixed(2)} ms, p99 ${at(0.99).toFixed(2)} ms, longest ${held.at(-1)!.toFixed(2)} ms`
+      + `; largest request ${largest} messages, ${large.length} of ${LARGE} messages or more${large.length ? `, the slowest of those ${large.at(-1)!.toFixed(2)} ms` : ""}`;
     assert.ok(at(0.99) <= BUDGET_MS, line);
+    // The committed records hold a long session; a folder of local records need not.
+    if (where === "committed") {
+      assert.ok(large.length > 0, `no request of ${LARGE} messages or more went out unasked: ${line}`);
+      assert.ok(large.at(-1)! <= BUDGET_MS, line);
+    }
     console.log(`${where}, unasked: ${line}`);
   });
 }

@@ -13,6 +13,9 @@ of a person.
   recorded bytes.
 - `../number.test.ts` numbers every recorded request's messages from the request alone
   and requires the numbers the module's plan gave them.
+- `../unasked.test.ts` replays every recorded request as one that may go out without
+  asking the module, and requires the recorded bytes, no call while the hook holds the
+  request, and the hook's time inside its budget.
 
 ## Recording them again
 
@@ -27,9 +30,12 @@ THALAMUS_STEP_RECORDS_DIR=<folder> THALAMUS_OPENCODE2_BIN=<opencode> \
 python3 pack.py <folder> .
 ```
 
-`pack.py` leaves out a test whose records are larger than 3 MB together and names it:
+`pack.py` leaves out a test whose records are larger than 6 MB together and names it:
 the tests that measure a request's cost on sessions of a thousand messages and more
-record hundreds of megabytes.
+record hundreds of megabytes. One long session is kept on purpose,
+`real-opencode2-thousand-messages`: a thousand short messages and three tool turns, so
+`../unasked.test.ts` can hold a request that goes out without asking the module to its
+time budget at that size.
 
 ## Recordings of live sessions
 

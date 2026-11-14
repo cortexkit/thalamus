@@ -35,7 +35,7 @@ def write_packed(path: str, lines: list[str]) -> None:
 
 def main() -> int:
     src, out = sys.argv[1], sys.argv[2]
-    limit = int(sys.argv[3]) if len(sys.argv) > 3 else 3_000_000
+    limit = int(sys.argv[3]) if len(sys.argv) > 3 else 6_000_000
     os.makedirs(out, exist_ok=True)
     packed, left_out = 0, []
     for label in sorted(os.listdir(src)):

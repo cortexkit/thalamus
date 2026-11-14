@@ -3313,7 +3313,8 @@ async fn real_opencode2_a_short_answers_request_is_the_full_answers_request() {
 /// answers every request short and on one that lets such requests go. Every message of
 /// every request the model received must be the same bytes on both; on the second, every
 /// request after the session's first must report that it went out unasked, and the
-/// module must have been asked for a surface by that first request only.
+/// module must have been asked for a surface by that first request only. The session's
+/// compaction provider is told the same prompt size and view for the last reply on both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_request_after_a_tool_result_goes_out_without_asking() {
@@ -3323,6 +3324,7 @@ async fn real_opencode2_a_request_after_a_tool_result_goes_out_without_asking() 
     // was asked for.
     let mut asked: Vec<Vec<Value>> = Vec::new();
     let mut surfaces: Vec<usize> = Vec::new();
+    let mut readings: Vec<Value> = Vec::new();
     for unasked in [false, true] {
         let mc = Arc::new(super::test_providers::Mc::default());
         let label = format!("real-opencode2-unasked-steps-{unasked}");
@@ -3406,11 +3408,40 @@ async fn real_opencode2_a_request_after_a_tool_result_goes_out_without_asking() 
             .map(|row| row["newest"].to_string())
             .collect();
         surfaces.push(asking.len());
+        // What the session's compaction provider is told of the last reply, whose
+        // request went out without asking on the second rig: the newest notice's prompt
+        // size and the view it names.
+        let reference = binding.session_ref().unwrap();
+        rig.runner.compaction_notify(&reference).await.unwrap();
+        let newest = mc
+            .calls_to("compaction.notice")
+            .iter()
+            .filter_map(|call| call["params"]["newest"]["ordinal"].as_u64())
+            .max()
+            .expect("the provider heard of the session");
+        let notice = notice_where(&rig.runner, &mc, &reference, &|params| {
+            params["newest"]["ordinal"].as_u64() == Some(newest)
+        })
+        .await;
+        readings.push(notice["conditions"].clone());
         rig.running.shutdown().await;
     }
     assert_eq!(
         received[0], received[1],
         "a request that went out without asking differs from the one the module answered"
+    );
+    // The provider measures the window by each reply's prompt size and the view its
+    // request was rendered under. A request that didn't ask leaves the same reading.
+    for conditions in &readings {
+        assert!(
+            conditions["last_prompt_tokens"].as_u64() > Some(0),
+            "{conditions}"
+        );
+        assert_eq!(conditions["last_prompt_view"], 0, "{conditions}");
+    }
+    assert_eq!(
+        readings[0]["last_prompt_tokens"], readings[1]["last_prompt_tokens"],
+        "{readings:?}"
     );
     assert!(
         received[1][4]
@@ -10168,7 +10199,13 @@ async fn opencode2_step_compaction_cost_by_window_size() {
         })
         .unwrap_or_else(|_| vec![100, 500, 1_000]);
     let mc = Arc::new(super::test_providers::Mc::default());
-    let rig = Rig::start_with("opencode2-step-phases", Some(mc.clone())).await;
+    // Every request here must ask the module, since a step's time is read from the line
+    // the module logs when it answers one: so never a rig that lets requests go out
+    // unasked, whatever the environment says. Short answers follow the environment.
+    let short = ["THALAMUS_SHORT_ANSWERS", "THALAMUS_UNASKED_STEPS"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some());
+    let rig = Rig::start_short("opencode2-step-phases", Some(mc.clone()), short).await;
     let (mut prompt, mut reply) = cost_shapes(&rig).await;
     let prose: String = (0..3_000)
         .map(|n| ["alpha ", "beta ", "gamma ", "delta "][n % 4])
@@ -10323,6 +10360,119 @@ async fn opencode2_step_compaction_cost_by_window_size() {
             .count();
         eprintln!("{label} requests that went out joined from a short answer: {short}");
     }
+    rig.running.shutdown().await;
+}
+
+/// A head holding a thousand messages under a compaction view takes three turns, each
+/// with one tool call. It is the long session among the plugin's step records
+/// (`opencode2-plugin/thalamus/test/step-records`): the plugin's tests replay its
+/// requests, and hold the ones that go out without asking the module to the hook's time
+/// budget at this size. The messages are short, so the records stay small enough to
+/// commit; the cost measurements below use long ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_thousand_message_head_takes_tool_turns() {
+    const SIZE: usize = 1_020;
+    const WINDOW: usize = 1_000;
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_with("real-opencode2-thousand-messages", Some(mc.clone())).await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "THOUSAND_TOOL_RESULT"}]}),
+    );
+    let (prompt, reply) = cost_shapes(&rig).await;
+    let id = "ses_thousandmsgs0001";
+    seed_cost_history(&rig, id, &prompt, &reply, SIZE);
+    let mut rig = rig;
+    rig.restart().await;
+    super::test_providers::attach_to_runner(&rig.runner, &rig.store, &mc);
+    let binding = rig.binding(id);
+    let mut managed = plan(&["aft", "prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    let started = rig
+        .call(
+            &binding,
+            "harness.host_start",
+            json!({"send_id": "start", "plan": managed, "model": wide_model()}),
+        )
+        .await;
+    assert_eq!(started["started"], true, "{started}");
+    rig.call(
+        &binding,
+        "session.adopt",
+        json!({"send_id": "adopt", "plan": managed}),
+    )
+    .await;
+    let mut provider = binding.clone();
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+    loop {
+        let read = rig
+            .call(
+                &binding,
+                "session.read",
+                json!({"from_ordinal": SIZE, "limit": 1}),
+            )
+            .await;
+        if read["messages"][0]["ordinal"] == json!(SIZE) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "history not taken in: {read}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let mut head = CostHead {
+        binding,
+        provider,
+        total: SIZE,
+        version: 0,
+        turns: 0,
+    };
+    head.hand_over_keeping(&rig, WINDOW).await;
+    for n in 0..3 {
+        let status = rig
+            .turn_within(
+                &head.binding,
+                json!({"prompt": format!("TOOL_TURN EACH_TOOL thousand {n}"), "send_id": format!("thousand-{n}")}),
+                if n == 0 { 300 } else { 120 },
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{status}");
+    }
+    // Two requests a turn, each carrying the whole window. (The stand-in model also
+    // holds the one request that shaped the seeded history.)
+    let requests: Vec<Vec<String>> = rig
+        .captured_messages()
+        .into_iter()
+        .filter(|messages| {
+            messages
+                .iter()
+                .any(|message| message.contains("thousand 0"))
+        })
+        .collect();
+    assert_eq!(requests.len(), 6, "{}", requests.len());
+    for (n, messages) in requests.iter().enumerate() {
+        assert!(
+            messages.len() >= WINDOW,
+            "request {} carried {} messages",
+            n + 1,
+            messages.len()
+        );
+    }
+    assert!(
+        requests[5]
+            .iter()
+            .any(|message| message.contains("THOUSAND_TOOL_RESULT")),
+        "the last request carries no tool result"
+    );
     rig.running.shutdown().await;
 }
 

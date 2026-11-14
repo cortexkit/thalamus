@@ -256,7 +256,7 @@ async fn real_opencode2_a_refusal_told_to_the_plugin_sends_nothing_and_ends_as_a
         head["last_run_error"],
         json!({"class": "transient", "resets_at_ms": RESETS_AT,
             "provider_code": "account_limit_exhausted"}),
-        "{head}"
+        "the head names another ending than the run's own status: {head}, after {status}"
     );
     rig.running.shutdown().await;
 }
