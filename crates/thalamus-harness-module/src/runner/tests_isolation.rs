@@ -480,6 +480,70 @@ async fn a_step_refused_while_a_pass_waits_on_the_host_ends_its_run_by_the_refus
     assert_eq!(status["error"]["provider_code"], "step_refused", "{status}");
 }
 
+/// A run that another pass ended while this pass waited on the host keeps that ending.
+///
+/// A pass reads the session's runs, then asks the host with the session's lock released.
+/// Another pass can run whole in that time and end a run the first one read as going,
+/// here by a refused model step. The first pass still holds its own copy of that run,
+/// and the refusal that ended it is used up: going on, it would end the run a second
+/// time as the host reports the refused step, and write the host's words over the
+/// refusal's code.
+#[tokio::test]
+async fn a_run_ended_while_a_pass_waited_on_the_host_keeps_its_ending() {
+    let rig = stand_in::fixture();
+    let owner = stand_in::owner();
+    let reference = owner.session_ref().unwrap();
+    let sent = rig
+        .call(&owner, "session.send", tests::send("hello", "first"))
+        .await
+        .unwrap();
+    let run_id = sent["run_id"].as_str().unwrap().to_owned();
+    rig.observe(&reference).await;
+    // The runner refuses the turn's model step. The host fails the turn for it, stores no
+    // reply, and reports the failure in its own words, as OpenCode 2 does.
+    rig.runner.refuse_step(&reference, "a_test_refusal");
+    assert_eq!(
+        rig.runner.step_refusal(&reference).map(|r| r.run_id),
+        Some(run_id.clone())
+    );
+    *rig.host.failed_turn.lock().unwrap() =
+        Some(json!({"type": "unknown", "message": "a_test_refusal"}));
+    rig.host.stop_turn(&rig.host.only());
+
+    // One pass reads the run as going, then waits on the host.
+    let (asked, was_asked) = tokio::sync::oneshot::channel();
+    let (go_on, may_go_on) = tokio::sync::oneshot::channel();
+    *rig.host.pause_next_refused_prompt.lock().unwrap() = Some((asked, may_go_on));
+    let pass = tokio::spawn({
+        let runner = rig.runner.clone();
+        let reference = reference.clone();
+        async move { runner.observe(&reference).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), was_asked)
+        .await
+        .expect("the pass asks the host about refused prompts")
+        .unwrap();
+
+    // Another pass runs whole meanwhile and ends the run by its refusal.
+    rig.observe(&reference).await;
+    let ended = rig
+        .call(&owner, "run.status", json!({"run_id": run_id}))
+        .await
+        .unwrap();
+    assert_eq!(ended["state"], "error", "{ended}");
+    assert_eq!(ended["error"]["provider_code"], "step_refused", "{ended}");
+
+    // The first pass goes on. The run stays as it ended.
+    go_on.send(()).unwrap();
+    pass.await.unwrap();
+    rig.observe(&reference).await;
+    let status = rig
+        .call(&owner, "run.status", json!({"run_id": run_id}))
+        .await
+        .unwrap();
+    assert_eq!(status, ended, "the run's ending changed after it ended");
+}
+
 /// A session on the stand-in host that serves its replies cleaned, after one turn the
 /// host answered with `text`, with the reply's body read back from the host on every
 /// read. Answers the session, the reply's id and the host's row for it.

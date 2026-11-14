@@ -808,6 +808,14 @@ impl Tx<'_> {
     pub(crate) fn live_runs<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
         self.record_rows("SELECT summary FROM harness_runner_run WHERE session_ref=?1 AND json_extract(summary,'$.lineage')=(SELECT json_extract(record,'$.lineage') FROM harness_runner_session WHERE session_ref=?1) AND json_extract(summary,'$.state') IN ('active','pending') ORDER BY seq",Kind::Run)
     }
+    /// The runs [`Self::live_runs`] reads, in the same order, each as its id and its
+    /// stored text, unparsed. Two reads that answer the same list mean no run of the
+    /// session started or ended between them, and none that is going was written.
+    pub(crate) fn live_run_rows(&self) -> rusqlite::Result<Vec<(String, String)>> {
+        let mut query = self.tx.prepare_cached("SELECT run_id,summary FROM harness_runner_run WHERE session_ref=?1 AND json_extract(summary,'$.lineage')=(SELECT json_extract(record,'$.lineage') FROM harness_runner_session WHERE session_ref=?1) AND json_extract(summary,'$.state') IN ('active','pending') ORDER BY seq")?;
+        let rows = query.query_map([self.session_ref], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect()
+    }
     pub(crate) fn run_state<T: DeserializeOwned>(&self, id: &str) -> rusqlite::Result<Option<T>> {
         self.tx
             .query_row(

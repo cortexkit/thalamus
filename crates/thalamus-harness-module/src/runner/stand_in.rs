@@ -80,6 +80,11 @@ pub(crate) struct StandInHost {
         )>,
     >,
     pub point_reads: std::sync::atomic::AtomicUsize,
+    /// The error the host says its turn failed with, an OpenCode 2 session error. While
+    /// set, the host reports how a turn ended itself (`Host::local_turn_ending`), as
+    /// OpenCode 2 does for a turn it failed without storing a reply; unset, it reports no
+    /// turn's ending and a run ends by its stored messages alone.
+    pub failed_turn: Mutex<Option<Value>>,
     /// Pause the next question about a prompt the host refused (`refused_prompt`), which
     /// the runner asks with the session's lock released: the host says it was asked,
     /// then waits, so a test can act on the session meanwhile.
@@ -174,6 +179,7 @@ impl StandInHost {
             refuse_deliveries: std::sync::atomic::AtomicBool::new(false),
             pause_next_message: Mutex::new(None),
             pause_next_refused_prompt: Mutex::new(None),
+            failed_turn: Mutex::new(None),
             point_reads: std::sync::atomic::AtomicUsize::new(0),
             delivered_steers: std::sync::atomic::AtomicBool::new(false),
             observations: std::sync::atomic::AtomicUsize::new(0),
@@ -824,6 +830,24 @@ impl host::Host for StandInHost {
             let _ = go_on.await;
         }
         None
+    }
+    fn reports_turn_endings(&self) -> bool {
+        self.failed_turn.lock().unwrap().is_some()
+    }
+    fn turn_endings_local(&self) -> bool {
+        true
+    }
+    fn local_turn_ending(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _deliveries: &[DeliveryId],
+        _latest_user: Option<&str>,
+    ) -> Option<host::TurnEnding> {
+        let error = self.failed_turn.lock().unwrap().clone()?;
+        Some(host::TurnEnding::Failed(Box::new(super::read::host_error(
+            &super::read::opencode2_error(&error),
+        ))))
     }
 }
 

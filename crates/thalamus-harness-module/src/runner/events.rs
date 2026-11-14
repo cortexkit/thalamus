@@ -63,6 +63,16 @@ fn unsent_ending(
     }
 }
 
+/// How a pass ends when the store no longer holds the session's runs as the pass read
+/// them: something else wrote a run while the pass waited on the host with the session's
+/// lock released. The pass is stale ([`super::io_phase::stale`]), so it writes nothing
+/// and its caller drops it; the next pass reads the runs as they are now.
+fn runs_changed(session_ref: &str) -> Error {
+    tracing::info!(target: "runner", session = session_ref,
+        "a run changed while a pass waited on its host; the pass writes nothing");
+    Box::new(super::io_phase::Stale)
+}
+
 /// Put the end of every run that was already running ahead of the first event about a run
 /// this pass started. One pass can see a held prompt land and the previous turn end; it
 /// handles delivery receipts first, so without this the next run's `delivered` and
@@ -1181,7 +1191,15 @@ impl Runner {
         // Confirm handed-off inputs before choosing modes for older queued sends.
         // A newly landed owner input can open the run those sends must join.
         sends.sort_by_key(|send| send.delivery.is_empty());
-        let mut runs: Vec<RunRecord> = self.store.read(session_ref, |tx| tx.live_runs())?;
+        // The runs are read once and held for the whole pass, which releases the session's
+        // lock each time it waits on the host. Those waits check the session and its
+        // window, not its runs (`io_phase`), and a run can change with neither: another
+        // pass ends it by a refused step, its owner cancels it, a tool call is handed
+        // back. So the runs are also kept as stored (`stored_runs`), and each write of
+        // this pass's runs below first requires the store to hold them unchanged.
+        let (mut runs, mut stored_runs): (Vec<RunRecord>, _) = self
+            .store
+            .read(session_ref, |tx| Ok((tx.live_runs()?, tx.live_run_rows()?)))?;
         // While a moved head's first history intake runs, no run starts: a send that would
         // start one waits, accepted, for the intake's end, which observes the session again
         // (`Runner::end_intake`). Only a send joining the run already going goes now.
@@ -1464,7 +1482,10 @@ impl Runner {
                 // A send that joins the running run is handed over under its `:join`
                 // delivery, so the uploads it named under `:start` go with it; without
                 // them the host would post the send without its files.
-                self.store.write(session_ref, |tx| {
+                let written = self.store.write(session_ref, |tx| {
+                    if tx.live_run_rows()? != stored_runs {
+                        return Ok(None);
+                    }
                     tx.put_send(&send.send_id, send)?;
                     if send.delivery_id != chosen_from {
                         tx.copy_send_uploads(&chosen_from, &send.delivery_id)?;
@@ -1472,8 +1493,13 @@ impl Runner {
                     for run in runs.iter().filter(|r| changed_runs.contains(&r.run_id)) {
                         tx.put_run_state(&run.run_id, run)?;
                     }
-                    Ok(())
+                    // What this pass has now written is what a later write must find.
+                    Ok(Some(tx.live_run_rows()?))
                 })?;
+                let Some(written) = written else {
+                    return Err(runs_changed(session_ref));
+                };
+                stored_runs = written;
                 changed_sends.push(index);
             }
             // An ordered steer joins a model loop that is still running. OpenCode stores a
@@ -2726,7 +2752,15 @@ impl Runner {
         };
         if changed {
             let mut declared_before = Some(billing::declared_part(&original));
-            self.store.write(session_ref, |tx| {
+            let written = self.store.write(session_ref, |tx| {
+                // A run changed under this pass: everything it concluded, the endings and
+                // events below included, comes from runs that are no longer the stored
+                // ones. Writing them would end a run a second time, or put this pass's
+                // older copy over a cancel or a handed-back call. Nothing is written; the
+                // next pass reads the runs as they are.
+                if tx.live_run_rows()? != stored_runs {
+                    return Ok(false);
+                }
                 if let Some(stored) = tx.session::<SessionRecord>()? {
                     declared_before = Some(billing::declared_part(&stored));
                     carry_concurrent_writes(&original, &stored, &mut session);
@@ -2756,8 +2790,11 @@ impl Runner {
                 for event in events {
                     tx.event(event);
                 }
-                Ok(())
+                Ok(true)
             })?;
+            if !written {
+                return Err(runs_changed(session_ref));
+            }
             self.publish_billing_change(declared_before, &session)?;
         }
         let stop_host = idle_abandoned && !session.head;
