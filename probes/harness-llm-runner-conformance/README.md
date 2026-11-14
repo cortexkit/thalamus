@@ -186,7 +186,9 @@ gate can pass. The pure checks need no build server:
 `python3 -m unittest discover -s probes/harness-llm-runner-conformance -p test_kit_shards.py -v`.
 
 Set `KIT_SHORT_ANSWERS=1` to run every case with the module's `opencode2.short_answers`
-switch on; the pass line then ends `short_answers=on`.
+switch on; the pass line then ends `short_answers=on`. The switch changes only sessions
+that render from a compaction plan, so it changes the cases whose plan names a compaction
+provider; the real OpenCode 2 tests (`THALAMUS_SHORT_ANSWERS=1`) cover it more widely.
 
 From the Thalamus checkout, on a 16-vCPU Linux job with network access:
 
