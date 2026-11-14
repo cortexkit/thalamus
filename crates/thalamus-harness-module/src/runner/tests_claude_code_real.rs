@@ -22,6 +22,7 @@ use std::sync::Arc;
 use subc_protocol::BindIdentity;
 
 mod account_wait;
+mod aft_notices;
 mod agent_streams;
 mod child;
 mod compaction;

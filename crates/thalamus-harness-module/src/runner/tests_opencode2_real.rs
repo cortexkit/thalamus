@@ -10,6 +10,7 @@ use std::sync::Arc;
 use subc_protocol::BindIdentity;
 
 mod account_wait;
+mod aft_notices;
 mod agent_streams;
 pub(super) mod plan_view_record;
 

@@ -101,6 +101,12 @@ LOCAL_HOST_BINARY = {
     # The same Pi: each tool call is served with its key and the times Pi stored its reply
     # and its result, and a ride is a notice on the result entry that carried it.
     "thalamus-harness-module pi_head::open::tests::real_pi_head_serves_call_keys_times_and_ride_notices",
+    # Real Pi: background-command notices replace only waiting reminders, expire
+    # before delivery, and leave delivered reminders intact; unkeyed sends are a control.
+    "thalamus-harness-module pi_head::open::tests::aft_notices::real_pi_head_aft_notice_replaces_waiting_reminders",
+    "thalamus-harness-module pi_head::open::tests::aft_notices::real_pi_head_aft_notice_without_key_delivers_waiting_reminders",
+    "thalamus-harness-module pi_head::open::tests::aft_notices::real_pi_head_aft_notice_expired_reminder_never_delivered",
+    "thalamus-harness-module pi_head::open::tests::aft_notices::real_pi_head_aft_notice_delivered_reminder_is_not_replaced",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_lists_a_runs_tool_calls",
     # The same Pi: a live attach while a call runs first replays the running step's
     # controls (the reply's start and the call's start) before the display snapshot, and
@@ -318,6 +324,11 @@ LOCAL_HOST_BINARY = {
     # announced live, and a send's display marks are kept, served and refused before any
     # write.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_ride_is_a_notice_on_its_carrying_message",
+    # The same notice lifecycle and unkeyed control on real OpenCode 2.
+    "thalamus-harness-module runner::tests_opencode2_real::aft_notices::real_opencode2_aft_notice_replaces_waiting_reminders",
+    "thalamus-harness-module runner::tests_opencode2_real::aft_notices::real_opencode2_aft_notice_without_key_delivers_waiting_reminders",
+    "thalamus-harness-module runner::tests_opencode2_real::aft_notices::real_opencode2_aft_notice_expired_reminder_never_delivered",
+    "thalamus-harness-module runner::tests_opencode2_real::aft_notices::real_opencode2_aft_notice_delivered_reminder_is_not_replaced",
     # The same server with a stand-in for the Anthropic auth plugin: turn notes fall
     # through to a ride while the model takes none, and once it does, a note is listed
     # with the same anchor and text on every later request of the session.
@@ -476,6 +487,11 @@ LOCAL_HOST_BINARY = {
     # takes its first message from a plan-named sender as an ordered delivery list, read
     # back by a plan-named reader.
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_head_starts_idle_and_takes_its_first_message_from_a_plan_sender",
+    # The same notice lifecycle and unkeyed control on real Claude Code.
+    "thalamus-harness-module runner::tests_claude_code_real::aft_notices::real_claude_code_aft_notice_replaces_waiting_reminders",
+    "thalamus-harness-module runner::tests_claude_code_real::aft_notices::real_claude_code_aft_notice_without_key_delivers_waiting_reminders",
+    "thalamus-harness-module runner::tests_claude_code_real::aft_notices::real_claude_code_aft_notice_expired_reminder_never_delivered",
+    "thalamus-harness-module runner::tests_claude_code_real::aft_notices::real_claude_code_aft_notice_delivered_reminder_is_not_replaced",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_start_refused_after_launch_leaves_no_session",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_head_refuses_another_plan_as_plan_drift",
     # The same rig with the module's gateway between Claude Code and an in-process stand-in
