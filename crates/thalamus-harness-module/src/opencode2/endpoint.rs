@@ -997,8 +997,9 @@ impl Endpoint {
                     || json!({"kind": "step_report", "joined": value["joined"], "asked": value["asked"]}),
                 );
                 // A request that went out without asking says when it was rendered, and
-                // under which plan generation: kept as the newest request the plan view
-                // names, as an asked step keeps its own.
+                // under which plan generation. The generation is kept as an asked step
+                // keeps its own: `session.plan_view` tells a reader which generation the
+                // session's newest request went out under, and when (`newest_step`).
                 if let Some(at_ms) = value["asked"]["unasked_at_ms"].as_u64() {
                     self.runner.request_unasked(reference, at_ms);
                     if let Some(generation) = value["asked"]["generation"].as_u64() {
