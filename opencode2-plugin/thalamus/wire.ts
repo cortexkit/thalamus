@@ -100,9 +100,13 @@ export type PlanNote = { after: string; texts: string[] };
 // `held` is what the plugin still holds of the session's last request, and the numbers it
 // counts for the messages this one appends (stitch.ts).
 // `after_tool` says the request follows a tool result, so it is not its run's first.
+// `fresh_results`, sent with `held`, says whether the messages this request appends hold
+// a tool result. When they hold none, every result the request carries went out in the
+// kept request, so the module delivers no send with a tool result at this request: its
+// text would follow a result the model was already sent without it.
 export type SurfaceBody = {
   session_id: string; step?: true; at_ms?: number; model?: string; provider?: string; newest?: string;
-  held?: import("./stitch.ts").Held; after_tool?: true;
+  held?: import("./stitch.ts").Held; after_tool?: true; fresh_results?: boolean;
 };
 export type Surface = {
   managed: true;

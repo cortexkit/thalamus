@@ -735,7 +735,23 @@ impl Endpoint {
                     // can't be recorded refuses the request, which never goes out without
                     // it.
                     let model = value["model"].as_str().filter(|model| !model.is_empty());
-                    if let Err(error) = self.runner.land_request_rides(reference, model).await {
+                    // A plugin that holds the session's last request says whether this
+                    // one appends a tool result (`fresh_results`). When it appends none,
+                    // every result it carries went out in the kept request (a request
+                    // sent again, or one that only adds a message that joined the run),
+                    // so nothing lands: the text would follow a result the model was
+                    // already sent without it, and the plugin would not even render it,
+                    // since it sends its kept messages as they were. The send waits for
+                    // the next result. A plugin that says nothing renders every result
+                    // anew, and a send lands as before.
+                    let landed = if value["fresh_results"] == false {
+                        self.runner
+                            .land_request_rides_on(reference, model, None)
+                            .await
+                    } else {
+                        self.runner.land_request_rides(reference, model).await
+                    };
+                    if let Err(error) = landed {
                         tracing::warn!(target: "opencode2", %session, %error,
                             "a model step was refused: its tool-result sends could not be recorded");
                         return Ok(json!({"managed": true, "refused": "tool_result_unrecorded"}));
@@ -1818,6 +1834,58 @@ mod tests {
             assert_eq!(texts(&second), ["SECOND RIDE"], "{second}");
             assert!(second.get("step_asks").is_none(), "{second}");
         }
+    }
+
+    /// A request whose plugin still holds the session's last request and appends no tool
+    /// result to it carries only results that already went out: a send waiting for a tool
+    /// result doesn't land on them, and keeps waiting. A request that appends a result,
+    /// or whose plugin doesn't say, carries the send as before.
+    #[tokio::test]
+    async fn a_send_does_not_land_on_a_result_the_plugin_already_sent() {
+        let f = request_fixture(json!({})).await;
+        let endpoint = endpoint_for(&f);
+        let reference = owner().session_ref().unwrap();
+        let first = step(&endpoint, &f).await;
+        assert!(first.get("refused").is_none(), "{first}");
+        f.host.push(json!({"id": "m0900", "type": "assistant",
+            "time": {"created": 900, "completed": 900}, "finish": "tool-calls",
+            "content": [{"type": "tool", "id": "call-1", "name": "bash",
+                "state": {"status": "completed", "input": {}, "output": "RAN"}}]}));
+        f.observe(&reference).await;
+        let send = json!({"prompt": "LATE RIDE", "send_id": "late-ride",
+            "delivery": ["tool_result"]});
+        f.call(&owner(), "session.send", send.clone())
+            .await
+            .unwrap();
+        assert!(f.runner.send_waits_for_a_result(&reference).unwrap());
+        let request = |fresh: Option<bool>| {
+            let mut body = json!({"session_id":f.host.only(),"request_id":uuid::Uuid::new_v4(),
+                "step":true,"provider":"anthropic","model":"claude-opus-5",
+                "held":{"generation":1,"view":null,"epoch":0,"through":"m0900","tail":[],"next":1}});
+            if let Some(fresh) = fresh {
+                body["fresh_results"] = json!(fresh);
+            }
+            body
+        };
+        // The request sent again: it appends nothing to what the plugin holds.
+        let (status, answer) = endpoint
+            .exchange(endpoint.token(), SURFACE, request(Some(false)))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert!(answer.get("refused").is_none(), "{answer}");
+        assert!(
+            f.runner.send_waits_for_a_result(&reference).unwrap(),
+            "the send landed on a result that had already gone out: {answer}"
+        );
+        assert!(f.runner.request_ride_plan(&reference).unwrap().is_none());
+        // A request that appends a tool result carries it.
+        let (status, answer) = endpoint
+            .exchange(endpoint.token(), SURFACE, request(Some(true)))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert!(!f.runner.send_waits_for_a_result(&reference).unwrap());
+        let again = f.call(&owner(), "session.send", send).await.unwrap();
+        assert_eq!(again["delivered"]["ref"], "m0900/call-1", "{again}");
     }
 
     /// A run's first request can go out without asking, so the first request of a run

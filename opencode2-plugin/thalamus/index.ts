@@ -760,7 +760,7 @@ export function createThalamus({
   // it has nothing to bring in from OpenCode before answering.
   async function surfaceOf(sessionID: string, step = false, model: SessionContext["model"] | undefined = undefined,
     newest: string | undefined = undefined, timing: Timing | undefined = undefined, held: Held | undefined = undefined,
-    afterTool = false) {
+    afterTool = false, freshResults: boolean | undefined = undefined) {
     // A request's `at_ms` is when it is rendered, by OpenCode's clock: its reply is
     // stamped later, which is how the module knows the view it was produced under.
     const body: SurfaceBody = step ? { session_id: sessionID, step: true, at_ms: Date.now() } : { session_id: sessionID };
@@ -769,6 +769,7 @@ export function createThalamus({
     if (step && newest !== undefined) body.newest = newest;
     if (step && held !== undefined) body.held = held;
     if (step && afterTool) body.after_tool = true;
+    if (step && held !== undefined && freshResults !== undefined) body.fresh_results = freshResults;
     const until = now() + (step ? STEP_MS : ROUTE_MS);
     let answer = await call("/oc2/surface", body, until - now());
     let failed = moduleFailure(answer);
@@ -906,7 +907,7 @@ export function createThalamus({
     // A request that follows a tool result says so: it is never its run's first, even when
     // the run's first one went out without asking.
     const surface = await surfaceOf(event.sessionID, true, event.model, newest, timing, "not" in prepared ? undefined : prepared.held,
-      followsToolResult(appended));
+      followsToolResult(appended), joinable ? appended.some((message) => message.role === "tool") : undefined);
     timing.wait_ms = now() - asked;
     if (decided.must === undefined) {
       // What the answer held that the request would not have had, and which of the
