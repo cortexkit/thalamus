@@ -2276,6 +2276,15 @@ impl ClaudeCodeHost {
             return;
         };
         let _pass = session.syncing.lock().await;
+        // A session that was shut down, detached or replaced by a newer launch hands nothing
+        // over, even when this pass began before that and only now got the lock: the
+        // session's new host compares the file with the runner's entries itself, and two
+        // passes that each compared before either wrote would both cut the history back and
+        // store the same rewritten messages, raising the history version twice for one
+        // rewrite.
+        if session.closed.load(Ordering::SeqCst) {
+            return;
+        }
         #[cfg(test)]
         if PAUSED_PASSES.lock().unwrap().contains(&session.reference) {
             session.retry_later();

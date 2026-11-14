@@ -899,8 +899,9 @@ async fn an_unchanged_file_with_cleaned_replies_is_read_again_without_a_rewrite(
     // history keeps exactly the five entries before it, the cleaned replies among them,
     // and stores the new reply.
     let rewritten = says("assistant", "§7§ Said otherwise.");
-    // The restarts left the session parked, as a quiet module start does; a send to it
-    // would take it up again, and only then may its history be rewritten.
+    // Intake refuses a parked session (`host_parked`), so the rewrite below is stored only
+    // if the session isn't parked: make sure of that, as a send taking it up would. The
+    // restarts themselves don't park it.
     let mut session = rig.runner.session(&reference).unwrap().unwrap();
     session.parked = false;
     rig.runner

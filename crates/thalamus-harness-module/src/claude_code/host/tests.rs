@@ -157,6 +157,51 @@ async fn a_busy_sessions_follower_keeps_its_pace() {
     );
 }
 
+/// A pass that began before its session was shut down or replaced, and got the pass lock
+/// only afterwards, reads nothing from the file and so hands the runner nothing: the
+/// session that took over reads the file itself, and a second pass storing the same rows
+/// beside it would count one rewrite of the history twice.
+#[tokio::test]
+async fn a_pass_of_a_closed_session_reads_nothing() {
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    std::fs::write(
+        &session.file,
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n",
+    )
+    .unwrap();
+    // A runner is attached, so the pass doesn't end before it asks for the lock.
+    let f = crate::runner::stand_in::fixture();
+    let runner = crate::runner::Runner::with_hosts(
+        f.store.clone(),
+        crate::high_water::test_handle(&f.store),
+        f.ledger.clone(),
+        std::collections::BTreeMap::from([(
+            crate::claude_code::HARNESS.to_owned(),
+            host.clone() as Arc<dyn Host>,
+        )]),
+        None,
+    )
+    .unwrap();
+    host.attach_runner(&runner);
+    // The pass starts while another holds the lock, and the session closes meanwhile.
+    let held = session.syncing.lock().await;
+    let pass = tokio::spawn({
+        let (host, session) = (host.clone(), session.clone());
+        async move { host.sync(&session).await }
+    });
+    tokio::task::yield_now().await;
+    host.shutdown().await;
+    assert!(session.closed.load(Ordering::SeqCst));
+    drop(held);
+    pass.await.unwrap();
+    assert_eq!(
+        session.journal.lock().await.read_through(),
+        0,
+        "the closed session's pass read its file"
+    );
+}
+
 #[tokio::test]
 async fn a_run_ends_once_every_delivery_it_handed_over_has_ended() {
     let (dir, host) = host();
