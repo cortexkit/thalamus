@@ -539,13 +539,14 @@ impl Runner {
                 let named = match recorded {
                     Some(named) => Some(named),
                     // The request showed the number, and no request had recorded it by
-                    // then. Only a request that asks the module records the numbers it
-                    // shows, and it shows more than it recorded: the numbers its host
-                    // gives the messages newer than the module's plan, and every number a
-                    // later request of the run gives what it appends without asking. Each
-                    // of those numbers is the next one counted on, which is how the
-                    // runner numbers the same messages. So the number names the part that
-                    // holds it among the messages stored before the reply.
+                    // then. Only a request that asks the module records numbers: the ones
+                    // of the messages stored when the module answered it. It shows more
+                    // than those. Its host's plugin numbers any message stored after that
+                    // answer, and a later request of the run that goes out without asking
+                    // numbers everything it appends. Each of those numbers is the next one
+                    // counted on, which is how the runner numbers the same messages. So
+                    // the number names the part that holds it among the messages stored
+                    // before the reply.
                     None => {
                         if counted.is_none() {
                             counted = Some(

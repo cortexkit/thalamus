@@ -244,7 +244,9 @@ export type StepRenderedBody = {
   // Whether the request had anything to ask the module for (asks.ts): `must` says why it
   // had to ask, and is left out for a request that had nothing to ask for. For such a
   // request `missed` says what the module's answer held that it would not have had.
-  asked?: { must?: string; missed?: string; bytes: number };
+  // `unasked_at_ms`: the request went out without asking, rendered at this time by the
+  // server's clock, under plan generation `generation`.
+  asked?: { must?: string; missed?: string; bytes: number; unasked_at_ms?: number; generation?: number };
   joined?: {
     not?: import("./stitch.ts").NotJoined | "failed";
     error?: string;

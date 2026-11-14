@@ -273,6 +273,7 @@ export default {
             executable,
             plugin: repo.join("opencode2-plugin/thalamus"),
             short_answers: false,
+            unasked_steps: false,
             providers: json!({}),
             hosts: crate::opencode2::Hosts {
                 plugins: vec![plugin],
@@ -432,6 +433,7 @@ fn relayed_host(
             executable,
             plugin: repo.join("opencode2-plugin/thalamus"),
             short_answers: false,
+            unasked_steps: false,
             providers: json!({}),
             hosts,
         },

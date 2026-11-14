@@ -64,6 +64,7 @@ impl Rig {
             executable,
             plugin: repo.join("opencode2-plugin/thalamus"),
             short_answers: false,
+            unasked_steps: false,
             providers: json!({
                 "model": "probe/probe",
                 "enabled_providers": ["probe"],

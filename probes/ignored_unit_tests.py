@@ -377,6 +377,7 @@ LOCAL_HOST_BINARY = {
     # The same server, twice: three turns on a module that answers each model request in
     # full and on one that answers short. The model must receive the same bytes.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_short_answers_request_is_the_full_answers_request",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_request_after_a_tool_result_goes_out_without_asking",
     # The same server: a compaction provider's read of entries before its view's window
     # (the message its cut names, a page from that message on, other named messages, or
     # the numbers the runner showed the model for parts of those messages) is answered

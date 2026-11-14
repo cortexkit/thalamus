@@ -24,7 +24,8 @@
 //! until the next one ([`Asks`]): whether every request of the run must ask, and how far
 //! the request may grow before the module must look at its size again.
 //!
-//! Until the plugin acts on this, it still asks every time, says for each request
+//! The plugin acts on this only when a step's answer says so (`act`, the host's
+//! `unasked_steps` setting). Otherwise it still asks every time, says for each request
 //! whether it would have asked, and what the answer held that it would have missed.
 use super::*;
 use serde::Serialize;
@@ -48,6 +49,10 @@ pub(crate) struct Asks {
     /// This step sent the provider a Setup.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub set_up: bool,
+    /// The plugin is to act on what it works out: a request with nothing to ask for
+    /// goes out without asking. Unset, it asks every time and only reports.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub act: bool,
 }
 
 impl Asks {
@@ -60,7 +65,14 @@ impl Asks {
             room_bytes: sized.map(|(request, usable)| usable.saturating_sub(request)),
             rode,
             set_up: false,
+            act: false,
         }
+    }
+
+    /// The same, for a plugin that is to act on it when `act`.
+    pub(crate) fn act(mut self, act: bool) -> Self {
+        self.act = act;
+        self
     }
 
     /// The same, for a step that sent the provider a Setup when `set_up`.
@@ -74,8 +86,8 @@ impl Runner {
     /// Why the session's next model request must ask the module before it goes out, when
     /// something waits that only a step's answer delivers: `send`, `setup`, `view` or
     /// `cache`; or `forks`, when the session can be forked and each of its requests is
-    /// therefore answered by the module. `unknown` when it couldn't be read, which asks
-    /// as well.
+    /// therefore answered by the module. `unknown` when the store couldn't be read for
+    /// one of these, so the request asks and the step finds out.
     pub(crate) fn step_asks(&self, session_ref: &str) -> Option<&'static str> {
         match self.send_waits_for_a_result(session_ref) {
             Ok(true) => return Some("send"),
@@ -182,6 +194,10 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Asks::of(None, Vec::new(), false).set_up(true)).unwrap(),
             serde_json::json!({"every_step": false, "set_up": true})
+        );
+        assert_eq!(
+            serde_json::to_value(Asks::of(None, Vec::new(), false).act(true)).unwrap(),
+            serde_json::json!({"every_step": false, "act": true})
         );
     }
 }

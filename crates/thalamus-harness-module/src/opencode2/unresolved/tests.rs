@@ -161,6 +161,7 @@ impl Rig {
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
                 short_answers: false,
+                unasked_steps: false,
                 providers: json!({}),
                 hosts: Default::default(),
             },

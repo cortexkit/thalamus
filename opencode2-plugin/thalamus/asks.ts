@@ -8,15 +8,17 @@
 // says when something waits that only a step's answer delivers (`step_asks`).
 //
 // This keeps, per session, what the module said, and decides for a request whether it
-// would have to ask. The plugin does not act on the decision yet: it asks every time,
-// and reports for each request what it would have done and what the answer held that it
-// would have missed.
+// has to ask. The plugin acts on the decision only when the module's last answer said so
+// (`act`, the host's `unasked_steps` setting): a request with nothing to ask for then
+// goes out without asking. Otherwise it asks every time, and reports for each request
+// what it would have done and what the answer held that it would have missed.
 import type { Message } from "./render.ts";
 
 // What an answered step said about the requests after it (`Surface.asks`).
 // `set_up`: the step sent the session's compaction provider a Setup, which a module
-// instance does at the first step it answers for a session.
-export type AsksAnswer = { every_step?: boolean; room_bytes?: number; rode?: string[]; set_up?: boolean };
+// instance does at the first step it answers for a session. `act`: a request with
+// nothing to ask for is to go out without asking.
+export type AsksAnswer = { every_step?: boolean; room_bytes?: number; rode?: string[]; set_up?: boolean; act?: boolean };
 
 // Why a request must ask, or undefined when it has nothing to ask for.
 export type MustAsk =
@@ -52,6 +54,8 @@ type Session = {
   grown: number;
   // What the last settled tool calls said waits, if anything.
   waits: string | undefined;
+  // Whether the last asked step's answer said to act on the decision.
+  act: boolean;
 };
 
 // Whether `tail`, the messages a request appends, is a reply and the results of its tool
@@ -79,6 +83,10 @@ export function createAsks() {
         : state.room !== undefined && state.grown + bytes >= state.room ? "room"
         : undefined;
       return { must, bytes };
+    },
+    // Whether a request of the session with nothing to ask for goes out without asking.
+    acts(session: string) {
+      return sessions.get(session)?.act === true;
     },
     // The names of the members of `facts`, a step's answer to a request that had nothing
     // to ask for, that differ from the ones the session keeps. Each difference is named
@@ -110,6 +118,7 @@ export function createAsks() {
         room: Number.isSafeInteger(answer.room_bytes) ? answer.room_bytes : undefined,
         grown: 0,
         waits: undefined,
+        act: answer.act === true,
       });
     },
     // A tool call of the session settled, and its answer said what waits, if anything.

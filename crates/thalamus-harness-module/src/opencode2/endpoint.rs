@@ -864,7 +864,8 @@ impl Endpoint {
                         planned.map(|planned| planned.rode).unwrap_or_default(),
                         surface["limits"].is_object(),
                     )
-                    .set_up(set_up);
+                    .set_up(set_up)
+                    .act(self.host.config.unasked_steps && self.host.config.short_answers);
                     surface["asks"] = serde_json::to_value(asks).map_err(|_| "shim_unavailable")?;
                 }
                 Ok(surface)
@@ -995,9 +996,14 @@ impl Endpoint {
                     session,
                     || json!({"kind": "step_report", "joined": value["joined"], "asked": value["asked"]}),
                 );
-                // A request that went out without asking says when it was rendered.
+                // A request that went out without asking says when it was rendered, and
+                // under which plan generation: kept as the newest request the plan view
+                // names, as an asked step keeps its own.
                 if let Some(at_ms) = value["asked"]["unasked_at_ms"].as_u64() {
                     self.runner.request_unasked(reference, at_ms);
+                    if let Some(generation) = value["asked"]["generation"].as_u64() {
+                        self.runner.request_handed(reference, generation);
+                    }
                 }
                 // The plan notes whose anchor message the request no longer rendered.
                 let missing: Vec<String> = value["plan_notes_missing"]
@@ -1265,6 +1271,7 @@ mod tests {
                 executable: "/not-executed/opencode".into(),
                 plugin: "/not-loaded/plugin".into(),
                 short_answers: false,
+                unasked_steps: false,
                 providers: json!({}),
                 hosts: Default::default(),
             },
@@ -1867,6 +1874,7 @@ mod tests {
                 executable: "/not-executed/opencode".into(),
                 plugin: "/not-loaded/plugin".into(),
                 short_answers: false,
+                unasked_steps: false,
                 providers: json!({}),
                 hosts: Default::default(),
             },

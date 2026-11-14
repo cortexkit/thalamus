@@ -223,6 +223,7 @@ async fn opencode2_module() {
             executable: opencode,
             plugin,
             short_answers: false,
+            unasked_steps: false,
             providers: json!({}),
             hosts: crate::opencode2::Hosts {
                 env: configured_env(),

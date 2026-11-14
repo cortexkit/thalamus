@@ -96,6 +96,13 @@ pub struct Config {
     /// compare the two.
     #[serde(default)]
     pub short_answers: bool,
+    /// Whether a model request that follows a tool result goes out without asking the
+    /// module at all, when the module said ahead that nothing waits for it
+    /// ([`crate::runner::step_asks`]). It takes effect only with `short_answers`, since
+    /// such a request is built from what the plugin holds. Off, every request asks, and
+    /// reports whether it had anything to ask for.
+    #[serde(default)]
+    pub unasked_steps: bool,
 }
 
 /// The server's plugins loaded before the module's own (the person's auth plugins), the
@@ -3633,6 +3640,7 @@ mod tests {
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
                 short_answers: false,
+                unasked_steps: false,
                 providers: json!({}),
                 hosts: Hosts::default(),
             },
@@ -3724,6 +3732,7 @@ mod tests {
                 executable: root.path().join("opencode"),
                 plugin: root.path().join("plugin"),
                 short_answers: false,
+                unasked_steps: false,
                 providers: json!({}),
                 hosts: Default::default(),
             },
@@ -3781,6 +3790,7 @@ mod tests {
                 executable: root.path().join("opencode"),
                 plugin: root.path().join("plugin"),
                 short_answers: false,
+                unasked_steps: false,
                 providers: json!({}),
                 hosts: Default::default(),
             },
@@ -3923,6 +3933,7 @@ mod tests {
                     executable: root.join("opencode"),
                     plugin: root.join("plugin"),
                     short_answers: false,
+                    unasked_steps: false,
                     providers: json!({}),
                     hosts: Hosts {
                         plugins: vec![root.join("auth")],
@@ -4196,6 +4207,7 @@ mod tests {
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
                 short_answers: false,
+                unasked_steps: false,
                 providers: json!({}),
                 hosts: Default::default(),
             },
@@ -4293,6 +4305,7 @@ mod tests {
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
                 short_answers: false,
+                unasked_steps: false,
                 providers: json!({}),
                 hosts: Default::default(),
             },
@@ -4337,6 +4350,7 @@ mod tests {
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
                 short_answers: false,
+                unasked_steps: false,
                 providers: json!({}),
                 hosts: Default::default(),
             },

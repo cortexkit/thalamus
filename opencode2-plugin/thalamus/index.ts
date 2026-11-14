@@ -586,6 +586,18 @@ export function createThalamus({
   const allowed = new Map<string, Map<string, PlanTool>>();
   // Per session, what the module said about which requests must ask it (asks.ts).
   const asks = createAsks();
+  // Per session, what the module's answer to the last request that asked said about the
+  // run: a request that goes out without asking uses them again, since they change only
+  // where a request asks. Only these members are kept, never the answer's system text,
+  // tools or plan, and only for the sessions asked most lately.
+  type RunFacts = Pick<Surface, "turn_notes" | "plan_notes" | "cache" | "limits">;
+  const lastAsked = new Map<string, RunFacts>();
+  const LAST_ASKED_KEPT = 256;
+  const keepAsked = (session: string, surface: Surface) => {
+    lastAsked.delete(session);
+    lastAsked.set(session, { turn_notes: surface.turn_notes, plan_notes: surface.plan_notes, cache: surface.cache, limits: surface.limits });
+    if (lastAsked.size > LAST_ASKED_KEPT) lastAsked.delete(lastAsked.keys().next().value!);
+  };
   // The registration the server offers `registered` from.
   let registration: Registration | undefined;
   // Registrations to remove once a later one is in place: the one it replaces, and any
@@ -844,6 +856,17 @@ export function createThalamus({
     const decided = asks.decide(event.sessionID, joinable ? handed.slice(handed.length - (prepared as Prepared).tail) : [], joinable, route);
     const reported: NonNullable<StepRenderedBody["asked"]> = decided.must === undefined ? { bytes: decided.bytes } : { must: decided.must, bytes: decided.bytes };
     timing.asked = reported;
+    // Nothing to ask for, and the module said to act on that: the request goes out now,
+    // built as from a short answer that names no send and changes nothing. The module
+    // hears of it in the report sent after the request has gone.
+    const kept = lastAsked.get(event.sessionID);
+    if (decided.must === undefined && joinable && kept !== undefined && asks.acts(event.sessionID)) {
+      const held = prepared as Prepared;
+      reported.unasked_at_ms = Date.now();
+      if (held.under.generation !== null) reported.generation = held.under.generation;
+      asks.sent(event.sessionID, decided, undefined, route, {});
+      return renderShort(ctx, event, handed, kept, { tail: [] }, held, newest, timing);
+    }
     const surface = await surfaceOf(event.sessionID, true, event.model, newest, timing, "not" in prepared ? undefined : prepared.held);
     timing.wait_ms = now() - asked;
     if (decided.must === undefined) {
@@ -855,6 +878,8 @@ export function createThalamus({
     }
     // A fork's request is rebuilt from its head's and never joined: it keeps nothing.
     asks.sent(event.sessionID, decided, surface.fork ? undefined : surface.asks, route, factsOf(surface));
+    if (surface.fork) lastAsked.delete(event.sessionID);
+    else keepAsked(event.sessionID, surface);
     // A short answer: the module found the kept request still leads this one, and left
     // out what the plugin holds. The request goes out joined.
     if (!("not" in prepared) && surface.held?.same === true && surface.plan === undefined) {
@@ -1013,7 +1038,10 @@ export function createThalamus({
   // sent for the session's last request, as they were, then the appended messages with
   // the numbers counting gave them, which the module found to be the plan's. Nothing is
   // read from OpenCode and no plan is rendered.
-  async function renderShort(ctx: HostContext, event: SessionContext, handed: readonly Message[], surface: Surface,
+  // `surface` is the module's short answer, or for a request that goes out without
+  // asking, what the last answer said about the run.
+  async function renderShort(ctx: HostContext, event: SessionContext, handed: readonly Message[],
+    surface: Pick<Surface, "turn_notes" | "plan_notes" | "cache" | "limits" | "serve_id">,
     answer: { tail: PlanItem[] }, prepared: Prepared, newest: string | undefined, timing: Timing) {
     const began = performance.now();
     const { under, head } = prepared;

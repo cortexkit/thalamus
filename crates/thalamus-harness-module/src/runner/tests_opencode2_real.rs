@@ -209,6 +209,20 @@ impl Rig {
         Self::start_answering(label, mc, hosts, claude, vault, None).await
     }
 
+    /// A rig whose module answers short and lets a request with nothing to ask for go out
+    /// without asking (`opencode2.unasked_steps`), whatever the environment says.
+    async fn start_unasked(label: &str, mc: Option<Arc<super::test_providers::Mc>>) -> Self {
+        Self::start_answering(
+            label,
+            mc,
+            Default::default(),
+            false,
+            None,
+            Some((true, true)),
+        )
+        .await
+    }
+
     /// A rig whose module answers a model request short or in full
     /// (`opencode2.short_answers`), whatever `THALAMUS_SHORT_ANSWERS` says.
     async fn start_short(
@@ -216,18 +230,28 @@ impl Rig {
         mc: Option<Arc<super::test_providers::Mc>>,
         short: bool,
     ) -> Self {
-        Self::start_answering(label, mc, Default::default(), false, None, Some(short)).await
+        Self::start_answering(
+            label,
+            mc,
+            Default::default(),
+            false,
+            None,
+            Some((short, false)),
+        )
+        .await
     }
 
-    /// `short`: whether the module answers short (`opencode2.short_answers`); `None`
-    /// takes it from `THALAMUS_SHORT_ANSWERS`, so the whole suite can run either way.
+    /// `answers`: whether the module answers short (`opencode2.short_answers`), and
+    /// whether a request with nothing to ask for goes out without asking
+    /// (`opencode2.unasked_steps`). `None` takes them from `THALAMUS_SHORT_ANSWERS` and
+    /// `THALAMUS_UNASKED_STEPS` (which turns both on), so the whole suite can run each way.
     async fn start_answering(
         label: &str,
         mc: Option<Arc<super::test_providers::Mc>>,
         hosts: crate::opencode2::Hosts,
         claude: bool,
         vault: Option<bool>,
-        short: Option<bool>,
+        answers: Option<(bool, bool)>,
     ) -> Self {
         // The module's warnings, such as a failed read of the session, print with the
         // test output; `THALAMUS_TEST_LOG_LEVEL` (for example `info`) prints more.
@@ -281,13 +305,20 @@ impl Rig {
                 },
             });
         }
+        let (short_answers, unasked_steps) = answers.unwrap_or_else(|| {
+            let unasked = std::env::var_os("THALAMUS_UNASKED_STEPS").is_some();
+            (
+                unasked || std::env::var_os("THALAMUS_SHORT_ANSWERS").is_some(),
+                unasked,
+            )
+        });
         let config = crate::opencode2::Config {
             executable,
             plugin: repo.join("opencode2-plugin/thalamus"),
             providers,
             hosts,
-            short_answers: short
-                .unwrap_or_else(|| std::env::var_os("THALAMUS_SHORT_ANSWERS").is_some()),
+            short_answers,
+            unasked_steps,
         };
         let provider = FakeProvider::with_modules(&["aft", "prefrontal-core"]);
         provider
@@ -3276,6 +3307,144 @@ async fn real_opencode2_a_short_answers_request_is_the_full_answers_request() {
     println!(
         "joined, answered in full: {:?}; answered short: {:?}",
         joined[0], joined[1]
+    );
+}
+
+/// With `unasked_steps` on, a model request that follows a tool result goes out without
+/// asking the module, when the module said ahead that nothing waits for it. The same
+/// three turns (the second and third each with a tool call) run on a module that
+/// answers every request short and on one that lets such a request go. Every message of
+/// every request the model received must be the same bytes on both; on the second, each
+/// request that follows a tool result must report that it went out unasked, and the
+/// module must have been asked for a surface exactly that many times less.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_request_after_a_tool_result_goes_out_without_asking() {
+    let recording = crate::opencode2::retry_observation::start().await;
+    let mut received: Vec<Vec<Vec<String>>> = Vec::new();
+    // What each request's render reported about asking, and how many surfaces the module
+    // was asked for.
+    let mut asked: Vec<Vec<Value>> = Vec::new();
+    let mut surfaces: Vec<usize> = Vec::new();
+    for unasked in [false, true] {
+        let mc = Arc::new(super::test_providers::Mc::default());
+        let label = format!("real-opencode2-unasked-steps-{unasked}");
+        let rig = if unasked {
+            Rig::start_unasked(&label, Some(mc.clone())).await
+        } else {
+            Rig::start_short(&label, Some(mc.clone()), true).await
+        };
+        rig.provider.tool_replies.lock().unwrap().insert(
+            ("aft".into(), "bash".into()),
+            json!({"content": [{"type": "text", "text": "UNASKED_STEP_OUTPUT"}]}),
+        );
+        let binding = rig.binding(if unasked {
+            "ses_unaskedsteps002"
+        } else {
+            "ses_unaskedsteps001"
+        });
+        let mut managed = plan(&["aft", "prefrontal-core"]);
+        managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+        for (n, prompt) in [
+            "A first turn, with no tool.",
+            "EACH_TOOL, then answer.",
+            "EACH_TOOL once more, then answer.",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut send = json!({"prompt": prompt, "send_id": format!("unasked-{n}")});
+            if n == 0 {
+                send["model"] = model();
+                send["plan"] = managed.clone();
+            }
+            let status = rig.turn(&binding, send).await;
+            assert_eq!(status["state"], "completed", "{status}");
+        }
+        let requests: Vec<Vec<String>> = rig
+            .captured_messages()
+            .into_iter()
+            .map(|messages| {
+                messages
+                    .into_iter()
+                    .filter(|message| {
+                        serde_json::from_str::<Value>(message).unwrap()["role"] != "system"
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            requests.len(),
+            5,
+            "one request, then a tool call and its answer in each of two turns: {requests:?}"
+        );
+        // A render's report is sent after its request has gone out.
+        let native = native_of(&rig, &binding);
+        let rows = |kind: &str| -> Vec<Value> {
+            recording
+                .rows(&native)
+                .into_iter()
+                .filter(|row| row["kind"] == kind)
+                .collect()
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        while rows("step_report").len() < requests.len() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a render went unreported: {:?}",
+                rows("step_report")
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        received.push(requests);
+        asked.push(
+            rows("step_report")
+                .into_iter()
+                .map(|row| row["asked"].clone())
+                .collect(),
+        );
+        surfaces.push(rows("surface_decision").len());
+        rig.running.shutdown().await;
+    }
+    assert_eq!(
+        received[0], received[1],
+        "a request that went out without asking differs from the one the module answered"
+    );
+    assert!(
+        received[1][4]
+            .iter()
+            .any(|message| message.contains("UNASKED_STEP_OUTPUT")),
+        "{:?}",
+        received[1][4]
+    );
+    // Asked every time, no request says it went out unasked; the two that follow a tool
+    // result had nothing to ask for.
+    let went_unasked = |asked: &[Value]| -> Vec<bool> {
+        asked
+            .iter()
+            .map(|asked| asked["unasked_at_ms"].is_u64())
+            .collect()
+    };
+    assert_eq!(went_unasked(&asked[0]), [false; 5], "{:?}", asked[0]);
+    for n in [2, 4] {
+        assert!(asked[0][n].get("must").is_none(), "{:?}", asked[0]);
+    }
+    assert_eq!(
+        went_unasked(&asked[1]),
+        [false, false, true, false, true],
+        "{:?}",
+        asked[1]
+    );
+    assert_eq!(
+        surfaces[0],
+        surfaces[1] + 2,
+        "the module was asked for a surface {} times with every request asking, {} times otherwise",
+        surfaces[0],
+        surfaces[1]
+    );
+    println!(
+        "surfaces asked for: {} with every request asking, {} with unasked steps",
+        surfaces[0], surfaces[1]
     );
 }
 

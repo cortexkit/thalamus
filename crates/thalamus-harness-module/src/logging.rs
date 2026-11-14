@@ -211,6 +211,9 @@ pub(crate) fn step_joined(session: &str, report: &serde_json::Value) {
 ///
 /// A request can go out without asking only while `missed` names nothing but a view or
 /// a send that arrived after the last tool call's answer, which then waits one request.
+///
+/// With the host's `unasked_steps` on, a request with nothing to ask for does go out
+/// without asking; its line says `must=- bytes=<n> unasked=true`.
 pub(crate) fn step_asked(session: &str, report: &serde_json::Value) {
     let asked = &report["asked"];
     if !asked.is_object() {
@@ -218,6 +221,10 @@ pub(crate) fn step_asked(session: &str, report: &serde_json::Value) {
     }
     let must = asked["must"].as_str().unwrap_or("-");
     let bytes = Ms(asked["bytes"].as_u64());
+    if asked["unasked_at_ms"].is_u64() {
+        tracing::info!(target: "step_render", session, must, bytes = %bytes, unasked = true, "step asked");
+        return;
+    }
     match asked["missed"].as_str() {
         Some(missed) => {
             tracing::warn!(target: "step_render", session, must, bytes = %bytes, missed, "step asked");
