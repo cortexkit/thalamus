@@ -12,6 +12,9 @@ if [[ $# -lt 1 || $# -gt 2 ]]; then
 fi
 sha="$1"
 shards="${2-3}"
+# KIT_SHORT_ANSWERS, when set, runs every case on a module that answers model requests
+# short (`opencode2.short_answers`); the pass line then says so.
+short_answers="${KIT_SHORT_ANSWERS:+ KIT_SHORT_ANSWERS=1}"
 shard_root="${KIT_SHARD_ROOT:-$HOME/Work/Projects/CortexKit-scratch}"
 subconscious="${KIT_SUBCONSCIOUS_CHECKOUT:-$HOME/Work/Projects/CortexKit/subconscious}"
 here="$(cd "$(dirname "$0")" && pwd -P)"
@@ -79,7 +82,7 @@ for ((index=1; index<=shards; index++)); do
         "KIT_SUBCONSCIOUS_SOURCE=\"\$(cd $sibling && pwd -P)\"; export KIT_SUBCONSCIOUS_SOURCE" \
         'export TMPDIR="${TMPDIR:-/tmp}"' \
         'LINUX_FILTERED_EVIDENCE="$(mktemp -d "$TMPDIR/thalamus-kitshard.XXXXXX")"; export LINUX_FILTERED_EVIDENCE' \
-        "export KIT_CASES=$selected KIT_CASES_MAX=$case_count" \
+        "export KIT_CASES=$selected KIT_CASES_MAX=$case_count$short_answers" \
         'echo "Remote evidence: $LINUX_FILTERED_EVIDENCE"' \
         'cargo fetch --locked --manifest-path probes/harness-llm-runner-conformance/Cargo.toml' \
         'set +e' \
@@ -105,4 +108,4 @@ for ((index=1; index<=shards; index++)); do
     printf '%s\n' "$status" >"$logs/shard-$index.exit"
 done
 python3 "$helper" summarize "$logs" "$sha" "$logs/known-adapter-gaps.txt"
-printf 'KIT_SHARDS_OK %s\n' "$sha"
+printf 'KIT_SHARDS_OK %s%s\n' "$sha" "${KIT_SHORT_ANSWERS:+ short_answers=on}"

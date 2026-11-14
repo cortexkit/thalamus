@@ -185,6 +185,9 @@ the only allowed failures, with reasons; a passing gap must be removed before th
 gate can pass. The pure checks need no build server:
 `python3 -m unittest discover -s probes/harness-llm-runner-conformance -p test_kit_shards.py -v`.
 
+Set `KIT_SHORT_ANSWERS=1` to run every case with the module's `opencode2.short_answers`
+switch on; the pass line then ends `short_answers=on`.
+
 From the Thalamus checkout, on a 16-vCPU Linux job with network access:
 
 ```sh

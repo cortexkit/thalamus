@@ -740,6 +740,12 @@ impl Subject {
             );
         }
         let mut opencode2 = json!({"executable":self.executable,"plugin":self.repo.join("opencode2-plugin/thalamus"),"providers":{"enabled_providers":["conformance",ANTHROPIC_PROVIDER],"provider":{"conformance":{"npm":"@ai-sdk/openai-compatible","name":"Conformance loopback","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models},ANTHROPIC_PROVIDER:{"npm":"@ai-sdk/anthropic","name":"Conformance loopback (Anthropic protocol)","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":anthropic_models}}}});
+        // A run opted into short answers (`KIT_SHORT_ANSWERS`, which `kit-shards.sh` passes
+        // on) has the module answer a model request short when its plugin holds the
+        // session's last one, so every case runs on requests the plugin joins itself.
+        if std::env::var_os("KIT_SHORT_ANSWERS").is_some() {
+            opencode2["short_answers"] = json!(true);
+        }
         // A run opted into the cleared-ride cases loads the cleared-note auth stand-in
         // into the server, reading its routes from the rig's folder.
         if let Some(folder) = &self.cleared_routes {
