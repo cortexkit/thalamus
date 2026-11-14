@@ -10,8 +10,11 @@
 //! - the session's compaction provider handed over a view that isn't applied yet;
 //! - the session's prompt cache is proven expired, which is a cause to ask the provider
 //!   for a view ([`Runner::cache_expired`]);
-//! - the module started while the run was under way, so it has answered no step of the
-//!   run yet (the host's endpoint knows this, and says `fresh`).
+//! - this module instance hasn't had the session's Setup answered (it started while the
+//!   session's run was under way, or the provider refused the last one): the next step
+//!   sends Setup;
+//! - the module has answered no step of the run yet (the host's endpoint knows this,
+//!   and says `fresh`).
 //!
 //! So each settled tool call's answer says whether one of them holds
 //! ([`Runner::step_asks`]), and each answered step says what the plugin can check alone
@@ -39,6 +42,9 @@ pub(crate) struct Asks {
     /// Why this step asked the session's compaction provider for a view, when it did.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rode: Vec<String>,
+    /// This step sent the provider a Setup.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub set_up: bool,
 }
 
 impl Asks {
@@ -50,14 +56,21 @@ impl Asks {
             every_step,
             room_bytes: sized.map(|(request, usable)| usable.saturating_sub(request)),
             rode,
+            set_up: false,
         }
+    }
+
+    /// The same, for a step that sent the provider a Setup when `set_up`.
+    pub(crate) fn set_up(mut self, set_up: bool) -> Self {
+        self.set_up = set_up;
+        self
     }
 }
 
 impl Runner {
     /// Why the session's next model request must ask the module before it goes out, when
-    /// something waits that only a step's answer delivers: `send`, `view` or `cache`.
-    /// `unknown` when it couldn't be read, which asks as well.
+    /// something waits that only a step's answer delivers: `send`, `setup`, `view` or
+    /// `cache`. `unknown` when it couldn't be read, which asks as well.
     pub(crate) fn step_asks(&self, session_ref: &str) -> Option<&'static str> {
         match self.send_waits_for_a_result(session_ref) {
             Ok(true) => return Some("send"),
@@ -65,6 +78,15 @@ impl Runner {
             Err(_) => return Some("unknown"),
         }
         if let Some(compaction) = self.compaction() {
+            // A session whose plan names a compaction provider is set up again by each
+            // module instance, at the first step that instance answers.
+            let managed = match self.session(session_ref) {
+                Ok(session) => session.is_some_and(|session| session.compaction.is_some()),
+                Err(_) => return Some("unknown"),
+            };
+            if managed && !compaction.sessions.set_up_here(session_ref) {
+                return Some("setup");
+            }
             match compaction.sessions.view_waits(session_ref) {
                 Ok(true) => return Some("view"),
                 Ok(false) => {}
@@ -79,6 +101,28 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runner::compaction::rig::{surface, Rig, Shape};
+
+    /// A session whose plan names a compaction provider owes its Setup until this module
+    /// instance has had one answered, and a view the provider hands over waits for the
+    /// session's next step: either makes the next request ask. Once the step has run,
+    /// nothing waits.
+    #[tokio::test]
+    async fn a_session_asks_while_its_setup_is_owed_and_while_a_view_waits() {
+        let shape = Shape::Opencode2;
+        let (system, tools) = surface();
+        let mut rig = Rig::new(shape, shape.turns(0, 6, 3, 1_000)).await;
+        rig.index();
+        assert_eq!(rig.runner.step_asks(&rig.key), Some("setup"));
+        rig.step(&system, &tools).await;
+        assert_eq!(rig.runner.step_asks(&rig.key), None);
+
+        let kept = rig.next() - 6;
+        rig.hand_over(kept).await;
+        assert_eq!(rig.runner.step_asks(&rig.key), Some("view"));
+        rig.step(&system, &tools).await;
+        assert_eq!(rig.runner.step_asks(&rig.key), None);
+    }
 
     /// The room is what is left under the usable window, counted one byte per token, and
     /// none once the request is at or over it.
@@ -96,6 +140,10 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Asks::of(None, Vec::new(), true)).unwrap(),
             serde_json::json!({"every_step": true})
+        );
+        assert_eq!(
+            serde_json::to_value(Asks::of(None, Vec::new(), false).set_up(true)).unwrap(),
+            serde_json::json!({"every_step": false, "set_up": true})
         );
     }
 }

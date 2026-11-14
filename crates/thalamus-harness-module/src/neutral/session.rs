@@ -1079,6 +1079,16 @@ impl Compaction {
         Ok(())
     }
 
+    /// Whether this process has had the session's Setup answered. A session an earlier
+    /// process set up reads as not set up: its next step sends Setup again
+    /// ([`Self::setups`]).
+    pub fn set_up_here(&self, session_ref: &str) -> bool {
+        self.setups
+            .lock()
+            .expect("setups")
+            .contains_key(session_ref)
+    }
+
     /// Whether the provider handed over a view that is accepted and not applied yet: it
     /// applies at the session's next step boundary.
     pub fn view_waits(&self, session_ref: &str) -> Result<bool, String> {

@@ -14,7 +14,9 @@
 import type { Message } from "./render.ts";
 
 // What an answered step said about the requests after it (`Surface.asks`).
-export type AsksAnswer = { every_step?: boolean; room_bytes?: number; rode?: string[] };
+// `set_up`: the step sent the session's compaction provider a Setup, which a module
+// instance does at the first step it answers for a session.
+export type AsksAnswer = { every_step?: boolean; room_bytes?: number; rode?: string[]; set_up?: boolean };
 
 // Why a request must ask, or undefined when it has nothing to ask for.
 export type MustAsk =

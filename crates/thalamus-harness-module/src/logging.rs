@@ -205,7 +205,9 @@ pub(crate) fn step_joined(session: &str, report: &serde_json::Value) {
 ///   was told, and the answer held something: `held:<why>` (the answer wasn't "what you
 ///   hold, plus the new messages": `view_changed` is a view handed over after the last
 ///   tool call was answered), `ride` (a send landed), `rode:<causes>` (the step asked the
-///   compaction provider for a view) or `install` (a plan change).
+///   compaction provider for a view), `setup` (the step sent the provider a Setup),
+///   `install` (a plan change) or `changed:<members>` (members of the answer the plugin
+///   would have reused from the last asked step are no longer the same).
 ///
 /// A request can go out without asking only while `missed` names nothing but a view or
 /// a send that arrived after the last tool call's answer, which then waits one request.

@@ -710,10 +710,14 @@ impl Endpoint {
                         return Ok(json!({"managed": true, "refused": "tool_result_unrecorded"}));
                     }
                     phases.mark("rides");
+                    // Whether this step sent the session's provider a Setup.
+                    let mut set_up = false;
                     let planned = self
                         .step_plan(reference, session, &mut surface, &value)
                         .await;
-                    phases.provider(self.runner.take_step_waits(reference));
+                    let waits = self.runner.take_step_waits(reference);
+                    set_up |= waits.setup_ms.is_some();
+                    phases.provider(waits);
                     let mut planned = match planned? {
                         Ok(planned) => planned,
                         Err(refused) => return Ok(refused),
@@ -743,7 +747,9 @@ impl Endpoint {
                             let again = self
                                 .step_plan(reference, session, &mut surface, &value)
                                 .await;
-                            phases.provider(self.runner.take_step_waits(reference));
+                            let waits = self.runner.take_step_waits(reference);
+                            set_up |= waits.setup_ms.is_some();
+                            phases.provider(waits);
                             planned = match again? {
                                 Ok(planned) => planned,
                                 Err(refused) => return Ok(refused),
@@ -857,7 +863,8 @@ impl Endpoint {
                         planned.as_ref().map(|planned| planned.sized),
                         planned.map(|planned| planned.rode).unwrap_or_default(),
                         surface["limits"].is_object(),
-                    );
+                    )
+                    .set_up(set_up);
                     surface["asks"] = serde_json::to_value(asks).map_err(|_| "shim_unavailable")?;
                 }
                 Ok(surface)

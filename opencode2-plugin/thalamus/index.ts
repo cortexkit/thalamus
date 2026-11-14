@@ -1002,6 +1002,7 @@ export function createThalamus({
   // compaction provider for a view, or a plan change is offered.
   function missedByNotAsking(surface: Surface): string | undefined {
     if (surface.install === true) return "install";
+    if (surface.asks?.set_up === true) return "setup";
     if (surface.asks?.rode?.length) return `rode:${surface.asks.rode.join("+")}`;
     if (surface.held?.same !== true) return `held:${surface.held ? (surface.held as { why?: string }).why ?? "unknown" : "unanswered"}`;
     const rides = surface.held.tail.some((item) => item.item === "entry" && item.parts.some((part) => Array.isArray(part.rides) && part.rides.length > 0));
