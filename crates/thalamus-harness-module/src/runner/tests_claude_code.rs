@@ -900,8 +900,8 @@ async fn an_unchanged_file_with_cleaned_replies_is_read_again_without_a_rewrite(
     // and stores the new reply.
     let rewritten = says("assistant", "§7§ Said otherwise.");
     // Intake refuses a parked session (`host_parked`), so the rewrite below is stored only
-    // if the session isn't parked: make sure of that, as a send taking it up would. The
-    // restarts themselves don't park it.
+    // if the session isn't parked: make sure of that, as a send that wakes a parked
+    // session would. The restarts themselves don't park it.
     let mut session = rig.runner.session(&reference).unwrap().unwrap();
     session.parked = false;
     rig.runner
