@@ -10166,8 +10166,9 @@ async fn opencode2_step_compaction_cost_by_window_size() {
     rig.running.shutdown().await;
 }
 
-/// The plugin's hook time for requests that ask the module and requests after a tool
-/// result that go out unasked, with short answers and unasked steps enabled. Three heads
+/// The plugin's hook time for requests that ask the module and requests that go out
+/// unasked (after a tool result, or at a run's start with nothing waiting), with short
+/// answers and unasked steps enabled. Three heads
 /// hold the same 1,400-message history (about 3 KB per message) under the same compaction
 /// provider as [`opencode2_step_compaction_cost_by_window_size`], keeping the newest 100,
 /// 500 or 1,000 messages on [`wide_model`]. Each turn prompts, calls `bash` once, receives
@@ -10358,11 +10359,9 @@ async fn opencode2_unasked_step_cost_by_window_size() {
                 continue;
             }
             for i in 0..2 {
+                // A run's first request goes out unasked too when its prompt's admission
+                // said nothing waits; one that follows a new view asks.
                 let unasked = asked[i].get("unasked").map(String::as_str) == Some("true");
-                assert!(
-                    !unasked || i == 1,
-                    "a run's first request must ask: {asked:?}"
-                );
                 if i == 1 {
                     post_tool_unasked += usize::from(unasked);
                     if !unasked {
