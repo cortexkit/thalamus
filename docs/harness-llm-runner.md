@@ -269,7 +269,14 @@ prompt.
   sends no second start. Starts wait in memory for an outbox writer so account selection
   never waits on the store; a process crash can lose a pending start, whose reservation
   routing then lets lapse. An auth plugin's `served` report becomes one `attempt`, with
-  the run, served account and credential ids, even without headers. When present, headers
+  the run, served account and credential ids, even without headers. Only after routing's
+  `role.describe` advertises `account_observe_success`, a report confirming the latest
+  admission's account and credential while its run is open also carries
+  `attempt_outcome: {status: "served"}`. This lets routing clear the block that admission
+  was retesting. Unknown capabilities or missing ids leave the plain attempt unchanged;
+  a report after the run ends sends no attempt. Reports reuse their event id on replay,
+  so routing applies a completed reply only once; a different reply on the same admission
+  has its own report sequence and event id. When present, headers
   have lowercased names and carry the known upstream origin. If the plugin served another
   account, the attempt names the reported account and credential (when supplied), but
   carries no headers or origin; a limit or refused-key report for another account is

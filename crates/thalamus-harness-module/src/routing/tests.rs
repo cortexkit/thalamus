@@ -455,6 +455,234 @@ async fn served_without_headers_still_queues_an_attempt_with_the_admitted_ids() 
     assert!(o[1].get("upstream_origin").is_none());
 }
 
+async fn admit_served_sample(fake: &Arc<Fake>) -> Arc<Relay> {
+    let relay = Relay::new(fake.clone());
+    relay
+        .select_with_hint(
+            "s",
+            "r",
+            "anthropic",
+            "opus",
+            None,
+            None,
+            None,
+            Some("served-sample-admission".into()),
+            || 100,
+        )
+        .await;
+    relay
+}
+
+fn success_capability(fake: &Fake) {
+    *fake.capabilities.lock().unwrap() = Some(BTreeSet::from(["account_observe_success".into()]));
+}
+
+#[tokio::test]
+async fn served_with_capability_sends_one_typed_success() {
+    let fake = Fake::new();
+    success_capability(&fake);
+    let relay = admit_served_sample(&fake).await;
+    relay.report(
+        "s",
+        7,
+        &json!({"account_id":"a", "credential_id":"c", "outcome":"served",
+        "headers":{"X-Unknown":"  raw "}}),
+    );
+    let o = fake.observations(2).await;
+    assert_eq!(o.len(), 2, "one start followed by exactly one attempt");
+    assert_start(&o[0], &json!("served-sample-admission"), "r");
+    assert_eq!(
+        o[1],
+        json!({
+            "kind":"attempt", "admission_id":"served-sample-admission",
+            "event_id":"served-sample-admission:7:attempt", "run_id":"r",
+            "served_account_id":"a", "credential_id":"c", "attempt_outcome":{"status":"served"},
+            "headers":{"x-unknown":"  raw "}, "upstream_origin":"upstream"
+        })
+    );
+    cortexkit_role_routing::observe::parse_account_observe_request_serving(
+        &o[1],
+        &["account_observe_success"],
+    )
+    .expect("routing's serving parser accepts the generated success");
+    println!("TYPED_SUCCESS_SAMPLE={}", o[1]);
+}
+
+#[tokio::test]
+async fn served_without_capability_keeps_legacy_bytes() {
+    for capabilities in [
+        None,
+        Some(BTreeSet::new()),
+        Some(BTreeSet::from(["future_group".into()])),
+    ] {
+        let fake = Fake::new();
+        *fake.capabilities.lock().unwrap() = capabilities;
+        let relay = admit_served_sample(&fake).await;
+        relay.report(
+            "s",
+            7,
+            &json!({"account_id":"a", "credential_id":"c", "outcome":"served",
+            "headers":{"X-Unknown":"  raw "}}),
+        );
+        let o = fake.observations(2).await;
+        assert_eq!(o.len(), 2);
+        assert_eq!(serde_json::to_vec(&o[1]).unwrap(), br#"{"admission_id":"served-sample-admission","credential_id":"c","event_id":"served-sample-admission:7:attempt","headers":{"x-unknown":"  raw "},"kind":"attempt","run_id":"r","served_account_id":"a","upstream_origin":"upstream"}"#);
+        println!("PLAIN_ATTEMPT_SAMPLE={}", o[1]);
+    }
+}
+
+#[tokio::test]
+async fn served_uses_capabilities_learned_after_admission() {
+    let fake = Fake::new();
+    *fake.capabilities.lock().unwrap() = None;
+    let relay = admit_served_sample(&fake).await;
+    let report = json!({"account_id":"a", "credential_id":"c", "outcome":"served"});
+    relay.report("s", 7, &report);
+    success_capability(&fake);
+    relay.report("s", 8, &report);
+    let o = fake.observations(3).await;
+    assert_eq!(o.len(), 3);
+    assert!(o[1].get("attempt_outcome").is_none());
+    assert_eq!(o[2]["attempt_outcome"], json!({"status":"served"}));
+}
+
+#[tokio::test]
+async fn served_success_replay_keeps_event_id_but_another_reply_is_distinct() {
+    let fake = Fake::new();
+    success_capability(&fake);
+    let relay = admit_served_sample(&fake).await;
+    let report = json!({"account_id":"a", "credential_id":"c", "outcome":"served"});
+    relay.report("s", 7, &report);
+    relay.report("s", 7, &report);
+    assert_eq!(relay.snapshot()["observations"]["repeated"], 1);
+    let o = fake.observations(2).await;
+    assert_eq!(o.len(), 2, "a pending reply is not sent twice");
+    assert_eq!(o[1]["attempt_outcome"], json!({"status":"served"}));
+    holding(&relay, 0).await;
+    // Routing's replay rule is per event id, not per admission. A delivered replay
+    // retains its id and has no new effect; another completed reply has its own id.
+    relay.report("s", 7, &report);
+    relay.report("s", 8, &report);
+    let o = fake.observations(4).await;
+    assert_eq!(o.len(), 4);
+    assert_eq!(o[1], o[2]);
+    assert_ne!(o[2]["event_id"], o[3]["event_id"]);
+    assert_eq!(o[3]["attempt_outcome"], json!({"status":"served"}));
+}
+
+#[tokio::test]
+async fn served_success_requires_latest_account_and_credential() {
+    let fake = Fake::new();
+    success_capability(&fake);
+    let relay = admit_served_sample(&fake).await;
+    *fake.answer.lock().unwrap() = Ok(json!({"account":{"account_id":"b","credential_id":"d"}}));
+    relay
+        .account_for("s", "r", "anthropic", "opus", None, || 100)
+        .await;
+    for (sequence, account, credential) in [(7, "a", "c"), (8, "b", "other-key"), (9, "b", "d")] {
+        relay.report(
+            "s",
+            sequence,
+            &json!({"account_id":account, "credential_id":credential,
+            "outcome":"served", "headers":{"X-Unknown":"raw"}}),
+        );
+    }
+    let o = fake.observations(5).await;
+    assert_eq!(o.len(), 5);
+    let latest = &o[1]["admission_id"];
+    assert_start(&o[1], latest, "r");
+    for (observation, sequence, account, credential) in
+        [(&o[2], 7, "a", "c"), (&o[3], 8, "b", "other-key")]
+    {
+        assert_eq!(
+            *observation,
+            json!({"kind":"attempt", "admission_id":latest,
+            "event_id":format!("{}:{sequence}:attempt", latest.as_str().unwrap()), "run_id":"r",
+            "served_account_id":account, "credential_id":credential})
+        );
+    }
+    assert_eq!(o[4]["attempt_outcome"], json!({"status":"served"}));
+    assert_eq!(o[4]["admission_id"], *latest);
+}
+
+#[tokio::test]
+async fn served_after_run_end_sends_no_success_or_attempt() {
+    let fake = Fake::new();
+    success_capability(&fake);
+    let relay = admit_served_sample(&fake).await;
+    relay.run_finished("s", "r");
+    relay.report(
+        "s",
+        7,
+        &json!({"account_id":"a", "credential_id":"c", "outcome":"served"}),
+    );
+    let o = fake.observations(2).await;
+    assert_eq!(o.len(), 2);
+    assert_eq!(o[0]["kind"], "admission_started");
+    assert_eq!(o[1]["kind"], "run_finished");
+    assert_eq!(relay.snapshot()["observations"]["total"], 2);
+    assert_eq!(relay.snapshot()["reports"]["ignored_run_ended"], 1);
+}
+
+#[tokio::test]
+async fn served_without_reported_credential_keeps_plain_attempt() {
+    for credential in [None, Some(Value::Null)] {
+        let fake = Fake::new();
+        success_capability(&fake);
+        let relay = admit_served_sample(&fake).await;
+        let mut report = json!({"account_id":"a", "outcome":"served"});
+        if let Some(credential) = credential {
+            report["credential_id"] = credential;
+        }
+        relay.report("s", 7, &report);
+        let o = fake.observations(2).await;
+        assert_eq!(o.len(), 2);
+        assert_eq!(
+            o[1],
+            json!({"kind":"attempt", "admission_id":"served-sample-admission",
+            "event_id":"served-sample-admission:7:attempt", "run_id":"r",
+            "served_account_id":"a", "credential_id":"c"})
+        );
+    }
+}
+
+#[tokio::test]
+async fn served_with_empty_binding_id_keeps_plain_attempt() {
+    for (admission, account, credential) in [("", "a", "c"), ("ad", "", "c"), ("ad", "a", "")] {
+        let fake = Fake::new();
+        success_capability(&fake);
+        *fake.answer.lock().unwrap() =
+            Ok(json!({"account":{"account_id":account,"credential_id":credential}}));
+        let relay = Relay::new(fake.clone());
+        relay
+            .select_with_hint(
+                "s",
+                "r",
+                "anthropic",
+                "opus",
+                None,
+                None,
+                None,
+                Some(admission.into()),
+                || 100,
+            )
+            .await;
+        relay.report(
+            "s",
+            7,
+            &json!({"account_id":account, "credential_id":credential, "outcome":"served"}),
+        );
+        let o = fake.observations(2).await;
+        assert_eq!(o.len(), 2);
+        assert_eq!(
+            o[1],
+            json!({"kind":"attempt", "admission_id":admission,
+            "event_id":format!("{admission}:7:attempt"), "run_id":"r",
+            "served_account_id":account, "credential_id":credential})
+        );
+    }
+}
+
 /// Another account's reply identifies which account the plugin actually used,
 /// but its quota headers must not be attributed to the admitted account. Limits
 /// and key refusals for that other account cannot be attached to this admission.

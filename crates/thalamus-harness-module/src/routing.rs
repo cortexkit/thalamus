@@ -1597,6 +1597,42 @@ impl Relay {
                 let mut attempt = json!({"run_id": admission.run,
                     "served_account_id": admission.account.account_id,
                     "credential_id": admission.account.credential_id});
+                // Success can clear the block this admission was retesting. Only claim
+                // it for the credential the plugin actually confirms, and only after
+                // routing's describe has established that it reads the typed member.
+                // An unknown capability snapshot keeps the legacy attempt unchanged.
+                if report["credential_id"].as_str()
+                    == Some(admission.account.credential_id.as_str())
+                    && !admission.id.is_empty()
+                    && !admission.account.account_id.is_empty()
+                    && !admission.account.credential_id.is_empty()
+                    && self
+                        .provider
+                        .capabilities(&admission.module)
+                        .as_ref()
+                        .is_some_and(|names| {
+                            names.contains(
+                                cortexkit_role_routing::capabilities::ACCOUNT_OBSERVE_SUCCESS,
+                            )
+                        })
+                {
+                    use cortexkit_role_routing::{
+                        attempt::{AttemptOutcome, AttemptStatus},
+                        observe::{AccountObserveRequest, ObserveKind},
+                    };
+                    attempt = serde_json::to_value(
+                        AccountObserveRequest::new(
+                            format!("{}:{seq}:attempt", admission.id),
+                            ObserveKind::Attempt,
+                        )
+                        .with_admission_id(&admission.id)
+                        .with_run_id(&admission.run)
+                        .with_served_account_id(&admission.account.account_id)
+                        .with_credential_id(&admission.account.credential_id)
+                        .with_attempt_outcome(AttemptOutcome::new(AttemptStatus::Served)),
+                    )
+                    .expect("a typed account attempt serializes");
+                }
                 if let Some(headers) = report["headers"].as_object() {
                     let headers: serde_json::Map<String, Value> = headers
                         .iter()
