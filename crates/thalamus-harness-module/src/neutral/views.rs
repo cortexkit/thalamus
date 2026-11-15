@@ -428,8 +428,7 @@ impl Views {
         Ok(())
     }
 
-    /// Whether the applied or pending view names a message before the window
-    /// `entries` were read as: then the step reads the whole transcript.
+    /// Whether the applied or pending view needs entries outside the kept window.
     pub fn reaches_outside(&self, entries: &[Entry], window: Option<&WindowBase>) -> bool {
         [self.applied.as_ref(), self.pending.as_ref()]
             .into_iter()

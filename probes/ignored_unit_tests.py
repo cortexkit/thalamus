@@ -233,6 +233,7 @@ LOCAL_HOST_BINARY = {
     # the module with no permission prompt and its result reaching the model.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_plan_without_edit_runs_its_apply_patch",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_renders_its_compaction_view",
+    "thalamus-harness-module runner::tests_opencode2_real::view_window::real_opencode2_undo_view_reopens_an_earlier_cut_without_a_whole_read",
     # OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN and python3: a view edits real
     # image-bearing tool results, including kept rows restored below a marker.
     "thalamus-harness-module runner::tests_opencode2_real::tool_result_views::real_opencode2_tool_result_view_replaces_output_then_removes_attachments",

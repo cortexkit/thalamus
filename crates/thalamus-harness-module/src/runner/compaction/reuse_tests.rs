@@ -10,6 +10,58 @@ use serde_json::Value;
 
 use super::rig::{surface, Rig, Shape};
 
+#[test]
+fn a_view_edit_before_its_own_cut_is_accepted_and_ignored() {
+    use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
+    use cortexkit_role_compaction::view::{Edit, EditOp, View};
+
+    let rows = Shape::Opencode2.turns(0, 3, 1, 1_000);
+    let entries = crate::neutral::opencode2::entries(&rows, 1, &Default::default()).unwrap();
+    let view = View::seal(
+        1,
+        vec![
+            Edit::new(
+                1,
+                EditOp::Cut {
+                    through: entries[3].mid.clone(),
+                },
+            ),
+            Edit::new(
+                1,
+                EditOp::Drop {
+                    mid: entries[0].mid.clone(),
+                    part: None,
+                },
+            ),
+        ],
+    );
+    let result = cortexkit_compaction_view::render::plan_view(
+        &entries,
+        &view,
+        &ProviderRules::new(SignedParts::None, EditCost::Suffix),
+        cortexkit_compaction_view::rules::Floor::none(),
+    );
+    let cut_only = View::seal(
+        1,
+        vec![Edit::new(
+            1,
+            EditOp::Cut {
+                through: entries[3].mid.clone(),
+            },
+        )],
+    );
+    assert_eq!(
+        result.unwrap(),
+        cortexkit_compaction_view::render::plan_view(
+            &entries,
+            &cut_only,
+            &ProviderRules::new(SignedParts::None, EditCost::Suffix),
+            cortexkit_compaction_view::rules::Floor::none()
+        )
+        .unwrap()
+    );
+}
+
 /// The two sessions, and the system text and tools their requests are handed.
 struct Pair {
     kept: Rig,

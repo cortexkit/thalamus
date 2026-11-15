@@ -767,6 +767,21 @@ impl Runner {
         line: &Line,
         messages: &mut usize,
     ) -> Result<Vec<Entry>, Why> {
+        self.entries_at_checked(session_ref, session, at, window, line, messages, false)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn entries_at_checked(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        at: &[(u64, String)],
+        window: &Window<'_>,
+        line: &Line,
+        messages: &mut usize,
+        verify: bool,
+    ) -> Result<Vec<Entry>, Why> {
         let mids: Vec<String> = at.iter().map(|(_, mid)| mid.clone()).collect();
         let mut rows = self.host_messages(session_ref, session, &mids).await?;
         *messages += mids.len();
@@ -824,6 +839,9 @@ impl Runner {
                 return Err("a tool call's result isn't in the messages after it");
             }
         }
+        if verify {
+            self.verify_view_rows(session_ref, session, &rows)?;
+        }
         // Every message read, oldest first: what the runner's facts are read for, and
         // where results are taken from.
         let read: Vec<Value> = order.values().map(|mid| rows[mid].clone()).collect();
@@ -839,6 +857,128 @@ impl Runner {
             entries.push(entry);
         }
         Ok(entries)
+    }
+
+    fn verify_view_rows(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        rows: &HashMap<String, Value>,
+    ) -> Result<(), Why> {
+        let indexed = self
+            .store
+            .read(session_ref, |tx| {
+                tx.entry_indexes_by_mid(
+                    &session.lineage,
+                    &rows.keys().map(String::as_str).collect::<Vec<_>>(),
+                )
+            })
+            .map_err(|_| INDEX_UNREADABLE)?;
+        if indexed.len() != rows.len() {
+            return Err("the read names a message the index holds nowhere before the cut");
+        }
+        let profile = crate::compaction::serializer_profile(&session.harness)
+            .ok_or("the session's harness has no serializer")?;
+        for entry in indexed {
+            let row = &rows[&entry.mid];
+            let body = if session.harness == crate::claude_code::HARNESS {
+                &row["message"]
+            } else {
+                row
+            };
+            if crate::runner::store::harness_content::served_if_unchanged(
+                profile,
+                session.cleans_replies(),
+                body,
+                &entry.entry_digest,
+            )
+            .map_err(|_| "a message the host served can't be checked")?
+            .is_none()
+            {
+                return Err("a message the index names changed in the host");
+            }
+        }
+        Ok(())
+    }
+
+    /// Reopen a window at a view's earlier cut. Resolve the cut's id through the
+    /// index, verify its host body's digest and number its parts from the stored row,
+    /// as a provider's message-id read does. Only the suffix after the cut is listed.
+    pub(super) async fn earlier_view_window(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        through: &str,
+    ) -> Result<Option<(Vec<super::Row>, Vec<Entry>, WindowBase)>, NotRead> {
+        let (cut, written) = self
+            .store
+            .read(session_ref, |tx| {
+                let cut = tx.entry_ordinal(&session.lineage, through)?;
+                cut.map(|cut| {
+                    tx.runner_written_through(&session.lineage, cut)
+                        .map(|written| (cut, written))
+                })
+                .transpose()
+            })
+            .map_err(|_| INDEX_UNREADABLE)?
+            .ok_or("the read names a message the index holds nowhere before the cut")?;
+        let line = Line { cut, written };
+        let ordinal = line
+            .mapped(cut)
+            .ok_or("the view's cut is not a host entry")?;
+        let Some(rows) = self
+            .host_rows(session_ref, session, Some(through))
+            .await
+            .map_err(|_| HOST_UNREADABLE)?
+        else {
+            return Ok(None);
+        };
+        let mut base = WindowBase {
+            through: through.to_owned(),
+            ordinal,
+            checkpoint: 0,
+        };
+        let entries = self
+            .map_rows(session_ref, session, &rows, Some(&base))
+            .await
+            .map_err(|_| HOST_UNREADABLE)?;
+        let window = Window {
+            rows: &rows,
+            entries: &entries,
+            base: &base,
+        };
+        let read = self
+            .entries_at_checked(
+                session_ref,
+                session,
+                &[(ordinal, through.to_owned())],
+                &window,
+                &line,
+                &mut 0,
+                true,
+            )
+            .await?;
+        let mut waits = Waits::default();
+        self.numbered_from_rows(session_ref, session, read, &line, &mut waits, false)
+            .await?;
+        loop {
+            let progress = self.number_fill.progress.notified();
+            if let Some(checkpoint) = self
+                .store
+                .read(session_ref, |tx| tx.numbers_through(cut, Some(through)))
+                .map_err(|_| NUMBERS_UNREADABLE)?
+            {
+                base.checkpoint = checkpoint;
+                break;
+            }
+            self.wait_for_numbers(session_ref, &mut waits, progress)
+                .await?;
+        }
+        let entries = self
+            .map_rows(session_ref, session, &rows, Some(&base))
+            .await
+            .map_err(|_| HOST_UNREADABLE)?;
+        Ok(Some((rows, entries, base)))
     }
 
     /// Each of `entries` with the numbers requests recorded for it, if any did.

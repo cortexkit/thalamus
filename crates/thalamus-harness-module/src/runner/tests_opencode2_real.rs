@@ -2266,6 +2266,8 @@ async fn read_as_the_whole_transcript(
     answer
 }
 
+mod view_window;
+
 /// How core starts a fresh head: `harness.host_start` applies the plan under the session
 /// id core chose, creating that session on the shared server with no message and no run;
 /// `session.adopt` confirms the plan; the first turn is a later plain send.

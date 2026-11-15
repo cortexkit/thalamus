@@ -343,8 +343,9 @@ impl Runner {
     /// and how both were read. A step reads only the window after the applied view's
     /// cut, so its work follows what the view keeps, not the session's whole history.
     /// Before a session's first cut, its window starts at the session's start. A whole
-    /// read remains for a moved session that lost its view, a cut no longer on the
-    /// session's path (a revert), or a view naming a message before the window.
+    /// read remains for a moved session that lost its view or a cut no longer on the
+    /// session's path (a revert), or an edit at or before a view's own cut. An earlier
+    /// view cut reopens only the window after that cut.
     async fn compaction_transcript(
         &self,
         session_ref: &str,
@@ -421,19 +422,84 @@ impl Runner {
         } else {
             WholeTranscriptReason::CutNotOnPath
         };
-        let base = match (state.base, cut) {
-            (Some(base), _) => Some((Some(base), None)),
-            (None, Some(cut)) => self
+        let mut unindexed = Vec::new();
+        let earlier = if let Some(base) = &state.base {
+            let mut cuts = self
+                .compaction()
+                .map(|compaction| compaction.sessions.view_cuts(session_ref))
+                .transpose()
+                .map_err(unavailable)?
+                .unwrap_or_default();
+            cuts.sort();
+            cuts.dedup();
+            let candidates = self
+                .store
+                .read(session_ref, |tx| {
+                    cuts.iter()
+                        .filter(|cut| **cut != base.through)
+                        .map(|cut| {
+                            let ordinal = match tx.entry_ordinal(&session.lineage, cut)? {
+                                Some(at) => {
+                                    let written =
+                                        tx.runner_written_through(&session.lineage, at)?;
+                                    (!written.contains(&at)).then_some(at - written.len() as u64)
+                                }
+                                None => None,
+                            };
+                            Ok((cut.clone(), ordinal))
+                        })
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .map_err(|error| unavailable(format!("the runner store is unreadable: {error}")))?;
+            let mut earliest = None;
+            for (mid, ordinal) in candidates {
+                let Some(ordinal) = ordinal else {
+                    // A newly accepted view can name a later message intake has not
+                    // indexed yet. The ordinary window can still hold and answer it.
+                    unindexed.push(mid);
+                    continue;
+                };
+                if ordinal < base.ordinal && earliest.as_ref().is_none_or(|(at, _)| ordinal < *at) {
+                    earliest = Some((ordinal, mid));
+                }
+            }
+            earliest.map(|(_, mid)| mid)
+        } else {
+            None
+        };
+        let reopened = match earlier {
+            Some(mid) => match self.earlier_view_window(session_ref, session, &mid).await {
+                Ok(Some(read)) => Some(read),
+                Ok(None) => {
+                    let read = self
+                        .whole_transcript_for(
+                            session_ref,
+                            session,
+                            WholeTranscriptReason::CutNotOnPath,
+                        )
+                        .await
+                        .map(whole)?;
+                    self.check_message_numbers(session_ref, session, &read.entries, false);
+                    return Ok(read);
+                }
+                Err(why) => return Err(self.view_read_refused(session_ref, &[mid], why)),
+            },
+            None => None,
+        };
+        let base = match (reopened, state.base, cut) {
+            (Some((rows, entries, base)), _, _) => Some((Some(base), Some((rows, entries, None)))),
+            (None, Some(base), _) => Some((Some(base), None)),
+            (None, None, Some(cut)) => self
                 .derived_window(session_ref, session, &cut)
                 .await?
                 .map(|(rows, entries, base)| (Some(base), Some((rows, entries, None)))),
             // After an undo drops a moved session's view, its remaining messages still
             // use the move's checkpoint. They cannot be numbered from zero.
-            (None, None) if moved_without_cut => None,
+            (None, None, None) if moved_without_cut => None,
             // Before the first cut the window starts at the session's start. Keep
             // its mapped entries too, rather than treating an ordinary read as a
             // whole-transcript fallback.
-            (None, None) => Some((None, None)),
+            (None, None, None) => Some((None, None)),
         };
         if let Some((base, derived)) = base {
             let read = match derived {
@@ -477,8 +543,17 @@ impl Runner {
                         sizes,
                     });
                 }
-                reason = WholeTranscriptReason::ViewOutsideWindow;
+                reason = WholeTranscriptReason::EditBeforeOwnCut;
             }
+        }
+        if !unindexed.is_empty() {
+            return Err(self.view_read_refused(
+                session_ref,
+                &unindexed,
+                before::NotRead::Failed(
+                    "the read names a message the index holds nowhere before the cut",
+                ),
+            ));
         }
         let read = self
             .whole_transcript_for(session_ref, session, reason)
@@ -487,6 +562,36 @@ impl Runner {
         let window = matches!(reason, WholeTranscriptReason::NoWindow);
         self.check_message_numbers(session_ref, session, &read.entries, window);
         Ok(read)
+    }
+
+    fn view_read_refused(
+        &self,
+        session_ref: &str,
+        mids: &[String],
+        why: before::NotRead,
+    ) -> Refusal {
+        let params = json!({"select": {"by": "mids", "mids": mids}, "detail": "full"});
+        let selection = crate::neutral::serve::selection(
+            cortexkit_role_compaction::ops::SESSION_ENTRIES,
+            &params,
+        );
+        match why {
+            before::NotRead::Failed(why) => self.read_failed(session_ref, &selection, why, &params),
+            before::NotRead::Filling => {
+                tracing::info!(target: "compaction", session = session_ref,
+                    "a view before the window was refused: its part numbers are still being filled");
+                self.number_fill_refused(session_ref);
+                index_filling()
+            }
+            before::NotRead::NumbersUnknown { tags } => {
+                tracing::info!(target: "compaction", session = session_ref,
+                    "a view before the window was refused: its part numbers can't be placed");
+                numbers_unknown(tags)
+            }
+            before::NotRead::Invalid(refusal) => {
+                Refusal::new(&refusal.code, &refusal.message, refusal.detail)
+            }
+        }
     }
 
     /// The window after a moved session's first cut, numbered from its provider's
@@ -1708,8 +1813,7 @@ impl Runner {
             .is_none()
         {
             // The first view is checked over the window after its own cut, numbered from
-            // the provider's checkpoint, so a long moved history isn't read whole; over the
-            // whole transcript when the view names a message before its cut.
+            // the provider's checkpoint, so a long moved history isn't read whole.
             let version = waiting.view.version;
             let cut = crate::neutral::views::cut_through(&waiting.view).cloned();
             let window = match &cut {
@@ -1737,18 +1841,22 @@ impl Runner {
             };
             // The entries after the move's cut, numbered as the installed view numbers them:
             // from above the provider's checkpoint.
-            let mut after_cut = window.map(|(entries, _)| entries);
+            let mut after_cut = window.as_ref().map(|(entries, _)| entries.clone());
             if matches!(
                 installed,
                 Err(crate::neutral::views::InstallRefusal::Outside(_))
             ) {
-                let (entries, _) = self
-                    .compaction_entries_as(
-                        session_ref,
-                        session,
-                        Read::Whole(WholeTranscriptReason::MovedFirstView),
-                    )
-                    .await?;
+                // A missing window still needs history-path recovery. With a window
+                // after the view's own cut, only a pre-cut edit can reach outside it.
+                let reason = if window.is_some() {
+                    WholeTranscriptReason::EditBeforeOwnCut
+                } else {
+                    WholeTranscriptReason::MovedFirstView
+                };
+                let entries = self
+                    .compaction_entries_as(session_ref, session, Read::Whole(reason))
+                    .await?
+                    .0;
                 installed = compaction
                     .sessions
                     .install_moved(
@@ -2340,6 +2448,8 @@ mod surface_tests;
 mod tag_lookup_tests;
 #[cfg(test)]
 mod undo_tests;
+#[cfg(test)]
+mod view_window_tests;
 mod waits;
 #[cfg(test)]
 mod waits_tests;
@@ -2575,7 +2685,9 @@ enum Read<'a> {
 pub(super) enum WholeTranscriptReason {
     NoWindow,
     CutNotOnPath,
+    #[cfg(test)]
     ViewOutsideWindow,
+    EditBeforeOwnCut,
     StaleWindow,
     ProviderRead,
     MovedFirstView,
@@ -2588,7 +2700,9 @@ impl WholeTranscriptReason {
             Self::CutNotOnPath => {
                 "the window's base or cut is no longer in the host's history or the runner's index"
             }
+            #[cfg(test)]
             Self::ViewOutsideWindow => "a view names a message outside the window",
+            Self::EditBeforeOwnCut => "a view edit names a message at or before its own cut",
             Self::StaleWindow => "the step found the window no longer the session's history",
             Self::ProviderRead => "a provider read the window can't answer",
             Self::MovedFirstView => "a moved session's first view reaches outside its window",

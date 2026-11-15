@@ -160,7 +160,7 @@ impl Tx<'_> {
     /// A message without numbered parts says nothing of the count, so the rows before
     /// it are read back to the newest one with a number, which must follow it with no
     /// row missing. That reads the run of such messages, never more.
-    pub(super) fn numbers_through(
+    pub(crate) fn numbers_through(
         &self,
         ordinal: u64,
         mid: Option<&str>,

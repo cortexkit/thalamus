@@ -2241,8 +2241,7 @@ impl Compaction {
             .map_err(|error| error.to_string())
     }
 
-    /// Whether the session's applied or pending view names a message before the window
-    /// `entries` were read as, so the step reads the whole transcript instead.
+    /// Whether the session's applied or pending view needs entries outside the window.
     pub fn reaches_outside(
         &self,
         session_ref: &str,
@@ -2254,6 +2253,18 @@ impl Compaction {
                 .read(session_ref)?
                 .views
                 .reaches_outside(entries, window))
+    }
+
+    /// Cuts of both views in play. After an undo a pending view may start before
+    /// the kept window, so the runner must choose the earliest surviving cut.
+    pub fn view_cuts(&self, session_ref: &str) -> Result<Vec<String>, String> {
+        let views = self.read(session_ref)?.views;
+        Ok([views.applied.as_ref(), views.pending.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter_map(super::views::cut_through)
+            .cloned()
+            .collect())
     }
 
     /// Install the first view of a session moved here from another host, with the
