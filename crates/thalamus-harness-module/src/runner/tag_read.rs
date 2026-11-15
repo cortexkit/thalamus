@@ -295,10 +295,11 @@ impl Runner {
             .map_err(|_| Refusal::transient("a transcript entry cannot be read right now"))?;
         let mut answer = json!({"entry": entry, "part": index});
         // A part the host wrote is never a citation of the person: the answer says so
-        // (with its code, when it has one) while the runner's switch is on.
+        // (with its code, when it has one) while the runner's switch is on. The entry's
+        // facts name parts by the projection's keys, so the stored key is translated first.
         if self.host_parts_on() {
-            let key = &stored[index as usize];
-            if let Some(code) = super::host_parts::tag_read_host(&session.harness, &entry, key) {
+            let key = codec.display_part_key(&entry["message"], &stored[index as usize]);
+            if let Some(code) = super::host_parts::tag_read_host(&session.harness, &entry, &key) {
                 answer["host"] = json!(true);
                 if let Some(code) = code {
                     answer["host_code"] = json!(code);

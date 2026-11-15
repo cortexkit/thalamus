@@ -508,8 +508,9 @@ lists them as `host_parts` by stored part key, and the display row marks the sam
 OpenCode 2.2.3's three fixed continuation sentences carries a code:
 `continued_after_interruption`, `continued_after_output_limit` or
 `continued_after_restart`. A delivery receipt naming a runner send excludes the row,
-even if its words match. Reads, display rows and `tag_read` name the same text part;
-other synthetic notes keep only the uncoded `tag_read` host fact. Compaction entries
+even if its words match. Reads, display rows and `tag_read` name the same text part by
+the key the contract's projection gives it, `0`; compaction entries name it by its
+stored key, `text`. Other synthetic notes keep only the uncoded `tag_read` host fact. Compaction entries
 carry those three facts on pages and notices only after this process's Setup read
 `compaction-host-parts/v1` in the provider's catalog. The marks are outside every
 checksum and part digest; providers without the declaration receive the old bytes.

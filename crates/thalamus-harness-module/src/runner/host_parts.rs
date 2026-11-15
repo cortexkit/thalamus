@@ -24,9 +24,17 @@ use serde_json::Value;
 
 impl Runner {
     /// The host-written parts of entry `mid` of `session`, whose role the index recorded
-    /// as `role`, keyed as its stored parts are and in their order. Empty while the switch
-    /// is off or for any entry but a user message. Body facts come from the entry codec;
-    /// journal-only facts come from the harness's reader.
+    /// as `role`, in their stored order. Empty while the switch is off or for any entry
+    /// but a user message. Body facts come from the entry codec; journal-only facts come
+    /// from the harness's reader.
+    ///
+    /// Each fact names its part by the key the llm-runner contract's projection gives that
+    /// part, which is the key the part carries on a display row: a reader applies a read
+    /// entry's fact to the projected part with the same key. That is the stored part key
+    /// except where the host's codec says otherwise (`EntryCodec::display_part_key`):
+    /// OpenCode 2 stores a native `synthetic` message's one text under `text`, and the
+    /// projection keys it `0`. The compaction contract names the same part by its stored
+    /// key, so compaction's facts are built from the codec, never from here.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn host_parts_of(
         &self,
@@ -42,17 +50,20 @@ impl Runner {
         }
         let codec = super::store::entry_codec::for_session(session)
             .map_err(|_| Refusal::transient("the entry codec is unreadable"))?;
-        if let Some(parts) = codec.host_parts(message) {
-            return Ok(if sent { Vec::new() } else { parts });
-        }
-        self.store
-            .snapshot(session_ref, |tx| {
+        let mut parts = match codec.host_parts(message) {
+            Some(_) if sent => Vec::new(),
+            Some(parts) => parts,
+            None => self.store.snapshot(session_ref, |tx| {
                 tx.content_reader()?
                     .host_parts(&[mid])
                     .map(|mut found| found.remove(mid).unwrap_or_default())
                     .map_err(rusqlite::Error::InvalidParameterName)
-            })
-            .map_err(Into::into)
+            })?,
+        };
+        for fact in &mut parts {
+            fact.part = codec.display_part_key(message, &fact.part);
+        }
+        Ok(parts)
     }
 }
 
@@ -73,7 +84,8 @@ pub(super) fn mark_row(row: &mut DisplayRow, facts: &[HostPart]) {
     }
 }
 
-/// The host fact of a `tag_read` answer whose part is stored under `key` in `entry`, an
+/// The host fact of a `tag_read` answer whose part the contract's projection keys `key`
+/// in `entry` (the key the entry's own `host_parts` use), an
 /// opted-in read entry of a session on `harness` as the answer serves it: `Some` with the
 /// part's code (or none) when the part is host-written, from the entry's own `host_parts`
 /// or because the entry is OpenCode 2's native `synthetic` message; `None` when the part

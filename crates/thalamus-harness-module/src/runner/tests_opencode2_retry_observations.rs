@@ -189,9 +189,11 @@ async fn cut(
             .iter()
             .find(|entry| entry["mid"] == row["id"])
             .unwrap_or_else(|| panic!("the stored host row was not indexed: {row}; {after}"));
+        // A read names the part by the projection's key; the compaction page below names
+        // the same part by its stored key.
         assert_eq!(
             entry["host_parts"],
-            json!([{"part": "text", "host_code": code}])
+            json!([{"part": "0", "host_code": code}])
         );
         if managed {
             let mut provider = binding.clone();
@@ -209,7 +211,10 @@ async fn cut(
                     json!({"select": {"by": "mids", "mids": [row["id"]]}, "detail": "full"}),
                 )
                 .await;
-            assert_eq!(page["entries"][0]["host_parts"], entry["host_parts"]);
+            assert_eq!(
+                page["entries"][0]["host_parts"],
+                json!([{"part": "text", "host_code": code}])
+            );
         }
     }
     let timeline = recording.rows(&native);
