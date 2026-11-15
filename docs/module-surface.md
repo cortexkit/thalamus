@@ -389,6 +389,22 @@ numbers answer no read yet, so a difference never degrades health. Proven by
 `health::tests::message_numbers_differ_is_reported_without_degrading_health` and
 `runner::compaction::numbers_tests::a_row_that_differs_from_the_mapped_numbers_is_logged_and_counted_once`.
 
+Beside it the metrics report two counts of the background fill that gives the messages
+below a session's compaction cut their part numbers in that index, both since the
+module started:
+
+- `numbers_unfillable`: how many sessions the fill gave up on. It counts each old
+  message's numbered parts down from the session's window, and at the session's first
+  message the count must arrive at number 1 (after a move's cut: one above the move's
+  checkpoint). When it doesn't, the rows the fill wrote are deleted and the session is
+  logged once as a WARN `numbers_unfillable` with both numbers.
+- `message_numbers_refilled`: how many times a read found a row that didn't fit its
+  message and had the rows from there down filled again.
+
+Neither degrades health. Proven by
+`health::tests::message_numbers_differ_is_reported_without_degrading_health` and
+`runner::compaction::number_fill_tests`.
+
 When the runner is ready, the metrics also report `hook_times`: for OpenCode 2 and Pi,
 how long the plugin's or extension's hook took before each model request, as the hook
 itself reported after the request went out. Each host that reported a request since the
