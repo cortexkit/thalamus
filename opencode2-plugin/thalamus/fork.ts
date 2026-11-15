@@ -10,12 +10,36 @@
 // was prepared, whatever the head has sent since. A head whose request of that moment is
 // no longer kept has no base: the fork is refused (`fork_base_unavailable`) rather than
 // answered from another request.
+//
+// A head the plugin keeps no request of at all is different: OpenCode unloads a
+// directory's plugins after an idle hour, and a replaced server starts with nothing kept.
+// That head's own next request would be rendered in full from its stored rows, so the
+// fork's base is rendered the same way (`rebuiltBase` in index.ts).
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Message } from "./render.ts";
+import { restoreRow } from "./restore.ts";
+import type { ModelRef, StoredRow } from "./host.ts";
 
 // The module's refusal when a fork has no base.
 export const FORK_BASE_UNAVAILABLE = "fork_base_unavailable";
+
+// The model messages OpenCode builds for a session's stored rows from its newest
+// compaction marker on, as it hands them to the hook. Each row is rebuilt with
+// OpenCode's own member order (`"handed"`), which is not the order restore.ts writes for
+// a row kept below the marker. The marker row itself is OpenCode's summary of what came
+// before, which it sends as a user message carrying the marker's id.
+export function rebuildFromMarker(rows: readonly StoredRow[], model: ModelRef): Message[] {
+  return rows.flatMap((row): Message[] => {
+    if (row.type === "compaction") {
+      const summary = (row as { summary?: unknown }).summary;
+      return typeof summary === "string" && summary !== ""
+        ? [{ id: row.id, role: "user", content: [{ type: "text", text: summary }] } as Message]
+        : [];
+    }
+    return restoreRow(row, model, undefined, "handed");
+  });
+}
 
 // The fork's own messages: from the child session's request messages, the ones built
 // from the rows the module lists for the fork's branch (`kept`, its earlier questions and

@@ -727,6 +727,78 @@ impl Runner {
         answer
     }
 
+    /// Answer the plugin what a fork's base is rendered from when the plugin kept none
+    /// of the head's requests: its instance was unloaded after an idle hour, or the server
+    /// was replaced, and the head has sent nothing since. The head's own next request
+    /// would be rendered in full from its stored messages then, and the base is rendered
+    /// the same way, from what this answers: the head's system text and tools, and the
+    /// plan, notes and lowering rules its last request went out under.
+    ///
+    /// Those are what is in force now: a view or a plan change handed over since the
+    /// head's last request waits for its next one. Nothing of the head changes here: no
+    /// messages are taken in, its provider is sent nothing, no view is applied, no send
+    /// lands and no request is recorded. `model` is the model the fork's request goes to,
+    /// which is the head's.
+    ///
+    /// Refused `fork_base_unavailable` when the head has stored a message since the fork
+    /// was prepared: its stored messages then hold more than the base, and it will soon
+    /// have sent a request the plugin keeps. The plugin asks only before a fork's first
+    /// question, so this is not one of the fork's model requests.
+    pub(crate) async fn fork_base(&self, flight: &Flight, model: Option<&str>) -> Value {
+        match self.fork_base_surface(flight, model).await {
+            Ok(surface) => surface,
+            Err(refusal) => {
+                tracing::info!(target: "runner", fork = %flight.fork_id, code = %refusal.code,
+                    message = %refusal.message, "a fork's base could not be rebuilt from its head's stored messages");
+                json!({"managed": true, "refused": refusal.code})
+            }
+        }
+    }
+
+    async fn fork_base_surface(
+        &self,
+        flight: &Flight,
+        model: Option<&str>,
+    ) -> Result<Value, Refusal> {
+        let head = flight.session_ref.as_str();
+        let session = self
+            .session(head)?
+            .ok_or_else(|| base_unavailable("the fork's head is gone"))?;
+        let newest = self
+            .store
+            .read(head, |tx| tx.newest_host_mid(&session.lineage))?;
+        if newest.as_deref() != flight.step["at"].as_str() {
+            return Err(base_unavailable(
+                "the head has stored messages since the fork was prepared",
+            ));
+        }
+        let mut surface = self.surface_in_effect(head).await?;
+        surface["managed"] = json!(true);
+        match self.plan_in_force(head).await? {
+            Some((plan, view_version, render_epoch)) => {
+                surface["plan"] = serde_json::to_value(&plan).map_err(crate::Error::from)?;
+                surface["view_version"] = json!(view_version);
+                surface["render_epoch"] = json!(render_epoch);
+            }
+            // A head without a compaction provider renders from its own messages, with
+            // the sends its history put on tool results and without the signed reasoning
+            // its signed floor retired, as its own requests do.
+            None => {
+                let rides = self.request_ride_plan(head)?;
+                let drops = self.floor_drops(head, None).await?;
+                if let Some(plan) =
+                    crate::runner::request_rides::RidePlan::with_drops(rides, &drops)
+                {
+                    surface["ride_plan"] =
+                        serde_json::to_value(&plan).map_err(crate::Error::from)?;
+                }
+            }
+        }
+        self.answer_turn_notes(head, &mut surface, model)?;
+        self.answer_plan_notes(head, &mut surface)?;
+        Ok(surface)
+    }
+
     /// Whether the head still holds, on its current history line, the message `flight`'s
     /// fork was prepared at. A head or a line that can't be read is one that doesn't.
     fn fork_base_stands(&self, flight: &Flight) -> bool {

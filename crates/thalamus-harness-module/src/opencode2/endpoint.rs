@@ -1145,6 +1145,12 @@ impl Endpoint {
         value: &Value,
     ) -> Value {
         match path {
+            // Asked before a fork's first model request, by a plugin that kept none of
+            // the head's requests: what to rebuild the head's last request from.
+            SURFACE if value["fork_base"] == true => {
+                let model = value["model"].as_str().filter(|model| !model.is_empty());
+                self.runner.fork_base(flight, model).await
+            }
             SURFACE if value["step"] == true => self.runner.fork_step(flight).await,
             SURFACE => flight.tools.clone(),
             STEP_REFUSED => {

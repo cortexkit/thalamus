@@ -214,22 +214,63 @@ test("a head whose request of that moment isn't kept, or whose messages are gone
   assert.match(String((await refused({ at: "msg_a1" }, headRows().slice(0, 2))).detail), /no longer stores/);
   // A revert removed the message the fork was prepared at.
   assert.match(String((await refused({ at: "msg_a2" }, headRows())).detail), /no longer stores/);
-  // A plugin that never sent the head's request (a replaced server) keeps none.
-  const fresh = (async () => {
-    const answers: Record<string, unknown> = { "/oc2/step/refused": {} };
-    const endpoint = module(answers);
-    const thalamus = createThalamus({ call: endpoint.call, clean: async () => (text: string) => text });
-    const ask = async (step: Record<string, unknown>, stored: unknown[], messages: readonly Message[]) => {
-      answers["/oc2/surface"] = { managed: true, fork: { id: "fork_1", head: "ses_head", branch: [], based_at_ms: Date.now(), ...step } };
-      const fork = request("ses_forkx", messages);
-      await thalamus.context(context({ ses_head: stored }), fork);
-      return fork;
-    };
-    return { thalamus, endpoint, head: request("ses_head", []), ask, runOn: async () => request("ses_head", []) };
-  })();
-  assert.match(String((await refused({ at: "msg_a2" }, whole, fresh)).detail), /isn't kept$/);
+  // A plugin that never sent the head's request (a replaced server) keeps none, and the
+  // module can't say what the head's last request was rendered from.
+  assert.match(String((await refused({ at: "msg_a2" }, whole, freshPlugin({ managed: true, refused: "fork_base_unavailable" }))).detail), /can't be rebuilt \(fork_base_unavailable\)$/);
   // A fork that asked before and lost its base is not given another one.
   assert.match(String((await refused({ at: "msg_a2", branch: ["msg_q0"] }, whole)).detail), /no longer kept$/);
+});
+
+// A plugin that has sent no request of the head: a replaced server, or a directory
+// OpenCode unloaded after an idle hour. `base` is what the module answers when asked what
+// the head's last request was rendered from.
+async function freshPlugin(base: unknown) {
+  const answers: Record<string, unknown> = { "/oc2/step/refused": {} };
+  const endpoint = module(answers);
+  const thalamus = createThalamus({ call: endpoint.call, clean: async () => (text: string) => text });
+  const ask = async (step: Record<string, unknown>, stored: unknown[], messages: readonly Message[]) => {
+    const forked = { managed: true, fork: { id: "fork_1", head: "ses_head", branch: [], based_at_ms: Date.now(), ...step } };
+    answers["/oc2/surface"] = (body: Record<string, unknown>) => (body.fork_base === true ? base : forked);
+    const fork = request("ses_forkx", messages);
+    await thalamus.context(context({ ses_head: stored }), fork);
+    return fork;
+  };
+  return { thalamus, endpoint, head: request("ses_head", []), ask, runOn: async () => request("ses_head", []) };
+}
+
+test("a head no request is kept of gives the base its kept request would have given", async () => {
+  const whole = [...headRows(), answerRow()];
+  const asked = [question("msg_q1", "Q?")];
+  // The head's request was sent by this plugin and is kept.
+  const kept = await (await servedHead()).ask({ at: "msg_a2", question: "msg_q1" }, whole, asked);
+  // Another plugin instance never saw the head: it asks the module once, for the fork's
+  // child session, and renders the head's stored rows.
+  const fresh = await freshPlugin(surface);
+  const rebuilt = await fresh.ask({ at: "msg_a2", question: "msg_q1" }, whole, asked);
+  assert.deepEqual(fresh.endpoint.calls.filter((call) => call.body.fork_base === true).map((call) => call.body),
+    [{ session_id: "ses_forkx", fork_base: true, model: "probe", provider: "probe" }]);
+  for (const part of ["system", "messages", "tools"] as const) {
+    assert.equal(JSON.stringify(rebuilt[part]), JSON.stringify(kept[part]), part);
+  }
+  assert.deepEqual(ids(rebuilt.messages), ["msg_u1", "msg_a1", "msg_u2", "msg_a2", "msg_q1"]);
+  // The fork's later questions use the base taken at its first one.
+  const again = await fresh.ask({ at: "msg_a2", question: "msg_q2", branch: ["msg_q1"] }, [...whole, fake<StoredRow>({ id: "msg_u3", type: "user", text: "The head went on." })],
+    [...asked, question("msg_q2", "And?")]);
+  assert.deepEqual(ids(again.messages), ["msg_u1", "msg_a1", "msg_u2", "msg_a2", "msg_q1", "msg_q2"]);
+  assert.equal(fresh.endpoint.calls.filter((call) => call.body.fork_base === true).length, 1);
+});
+
+test("a rebuilt base leaves out a last reply that isn't finished or asks for a tool, and rows stored after the fork was prepared", async () => {
+  const asked = [question("msg_q1", "Q?")];
+  for (const extra of [{ time: { created: 1 } }, { error: { name: "Aborted" } }, { content: [{ type: "tool", id: "call_1", name: "board", input: {}, state: { status: "completed", output: "ok" } }] }]) {
+    const fresh = await freshPlugin(surface);
+    const fork = await fresh.ask({ at: "msg_a2", question: "msg_q1" }, [...headRows(), answerRow(extra)], asked);
+    assert.deepEqual(ids(fork.messages), ["msg_u1", "msg_a1", "msg_u2", "msg_q1"], JSON.stringify(extra));
+  }
+  // The fork was prepared at the head's prompt; what the head stored later stays out.
+  const fresh = await freshPlugin(surface);
+  const fork = await fresh.ask({ at: "msg_u2", question: "msg_q1" }, [...headRows(), answerRow()], asked);
+  assert.deepEqual(ids(fork.messages), ["msg_u1", "msg_a1", "msg_u2", "msg_q1"]);
 });
 
 test("a fork keeps its base when the server is replaced: the new plugin reads it from its file", async () => {

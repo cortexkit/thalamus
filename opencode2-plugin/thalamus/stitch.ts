@@ -249,6 +249,10 @@ export function createStitcher(sessionsKept: number = SESSIONS_KEPT, now: () => 
     },
     // The messages kept as handed over for `session`'s last request.
     handed: (session: string) => kept.get(session)?.handed,
+    // Whether any request of `session` is kept. None is for a session that has sent
+    // nothing since this plugin instance was loaded: OpenCode loads a directory's plugins
+    // again after unloading them for an idle hour, and after a restart.
+    keeps: (session: string) => kept.has(session),
     // The newest request `session` sent at or before `ms` (Unix milliseconds), when it
     // is still kept.
     sentBy(session: string, ms: number): Sent | undefined {

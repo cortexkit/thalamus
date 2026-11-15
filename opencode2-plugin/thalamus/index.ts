@@ -25,7 +25,7 @@ import type {
   ToolContext,
   ToolEditor,
 } from "./host.ts";
-import { FORK_BASE_UNAVAILABLE, branchMessages, createBaseFiles } from "./fork.ts";
+import { FORK_BASE_UNAVAILABLE, branchMessages, createBaseFiles, rebuildFromMarker } from "./fork.ts";
 import type { BaseFiles, ForkBase } from "./fork.ts";
 import { rememberHostMedia } from "./host-media.ts";
 import { createRecorder, requestText } from "./record.ts";
@@ -1237,6 +1237,10 @@ export function createThalamus({
     const gone = (why: string) => Object.assign(new Error(`${FORK_BASE_UNAVAILABLE}: ${why}`), { code: FORK_BASE_UNAVAILABLE });
     const preparedAt = fork.based_at_ms;
     const request = typeof preparedAt === "number" ? stitcher.sentBy(fork.head, preparedAt) : undefined;
+    // No request of the head is kept at all: the base is rebuilt from its stored rows.
+    // A head with kept requests, none of them old enough, has sent more than this
+    // plugin keeps since the fork was prepared, and is refused as before.
+    if (!request && typeof preparedAt === "number" && !stitcher.keeps(fork.head)) return rebuiltBase(ctx, event, fork, preparedAt, record);
     if (!request) throw gone("the request the head had sent when the fork was prepared isn't kept");
     const headRows = await ctx.session.context({ sessionID: fork.head });
     if (record) record.rows = headRows;
@@ -1255,6 +1259,67 @@ export function createThalamus({
     if (!prepared.head) throw gone("the head's request went out without a kept system text and tools");
     const messages = prepared.render(await clean(), appendedFrom([], undefined, request.under.epoch));
     return { head: prepared.head, messages, notes: request.beside as readonly unknown[] | undefined };
+  }
+
+  // A fork's base for a head this plugin keeps no request of: OpenCode unloaded the
+  // head's directory after an idle hour, or the server was replaced, and the head has
+  // sent nothing since. The head's own next request would then be rendered in full from
+  // its stored rows and the module's plan, and the base is that same render of the rows
+  // the head stored when the fork was prepared. A full render and the kept messages are
+  // the same bytes (the join's own guard, test/same-bytes.test.ts), so this is the
+  // head's last request with its answer, without that request having been kept.
+  //
+  // The module says what the head's last request was rendered from (`fork_base`): the
+  // plan and notes in force, since a view or a plan change handed over while the head is
+  // idle waits for the head's next request. It refuses when the head has stored a
+  // message since the fork was prepared. A last reply that is not finished, or asks for
+  // a tool, is left out, as the kept path leaves it out: the base then ends with the
+  // request that reply answered.
+  async function rebuiltBase(ctx: HostContext, event: SessionContext, fork: ForkStep, preparedAt: number, record?: Gathered): Promise<ForkBase> {
+    const gone = (why: string) => Object.assign(new Error(`${FORK_BASE_UNAVAILABLE}: ${why}`), { code: FORK_BASE_UNAVAILABLE });
+    const body: SurfaceBody = { session_id: event.sessionID, fork_base: true };
+    if (typeof event.model?.id === "string" && event.model.id) body.model = event.model.id;
+    if (typeof event.model?.providerID === "string" && event.model.providerID) body.provider = event.model.providerID;
+    const answer = await call("/oc2/surface", body, STEP_MS);
+    const failed = moduleFailure(answer);
+    if (failed !== null) throw failure(failed);
+    const base = answer as Surface | undefined;
+    if (base?.managed !== true) throw gone("the module doesn't answer for the fork's head");
+    if (typeof base.refused === "string") throw gone(`the head's last request can't be rebuilt (${base.refused})`);
+    const headRows = await ctx.session.context({ sessionID: fork.head });
+    if (record) record.rows = headRows;
+    const at = headRows.findIndex((row) => row.id === fork.at);
+    if (at < 0) throw gone("the head no longer stores the message the fork was prepared at");
+    // Every row through the named message stays listed, so the plan finds each message
+    // it keeps; only the messages built from them leave the unfinished reply out.
+    let rows: StoredRow[] = headRows.slice(0, at + 1);
+    const last = rows.at(-1) as { type?: string; error?: unknown; time?: { completed?: number }; content?: readonly { type: string }[] } | undefined;
+    const completed = last?.time?.completed;
+    const unfinished = last?.type === "assistant"
+      && !(last.error === undefined && completed !== undefined && completed <= preparedAt
+        && !(last.content ?? []).some((part) => part.type === "tool"));
+    let messages: readonly Message[] = rebuildFromMarker(unfinished ? rows.slice(0, -1) : rows, event.model);
+    if (rows[0]?.type === "compaction") {
+      const below = await keptBelow(fork.head, rows[0].id);
+      if (record) record.below = below.texts;
+      messages = [...below.rows.flatMap((row) => restoreRow(row, event.model)), ...messages];
+      rows = [...below.rows, ...rows];
+    }
+    const epoch = Number.isSafeInteger(base.render_epoch) ? base.render_epoch! : UNRECORDED_RENDER_EPOCH;
+    if (base.plan) messages = renderWithPlan(messages, rows, base.plan, await clean(), epoch);
+    else messages = withoutParts(messages, rows, base.ride_plan?.drop);
+    const items = base.plan?.items ?? base.ride_plan?.items;
+    if (carriesRides(items)) messages = withRides(messages, rows, items, epoch);
+    messages = placePlanNotes(messages, base.plan_notes).messages;
+    const tools = Array.isArray(base.tools) ? base.tools.filter((tool) => typeof tool?.name === "string") : [];
+    const head: Head = {
+      system: typeof base.system_text === "string" ? [{ type: "text", text: base.system_text }] : [],
+      tools: Object.fromEntries(tools.map((tool) => [tool.name, {
+        description: typeof tool.description === "string" ? tool.description : "",
+        input: structuredClone(inputSchema(tool)),
+      }])),
+    };
+    return { head, messages, notes: base.turn_notes as readonly unknown[] | undefined };
   }
 
   // A fork's model request (llm-runner `fork_answer`), in the head's empty child session:

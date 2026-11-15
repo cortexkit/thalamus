@@ -14611,6 +14611,134 @@ async fn real_opencode2_an_idle_head_is_forked_after_a_module_restart() {
     rig.running.shutdown().await;
 }
 
+/// A head the server's plugin has sent no request of is forked all the same. That is
+/// every head after the server was replaced, until it sends a request again, and every
+/// head OpenCode unloaded after an idle hour. The plugin then rebuilds the head's last
+/// request from its stored messages and what the module says that request was rendered
+/// from. The fork's request starts with the head's last request and its finished answer,
+/// the head sends nothing of its own, and the head's next request starts with the same
+/// messages. Shown for a head under a compaction provider and for one without.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_an_idle_head_is_forked_after_the_server_is_replaced() {
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let mut rig = Rig::start_unasked("real-opencode2-fork-rebuilt-base", Some(mc)).await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "FORK_TOOL_OUTPUT"}]}),
+    );
+    // Each head runs a turn that sets it up and a turn with tool calls, and is idle then.
+    let mut heads = Vec::new();
+    for managed in [true, false] {
+        let binding = rig.binding(if managed {
+            "ses_fork_rebuilt_managed"
+        } else {
+            "ses_fork_rebuilt_plain"
+        });
+        let mut head_plan = plan(&["aft", "prefrontal-core"]);
+        head_plan["fork_callers"] = json!(["prefrontal-core"]);
+        if managed {
+            head_plan["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+        }
+        for (send, prompt) in [
+            ("warm-up", "Establish this head's plan."),
+            ("tools", "TWO_TOOLS in this head turn, then answer."),
+        ] {
+            let status = rig
+                .turn(
+                    &binding,
+                    json!({"prompt": prompt, "send_id": send, "model": model(), "plan": head_plan}),
+                )
+                .await;
+            assert_eq!(status["state"], "completed", "{status}");
+        }
+        let last = raw_requests(&rig).pop().unwrap().body;
+        assert!(last.contains("FORK_TOOL_OUTPUT"), "{last}");
+        heads.push((binding, last));
+    }
+    // The new server's plugin starts with no request of any session.
+    let pid = rig.running.server_pid().await.expect("a running server");
+    rig._watcher.abort();
+    let killed = std::process::Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    replaced_server(&rig, pid, 60).await;
+    rig._watcher = rig.runner.spawn_watcher();
+    for (binding, head) in &heads {
+        let head_len = request_messages(head).len();
+        let sent = raw_requests(&rig).len();
+        let fork = rig.call(binding, "session.fork_prepare", json!({})).await["fork_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let answer = fork_ask(&rig, binding, &fork, "first", "FORK_REBUILT question")
+            .await
+            .unwrap_or_else(|refusal| {
+                panic!(
+                    "the fork of a head the new server never ran was refused: {refusal:?}; the module said: {:?}",
+                    lines_under(&rig.root, "could not be rebuilt")
+                )
+            });
+        assert_eq!(answer["finish"], "end_turn", "{answer}");
+        assert_eq!(
+            raw_requests(&rig).len(),
+            sent + 1,
+            "the head sent a request of its own"
+        );
+        let fork_request = raw_requests(&rig).pop().unwrap().body;
+        let (appended, lost) = appended_to(head, &fork_request).unwrap_or_else(|why| {
+            panic!("the fork's request doesn't start with the head's last request: {why}")
+        });
+        assert_eq!(lost, None);
+        // After the head's request: the head's finished answer to it, then the question.
+        assert_eq!(appended.len(), 2, "{appended:?}");
+        assert_eq!(appended[0]["role"], "assistant", "{appended:?}");
+        assert!(
+            appended[1].to_string().contains("FORK_REBUILT question"),
+            "{appended:?}"
+        );
+        let base = request_messages(&fork_request)[..head_len + 1].to_vec();
+        // The head's own next request, the first this server renders for it, starts with
+        // the fork's base: the fork wrote the provider cache the head reads next.
+        let status = rig
+            .turn(
+                binding,
+                json!({"prompt": "NEXT_HEAD_TURN after the fork.", "send_id": "next"}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{status}");
+        let next = raw_requests(&rig).pop().unwrap().body;
+        assert!(next.contains("NEXT_HEAD_TURN"), "{next}");
+        assert_eq!(
+            request_messages(&next)[..head_len + 1],
+            base[..],
+            "the head's next request doesn't start with the fork's base"
+        );
+        // The fork keeps the base it took, now that the head ran on.
+        let second = fork_ask(
+            &rig,
+            binding,
+            &fork,
+            "second",
+            "FORK_REBUILT_SECOND question",
+        )
+        .await
+        .unwrap_or_else(|refusal| panic!("the fork's second question was refused: {refusal:?}"));
+        assert_eq!(second["finish"], "end_turn", "{second}");
+        let second_request = raw_requests(&rig).pop().unwrap().body;
+        assert_eq!(request_messages(&second_request)[..head_len + 1], base[..]);
+        assert!(
+            !second_request.contains("NEXT_HEAD_TURN"),
+            "{second_request}"
+        );
+        rig.call(binding, "session.fork_end", json!({"fork_id": fork}))
+            .await;
+    }
+    rig.running.shutdown().await;
+}
+
 /// The fork proof on the stand-in's OpenAI-compatible route, whose requests carry no
 /// prompt-cache breakpoints: each fork request is the head's last request byte for byte,
 /// its `prompt_cache_key` included when OpenCode sends one, with the fork's messages after

@@ -1988,6 +1988,43 @@ impl Compaction {
         Ok(plan)
     }
 
+    /// The plan the session's last model request was rendered from: the applied view over
+    /// `entries`, with that view's version and the lowering rules it is served under.
+    /// Unlike [`Self::next_plan`] a view that waits for the next step boundary is left
+    /// out, since no request has been rendered under it yet. Nothing stored changes.
+    ///
+    /// A fork of a session whose host kept none of its requests is based on this plan
+    /// (`runner::fork`): the plan must be the one the session's last request went out
+    /// under, or the fork's request would not start with that request's bytes.
+    pub async fn applied_plan(
+        &self,
+        session_ref: &str,
+        facts: &Facts,
+        entries: &[Entry],
+        window: Option<&WindowBase>,
+    ) -> Result<(super::plan::HostPlan, Option<u64>, u32), String> {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let views = self.read(session_ref)?.views;
+        let rules = facts.rules();
+        let mut plan = super::plan::host_plan(
+            entries,
+            views.applied.as_ref(),
+            views.applied_plan_version(),
+            window,
+            &rules,
+            facts.signed_floor.as_ref(),
+        )
+        .map_err(|refusal| format!("transcript doesn't plan: {refusal:?}"))?;
+        if let (Some(moved), None) = (&views.moved, window) {
+            plan.last_tag = last_number_after(entries, moved);
+        }
+        Ok((
+            plan,
+            views.applied.as_ref().map(|view| view.version),
+            views.applied_render_epoch(),
+        ))
+    }
+
     /// How the session's parts are numbered when it moved here from another host.
     pub fn moved(&self, session_ref: &str) -> Result<Option<Moved>, String> {
         Ok(self.read(session_ref)?.views.moved.clone())
