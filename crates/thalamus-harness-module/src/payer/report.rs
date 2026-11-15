@@ -449,7 +449,8 @@ impl Row {
     }
 
     /// The row of a request whose reply is a transcript row: `step_ref` names that row when
-    /// the module matched it, and the usage is the transcript's, so the row carries none.
+    /// the module matched it. The transcript supplies usage; OpenCode and Pi can add
+    /// reported cache-write lifetimes because their transcripts keep only the total.
     pub(crate) fn main(
         report: &Report,
         harness: &str,
@@ -458,6 +459,26 @@ impl Row {
     ) -> Self {
         let mut row = Self::from_report(report, harness, session, kinds::MAIN);
         row.step_ref = step_ref;
+        if harness == "claude-code" {
+            return row;
+        }
+        let Some(usage) = &report.usage else {
+            return row;
+        };
+        let Some((five, hour)) = usage.cache_write_5m.zip(usage.cache_write_1h) else {
+            return row;
+        };
+        if let Some(total) = usage
+            .cache_write
+            .filter(|total| five.checked_add(hour) != Some(*total))
+        {
+            tracing::warn!(target: "payer", session, attempt_id = %report.attempt_id,
+                cache_write = total, cache_write_5m = five, cache_write_1h = hour,
+                "a billing report's cache-write split disagrees with its total; the main row keeps the split for comparison with the transcript");
+        }
+        // Only the complete pair is allowed on main rows. An envelope or a missing
+        // part would make Astrocyte discard the payer fact, not just the split.
+        row.usage_json = Some(Value::Object(cache_write_splits(usage)).to_string());
         row
     }
 
@@ -493,24 +514,30 @@ fn counts(usage: &Usage, reasoning: Option<bool>) -> (Value, Map<String, Value>)
     if reasoning.is_some() {
         put("reasoning_tokens", usage.reasoning);
     }
-    let mut splits = Map::new();
     let total = usage.cache_write_total();
     let both = usage.cache_write_5m.zip(usage.cache_write_1h);
     // When both splits are given they must add up to the total, or Astrocyte can't tell
     // which is right; a pair that doesn't is left out, keeping the total.
     let consistent = both.is_none_or(|(five, hour)| Some(five.saturating_add(hour)) == total);
-    if consistent {
-        if let Some(five) = usage.cache_write_5m {
-            splits.insert("cache_write_5m_tokens".into(), five.into());
-        }
-        if let Some(hour) = usage.cache_write_1h {
-            splits.insert("cache_write_1h_tokens".into(), hour.into());
-        }
+    let splits = if consistent {
+        cache_write_splits(usage)
     } else {
         tracing::warn!(target: "payer", reason = "cache_write_split_mismatch",
             "a billing report's cache-write split doesn't add up to its total; the split is left out");
-    }
+        Map::new()
+    };
     (Value::Object(counts), splits)
+}
+
+fn cache_write_splits(usage: &Usage) -> Map<String, Value> {
+    let mut splits = Map::new();
+    if let Some(five) = usage.cache_write_5m {
+        splits.insert("cache_write_5m_tokens".into(), five.into());
+    }
+    if let Some(hour) = usage.cache_write_1h {
+        splits.insert("cache_write_1h_tokens".into(), hour.into());
+    }
+    splits
 }
 
 /// The report's usage as the payer row's `usage_json`: `bill-attempts/v1` envelope usage,

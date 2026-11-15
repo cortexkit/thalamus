@@ -204,7 +204,17 @@ deletion rule are the contract's. The module is its only writer (`crate::payer`)
   `step_ref`. OpenCode 2's and Pi's auth plugins send a `billing` report through the
   routing accessor; `primary` reports wait in `runner_payer_queue` for their stored row
   (OpenCode 2 by usage, Pi by the provider's response id), and every other kind goes
-  out at once with its own `usage_json`. The end-of-request report may carry `cache`,
+  out at once with its own `usage_json`.
+  OpenCode 2 and Pi `main` rows carry SQL NULL in `usage_json` unless the billing
+  report supplies both cache-write lifetime counts. With both present, the value is
+  exactly `{"cache_write_5m_tokens": N, "cache_write_1h_tokens": M}`: two non-negative
+  integers, no other members. A missing part is never filled with zero; a reported
+  zero is kept. The transcript remains the source of usage: Astrocyte applies this
+  split only when its sum equals the transcript call's cache-write total. Both parts
+  are retained even if the report's own total disagrees, with a warning naming the
+  session, attempt and counts. Claude Code `main` rows stay NULL because its session
+  file already carries the split. Other kinds keep their existing full usage envelope.
+  The end-of-request report may carry `cache`,
   the step's actual cache lifetime and warming (`ttl_ms`, an integer number of
   milliseconds, or `implicit: true`, never both, plus optional `warming` with boolean
   `on` and optional `stop_reason`). Its shape and consistency rules are
