@@ -18,6 +18,9 @@ struct Seen {
     requests: Mutex<Vec<(usize, String, String)>>,
     /// Connections whose other end (the holder) closed.
     closed: Mutex<Vec<usize>>,
+    /// Connections open now, and the most that were open at once.
+    open: AtomicUsize,
+    peak_open: AtomicUsize,
 }
 
 impl Seen {
@@ -46,6 +49,8 @@ impl Seen {
 /// A host that keeps every connection open between requests, as OpenCode 2 does, and
 /// answers:
 /// - `/big`: the head of a 1 MB answer and its first 16 bytes, and never the rest;
+/// - `/events`: the head of an event stream and its first event, and never more;
+/// - `/slow`: `ok`, after 20 ms;
 /// - `/then-drop`: `ok`, after which it reads the connection's next request and closes the
 ///   connection without answering it, as a host ending an idle connection just as a new
 ///   request goes out;
@@ -61,7 +66,13 @@ async fn stand_in_host() -> (String, Arc<Seen>) {
                 continue;
             };
             let id = serving.accepted.fetch_add(1, Ordering::SeqCst) + 1;
-            tokio::spawn(serve(stream, id, serving.clone()));
+            let open = serving.open.fetch_add(1, Ordering::SeqCst) + 1;
+            serving.peak_open.fetch_max(open, Ordering::SeqCst);
+            let serving = serving.clone();
+            tokio::spawn(async move {
+                serve(stream, id, serving.clone()).await;
+                serving.open.fetch_sub(1, Ordering::SeqCst);
+            });
         }
     });
     (address, seen)
@@ -83,14 +94,20 @@ async fn serve(mut stream: tokio::net::TcpStream, id: usize, seen: Arc<Seen>) {
             seen.closed.lock().unwrap().push(id);
             return;
         }
-        if path == "/big" {
-            let _ = stream
-                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1000000\r\n\r\nxxxxxxxxxxxxxxxx")
-                .await;
+        if path == "/big" || path == "/events" {
+            let head: &[u8] = if path == "/big" {
+                b"HTTP/1.1 200 OK\r\ncontent-length: 1000000\r\n\r\nxxxxxxxxxxxxxxxx"
+            } else {
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n10\r\ndata: {\"n\": 1}\n\n\r\n"
+            };
+            let _ = stream.write_all(head).await;
             let mut rest = [0u8; 1024];
             while matches!(stream.read(&mut rest).await, Ok(n) if n > 0) {}
             seen.closed.lock().unwrap().push(id);
             return;
+        }
+        if path == "/slow" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         drop_next = path == "/then-drop";
         let _ = stream
@@ -221,6 +238,51 @@ async fn a_hundred_reads_through_the_holder_share_a_handful_of_host_connections(
     // One connection carries them all when each read waits for the one before it; two
     // allows for a kept connection that wasn't ready in time.
     assert!(accepted <= 2, "100 reads took {accepted} host connections");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_hundred_reads_at_once_wait_for_a_bounded_number_of_host_connections() {
+    let bound = crate::holder::host_calls::READ_CONNECTIONS;
+    let (host, seen) = stand_in_host().await;
+    let holder = holder_listener(HostControl::reaching(host)).await;
+    let reads: Vec<_> = (0..200)
+        .map(|_| {
+            let holder = holder.clone();
+            tokio::spawn(async move { read_through(&holder, "/slow").await })
+        })
+        .collect();
+    for read in reads {
+        assert_eq!(read.await.unwrap(), "ok");
+    }
+    assert_eq!(seen.connection_of("/slow").len(), 200);
+    let (accepted, peak) = (
+        seen.accepted.load(Ordering::SeqCst),
+        seen.peak_open.load(Ordering::SeqCst),
+    );
+    assert!(
+        accepted <= bound && peak <= bound,
+        "200 reads at once took {accepted} host connections, {peak} open at once; the bound is {bound}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn event_streams_through_the_holder_leave_room_for_other_reads() {
+    let bound = crate::holder::host_calls::READ_CONNECTIONS;
+    let (host, _seen) = stand_in_host().await;
+    let holder = holder_listener(HostControl::reaching(host)).await;
+    // As many streams as there are places for reads, each kept open by its caller.
+    let mut streams = Vec::new();
+    for _ in 0..bound {
+        let (response, caller) = get_through(&holder, "/events").await;
+        let mut body = response.into_body();
+        assert!(body.frame().await.unwrap().is_ok());
+        streams.push((body, caller));
+    }
+    let read = tokio::time::timeout(Duration::from_secs(2), read_through(&holder, "/read"));
+    assert_eq!(
+        read.await.expect("a read waited behind open event streams"),
+        "ok"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

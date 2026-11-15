@@ -68,12 +68,22 @@ type HostBody = UnsyncBoxBody<Bytes, BoxError>;
 
 type Sender = hyper::client::conn::http1::SendRequest<HostBody>;
 
-/// How many idle connections to the host the holder keeps for reads. A replay of a long
-/// session reads stored message bodies 4 at a time, and several sessions may replay at
-/// once after a restart: 16 keeps every read of four such replays on a reused connection,
-/// for 16 idle sockets on each side. Reads beyond that still work; the connections they
-/// open are closed after their answer, as every connection was before this pool existed.
-pub const IDLE_CONNECTIONS: usize = 16;
+/// How many reads may have a connection to the host at once, and so how many idle
+/// connections the holder keeps for reads. Reads beyond it wait for a connection
+/// ([`READ_WAIT`]) rather than each opening one: 201 reads opened at once in the same
+/// millisecond all failed against the host, likely past its listen queue (macOS allows
+/// 128 waiting connections by default). 16 stays far below that with mutations and the
+/// event stream on top; it is four times the 4 reads at a time of one long session's
+/// replay; and a loopback read takes milliseconds, so 200 reads queued behind it finish
+/// within a fraction of a second. Every read connection fits in the pool, so none is
+/// closed for want of room.
+pub const READ_CONNECTIONS: usize = 16;
+
+/// How long a read waits for one of the [`READ_CONNECTIONS`] before it is refused as not
+/// sent. Reads finish in milliseconds, so a read waits this long only when that many reads
+/// are stuck on the host; the module's own read budgets are 10 s and more, so the refusal
+/// reaches it, naming the cause, before its budget runs out.
+pub const READ_WAIT: Duration = Duration::from_secs(5);
 
 /// How long an idle connection is kept for the next read. OpenCode 2.2.3 answers with
 /// `Keep-Alive: timeout=5` and closes an idle connection about 6 s after its last answer
@@ -111,6 +121,9 @@ pub struct Connection {
     /// Where a read's connection goes back to; `None` for a call whose connection is
     /// never reused (a mutation, a read with a body, the event stream).
     reuse: Option<(Sender, std::sync::Arc<Pool>)>,
+    /// A read's place among the [`READ_CONNECTIONS`], given up when the call ends (after
+    /// a released connection is back in the pool, so a read waiting for a place finds it).
+    read_place: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// Closes the connection it watches when dropped, unless the call released it first.
@@ -123,7 +136,11 @@ impl Drop for CloseOnDrop {
 }
 
 impl Connection {
-    fn new(driver: Driver, reuse: Option<(Sender, std::sync::Arc<Pool>)>) -> Self {
+    fn new(
+        driver: Driver,
+        reuse: Option<(Sender, std::sync::Arc<Pool>)>,
+        read_place: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Self {
         let driver = std::sync::Arc::new(std::sync::Mutex::new(Some(driver)));
         let close = CloseOnDrop(driver.clone());
         let call = tokio::spawn(async move {
@@ -134,12 +151,21 @@ impl Connection {
             call,
             driver,
             reuse,
+            read_place,
         }
     }
 
     /// Ends the connection from elsewhere, as dropping it would.
     pub fn abort_handle(&self) -> tokio::task::AbortHandle {
         self.call.abort_handle()
+    }
+
+    /// Gives up this read's place among the [`READ_CONNECTIONS`] while the call goes on,
+    /// for an answer that may stay open for as long as its caller listens (an event
+    /// stream): held, a few such answers would leave no place for any other read. Its
+    /// connection is still its own, and closes or goes back to the pool as any other.
+    pub fn leave_read_bound(&mut self) {
+        self.read_place = None;
     }
 
     /// Ends the call after its answer was read to its end: a read's connection goes back
@@ -182,11 +208,34 @@ impl Idle {
     }
 }
 
-/// Whether a request may go on a kept connection: a read (`GET` or `HEAD`) with no body. A
-/// read has no effect on the host, so one sent on a connection the host was closing can be
-/// sent again; and with no body, there is nothing to send again but its head.
-fn reusable<B: hyper::body::Body>(method: &str, body: &B) -> bool {
-    (method == "GET" || method == "HEAD") && body.is_end_stream()
+/// Whether a request is a read (`GET` or `HEAD`), which has no effect on the host.
+fn is_read(method: &str) -> bool {
+    method == "GET" || method == "HEAD"
+}
+
+/// Which connection a request goes on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Usage {
+    /// A connection of its own, never reused, without waiting for a read's place: a
+    /// mutation, or the holder's own event stream.
+    Own,
+    /// A read with a body: it waits for a read's place, then gets a connection of its own.
+    Read,
+    /// A read with no body: it waits for a read's place, then goes on a kept connection
+    /// if one is idle. A read has no effect on the host, so one sent on a connection the
+    /// host was closing can be sent again; and with no body, there is nothing to send
+    /// again but its head.
+    Kept,
+}
+
+impl Usage {
+    fn of<B: hyper::body::Body>(method: &str, body: &B) -> Self {
+        match (is_read(method), body.is_end_stream()) {
+            (false, _) => Self::Own,
+            (true, false) => Self::Read,
+            (true, true) => Self::Kept,
+        }
+    }
 }
 
 fn boxed<B>(body: B) -> HostBody
@@ -197,11 +246,21 @@ where
     body.map_err(Into::into).boxed_unsync()
 }
 
-/// The holder's idle connections to its host, newest last. Only reads use them (see
-/// [`HostControl::open`]); an idle connection dropped from here closes.
-#[derive(Default)]
+/// The holder's idle connections to its host, newest last, and the places of the reads
+/// that may have a connection at once. Only reads use them (see [`HostControl::open`]);
+/// an idle connection dropped from here closes.
 struct Pool {
     state: std::sync::Mutex<PoolState>,
+    reads: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for Pool {
+    fn default() -> Self {
+        Self {
+            state: std::sync::Mutex::default(),
+            reads: std::sync::Arc::new(tokio::sync::Semaphore::new(READ_CONNECTIONS)),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -235,7 +294,7 @@ impl Pool {
     fn put(self: &std::sync::Arc<Self>, idle: Idle) {
         let mut state = self.state();
         state.idle.retain(Idle::usable);
-        if state.idle.len() >= IDLE_CONNECTIONS {
+        if state.idle.len() >= READ_CONNECTIONS {
             return;
         }
         state.idle.push(idle);
@@ -337,16 +396,16 @@ impl HostControl {
         Ok(found.unwrap_or_default())
     }
 
-    /// One request with a JSON `body`, if any. `may_reuse` lets a read go on a kept
-    /// connection ([`Self::open`]); the event stream says no, as it holds its connection for
-    /// as long as the holder runs and never gives it back.
+    /// One request with a JSON `body`, if any. `as_read` lets a read take its place among
+    /// the reads ([`Self::open`]); the event stream doesn't, as it holds its connection for
+    /// as long as the holder runs and would keep that place from every other read.
     async fn send(
         &self,
         method: &str,
         path: &str,
         body: Option<&Value>,
         accept: Option<&str>,
-        may_reuse: bool,
+        as_read: bool,
     ) -> Result<(hyper::Response<hyper::body::Incoming>, Connection), CallError> {
         let bytes = match body {
             Some(body) => {
@@ -367,9 +426,13 @@ impl HostControl {
             headers.push((header::ACCEPT, accept));
         }
         let body = Full::new(Bytes::from(bytes));
-        let reusable = may_reuse && reusable(method, &body);
+        let usage = if as_read {
+            Usage::of(method, &body)
+        } else {
+            Usage::Own
+        };
         let address = self.address().await?;
-        self.exchange(&address, method, path, &headers, boxed(body), reusable)
+        self.exchange(&address, method, path, &headers, boxed(body), usage)
             .await
     }
 
@@ -380,12 +443,14 @@ impl HostControl {
     /// host sees its caller gone; [`Connection::release`] after the answer's last byte keeps
     /// a read's connection for the next read instead.
     ///
-    /// A read (`GET` or `HEAD`) without a body goes on a kept connection when one is idle,
-    /// else on a new one that may be kept after it. Every other request (a mutation, or a
-    /// read with a body) gets a connection of its own that is never reused, so whether a
-    /// mutation was sent is never confused by an earlier call's connection: it is not sent
-    /// (`NotSent`) when the connection or its handshake fails, and its outcome is unknown
-    /// (`Lost`) once the request may have been written.
+    /// A read (`GET` or `HEAD`) first waits for one of the [`READ_CONNECTIONS`] places
+    /// (up to [`READ_WAIT`], else it is refused as not sent). Without a body it then goes
+    /// on a kept connection when one is idle, else on a new one that may be kept after it.
+    /// Every other request (a mutation, or a read with a body) gets a connection of its
+    /// own that is never reused, so whether a mutation was sent is never confused by an
+    /// earlier call's connection: it is not sent (`NotSent`) when the connection or its
+    /// handshake fails, and its outcome is unknown (`Lost`) once the request may have been
+    /// written. Mutations don't wait for a place, so a burst of reads never delays one.
     pub async fn open<B>(
         &self,
         method: &str,
@@ -397,9 +462,9 @@ impl HostControl {
         B: hyper::body::Body<Data = Bytes> + Send + 'static,
         B::Error: Into<BoxError>,
     {
-        let reusable = reusable(method, &body);
+        let usage = Usage::of(method, &body);
         let address = self.address().await?;
-        self.exchange(&address, method, path, headers, boxed(body), reusable)
+        self.exchange(&address, method, path, headers, boxed(body), usage)
             .await
     }
 
@@ -410,18 +475,27 @@ impl HostControl {
         path: &str,
         headers: &[(header::HeaderName, header::HeaderValue)],
         body: HostBody,
-        reusable: bool,
+        usage: Usage,
     ) -> Result<(hyper::Response<hyper::body::Incoming>, Connection), CallError> {
-        if !reusable {
-            return self
-                .fresh(
-                    address,
-                    self.request(address, method, path, headers, body),
-                    None,
-                )
-                .await;
+        if usage == Usage::Own {
+            let request = self.request(address, method, path, headers, body);
+            return self.fresh(address, request, None, None).await;
         }
-        // A reusable read has no body to send (`reusable`), so it can be sent twice.
+        let place = tokio::time::timeout(READ_WAIT, self.pool.reads.clone().acquire_owned())
+            .await
+            .map_err(|_| {
+                CallError::NotSent(format!(
+                    "all {READ_CONNECTIONS} of the holder's read connections to the host \
+                     stayed busy for {} s",
+                    READ_WAIT.as_secs()
+                ))
+            })?
+            .map_err(|error| CallError::NotSent(error.to_string()))?;
+        if usage == Usage::Read {
+            let request = self.request(address, method, path, headers, body);
+            return self.fresh(address, request, None, Some(place)).await;
+        }
+        // A kept read has no body to send (`Usage::Kept`), so it can be sent twice.
         let request = || self.request(address, method, path, headers, boxed(Empty::new()));
         if let Some(Idle {
             mut sender,
@@ -431,13 +505,13 @@ impl HostControl {
         {
             if let Ok(response) = sender.send_request(request()?).await {
                 let reuse = Some((sender, self.pool.clone()));
-                return Ok((response, Connection::new(driver, reuse)));
+                return Ok((response, Connection::new(driver, reuse, Some(place))));
             }
             // The host closed this kept connection, most likely as the request went out (it
             // ends idle connections on its own timer). A read changes nothing on the host, so
             // it is sent once more, on a new connection; whatever happens there is final.
         }
-        self.fresh(address, request(), Some(self.pool.clone()))
+        self.fresh(address, request(), Some(self.pool.clone()), Some(place))
             .await
     }
 
@@ -462,12 +536,14 @@ impl HostControl {
             .map_err(|error| CallError::NotSent(error.to_string()))
     }
 
-    /// Send `request` on a new connection, which goes back to `pool` on release when given.
+    /// Send `request` on a new connection, which goes back to `pool` on release when given;
+    /// a read holds its `place` among the [`READ_CONNECTIONS`] for as long as the call.
     async fn fresh(
         &self,
         address: &str,
         request: Result<hyper::Request<HostBody>, CallError>,
         pool: Option<std::sync::Arc<Pool>>,
+        place: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<(hyper::Response<hyper::body::Incoming>, Connection), CallError> {
         let request = request?;
         let stream = tokio::net::TcpStream::connect(address)
@@ -487,7 +563,7 @@ impl HostControl {
             .await
             .map_err(|error| CallError::Lost(error.to_string()))?;
         let reuse = pool.map(|pool| (sender, pool));
-        Ok((response, Connection::new(driver, reuse)))
+        Ok((response, Connection::new(driver, reuse, place)))
     }
 
     /// One call: its status and its answer, as JSON when it parses, else as text.

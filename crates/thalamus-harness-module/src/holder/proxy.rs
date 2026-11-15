@@ -675,8 +675,18 @@ async fn read(
     };
     proxy.track(caller, sending.abort_handle());
     match sending.await {
-        Ok(Ok((response, connection))) => {
+        Ok(Ok((response, mut connection))) => {
             proxy.track(caller, connection.abort_handle());
+            // An event stream stays open for as long as its caller listens, so it must not
+            // keep one of the few places other reads wait for.
+            let streams = response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.trim_start().starts_with("text/event-stream"));
+            if streams {
+                connection.leave_read_bound();
+            }
             let (head, body) = response.into_parts();
             answer_head(
                 head.status,
