@@ -17,6 +17,7 @@ mod moved_rows;
 mod moved_script_marker;
 mod number_fill;
 pub(super) mod plan_view_record;
+mod subscribe_replay_reach;
 mod tool_result_views;
 
 struct Kill(std::process::Child);
