@@ -109,9 +109,13 @@ async fn why_whole(rig: &Rig, params: &Value) -> Option<&'static str> {
         base: &base,
     };
     rig.runner
-        .read_before_window(&rig.key, &session, params, &window)
+        .read_before_window(&rig.key, &session, params, &window, true)
         .await
         .err()
+        .map(|not| match not {
+            super::before::NotRead::Whole(why) | super::before::NotRead::Failed(why) => why,
+            other => panic!("{params} wasn't read before the window: {other:?}"),
+        })
 }
 
 /// The session's entries as the whole transcript maps them.
@@ -413,9 +417,9 @@ async fn claude_code_runner_written_entries_answer_as_the_whole_transcript() {
 
 /// Beside the runner's own entries, the index holds a host message the host's transcript
 /// doesn't, before the window's cut. Leaving the runner's entries out still numbers the
-/// cut one above the window's base, so a read before the window is refused for that, and
-/// the call reads the whole transcript.
-async fn an_index_still_numbering_the_cut_apart_reads_the_whole_transcript(shape: Shape) {
+/// cut one above the window's base: the index and the host's history disagree, so the
+/// read is refused as `index_mismatch`, never answered from the whole transcript.
+async fn an_index_still_numbering_the_cut_apart_is_refused_as_a_mismatch(shape: Shape) {
     let (rig, _, _) = session_with(shape, &["runner", "runner", "host", "runner"]).await;
     let (base, cut, written) = indexed_cut(&rig);
     let before_cut = written.iter().filter(|at| **at < cut).count() as u64;
@@ -428,27 +432,32 @@ async fn an_index_still_numbering_the_cut_apart_reads_the_whole_transcript(shape
         Some("the runner's index doesn't number the cut as the window does")
     );
     let (whole_before, ..) = rig.host.reads();
-    let answer = rig
+    let refusal = rig
         .runner
         .compaction_serve(&rig.provider, "session.entries", read.clone())
         .await
-        .unwrap_or_else(|refusal| panic!("refused: {refusal:?}"));
+        .expect_err("a read the index can't number was answered");
+    assert_eq!(refusal.code, super::TRANSIENT, "{refusal:?}");
+    assert_eq!(
+        refusal.detail.unwrap()["cause"],
+        super::INDEX_MISMATCH,
+        "the cause"
+    );
     assert_eq!(
         rig.host.reads().0,
-        whole_before + 1,
-        "the read wasn't answered from the whole transcript"
+        whole_before,
+        "the read was answered from the whole transcript"
     );
-    same_bytes("the cut message", &answer, &whole(&rig, &read).await);
 }
 
 #[tokio::test]
-async fn opencode2_an_index_still_numbering_the_cut_apart_reads_the_whole_transcript() {
-    an_index_still_numbering_the_cut_apart_reads_the_whole_transcript(Shape::Opencode2).await;
+async fn opencode2_an_index_still_numbering_the_cut_apart_is_refused_as_a_mismatch() {
+    an_index_still_numbering_the_cut_apart_is_refused_as_a_mismatch(Shape::Opencode2).await;
 }
 
 #[tokio::test]
-async fn pi_an_index_still_numbering_the_cut_apart_reads_the_whole_transcript() {
-    an_index_still_numbering_the_cut_apart_reads_the_whole_transcript(Shape::Pi).await;
+async fn pi_an_index_still_numbering_the_cut_apart_is_refused_as_a_mismatch() {
+    an_index_still_numbering_the_cut_apart_is_refused_as_a_mismatch(Shape::Pi).await;
 }
 
 /// Hand over a view whose cut is the newest model step's own row before row `before`:
@@ -676,9 +685,9 @@ fn highest_number(answer: &Value, mid: &str) -> u64 {
 /// since the cut its requests show only the window. The cut's numbered parts are the
 /// last before the window, so they end at the window's checkpoint. Each read takes the
 /// cut's message and nothing else beside the window, with the whole transcript's bytes.
-/// A page from earlier on reads the entries from there up to the cut and numbers them
-/// down from it. A walk back to an older summary's end, which no read reaching the cut
-/// takes in, isn't numbered by guess: the whole transcript answers it.
+/// A page from earlier on, and a walk back to an older summary's end, which no request
+/// recorded either, are numbered from the runner's numbers table, again with the whole
+/// transcript's bytes and without reading it.
 async fn the_cut_message_without_recorded_numbers_costs_one_message_read(shape: Shape) {
     let (rig, first, second) = cut_twice_recorded(shape, 40, false).await;
     let base = window_of(&rig, second);
@@ -731,16 +740,11 @@ async fn the_cut_message_without_recorded_numbers_costs_one_message_read(shape: 
         same_bytes(label, &answer, &whole(&rig, &read).await);
     }
 
+    // A walk back to an older summary's end, which no request recorded the numbers of,
+    // is numbered from the runner's numbers table like any other message.
     let walk = params(mids(&[&mid(second), &mid(first)]), true, None);
-    assert_eq!(
-        why_whole(&rig, &walk).await,
-        Some("no request recorded the numbers of a message before the window")
-    );
-    let answer = rig
-        .runner
-        .compaction_serve(&rig.provider, "session.entries", walk.clone())
-        .await
-        .unwrap();
+    assert_eq!(why_whole(&rig, &walk).await, None);
+    let (answer, _) = served_beside_the_window(&rig, second, &walk).await;
     same_bytes(
         "a walk back to the first cut",
         &answer,
@@ -928,13 +932,15 @@ async fn moved_unrecorded(shape: Shape, offset: i64) -> (Rig, usize, u64) {
 
 /// A provider setting up a moved session whose cut message's numbers no request
 /// recorded reads that message, then pages from it on, again and again: on production,
-/// four reads at a time, each of which read the whole transcript. Now the first read
-/// reads the whole transcript once, the only read that numbers a moved history, and
-/// records the numbers it gave the cut message, and only that message. The next three
-/// reads, of it and after it, read none of the whole transcript. Every answer is the
-/// whole transcript's, byte for byte. A number the cut message shares with a part after
-/// the move's cut still names that later part, as the request that showed it recorded.
-async fn a_moved_sessions_unrecorded_cut_is_read_whole_once(shape: Shape) {
+/// four reads at a time, each of which read the whole transcript. An earlier build read
+/// it whole once and recorded the numbers it gave the cut message. Now every one of the
+/// reads takes its numbers from the runner's numbers table, which holds the moved
+/// history's positional numbers (the fill writes the cut message's row when the moved
+/// view's install deleted it), so none reads the whole transcript, each reads just the
+/// cut's message, and nothing is recorded for that message. Every answer is the whole
+/// transcript's, byte for byte, with the checkpoint above the positional numbers or just
+/// below them.
+async fn a_moved_sessions_unrecorded_cut_is_never_read_whole(shape: Shape) {
     for offset in [3, 10_000, -1] {
         let (rig, moved, positional) = moved_unrecorded(shape, offset).await;
         let base = window_of(&rig, moved);
@@ -955,27 +961,8 @@ async fn a_moved_sessions_unrecorded_cut_is_read_whole_once(shape: Shape) {
         );
         let cut = params(mids(&[&mid(moved)]), true, None);
         let page = params(after(Some(base.ordinal - 1), None), true, Some(512 << 10));
-        assert_eq!(
-            why_whole(&rig, &cut).await,
-            Some("no request recorded the numbers of a moved history's message before the window")
-        );
-
-        let (whole_before, _, _) = rig.host.reads();
-        let answer = rig
-            .runner
-            .compaction_serve(&rig.provider, "session.entries", cut.clone())
-            .await
-            .unwrap();
-        let whole_reads = rig.host.reads().0 - whole_before;
-        assert_eq!(whole_reads, 1, "the first read of the move's cut");
-        assert_eq!(highest_number(&answer, &mid(moved)), positional, "{answer}");
-        same_bytes(
-            "the first read of the move's cut",
-            &answer,
-            &whole(&rig, &cut).await,
-        );
-
         for (label, read) in [
+            ("the move's cut", &cut),
             ("a page from the move's cut on", &page),
             ("the move's cut again", &cut),
             ("a page from the move's cut on again", &page),
@@ -985,47 +972,21 @@ async fn a_moved_sessions_unrecorded_cut_is_read_whole_once(shape: Shape) {
             assert_eq!(highest_number(&answer, &mid(moved)), positional, "{answer}");
             same_bytes(label, &answer, &whole(&rig, read).await);
         }
-
-        // What the whole transcript numbered the cut message's parts, recorded from before
-        // any request; nothing else is recorded from then.
-        let whole_cut = entries(&rig)
-            .await
-            .into_iter()
-            .find(|entry| entry.mid == mid(moved))
-            .unwrap();
-        let numbered: Vec<(i64, i64, String, String)> = whole_cut
-            .parts
-            .iter()
-            .filter_map(|part| Some((part.tag? as i64, 0, mid(moved), part.id.clone())))
-            .collect();
-        assert!(!numbered.is_empty());
-        let from_the_start: Vec<_> = rig
-            .numbers()
-            .into_iter()
-            .filter(|(_, since_ms, _, _)| *since_ms == 0)
-            .collect();
-        assert_eq!(from_the_start, numbered);
-        assert_eq!(of_cut(rig.numbers()), numbered);
-        if offset < 0 {
-            let (named, _) = rig
-                .compaction()
-                .sessions
-                .numbered(&rig.key, positional, u64::MAX)
-                .unwrap()
-                .expect("a request recorded the window's first number");
-            assert_ne!(named, mid(moved), "the moved number shadows the window's");
-        }
+        assert!(
+            of_cut(rig.numbers()).is_empty(),
+            "the cut's numbers were recorded"
+        );
     }
 }
 
 #[tokio::test]
-async fn opencode2_a_moved_sessions_unrecorded_cut_is_read_whole_once() {
-    a_moved_sessions_unrecorded_cut_is_read_whole_once(Shape::Opencode2).await;
+async fn opencode2_a_moved_sessions_unrecorded_cut_is_never_read_whole() {
+    a_moved_sessions_unrecorded_cut_is_never_read_whole(Shape::Opencode2).await;
 }
 
 #[tokio::test]
-async fn pi_a_moved_sessions_unrecorded_cut_is_read_whole_once() {
-    a_moved_sessions_unrecorded_cut_is_read_whole_once(Shape::Pi).await;
+async fn pi_a_moved_sessions_unrecorded_cut_is_never_read_whole() {
+    a_moved_sessions_unrecorded_cut_is_never_read_whole(Shape::Pi).await;
 }
 
 /// The session behind [`one_message_before_the_window_reads_a_few_messages`]: `rows`

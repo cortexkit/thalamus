@@ -154,8 +154,8 @@ async fn claude_code_the_fill_resumes_at_its_frontier_after_a_restart() {
 
 /// Every row above the cut numbers its parts 7 higher than the whole read does, so the
 /// count down from them would give the session's first numbered part number 8. The fill
-/// marks the session unfillable with both numbers, deletes every row it wrote, and counts
-/// the session in the module's health, once.
+/// fixes the history below the window as one stretch with unknown numbers, deletes every
+/// row it wrote, completes, and counts the session in the module's health, once.
 async fn a_count_that_does_not_reach_number_one_is_unfillable(shape: Shape) {
     let (rig, cut) = session_below_a_cut(shape, 6).await;
     let rows = rig
@@ -177,7 +177,23 @@ async fn a_count_that_does_not_reach_number_one_is_unfillable(shape: Shape) {
     rig.runner.number_fills().gate.allow(None);
     rig.runner.fill_numbers_now(&rig.key).await;
     let state = fill_state(&rig);
-    assert_eq!(state.unfillable, Some((8, 1)), "{state:?}");
+    assert!(state.filled && state.unfillable.is_none(), "{state:?}");
+    let lineage = rig.runner.session(&rig.key).unwrap().unwrap().lineage;
+    let stretches = rig
+        .runner
+        .store
+        .read(&rig.key, |tx| tx.numbers_unknown(&lineage))
+        .unwrap();
+    assert_eq!(stretches.len(), 1, "{stretches:?}");
+    assert_eq!(
+        (
+            stretches[0].last,
+            stretches[0].low,
+            stretches[0].cause.as_str()
+        ),
+        (cut, 0, "count_missed"),
+        "{stretches:?}"
+    );
     let left = rig
         .runner
         .store

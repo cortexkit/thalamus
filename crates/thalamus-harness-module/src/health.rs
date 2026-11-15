@@ -410,6 +410,7 @@ impl Health {
             metrics["numbers_unfillable"] = json!(runner.numbers_unfillable());
             metrics["number_fill_page_fallbacks"] = json!(runner.number_fill_page_fallbacks());
             metrics["message_numbers_refilled"] = json!(runner.message_numbers_refilled());
+            metrics["read_refusals"] = runner.read_refusals();
             if let Some(payer) = runner.payer() {
                 metrics["payer"] = payer.health_detail();
             }
@@ -509,6 +510,10 @@ mod tests {
         assert_eq!(metrics["numbers_unfillable"], json!(0));
         assert_eq!(metrics["number_fill_page_fallbacks"], json!(0));
         assert_eq!(metrics["message_numbers_refilled"], json!(0));
+        assert_eq!(
+            metrics["read_refusals"],
+            json!({"waiting": 0, "refused": {}, "index_mismatch_sessions": 0})
+        );
         assert!(metrics["components"]
             .get("message_numbers_differ")
             .is_none());

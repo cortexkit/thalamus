@@ -154,6 +154,7 @@ pub(crate) mod message_numbers;
 pub(crate) mod model_digest;
 mod native_sessions;
 pub(crate) mod number_fill;
+pub(crate) mod number_unknown;
 pub(crate) mod output_refs;
 // Payer records waiting for their row or for the payer store (`crate::payer`).
 pub(crate) mod payer_queue;
@@ -1213,6 +1214,7 @@ impl Store {
         signed_floor::enable(&store)?;
         message_numbers::enable(&store)?;
         number_fill::enable(&store)?;
+        number_unknown::enable(&store)?;
         // A late chain may have created a table the earlier fence pass skipped.
         // Retired sessions must be fenced there before any writer is exposed.
         if fenced {

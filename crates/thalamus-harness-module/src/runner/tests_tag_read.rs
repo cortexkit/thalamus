@@ -488,3 +488,50 @@ fn opencode2_and_pi_declare_tag_read_and_notice_keep() {
     }
     assert!(!GROUPS_CLAUDE_CODE.contains(&groups::TAG_READ));
 }
+
+/// A number no request recorded that lies in a stretch of the session's history whose
+/// numbers can't be placed is refused `unknown_tag` with cause `numbers_unknown`: the
+/// runner doesn't number the session's entries now to guess which part held it.
+#[tokio::test]
+async fn a_number_in_a_stretch_of_unknown_numbers_is_refused_by_cause() {
+    use crate::runner::store::number_unknown::{Cause, Kind};
+    let s = seeded().await;
+    s.called("msg_citing/call_1", 1_500);
+    let session = s.f.runner.session(&s.reference).unwrap().unwrap();
+    let lineage = session.lineage.clone();
+    let mid = s.mid().to_owned();
+    s.f.runner
+        .store
+        .write(&s.reference, |tx| {
+            let ordinal = tx.entry_ordinal(&lineage, &mid)?.unwrap();
+            tx.fix_numbers_unknown(
+                &lineage,
+                Kind::Down,
+                ordinal,
+                ordinal,
+                0,
+                TAG + 5,
+                Some(&mid),
+                Cause::CountMissed,
+            )
+        })
+        .unwrap()
+        .expect("the stretch is fixed");
+    let refusal = s
+        .tag_read(&owner(), TAG, "msg_citing/call_1")
+        .await
+        .expect_err("a number of unknown history was answered");
+    assert_eq!(refusal.code, errors::UNKNOWN_TAG);
+    assert_eq!(
+        refusal.detail,
+        Some(serde_json::json!({"cause": "numbers_unknown"})),
+        "{refusal:?}"
+    );
+    // A number above the stretch is refused as before, with no cause.
+    let refusal = s
+        .tag_read(&owner(), TAG + 6, "msg_citing/call_1")
+        .await
+        .expect_err("a number never given was answered");
+    assert_eq!(refusal.code, errors::UNKNOWN_TAG);
+    assert_eq!(refusal.detail, None, "{refusal:?}");
+}

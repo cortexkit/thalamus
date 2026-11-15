@@ -65,6 +65,7 @@ pub fn serve(
     window: Option<&WindowBase>,
     rules: &ProviderRules,
     floor: cortexkit_compaction_view::rules::Floor<'_>,
+    unknown_through: Option<&str>,
     stored: &mut Stored,
     counting: Option<&Counting<'_>>,
 ) -> Result<Option<Served>, Refusal> {
@@ -110,15 +111,25 @@ pub fn serve(
                 request.view.built_through.is_some(),
                 request.view.new_signed.is_some(),
             );
-            let accepted = super::views::Views::accept_shared(
-                &mut stored.views,
-                Some(caller),
-                request.view,
+            // A view must cut through the newest message whose part numbers can't be
+            // placed, or later (`cut_before_numbers`), before any other check.
+            let accepted = match super::views::cut_before_numbers(
+                &request.view,
                 entries,
                 window,
-                rules,
-                floor,
-            );
+                unknown_through,
+            ) {
+                Some(refusal) => Err(Fit::Refused(refusal)),
+                None => super::views::Views::accept_shared(
+                    &mut stored.views,
+                    Some(caller),
+                    request.view,
+                    entries,
+                    window,
+                    rules,
+                    floor,
+                ),
+            };
             let (reply, changed, refused_view) = match accepted {
                 Ok(()) => (ApplyViewAnswer::Accepted, true, None),
                 Err(Fit::Refused(refusal)) => {

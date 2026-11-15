@@ -84,6 +84,12 @@ pub struct Outbox {
     /// again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     superseded: bool,
+    /// The next notice goes even when nothing changed since the provider last received
+    /// one: set for a single notice by the session's notice pass when the runner refused
+    /// one of the provider's reads, as one to ask again, and can now answer it
+    /// (`crate::neutral::session::Compaction::wake`). Never stored.
+    #[serde(skip)]
+    pub(crate) wake: bool,
 }
 
 /// What a Setup tells the provider it holds, taken from the session's entries when the
@@ -248,8 +254,10 @@ impl Outbox {
         let resend_from = changed_running.map_or(resend_from, |from| from.min(resend_from));
         // A write signal can race a notice or repeat a host batch. Once the provider
         // received this state, another signal alone is not a transcript change.
-        // Explicit edits and events still go out, even if the newest cursor is stable.
-        if self.changed_from.is_none()
+        // Explicit edits and events still go out, even if the newest cursor is stable,
+        // and so does a wake, which then carries no entry and no event.
+        if !self.wake
+            && self.changed_from.is_none()
             && self.events.is_empty()
             && newest == self.sent_newest
             && self.sent_context.as_ref() == Some(&context)
@@ -258,6 +266,7 @@ impl Outbox {
             self.dirty = false;
             return None;
         }
+        self.wake = false;
         let mut carried: Vec<Entry> = entries
             .iter()
             .filter(|entry| entry.ordinal >= resend_from)

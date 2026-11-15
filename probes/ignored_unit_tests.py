@@ -194,6 +194,13 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::number_fill::real_opencode2_number_fill_skips_idle_rows_from_real_tool_turns",
     "thalamus-harness-module runner::compaction::numbers_tests::real_pi_the_index_numbers_each_message_as_the_whole_read",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_the_index_numbers_each_message_as_the_whole_read",
+    # The fill of old part numbers on each real host (same binaries): the rows up to a cut
+    # halfway through a session are deleted, the fill reads those messages' bodies back from
+    # the host and writes their rows, and every page below the cut, read as a provider's
+    # read before that window is, equals the whole read's entries.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_pages_below_a_cut_are_the_whole_reads_after_the_fill",
+    "thalamus-harness-module runner::compaction::numbers_tests::real_pi_pages_below_a_cut_are_the_whole_reads_after_the_fill",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_pages_below_a_cut_are_the_whole_reads_after_the_fill",
     # Agent streams on each real host (OpenCode 2 in THALAMUS_OPENCODE2_BIN, Pi in PI_BIN,
     # Claude Code in THALAMUS_CLAUDE_CODE_BIN, each with python3): a head streamed to a
     # stand-in session door through turns with a tool call and an edit, its harness data

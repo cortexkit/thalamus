@@ -17080,3 +17080,41 @@ async fn real_opencode2_the_index_numbers_each_message_as_the_whole_read() {
     println!("{compared} messages' index numbers equal the whole read's");
     rig.running.shutdown().await;
 }
+
+/// Real OpenCode 2.2.3: after a plain turn and two turns that each call a tool, the
+/// part-number rows up to a cut halfway through the session are deleted; the fill reads
+/// those messages' bodies back from OpenCode 2 and writes their rows again, and every page
+/// below the cut, read as a provider's read before that window is, equals the whole
+/// read's entries ([`Runner::pages_below_a_cut_are_the_whole_reads`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_pages_below_a_cut_are_the_whole_reads_after_the_fill() {
+    let rig = Rig::start("real-opencode2-number-fill").await;
+    let binding = rig.binding("ses_numberfill0001");
+    let prompts = [
+        "First turn.",
+        "TOOL_TURN, then answer.",
+        "TOOL_TURN, then answer again.",
+    ];
+    for (n, prompt) in prompts.iter().enumerate() {
+        let mut send = json!({"prompt": prompt, "send_id": format!("fill-{n}")});
+        if n == 0 {
+            send["model"] = model();
+            send["plan"] = plan(&["aft", "prefrontal-core"]);
+        }
+        let status = rig.turn(&binding, send).await;
+        assert_eq!(status["state"], "completed", "{status}");
+    }
+    let session_ref = binding.session_ref().unwrap();
+    rig.runner
+        .until_numbers_are_the_whole_reads(&session_ref)
+        .await;
+    let compared = rig
+        .runner
+        .pages_below_a_cut_are_the_whole_reads(&session_ref, 2)
+        .await
+        .unwrap_or_else(|why| panic!("{why}"));
+    assert!(compared >= 3, "{compared} entries below the cut");
+    println!("{compared} entries below the cut equal the whole read's after the fill");
+    rig.running.shutdown().await;
+}

@@ -108,6 +108,79 @@ fn unavailable(message: impl Into<String>) -> Refusal {
     Refusal::new(super::steps::COMPACTION_UNAVAILABLE, &message.into(), None)
 }
 
+/// The compaction contract's code, from its version 0.4.4, for a read the runner can't
+/// answer yet but will: the provider asks again.
+pub(crate) const TRANSIENT: &str = "transient";
+
+/// The cause a [`TRANSIENT`] refusal names, from the contract's version 0.4.4, when the
+/// part numbers a `session.entries` read needs are still being filled
+/// ([`number_fill`]).
+pub(crate) const INDEX_FILLING: &str = "index_filling";
+
+/// How long an [`INDEX_FILLING`] refusal tells the provider to wait before it reads again.
+/// The runner also sends the session a notice once its part numbers are filled.
+const INDEX_FILLING_RETRY_MS: u64 = 5_000;
+
+/// The refusal of a read whose part numbers are still being filled.
+fn index_filling() -> Refusal {
+    Refusal::new(
+        TRANSIENT,
+        "the part numbers of the session's messages before its window are still being filled; read again",
+        Some(json!({"cause": INDEX_FILLING, "retry_after_ms": INDEX_FILLING_RETRY_MS})),
+    )
+}
+
+/// The cause a [`TRANSIENT`] refusal names when a read before the window couldn't read
+/// what it needs just now: the runner's store or the session's host couldn't be read. The
+/// runner tries the read again in the background and sends the session a notice once it
+/// can be answered ([`read_retry`]). The contract leaves `transient`'s cause open.
+pub(crate) const READ_FAILED: &str = "read_failed";
+
+/// How long a [`READ_FAILED`] refusal tells the provider to wait before it reads again.
+pub(crate) const READ_FAILED_RETRY_MS: u64 = 5_000;
+
+/// The cause a [`TRANSIENT`] refusal names when the runner's index and the host's
+/// history disagree about a message a read before the window needs. Reading again doesn't
+/// cure that; the repair that brings them together tells the provider with its own
+/// notice.
+pub(crate) const INDEX_MISMATCH: &str = "index_mismatch";
+
+/// How long an [`INDEX_MISMATCH`] refusal tells the provider to wait before it reads
+/// again: ten minutes, since only a repair of the session's history can answer it.
+const INDEX_MISMATCH_RETRY_MS: u64 = 600_000;
+
+/// The refusal of a read before the window that failed for `why` ([`before::passing`]
+/// tells the two kinds apart).
+fn read_refused(why: &'static str) -> Refusal {
+    let (cause, retry_after_ms) = if before::passing(why) {
+        (READ_FAILED, READ_FAILED_RETRY_MS)
+    } else {
+        (INDEX_MISMATCH, INDEX_MISMATCH_RETRY_MS)
+    };
+    Refusal::new(
+        TRANSIENT,
+        &format!("the session's history before its window can't be read now: {why}"),
+        Some(json!({"cause": cause, "retry_after_ms": retry_after_ms})),
+    )
+}
+
+/// The refusal of a read that reaches a stretch of the session's history whose part
+/// numbers can't be placed ([`crate::runner::store::number_unknown`]): by the numbers it
+/// names (`tags`) when it names some, and without detail when it would return an entry of
+/// the stretch to a provider that didn't declare it takes entries without their numbers
+/// (compaction contract W5.4). Permanent for the session.
+fn numbers_unknown(tags: Option<Vec<u64>>) -> Refusal {
+    let refusal = match tags {
+        Some(tags) => cortexkit_role_compaction::wire::Refusal::numbers_unknown(tags),
+        None => cortexkit_role_compaction::wire::Refusal::new(
+            cortexkit_role_compaction::wire::codes::NUMBERS_UNKNOWN,
+            "the runner cannot establish the part numbers of entries this read returns",
+            None,
+        ),
+    };
+    Refusal::new(&refusal.code, &refusal.message, refusal.detail)
+}
+
 impl Runner {
     /// Leave a provider's child sessions on their parent's harness when its host can
     /// start them from a send. Otherwise name a hosted host that can, preferring
@@ -154,12 +227,14 @@ impl Runner {
         // ([`super::signed_floor::reported`]); a step reads both again with its catch-up
         // ([`Runner::render_floor`]).
         let lineage = session.lineage.clone();
-        let (signed_floor, reported_floor) = self
+        let (signed_floor, reported_floor, unknown_through) = self
             .store
             .read(&reference, |tx| {
                 let floor = tx.signed_floor()?;
                 let reported = super::signed_floor::reported(tx, &lineage, floor.clone())?;
-                Ok((floor, reported))
+                let unknown =
+                    super::store::number_unknown::unknown_through(&tx.numbers_unknown(&lineage)?);
+                Ok((floor, reported, unknown))
             })
             .map_err(|error| {
                 unavailable(format!("the session's signed floor is unreadable: {error}"))
@@ -204,6 +279,7 @@ impl Runner {
             child_harness,
             signed_floor,
             reported_floor,
+            unknown_through,
         }))
     }
 
@@ -909,6 +985,9 @@ impl Runner {
         // provider told of part of it would read the session back, and Magic Context gives
         // each read 30 s, which a read behind a minutes-long intake outlasts. The notice
         // stays owed, and the intake's end sends one covering all of it.
+        // A notice tells the provider the session's state anyway: a read of it waiting to
+        // be tried again needn't be.
+        self.read_retries.forget(session_ref);
         if self.hold_notice_for_intake(session_ref) {
             return;
         }
@@ -1910,6 +1989,9 @@ impl Runner {
             .await
             .map_err(wire)?
         {
+            if method == cortexkit_role_compaction::ops::SESSION_ENTRIES {
+                self.read_answered(&session_ref);
+            }
             return Ok(answer);
         }
         // The window couldn't answer. A read naming entries before the window is answered
@@ -1927,8 +2009,9 @@ impl Runner {
                 rows: &window_rows,
                 base,
             };
+            let declared = compaction.sessions.numbers_unknown_declared(&session_ref);
             match self
-                .read_before_window(&session_ref, &session, &params, &beside)
+                .read_before_window(&session_ref, &session, &params, &beside, declared)
                 .await
             {
                 Ok(read) => {
@@ -1953,11 +2036,36 @@ impl Runner {
                             window_ms, before_ms = crate::logging::elapsed_ms(before_started),
                             messages = read.messages,
                             "a compaction call read only the messages it needs before the window");
+                        self.read_answered(&session_ref);
                         return Ok(answer);
                     }
                     reason = "the entries read before the window didn't answer it";
+                    // Only a read naming part numbers may still read the whole transcript.
+                    if selection.kind != "tags" {
+                        return Err(self.read_failed(&session_ref, &selection, reason, &params));
+                    }
                 }
-                Err(why) => reason = why,
+                Err(before::NotRead::Whole(why)) => reason = why,
+                Err(before::NotRead::Failed(why)) => {
+                    return Err(self.read_failed(&session_ref, &selection, why, &params));
+                }
+                Err(before::NotRead::Invalid(refusal)) => return Err(wire(refusal)),
+                Err(before::NotRead::NumbersUnknown { tags }) => {
+                    tracing::info!(target: "compaction", session = %session_ref, method,
+                        select = selection.kind, named = selection.named,
+                        after_ordinal = selection.after_ordinal, declared,
+                        "a read before the window was refused: it reaches history whose part numbers can't be placed");
+                    return Err(numbers_unknown(tags));
+                }
+                // A read never reads the whole transcript for want of part numbers.
+                Err(before::NotRead::Filling) => {
+                    tracing::info!(target: "compaction", session = %session_ref, method,
+                        select = selection.kind, after_ordinal = selection.after_ordinal,
+                        waited_ms = crate::logging::elapsed_ms(before_started),
+                        "a read before the window was refused: the session's old part numbers are still being filled");
+                    self.number_fill_refused(&session_ref);
+                    return Err(index_filling());
+                }
             }
         }
         // Otherwise the whole transcript is read from the host: by far the slowest way to
@@ -2188,9 +2296,16 @@ mod notes;
 pub(crate) mod number_fill;
 #[cfg(test)]
 mod number_fill_tests;
+#[cfg(test)]
+mod number_reads_tests;
+#[cfg(test)]
+mod number_unknown_tests;
+#[cfg(test)]
+mod number_wake_tests;
 pub(crate) mod numbers;
 #[cfg(test)]
 mod numbers_tests;
+pub(crate) mod read_retry;
 #[cfg(test)]
 mod reuse_tests;
 #[cfg(test)]

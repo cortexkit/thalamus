@@ -4,8 +4,9 @@
 //!
 //! The index's numbers are written as each message is taken in, from that message alone;
 //! a read maps the session's window (or the whole session) and numbers every part in
-//! order. Nothing reads the index's numbers yet, so this check is what shows them right
-//! on live sessions: a message whose stored numbers differ from the mapped ones is
+//! order. A read before the window numbers its messages from the index's numbers
+//! (`before`); this check shows them right on live sessions for every other read too: a
+//! message whose stored numbers differ from the mapped ones is
 //! logged once per module run (`message numbers differ`, with both pairs and no content)
 //! and counted in the module's health (`message_numbers_differ`). Agreement logs
 //! nothing. A message with no row yet is no difference.
@@ -164,7 +165,8 @@ impl Runner {
     }
 
     /// Make `write`, a write of the index's message numbers, which answers how many rows
-    /// it changed. A failure is logged and left: the numbers aren't read yet.
+    /// it changed. A failure is logged and left: a read that finds a row missing waits for
+    /// the fill of old part numbers to write it.
     fn write_message_numbers(
         &self,
         session_ref: &str,
@@ -252,5 +254,100 @@ impl Runner {
                 Err(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
             }
         }
+    }
+
+    /// For the tests on real hosts: take the message halfway through the session as a
+    /// window's cut, delete the part-number rows up to it, have the fill write them again
+    /// from the messages' bodies, which it reads back from the host, and read the session
+    /// below the cut `page` entries at a time, as a provider's read before that window is
+    /// read ([`super::before`]). Answers how many entries below the cut were compared with
+    /// the whole read's, byte for byte, or what differs.
+    pub(in crate::runner) async fn pages_below_a_cut_are_the_whole_reads(
+        &self,
+        session_ref: &str,
+        page: u64,
+    ) -> Result<usize, String> {
+        use cortexkit_role_compaction::read::{Detail, ReadRequest, Select};
+        let session = self
+            .session(session_ref)
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("no session")?;
+        let (rows, entries, _) = self
+            .whole_transcript(session_ref, &session)
+            .await
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        if entries.len() < 4 {
+            return Err(format!("{} entries", entries.len()));
+        }
+        let cut = entries[entries.len() / 2].clone();
+        let base = crate::neutral::views::WindowBase {
+            through: cut.mid.clone(),
+            ordinal: cut.ordinal,
+            checkpoint: entries
+                .iter()
+                .filter(|entry| entry.ordinal <= cut.ordinal)
+                .filter_map(tagged)
+                .map(|(_, high)| high)
+                .max()
+                .unwrap_or(0),
+        };
+        let window: Vec<Entry> = entries
+            .iter()
+            .filter(|entry| entry.ordinal > cut.ordinal)
+            .cloned()
+            .collect();
+        let lineage = session.lineage.clone();
+        let indexed = self
+            .store
+            .read(session_ref, |tx| tx.entry_ordinal(&lineage, &cut.mid))
+            .map_err(|error| error.to_string())?
+            .ok_or("the index doesn't hold the cut")?;
+        let deleted = self
+            .store
+            .write(session_ref, |tx| tx.refill_numbers_through(indexed))
+            .map_err(|error| error.to_string())?;
+        if deleted == 0 {
+            return Err("no row up to the cut was deleted".into());
+        }
+        self.fill_numbers_now(session_ref).await;
+        self.numbers_against_the_whole_read(session_ref).await?;
+        let beside = super::before::Window {
+            entries: &window,
+            rows: &rows,
+            base: &base,
+        };
+        let mut compared = 0;
+        let mut from = 0;
+        while from < cut.ordinal {
+            let select = Select::After {
+                after_ordinal: Some(from),
+                limit: Some(page),
+            };
+            let params = serde_json::to_value(ReadRequest::new(select, Detail::Full))
+                .map_err(|error| error.to_string())?;
+            let read = self
+                .read_before_window(session_ref, &session, &params, &beside, true)
+                .await
+                .map_err(|not| format!("a page after {from}: {not:?}"))?;
+            for entry in read.entries.iter().filter(|e| e.ordinal <= cut.ordinal) {
+                let whole = entries
+                    .iter()
+                    .find(|whole| whole.ordinal == entry.ordinal)
+                    .ok_or_else(|| format!("the whole read has no entry {}", entry.ordinal))?;
+                let (read_bytes, whole_bytes) = (
+                    serde_json::to_string(entry).map_err(|error| error.to_string())?,
+                    serde_json::to_string(whole).map_err(|error| error.to_string())?,
+                );
+                if read_bytes != whole_bytes {
+                    return Err(format!(
+                        "entry {}: read {read_bytes}, whole {whole_bytes}",
+                        entry.ordinal
+                    ));
+                }
+                compared += 1;
+            }
+            from += page;
+        }
+        Ok(compared)
     }
 }

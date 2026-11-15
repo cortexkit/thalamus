@@ -49,6 +49,18 @@ fn unknown_tag() -> Refusal {
     )
 }
 
+/// The refusal of a number no request recorded that lies in a stretch of the session's
+/// history whose part numbers can't be placed (`store::number_unknown`): numbering the
+/// session's entries now can't say which part held it, so the runner doesn't guess
+/// (compaction contract 0.4.5: `unknown_tag` with `detail.cause` `numbers_unknown`).
+fn numbers_unknown_tag() -> Refusal {
+    Refusal::new(
+        errors::UNKNOWN_TAG,
+        "the runner can't place this part number: it lies in history whose numbers are unknown",
+        Some(json!({"cause": cortexkit_role_compaction::wire::codes::NUMBERS_UNKNOWN})),
+    )
+}
+
 /// The id of the message holding a call this module keyed `key` in `session`: OpenCode
 /// 2 keys a call `<message id>/<call id>`, and Pi `<Pi session id>/<entry id>/<call id>`
 /// (`call_identity`). `None` for a key of any other shape, which this module never
@@ -210,6 +222,13 @@ impl Runner {
                     // as the runner numbers them now. A session whose entries can't be
                     // mapped has no such part to name.
                     None => {
+                        let lineage = session.lineage.clone();
+                        let stretches = self
+                            .store
+                            .snapshot(&session_ref, |tx| tx.numbers_unknown(&lineage))?;
+                        if stretches.iter().any(|stretch| stretch.covers(request.tag)) {
+                            return Err(numbers_unknown_tag());
+                        }
                         let (entries, _) = self
                             .compaction_entries(&session_ref, &session)
                             .await

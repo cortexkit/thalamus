@@ -378,17 +378,41 @@ async fn number_fill_pages_do_not_bypass_the_intake_digest() {
 }
 
 /// A message its host now stores differently than it was taken in can't be counted, and
-/// reading it again would give the same body. The fill stops for that session and counts
-/// it once among the sessions it gave up on; it does not come back every 30 seconds, as
-/// it does for a host that can't be read just now.
+/// reading it again would give the same body. The history below the window holding it
+/// becomes a stretch whose numbers are unknown, fixed in the store, its walked rows
+/// deleted; the fill completes, counts the session once, and doesn't come back every 30
+/// seconds, as it does for a host that can't be read just now.
 #[tokio::test]
-async fn a_message_changed_in_the_host_store_ends_the_sessions_fill() {
-    let (rig, _) = page_session(false).await;
+async fn a_message_changed_in_the_host_store_makes_its_stretch_unknown() {
+    let (rig, cut) = page_session(false).await;
     let _server = Server::install(&rig, Reply::ChangedBody).await;
     rig.runner.number_fills().gate.allow(None);
     rig.runner.fill_numbers_now(&rig.key).await;
-    assert!(!fill_state(&rig).filled);
+    assert!(fill_state(&rig).filled);
     assert_eq!(rig.runner.numbers_unfillable(), 1);
+    let lineage = rig.runner.session(&rig.key).unwrap().unwrap().lineage;
+    let stretches = rig
+        .runner
+        .store
+        .read(&rig.key, |tx| tx.numbers_unknown(&lineage))
+        .unwrap();
+    assert_eq!(stretches.len(), 1, "{stretches:?}");
+    let stretch = &stretches[0];
+    assert_eq!(
+        stretch.kind,
+        crate::runner::store::number_unknown::Kind::Down
+    );
+    assert_eq!(stretch.cause, "unreadable");
+    assert_eq!((stretch.last, stretch.low), (cut, 0), "{stretch:?}");
+    let rows = rig
+        .runner
+        .store
+        .read(&rig.key, |tx| tx.message_number_rows())
+        .unwrap();
+    assert!(
+        rows.iter().all(|(ordinal, _, _)| !stretch.holds(*ordinal)),
+        "a row inside the stretch is kept"
+    );
 }
 
 #[tokio::test]

@@ -198,6 +198,8 @@ pub(crate) const TABLES: &[(&str, Treatment)] = {
         ("harness_runner_message_numbers", SessionRef),
         // How far the fill of the rows above got, so the target resumes it.
         ("harness_runner_number_fill", SessionRef),
+        // The stretches whose numbers can't be placed, fixed for the session's life.
+        ("harness_runner_number_unknown", SessionRef),
         ("harness_runner_window_tag", SessionRef),
         ("harness_runner_window_transport", SessionRef),
         ("harness_runner_window_view", SessionRef),
