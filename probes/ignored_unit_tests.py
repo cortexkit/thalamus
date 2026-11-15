@@ -198,6 +198,13 @@ LOCAL_HOST_BINARY = {
     # one sent before; and an OpenCode 2 turn that completes while the door answers nothing.
     "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_session_is_rebuilt_exactly_from_its_stream",
     "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_a_turn_never_waits_on_a_stalled_stream",
+    # A moved session's history taken in from its rows file on OpenCode 2 (in
+    # THALAMUS_OPENCODE2_BIN, with python3): the index a server intake stores, no page of
+    # the session listed, a file the server disagrees with refused, and an intake stopped
+    # midway resumed after a restart.
+    "thalamus-harness-module runner::tests_opencode2_real::moved_rows::real_opencode2_a_moved_rows_file_is_taken_in_as_a_server_intake_would",
+    "thalamus-harness-module runner::tests_opencode2_real::moved_rows::real_opencode2_a_moved_rows_file_the_server_disagrees_with_is_refused",
+    "thalamus-harness-module runner::tests_opencode2_real::moved_rows::real_opencode2_a_moved_rows_intake_stopped_midway_goes_on_after_a_restart",
     "thalamus-harness-module pi_head::open::tests::agent_streams::real_pi_session_file_is_rebuilt_exactly_from_its_stream",
     # Pi in PI_BIN with python3: the module's store a turn ahead of a Pi session file
     # rebuilt from its stream, as a restore can leave it. The extension's resync succeeds,
@@ -862,6 +869,10 @@ LOCAL_CAPACITY = {
     "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::number_fill_cost::opencode2_number_fill_host_cost",
     "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::opencode2_runner_cost_at_123000_messages",
     "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::opencode2_runner_cost_at_240000_messages",
+    # A moved session's 123,000 rows taken in from its rows file while a small session
+    # runs turns (prints the intake's time and longest write, the turns' times, peak
+    # memory and the requests made of the server).
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::opencode2_moved_rows_intake_cost_at_123000_messages",
     "thalamus-harness-module runner::store::entries::tests::stores_175000_entries_beyond_single_value_limit_and_pages",
     # Deleting a million rows of tables nothing reads at module start, in short batches
     # (prints the total time and the longest batch).

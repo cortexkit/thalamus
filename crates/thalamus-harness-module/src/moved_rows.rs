@@ -1,0 +1,407 @@
+//! The history of a session moved onto this runner from another host, as rows to take in.
+//!
+//! A session moved from OpenCode 1 can hold more than a hundred thousand messages. The
+//! runner's index of a session (ordinals, digests, part numbers) can only be built by
+//! going through its rows in order, and a first driver pass over a session the runner
+//! stores nothing of would list the whole session from the shared OpenCode 2 server to do
+//! that, holding every row in memory. The move already holds the session's messages in a
+//! file, one per line, oldest first, in the shape the server's API serves them. So
+//! `ck-thalamus-harness install-moved-rows --data <module data folder> --session <id>
+//! --from <rows.jsonl>` checks that file and puts it in the module's `moved-rows` folder,
+//! and the driver's first pass over the session takes the file in through the same intake
+//! a server read goes through, a batch at a time, after checking a bounded sample of it
+//! against the server (`crate::opencode2::driver`). A file once taken is renamed
+//! `<session id>.jsonl.taken` and never read again.
+//!
+//! The command works whether the module is running or stopped, and writes nothing but
+//! that file. It reads the file as a stream, never whole into memory.
+
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+pub const SUBCOMMAND: &str = "install-moved-rows";
+
+/// The folder, under the module's data folder, where moved sessions' rows wait.
+pub fn folder(root: &Path) -> PathBuf {
+    root.join("moved-rows")
+}
+
+/// A session id as a file name: letters, digits, `_` and `-`, as session ids are, so the
+/// name is valid on every system and can't leave the folder.
+fn checked(session: &str) -> Result<&str, String> {
+    let valid = !session.is_empty()
+        && session.len() <= 128
+        && session
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if !valid {
+        return Err(format!("{session:?} isn't a session id"));
+    }
+    Ok(session)
+}
+
+/// Where `session`'s rows wait.
+pub(crate) fn file(dir: &Path, session: &str) -> Result<PathBuf, String> {
+    Ok(dir.join(format!("{}.jsonl", checked(session)?)))
+}
+
+/// Where `session`'s rows are kept once they are taken in.
+fn taken_file(dir: &Path, session: &str) -> Result<PathBuf, String> {
+    Ok(dir.join(format!("{}.jsonl.taken", checked(session)?)))
+}
+
+/// The rows file waiting for `session`, if there is one.
+pub(crate) fn waiting(dir: &Path, session: &str) -> Result<Option<PathBuf>, String> {
+    let path = file(dir, session)?;
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => Ok(Some(path)),
+        Ok(_) => Err(format!("{} isn't a file", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("reading {}: {error}", path.display())),
+    }
+}
+
+/// Give `from` the name `to` in the same folder, never replacing a file already named
+/// `to`. A hard link fails when its name exists, on Windows, Linux and macOS alike, which
+/// a plain rename doesn't (it replaces the target on every one of them).
+fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(from, to)?;
+    std::fs::remove_file(from)
+}
+
+/// Rename `session`'s rows file once it is taken in, so no pass reads it again. The file
+/// is kept beside the others as a record of what was taken in; a name an earlier taken
+/// file already has gets a number after it.
+pub(crate) fn mark_taken(dir: &Path, session: &str) -> Result<PathBuf, String> {
+    let from = file(dir, session)?;
+    let first = taken_file(dir, session)?;
+    let mut target = first.clone();
+    for n in 1..=1000u32 {
+        match rename_new(&from, &target) {
+            Ok(()) => return Ok(target),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                target = PathBuf::from(format!("{}.{n}", first.display()));
+            }
+            Err(error) => return Err(format!("renaming {}: {error}", from.display())),
+        }
+    }
+    Err(format!(
+        "renaming {}: every taken name is in use",
+        from.display()
+    ))
+}
+
+/// What the rows file says of one line: its message id, as a struct so that reading it
+/// skips the rest of the message without building it.
+#[derive(serde::Deserialize)]
+struct IdOnly {
+    id: String,
+}
+
+/// A rows file read one line at a time.
+pub(crate) struct Lines {
+    reader: std::io::BufReader<std::fs::File>,
+    /// The line read last, kept to read the next one into.
+    line: String,
+    /// How many lines were read.
+    pub(crate) read: usize,
+}
+
+impl Lines {
+    pub(crate) fn open(path: &Path) -> Result<Self, String> {
+        let file = std::fs::File::open(path)
+            .map_err(|error| format!("reading {}: {error}", path.display()))?;
+        Ok(Self {
+            reader: std::io::BufReader::new(file),
+            line: String::new(),
+            read: 0,
+        })
+    }
+
+    /// The next line's text without its line end, or `None` at the end of the file.
+    fn next_text(&mut self) -> Result<Option<&str>, String> {
+        self.line.clear();
+        let n = self
+            .reader
+            .read_line(&mut self.line)
+            .map_err(|error| format!("line {}: {error}", self.read + 1))?;
+        if n == 0 {
+            return Ok(None);
+        }
+        self.read += 1;
+        Ok(Some(self.line.trim_end_matches(['\n', '\r'])))
+    }
+
+    /// The next line's message, or `None` at the end of the file.
+    pub(crate) fn next_row(&mut self) -> Result<Option<Value>, String> {
+        let at = self.read + 1;
+        match self.next_text()? {
+            None => Ok(None),
+            Some(text) => serde_json::from_str(text)
+                .map(Some)
+                .map_err(|error| format!("line {at}: {error}")),
+        }
+    }
+
+    /// Up to `n` next messages, oldest first; fewer only at the end of the file.
+    pub(crate) fn next_rows(&mut self, n: usize) -> Result<Vec<Value>, String> {
+        let mut rows = Vec::with_capacity(n);
+        while rows.len() < n {
+            match self.next_row()? {
+                Some(row) => rows.push(row),
+                None => break,
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Read past the next `n` lines without decoding them.
+    pub(crate) fn skip(&mut self, n: usize) -> Result<(), String> {
+        for _ in 0..n {
+            if self.next_text()?.is_none() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One line of the rows file, checked when it is read.
+fn checked_id(text: &str, at: usize) -> Result<String, String> {
+    if text.trim().is_empty() {
+        return Err(format!("line {at} is empty"));
+    }
+    let value: Value =
+        serde_json::from_str(text).map_err(|error| format!("line {at} isn't JSON: {error}"))?;
+    match value["id"].as_str() {
+        Some(id) if value.is_object() && !id.is_empty() => Ok(id.to_owned()),
+        _ => Err(format!("line {at} is no message with an id")),
+    }
+}
+
+/// What a check of a rows file found.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Checked {
+    pub lines: usize,
+    pub first: String,
+    pub last: String,
+}
+
+/// Check the rows read from `input` (every line one JSON message with an id, no id twice,
+/// at least one line), copying each checked line to `out`. Only the ids are kept, not the
+/// messages.
+fn check_copy(input: impl BufRead, mut out: impl Write) -> Result<Checked, String> {
+    let mut seen = HashSet::new();
+    let mut first = None;
+    let mut last = String::new();
+    let mut lines = 0usize;
+    for text in input.lines() {
+        let text = text.map_err(|error| format!("line {}: {error}", lines + 1))?;
+        lines += 1;
+        let id = checked_id(&text, lines)?;
+        if !seen.insert(id.clone()) {
+            return Err(format!("line {lines}: message {id} is listed twice"));
+        }
+        out.write_all(text.as_bytes())
+            .and_then(|()| out.write_all(b"\n"))
+            .map_err(|error| error.to_string())?;
+        first.get_or_insert_with(|| id.clone());
+        last = id;
+    }
+    let first = first.ok_or("the file holds no message")?;
+    Ok(Checked { lines, first, last })
+}
+
+/// Check the rows file `from` and put a copy in the folder for `session`, owner-only. A
+/// rows file already waiting for the session, or one already taken in, is never replaced.
+fn install(dir: &Path, session: &str, from: &Path) -> Result<(PathBuf, Checked), String> {
+    let path = file(dir, session)?;
+    std::fs::create_dir_all(dir).map_err(|error| format!("creating {}: {error}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| error.to_string())?;
+    }
+    if path.exists() {
+        return Err(format!("moved rows already wait for {session}"));
+    }
+    if taken_file(dir, session)?.exists() {
+        return Err(format!("moved rows of {session} were already taken in"));
+    }
+    let input = std::fs::File::open(from)
+        .map_err(|error| format!("reading {}: {error}", from.display()))?;
+    let staged = dir.join(format!(".{session}.jsonl.{}", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let out = options
+        .open(&staged)
+        .map_err(|error| format!("writing {}: {error}", staged.display()))?;
+    let written = (|| {
+        let mut out = std::io::BufWriter::new(out);
+        let checked = check_copy(std::io::BufReader::new(input), &mut out)?;
+        let out = out.into_inner().map_err(|error| error.to_string())?;
+        out.sync_all().map_err(|error| error.to_string())?;
+        drop(out);
+        rename_new(&staged, &path).map_err(|error| match error.kind() {
+            std::io::ErrorKind::AlreadyExists => format!("moved rows already wait for {session}"),
+            _ => format!("writing {}: {error}", path.display()),
+        })?;
+        Ok(checked)
+    })();
+    match written {
+        Ok(checked) => Ok((path, checked)),
+        Err(error) => {
+            let _ = std::fs::remove_file(&staged);
+            Err(error)
+        }
+    }
+}
+
+/// How a pass finds its way in a rows file before it takes it in: how many lines it has,
+/// at which line the newest message the runner stores is (when it stores one), and the
+/// intake digest of each line whose id is one of the ids asked for.
+#[derive(Debug, Default)]
+pub(crate) struct Survey {
+    pub lines: usize,
+    pub held_at: Option<usize>,
+    /// Line index and digest, by id.
+    pub found: BTreeMap<String, (usize, String)>,
+}
+
+/// Read the rows file at `path` once, as a stream, for a [`Survey`]: `held` is the
+/// runner's newest stored message, `wanted` the ids whose lines' digests are asked for.
+pub(crate) fn survey(
+    path: &Path,
+    held: Option<&str>,
+    wanted: &HashSet<String>,
+) -> Result<Survey, String> {
+    let mut lines = Lines::open(path)?;
+    let mut survey = Survey::default();
+    loop {
+        let at = lines.read;
+        let Some(text) = lines.next_text()? else {
+            break;
+        };
+        let id: IdOnly =
+            serde_json::from_str(text).map_err(|error| format!("line {}: {error}", at + 1))?;
+        if held == Some(id.id.as_str()) {
+            survey.held_at = Some(at);
+        }
+        if wanted.contains(&id.id) {
+            let row: Value =
+                serde_json::from_str(text).map_err(|error| format!("line {}: {error}", at + 1))?;
+            let digest = crate::runner::store::transcript::digest(&row);
+            survey.found.insert(id.id, (at, digest));
+        }
+    }
+    survey.lines = lines.read;
+    Ok(survey)
+}
+
+/// The line indexes of a sample of `count` lines spread evenly over a file of `lines`
+/// lines, the first and the last among them; every line when the file is shorter.
+pub(crate) fn sample(lines: usize, count: usize) -> Vec<usize> {
+    if lines == 0 || count == 0 {
+        return Vec::new();
+    }
+    if lines <= count {
+        return (0..lines).collect();
+    }
+    if count == 1 {
+        return vec![0];
+    }
+    (0..count)
+        .map(|j| (j * (lines - 1) + (count - 1) / 2) / (count - 1))
+        .collect()
+}
+
+/// The id and intake digest of each line of the rows file at `path` whose index is in
+/// `at`, in file order. Only those lines are decoded.
+pub(crate) fn lines_at(
+    path: &Path,
+    at: &std::collections::BTreeSet<usize>,
+) -> Result<Vec<(usize, String, String)>, String> {
+    let mut lines = Lines::open(path)?;
+    let mut found = Vec::with_capacity(at.len());
+    for &index in at {
+        lines.skip(index - lines.read)?;
+        let row = lines
+            .next_row()?
+            .ok_or_else(|| format!("the file ends before line {}", index + 1))?;
+        let id = row["id"]
+            .as_str()
+            .ok_or_else(|| format!("line {} has no id", index + 1))?
+            .to_owned();
+        found.push((index, id, crate::runner::store::transcript::digest(&row)));
+    }
+    Ok(found)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Args {
+    data: PathBuf,
+    session: String,
+    from: PathBuf,
+}
+
+fn parse(args: Vec<OsString>) -> Result<Args, String> {
+    let (mut data, mut session, mut from) = (None, None, None);
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let mut value = |name: &str| {
+            args.next()
+                .filter(|v| !v.is_empty())
+                .ok_or(format!("{name} requires a value"))
+        };
+        match arg.to_str() {
+            Some("--data") if data.is_none() => data = Some(PathBuf::from(value("--data")?)),
+            Some("--session") if session.is_none() => {
+                session = Some(
+                    value("--session")?
+                        .into_string()
+                        .map_err(|_| "--session must be text")?,
+                )
+            }
+            Some("--from") if from.is_none() => from = Some(PathBuf::from(value("--from")?)),
+            _ => return Err(format!("unknown argument: {}", arg.to_string_lossy())),
+        }
+    }
+    Ok(Args {
+        data: data.ok_or("--data <module data folder> is required")?,
+        session: session.ok_or("--session <id> is required")?,
+        from: from.ok_or("--from <rows.jsonl> is required")?,
+    })
+}
+
+/// Run the subcommand; answers the process exit code.
+pub fn run(args: Vec<OsString>) -> i32 {
+    let result =
+        parse(args).and_then(|args| install(&folder(&args.data), &args.session, &args.from));
+    match result {
+        Ok((path, checked)) => {
+            println!(
+                "{} waits in {}; the session's next pass takes it in",
+                serde_json::json!({"lines": checked.lines, "first": checked.first, "last": checked.last}),
+                path.display()
+            );
+            0
+        }
+        Err(error) => {
+            eprintln!("install-moved-rows: {error}");
+            2
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

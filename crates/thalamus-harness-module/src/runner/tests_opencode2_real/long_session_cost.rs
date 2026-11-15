@@ -55,6 +55,8 @@ impl tracing::Subscriber for Measurements {
                     | "startup writer pass"
                     | "SESSION_LOCK_HOLD"
                     | "a pass handed the runner messages"
+                    | "a moved session's history is taken in from its rows file"
+                    | "a moved session's history was taken in from its rows file"
             )
         ) || phase == "moved_first"
             || *event.metadata().level() <= tracing::Level::WARN
@@ -988,6 +990,172 @@ async fn opencode2_runner_cost_at_123000_messages() {
 #[ignore = "measurement: real OpenCode 2.2.3, Linux, release, run alone with output"]
 async fn opencode2_runner_cost_at_240000_messages() {
     measure(240_000).await;
+}
+
+/// Save session `id`'s messages from the server's API, oldest first, one per line, as a
+/// move saves them, and place the file in the module's data folder with
+/// `install-moved-rows`. Each page is written out as it is read.
+fn save_rows(rig: &Rig, id: &str) -> (usize, u64) {
+    use std::io::Write;
+    let from = rig.root.join(format!("{id}-rows.jsonl"));
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&from).unwrap());
+    let mut path = format!("/api/session/{id}/message?limit=200&order=asc");
+    let mut lines = 0;
+    loop {
+        let page = server_api(rig, "GET", &path, None);
+        for row in page["data"].as_array().unwrap_or_else(|| panic!("{page}")) {
+            writeln!(out, "{row}").unwrap();
+            lines += 1;
+        }
+        match page["cursor"]["next"].as_str() {
+            Some(next) => path = format!("/api/session/{id}/message?limit=200&cursor={next}"),
+            None => break,
+        }
+    }
+    out.flush().unwrap();
+    drop(out);
+    let bytes = std::fs::metadata(&from).unwrap().len();
+    let args = [
+        "--data".into(),
+        rig.root.clone().into_os_string(),
+        "--session".into(),
+        id.into(),
+        "--from".into(),
+        from.clone().into_os_string(),
+    ];
+    assert_eq!(crate::moved_rows::run(args.to_vec()), 0);
+    std::fs::remove_file(&from).unwrap();
+    (lines, bytes)
+}
+
+/// A moved session of `size` messages of realistic size taken in from its rows file while
+/// a small session runs turns: the intake's time and longest store write, the small
+/// session's turn times meanwhile, the module's peak memory, and every request the module
+/// made of the server, in number and reply bytes.
+async fn measure_moved_rows(size: usize) {
+    use thalamus_harness_opencode::http::recorded;
+    tracing::subscriber::set_global_default(Measurements).expect("run this measurement alone");
+    assert_eq!(
+        std::env::consts::OS,
+        "linux",
+        "measurement reads Linux process counters"
+    );
+    emit(
+        "configuration",
+        json!({"size": size, "debug_assertions": cfg!(debug_assertions),
+            "batch": crate::opencode2::driver::moved::BATCH, "model": "loopback stand-in"}),
+    );
+    phase("prepare");
+    let mc = Arc::new(super::super::test_providers::Mc::default());
+    let mut rig = Rig::start_with(&format!("moved-rows-cost-{size}"), Some(mc.clone())).await;
+    let id = format!("ses_rows{size:06}");
+    realistic_history(&rig, &id, size).await;
+    rig.restart().await;
+    let (lines, bytes) = save_rows(&rig, &id);
+    emit("rows_file", json!({"lines": lines, "bytes": bytes}));
+    let small = rig.binding("ses_smallrows");
+    let status = rig
+        .turn(
+            &small,
+            json!({"prompt": "Small session warmup.", "send_id": "warmup",
+                "plan": plan(&["prefrontal-core"]), "model": model()}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let small_ref = native_of(&rig, &small);
+    phase("baseline");
+    let baseline = small_steps(&rig, &small, &AtomicBool::new(false), 50, "baseline").await;
+    emit(
+        "small_baseline",
+        json!({"turns": baseline, "step_answer": small_answers("baseline", &small_ref)}),
+    );
+    let done = AtomicBool::new(false);
+    let monitor_done = Arc::new(AtomicBool::new(false));
+    let stopped = monitor_done.clone();
+    let monitor = std::thread::spawn(move || {
+        let mut peak = 0;
+        while !stopped.load(Ordering::SeqCst) {
+            peak = peak.max(memory_kib("VmRSS:"));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        peak
+    });
+    let before_rss = memory_kib("VmRSS:");
+    let every = recorded::all();
+    let session = recorded::session(&id);
+    phase("arrival");
+    let started = Instant::now();
+    let arrival = async {
+        let (head, cpu) = CostHead::start_on(&rig, &id, size, wide_model()).await;
+        done.store(true, Ordering::SeqCst);
+        monitor_done.store(true, Ordering::SeqCst);
+        (head, cpu, started.elapsed().as_micros() as u64)
+    };
+    let ((_head, cpu, wall), competing) = tokio::join!(
+        arrival,
+        small_steps(&rig, &small, &done, usize::MAX, "arrival")
+    );
+    monitor_done.store(true, Ordering::SeqCst);
+    let peak = monitor.join().unwrap();
+    let logs: Vec<Fields> = EVENTS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, f)| {
+            p == "arrival"
+                && matches!(
+                    f.get("message").map(String::as_str),
+                    Some(
+                        "a moved session's history is taken in from its rows file"
+                            | "a moved session's history was taken in from its rows file"
+                            | "long writer call"
+                            | "whole transcript read"
+                            | "a pass handed the runner messages"
+                    )
+                )
+        })
+        .map(|(_, f)| f.clone())
+        .collect();
+    let requests = every.requests();
+    let mut kinds: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for request in &requests {
+        let path = request.path.split('?').next().unwrap_or_default();
+        let kind = if path.ends_with("/message") {
+            "list"
+        } else if path.contains("/message/") {
+            "message_by_id"
+        } else if path == "/api/session/active" {
+            "active"
+        } else {
+            path
+        };
+        let entry = kinds
+            .entry(format!("{} {kind}", request.method))
+            .or_default();
+        entry.0 += 1;
+        entry.1 += request.reply_bytes.unwrap_or_default();
+    }
+    emit(
+        "moved_rows_arrival",
+        json!({"wall_us": wall, "cpu_us": cpu, "rss_before_kib": before_rss,
+            "peak_sampled_rss_kib": peak, "process_hwm_kib": memory_kib("VmHWM:"),
+            "logs": logs, "small": competing,
+            "small_step_answer": small_answers("arrival", &small_ref),
+            "requests": {"count": requests.len(), "reply_bytes": every.reply_bytes(),
+                "by_kind": kinds},
+            "session_requests": {"lists": session.lists().len(),
+                "lists_past_the_first_page": session.lists().iter().filter(|list| list.cursor.is_some()).count(),
+                "by_id": session.reads_by_id().len(),
+                "count": session.requests().len(), "reply_bytes": session.reply_bytes()}}),
+    );
+    phase("shutdown");
+    rig.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "measurement: real OpenCode 2.2.3, Linux, release, run alone with output"]
+async fn opencode2_moved_rows_intake_cost_at_123000_messages() {
+    measure_moved_rows(123_000).await;
 }
 
 #[test]
