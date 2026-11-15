@@ -1249,6 +1249,78 @@ fn a_holder_with_a_full_log_still_stops_its_host_when_its_keeper_dies() {
     });
 }
 
+/// The parent pid of `pid`, from `/proc/<pid>/stat`; `None` once it is gone.
+#[cfg(feature = "keeper-test-seams")]
+fn parent_of(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(") ")?
+        .1
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+/// The keeper dies after it has let its host run but before its acknowledgement of the
+/// start reaches the holder. The holder is then still inside its start sequence, waiting
+/// for that acknowledgement, and hasn't begun watching its keeper. Even so, the host must
+/// not outlive both the keeper and the holder: it is stopped within the same bound as a
+/// keeper lost later.
+///
+/// The keeper's test seam `THALAMUS_TEST_EXIT_BEFORE_EXEC_ACK` (in the host supervisor
+/// crate, compiled in only with this crate's `keeper-test-seams` feature) makes the keeper
+/// wait for its host's exit after letting it run and before it acknowledges the start. That
+/// holds open, for as long as the test needs, the gap a keeper killed under load can fall
+/// into.
+#[cfg(feature = "keeper-test-seams")]
+#[test]
+fn a_keeper_lost_before_its_start_acknowledgement_leaves_no_host_running() {
+    let mut rig = Rig::new("holder-keeper-lost-before-ack");
+    let mut spec = rig.spec(600);
+    spec.env
+        .insert("THALAMUS_TEST_EXIT_BEFORE_EXEC_ACK".into(), "1".into());
+    // The holder writes this marker only if its start sequence finishes, that is, once the
+    // keeper's acknowledgement arrived. With the seam held it must never appear.
+    let started = rig.markers.join("paused-holder-after_start");
+    rig.standin_spec(
+        json!({"pause_at": "holder:after_start", "marker_dir": rig.markers}),
+        &spec,
+    );
+    let record = wait_for_host(&rig);
+    let holder = record.holder.identity.clone();
+    let host = record.host.clone().unwrap().identity;
+    let keeper = record.keeper.clone().unwrap().identity;
+    wait_until(Duration::from_secs(10), "the host to run", || {
+        std::fs::read_link(format!("/proc/{}/exe", host.pid)).is_ok_and(|exe| exe == rig.host)
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !started.exists(),
+        "the keeper acknowledged the start, so its test seam isn't compiled in"
+    );
+    assert_eq!(parent_of(host.pid), Some(keeper.pid));
+    assert!(signal_process(&keeper, KILL).unwrap());
+    wait_until(stop_bound(), "the holder's exit", || {
+        thalamus_harness::process_identity::proven_gone(&holder)
+    });
+    let bound = thalamus_host_supervisor::NOTICE_MARGIN
+        + thalamus_host_supervisor::KEEPER_GRACE
+        + thalamus_host_supervisor::REAP_MARGIN
+        + Duration::from_secs(1);
+    let deadline = Instant::now() + bound;
+    while !thalamus_harness::process_identity::proven_gone(&host) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        thalamus_harness::process_identity::proven_gone(&host),
+        "the host {} still runs {bound:?} after its keeper's death, its holder gone; its parent \
+         is now {:?}; the holder's log:\n{}",
+        host.pid,
+        parent_of(host.pid),
+        rig.holder_log()
+    );
+}
+
 /// A holder whose watcher panics leaves at once: nothing else would notice its host's end
 /// or its keeper's loss. Its keeper then sees it gone and stops the host.
 #[test]
@@ -2800,6 +2872,101 @@ fn a_log_that_cant_be_kept_aside_is_appended_to() {
     let text = std::fs::read_to_string(&host_log).unwrap();
     assert!(text.contains("out-1") && text.contains("out-2"), "{text}");
     assert!(blocked.join("inside").is_dir());
+}
+
+/// Everything a host wrote before it exited, within the log's cap, is in its log once its
+/// holder has left: the holder doesn't leave while output the host wrote is still unread in
+/// its pipe or not yet written to the log.
+///
+/// Here the host log is a FIFO, so the test decides when the holder's writes into the log
+/// complete; it stands for a log write that lags under load. The host writes more than the
+/// FIFO holds, then its last line, and exits; the FIFO is read only some time after the
+/// host is gone. (The log is a FIFO because `.prev` is a non-empty directory: the launch
+/// can't move the old log aside, so it opens the FIFO it finds for append.)
+#[test]
+fn a_hosts_output_is_all_in_its_log_once_its_holder_has_left() {
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    /// How long after the host's exit the test starts reading the log.
+    const LAG: Duration = Duration::from_secs(2);
+    let rig = Rig::new("holder-log-drain");
+    let host_log = record::host_log_path(&rig.dir(), HOST_ID);
+    record::private_dir(&rig.dir()).unwrap();
+    std::fs::create_dir_all(record::previous_log_path(&host_log).join("inside")).unwrap();
+    let fifo = std::ffi::CString::new(host_log.as_os_str().as_bytes()).unwrap();
+    assert_eq!(
+        unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    // Opened for reading before the launch, so the holder's open for writing doesn't wait.
+    let mut reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&host_log)
+        .unwrap();
+    // 100 lines of 1000 bytes: more than the FIFO's 64 KiB, less than the FIFO and the
+    // host's stdout pipe hold together, so the host finishes and exits while the holder's
+    // copy waits on the full FIFO.
+    let filler = "x".repeat(999);
+    let spec = LaunchSpec {
+        program: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            format!("yes {filler} | head -n 100; printf 'last-line\\n'"),
+        ],
+        ..rig.spec(600)
+    };
+    rig.launch(&spec).unwrap();
+    let host = wait_for_host(&rig).host.unwrap().identity;
+    let drained = std::thread::spawn(move || {
+        wait_until(Duration::from_secs(10), "the host's exit", || {
+            thalamus_harness::process_identity::proven_gone(&host)
+        });
+        std::thread::sleep(LAG);
+        // Read to the end: every writer gone. The holder's copy is the only writer.
+        let mut text = Vec::new();
+        let mut buffer = [0u8; 8192];
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => text.extend_from_slice(&buffer[..n]),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "the log's writer never closed");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("reading the log: {error}"),
+            }
+        }
+        String::from_utf8(text).unwrap()
+    });
+    wait_until(
+        Duration::from_secs(10) + LAG,
+        "the host's end recorded",
+        || {
+            rig.record()
+                .is_some_and(|record| record.exit_reason == Some(ExitReason::HostExited))
+        },
+    );
+    let credentials = rig.credentials();
+    runtime().block_on(async {
+        let attached = client::hello(&credentials, "instance", 1).await.unwrap();
+        assert!(attached.exit.is_some());
+    });
+    wait_until(stop_bound() + LAG, "the holder's exit", || {
+        record::absence(&rig.record().unwrap()) == Absence::Gone
+    });
+    let text = drained.join().unwrap();
+    let filled = text.lines().filter(|line| *line == filler).count();
+    assert!(
+        filled == 100 && text.ends_with("last-line\n"),
+        "the log kept {} bytes, {filled} of the host's 100 filler lines, and ends with {:?}",
+        text.len(),
+        &text[text.len().saturating_sub(40)..]
+    );
 }
 
 /// The holder's op record counts, as `describe` reports them: all, and the keyed ones.

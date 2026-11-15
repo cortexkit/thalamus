@@ -18,6 +18,11 @@ runner-crash-hooks = []
 # lints it without running it. Every other cargo test or nextest run skips the target
 # for want of the feature, so the gate's real-daemon suite never starts those cases.
 restart-survival-real = []
+# Test-only: compiles the host supervisor's own test seams into this crate's image, so the
+# keeper a holder starts honours them (for example THALAMUS_TEST_EXIT_BEFORE_EXEC_ACK,
+# which holds a keeper's start acknowledgement). Tests that need a seam are compiled only
+# with this feature. Shipped builds never enable it.
+keeper-test-seams = ["thalamus-host-supervisor/test-support"]
 
 [[bin]]
 name = "ck-thalamus-harness"
