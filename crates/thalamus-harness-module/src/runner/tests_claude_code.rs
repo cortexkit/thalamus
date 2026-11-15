@@ -1523,6 +1523,7 @@ async fn a_run_ends_as_the_host_reports_its_turn_ended() {
             .batch(
                 &reference,
                 Batch {
+                    historical: false,
                     lineage,
                     base: None,
                     messages: vec![Message {
@@ -1711,6 +1712,7 @@ async fn start_reported_turn(
         .batch(
             reference,
             Batch {
+                historical: false,
                 lineage,
                 base: None,
                 messages: vec![Message {

@@ -996,12 +996,18 @@ fn message_control(tx: &mut store::Tx<'_>, event: Value) {
 /// `cancelled`, as the contract's live outcome names a call stopped because a caller
 /// asked; OpenCode 2's own text for the stopped call says nothing the runner relies on.
 /// `owner` is the run the message belongs to, when the runner knows it.
+/// Moved-file history is served by reads, not replayed as live activity: a
+/// `historical` batch publishes nothing from this lifecycle path.
 pub(super) fn record_stored_opencode2(
     tx: &mut store::Tx<'_>,
     message: &Value,
     owner: Option<&str>,
     order: Option<u64>,
+    historical: bool,
 ) -> rusqlite::Result<()> {
+    if historical {
+        return Ok(());
+    }
     // Its live text went out under earlier orders, so readers get it before these.
     let message_control = |tx: &mut store::Tx<'_>, event: Value| match order {
         Some(order) => tx.event(json!({"event": event, "_order": order})),

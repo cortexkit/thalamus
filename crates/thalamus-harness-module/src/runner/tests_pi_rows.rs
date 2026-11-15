@@ -114,6 +114,7 @@ impl Rig {
             .batch(
                 &self.reference,
                 Batch {
+                    historical: false,
                     lineage,
                     base: None,
                     steps: vec![],
@@ -604,6 +605,7 @@ fn copy_after_the_first(
     let lineage = runner.session(&reference).unwrap().unwrap().lineage;
     async move {
         let mut batch = Batch {
+            historical: false,
             lineage,
             base: None,
             steps: vec![],
@@ -1005,6 +1007,7 @@ async fn a_prefix_rewrite_keeps_a_renamed_replys_run_and_counts_its_step_once() 
             &rig.reference,
             1,
             Batch {
+                historical: false,
                 lineage: before.lineage.clone(),
                 base: None,
                 messages: vec![message(&answer)],
@@ -1115,6 +1118,7 @@ async fn a_prefix_rewrite_cuts_a_long_line_without_reading_kept_bodies() {
             &rig.reference,
             kept,
             Batch {
+                historical: false,
                 lineage: before.lineage.clone(),
                 base: None,
                 messages: vec![message(&appended)],
@@ -1194,6 +1198,7 @@ async fn a_prefix_rewrite_failure_after_intake_rolls_back_the_whole_session() {
             &rig.reference,
             1,
             Batch {
+                historical: false,
                 lineage: session.lineage,
                 base: None,
                 messages: vec![message(&row("a2", "assistant", 4, Some("stop")))],

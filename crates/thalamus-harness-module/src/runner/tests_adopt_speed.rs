@@ -543,6 +543,7 @@ impl host::Host for IntakeHost {
                 .batch(
                     &reference,
                     Batch {
+                        historical: false,
                         lineage: lineage.clone(),
                         base: None,
                         messages: fresh,

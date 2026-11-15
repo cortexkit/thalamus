@@ -665,6 +665,7 @@ impl Runner {
                                 &message.message,
                                 owner.as_deref(),
                                 stored_order,
+                                batch.historical,
                             )?;
                         } else if claude_code {
                             // A Claude Code body names no id: its lifecycle is recorded

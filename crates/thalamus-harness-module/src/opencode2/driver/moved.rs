@@ -139,9 +139,18 @@ pub(crate) async fn take_lines(
             .and_then(|row| row["id"].as_str())
             .map(str::to_owned);
         let held = rows.len();
-        let stored = store_rows(runner, reference, lineage, rows, read_at, land, Some(last))
-            .await
-            .map_err(|error| handing_failure(error.to_string(), oldest))?;
+        let stored = store_rows(
+            runner,
+            reference,
+            lineage,
+            rows,
+            read_at,
+            land,
+            Some(last),
+            true,
+        )
+        .await
+        .map_err(|error| handing_failure(error.to_string(), oldest))?;
         intake.kept_most = intake.kept_most.max(held + stored.replies.len());
         intake.batches += 1;
         intake.wrote |= stored.wrote;

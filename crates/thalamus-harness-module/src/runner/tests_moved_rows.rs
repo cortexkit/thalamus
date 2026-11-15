@@ -27,6 +27,109 @@ fn rows_file(path: &std::path::Path, prefix: &str, count: usize) -> String {
     last
 }
 
+#[test]
+fn wire_batches_cannot_suppress_live_events() {
+    use crate::bridge::shim_v4::Batch;
+
+    let wire = json!({"lineage": "lineage", "base": null, "messages": [],
+        "steps": [], "refusal": null});
+    for supplied in [None, Some(false), Some(true)] {
+        let mut body = wire.clone();
+        if let Some(historical) = supplied {
+            body["historical"] = json!(historical);
+        }
+        let mut batch: Batch = serde_json::from_value(body).unwrap();
+        assert!(!batch.historical, "wire batches always publish live events");
+        batch.historical = true;
+        assert_eq!(serde_json::to_value(batch).unwrap(), wire);
+    }
+}
+
+#[tokio::test]
+async fn moved_file_history_publishes_no_lifecycle_but_the_next_ordinary_pass_does() {
+    use std::io::Write;
+
+    let (f, runner, session) = opencode2_setup().await;
+    let path = f._dir.path().join("historical.jsonl");
+    rows_file(&path, "quiet", BATCH + 2);
+    let tool_reply = json!({"id": "msg_moved_tool", "type": "assistant",
+        "time": {"created": 11_000, "completed": 11_001}, "finish": "stop",
+        "content": [{"type": "tool", "id": "call_moved", "name": "read",
+            "state": {"status": "completed", "time": {"start": 11_000, "end": 11_001},
+                "content": [{"type": "text", "text": "old result"}]}}]});
+    let mut out = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    writeln!(out, "{tool_reply}").unwrap();
+    drop(out);
+
+    let before = runner.event_log(&key()).len();
+    let intake = take_lines(
+        &runner,
+        &key(),
+        &session.lineage,
+        &path,
+        0,
+        "msg_moved_tool",
+        runner.dispatch_mark(),
+        &|_, _| Ok(()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(intake.lines, BATCH + 3);
+    assert_eq!(intake.batches, 2);
+    for n in 0..BATCH + 2 {
+        assert!(runner
+            .message_stored(&key(), &format!("msg_quiet_{n:06}"))
+            .unwrap());
+    }
+    assert!(runner.message_stored(&key(), "msg_moved_tool").unwrap());
+    let events = runner.event_log(&key());
+    assert_eq!(
+        events[before..]
+            .iter()
+            .filter(|event| event["event"]["mid"]
+                .as_str()
+                .is_some_and(|mid| mid.starts_with("msg_quiet_") || mid == "msg_moved_tool"))
+            .count(),
+        0,
+        "moved-file messages must not publish lifecycle events"
+    );
+
+    // The server rows read after the file still report current activity, including
+    // a reply with the same content as a historical one.
+    let mut live = tool_reply;
+    live["id"] = json!("msg_ordinary");
+    live["time"] = json!({"created": 12_000, "completed": 12_001});
+    crate::opencode2::driver::ingest(
+        &runner,
+        &key(),
+        &session.lineage,
+        vec![live],
+        runner.dispatch_mark(),
+        |_, _| Ok(()),
+    )
+    .await
+    .unwrap();
+    assert!(runner.message_stored(&key(), "msg_ordinary").unwrap());
+    let events = runner.event_log(&key());
+    let lifecycle: Vec<_> = events[before..]
+        .iter()
+        .filter(|event| event["event"]["mid"] == "msg_ordinary")
+        .map(|event| event["event"]["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        lifecycle,
+        [
+            "message_started",
+            "tool_started",
+            "tool_finished",
+            "message_finished"
+        ]
+    );
+}
+
 /// A rows file is stored a batch at a time: what the intake holds at once is one batch's
 /// rows and replies, the same for a file of 50,000 messages as for one of 1,000, and
 /// every message is stored, in order.

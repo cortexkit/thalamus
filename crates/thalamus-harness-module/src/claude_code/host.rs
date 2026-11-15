@@ -2752,6 +2752,7 @@ impl ClaudeCodeHost {
             });
         }
         let batch = Batch {
+            historical: false,
             lineage,
             base: None,
             messages,

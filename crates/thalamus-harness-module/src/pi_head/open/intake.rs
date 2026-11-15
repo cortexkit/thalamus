@@ -476,6 +476,7 @@ impl Endpoint {
             let steps = confirmation();
             if !steps.is_empty() {
                 let batch = Batch {
+                    historical: false,
                     lineage: lineage(&self.runner)?,
                     base: None,
                     messages: Vec::new(),
@@ -513,6 +514,7 @@ impl Endpoint {
                 .collect();
             let landed = self.land(reference, session, &fresh)?;
             let batch = Batch {
+                historical: false,
                 lineage: lineage(&self.runner)?,
                 base: None,
                 messages: chunk,

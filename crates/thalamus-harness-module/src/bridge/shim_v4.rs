@@ -422,6 +422,10 @@ pub struct Refusal {
 }
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Batch {
+    /// Moved rows are stored history, not live activity. Only the local intake can
+    /// suppress their lifecycle events; batches received over the bridge stay live.
+    #[serde(skip)]
+    pub historical: bool,
     pub lineage: String,
     pub base: Option<Assigned>,
     pub messages: Vec<Message>,

@@ -337,8 +337,8 @@ const NOT_COMPARED: &[(&str, &str)] = &[
     ("harness_runner_content_source", "locator"),
 ];
 
-/// Assert that `a` and `b` hold the same index, naming every table and column that
-/// differs.
+/// The server and file intakes store the same history and session events, but only
+/// the server intake publishes the history's message lifecycle as live activity.
 fn same_index(
     a: &BTreeMap<String, Vec<BTreeMap<String, Value>>>,
     b: &BTreeMap<String, Vec<BTreeMap<String, Value>>>,
@@ -349,14 +349,30 @@ fn same_index(
         .chain(b.keys())
         .collect::<std::collections::BTreeSet<_>>()
     {
-        let (x, y) = (a.get(table), b.get(table));
+        let (mut x, y) = (
+            a.get(table).cloned().unwrap_or_default(),
+            b.get(table).cloned().unwrap_or_default(),
+        );
+        if table == "harness_runner_event" {
+            let file_messages = y
+                .iter()
+                .filter(|row| row["event"]["event"]["mid"].is_string())
+                .count();
+            assert_eq!(
+                file_messages, 0,
+                "moved-file history publishes no lifecycle"
+            );
+            let before = x.len();
+            x.retain(|row| !row["event"]["event"]["mid"].is_string());
+            assert!(x.len() < before, "ordinary server history still publishes");
+            eprintln!(
+                "MOVED_ROWS_LIFECYCLE server={} file={file_messages}",
+                before - x.len()
+            );
+        }
         if x == y {
             continue;
         }
-        let (x, y) = (
-            x.cloned().unwrap_or_default(),
-            y.cloned().unwrap_or_default(),
-        );
         let mut columns = std::collections::BTreeSet::new();
         for (row_a, row_b) in x.iter().zip(&y) {
             for (name, value) in row_a {
@@ -386,7 +402,8 @@ fn same_index(
 }
 
 /// The tables a server intake writes for each message of a moved history, which the
-/// comparison must cover.
+/// comparison must cover. The event comparison distinguishes the server's live
+/// publication from the file's silent history intake.
 const INDEX_TABLES: &[&str] = &[
     "harness_runner_entry",
     "harness_runner_message_index",
@@ -400,8 +417,9 @@ const INDEX_TABLES: &[&str] = &[
 
 /// Two runners, each on a server holding the same moved session: one takes the history
 /// in from the server as a moved head is today, the other from a rows file saved from its
-/// server's API. Both store the same index. The file intake lists no page of the session
-/// beyond the newest, and reads by id only the lines it checks.
+/// server's API. Both store the same history index, but only the server intake publishes
+/// message lifecycle events. The file intake lists no page of the session beyond the
+/// newest, and reads by id only the lines it checks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_moved_rows_file_is_taken_in_as_a_server_intake_would() {
@@ -600,8 +618,9 @@ async fn real_opencode2_a_moved_rows_file_the_server_disagrees_with_is_refused()
 
 /// A module stopped in the middle of a file intake goes on after its restart: the next
 /// pass finds the file's first batches stored, checks the file again and takes the rest
-/// in after the newest stored line. The index it ends with is the one a server intake of
-/// the same session, also restarted, holds.
+/// in after the newest stored line. The history index it ends with is the one a server
+/// intake of the same session, also restarted, holds, without publishing the history's
+/// message lifecycle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_moved_rows_intake_stopped_midway_goes_on_after_a_restart() {

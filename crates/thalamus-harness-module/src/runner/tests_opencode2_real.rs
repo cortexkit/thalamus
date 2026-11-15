@@ -12688,6 +12688,7 @@ async fn store_contention_never_ends_a_running_turn() {
     });
     held.recv().unwrap();
     let batch = Batch {
+        historical: false,
         lineage: f.runner.session(&key).unwrap().unwrap().lineage,
         base: None,
         messages: vec![],
