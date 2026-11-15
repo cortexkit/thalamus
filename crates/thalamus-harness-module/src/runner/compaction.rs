@@ -1132,6 +1132,7 @@ impl Runner {
                 window.as_ref(),
                 self.now(),
                 || host.marker_id(),
+                |through, checkpoint| host.standing_marker(&rows, through, checkpoint),
             )
             .await
             .map_err(unavailable)?;
@@ -1357,8 +1358,9 @@ impl Runner {
     }
 
     /// The plan the session's last model request was rendered from, with its view's
-    /// version and lowering rules: the applied view over the session's entries, read as
-    /// a step reads them, under the signed floor a step renders by. `None` for a session
+    /// version and render epoch: the applied view over the session's entries, read as a
+    /// step reads them, leaving out the signed reasoning at or before the session's signed
+    /// floor as a step does ([`crate::runner::signed_floor`]). `None` for a session
     /// whose plan names no compaction provider.
     ///
     /// Unlike [`Self::compaction_step`] this sends the provider nothing (no Setup, no

@@ -323,7 +323,15 @@ async fn large_views_notice_pass_cpu() {
             .await
             .unwrap();
         compaction
-            .marker_due("s1", &[], &entries, None, 100, || "marker".into())
+            .marker_due(
+                "s1",
+                &[],
+                &entries,
+                None,
+                100,
+                || "marker".into(),
+                |_, _| None,
+            )
             .await
             .unwrap();
         compaction
@@ -2012,7 +2020,15 @@ async fn a_marker_whose_view_was_dropped_is_not_written_and_is_asked_for_again()
         },
     );
     let asked = compaction
-        .marker_due("s1", &[], &entries, None, 1_000, || "first".into())
+        .marker_due(
+            "s1",
+            &[],
+            &entries,
+            None,
+            1_000,
+            || "first".into(),
+            |_, _| None,
+        )
         .await
         .unwrap()
         .expect("a marker is due at the applied cut");
@@ -2043,11 +2059,115 @@ async fn a_marker_whose_view_was_dropped_is_not_written_and_is_asked_for_again()
     );
     compaction.save("s1", &mut stored).unwrap();
     let again = compaction
-        .marker_due("s1", &[], &entries, None, 2_000, || "second".into())
+        .marker_due(
+            "s1",
+            &[],
+            &entries,
+            None,
+            2_000,
+            || "second".into(),
+            |_, _| None,
+        )
         .await
         .unwrap()
         .expect("a marker is asked for again");
     assert_eq!((again.id.as_str(), again.version), ("second", 2));
+}
+
+/// A marker the host already holds for the applied view's cut and checkpoint (one a move
+/// script wrote for a moved session) is recorded as the view's marker, written, and
+/// reported once: the host is never asked for a second marker at the same cut. A marker
+/// for another cut or checkpoint doesn't count, and one is asked for as before.
+#[tokio::test]
+async fn a_marker_already_standing_for_the_cut_is_taken_and_none_is_asked_for() {
+    let (_dir, compaction) = compaction();
+    let entries = entries();
+    store_views(
+        &compaction,
+        crate::neutral::views::Views {
+            applied: Some(cutting(1, "a1")),
+            ..Default::default()
+        },
+    );
+    let mut looked_for = None;
+    let due = compaction
+        .marker_due(
+            "s1",
+            &[],
+            &entries,
+            None,
+            1_000,
+            || panic!("no new marker"),
+            |through, checkpoint| {
+                looked_for = Some((through.to_owned(), checkpoint));
+                Some("script".into())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(due, None, "a standing marker is never asked for again");
+    let (through, checkpoint) = looked_for.expect("the host is asked about the applied cut");
+    assert_eq!(through, "a1");
+    let stored = compaction.load("s1").unwrap();
+    let marker = stored
+        .views
+        .marker
+        .clone()
+        .expect("the standing marker is recorded");
+    assert_eq!(
+        (
+            marker.id.as_str(),
+            marker.through.as_str(),
+            marker.checkpoint,
+            marker.written
+        ),
+        ("script", "a1", checkpoint, true)
+    );
+    assert_eq!(compaction.awaited_marker("s1").unwrap(), None);
+    assert_eq!(
+        stored.outbox.events,
+        vec![cortexkit_role_compaction::notice::Event::MarkerWritten { version: 1 }],
+        "the provider is told the cut has its marker, once"
+    );
+    // Later notices find the marker written and ask for nothing, whatever the host lists.
+    let again = compaction
+        .marker_due(
+            "s1",
+            &[],
+            &entries,
+            None,
+            2_000,
+            || panic!("no new marker"),
+            |_, _| None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(again, None);
+    assert_eq!(compaction.load("s1").unwrap().outbox.events.len(), 1);
+
+    // Without a standing marker for the cut, one is asked for as before.
+    let (_other_dir, fresh) = self::compaction();
+    store_views(
+        &fresh,
+        crate::neutral::views::Views {
+            applied: Some(cutting(1, "a1")),
+            ..Default::default()
+        },
+    );
+    let asked = fresh
+        .marker_due(
+            "s1",
+            &[],
+            &entries,
+            None,
+            1_000,
+            || "first".into(),
+            |_, _| None,
+        )
+        .await
+        .unwrap()
+        .expect("a marker is due when none stands for the cut");
+    assert_eq!((asked.id.as_str(), asked.written), ("first", false));
 }
 
 /// No marker is asked for, or moved, to a cut before a moved session's own: such a cut
@@ -2071,7 +2191,15 @@ async fn no_marker_is_asked_for_at_a_cut_before_a_moved_sessions_own() {
     );
     assert_eq!(
         compaction
-            .marker_due("s1", &[], &entries, None, 1_000, || "early".into())
+            .marker_due(
+                "s1",
+                &[],
+                &entries,
+                None,
+                1_000,
+                || "early".into(),
+                |_, _| None
+            )
             .await
             .unwrap(),
         None
@@ -2095,7 +2223,15 @@ async fn no_marker_is_asked_for_at_a_cut_before_a_moved_sessions_own() {
         },
     );
     compaction
-        .marker_due("s1", &[], &entries, None, 2_000, || "early".into())
+        .marker_due(
+            "s1",
+            &[],
+            &entries,
+            None,
+            2_000,
+            || "early".into(),
+            |_, _| None,
+        )
         .await
         .unwrap();
     assert_eq!(compaction.awaited_marker("s1").unwrap(), Some(awaited));

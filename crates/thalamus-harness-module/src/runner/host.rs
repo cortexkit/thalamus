@@ -391,6 +391,20 @@ pub trait Host: Send + Sync {
     fn written_markers(&self, _rows: &[crate::runner::store::harness_content::Row]) -> Vec<String> {
         Vec::new()
     }
+    /// The id of a finished compaction marker among `rows` that already stands for a cut
+    /// through message `through` with numbering checkpoint `checkpoint`, though the
+    /// runner never asked for it: the marker a move script writes when it places a moved
+    /// session's history, so that its first turn loads only what follows the cut. The
+    /// runner records such a marker as its own instead of asking the host for a second
+    /// one at the same cut.
+    fn standing_marker(
+        &self,
+        _rows: &[crate::runner::store::harness_content::Row],
+        _through: &str,
+        _checkpoint: u64,
+    ) -> Option<String> {
+        None
+    }
     /// A new id for a compaction marker the runner asks this host for, in the form the
     /// host recognises its marker by.
     fn marker_id(&self) -> String {

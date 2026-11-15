@@ -359,8 +359,9 @@ pub struct StepPlan {
     pub plan: HostPlan,
     /// The version of the view the plan applies; `None` before the provider's first.
     pub view_version: Option<u64>,
-    /// The host lowering rules the applied view was first served under
-    /// ([`super::views::Views::applied_render_epoch`]).
+    /// The render epoch the applied view was first served under: which version of the
+    /// host's rules turned its edits into request bytes, kept so a view's requests keep
+    /// their bytes when the rules change ([`super::views::Views::applied_render_epoch`]).
     pub render_epoch: u32,
     /// Whether the provider manages the session: its Setup answered `ready`, or a view
     /// is applied. A step on an unmanaged session must not reach the model (W1.3a).
@@ -445,8 +446,9 @@ pub struct Compaction {
     /// up again before its provider reads.
     numbers_unknown: Mutex<HashMap<String, bool>>,
     /// Told a session's ref just before a Setup or a ride goes to its provider, which then
-    /// reads the session's history: the runner moves the fill of the session's old part
-    /// numbers to the front of its queue.
+    /// reads the session's history: the background fill that writes the part numbers of
+    /// a session's old messages ([`crate::runner::compaction::number_fill`]) takes that
+    /// session next, ahead of the others waiting for it.
     provider_reads: std::sync::RwLock<Option<ProviderReads>>,
     /// The sessions owed a notice even when nothing changed ([`Self::wake`]). Kept in
     /// memory only: after a restart the provider sets the session up and reads it again
@@ -899,10 +901,17 @@ impl Compaction {
     /// its text only when it writes it ([`Self::marker_to_write`]). `new_id` mints the id
     /// of the host's marker message.
     ///
+    /// A finished marker the runner didn't ask for may already stand for the cut:
+    /// `standing` finds one for a cut and checkpoint among the host's messages (a move
+    /// script writes one where a moved session's view cuts, so the session's first turn
+    /// loads only what follows). It is recorded written, as if the runner had asked for
+    /// it, and no second marker is asked for at the same cut.
+    ///
     /// No marker is asked for, or moved, to a cut before a moved session's own cut: the
     /// numbers after the move's cut continue above the provider's checkpoint, which no
     /// checkpoint at an earlier cut can lead to (rule MV7 refuses such views; one applied
     /// by an earlier build may still be in force).
+    #[allow(clippy::too_many_arguments)]
     pub async fn marker_due(
         &self,
         session_ref: &str,
@@ -911,6 +920,7 @@ impl Compaction {
         window: Option<&WindowBase>,
         now_ms: u64,
         new_id: impl FnOnce() -> String,
+        standing: impl FnOnce(&str, u64) -> Option<String>,
     ) -> Result<Option<Marker>, String> {
         let _guard = self.lock(session_ref).lock_owned().await;
         let mut stored = self.load(session_ref)?;
@@ -958,18 +968,32 @@ impl Compaction {
                     marker = Some(pending.clone());
                     retry.then_some(pending)
                 }
-                _ => {
-                    let next = Marker {
-                        version,
-                        through,
-                        id: new_id(),
-                        checkpoint,
-                        asked_at_ms: now_ms,
-                        written: false,
-                    };
-                    marker = Some(next.clone());
-                    Some(next)
-                }
+                _ => match standing(&through, checkpoint) {
+                    Some(id) => {
+                        stored.outbox.event(Event::MarkerWritten { version });
+                        marker = Some(Marker {
+                            version,
+                            through,
+                            id,
+                            checkpoint,
+                            asked_at_ms: now_ms,
+                            written: true,
+                        });
+                        None
+                    }
+                    None => {
+                        let next = Marker {
+                            version,
+                            through,
+                            id: new_id(),
+                            checkpoint,
+                            asked_at_ms: now_ms,
+                            written: false,
+                        };
+                        marker = Some(next.clone());
+                        Some(next)
+                    }
+                },
             },
         };
         if stored.views.marker != marker {
@@ -2106,7 +2130,7 @@ impl Compaction {
     }
 
     /// The plan the session's last model request was rendered from: the applied view over
-    /// `entries`, with that view's version and the lowering rules it is served under.
+    /// `entries`, with that view's version and the render epoch it is served under.
     /// Unlike [`Self::next_plan`] a view that waits for the next step boundary is left
     /// out, since no request has been rendered under it yet. Nothing stored changes.
     ///

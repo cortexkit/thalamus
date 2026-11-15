@@ -249,6 +249,22 @@ fn install_view(rig: &Rig, mc: &Arc<super::super::test_providers::Mc>, id: &str,
     );
 }
 
+/// The script's marker stands for the moved view's cut, so the runner takes it as that
+/// view's marker and never asks the host for a second one there: the session holds
+/// exactly one compaction row, the script's.
+fn one_marker(rows: &[Value], when: &str) {
+    let markers: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row["type"] == "compaction")
+        .map(|row| &row["id"])
+        .collect();
+    assert_eq!(
+        markers,
+        vec![&json!("msg_000000000002MOVEmarkerxxxx")],
+        "{when}: the host was asked for a marker where the script's already stands"
+    );
+}
+
 fn rows_on_server(rig: &Rig, id: &str, label: &str) -> Vec<Value> {
     let mut path = format!("/api/session/{id}/message?order=asc&limit=200");
     let mut rows = Vec::new();
@@ -606,7 +622,8 @@ async fn moved_turn(with_marker: bool, size: usize, reports: &Reports) -> Option
         .to_string()
         .contains("MOVED_TOOL_RESULT"));
     idle(&rig, &binding, &mc).await;
-    rows_on_server(&rig, id, &format!("history-{size}-after-first-idle"));
+    let after_first = rows_on_server(&rig, id, &format!("history-{size}-after-first-idle"));
+    one_marker(&after_first, "after the first turn");
     let compared: Vec<_> = reports
         .0
         .lock()
@@ -617,13 +634,21 @@ async fn moved_turn(with_marker: bool, size: usize, reports: &Reports) -> Option
         .cloned()
         .collect();
     eprintln!("MOVED_NUMBER_REPORTS {}", json!(compared));
+    // The module compares the plugin's count with its own on every request that asks it.
+    // With unasked requests on, the turn's second request goes out without asking, so
+    // only the first is compared.
+    let asked_requests = if std::env::var_os("THALAMUS_UNASKED_STEPS").is_some() {
+        1
+    } else {
+        2
+    };
     assert!(
         compared
             .iter()
             .filter(|f| f.get("message").is_some_and(|m| m == "step numbers"))
             .count()
-            >= 2,
-        "the two reports did not compare numbers: {compared:?}"
+            >= asked_requests,
+        "the asked requests did not compare numbers: {compared:?}"
     );
     assert!(
         !compared
@@ -650,7 +675,8 @@ async fn moved_turn(with_marker: bool, size: usize, reports: &Reports) -> Option
         "the new marker changed the cached prefix through request 2's content"
     );
     idle(&rig, &binding, &mc).await;
-    rows_on_server(&rig, id, &format!("history-{size}-after-second-idle"));
+    let after_second = rows_on_server(&rig, id, &format!("history-{size}-after-second-idle"));
+    one_marker(&after_second, "after the second turn");
 
     let reads = bounded_reads(&first_http, size);
     rig.running.shutdown().await;

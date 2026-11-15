@@ -2989,6 +2989,18 @@ impl Host for Opencode2Host {
             .collect()
     }
 
+    /// A finished marker whose checkpoint (the metadata the plugin's compaction hook
+    /// writes, and a move script writes the same way) names this cut and checkpoint.
+    fn standing_marker(&self, rows: &[Row], through: &str, checkpoint: u64) -> Option<String> {
+        rows.iter()
+            .filter(|row| row["type"] == "compaction" && row["status"] == "completed")
+            .find(|row| {
+                let stated = &row["metadata"]["cortexkit_checkpoint"];
+                stated["through"] == through && stated["checkpoint"] == checkpoint
+            })
+            .and_then(|row| row["id"].as_str().map(str::to_owned))
+    }
+
     /// The marker is OpenCode's own compaction message, written under this id.
     fn marker_id(&self) -> String {
         message_id()
