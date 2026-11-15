@@ -55,6 +55,8 @@ impl tracing::Subscriber for Measurements {
                     | "startup writer pass"
                     | "SESSION_LOCK_HOLD"
                     | "a pass handed the runner messages"
+                    | "a moved session's history is taken in from its rows file"
+                    | "a moved session's history was taken in from its rows file"
             )
         ) || phase == "moved_first"
             || *event.metadata().level() <= tracing::Level::WARN
