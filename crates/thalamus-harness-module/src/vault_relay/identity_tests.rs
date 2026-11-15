@@ -186,7 +186,6 @@ fn a_started_pi_head_holds_no_daemon_identity() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a module process that a_started_opencode2_server_holds_no_daemon_identity starts"]
 async fn opencode2_module() {
-    use std::os::unix::fs::PermissionsExt;
     let Some(report) = report_path() else {
         return;
     };
@@ -200,13 +199,11 @@ async fn opencode2_module() {
     .unwrap();
     let opencode = root.join("bin/opencode");
     std::fs::create_dir_all(opencode.parent().unwrap()).unwrap();
-    std::fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../thalamus-harness-opencode/src/host/fake_opencode.py"),
+    thalamus_harness::test_support::write_executable(
         &opencode,
+        include_bytes!("../../../thalamus-harness-opencode/src/host/fake_opencode.py").as_slice(),
     )
     .unwrap();
-    std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(root.join("bin/options.json"), "{}").unwrap();
     let plugin = root.join("plugin");
     std::fs::create_dir_all(&plugin).unwrap();

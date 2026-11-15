@@ -232,3 +232,105 @@ async fn a_runner_without_plan_notes_refuses_the_policy_and_the_note() {
     .unwrap_err();
     assert_eq!(error.detail.unwrap()["field"], "policy");
 }
+
+/// A run's first model request can be asked for after the host's intake has stored the
+/// run's prompt but before it has recorded the run. The intake stores the message, then
+/// releases the session's lock to read the host's state, and records the run as started
+/// at its prompt only after that read. The OpenCode 2 plugin names the prompt as the
+/// request's newest message; finding it stored, the step waits on no intake and asks
+/// for the run's plan in that gap. The session owes the request a plan note, which has no
+/// place before the run's starting message is recorded: the step is refused, to be asked
+/// again, rather than answered without the note. Asked again once the run is recorded,
+/// it carries the note after the run's prompt.
+#[tokio::test]
+async fn a_first_request_asked_before_its_run_is_recorded_waits_for_its_plan_note() {
+    use super::plan_notes::{forms, ListedNote, NOTE_PLACE_UNKNOWN};
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+    let (f, reference) = idle_session().await;
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "You are a reviewer.".into());
+    let note = "You review now; you no longer build.";
+    let reply = f
+        .call(
+            &owner(),
+            "session.refresh",
+            json!({"plan": persona_plan(), "policy": "notes_until_rebuild",
+                "generation": 1, "system_note": note}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["applies_from_next_run"], false, "{reply}");
+    let sent = f
+        .call(&owner(), "session.send", send("again", "second"))
+        .await
+        .unwrap();
+    let run_id = sent["run_id"].as_str().expect("the send's run").to_owned();
+    let prompt = f.host.session(|session| {
+        session.rows.last().unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    });
+
+    // The intake stores the prompt and stops at its read of the host's state.
+    let (started, entered) = oneshot::channel();
+    let (resume, resumed) = oneshot::channel();
+    *f.host.pause_next_state.lock().unwrap() = Some((started, resumed));
+    let runner = f.runner.clone();
+    let intake_reference = reference.clone();
+    let intake = tokio::spawn(async move { runner.catch_up(&intake_reference).await });
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .expect("the intake didn't read the host's state")
+        .unwrap();
+    assert!(
+        f.runner.message_stored(&reference, &prompt).unwrap(),
+        "the intake hasn't stored the prompt"
+    );
+    assert_eq!(
+        f.runner.active_run_id(&reference),
+        None,
+        "the run was recorded before the intake's read of the host"
+    );
+
+    // The run's first request asks for its plan, as the OpenCode 2 endpoint answers it.
+    let route = Some("anthropic/claude-opus-5");
+    let ask = || async {
+        f.runner
+            .run_start_reconcile(&reference, route, Some(forms::SYSTEM), RunStart::Runner)
+            .await
+            .unwrap();
+        f.runner
+            .deliver_plan_note(&reference, route, Some(forms::SYSTEM))
+            .await
+    };
+    let early = ask().await;
+    assert!(
+        early.is_err(),
+        "the run's first request was answered without the plan note the session owes it: \
+         listed {:?}",
+        f.runner.listed_plan_notes(&reference).unwrap()
+    );
+    assert_eq!(early.unwrap_err().code, NOTE_PLACE_UNKNOWN);
+    assert!(f.runner.listed_plan_notes(&reference).unwrap().is_empty());
+
+    resume.send(()).unwrap();
+    intake.await.unwrap();
+    assert_eq!(
+        f.runner.active_run_id(&reference).as_deref(),
+        Some(run_id.as_str())
+    );
+    ask().await.expect("the request asked again was refused");
+    assert_eq!(
+        f.runner.listed_plan_notes(&reference).unwrap(),
+        [ListedNote {
+            after: prompt,
+            texts: vec![note.to_owned()],
+        }],
+        "the note doesn't follow the run's prompt"
+    );
+}

@@ -153,6 +153,11 @@ impl Driver {
     /// pass when it can change what the runner holds, and pass the reply events among
     /// them to the session's live task, which turns them into live frames.
     pub(super) fn event(self: &Arc<Self>, native: &str, event: &Value) {
+        #[cfg(test)]
+        super::retry_observation::record(
+            native,
+            || serde_json::json!({"kind": "host_event", "event": event}),
+        );
         let kind = event["type"].as_str().unwrap_or_default();
         #[cfg(test)]
         {

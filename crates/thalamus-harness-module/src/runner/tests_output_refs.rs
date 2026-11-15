@@ -397,8 +397,8 @@ pub(super) async fn ingest(runner: &Arc<Runner>, session: &SessionRecord, rows: 
     .unwrap();
 }
 
-/// One ingest's replies get their reference sets in one write transaction, however
-/// many replies it brings.
+/// An ordinary ingest's replies get their reference sets in one write transaction, not
+/// one per reply.
 #[tokio::test]
 async fn an_ingests_reference_sets_are_written_in_one_transaction() {
     let (_f, runner, session) = opencode2_setup().await;
@@ -411,6 +411,35 @@ async fn an_ingests_reference_sets_are_written_in_one_transaction() {
     assert_eq!(runner.store.write_transactions() - before, 1);
     for n in 0..3 {
         assert_eq!(descriptors(&runner, &format!("msg_{n}")).len(), 1);
+    }
+    assert!(!owes(&runner));
+}
+
+/// A session moved in whole owes reference work for every reply it has, in one pass.
+/// The pass writes them a bounded number at a time, so the store's one writer is free
+/// for other sessions between the writes, and it still leaves nothing owed.
+#[tokio::test]
+async fn a_pass_that_owes_many_replies_writes_them_in_bounded_transactions() {
+    use super::super::output_refs::WRITE_BATCH;
+    let (_f, runner, session) = opencode2_setup().await;
+    let count = 2 * WRITE_BATCH + 1;
+    let replies: Vec<Value> = (0..count)
+        .map(|n| reply(&format!("msg_{n}"), 1500 + n as u64, "See $$tc(7)."))
+        .collect();
+    store_replies(&runner, &session, &replies.iter().collect::<Vec<_>>());
+    let before = runner.store.write_transactions();
+    runner.record_opencode2_output_refs(&key(), &replies).await;
+    assert_eq!(
+        runner.store.write_transactions() - before,
+        3,
+        "the pass didn't write {WRITE_BATCH} replies at a time"
+    );
+    for n in [0, WRITE_BATCH - 1, WRITE_BATCH, count - 1] {
+        assert_eq!(
+            descriptors(&runner, &format!("msg_{n}")).len(),
+            1,
+            "msg_{n}"
+        );
     }
     assert!(!owes(&runner));
 }

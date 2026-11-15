@@ -516,6 +516,13 @@ impl Endpoint {
         // reply) with the answer it gave, rather than running again. The plugin's request
         // id is optional here.
         let model_step = path == SURFACE && value["step"] == true;
+        #[cfg(test)]
+        if path == SURFACE {
+            super::retry_observation::record(
+                &session,
+                || json!({"kind": "surface_request", "step": value["step"], "newest": value["newest"]}),
+            );
+        }
         let admitted = arrived.elapsed();
         // The microseconds the route's own handler took, set when it returns.
         let handled = std::sync::atomic::AtomicU64::new(0);
@@ -566,6 +573,13 @@ impl Endpoint {
         if (model_step || matches!(path, TOOLS_EXECUTE | TOOLS_WAIT))
             && result == Err(crate::runner::steps::RECOVERING)
         {
+            #[cfg(test)]
+            if path == SURFACE {
+                super::retry_observation::record(
+                    &session,
+                    || json!({"kind": "surface_answer", "http_status": 503, "reason": "recovering"}),
+                );
+            }
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 json!({"error": "recovering"}),
@@ -573,6 +587,18 @@ impl Endpoint {
         }
         if let Err(reason) = &result {
             tracing::warn!(target: "opencode2", %session, %path, %reason, "OpenCode 2 plugin request refused");
+        }
+        #[cfg(test)]
+        if path == SURFACE {
+            super::retry_observation::record(&session, || match &result {
+                Ok(answer) => json!({"kind": "surface_answer", "http_status": 200,
+                    "accepted": answer.get("accepted"), "reason": answer.get("reason"),
+                    "refused": answer.get("refused"), "managed": answer.get("managed"),
+                    "limits": answer.get("limits"), "reported_run": answer["report"]["run_id"]}),
+                Err(reason) => {
+                    json!({"kind": "surface_answer", "http_status": 200, "accepted": false, "reason": reason})
+                }
+            });
         }
         (
             StatusCode::OK,
@@ -695,6 +721,11 @@ impl Endpoint {
                             .run_has_a_reply(reference)
                             .map_err(|_| "shim_unavailable")?
                 };
+                #[cfg(test)]
+                super::retry_observation::record(
+                    session,
+                    || json!({"kind": "surface_decision", "first": first, "active_run_after_decision": self.runner.active_run_id(reference)}),
+                );
                 // The provider and model the request goes to, and the plan-note form that
                 // route carries (`runner::plan_notes`).
                 let provider = value["provider"].as_str().filter(|p| !p.is_empty());
@@ -806,12 +837,22 @@ impl Endpoint {
                     phases.mark("compaction");
                     // A run's first request that keeps the surface tells of a change waiting
                     // under `notes_until_rebuild` (`runner::plan_notes`). Then what this
-                    // request renders first is kept for the next run's comparison.
+                    // request renders first is kept for the next run's comparison. A note
+                    // the request owes before its run's starting message is recorded (the
+                    // intake that stored the prompt is still settling its run) is answered
+                    // `session_busy`, which the plugin asks again, so the run's first
+                    // request carries the note like every later one.
                     if first && surface["install"] != true {
                         self.runner
                             .deliver_plan_note(reference, route.as_deref(), form)
                             .await
-                            .map_err(|_| "shim_unavailable")?;
+                            .map_err(|refusal| {
+                                if refusal.code == crate::runner::plan_notes::NOTE_PLACE_UNKNOWN {
+                                    crate::bridge::shim_v4::SESSION_BUSY
+                                } else {
+                                    "shim_unavailable"
+                                }
+                            })?;
                     }
                     let rendered = self.first_of(reference, plan_of(&planned))?;
                     self.runner
@@ -2319,21 +2360,20 @@ mod tests {
         );
     }
 
-    /// A view applied now is served under the module's newest render epoch, which must be
-    /// the one from which the plugin renders OpenCode's own failed result in its shape,
-    /// and a view no epoch was recorded for under the one the plugin renders as before.
+    /// The plugin and module agree on the epoch where result field edits apply together,
+    /// and on the epoch used when none was recorded for a view.
     /// Both sides ship as source, so this is where they meet.
     #[test]
     fn the_plugin_renders_by_the_modules_render_epochs() {
-        use crate::neutral::views::{RENDER_EPOCH, UNRECORDED_RENDER_EPOCH};
+        use crate::neutral::views::{RENDER_EPOCH_RESULT_EDITS, UNRECORDED_RENDER_EPOCH};
         let render = include_str!("../../../../opencode2-plugin/thalamus/render.ts");
         assert_eq!(
             declared_ms(render, "UNRECORDED_RENDER_EPOCH"),
             u64::from(UNRECORDED_RENDER_EPOCH)
         );
         assert_eq!(
-            declared_ms(render, "RENDER_EPOCH_ERROR_RESULTS"),
-            u64::from(RENDER_EPOCH)
+            declared_ms(render, "RENDER_EPOCH_RESULT_EDITS"),
+            u64::from(RENDER_EPOCH_RESULT_EDITS)
         );
     }
 

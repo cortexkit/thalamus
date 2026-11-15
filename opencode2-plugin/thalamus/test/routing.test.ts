@@ -36,6 +36,21 @@ test("a malformed answer or a failed call leaves the plugin's own choice", async
   assert.equal(accessor()(""), null);
 });
 
+test("only a nonempty warm credential hint is forwarded without changing the account question", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  installRouting(fake<ModuleCall>(async (_path: string, body: Record<string, unknown>) => {
+    bodies.push(body);
+    return { choice: { account_id: "acct" } };
+  }));
+  const handle = handleFor("ses_a");
+  for (const hint of ["x", undefined, "", 42, null, {}]) {
+    assert.deepEqual(await handle.accountFor({ provider: "anthropic", modelId: "m", hold_wait_max_s: 30,
+      refusals: true, ...(hint === undefined ? {} : { warmCredentialId: hint as string }) }), { account_id: "acct" });
+    assert.deepEqual(bodies.at(-1), { session_id: "ses_a", op: "account_for", provider: "anthropic", model: "m",
+      hold_wait_max_s: 30, refusals: true, ...(hint === "x" ? { warm_credential: "x" } : {}) });
+  }
+});
+
 test("a plugin that asks for refusals is told of one, and no other plugin is", async () => {
   const bodies: Record<string, unknown>[] = [];
   let answer: unknown = { choice: null, refused: { code: "account_limit_exhausted", routing_code: "account_pool_exhausted", retry_after_secs: 120, resets_at_ms: 4_102_444_800_000, extra: "dropped" } };

@@ -81,7 +81,8 @@ class Mock(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         # Headers too, by lowercase name: a session's prompt-cache identity travels in them.
         headers = {name.lower(): value for name, value in self.headers.items()}
-        self.requests.append({"path": self.path, "body": body, "headers": headers})
+        capture = {"path": self.path, "body": body, "headers": headers}
+        self.requests.append(capture)
         answer = {"id": "chatcmpl-probe", "object": "chat.completion", "created": 1,
                   "model": "probe", "choices": [{"index": 0, "message": {"role": "assistant", "content": "PROBE_DONE"},
                                                    "finish_reason": "stop"}],
@@ -135,7 +136,7 @@ class Mock(BaseHTTPRequestHandler):
         if ref:
             # A reply naming an earlier output by its number, as a rich UI reference.
             answer["choices"][0]["message"]["content"] = "See $$tc(" + ref.group(1) + ")."
-        elif "CUT_TURN" in text:
+        elif "CUT_TURN" in text or "CUT_ONCE_TURN" in asked:
             # An answer cut at its output cap, as a provider ends it ("length"). OpenCode
             # then asks again to continue it.
             answer["choices"][0]["message"]["content"] = "one two three"
@@ -197,7 +198,23 @@ class Mock(BaseHTTPRequestHandler):
         self.send_response(200)
         if body.get("stream"):
             self.send_header("Content-Type", "text/event-stream")
+            if "TRUNCATED_STREAM" in asked:
+                self.send_header("Content-Length", "999999")
             self.end_headers()
+            if "INCOMPLETE_STREAM" in asked or "TRUNCATED_STREAM" in asked:
+                # Output reached the host, but the stream ended before a finish chunk.
+                piece = {"id": "chatcmpl-probe", "object": "chat.completion.chunk", "created": 1,
+                         "model": "probe", "choices": [{"index": 0, "delta": {
+                             "role": "assistant", "content": "A partial answer."}, "finish_reason": None}]}
+                self.wfile.write(("data: " + json.dumps(piece) + "\n\n").encode())
+                self.wfile.flush()
+                capture["stream_cut"] = {"at_ms": time.time_ns() // 1_000_000,
+                                         "kind": "truncated" if "TRUNCATED_STREAM" in asked else "eof"}
+                if "TRUNCATED_STREAM" in asked:
+                    # Keep-alive must not turn a short HTTP body into a read timeout.
+                    self.close_connection = True
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                return
             if "LIVE_EVENTS" in text:
                 reasoning = {"id": "chatcmpl-probe", "object": "chat.completion.chunk", "created": 1,
                              "model": "probe", "choices": [{"index": 0, "delta": {"reasoning_content": "Check the tool before answering."}, "finish_reason": None}]}

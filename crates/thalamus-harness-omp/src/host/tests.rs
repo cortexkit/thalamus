@@ -1,6 +1,7 @@
 use super::*;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use thalamus_harness::test_support::write_executable;
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
@@ -63,8 +64,7 @@ fn configuration(root: &Path) -> HostConfig {
 
 fn fake(root: &Path, mode: &str) -> HostConfig {
     let runtime = root.join("runtime");
-    fs::write(&runtime, include_bytes!("fake_runtime.py")).unwrap();
-    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+    write_executable(&runtime, include_bytes!("fake_runtime.py").as_slice()).unwrap();
     let cli = root.join("cli");
     fs::write(&cli, mode).unwrap();
     HostConfig {

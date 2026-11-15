@@ -2,6 +2,7 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
+use thalamus_harness::test_support::write_fixture_executable;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -123,27 +124,6 @@ impl Fixture {
         let script = format!("#!/bin/bash\nif [ \"$1\" = --version ]; then\n /usr/bin/env > \"$HOME/version-env\"\n printf '%s\\n' '{version}'\n exit 0\nfi\n{body}\n");
         write_fixture_executable(&self.plan.executable, &script, || {});
     }
-}
-
-// Write executable fixtures in a separate process, not in the multithreaded test runner.
-// Even a CLOEXEC writer can be inherited by a concurrent fork until that child execs,
-// causing Linux to reject our exec with ETXTBSY. Waiting for the writer process to exit
-// leaves no writable descriptor for another test's child to inherit.
-// The callback lets the regression pause an unrelated fork at the publication boundary.
-fn write_fixture_executable(path: &Path, script: &str, before_write: impl FnOnce()) {
-    before_write();
-    let status = std::process::Command::new("/bin/sh")
-        .args([
-            "-c",
-            "umask 077; printf '%s' \"$2\" > \"$1\"",
-            "fixture-writer",
-        ])
-        .arg(path)
-        .arg(script)
-        .status()
-        .unwrap();
-    assert!(status.success(), "fixture writer failed: {status}");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]

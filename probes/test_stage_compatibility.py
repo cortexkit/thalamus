@@ -11,6 +11,7 @@ import unittest
 
 HELPER = Path(__file__).resolve().parents[1] / "scripts/stage-compatibility.sh"
 EXTRACTOR = HELPER.with_name("extract-pinned-tree.sh")
+EXECUTABLE_WRITER = HELPER.parents[1] / "tests/support/executable.sh"
 
 
 class Staging(unittest.TestCase):
@@ -21,8 +22,10 @@ class Staging(unittest.TestCase):
 
     def script(self, name, text):
         path = self.root / name
-        path.write_text("#!/bin/sh\n" + text)
-        path.chmod(0o700)
+        subprocess.run(
+            ["/bin/sh", str(EXECUTABLE_WRITER), str(path)],
+            input=("#!/bin/sh\n" + text).encode(), check=True,
+        )
         return str(path)
 
     def shell(self, command, **env):

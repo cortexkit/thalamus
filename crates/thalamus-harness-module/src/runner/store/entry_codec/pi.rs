@@ -37,6 +37,10 @@ pub(crate) fn timestamp(at: u64) -> String {
 }
 
 impl EntryCodec for Pi {
+    fn host_parts(&self, _value: &Value) -> Option<Vec<cortexkit_role_llm_runner::read::HostPart>> {
+        Some(Vec::new())
+    }
+
     fn profile(&self) -> &'static str {
         crate::compaction::PI_SERIALIZER_PROFILE
     }

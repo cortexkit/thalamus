@@ -14,6 +14,8 @@ use cortexkit_role_harness::{
 mod evidence;
 #[path = "restart.rs"]
 mod restart;
+#[path = "step_events.rs"]
+mod step_events;
 use cortexkit_role_llm_runner_conformance::{
     Capability, LlmRunnerSubject, ModelRequestObservation, RunnerRoute as _, Script, ScriptedPart,
     ScriptedTurn, ToolResultLimitObservation, ToolResultObservation,
@@ -345,6 +347,7 @@ mod daemon_shutdown;
 
 struct InstanceState {
     daemon: Mutex<Option<Child>>,
+    events: Mutex<Option<Arc<step_events::Bus>>>,
     data: PathBuf,
     failures: Arc<Mutex<Vec<String>>>,
 }
@@ -372,6 +375,7 @@ impl InstanceState {
             })
             .join();
         }
+        self.events.lock().unwrap().take();
     }
 }
 
@@ -413,6 +417,7 @@ pub struct Subject {
     captures: Mutex<capture::Captures>,
     instances: Arc<Mutex<Vec<Weak<InstanceState>>>>,
     shutdown_failures: Arc<Mutex<Vec<String>>>,
+    current_case: Arc<Mutex<String>>,
     /// The folder the cleared-note auth stand-in reads its routes from
     /// ([`model::ClearedRoutes`]), when the run opts into the cleared-ride cases.
     cleared_routes: Option<tempfile::TempDir>,
@@ -532,11 +537,15 @@ fn command_plan(
 }
 fn case_progress(
     instances: Arc<Mutex<Vec<Weak<InstanceState>>>>,
+    current_case: Arc<Mutex<String>>,
 ) -> impl FnMut(&cortexkit_role_llm_runner_conformance::SuiteProgress) + Send + 'static {
     move |event| {
         use cortexkit_role_llm_runner_conformance::SuiteProgress;
         match event {
-            SuiteProgress::CaseStarted { case, .. } => eprintln!("KIT_CASE_START {case}"),
+            SuiteProgress::CaseStarted { case, .. } => {
+                *current_case.lock().unwrap() = case.to_string();
+                eprintln!("KIT_CASE_START {case}");
+            }
             SuiteProgress::CaseFinished {
                 case,
                 outcome,
@@ -570,7 +579,7 @@ impl Subject {
     pub fn case_progress(
         &self,
     ) -> impl FnMut(&cortexkit_role_llm_runner_conformance::SuiteProgress) + Send + 'static {
-        case_progress(self.instances.clone())
+        case_progress(self.instances.clone(), self.current_case.clone())
     }
 
     pub fn assert_shutdown_succeeded(&self) {
@@ -644,6 +653,7 @@ impl Subject {
             captures: Mutex::new(capture::Captures::default()),
             instances: Default::default(),
             shutdown_failures: Default::default(),
+            current_case: Default::default(),
             cleared_routes,
         }
     }
@@ -768,6 +778,13 @@ impl Subject {
         json!({ "opencode2": opencode2 })
     }
     async fn launch(&self, root: &Path) -> Result<Instance, HarnessError> {
+        self.launch_with_events(root, false).await
+    }
+    async fn launch_with_events(
+        &self,
+        root: &Path,
+        events: bool,
+    ) -> Result<Instance, HarnessError> {
         private_dir(root)?;
         for name in [
             "home",
@@ -796,6 +813,7 @@ impl Subject {
         start_fork_clock(root)?;
         let harness_config = root.join("harness.json");
         let mut configuration = self.harness_config();
+        configuration["session_events"] = json!(events);
         configuration["carry_containment"] = json!(self.host_survives_restart());
         json_file(&harness_config, &configuration)?;
         let owner_env = |id: &str| json!({"CONFORMANCE_IDENTITY":root.join(format!("{id}.json")),"CONFORMANCE_WORKDIR":root.join("project")});
@@ -832,6 +850,11 @@ impl Subject {
         if std::env::var("KIT_HOST_PARTS").is_ok_and(|value| value == "1") {
             harness_env["THALAMUS_TEST_HOST_PARTS"] = json!("1");
         }
+        let bus = if events {
+            Some(step_events::Bus::start(root).await?)
+        } else {
+            None
+        };
         json_file(
             &root.join("config/cortexkit/subc.jsonc"),
             &json!({"version":1,"scope_authority_owners":SCOPE_OWNERS,"storage":{"backend":"sqlite","data_home":root.join("data")},"modules":{
@@ -841,9 +864,13 @@ impl Subject {
                 "conformance-sender-b":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-sender-b")},
                 "conformance-tools":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_WIRE_LOG":root.join("provider-wire.jsonl")}},
                 "conformance-compaction":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_VIEWS":root.join("provider-views"),"CONFORMANCE_IDENTITY":root.join(format!("{COMPACTION_PROVIDER}.json"))}},
+                "conformance-stop-outsider":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address}},
                 "thalamus-harness":{"program":self.harness,"reserved":true,"args":[],"carry_containment":self.host_survives_restart(),"env":harness_env}
             }}),
         )?;
+        if let Some(bus) = &bus {
+            bus.configure(root)?;
+        }
         // A restart reuses the root: files the previous daemon and its scope owners
         // published must not be mistaken for the new processes' answers.
         for stale in ["runtime/subc-connection.json"]
@@ -881,6 +908,7 @@ impl Subject {
         }
         let state = Arc::new(InstanceState {
             daemon: Mutex::new(Some(command.spawn().map_err(error)?)),
+            events: Mutex::new(None),
             data: root.join("data"),
             failures: self.shutdown_failures.clone(),
         });
@@ -894,6 +922,10 @@ impl Subject {
         for id in SCOPE_OWNERS {
             wait_file(&root.join(format!("{id}.json"))).await?;
         }
+        if let Some(mut bus) = bus {
+            bus.subscribe(root).await?;
+            *instance.state.events.lock().unwrap() = Some(Arc::new(bus));
+        }
         self.captures.lock().unwrap().launched(root);
         Ok(instance)
     }
@@ -906,10 +938,20 @@ impl Subject {
         // The published kit retains its main handle across cases. A case-end
         // observer stops it; the next case gets a fresh runner on the same
         // durable state rather than retaining the preceding case's idle hosts.
+        let events = self
+            .current_case
+            .lock()
+            .unwrap()
+            .starts_with("step_events_");
+        if events && instance.state.events.lock().unwrap().is_none() {
+            instance.state.stop(true);
+        }
         if instance.state.daemon.lock().unwrap().is_none() {
-            let replacement = self.launch(&instance.root).await?;
+            let replacement = self.launch_with_events(&instance.root, events).await?;
             *instance.state.daemon.lock().unwrap() =
                 replacement.state.daemon.lock().unwrap().take();
+            *instance.state.events.lock().unwrap() =
+                replacement.state.events.lock().unwrap().take();
         }
         self.bound_root(&instance.root, session, stamp).await
     }
@@ -1607,6 +1649,20 @@ impl LlmRunnerSubject for Subject {
                 "conformance"
             };
             let mut fields = json!({"model":{"provider":provider,"model":model},"plan":plan});
+            if session.contains("stop_all_") {
+                let plan = &mut fields["plan"];
+                plan["tool_items"].as_array_mut().unwrap().push(
+                    json!({"provider":"conformance-compaction","preset":"conformance","params":{}}),
+                );
+                plan["composition"]["providers"]
+                    .as_array_mut()
+                    .unwrap()
+                    .insert(0, json!({"provider":"conformance-compaction","tools":[]}));
+                plan["composition_digest"] = json!(
+                    cortexkit_role_tool_provider::catalog::composition_digest(&plan["composition"])
+                        .unwrap()
+                );
+            }
             if call_yield_case(session) {
                 yielding_plan(&mut fields["plan"]);
             }
@@ -2340,7 +2396,55 @@ impl LlmRunnerSubject for Subject {
         })
         .await
         .map_err(error)?
+        .map_err(error)?;
+        model::stop_all::freeze(&mut self.model.shared.0.lock().unwrap(), session).map_err(error)
+    }
+    async fn install_stop_all(
+        &self,
+        session: &str,
+        one_provider_fails: bool,
+    ) -> Result<bool, HarnessError> {
+        let root = self.captures.lock().unwrap().root_for(session)?;
+        let mut capabilities = self.model.shared.0.lock().unwrap().catalog.provides.clone();
+        if !capabilities.iter().any(|c| c == "stop-session/v1") {
+            capabilities.push("stop-session/v1".into());
+        }
+        self.declare_tools_capabilities(&capabilities).await?;
+        model::stop_all::install(
+            &mut self.model.shared.0.lock().unwrap(),
+            session,
+            root,
+            one_provider_fails,
+        );
+        Ok(true)
+    }
+    async fn observe_stop_all(
+        &self,
+        session: &str,
+        request_id: &str,
+    ) -> Result<cortexkit_role_llm_runner_conformance::StopAllObservation, HarnessError> {
+        model::stop_all::observe(
+            &mut self.model.shared.0.lock().unwrap(),
+            session,
+            request_id,
+        )
         .map_err(error)
+    }
+    async fn step_event_observation(
+        &self,
+        handle: &Instance,
+        session: &str,
+    ) -> Result<
+        cortexkit_role_llm_runner_conformance::step_events::StepEventObservation,
+        HarnessError,
+    > {
+        if self.current_case.lock().unwrap().as_str() == "step_events_after_durability" {
+            return Err(error("the real-process adapter observes publication only after it leaves the module; durability at that moment is not observable"));
+        }
+        let bus = handle.state.events.lock().unwrap().clone().ok_or_else(|| {
+            error("the step-event subscriber was not started before the first send")
+        })?;
+        bus.observe(&handle.root, session).await
     }
     async fn release_model_step(&self, session: &str) -> Result<(), HarnessError> {
         let model = self.model(session);
@@ -2569,12 +2673,13 @@ fn case_end_planned_shutdown_stops_retained_main_and_case_instances() {
                     &directory.path().join(name),
                 ))),
                 data: directory.path().join("data"),
+                events: Mutex::new(None),
                 failures: failures.clone(),
             })
         })
         .collect();
     let instances = Arc::new(Mutex::new(states.iter().map(Arc::downgrade).collect()));
-    let mut progress = case_progress(instances);
+    let mut progress = case_progress(instances, Default::default());
     progress(
         &cortexkit_role_llm_runner_conformance::SuiteProgress::CaseFinished {
             case: "synthetic",

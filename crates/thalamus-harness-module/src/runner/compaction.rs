@@ -759,6 +759,34 @@ impl Runner {
         };
         // Only the messages being mapped can be notices here.
         let mids: Vec<&str> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
+        let codec = super::store::entry_codec::for_session(session)
+            .map_err(|_| unavailable("the entry codec is unreadable"))?;
+        let mut journal_mids = Vec::new();
+        let mut candidates = Vec::new();
+        for row in &rows {
+            let Some(mid) = row["id"].as_str() else {
+                continue;
+            };
+            match codec.host_parts(row) {
+                None => journal_mids.push(mid),
+                Some(parts) if !parts.is_empty() => candidates.push(mid),
+                Some(_) => {}
+            }
+        }
+        if !journal_mids.is_empty() {
+            let reader = self.store.read(session_ref, |tx| tx.content_reader())?;
+            known.host_parts = reader.host_parts(&journal_mids).map_err(unavailable)?;
+        }
+        known.sent = self.store.read(session_ref, |tx| {
+            candidates
+                .iter()
+                .filter_map(|mid| match tx.message_send_facts(mid) {
+                    Ok(facts) if facts.wrote_message => Some(Ok((*mid).to_owned())),
+                    Ok(_) => None,
+                    Err(error) => Some(Err(error)),
+                })
+                .collect::<rusqlite::Result<_>>()
+        })?;
         let delivered = self
             .store
             .read(session_ref, |tx| tx.delivered_messages(&mids))
@@ -2091,6 +2119,8 @@ mod before;
 mod before_tests;
 #[cfg(test)]
 mod cost_tests;
+#[cfg(test)]
+mod host_rows_tests;
 mod notes;
 #[cfg(test)]
 mod reuse_tests;

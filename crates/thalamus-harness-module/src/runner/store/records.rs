@@ -106,6 +106,8 @@ pub(super) enum Kind {
 /// the message and its display marks.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SendFacts {
+    /// A delivery receipt names this message, even when an older send has no sender.
+    pub wrote_message: bool,
     pub sender: Option<String>,
     /// The `send_id` the sender gave the send (llm-runner `send_ids`), the same value a
     /// notice of that send names.
@@ -302,6 +304,26 @@ impl Tx<'_> {
         object.insert("calls_external".into(), json!(true));
         encoded(Kind::Run);
         let raw = encode(&value)?;
+        if value["state"]
+            .as_str()
+            .is_some_and(|state| !matches!(state, "pending" | "active"))
+        {
+            let previous: Option<String> = self.tx.query_row(
+                "SELECT json_extract(summary,'$.state') FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2",
+                params![self.session_ref, id], |row| row.get(0),
+            ).optional()?;
+            // Rewriting an already ended run is not another ending. Keep the first
+            // transition's order, but use its final error if this transaction rewrites it.
+            if previous
+                .as_deref()
+                .is_none_or(|state| matches!(state, "pending" | "active"))
+            {
+                let mut endings = self.new_endings.borrow_mut();
+                if !endings.iter().any(|ended| ended == id) {
+                    endings.push(id.to_owned());
+                }
+            }
+        }
         self.tx.execute("INSERT INTO harness_runner_run(session_ref,run_id,seq,record,summary) VALUES (?1,?2,COALESCE((SELECT seq FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2),(SELECT COALESCE(MAX(seq),0)+1 FROM harness_runner_run WHERE session_ref=?1)),?3,?3) ON CONFLICT(session_ref,run_id) DO UPDATE SET record=excluded.record,summary=excluded.summary",params![self.session_ref,id,raw])?;
         written(Kind::Run);
         // Release the run's account admissions only after the terminal state commits.
@@ -863,6 +885,7 @@ impl Tx<'_> {
             return Ok(SendFacts::default());
         };
         Ok(SendFacts {
+            wrote_message: true,
             // The record's key names the sender too; readers get the caller's own key,
             // exactly as the send's notices name it, and only beside a sender: a record
             // from before senders were kept holds an owner's key with no one to name.

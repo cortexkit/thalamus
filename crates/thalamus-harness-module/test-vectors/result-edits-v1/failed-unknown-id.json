@@ -1,0 +1,18 @@
+{
+  "name": "failed-unknown-id",
+  "stored": {
+    "status": "error",
+    "content": "first"
+  },
+  "edits": [
+    {
+      "field": "attachments",
+      "value": [
+        "99"
+      ]
+    }
+  ],
+  "rendered": {
+    "refused": "unknown_attachment"
+  }
+}

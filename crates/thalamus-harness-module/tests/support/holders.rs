@@ -419,27 +419,10 @@ fn link_executable(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
-/// Copy the program `from` to `to` and wait until it can run. Another test's process forked
-/// while the copy was still open for writing keeps a writable descriptor on it until that
-/// process execs, and running the file meanwhile fails "text file busy".
+/// Copy the program without opening a writable executable in the test runner.
 fn copy_executable(from: &std::path::Path, to: &std::path::Path) {
-    std::fs::copy(from, to).unwrap();
-    for _ in 0..250 {
-        match Command::new(to)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-        {
-            Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) => {
-                std::thread::sleep(Duration::from_millis(20))
-            }
-            Err(error) => panic!("{}: {error}", to.display()),
-            Ok(_) => return,
-        }
-    }
-    panic!("{} stayed busy", to.display());
+    thalamus_harness::test_support::write_executable(to, std::fs::File::open(from).unwrap())
+        .unwrap();
 }
 
 /// Print how long the case has run at `what`. The test harness shows a test's output only

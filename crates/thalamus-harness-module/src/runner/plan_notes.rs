@@ -45,6 +45,14 @@ use super::{Error, Refusal, RunRecord, Runner};
 /// How long a deferred change may wait for a reconcile point before it applies anyway.
 pub(crate) const PENDING_CEILING_MS: u64 = 6 * 60 * 60 * 1000;
 
+/// The refusal [`Runner::deliver_plan_note`] answers when the session owes the request a
+/// plan note but the runner can't say yet where it goes: no run is recorded for the
+/// request yet, or its run's starting message hasn't landed. The host's intake records
+/// both shortly after it stores the prompt, so the request is asked again, not sent: sent
+/// now, it would go out without the note, and the run's next request would place the note
+/// between messages this one already sent.
+pub(crate) const NOTE_PLACE_UNKNOWN: &str = "plan_note_place_unknown";
+
 /// Who says that a model request is its run's first, where the reconcile point is checked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RunStart {
@@ -676,6 +684,8 @@ impl Runner {
     /// unless a note for this change is still placed from an earlier run. `form` is the
     /// route's note form: without one no note goes out (a system-text change then already
     /// applied at this run's start, so only tool removals wait, refused at the gate).
+    /// A note owed while the request's run or its starting message isn't recorded yet is
+    /// refused with [`NOTE_PLACE_UNKNOWN`]: the request must not go out without it.
     pub(crate) async fn deliver_plan_note(
         &self,
         session_ref: &str,
@@ -697,9 +707,13 @@ impl Runner {
             Ok(Some(note)) => note,
             Ok(None) => return Ok(()),
             Err(run_id) => {
-                tracing::warn!(target: "runner", session = %session_ref, run = %run_id,
-                    "a plan note waits for a later run: this run's starting message isn't known");
-                return Ok(());
+                tracing::info!(target: "runner", session = %session_ref, run = ?run_id,
+                    "a run's first request waits: it owes a plan note, and the runner hasn't recorded its run's starting message yet");
+                return Err(Refusal::new(
+                    NOTE_PLACE_UNKNOWN,
+                    "the request owes a plan note whose run's starting message isn't recorded yet; ask again",
+                    Some(json!({"run_id": run_id})),
+                ));
             }
         };
         let generation = note.generation;
@@ -731,15 +745,16 @@ impl Runner {
         change: &ChangeState,
         route: Option<&str>,
         form: Option<&str>,
-    ) -> Result<Option<PlanNote>, String> {
+    ) -> Result<Option<PlanNote>, Option<String>> {
         let texts = self.pending_note_texts(session_ref, change);
         let (Some(form), false) = (form, texts.is_empty()) else {
             return Ok(None);
         };
-        let Some(run) = self.active_run(session_ref) else {
-            return Ok(None);
-        };
-        let after = run.start_message.ok_or_else(|| run.run_id.clone())?;
+        // A note is owed. Without the request's run, or its starting message, there is no
+        // place for it yet: the caller hears so (the run's id, when one is recorded), and
+        // never takes it for "no note".
+        let run = self.active_run(session_ref).ok_or(None)?;
+        let after = run.start_message.ok_or_else(|| Some(run.run_id.clone()))?;
         Ok(Some(PlanNote {
             generation: change
                 .pending

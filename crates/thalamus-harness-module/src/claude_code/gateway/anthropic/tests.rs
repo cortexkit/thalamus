@@ -27,7 +27,7 @@ fn walked(raw: &[&str]) -> Vec<Message> {
 
 /// The rendered messages, each as its bytes.
 fn rendered(raw: &[&str], known: &[KnownMessage], plan: &HostPlan) -> Result<Vec<String>, String> {
-    render_anthropic(&walked(raw), known, plan).map(|out| {
+    render_anthropic(&walked(raw), known, plan, 1).map(|out| {
         out.into_iter()
             .map(|message| {
                 let text = String::from_utf8(message.bytes).unwrap();
@@ -463,4 +463,175 @@ fn the_newest_run_starts_at_the_last_prompt() {
     assert_eq!(run_start(&walked(&TOOL_TURN)), 4);
     assert_eq!(run_start(&walked(&TOOL_TURN[..3])), 0);
     assert_eq!(run_start(&walked(&[TOOL_TURN[1], TOOL_TURN[2]])), 0);
+}
+
+fn result_edit_vectors() -> Vec<Value> {
+    use sha2::{Digest, Sha256};
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/result-edits-v1");
+    let sums = std::fs::read_to_string(root.join("SHA256SUMS")).unwrap();
+    let mut vectors: Vec<Value> = sums
+        .lines()
+        .map(|line| {
+            let (digest, file) = line.split_once("  ").unwrap();
+            let bytes = std::fs::read(root.join(file)).unwrap();
+            assert_eq!(format!("{:x}", Sha256::digest(&bytes)), digest, "{file}");
+            serde_json::from_slice(&bytes).unwrap()
+        })
+        .collect();
+    assert_eq!(vectors.len(), 48);
+    vectors.sort_by_key(|vector| vector["name"] != "text-image-output");
+    vectors
+}
+
+fn result_edit_case(vector: &Value, epoch: u32) -> Result<Value, String> {
+    let stored = &vector["stored"];
+    let content = if let Some(blocks) = stored["content"].as_array() {
+        Value::Array(blocks.iter().map(|block| {
+            if block["type"] == "text" { block.clone() }
+            else { json!({"type": "image", "source": {"type": "base64", "media_type": block["media_type"], "data": block["data"]}}) }
+        }).collect())
+    } else {
+        stored["content"].clone()
+    };
+    let block = json!({"type": "tool_result", "tool_use_id": "call", "content": content, "is_error": stored["status"] == "error"});
+    let part: PlanPart =
+        serde_json::from_value(json!({"id": "call", "prefix": false, "replace": vector["edits"]}))
+            .unwrap();
+    let bytes = rendered_result(serde_json::to_vec(&block).unwrap(), &part, epoch)?;
+    let rendered: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(rendered["is_error"], block["is_error"]);
+    Ok(rendered)
+}
+
+fn neutral_result_content(rendered: &Value) -> Value {
+    match &rendered["content"] {
+        Value::String(text) => json!([{"type": "text", "text": text}]),
+        Value::Array(blocks) => Value::Array(blocks.iter().map(|block| {
+            if block["type"] == "text" { block.clone() }
+            else { json!({"type": "image", "media_type": block["source"]["media_type"], "data": block["source"]["data"]}) }
+        }).collect()),
+        other => panic!("unexpected result content: {other}"),
+    }
+}
+
+#[test]
+fn rendered_result_shared_result_edit_vectors() {
+    for vector in result_edit_vectors() {
+        let rendered = result_edit_case(&vector, crate::neutral::views::RENDER_EPOCH);
+        if vector["rendered"]["refused"].is_string() {
+            assert!(
+                rendered.is_err(),
+                "{}: expected an unknown attachment refusal, got {rendered:?}",
+                vector["name"]
+            );
+        } else {
+            assert_eq!(
+                neutral_result_content(&rendered.unwrap()),
+                vector["rendered"]["content"],
+                "{}",
+                vector["name"]
+            );
+        }
+    }
+}
+
+#[test]
+fn rendered_result_render_epoch_preserves_old_view_bytes() {
+    let vector = result_edit_vectors()
+        .into_iter()
+        .find(|vector| vector["name"] == "text-image-output")
+        .unwrap();
+    let old =
+        br#"{"type":"tool_result","tool_use_id":"call","content":"summary","is_error":false}"#;
+    let part: PlanPart =
+        serde_json::from_value(json!({"id":"call","prefix":false,"replace":vector["edits"]}))
+            .unwrap();
+    let stored = br#"{"type":"tool_result","tool_use_id":"call","content":[{"type":"text","text":"first"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aW1hZ2UtMQ=="}}],"is_error":false}"#;
+    for epoch in [1, 2] {
+        assert_eq!(
+            rendered_result(stored.to_vec(), &part, epoch).unwrap(),
+            old,
+            "epoch {epoch}"
+        );
+    }
+    assert_eq!(
+        neutral_result_content(
+            &result_edit_case(&vector, crate::neutral::views::RENDER_EPOCH).unwrap()
+        ),
+        vector["rendered"]["content"]
+    );
+}
+
+#[test]
+fn render_epoch_newer_uses_the_newest_known_rules() {
+    // A rollback or an older host process can encounter a view applied by a newer build.
+    let vector = result_edit_vectors()
+        .into_iter()
+        .find(|vector| vector["name"] == "text-image-output")
+        .unwrap();
+    let block = json!({"type":"tool_result","tool_use_id":"call","content":[
+        {"type":"text","text":"first"},
+        {"type":"image","source":{"type":"base64","media_type":"image/png","data":"aW1hZ2UtMQ=="}}
+    ]});
+    let raw = [json!({"role":"assistant","content":[{"type":"tool_use","id":"call","name":"read","input":{}}]}).to_string(),
+        json!({"role":"user","content":[block]}).to_string()];
+    let messages = walked(&[&raw[0], &raw[1]]);
+    let known = [known("a", 1, &[Some("call")]), known("r", 2, &[None])];
+    let plan = plan(
+        json!([{"item":"entry","mid":"a","ordinal":1,"parts":[{"id":"call","prefix":false,"replace":vector["edits"]}]}]),
+        json!({}),
+        Some("r"),
+        0,
+    );
+    let newest = render_anthropic(
+        &messages,
+        &known,
+        &plan,
+        crate::neutral::views::RENDER_EPOCH,
+    )
+    .unwrap();
+    assert_ne!(
+        newest,
+        render_anthropic(&messages, &known, &plan, 2).unwrap()
+    );
+    assert_eq!(
+        render_anthropic(
+            &messages,
+            &known,
+            &plan,
+            crate::neutral::views::RENDER_EPOCH + 1
+        )
+        .unwrap(),
+        newest
+    );
+}
+
+#[test]
+fn rendered_result_render_epoch_preserves_plain_text_bytes() {
+    let stored = [
+        br#"{"type":"tool_result","tool_use_id":"call","content":"first","is_error":false}"#.as_slice(),
+        br#"{"type":"tool_result","tool_use_id":"call","content":[{"type":"text","text":"first"},{"type":"text","text":"last"}],"is_error":false}"#,
+        br#"{"type":"tool_result","tool_use_id":"call","content":[{"type":"text","text":"first"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}],"is_error":false}"#,
+    ];
+    for (at, stored) in stored.iter().enumerate() {
+        let output = json!({"field":"output","value":"summary"});
+        let none = json!({"field":"attachments","value":[]});
+        let edits = if at == 2 {
+            vec![json!([output, none]), json!([none, output])]
+        } else {
+            vec![json!([output])]
+        };
+        for edits in edits {
+            let part: PlanPart =
+                serde_json::from_value(json!({"id":"call","prefix":false,"replace":edits}))
+                    .unwrap();
+            assert_eq!(
+                rendered_result(stored.to_vec(), &part, crate::neutral::views::RENDER_EPOCH)
+                    .unwrap(),
+                rendered_result(stored.to_vec(), &part, 2).unwrap(),
+                "stored result {at}: {edits}"
+            );
+        }
+    }
 }

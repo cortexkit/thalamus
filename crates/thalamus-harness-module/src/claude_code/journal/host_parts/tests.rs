@@ -73,6 +73,127 @@ fn coded(index: usize, code: &'static str) -> HostBlock {
     }
 }
 
+#[test]
+fn compaction_interrupts_name_the_same_journal_blocks_as_reads_standalone_and_merged() {
+    use cortexkit_role_llm_runner::read::HostPart;
+    for (marker, code) in [
+        (INTERRUPTED_MARKER, host_codes::INTERRUPTED),
+        (
+            INTERRUPTED_FOR_TOOL_USE_MARKER,
+            host_codes::INTERRUPTED_FOR_TOOL_USE,
+        ),
+    ] {
+        for merged in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker_text = if merged {
+                format!("{marker}\n")
+            } else {
+                marker.to_owned()
+            };
+            let mut blocks = vec![text("start long\n"), text(&marker_text)];
+            let mut lines = vec![prompt("p1", "start long"), interrupt("i1", marker)];
+            if merged {
+                blocks.push(text("the person's later words"));
+                lines.push(prompt("p2", "the person's later words"));
+            }
+            let stopped = user(json!(blocks));
+            let reply = json!({"role": "assistant", "content": [text("ok")]});
+            let longer = format!("The person quoted {marker} in a longer block.");
+            let typed = user(json!(longer));
+            lines.extend([
+                blob(&stopped),
+                answer("msg1", "ok"),
+                prompt("p3", &longer),
+                request("r1", &[&stopped, &reply, &typed]),
+            ]);
+            for line in &mut lines {
+                if line.get("timestamp").is_none() {
+                    line["timestamp"] = json!("2026-11-06T00:14:51.000Z");
+                }
+            }
+            let (journal, mids) = journal(&dir, &lines, 0);
+            let read: Vec<_> = journal
+                .host_blocks(&mids[0])
+                .unwrap()
+                .into_iter()
+                .map(|block| {
+                    HostPart::new(block.index.to_string()).with_host_code(block.code.unwrap())
+                })
+                .collect();
+            assert_eq!(read, [HostPart::new("1").with_host_code(code)]);
+            assert!(
+                journal.host_blocks(&mids[2]).unwrap().is_empty(),
+                "a longer typed block is not a marker"
+            );
+            let rows = journal.transcript(false, None).unwrap().unwrap();
+            let original = serde_json::to_vec(&rows[0]["message"]).unwrap();
+            let mut known = crate::neutral::Known::default();
+            known.host_parts.insert(
+                mids[0].clone(),
+                crate::neutral::claude_code::interrupt_parts(read.clone()),
+            );
+            let marked = crate::neutral::claude_code::entries(&rows, 1, &known).unwrap();
+            let legacy =
+                crate::neutral::claude_code::entries(&rows, 1, &crate::neutral::Known::default())
+                    .unwrap();
+            assert_eq!(
+                serde_json::to_value(&marked[0].host_parts).unwrap(),
+                serde_json::to_value(&read).unwrap()
+            );
+            assert_eq!(marked[0].host_parts[0].part, marked[0].parts[1].id);
+            assert_eq!(marked[0].digest, legacy[0].digest);
+            assert_eq!(marked[0].parts, legacy[0].parts);
+            assert_eq!(serde_json::to_vec(&rows[0]["message"]).unwrap(), original);
+            assert_eq!(
+                crate::neutral::host_parts_as_declared(&marked, false).as_ref(),
+                legacy.as_slice()
+            );
+        }
+    }
+}
+
+#[test]
+fn compaction_keeps_image_notes_and_other_host_words_for_the_summarizer() {
+    use cortexkit_role_llm_runner::read::HostPart;
+    let dir = tempfile::tempdir().unwrap();
+    let saved = dir
+        .path()
+        .join("sessions/s/tmp/claude-999/-work-project/s/images/1.png");
+    let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}});
+    let photo = user(json!([
+        image,
+        text(&format!("[Image: source: {}]", saved.display()))
+    ]));
+    let row = json!({"type": "user", "uuid": "m1", "promptSource": "sdk", "message": photo, "timestamp": "2026-11-06T00:14:51.000Z"});
+    let mut request = request("r1", &[&photo]);
+    request["timestamp"] = json!("2026-11-06T00:14:51.000Z");
+    let (journal, mids) = journal(&dir, &[row, request], 0);
+    let read: Vec<_> = journal
+        .host_blocks(&mids[0])
+        .unwrap()
+        .into_iter()
+        .map(|block| HostPart::new(block.index.to_string()))
+        .collect();
+    assert_eq!(read, [HostPart::new("1")], "reads mark the image note");
+    let mut known = crate::neutral::Known::default();
+    known.host_parts.insert(
+        mids[0].clone(),
+        crate::neutral::claude_code::interrupt_parts(read),
+    );
+    let rows = journal.transcript(false, None).unwrap().unwrap();
+    let compact = crate::neutral::claude_code::entries(&rows, 1, &known).unwrap();
+    assert!(compact[0].host_parts.is_empty());
+    assert_eq!(compact[0].role, cortexkit_role_compaction::read::Role::User);
+    assert!(
+        !compact[0].parts.is_empty(),
+        "the attached image remains a turn"
+    );
+    assert!(crate::neutral::claude_code::interrupt_parts(vec![
+        HostPart::new("0").with_host_code(NO_VISIBLE_OUTPUT)
+    ])
+    .is_empty());
+}
+
 /// The markers are Claude Code 2.1.318's bytes, read from its binary and its session
 /// files: no line feed after either. Their codes are the contract's.
 #[test]

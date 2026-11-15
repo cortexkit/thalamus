@@ -138,6 +138,8 @@ export type WatchBody = { after_seq: number };
 // the request's render plan, a refusal, or nothing for a session that doesn't compact.
 export type StepBody = { at_ms: number; model?: string };
 export type StepAnswer = {
+  // The host lowering rules recorded when this view first applied; absent means 1.
+  render_epoch?: number;
   // The step's refusal code, such as `compaction_unavailable`.
   refused?: string;
   view_version?: number;
@@ -214,7 +216,7 @@ export type MarkerAnswer = {
 // report, relayed under the head's session scope. `refused` is routing's refusal, answered
 // only to a question that set `refusals`.
 export type RoutingBody =
-  | { op: "account_for"; provider: unknown; model: unknown; refusals?: true }
+  | { op: "account_for"; provider: unknown; model: unknown; warm_credential?: string; refusals?: true }
   | { op: "report"; sequence: number; report: unknown };
 export type RoutingChoice = {
   account_id: string;

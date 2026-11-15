@@ -1,0 +1,24 @@
+{
+  "name": "image-only-unknown-id",
+  "stored": {
+    "status": "completed",
+    "content": [
+      {
+        "type": "image",
+        "media_type": "image/png",
+        "data": "aW1hZ2UtMQ=="
+      }
+    ]
+  },
+  "edits": [
+    {
+      "field": "attachments",
+      "value": [
+        "99"
+      ]
+    }
+  ],
+  "rendered": {
+    "refused": "unknown_attachment"
+  }
+}
