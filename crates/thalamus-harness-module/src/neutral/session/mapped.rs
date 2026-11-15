@@ -56,8 +56,8 @@ pub struct Scope {
     pub history_version: u64,
     /// The model the session's requests go to, as `(provider, model)`.
     pub model: Option<(String, String)>,
-    /// The cut the window starts after.
-    pub base: WindowBase,
+    /// The cut the window starts after, or `None` for the session's start.
+    pub base: Option<WindowBase>,
     /// The view applied when the window was read.
     pub view: Option<AppliedView>,
 }

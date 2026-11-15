@@ -342,9 +342,9 @@ impl Runner {
     /// The host's stored messages of the session, oldest first, its numbered entries,
     /// and how both were read. A step reads only the window after the applied view's
     /// cut, so its work follows what the view keeps, not the session's whole history.
-    /// It reads the whole transcript when there is no window yet, when the cut's entry
-    /// is no longer on the session's path (a revert), and when a view names a message
-    /// before the window.
+    /// Before a session's first cut, its window starts at the session's start. A whole
+    /// read remains for a moved session that lost its view, a cut no longer on the
+    /// session's path (a revert), or a view naming a message before the window.
     async fn compaction_transcript(
         &self,
         session_ref: &str,
@@ -371,7 +371,8 @@ impl Runner {
     /// [`Self::compaction_transcript_as`], with the sizes kept with the window's entries.
     /// Without a stored window, a window can still start at a view's cut, found without
     /// reading the whole transcript ([`Self::derived_window`]): the cut `read` names,
-    /// else the applied or pending view's.
+    /// else the applied or pending view's. Before the first cut, it starts at the
+    /// session's start with checkpoint zero.
     async fn compaction_read(
         &self,
         session_ref: &str,
@@ -405,29 +406,49 @@ impl Runner {
         };
         drop(reading);
         let cut = cut.map(str::to_owned).or(state.cut);
-        let mut reason = if state.base.is_none() && cut.is_none() {
+        let moved_without_cut = if state.base.is_none() && cut.is_none() {
+            self.compaction()
+                .map(|compaction| compaction.sessions.moved(session_ref))
+                .transpose()
+                .map_err(unavailable)?
+                .flatten()
+                .is_some()
+        } else {
+            false
+        };
+        let mut reason = if moved_without_cut {
             WholeTranscriptReason::NoWindow
         } else {
             WholeTranscriptReason::CutNotOnPath
         };
         let base = match (state.base, cut) {
-            (Some(base), _) => Some((base, None)),
+            (Some(base), _) => Some((Some(base), None)),
             (None, Some(cut)) => self
                 .derived_window(session_ref, session, &cut)
                 .await?
-                .map(|(rows, entries, base)| (base, Some((rows, entries, None)))),
-            (None, None) => None,
+                .map(|(rows, entries, base)| (Some(base), Some((rows, entries, None)))),
+            // After an undo drops a moved session's view, its remaining messages still
+            // use the move's checkpoint. They cannot be numbered from zero.
+            (None, None) if moved_without_cut => None,
+            // Before the first cut the window starts at the session's start. Keep
+            // its mapped entries too, rather than treating an ordinary read as a
+            // whole-transcript fallback.
+            (None, None) => Some((None, None)),
         };
         if let Some((base, derived)) = base {
             let read = match derived {
                 Some(read) => Some(read),
                 None => match self
-                    .host_rows(session_ref, session, Some(&base.through))
+                    .host_rows(
+                        session_ref,
+                        session,
+                        base.as_ref().map(|base| base.through.as_str()),
+                    )
                     .await?
                 {
                     Some(rows) => {
                         let (entries, sizes) = self
-                            .map_window(session_ref, session, &rows, &base, state.view)
+                            .map_window(session_ref, session, &rows, base.as_ref(), state.view)
                             .await?;
                         Some((rows, entries, sizes))
                     }
@@ -441,7 +462,7 @@ impl Runner {
                     .map(|compaction| {
                         compaction
                             .sessions
-                            .reaches_outside(session_ref, &entries, Some(&base))
+                            .reaches_outside(session_ref, &entries, base.as_ref())
                     })
                     .transpose()
                     .map_err(unavailable)?
@@ -452,7 +473,7 @@ impl Runner {
                     return Ok(TranscriptRead {
                         rows,
                         entries,
-                        window: Some(base),
+                        window: base,
                         sizes,
                     });
                 }
@@ -463,7 +484,6 @@ impl Runner {
             .whole_transcript_for(session_ref, session, reason)
             .await
             .map(whole)?;
-        // A session with no cut yet has its whole history as its window.
         let window = matches!(reason, WholeTranscriptReason::NoWindow);
         self.check_message_numbers(session_ref, session, &read.entries, window);
         Ok(read)
@@ -734,8 +754,9 @@ impl Runner {
         Ok(entries)
     }
 
-    /// `rows`, the window after `base`'s cut read with view `view` applied, as numbered
-    /// entries: what [`Self::map_rows`] gives them as, taking each entry the session's
+    /// `rows`, the window after `base`'s cut (or from the session's start without a base)
+    /// read with view `view` applied, as numbered entries: what [`Self::map_rows`] gives
+    /// them as, taking each entry the session's
     /// previous read of its window mapped when nothing it was mapped from changed
     /// ([`crate::neutral::session::mapped`]), so a request maps only the messages new
     /// since the one before. With the entries, the sizes of their parts kept with them;
@@ -745,16 +766,14 @@ impl Runner {
         session_ref: &str,
         session: &SessionRecord,
         rows: &[Row],
-        base: &WindowBase,
+        base: Option<&WindowBase>,
         view: Option<cortexkit_role_compaction::view::AppliedView>,
     ) -> Result<(Vec<Entry>, Option<PartSizes>), Refusal> {
         let Some(compaction) = self
             .compaction()
             .filter(|compaction| compaction.sessions.mapped().enabled())
         else {
-            let entries = self
-                .map_rows(session_ref, session, rows, Some(base))
-                .await?;
+            let entries = self.map_rows(session_ref, session, rows, base).await?;
             return Ok((entries, None));
         };
         let known = {
@@ -771,18 +790,19 @@ impl Runner {
                 .as_ref()
                 .or(session.launch.model.as_ref())
                 .map(|model| (model.provider.clone(), model.id.clone())),
-            base: base.clone(),
+            base: base.cloned(),
             view,
         };
         let mapped = compaction.sessions.mapped();
-        let first = base.ordinal + 1;
+        let first = base.map_or(1, |base| base.ordinal + 1);
+        let checkpoint = base.map_or(0, |base| base.checkpoint);
         let entries = match session.harness.as_str() {
             crate::opencode2::HARNESS => mapped.entries_sized(
                 session_ref,
                 &scope,
                 rows,
                 first,
-                base.checkpoint,
+                checkpoint,
                 |mid, entry| crate::neutral::opencode2::inputs(mid, entry, &known),
                 |index, row, ordinal| crate::neutral::opencode2::entry(index, row, ordinal, &known),
             ),
@@ -793,7 +813,7 @@ impl Runner {
                     &scope,
                     rows,
                     first,
-                    base.checkpoint,
+                    checkpoint,
                     |mid, entry| crate::neutral::pi::inputs(mid, entry, &known, &results),
                     |index, row, ordinal| {
                         crate::neutral::pi::entry(index, row, ordinal, &known, &results)
@@ -807,7 +827,7 @@ impl Runner {
                     &scope,
                     rows,
                     first,
-                    base.checkpoint,
+                    checkpoint,
                     |mid, entry| crate::neutral::claude_code::inputs(mid, entry, &known, &results),
                     |index, row, ordinal| {
                         crate::neutral::claude_code::entry(index, row, ordinal, &known, &results)
@@ -2545,7 +2565,7 @@ impl super::delivery::PartNumbers for ShownParts {
 #[derive(Clone, Copy)]
 enum Read<'a> {
     /// The window after the stored cut; without one, after this cut, or the applied or
-    /// pending view's.
+    /// pending view's, or from the session's start before its first cut.
     Window(Option<&'a str>),
     /// Every message, from the first.
     Whole(WholeTranscriptReason),
@@ -2577,7 +2597,7 @@ impl WholeTranscriptReason {
 }
 
 /// What [`Runner::compaction_read`] read: the host's messages, their numbered entries,
-/// where the window starts (`None` for the whole transcript), and the size of each
+/// where the window starts (`None` for the session's start), and the size of each
 /// entry's parts when the entries come from the session's kept window.
 struct TranscriptRead {
     rows: Vec<Row>,

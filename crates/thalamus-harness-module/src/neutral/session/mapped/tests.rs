@@ -45,11 +45,11 @@ fn scope() -> Scope {
         lineage: "lineage".into(),
         history_version: 1,
         model: Some(("anthropic".into(), "claude".into())),
-        base: WindowBase {
+        base: Some(WindowBase {
             through: "m0".into(),
             ordinal: 7,
             checkpoint: 20,
-        },
+        }),
         view: Some(AppliedView::new(1, "checksum")),
     }
 }
@@ -79,8 +79,8 @@ fn through(
             "s1",
             scope,
             &shared(rows),
-            8,
-            20,
+            scope.base.as_ref().map_or(1, |base| base.ordinal + 1),
+            scope.base.as_ref().map_or(0, |base| base.checkpoint),
             |mid, entry| opencode2::inputs(mid, entry, known),
             |index, row, ordinal| {
                 mapped.set(mapped.get() + 1);
@@ -104,6 +104,60 @@ fn a_window_read_again_maps_only_its_new_rows() {
     let (second, mapped) = through(&kept, &scope(), &rows, &known);
     assert_eq!(second, afresh(&rows, &known));
     assert_eq!(mapped, 2, "rows mapped before were mapped again");
+}
+
+#[test]
+fn a_session_start_window_is_not_reused_after_its_first_cut() {
+    let kept = MappedWindows::default();
+    let known = Known::default();
+    let rows = rows();
+    let mut scope = scope();
+    scope.base = None;
+    scope.view = None;
+    let (entries, mapped) = through(&kept, &scope, &rows, &known);
+    let mut expected = opencode2::entries(&rows, 1, &known).unwrap();
+    number(0, &mut expected);
+    assert_eq!(entries, expected);
+    assert_eq!(mapped, rows.len());
+    assert_eq!(through(&kept, &scope, &rows, &known).1, 0);
+
+    scope.base = Some(WindowBase {
+        through: "m1".into(),
+        ordinal: 1,
+        checkpoint: 1,
+    });
+    let (entries, mapped) = through(&kept, &scope, &rows[1..], &known);
+    assert_eq!(entries, expected[1..]);
+    assert_eq!(
+        mapped,
+        rows.len() - 1,
+        "the first cut must change the scope"
+    );
+}
+
+#[test]
+fn a_shortened_session_start_window_drops_the_undone_rows() {
+    let kept = MappedWindows::default();
+    let known = Known::default();
+    let rows = rows();
+    let mut scope = scope();
+    scope.base = None;
+    scope.view = None;
+    through(&kept, &scope, &rows, &known);
+    let (entries, mapped) = through(&kept, &scope, &rows[..2], &known);
+    let mut expected = opencode2::entries(&rows[..2], 1, &known).unwrap();
+    number(0, &mut expected);
+    assert_eq!(entries, expected);
+    assert_eq!(mapped, 0, "surviving messages can still be reused");
+    assert_eq!(
+        kept.kept.lock().unwrap().windows["s1"].by_mid.len(),
+        2,
+        "undone messages must not remain cached"
+    );
+    assert_eq!(through(&kept, &scope, &rows, &known).1, rows.len() - 2);
+
+    scope.history_version += 1;
+    assert_eq!(through(&kept, &scope, &rows[..2], &known).1, 2);
 }
 
 #[test]
@@ -213,7 +267,7 @@ fn a_window_read_another_way_reuses_nothing() {
         |scope| scope.lineage = "replaced".into(),
         |scope| scope.model = Some(("openai".into(), "gpt".into())),
         |scope| scope.view = Some(AppliedView::new(2, "next")),
-        |scope| scope.base.through = "m00".into(),
+        |scope| scope.base.as_mut().unwrap().through = "m00".into(),
     ];
     for change in changes {
         let mut other = scope();

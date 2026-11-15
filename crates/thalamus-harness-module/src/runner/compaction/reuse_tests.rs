@@ -208,6 +208,121 @@ async fn pi_plans_from_kept_entries_are_the_plans_built_afresh() {
     plans_from_kept_entries_are_the_plans_built_afresh(Shape::Pi).await;
 }
 
+/// Before any cut, mapping afresh uses the same `map_rows(..., None)` and missing
+/// cached sizes as the whole-transcript path. Compare its requests and provider bodies
+/// with the kept window, including the numbers and checksums a whole read gives pages.
+async fn a_no_cut_session_uses_the_window_without_changing_answers(shape: Shape) {
+    use std::sync::atomic::Ordering;
+
+    use super::number_reads_tests::{after, mids, params, same_bytes, whole};
+    use super::rig::mid;
+    use crate::logging::tests::Lines;
+
+    let mut pair = Pair::new(shape, shape.turns(0, 3, 2, 1_000)).await;
+    pair.each(|rig| rig.mc.unrecorded.store(false, Ordering::Relaxed));
+    let (lines, _guard) = Lines::of(&["whole transcript read"]);
+    let mapped = pair.step("before the first cut").await;
+    assert_eq!(
+        lines.taken().len(),
+        0,
+        "a never-moved no-cut session must leave the whole-read counter at zero"
+    );
+    assert_eq!(
+        mapped,
+        pair.kept.next(),
+        "the window mapping path was not taken"
+    );
+    assert_eq!(pair.kept.compaction().sessions.mapped().kept().1, 1);
+    assert_eq!(pair.step("an unchanged no-cut window").await, 0);
+
+    pair.each(|rig| rig.prompt());
+    assert_eq!(pair.step("a growing no-cut window").await, 1);
+    pair.each(|rig| rig.reply());
+    for rig in [&pair.kept, &pair.afresh] {
+        rig.runner.compaction_notify(&rig.key).await.unwrap();
+    }
+    let kept_notices = pair.kept.mc.calls_to("compaction.notice");
+    let afresh_notices = pair.afresh.mc.calls_to("compaction.notice");
+    assert!(!kept_notices.is_empty(), "no notice was compared");
+    same_bytes(
+        "notices",
+        &serde_json::json!(kept_notices),
+        &serde_json::json!(afresh_notices),
+    );
+    assert_eq!(lines.taken().len(), 0, "steps and notices fell back");
+
+    for select in [
+        after(0, 2),
+        after(2, 3),
+        mids(&[&mid(0), &mid(2)]),
+        cortexkit_role_compaction::read::Select::Tags {
+            tags: vec![1, 3, 5],
+        },
+    ] {
+        for full in [false, true] {
+            let params = params(select.clone(), full);
+            let answer = pair
+                .kept
+                .runner
+                .compaction_serve(&pair.kept.provider, "session.entries", params.clone())
+                .await
+                .unwrap();
+            assert_eq!(lines.taken().len(), 0, "a page fell back");
+            let expected = whole(&pair.afresh, &params).await;
+            same_bytes("no-cut page", &answer, &expected);
+            // The oracle intentionally reads the whole transcript; exclude it from
+            // the count of reads made to serve the provider.
+            assert_eq!(lines.taken().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn opencode2_no_cut_session_uses_the_window_without_changing_answers() {
+    a_no_cut_session_uses_the_window_without_changing_answers(Shape::Opencode2).await;
+}
+
+#[tokio::test]
+async fn pi_no_cut_session_uses_the_window_without_changing_answers() {
+    a_no_cut_session_uses_the_window_without_changing_answers(Shape::Pi).await;
+}
+
+#[tokio::test]
+async fn claude_code_no_cut_session_uses_the_window_without_changing_answers() {
+    a_no_cut_session_uses_the_window_without_changing_answers(Shape::ClaudeCode).await;
+}
+
+#[tokio::test]
+async fn a_moved_session_without_a_view_keeps_its_whole_read_and_checkpoint() {
+    use std::sync::Arc;
+
+    use super::number_reads_tests::entries;
+    use super::rig::mid;
+    use crate::logging::tests::Lines;
+
+    let mut rig = Rig::new(Shape::Opencode2, Shape::Opencode2.turns(0, 2, 1, 1_000)).await;
+    let mut stored = rig.stored();
+    // The move's view and cut were undone, but its checkpoint survives the view.
+    Arc::make_mut(&mut stored.views).moved = Some(crate::neutral::views::Moved {
+        through: mid(100),
+        checkpoint: 500,
+    });
+    rig.compaction()
+        .sessions
+        .store_for_test()
+        .put(&rig.key, &stored)
+        .unwrap();
+    rig.restart();
+    let expected = entries(&rig).await;
+    assert_eq!(expected[0].parts[0].tag, Some(501));
+    let (lines, _guard) = Lines::of(&["whole transcript read"]);
+    assert_eq!(Pair::entries_of(&rig).await, expected);
+    let logged = lines.taken();
+    assert_eq!(logged.len(), 1, "the moved-session fallback disappeared");
+    assert_eq!(logged[0].fields["reason"], "no window base and no cut");
+    assert_eq!(rig.compaction().sessions.mapped().kept().1, 0);
+}
+
 /// Append to the output text of the newest tool result at or before row `at`: OpenCode 2
 /// keeps it in the calling step's row, Pi in a row of its own.
 fn edit_tool_result(rows: &mut [Value], at: usize) {
