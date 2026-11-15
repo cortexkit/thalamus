@@ -6,6 +6,8 @@ import { blockId, renderWithPlan, UNRECORDED_RENDER_EPOCH } from "./plan.ts";
 import type { Row, ToMessages } from "./plan.ts";
 import { exchangeOf, OUTAGE_MS } from "./connect.ts";
 import type { HeadConnection } from "./connect.ts";
+import { watched } from "./record.ts";
+import type { Recorder } from "./record.ts";
 import type { AgentMessage, ContentBlock, EntryOf, SessionEntry, SessionManager, TextBlock, ToolResultMessage } from "../host.ts";
 import type { HostPlan, PlanItem, Ride, TurnNote } from "../wire.ts";
 
@@ -378,6 +380,8 @@ export function contextOwners(messages: readonly AgentMessage[], items: readonly
 // notes. A rejected promise refuses the request; a refusal the module didn't make itself
 // is reported to it, so the run ends with its reason. `onTurnNotes(notes)` gets the
 // session's live turn notes from each answer, for the routing accessor's `turn_notes()`.
+// With a `recorder` and the Pi `session` id, a render the recorder's switch asks for is
+// written to disk as a step record (head/record.ts).
 export type StepOptions = {
   connection: Pick<HeadConnection, "step" | "stepRefused" | "stepRendered" | "available" | "inOutage" | "outageRecovery">;
   helpers: PiHelpers;
@@ -385,12 +389,14 @@ export type StepOptions = {
   now?: () => number;
   deadlineMs?: number;
   onTurnNotes?: (notes: TurnNote[] | undefined) => void;
+  recorder?: Recorder;
+  session?: string;
 };
 // A model request's `context` event, as far as the renderer reads it.
 export type StepEvent = { messages?: AgentMessage[] } | undefined;
 
 export function createStep({ connection, helpers, clean = libraryClean, now = Date.now,
-  deadlineMs = STEP_DEADLINE_MS, onTurnNotes = () => {} }: StepOptions) {
+  deadlineMs = STEP_DEADLINE_MS, onTurnNotes = () => {}, recorder, session }: StepOptions) {
   // Each ended outage restarts the module's answer window, while an ongoing outage keeps
   // its own deadline. The total wait is capped at one outage budget plus one answer window
   // so answers to other requests cannot keep a stuck step waiting indefinitely.
@@ -412,7 +418,9 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
   }
   // `timing` gets how long the request waited on the module's answer, which includes any
   // wait on the session's compaction provider, and the version of the view it renders.
-  async function step(event: StepEvent, manager: EntryReader, timing: Timing, model: string | undefined) {
+  // `gathered`, when a record is being made, gets the module's answer.
+  async function step(event: StepEvent, manager: EntryReader, timing: Timing, model: string | undefined,
+    gathered?: { answer?: unknown }) {
     try {
       // Checked before anything else waits: while the module is away the request waits
       // for it here, and fails `thalamus_unavailable` at the outage's deadline.
@@ -422,6 +430,7 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       const request: { at_ms: number; model?: string } = { at_ms: now() };
       if (typeof model === "string" && model) request.model = model;
       const answer = await bounded(connection.step(request, Math.max(1, limit.at - now())), limit);
+      if (gathered) gathered.answer = answer;
       timing.wait_ms = now() - asked;
       timing.view_version = Number.isSafeInteger(answer?.view_version) ? answer.view_version : null;
       const exchange = exchangeOf(answer);
@@ -476,7 +485,21 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
   }
   return {
     render(event: StepEvent, manager: EntryReader, timing: Timing = {}, model: string | undefined = undefined) {
-      return step(event, manager, timing, model);
+      const dir = recorder && session !== undefined ? recorder.wanted(session) : undefined;
+      if (dir === undefined) return step(event, manager, timing, model);
+      // The request's messages become text before the render, which never changes them
+      // but may answer the very same objects.
+      const input = JSON.stringify(event?.messages ?? null);
+      const { reader, seen } = watched(manager);
+      const gathered: { answer?: unknown } = {};
+      return step(event, reader, timing, model, gathered).then((messages) => {
+        recorder!.write(dir, {
+          session: session!, at_ms: now(), ...(typeof model === "string" && model ? { model } : {}),
+          input, output: messages === undefined ? null : JSON.stringify(messages),
+          answer: gathered.answer, leaf: seen.leaf, entries: seen.entries,
+        });
+        return messages;
+      });
     },
     // A rendered request's timing, for the module's log. Sent after the context handler
     // has returned and never awaited, so it adds no wait to any request; a report that
