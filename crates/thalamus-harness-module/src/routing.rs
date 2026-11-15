@@ -1122,6 +1122,7 @@ impl Relay {
             warm_credential,
             decision_id,
             admission_id,
+            false,
             tokio::time::Instant::now() + TIMEOUT,
             now,
         )
@@ -1141,6 +1142,7 @@ impl Relay {
         warm_credential: Option<&str>,
         decision_id: Option<&str>,
         admission_id: Option<String>,
+        head_scope: bool,
         deadline: tokio::time::Instant,
         now: impl Fn() -> u64,
     ) -> Selection {
@@ -1157,13 +1159,31 @@ impl Relay {
         };
         let id = admission_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let result = tokio::time::timeout_at(deadline, async {
-            let (module, _) = self.provider.target().await.map_err(|why| match why {
-                Undiscovered::NoRouter => AccountForError::NoRouter,
-                Undiscovered::Unavailable => AccountForError::Unavailable,
-            })?;
+            let (module, mut capabilities) =
+                self.provider.target().await.map_err(|why| match why {
+                    Undiscovered::NoRouter => AccountForError::NoRouter,
+                    Undiscovered::Unavailable => AccountForError::Unavailable,
+                })?;
             let mut params = json!({
                 "provider":provider,"model":model,"conversation_key":session,"admission_id":id
             });
+            // The runner learned head status from the session's daemon-stamped scope.
+            // Readers come first: an older router refuses unknown request members.
+            if head_scope {
+                if capabilities.is_none() {
+                    let bound = deadline.min(tokio::time::Instant::now() + WARM_HINT_WAIT);
+                    capabilities =
+                        tokio::time::timeout_at(bound, self.provider.wait_capabilities(&module))
+                            .await
+                            .ok()
+                            .flatten();
+                }
+                if capabilities.as_ref().is_some_and(|names| {
+                    names.contains(cortexkit_role_routing::capabilities::ACCOUNT_HEAD_TURN)
+                }) {
+                    params["head_turn"] = json!(true);
+                }
+            }
             // How long routing may hold this conversation on a blocked account. The auth
             // plugin computes it (its own wait setting, capped by when the account's
             // prompt cache expires); without it routing keeps its default.

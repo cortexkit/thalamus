@@ -1666,6 +1666,10 @@ impl Runner {
             lineage_no,
             history_version: self.history_floor(session_ref),
             owner,
+            head_scope: binding
+                .stamp
+                .as_ref()
+                .is_some_and(|stamp| stamp.kind == subc_protocol::scope::ScopeKind::Head),
             key,
             launch,
             host: Some(launched.session),
@@ -1878,6 +1882,7 @@ impl Runner {
         // session's lock, so it writes back only the members it changes from here on
         // ([`RecordPatch`]), never this copy whole.
         let read = Box::new(session.clone());
+        session.observe_head_scope(binding.stamp.as_ref());
         // A send never runs under settings other than the ones it named: anything it
         // names must be what the session froze. On a harness with head selection, a send's
         // model is instead the model of the run it starts (checked below).

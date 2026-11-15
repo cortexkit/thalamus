@@ -1380,6 +1380,13 @@ pub(crate) struct SessionRecord {
     #[serde(default)]
     pub history_version: u64,
     pub owner: Owner,
+    /// True when the daemon stamped this session's own scope as a head scope.
+    /// Routing reads it to exempt a person's turn from concurrency refusal, never
+    /// inferring that fact from the host or plan. An older build drops the mark when
+    /// it rewrites the record; the next own-scope send or refresh restores it from
+    /// the daemon's stamp.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub head_scope: bool,
     /// The manager caller key the private host is launched under.
     pub key: String,
     pub launch: host::Launch,
@@ -1867,6 +1874,19 @@ pub(crate) fn cleans_replies(
 }
 
 impl SessionRecord {
+    /// Learn head status only from the daemon's stamp for the session's own scope.
+    /// A sender from another scope, or an older epoch, cannot change that status.
+    fn observe_head_scope(&mut self, stamp: Option<&subc_protocol::scope::ScopeStamp>) {
+        if let (Some(scope), Some(stamp)) = (self.launch.scope.as_ref(), stamp) {
+            if scope.owner == stamp.owner
+                && scope.scope_ref == stamp.scope_ref
+                && stamp.scope_epoch >= scope.epoch
+            {
+                self.head_scope = stamp.kind == subc_protocol::scope::ScopeKind::Head;
+            }
+        }
+    }
+
     /// The identity the session's tool and command routes bind with, to every module:
     /// its harness and session id, as its compaction route binds
     /// ([`crate::native_tools::tool_bind`]).

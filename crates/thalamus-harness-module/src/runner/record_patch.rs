@@ -33,7 +33,7 @@ macro_rules! session_members {
     ($then:ident) => {
         $then! {
             whole: [harness, project_root, session, lineage, lineage_no, history_version,
-                owner, key, host, content, parked, parked_recovery, restore_recovery,
+                owner, head_scope, key, host, content, parked, parked_recovery, restore_recovery,
                 registrations, registrations_generation, plan_identity, senders, readers, baseline, admission_send_id,
                 retention, last_activity, launches, expired_at, compaction,
                 lineage_generation, host_model, render_tags, awaiting_adopt, incarnation,

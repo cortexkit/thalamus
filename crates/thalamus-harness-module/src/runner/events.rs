@@ -3644,6 +3644,7 @@ pub(crate) fn carry_concurrent_writes(
         tool_result_step: _,
         turn_notes: _,
         head_selection: _,
+        head_scope: _,
         retention: _,
         compaction: _,
         // `session.adopt` of a head records its owner.
@@ -3712,6 +3713,7 @@ pub(crate) fn carry_concurrent_writes(
     carry!(tool_result_step);
     carry!(turn_notes);
     carry!(head_selection);
+    carry!(head_scope);
     carry!(retention);
     carry!(owner);
     carry!(awaiting_adopt);

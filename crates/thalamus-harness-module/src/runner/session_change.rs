@@ -533,6 +533,7 @@ impl Runner {
         // Boxed, as the record is held while the change applies below.
         let read = Box::new(read);
         let mut session = (*read).clone();
+        session.observe_head_scope(binding.stamp.as_ref());
         if let Some(structured) = session
             .frozen
             .get(cortexkit_role_llm_runner::structured_output::FIELD)

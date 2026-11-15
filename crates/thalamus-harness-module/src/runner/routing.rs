@@ -218,6 +218,11 @@ impl Runner {
                 return Selection::of(Admission::Unavailable("store"));
             }
         };
+        let head_scope = match self.session(session) {
+            Ok(Some(record)) => record.head_scope,
+            Ok(None) => return Selection::of(Admission::NoRun),
+            Err(_) => return Selection::of(Admission::Unavailable("store")),
+        };
         // An auth plugin names the provider as its host registers it, which need not be
         // the name routing knows the model's route by: antigravity-auth registers
         // Google's models under a provider of its own name, and routing, asked about
@@ -250,6 +255,7 @@ impl Runner {
                     hold_wait_max_s,
                     warm_credential,
                     request_id,
+                    head_scope,
                     deadline,
                 )
                 .await
@@ -271,6 +277,7 @@ impl Runner {
                         hint.as_deref(),
                         run.route_decision_id.as_deref(),
                         None,
+                        head_scope,
                         deadline,
                         || self.now(),
                     )
@@ -314,6 +321,7 @@ impl Runner {
         hold_wait_max_s: Option<u64>,
         warm_credential: Option<&Value>,
         request_id: &str,
+        head_scope: bool,
         deadline: tokio::time::Instant,
     ) -> crate::routing::Selection {
         // A restarted module has unknown capabilities again. Replaying an admission
@@ -378,6 +386,7 @@ impl Runner {
                     hint.as_deref(),
                     run.route_decision_id.as_deref(),
                     Some(crate::routing::admission_id(session, request_id, attempt)),
+                    head_scope,
                     deadline,
                     || self.now(),
                 )

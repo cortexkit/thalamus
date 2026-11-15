@@ -98,7 +98,7 @@ hyper-rustls = { workspace = true }
 cortexkit-anthropic-policy = { workspace = true }
 cortexkit-claustrum-client = { workspace = true }
 # The manifest and gateway share routing's auth spelling; declaration tests use its parser.
-cortexkit-role-routing = "=0.7.28"
+cortexkit-role-routing = "=0.7.31"
 tokio = { workspace = true }
 async-trait = { workspace = true }
 # Validates structured output (llm-runner §9.4) with JSON Schema draft 2020-12. No
