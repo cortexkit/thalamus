@@ -218,10 +218,14 @@ impl Runner {
                 return Selection::of(Admission::Unavailable("store"));
             }
         };
+        // Whether the session is a head, which the router is told (`head_turn`).
         let head_scope = match self.session(session) {
             Ok(Some(record)) => record.head_scope,
             Ok(None) => return Selection::of(Admission::NoRun),
-            Err(_) => return Selection::of(Admission::Unavailable("store")),
+            Err(error) => {
+                tracing::warn!(target: "routing", session_ref = session, code = %error.code, error = %error.message, "account_for could not read the session");
+                return Selection::of(Admission::Unavailable("store"));
+            }
         };
         // An auth plugin names the provider as its host registers it, which need not be
         // the name routing knows the model's route by: antigravity-auth registers

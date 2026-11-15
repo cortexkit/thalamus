@@ -1380,11 +1380,13 @@ pub(crate) struct SessionRecord {
     #[serde(default)]
     pub history_version: u64,
     pub owner: Owner,
-    /// True when the daemon stamped this session's own scope as a head scope.
-    /// Routing reads it to exempt a person's turn from concurrency refusal, never
-    /// inferring that fact from the host or plan. An older build drops the mark when
-    /// it rewrites the record; the next own-scope send or refresh restores it from
-    /// the daemon's stamp.
+    /// True when the daemon stamped this session's own scope as a head scope: the
+    /// session is a long-lived agent a person talks to. The routing relay tells the
+    /// router so on each account question (`head_turn`), and the router ranks a head's
+    /// turn before background work when accounts are busy. The stamp is the only source:
+    /// nothing infers it from the host, the plan or the owner. An older build drops the
+    /// mark when it rewrites the record; the next send or refresh under the session's
+    /// own scope restores it from the daemon's stamp.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub head_scope: bool,
     /// The manager caller key the private host is launched under.
