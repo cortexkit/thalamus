@@ -1940,9 +1940,8 @@ impl Runner {
             .compaction_facts(&session)
             .await?
             .ok_or_else(|| not_permitted("no_compaction_item"))?;
-        // Only reads and views read the transcript: the window first, and the whole
-        // transcript when the window can't answer (a read before it, a view naming a
-        // message before it).
+        // Only reads and views read the transcript: the window first. Reads before it
+        // fetch just their named messages; a view outside it still needs the transcript.
         let reads = matches!(
             method,
             cortexkit_role_compaction::ops::SESSION_ENTRIES
@@ -1998,7 +1997,7 @@ impl Runner {
         // from just those entries, read from the host one by one ([`before`]), and the
         // window's; each is logged with what it read.
         let selection = crate::neutral::serve::selection(method, &params);
-        let mut reason = "only a read can name what it needs before the window";
+        let reason = "only a read can name what it needs before the window";
         if let Some(base) = window
             .as_ref()
             .filter(|_| method == cortexkit_role_compaction::ops::SESSION_ENTRIES)
@@ -2039,13 +2038,13 @@ impl Runner {
                         self.read_answered(&session_ref);
                         return Ok(answer);
                     }
-                    reason = "the entries read before the window didn't answer it";
-                    // Only a read naming part numbers may still read the whole transcript.
-                    if selection.kind != "tags" {
-                        return Err(self.read_failed(&session_ref, &selection, reason, &params));
-                    }
+                    return Err(self.read_failed(
+                        &session_ref,
+                        &selection,
+                        "the entries read before the window didn't answer it",
+                        &params,
+                    ));
                 }
-                Err(before::NotRead::Whole(why)) => reason = why,
                 Err(before::NotRead::Failed(why)) => {
                     return Err(self.read_failed(&session_ref, &selection, why, &params));
                 }
@@ -2067,6 +2066,9 @@ impl Runner {
                     return Err(index_filling());
                 }
             }
+        }
+        if method == cortexkit_role_compaction::ops::SESSION_ENTRIES {
+            return Err(self.read_failed(&session_ref, &selection, reason, &params));
         }
         // Otherwise the whole transcript is read from the host: by far the slowest way to
         // answer, so each one is logged with what it cost, what the call selected and why
@@ -2099,8 +2101,6 @@ impl Runner {
             .await
             .map_err(wire)?
             .ok_or_else(|| unavailable("the whole transcript didn't answer the call"))?;
-        // Only this read numbers a moved history: keep what it gave the move's cut.
-        self.record_moved_cut(&session_ref, &entries, &answer);
         Ok(answer)
     }
 }
@@ -2314,6 +2314,8 @@ pub(super) mod rig;
 mod speaks_for_tests;
 #[cfg(test)]
 mod surface_tests;
+#[cfg(test)]
+mod tag_lookup_tests;
 #[cfg(test)]
 mod undo_tests;
 mod waits;

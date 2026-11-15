@@ -113,7 +113,7 @@ async fn why_whole(rig: &Rig, params: &Value) -> Option<&'static str> {
         .await
         .err()
         .map(|not| match not {
-            super::before::NotRead::Whole(why) | super::before::NotRead::Failed(why) => why,
+            super::before::NotRead::Failed(why) => why,
             other => panic!("{params} wasn't read before the window: {other:?}"),
         })
 }

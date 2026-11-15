@@ -242,7 +242,7 @@ pub(in crate::runner) struct Rig {
     /// The scripted provider. It keeps no calls until a test turns `unrecorded` off.
     pub mc: Arc<Mc>,
     /// Keeps the store's folder for the rig's life.
-    _fixture: Fixture,
+    _fixture: Arc<Fixture>,
 }
 
 impl Rig {
@@ -345,7 +345,41 @@ impl Rig {
             at_ms: 10_000_000,
             records: true,
             mc,
-            _fixture: f,
+            _fixture: Arc::new(f),
+        }
+    }
+
+    /// Another session on the same runner and stand-in history, sharing module-wide
+    /// limits rather than creating a new runner with independent slots.
+    pub fn sibling(&self, id: &str) -> Self {
+        let mut provider = self.provider.clone();
+        provider.identity.session = id.into();
+        let key = provider.session_ref().unwrap();
+        let mut session = self.runner.session(&self.key).unwrap().unwrap();
+        session.session = id.into();
+        session.lineage = crate::runner::lineage::lineage_id(&key, session.lineage_generation);
+        session.launch.session_ref = key.clone();
+        self.runner
+            .store
+            .write(&key, |tx| tx.put_session(&session, 1_000_000))
+            .unwrap();
+        self.compaction()
+            .sessions
+            .store_for_test()
+            .put(&key, &self.stored())
+            .unwrap();
+        Self {
+            shape: self.shape,
+            runner: self.runner.clone(),
+            host: self.host.clone(),
+            key,
+            provider,
+            version: self.version,
+            summary_since: self.summary_since,
+            at_ms: self.at_ms,
+            records: self.records,
+            mc: self.mc.clone(),
+            _fixture: self._fixture.clone(),
         }
     }
 
@@ -874,6 +908,10 @@ pub(in crate::runner) struct WindowHost {
     /// While set, reading a message one at a time fails as a host that can't be reached
     /// fails; listing the transcript still works.
     pub messages_fail: std::sync::atomic::AtomicBool,
+    /// Hold point reads while a test observes simultaneous background retry attempts.
+    pub message_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    pub messages_in_flight: AtomicUsize,
+    pub most_messages_in_flight: AtomicUsize,
 }
 
 /// This fake host has no journal and writes no host parts. Bodies still come from
@@ -989,6 +1027,14 @@ impl crate::runner::host::Host for WindowHost {
         self.messages.fetch_add(1, Ordering::Relaxed);
         if self.messages_fail.load(Ordering::Relaxed) {
             return Err(thalamus_harness::read_surface::ReadError::TransportUnavailable);
+        }
+        let gate = self.message_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            let active = self.messages_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_messages_in_flight
+                .fetch_max(active, Ordering::SeqCst);
+            gate.acquire().await.unwrap().forget();
+            self.messages_in_flight.fetch_sub(1, Ordering::SeqCst);
         }
         let bodies = self.serves_bodies.load(Ordering::Relaxed);
         Ok(self

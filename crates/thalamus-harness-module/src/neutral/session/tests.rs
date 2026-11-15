@@ -1750,6 +1750,44 @@ fn over(model: &ModelRef) -> Before<'_> {
     before
 }
 
+/// A removed message invalidates its applied view once, without keeping the session
+/// from mapping without a view. Report the dropped version, not subsequent viewless steps.
+#[tokio::test]
+async fn a_dropped_applied_view_is_warned_and_counted_once() {
+    let (lines, _guard) = crate::logging::tests::Lines::of(&[
+        "refused a compaction view; the provider's next notice says why",
+    ]);
+    let (_dir, compaction) = compaction();
+    let provider = Provider::default()
+        .answer("compaction.setup", vec![json!({"answer": "ready"})])
+        .answer("compaction.notice", vec![json!({"answer": "received"})]);
+    store_views(
+        &compaction,
+        crate::neutral::views::Views {
+            applied: Some(dropping(2, "reverted")),
+            ..Default::default()
+        },
+    );
+    assert_eq!(compaction.dropped_applied_views(), 0);
+    assert_eq!(
+        step_over(&compaction, &provider, &warm(&opus()), &entries()).await,
+        None
+    );
+    assert!(compaction.load("s1").unwrap().views.applied.is_none());
+    assert_eq!(compaction.dropped_applied_views(), 1);
+    assert_eq!(
+        step_over(&compaction, &provider, &warm(&opus()), &entries()).await,
+        None
+    );
+    assert_eq!(compaction.dropped_applied_views(), 1);
+    let logged = lines.taken();
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0].target, "compaction");
+    assert_eq!(logged[0].fields["session"], "s1");
+    assert_eq!(logged[0].fields["version"], "2");
+    assert_eq!(logged[0].fields["when"], "applied view");
+}
+
 /// A session moved here from another host whose applied view stops fitting (a revert
 /// removed a message it names) has no request to send without a view: its history is the
 /// old host's whole session. The step is withheld from the model, with a warning naming

@@ -224,7 +224,6 @@ impl Runner {
             Ok(_) => Ok(()),
             // A read naming part numbers that falls back to the whole transcript is
             // answered that way.
-            Err(before::NotRead::Whole(_)) => Ok(()),
             Err(before::NotRead::Failed(why)) if before::passing(why) => Err(Missed::Passing),
             Err(before::NotRead::Filling) => {
                 // The fill's own notice tells the provider once the numbers are there.

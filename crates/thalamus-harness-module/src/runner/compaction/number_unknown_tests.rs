@@ -381,6 +381,102 @@ async fn a_read_the_host_failed_is_refused_and_wakes_its_provider_once_it_can_be
     assert_eq!(rig.runner.read_refusals()["waiting"], 0);
 }
 
+/// Five refused sessions share the module's two slots. Each retry reads one named
+/// message, held at the host so all queued attempts have a chance to contend for them.
+#[tokio::test]
+async fn five_refused_sessions_run_at_most_two_retries_and_each_wakes_once() {
+    use super::number_reads_tests::mids;
+    use super::rig::{mid, surface};
+    use std::sync::Arc;
+
+    let notices = Bodies::default();
+    let first = filled_session(&notices).await;
+    first.mc.unrecorded.store(false, Ordering::SeqCst);
+    let mut rigs = vec![first];
+    let (system, tools) = surface();
+    for n in 2..=5 {
+        let mut sibling = rigs[0].sibling(&format!("s{n}"));
+        sibling.index();
+        sibling.step(&system, &tools).await;
+        sibling
+            .runner
+            .compaction_notify(&sibling.key)
+            .await
+            .unwrap();
+        rigs.push(sibling);
+    }
+    let notice_counts = || {
+        let calls = rigs[0].mc.calls_to("compaction.notice");
+        rigs.iter()
+            .map(|rig| {
+                calls
+                    .iter()
+                    .filter(|call| call["session"] == rig.provider.identity.session)
+                    .count()
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = notice_counts();
+    let request = params(mids(&[&mid(2)]), false);
+    rigs[0].host.messages_fail.store(true, Ordering::SeqCst);
+    // Queue every refusal before any retry begins; the gate below holds the retries,
+    // not the provider calls that establish their read_failed refusals.
+    rigs[0]
+        .runner
+        .read_retries
+        .set_first_wait(Duration::from_millis(300));
+    for rig in &rigs {
+        let refusal = read(rig, &request)
+            .await
+            .0
+            .expect_err("the failed read was answered");
+        assert_eq!(refusal.detail.unwrap()["cause"], super::READ_FAILED);
+    }
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rigs[0].host.message_gate.lock().unwrap() = Some(gate.clone());
+    rigs[0].host.messages_fail.store(false, Ordering::SeqCst);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while rigs[0].host.messages_in_flight.load(Ordering::SeqCst) < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "two retries never reached the host"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(rigs[0].host.messages_in_flight.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        rigs[0].runner.read_retries.attempts.load(Ordering::SeqCst),
+        2
+    );
+    assert_eq!(notice_counts(), before, "a blocked retry woke its provider");
+    gate.add_permits(5);
+    while rigs[0].runner.read_refusals()["waiting"] != 0
+        || notice_counts() != before.iter().map(|n| n + 1).collect::<Vec<_>>()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "five providers did not each wake once: {:?}",
+            notice_counts()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        rigs[0].host.most_messages_in_flight.load(Ordering::SeqCst),
+        2
+    );
+    assert_eq!(
+        rigs[0].runner.read_retries.attempts.load(Ordering::SeqCst),
+        5
+    );
+    assert_eq!(
+        notice_counts(),
+        before.iter().map(|n| n + 1).collect::<Vec<_>>()
+    );
+    assert_eq!(rigs[0].host.messages_in_flight.load(Ordering::SeqCst), 0);
+}
+
 /// A session that writes after its read was refused gets the notice of that write and no
 /// wake of its own: its waiting read is dropped.
 #[tokio::test]
