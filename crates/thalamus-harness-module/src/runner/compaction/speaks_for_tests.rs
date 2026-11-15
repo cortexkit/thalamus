@@ -34,6 +34,9 @@ fn prompts(rig: &Rig) -> Vec<usize> {
 async fn relayed(shape: Shape, declares: bool) -> (Rig, [usize; 2]) {
     let mut rig = Rig::new(shape, shape.turns(0, 2, 1, 1_000)).await;
     rig.mc.unrecorded.store(false, Ordering::Relaxed);
+    // The runner's index holds the session's messages, as intake writes it for every real
+    // session: a read before a window looks its messages up there.
+    rig.index();
     if declares {
         declare(&rig);
     }
