@@ -43,6 +43,13 @@ pub(crate) const SAMPLES: usize = 32;
 /// How long a refused file waits before a pass checks it again.
 pub(crate) const RECHECK: Duration = Duration::from_secs(60);
 
+/// For tests: per session, by reference, the number of batches after which its file
+/// intake stops for good, as a module that stops in the middle of one leaves it.
+#[cfg(test)]
+pub(crate) static STOP_AFTER: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, usize>>,
+> = std::sync::LazyLock::new(Default::default);
+
 /// What a pass refused a session's rows file for, kept until a later check passes or
 /// the file is gone.
 #[derive(Clone, Debug)]
@@ -153,6 +160,20 @@ pub(crate) async fn take_lines(
         }
         // Other sessions' work runs between batches.
         tokio::task::yield_now().await;
+        #[cfg(test)]
+        {
+            let stop = {
+                let mut stops = STOP_AFTER.lock().unwrap();
+                let stop = stops.get(reference) == Some(&intake.batches);
+                if stop {
+                    stops.remove(reference);
+                }
+                stop
+            };
+            if stop {
+                std::future::pending::<()>().await;
+            }
+        }
     }
     Ok(intake)
 }
@@ -193,15 +214,14 @@ impl Driver {
                 return Err(refused.failure.clone());
             }
         }
-        match self
-            .check_rows(client, native, &path, newest_held)
-            .await?
-        {
+        match self.check_rows(client, native, &path, newest_held).await? {
             Ok(checked) => {
                 self.refused.lock().unwrap().remove(native);
-                self.take_checked(runner, native, reference, lineage, &dir, &path, checked, read_at)
-                    .await
-                    .map(Some)
+                self.take_checked(
+                    runner, native, reference, lineage, &dir, &path, checked, read_at,
+                )
+                .await
+                .map(Some)
             }
             Err((detail, message)) => {
                 tracing::error!(target: "opencode2", session = %native, reference = %reference,

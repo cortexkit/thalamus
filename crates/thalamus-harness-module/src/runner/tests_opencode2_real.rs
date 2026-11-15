@@ -13,6 +13,7 @@ mod account_wait;
 mod aft_notices;
 mod agent_streams;
 mod long_session_cost;
+mod moved_rows;
 mod number_fill;
 pub(super) mod plan_view_record;
 mod tool_result_views;

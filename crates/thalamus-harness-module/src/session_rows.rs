@@ -61,10 +61,7 @@ enum Source {
     PiJournal(PathBuf),
     /// A moved OpenCode 2 session's rows file, and with `--head` where its model's limits
     /// are read.
-    Rows {
-        file: PathBuf,
-        head: Option<HeadOf>,
-    },
+    Rows { file: PathBuf, head: Option<HeadOf> },
 }
 
 /// What `--head` needs besides a rows file: the server's holder record, to read the model
@@ -463,7 +460,9 @@ async fn read(args: &Args) -> Result<Vec<Value>, String> {
 }
 
 /// The rows of the rows file `file`, oldest first, read one at a time.
-fn file_rows(file: &std::path::Path) -> Result<impl Iterator<Item = Result<Value, String>>, String> {
+fn file_rows(
+    file: &std::path::Path,
+) -> Result<impl Iterator<Item = Result<Value, String>>, String> {
     let mut lines = crate::moved_rows::Lines::open(file)?;
     Ok(std::iter::from_fn(move || lines.next_row().transpose()))
 }
@@ -680,7 +679,10 @@ mod tests {
                 .unwrap();
         crate::neutral::number_session(&mut alone, None);
         assert_ne!(alone[0].digest, newest.digest);
-        assert_eq!(newest_cursor(Vec::<Result<Value, String>>::new()).unwrap(), None);
+        assert_eq!(
+            newest_cursor(Vec::<Result<Value, String>>::new()).unwrap(),
+            None
+        );
     }
 
     #[test]

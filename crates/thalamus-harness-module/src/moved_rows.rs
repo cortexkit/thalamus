@@ -89,7 +89,10 @@ pub(crate) fn mark_taken(dir: &Path, session: &str) -> Result<PathBuf, String> {
             Err(error) => return Err(format!("renaming {}: {error}", from.display())),
         }
     }
-    Err(format!("renaming {}: every taken name is in use", from.display()))
+    Err(format!(
+        "renaming {}: every taken name is in use",
+        from.display()
+    ))
 }
 
 /// What the rows file says of one line: its message id, as a struct so that reading it

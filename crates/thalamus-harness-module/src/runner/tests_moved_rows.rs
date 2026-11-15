@@ -70,13 +70,21 @@ async fn a_rows_file_is_taken_in_holding_one_batch_however_long_it_is() {
     }
     let numbered = runner
         .store
-        .snapshot(&key(), |tx| tx.entry_ordinal(&session.lineage, "msg_long_049999"))
+        .snapshot(&key(), |tx| {
+            tx.entry_ordinal(&session.lineage, "msg_long_049999")
+        })
         .unwrap();
     let first = runner
         .store
-        .snapshot(&key(), |tx| tx.entry_ordinal(&session.lineage, "msg_long_000000"))
+        .snapshot(&key(), |tx| {
+            tx.entry_ordinal(&session.lineage, "msg_long_000000")
+        })
         .unwrap();
-    assert_eq!(numbered.unwrap() - first.unwrap(), 49_999, "stored in order");
+    assert_eq!(
+        numbered.unwrap() - first.unwrap(),
+        49_999,
+        "stored in order"
+    );
 }
 
 /// A file that stops at an unfinished reply amid its lines is refused there; one whose
@@ -105,7 +113,9 @@ async fn an_unfinished_reply_is_taken_only_as_the_files_newest_message() {
     .await
     .unwrap_err();
     assert!(
-        refused.to_string().contains("unfinished reply amid the file"),
+        refused
+            .to_string()
+            .contains("unfinished reply amid the file"),
         "{refused}"
     );
     let text: String = rows[..2].iter().map(|row| format!("{row}\n")).collect();

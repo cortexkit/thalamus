@@ -39,6 +39,10 @@ impl std::fmt::Debug for HolderEndpoint {
     }
 }
 
+/// Test-only: the requests clients send, recorded for tests ([`recorded::session`]).
+#[cfg(feature = "test-support")]
+pub mod recorded;
+
 /// The holder's request headers ([`HolderEndpoint`]).
 pub mod holder_headers {
     pub const GENERATION: &str = "x-thalamus-generation";
@@ -265,6 +269,8 @@ impl Http {
         bytes: Vec<u8>,
         subject: Option<String>,
     ) -> Result<Response<Incoming>, ClientError> {
+        #[cfg(feature = "test-support")]
+        recorded::sent(method, path);
         let mut request = Request::builder()
             .method(method)
             .uri(format!("{}{path}", self.base))
@@ -348,19 +354,20 @@ impl Http {
             if !response.status().is_success() || !json_content_type(&response) {
                 return Err(ClientError::InvalidResponse);
             }
-            Ok(Some(
-                Limited::new(response.into_body(), cap)
-                    .collect()
-                    .await
-                    .map_err(|error| {
-                        if error.is::<http_body_util::LengthLimitError>() {
-                            ClientError::TooLarge
-                        } else {
-                            ClientError::Transport
-                        }
-                    })?
-                    .to_bytes(),
-            ))
+            let bytes = Limited::new(response.into_body(), cap)
+                .collect()
+                .await
+                .map_err(|error| {
+                    if error.is::<http_body_util::LengthLimitError>() {
+                        ClientError::TooLarge
+                    } else {
+                        ClientError::Transport
+                    }
+                })?
+                .to_bytes();
+            #[cfg(feature = "test-support")]
+            recorded::replied("GET", path, bytes.len());
+            Ok(Some(bytes))
         })
         .await
         .map_err(|_| ClientError::Transport)?
@@ -431,6 +438,8 @@ impl Http {
                     }
                 })?
                 .to_bytes();
+            #[cfg(feature = "test-support")]
+            recorded::replied(method, path, bytes.len());
             Ok(Some(
                 serde_json::from_slice(&bytes).map_err(|_| ClientError::InvalidResponse)?,
             ))

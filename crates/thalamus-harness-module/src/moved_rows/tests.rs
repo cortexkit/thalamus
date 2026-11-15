@@ -126,7 +126,10 @@ fn a_survey_finds_the_stored_line_and_the_digests_asked_for() {
     let found = lines_at(&path, &at).unwrap();
     let ids: Vec<(usize, &str)> = found.iter().map(|(i, id, _)| (*i, id.as_str())).collect();
     assert_eq!(ids, [(0, "m0"), (5, "m5"), (9, "m9")]);
-    assert_eq!(found[1].2, crate::runner::store::transcript::digest(&rows[5]));
+    assert_eq!(
+        found[1].2,
+        crate::runner::store::transcript::digest(&rows[5])
+    );
 }
 
 #[test]
@@ -159,7 +162,17 @@ fn arguments_are_checked_before_anything_is_read() {
         }
     );
     assert!(parse(&["--data", "d", "--session", "ses_1"]).is_err());
-    assert!(parse(&["--data", "d", "--data", "e", "--session", "s", "--from", "f"]).is_err());
+    assert!(parse(&[
+        "--data",
+        "d",
+        "--data",
+        "e",
+        "--session",
+        "s",
+        "--from",
+        "f"
+    ])
+    .is_err());
     assert!(parse(&["--data", "d", "--session", "s", "--from", "f", "--bad"]).is_err());
     assert!(parse(&["--bad", "--data", "d", "--session", "s", "--from", "f"]).is_err());
     assert!(parse(&["--data", "", "--session", "s", "--from", "f"]).is_err());
