@@ -1,7 +1,7 @@
 //! Opt-in real-server measurements; no shipping pacing or reader is replaced.
 
 use super::*;
-use crate::runner::store::harness_content::{ContentSources, HarnessContent};
+use crate::runner::store::harness_content::HarnessContent;
 use futures_util::StreamExt;
 use std::collections::HashMap;
 
@@ -33,6 +33,28 @@ impl HarnessContent for TimedReader {
         let reference = self.reference.clone();
         let started = now_us();
         let future = self.inner.messages_later(mids);
+        Box::pin(async move {
+            let answer = future.await;
+            let ended = now_us();
+            reads.lock().unwrap().push((started, ended, n));
+            emit(
+                "fill_host_read",
+                json!({"session": reference, "start_us": started,
+                "end_us": ended, "messages": n, "ok": answer.is_ok()}),
+            );
+            answer
+        })
+    }
+    fn messages_run_later(
+        &self,
+        mids: Vec<String>,
+        previous: Option<String>,
+    ) -> futures_util::future::BoxFuture<'static, Result<HashMap<String, Value>, String>> {
+        let n = mids.len();
+        let reads = self.reads.clone();
+        let reference = self.reference.clone();
+        let started = now_us();
+        let future = self.inner.messages_run_later(mids, previous);
         Box::pin(async move {
             let answer = future.await;
             let ended = now_us();
@@ -319,7 +341,10 @@ async fn opencode2_number_fill_host_cost() {
                 .to_string_lossy()
                 .into_owned(),
         };
-        let inner = ContentSources::default()
+        let inner = rig
+            .runner
+            .store
+            .content
             .reader(&reference, &locator, 0)
             .unwrap();
         rig.runner.store.install_test_reader(
@@ -353,6 +378,8 @@ async fn opencode2_number_fill_host_cost() {
         let fill = async {
             let deadline = Instant::now() + Duration::from_secs(720);
             loop {
+                assert_eq!(rig.runner.number_fill_page_fallbacks(), 0,
+                    "a real page fell back; the first number_fill_page_fallbacks WARN names the reason");
                 let mut filled = true;
                 for (_, reference, _) in &measured {
                     let state = rig
@@ -387,6 +414,7 @@ async fn opencode2_number_fill_host_cost() {
         };
         let (wall, during) = tokio::join!(fill, competing);
         let processes = monitor.finish();
+        assert_eq!(rig.runner.number_fill_page_fallbacks(), 0);
         if mode == "during" {
             emit(
                 "other_agent",
@@ -412,7 +440,8 @@ async fn opencode2_number_fill_host_cost() {
         emit(
             "fill_summary",
             json!({"phase": mode, "wall_us": wall, "messages": size * copies,
-        "messages_per_second": (size * copies) as f64 / (wall as f64 / 1_000_000.0), "processes": processes}),
+        "messages_per_second": (size * copies) as f64 / (wall as f64 / 1_000_000.0), "processes": processes,
+        "number_fill_page_fallbacks": rig.runner.number_fill_page_fallbacks()}),
         );
         if mode == "alone" {
             rig.runner.number_fills().gate.allow(Some(0));
