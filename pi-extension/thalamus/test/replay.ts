@@ -7,7 +7,9 @@ import { replayed } from "../head/record.ts";
 import type { StepRecord } from "../head/record.ts";
 import { createStep } from "../head/step.ts";
 import type { Clean, PiHelpers, StepOptions } from "../head/step.ts";
+import type { Joined } from "../head/stitch.ts";
 import type { AgentMessage } from "../host.ts";
+import type { StepRenderedBody } from "../wire.ts";
 import { fake } from "./fakes.ts";
 
 // One recorded session: its name and its records in the order they were written.
@@ -57,4 +59,34 @@ export async function replay(record: StepRecord, helpers: PiHelpers, clean?: () 
   const messages = JSON.parse(record.input) as AgentMessage[] | null;
   const rendered = await step.render(messages === null ? {} : { messages }, replayed(record), {}, record.model);
   return rendered === undefined ? null : JSON.stringify(rendered);
+}
+
+// A session's records rendered again in the order they were written, by one renderer, as
+// a running head renders them: each request after the first can then be joined from the
+// one before it (head/stitch.ts). Answers each request's messages as JSON text (null for
+// one that goes out as Pi built it) and what the renderer reported about joining it
+// (undefined for a request not rendered from a plan).
+export async function replaySession(records: readonly StepRecord[], helpers: PiHelpers, clean?: () => Promise<Clean>) {
+  const ordered = [...records].sort((a, b) => a.at_ms - b.at_ms || a.n - b.n);
+  let current = ordered[0]!;
+  let reported: (report: StepRenderedBody) => void = () => {};
+  const module = {
+    ...recordedModule(current),
+    step: async () => current.answer,
+    stepRendered: async (report: StepRenderedBody) => { reported(report); return {}; },
+  };
+  const step = createStep(fake<StepOptions>({ connection: module, helpers, ...(clean ? { clean } : {}) }));
+  const outputs: (string | null)[] = [];
+  const joined: (Joined | undefined)[] = [];
+  for (const record of ordered) {
+    current = record;
+    const messages = JSON.parse(record.input) as AgentMessage[] | null;
+    const rendered = await step.render(messages === null ? {} : { messages }, replayed(record), {}, record.model);
+    outputs.push(rendered === undefined ? null : JSON.stringify(rendered));
+    // The renderer compares and reports once the request has gone out, as it does live.
+    const report = new Promise<StepRenderedBody>((resolve) => { reported = resolve; });
+    step.rendered({ elapsed_ms: 0, wait_ms: 0, entries: 0, view_version: null, cached: false });
+    joined.push((await report).joined);
+  }
+  return { records: ordered, outputs, joined };
 }

@@ -165,6 +165,10 @@ export type StepRenderedBody = {
   // Where the render's time went, in microseconds by part (`Timing.parts_us` in
   // head/step.ts names the parts). Absent when the answer came over no real connection.
   parts_us?: Record<string, number>;
+  // How the request, joined from the session's last one plus the new entries, compares
+  // with the full render that went out (head/stitch.ts `Joined`). Absent for a request
+  // not rendered from a plan.
+  joined?: { not: string; error?: string } | { tail: number; differ?: { at: number; in: "sent" | "appended" } };
 };
 
 // POST /pi/surface (`Runner::run_surface`): the tools and system text a run must use.

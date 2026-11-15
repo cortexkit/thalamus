@@ -8,6 +8,8 @@ import { exchangeOf, OUTAGE_MS } from "./connect.ts";
 import type { HeadConnection } from "./connect.ts";
 import { watched } from "./record.ts";
 import type { Recorder } from "./record.ts";
+import { createJoiner } from "./stitch.ts";
+import type { Joined } from "./stitch.ts";
 import type { AgentMessage, ContentBlock, EntryOf, SessionEntry, SessionManager, TextBlock, ToolResultMessage } from "../host.ts";
 import type { HostPlan, PlanItem, Ride, TurnNote } from "../wire.ts";
 
@@ -397,6 +399,11 @@ export type StepEvent = { messages?: AgentMessage[] } | undefined;
 
 export function createStep({ connection, helpers, clean = libraryClean, now = Date.now,
   deadlineMs = STEP_DEADLINE_MS, onTurnNotes = () => {}, recorder, session }: StepOptions) {
+  // The session's last request rendered from a plan, kept to compare the next one with
+  // (head/stitch.ts), and the comparison the request now going out is owed. A session's
+  // requests come one at a time, so one of each is enough.
+  const joiner = createJoiner(helpers.toMessages);
+  let comparison: (() => Joined) | undefined;
   // Each ended outage restarts the module's answer window, while an ongoing outage keeps
   // its own deadline. The total wait is capped at one outage budget plus one answer window
   // so answers to other requests cannot keep a stuck step waiting indefinitely.
@@ -448,11 +455,13 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       if (typeof answer?.refused === "string") {
         throw Object.assign(failure(answer.refused), { fromModule: true });
       }
+      comparison = undefined;
       const epoch = Number.isSafeInteger(answer?.render_epoch) ? answer!.render_epoch! : UNRECORDED_RENDER_EPOCH;
       // The module has already taken the notes out of the plan's rides, so none is
       // appended to its tool result here; the auth plugin places them.
       onTurnNotes(answer?.turn_notes);
       if (!answer?.plan) {
+        joiner.forget();
         const items = answer?.ride_plan?.items;
         // Signed reasoning written before the session's tools changed, which the provider
         // would now reject, leaves Pi's messages first, on this request and every later one.
@@ -471,6 +480,7 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       part("plan");
       const messages = withRides(rendered.messages, answer.plan.items, rendered.owners);
       part("rides");
+      comparison = joiner.take({ version: timing.view_version ?? null, epoch, rows, messages, last: rendered.last }, cleaner);
       return messages;
     } catch (error) {
       const thrown = error as { fromModule?: boolean; code?: unknown; message?: unknown } | null | undefined;
@@ -503,10 +513,21 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
     },
     // A rendered request's timing, for the module's log. Sent after the context handler
     // has returned and never awaited, so it adds no wait to any request; a report that
-    // fails is dropped.
+    // fails is dropped. The request's comparison with its joined form runs here too,
+    // after the request has gone out, and rides the report as `joined`, with its own time
+    // among the report's parts.
     rendered(report: Parameters<HeadConnection["stepRendered"]>[0]) {
+      const compare = comparison;
+      comparison = undefined;
       setTimeout(() => {
-        Promise.resolve().then(() => connection.stepRendered(report)).catch(() => {});
+        let sent = report;
+        if (compare) {
+          const started = performance.now();
+          const joined = compare();
+          const parts_us = report.parts_us ? { ...report.parts_us, joined: Math.round((performance.now() - started) * 1000) } : undefined;
+          sent = { ...report, joined, ...(parts_us ? { parts_us } : {}) };
+        }
+        Promise.resolve().then(() => connection.stepRendered(sent)).catch(() => {});
       }, 0);
     },
   };
