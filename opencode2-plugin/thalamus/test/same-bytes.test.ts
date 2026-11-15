@@ -5,7 +5,8 @@
 // the module's real-host tests drove a real OpenCode 2 server, one packed file per test:
 // requests with and without a compaction view, below a compaction marker, with messages
 // the module delivered after a tool result, with notes about a plan change, with parts a
-// view dropped, with images, and a fork's requests. `step-records/README.md` says how to record them again.
+// view dropped, and with images. `step-records/README.md` says how to record them again.
+// A fork's own requests are not replayed here (replay.ts `recordedSessions` says why).
 // With `THALAMUS_STEP_RECORDS` naming a folder, its records are replayed too: recordings
 // of live sessions hold conversations, so they stay on the machine that made them and
 // are never committed.

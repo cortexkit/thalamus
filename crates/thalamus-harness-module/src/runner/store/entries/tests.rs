@@ -90,7 +90,7 @@ fn seed(store: &Store, count: usize) -> Vec<String> {
 }
 
 #[test]
-fn fork_base_replies_count_only_later_host_assistants_on_the_requested_session_and_line() {
+fn the_newest_host_message_is_read_per_session_and_line_and_skips_runner_entries() {
     let (_, store) = fixture();
     let append = |session: &str, line: &str, rows: &[(&str, &str, &str)]| {
         store
@@ -128,35 +128,18 @@ fn fork_base_replies_count_only_later_host_assistants_on_the_requested_session_a
             ],
         );
     }
-    let count = |after| {
-        store
-            .read("session", |tx| tx.replies_after_up_to_two("lineage", after))
-            .unwrap()
-    };
-    assert_eq!(count(1), 0);
+    let newest =
+        |session: &str, line: &str| store.read(session, |tx| tx.newest_host_mid(line)).unwrap();
+    assert_eq!(newest("session", "lineage").as_deref(), Some("base"));
+    assert_eq!(newest("session", "other-line").as_deref(), Some("other-2"));
+    assert_eq!(newest("session", "no-such-line"), None);
+    // An entry the runner wrote itself is not one of the host's messages.
     append(
         "session",
         "lineage",
-        &[("runner", "assistant", "runner"), ("user", "user", "host")],
+        &[("user", "user", "host"), ("runner", "assistant", "runner")],
     );
-    assert_eq!(count(1), 0);
-    append("session", "lineage", &[("reply-1", "assistant", "host")]);
-    assert_eq!(count(1), 1);
-    append("session", "lineage", &[("reply-2", "assistant", "host")]);
-    assert_eq!(count(1), 2);
-    append(
-        "session",
-        "lineage",
-        &[
-            ("reply-3", "assistant", "host"),
-            ("reply-4", "assistant", "host"),
-            ("reply-5", "assistant", "host"),
-        ],
-    );
-    assert_eq!(count(1), 2, "five replies are counted only up to two");
-    assert_eq!(count(7), 1, "the boundary itself is excluded");
-    assert_eq!(count(8), 0);
-    assert_eq!(count(u64::MAX), 0);
+    assert_eq!(newest("session", "lineage").as_deref(), Some("user"));
 }
 
 #[test]

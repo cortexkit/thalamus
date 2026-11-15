@@ -920,9 +920,6 @@ impl Endpoint {
                     self.runner
                         .answer_cache(reference, provider, &mut surface)
                         .map_err(|_| "shim_unavailable")?;
-                    // Numbered and kept until the plugin reports the request it served from
-                    // it, which a fork of this head is then based on.
-                    self.host.forks().answered(session, &mut surface);
                     // What the plugin keys a report about this request with, should it have
                     // to queue one: the run the request belongs to and the store it was
                     // answered from.
@@ -1110,9 +1107,6 @@ impl Endpoint {
                     if let Some(generation) = value["asked"]["generation"].as_u64() {
                         self.runner.request_handed(reference, generation);
                     }
-                    // The module didn't answer this request, so the one it last answered
-                    // is no longer the head's newest: no fork is based on it any more.
-                    self.host.forks().sent_unanswered(session);
                 }
                 // The plan notes whose anchor message the request no longer rendered.
                 let missing: Vec<String> = value["plan_notes_missing"]
@@ -1123,10 +1117,6 @@ impl Endpoint {
                     .take(64)
                     .collect();
                 self.runner.plan_notes_lost(reference, &missing).await;
-                // What the request handed OpenCode, which a fork of this head is based on.
-                if let Some(served) = value.get("served") {
-                    self.host.forks().served(session, served);
-                }
                 Ok(json!({}))
             }
             ROWS => {

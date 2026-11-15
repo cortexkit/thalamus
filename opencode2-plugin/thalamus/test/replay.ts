@@ -51,7 +51,11 @@ export function recordedSessions(dir: string): RecordedSession[] {
   // In the order they were rendered. `n` starts again when the plugin is loaded again (a
   // server restart in the middle of a session), so the time comes first.
   for (const session of sessions) session.records.sort((a, b) => a.at_ms - b.at_ms || a.n - b.n);
-  return sessions;
+  // A fork's child session is left out. Its request starts with the request the plugin
+  // kept for another session, the fork's head (index.ts `forkBase`), so its record can't
+  // be replayed by itself; the real-host fork tests compare a fork's request with its
+  // head's.
+  return sessions.filter((session) => !session.records.some((record) => (record.surface as { fork?: unknown } | undefined)?.fork));
 }
 
 // Where two texts first differ, with a little of each around it, for a failure's message.

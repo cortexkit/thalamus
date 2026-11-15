@@ -14208,32 +14208,47 @@ async fn fork_proof(
     );
 }
 
-/// Adding a fork caller cannot make an old, module-answered request current again
-/// after the head sent unasked requests. A new head turn repairs the base; a head
-/// that named its caller from the start needs no repair, even after tool calls.
+/// The messages of provider request body `body`, with any prompt-cache breakpoint taken
+/// out, so two requests can be compared message by message.
+fn request_messages(body: &str) -> Vec<Value> {
+    serde_json::from_str::<Value>(body).unwrap()["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(without_breakpoints)
+        .collect()
+}
+
+/// A fork's base is the head's newest request as the plugin kept it, whether or not the
+/// module answered that request. A head that sent requests without asking the module, and
+/// is given a fork caller only afterwards, is forked at once, with no further request of
+/// its own; so is a head that named its caller from its first send, and such a head asks
+/// the module no more than any other. The base carries the head's finished answer as the
+/// head's own next request carries it: that request starts with the fork's base. A fork
+/// keeps its base when the head runs on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
-async fn real_opencode2_fork_requires_a_current_base_after_unasked_tool_steps() {
+async fn real_opencode2_fork_is_based_on_the_request_the_plugin_kept() {
     let recording = crate::opencode2::retry_observation::start().await;
     let mc = Arc::new(super::test_providers::Mc::default());
-    let rig = Rig::start_unasked("real-opencode2-fork-current-base", Some(mc)).await;
+    let rig = Rig::start_unasked("real-opencode2-fork-kept-base", Some(mc)).await;
     rig.provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
         json!({"content": [{"type": "text", "text": "FORK_TOOL_OUTPUT"}]}),
     );
     for from_start in [false, true] {
         let binding = rig.binding(if from_start {
-            "ses_fork_always_current"
+            "ses_fork_named_at_start"
         } else {
-            "ses_fork_initially_stale"
+            "ses_fork_named_later"
         });
         let mut head_plan = plan(&["aft", "prefrontal-core"]);
         head_plan["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
         if from_start {
             head_plan["fork_callers"] = json!(["prefrontal-core"]);
         }
-        // Let the first request establish the cached plan before testing requests
-        // sent without asking, as a head already in use would have done.
+        // The first request sets the session up; the requests after it can go out
+        // without asking, as those of a head in use do.
         let status = rig
             .turn(
                 &binding,
@@ -14255,7 +14270,6 @@ async fn real_opencode2_fork_requires_a_current_base_after_unasked_tool_steps() 
             reports().len() == 1
         })
         .await;
-        let calls_before = rig.provider.requests.lock().unwrap().len();
         let requests_before = raw_requests(&rig).len();
         let status = rig
             .turn(
@@ -14265,27 +14279,21 @@ async fn real_opencode2_fork_requires_a_current_base_after_unasked_tool_steps() 
             )
             .await;
         assert_eq!(status["state"], "completed", "{status}");
-        let calls = rig.provider.requests.lock().unwrap()[calls_before..]
-            .iter()
-            .filter(|(_, body)| body["name"] == "bash")
-            .count();
-        assert_eq!(calls, 2, "the head must actually run both tools");
         let requests = raw_requests(&rig).len() - requests_before;
         assert_eq!(requests, 2, "a tool-calling request and its final answer");
         wait_until("the head's renders were not all reported", || {
             reports().len() == requests + 1
         })
         .await;
-        let unasked: Vec<_> = reports()
-            .iter()
-            .skip(1)
-            .map(|asked| asked["unasked_at_ms"].is_u64())
-            .collect();
-        if from_start {
-            assert_eq!(unasked, [false, false], "{:?}", reports());
-        } else {
-            assert!(unasked.iter().any(|sent| *sent), "{:?}", reports());
-        }
+        // Naming a fork caller gives a head's requests nothing more to ask for.
+        assert!(
+            reports()
+                .iter()
+                .skip(1)
+                .any(|asked| asked["unasked_at_ms"].is_u64()),
+            "no request of the head went out without asking: {:?}",
+            reports()
+        );
         if !from_start {
             head_plan["fork_callers"] = json!(["prefrontal-core"]);
             let reply = rig
@@ -14296,56 +14304,181 @@ async fn real_opencode2_fork_requires_a_current_base_after_unasked_tool_steps() 
                 )
                 .await;
             assert_eq!(reply["accepted_generation"], 1, "{reply}");
-            // Refresh grants admission without running a turn: the unasked request
-            // must still prevent the caller from preparing a stale fork.
-            let body = json!({"method": "session.fork_prepare", "params": {}}).to_string();
-            let refused = rig.runner.dispatch(&binding, body.as_bytes()).await;
-            assert!(
-                refused.is_err(),
-                "fork_prepare accepted a stale base after an unasked request: {refused:?}"
-            );
-            assert_eq!(refused.unwrap_err().code, "fork_base_unavailable");
-            assert_eq!(raw_requests(&rig).len(), requests_before + requests);
-            let status = rig
-                .turn(
-                    &binding,
-                    json!({"prompt": "LATEST_HEAD_TURN after granting the fork caller.", "send_id": "latest"}),
-                )
-                .await;
-            assert_eq!(status["state"], "completed", "{status}");
-            wait_until("the latest head request was not reported", || {
-                reports().len() == requests + 2
-            })
-            .await;
-            assert!(!reports().last().unwrap()["unasked_at_ms"].is_u64());
         }
+        // The head is idle and sends nothing more before it is forked.
         let head = raw_requests(&rig).pop().unwrap().body;
-        if !from_start {
-            assert!(head.contains("LATEST_HEAD_TURN"), "{head}");
-        }
+        let head_len = request_messages(&head).len();
+        let sent_before_fork = raw_requests(&rig).len();
         let fork = rig.call(&binding, "session.fork_prepare", json!({})).await["fork_id"]
             .as_str()
             .unwrap()
             .to_owned();
-        let answer = fork_ask(&rig, &binding, &fork, "current", "FORK_FRESHNESS question")
+        let answer = fork_ask(&rig, &binding, &fork, "first", "FORK_KEPT_FIRST question")
             .await
-            .unwrap();
+            .unwrap_or_else(|refusal| panic!("the fork's first question was refused: {refusal:?}"));
         assert_eq!(answer["finish"], "end_turn", "{answer}");
-        assert_eq!(answer["answer"], "PROBE_DONE", "{answer}");
+        assert_eq!(
+            raw_requests(&rig).len(),
+            sent_before_fork + 1,
+            "only the fork's own request went out"
+        );
         let fork_request = raw_requests(&rig).pop().unwrap().body;
         let (appended, lost) = appended_to(&head, &fork_request).unwrap_or_else(|why| {
-            panic!("the fork did not carry the head's latest request: {why}")
+            panic!("the fork's request doesn't start with the head's newest: {why}")
         });
         assert_eq!(lost, None);
-        assert!(json!(appended)
-            .to_string()
-            .contains("FORK_FRESHNESS question"));
-        if !from_start {
-            assert!(fork_request.contains("LATEST_HEAD_TURN"), "{fork_request}");
+        // After the head's request: the head's finished answer to it, then the question.
+        assert_eq!(appended.len(), 2, "{appended:?}");
+        assert_eq!(appended[0]["role"], "assistant", "{appended:?}");
+        assert!(
+            appended[0].to_string().contains("PROBE_DONE"),
+            "{appended:?}"
+        );
+        assert!(
+            appended[1].to_string().contains("FORK_KEPT_FIRST question"),
+            "{appended:?}"
+        );
+        let base = request_messages(&fork_request)[..head_len + 1].to_vec();
+
+        // The head's own next request starts with the fork's base, so the provider cache
+        // the fork's request wrote is the one the head reads.
+        let status = rig
+            .turn(
+                &binding,
+                json!({"prompt": "NEXT_HEAD_TURN after the fork.", "send_id": "next"}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{status}");
+        let next = raw_requests(&rig).pop().unwrap().body;
+        assert!(next.contains("NEXT_HEAD_TURN"), "{next}");
+        assert_eq!(
+            request_messages(&next)[..head_len + 1],
+            base[..],
+            "the head's next request doesn't start with the fork's base"
+        );
+
+        // The head ran on; the fork's second question keeps the base it took.
+        let second = fork_ask(&rig, &binding, &fork, "second", "FORK_KEPT_SECOND question")
+            .await
+            .unwrap_or_else(|refusal| {
+                panic!("the fork's second question was refused: {refusal:?}")
+            });
+        assert_eq!(second["finish"], "end_turn", "{second}");
+        let second_request = raw_requests(&rig).pop().unwrap().body;
+        assert_eq!(request_messages(&second_request)[..head_len + 1], base[..]);
+        assert!(
+            !second_request.contains("NEXT_HEAD_TURN"),
+            "{second_request}"
+        );
+        for text in ["FORK_KEPT_FIRST question", "FORK_KEPT_SECOND question"] {
+            assert!(
+                second_request.contains(text),
+                "{text} missing from {second_request}"
+            );
         }
         rig.call(&binding, "session.fork_end", json!({"fork_id": fork}))
             .await;
     }
+    rig.running.shutdown().await;
+}
+
+/// A fork is based on the request that was the head's newest when it was prepared. A
+/// head that sends another request before the fork's first question has no such base any
+/// more: the question is refused `fork_base_unavailable` and reaches no model, never
+/// answered from the newer request or the older one. A fork prepared afterwards answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_head_that_ran_on_before_the_first_question_gives_no_base() {
+    let rig = Rig::start("real-opencode2-fork-ran-on").await;
+    let binding = rig.binding("ses_fork_ran_on");
+    let mut head_plan = plan(&["prefrontal-core"]);
+    head_plan["fork_callers"] = json!(["prefrontal-core"]);
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First head turn.", "send_id": "head-1", "model": model(), "plan": head_plan}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let fork = rig.call(&binding, "session.fork_prepare", json!({})).await["fork_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Second head turn, after the fork was prepared.", "send_id": "head-2"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let sent = raw_requests(&rig).len();
+    let refused = fork_ask(&rig, &binding, &fork, "late", "must not reach the model")
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "fork_base_unavailable", "{refused:?}");
+    assert_eq!(
+        raw_requests(&rig).len(),
+        sent,
+        "a refused base reached the model"
+    );
+    // The caller's remedy: a new fork, prepared on the head as it stands.
+    let again = rig.call(&binding, "session.fork_prepare", json!({})).await["fork_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let answer = fork_ask(&rig, &binding, &again, "now", "FORK_AGAIN question")
+        .await
+        .unwrap_or_else(|refusal| panic!("the new fork's question was refused: {refusal:?}"));
+    assert_eq!(answer["finish"], "end_turn", "{answer}");
+    let request = raw_requests(&rig).pop().unwrap().body;
+    assert!(request.contains("Second head turn"), "{request}");
+    rig.running.shutdown().await;
+}
+
+/// A fork's base lives in the plugin, inside the OpenCode 2 server, so a module restart
+/// that keeps the server keeps it: an idle head is forked by the new module instance
+/// without sending a request of its own first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_an_idle_head_is_forked_after_a_module_restart() {
+    let rig = Rig::start("real-opencode2-fork-after-restart").await;
+    let binding = rig.binding("ses_fork_after_restart");
+    let mut head_plan = plan(&["prefrontal-core"]);
+    head_plan["fork_callers"] = json!(["prefrontal-core"]);
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "HEAD_BEFORE_RESTART turn.", "send_id": "head-1", "model": model(), "plan": head_plan}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let head = raw_requests(&rig).pop().unwrap().body;
+    let (rig, reached) = rig.reopened(None).await;
+    reached.unwrap_or_else(|error| panic!("the held server wasn't adopted: {error}"));
+    let sent = raw_requests(&rig).len();
+    let fork = rig.call(&binding, "session.fork_prepare", json!({})).await["fork_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let answer = fork_ask(
+        &rig,
+        &binding,
+        &fork,
+        "first",
+        "FORK_AFTER_RESTART question",
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("the ask was refused after the restart: {refusal:?}"));
+    assert_eq!(answer["finish"], "end_turn", "{answer}");
+    assert_eq!(
+        raw_requests(&rig).len(),
+        sent + 1,
+        "the head sent a request of its own"
+    );
+    let request = raw_requests(&rig).pop().unwrap().body;
+    appended_to(&head, &request)
+        .unwrap_or_else(|why| panic!("the fork's request doesn't start with the head's: {why}"));
+    assert!(request.contains("FORK_AFTER_RESTART question"), "{request}");
     rig.running.shutdown().await;
 }
 
@@ -14521,9 +14654,8 @@ async fn real_opencode2_a_forks_question_in_flight_carries_on_across_a_restart()
 
 /// A fork of a head past a compaction marker. OpenCode builds the head's requests only
 /// from the marker on, and the plugin rebuilds the rows the view keeps below it in front
-/// of them; a fork rebuilds both from the head's stored rows. Its request is still the
-/// head's last request byte for byte with the question after it, which holds only if the
-/// rebuilt rows keep OpenCode's own key order.
+/// of them. A fork starts with the head's request as the plugin kept it, so its request
+/// is still the head's last request byte for byte, with the fork's messages after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_fork_extends_a_request_built_past_a_marker() {
@@ -15631,12 +15763,6 @@ async fn real_opencode2_a_routes_retry_after_a_stop_answers_the_same_and_commits
             .map(|(_, count)| count)
             .sum()
     };
-    let without_serve_id = |mut answer: Value| {
-        if let Some(fields) = answer.as_object_mut() {
-            fields.remove("serve_id");
-        }
-        answer
-    };
     let endpoint = Endpoint::new(rig.runner.clone(), rig.running.host().clone());
     let routes = [
         (
@@ -15659,11 +15785,7 @@ async fn real_opencode2_a_routes_retry_after_a_stop_answers_the_same_and_commits
         assert!(first.get("refused").is_none(), "{path}: {first}");
         let (asked, writes) = (passes(), writes_outside_answers());
         let (_, retried) = endpoint.exchange(endpoint.token(), path, body).await;
-        assert_eq!(
-            without_serve_id(retried),
-            without_serve_id(first),
-            "{path}: the retry answered differently"
-        );
+        assert_eq!(retried, first, "{path}: the retry answered differently");
         assert_eq!(passes(), asked, "{path}: the retry asked the server again");
         assert_eq!(
             writes_outside_answers(),

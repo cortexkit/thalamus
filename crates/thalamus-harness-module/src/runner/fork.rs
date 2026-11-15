@@ -1,17 +1,21 @@
 //! Fork answers (llm-runner `fork_answer`, contract §9.20) on OpenCode 2 heads.
 //!
-//! A fork answers side questions against a head's last served model request without
-//! touching the head. `session.fork_prepare` fixes the base: the head's newest served
-//! request, as the plugin reported it when it handed the request to OpenCode (its
-//! digest, the newest stored message it carried, the compaction marker it was built from
-//! and the module's answer to its step). `session.fork_ask` posts the question in the
-//! fork's own session on the shared server: an empty child session of the head, which
-//! OpenCode 2.2.3 gives the head's prompt-cache identity, so the fork's request reaches
-//! the head's cache. Nothing of the head is copied into it. When the plugin asks for the
-//! child's model request, the module answers with the base, and the plugin rebuilds the
-//! head's request from the head's stored rows, checks it against the recorded digest and
-//! appends the fork's earlier questions and answers and the new question
-//! (`renderFork` in opencode2-plugin/thalamus/index.ts). `session.fork_end` ends it.
+//! A fork answers side questions against a head's newest model request without touching
+//! the head. That request is not here: an OpenCode 2 head's plugin builds most requests
+//! itself and keeps the last one exactly as it went out, so the fork's base is that kept
+//! request, with the head's answer to it when the answer is finished and asks for no
+//! tool. `session.fork_prepare` names the base, as the newest message the head stores at
+//! that moment. `session.fork_ask` posts the question in the fork's own session on the
+//! shared server: an empty child session of the head, which OpenCode 2.2.3 gives the
+//! head's prompt-cache identity, so the fork's request reaches the head's cache. Nothing
+//! of the head is copied into it. When the plugin asks for the child's model request, the
+//! module answers with the name, and the plugin takes the base from what it kept, only
+//! when the head has sent no request since the fork was prepared, and puts the fork's
+//! earlier questions and answers and the new question after it (`forkBase` and
+//! `renderFork` in opencode2-plugin/thalamus/index.ts). A head that ran on, or whose
+//! kept request is gone (a replaced server), has no base: the question is refused
+//! `fork_base_unavailable`, never answered from another request, and the caller prepares
+//! a new fork. `session.fork_end` ends it.
 //!
 //! The head is never touched: its transcript, events, compaction provider, conditions and
 //! usage never see a fork, and a fork takes no head lock. A fork's spend is kept on its
@@ -28,7 +32,7 @@ use cortexkit_role_llm_runner::usage::RunUsage;
 pub(crate) mod keys;
 pub(crate) mod state;
 
-pub(crate) use state::{Flight, Forks, Served};
+pub(crate) use state::{Flight, Forks, FormerBase};
 
 /// The three operations the `fork_answer` group serves.
 pub(crate) const OPS: &[&str] = &[
@@ -107,7 +111,17 @@ pub(crate) struct ForkRecord {
     pub head: String,
     /// The fork's child session on the OpenCode 2 server.
     pub child: String,
-    pub base: Served,
+    /// The newest message the head stored when the fork was prepared, which names the
+    /// fork's base: the head's newest model request at that moment. Empty in a record an
+    /// earlier build wrote; such a fork has no base any more.
+    #[serde(default)]
+    pub at: String,
+    /// The model the head was on when the fork was prepared, as OpenCode names it
+    /// (`{providerID, id, variant?}`): the child session is created on it.
+    #[serde(default)]
+    pub model: Value,
+    #[serde(default)]
+    pub base: FormerBase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<FrozenAccount>,
     pub prepared_at_ms: u64,

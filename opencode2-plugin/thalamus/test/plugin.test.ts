@@ -633,7 +633,7 @@ test("each rendered request reports its timing once, after the hook returns and 
   // the order it did them. A request without a compaction view reads no rows and
   // renders from no plan, so it reports only the parts every request has.
   const parts = parts_us as Record<string, number>;
-  const every = ["head", "rides", "notes", "tools", "digest", "joined"];
+  const every = ["head", "rides", "notes", "tools", "joined"];
   const viewed = ["media", "rows", "numbers", "below", "plan"];
   assert.deepEqual(Object.keys(parts).filter((name) => !viewed.includes(name)), every);
   for (const [name, micros] of Object.entries(parts)) assert.ok(Number.isSafeInteger(micros) && micros >= 0, name);

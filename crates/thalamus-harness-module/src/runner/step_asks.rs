@@ -14,10 +14,10 @@
 //!   session's run was under way, or the provider refused the last one): the next step
 //!   sends Setup;
 //! - this module instance has answered no request of the session yet (the host's
-//!   endpoint knows this, and says `fresh`);
-//! - the session's plan names callers that may fork it. A fork answers from the head's
-//!   last request as the module answered it ([`fork::state::Served`]), so every request
-//!   of such a session is answered by the module.
+//!   endpoint knows this, and says `fresh`).
+//!
+//! A session that may be forked asks no more than any other: a fork's base is the request
+//! the plugin kept, not one the module answered (`runner::fork`).
 //!
 //! So each settled tool call's answer says whether one of them holds
 //! ([`Runner::step_asks`]), and each answered step says what the plugin can check alone
@@ -140,13 +140,6 @@ impl Runner {
     /// What makes the session's next request ask whether or not it carries a tool
     /// result.
     fn session_asks(&self, session_ref: &str) -> Option<&'static str> {
-        // Read from the newest accepted plan, as fork admission reads it, so a plan
-        // change that adds a fork caller during a run counts from the next tool call.
-        match self.store.read(session_ref, |tx| tx.fork_callers()) {
-            Ok(Some(callers)) if !callers.is_empty() => return Some("forks"),
-            Ok(_) => {}
-            Err(_) => return Some("unknown"),
-        }
         if let Some(compaction) = self.compaction() {
             // A session whose plan names a compaction provider is set up again by each
             // module instance, at the first step that instance answers.
@@ -236,10 +229,9 @@ mod tests {
         );
     }
 
-    /// A session whose plan names a fork caller asks at every request, from the moment
-    /// the plan is accepted, and stops when the plan names none.
+    /// Naming a fork caller gives a session's requests nothing more to ask for.
     #[tokio::test]
-    async fn a_session_that_can_be_forked_asks_at_every_request() {
+    async fn a_session_that_can_be_forked_has_no_more_to_ask() {
         let shape = Shape::Opencode2;
         let (system, tools) = surface();
         let mut rig = Rig::new(shape, shape.turns(0, 6, 3, 1_000)).await;
@@ -247,18 +239,15 @@ mod tests {
         rig.step(&system, &tools).await;
         assert_eq!(rig.runner.step_asks(&rig.key), None);
 
-        let callers = |callers: &[String]| {
-            rig.runner
-                .store
-                .write(&rig.key, |tx| {
-                    tx.put_fork_callers(callers)?;
-                    Ok(())
-                })
-                .unwrap();
-        };
-        callers(&["callosum".to_owned()]);
-        assert_eq!(rig.runner.step_asks(&rig.key), Some("forks"));
-        callers(&[]);
+        // A session that may be forked asks no more than any other: a fork's base is the
+        // request the plugin kept.
+        rig.runner
+            .store
+            .write(&rig.key, |tx| {
+                tx.put_fork_callers(&["callosum".to_owned()])?;
+                Ok(())
+            })
+            .unwrap();
         assert_eq!(rig.runner.step_asks(&rig.key), None);
     }
 

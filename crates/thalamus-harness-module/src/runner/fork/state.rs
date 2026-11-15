@@ -1,36 +1,23 @@
-//! What the module keeps in memory for fork answers: each head's newest served request,
-//! and each question a fork is asking now.
-//!
-//! A head's served request is kept in memory only, newest per session, since writing it
-//! to the store would cost a write on every head step. A fork copies it into its own
-//! stored record when it is prepared, so a prepared fork survives a restart; a head with
-//! no step since the module started has no served request, and prepare refuses it
-//! `fork_base_unavailable` until its next step. So does a head whose newest request went
-//! out without asking the module ([`Forks::sent_unanswered`]): the module holds only
-//! requests it answered, and an older one is never a fork's base.
+//! What the module keeps in memory for fork answers: each question a fork is asking now,
+//! and the retries of child sessions the server didn't delete. A fork's base is not here:
+//! it is the head's request as the plugin kept it (`runner::fork`).
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// A head's served model request, as the plugin reported it: what a fork rebuilds it from
-/// and checks it against.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Served {
-    /// The module's answer to the request's step (`/oc2/surface` with `step: true`).
-    pub surface: Value,
-    /// The plugin's SHA-256 over the request it handed OpenCode
-    /// (`servedDigest` in opencode2-plugin/thalamus/fork.ts).
-    pub digest: String,
-    /// Each part's own SHA-256 (`servedParts`), so a rebuild that doesn't match can say
-    /// which part differs.
+/// The `base` member of a stored fork record, which builds before the base moved into
+/// the plugin read the head's request from (its digest, the module's answer to it, its
+/// model). Nothing reads it now. It is still written, empty, so that a build rolled back
+/// to can read a record this one wrote: it then finds no base that matches, and refuses
+/// the fork's questions `fork_base_unavailable`.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FormerBase {
     #[serde(default)]
-    pub parts: Value,
-    /// The newest stored message the request carried.
-    pub newest: Option<String>,
-    /// The compaction marker the request was built from.
-    pub marker: Option<String>,
-    /// The model the request went to, as OpenCode names it: `{providerID, id, variant?}`.
+    pub surface: Value,
+    #[serde(default)]
+    pub digest: String,
+    #[serde(default)]
     pub model: Value,
 }
 
@@ -147,13 +134,6 @@ impl Flight {
 /// The module's fork state for one OpenCode 2 server.
 #[derive(Default)]
 pub(crate) struct Forks {
-    /// The number the next head step answer is given (`serve_id`).
-    next_serve: AtomicU64,
-    /// Per head OpenCode session: its newest step answer and its number, until the
-    /// plugin reports the request it served from it.
-    answered: Mutex<HashMap<String, (u64, Arc<Value>)>>,
-    /// Per head OpenCode session: its newest served request.
-    served: Mutex<HashMap<String, Arc<Served>>>,
     /// Per fork: the question it is asking now. A fork asks one at a time.
     busy: Mutex<HashMap<String, Option<Arc<Flight>>>>,
     /// Per child OpenCode session: the question its fork is asking now.
@@ -186,83 +166,6 @@ const DELETE_RETRY_FIRST_MS: u64 = 2_000;
 const DELETE_RETRY_MAX_MS: u64 = 300_000;
 
 impl Forks {
-    /// Number the step answer `surface` for head session `native` and keep it, until the
-    /// plugin reports what it served from it.
-    pub(crate) fn answered(&self, native: &str, surface: &mut Value) {
-        let serve = self.next_serve.fetch_add(1, Ordering::SeqCst) + 1;
-        surface["serve_id"] = json!(serve);
-        let mut kept = surface.clone();
-        if let Some(object) = kept.as_object_mut() {
-            // Neither is part of what the request rendered from: `install` is answered by
-            // the head's own confirmation, and the number only pairs the report.
-            object.remove("serve_id");
-            object.remove("install");
-        }
-        self.answered
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(native.to_owned(), (serve, Arc::new(kept)));
-    }
-
-    /// The plugin reported `served` for head session `native`: it becomes the session's
-    /// served request when it names the session's newest step answer. A report for an
-    /// older answer, or one that doesn't parse, changes nothing.
-    pub(crate) fn served(&self, native: &str, served: &Value) {
-        let (Some(serve), Some(digest)) = (served["serve_id"].as_u64(), served["digest"].as_str())
-        else {
-            return;
-        };
-        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return;
-        }
-        let surface = {
-            let answered = self.answered.lock().unwrap_or_else(|p| p.into_inner());
-            match answered.get(native) {
-                Some((number, surface)) if *number == serve => surface.clone(),
-                _ => return,
-            }
-        };
-        let text = |value: &Value| value.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-        let served = Served {
-            surface: (*surface).clone(),
-            digest: digest.to_owned(),
-            parts: served["parts"].clone(),
-            newest: text(&served["newest"]),
-            marker: text(&served["marker"]),
-            model: served["model"].clone(),
-        };
-        self.served
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(native.to_owned(), Arc::new(served));
-    }
-
-    /// Head session `native`'s newest served request.
-    pub(crate) fn served_request(&self, native: &str) -> Option<Arc<Served>> {
-        self.served
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(native)
-            .cloned()
-    }
-
-    /// Head session `native` sent a model request the module didn't answer: the plugin
-    /// built it from the request it kept. The request the module last answered is then
-    /// no longer the head's newest, and a fork must never be based on an older request
-    /// than the head's newest, so the head has no served request until the module
-    /// answers one again. The kept step answer goes too: a report for it that arrives
-    /// late, after this one, must not bring the older request back.
-    pub(crate) fn sent_unanswered(&self, native: &str) {
-        self.served
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(native);
-        self.answered
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(native);
-    }
-
     /// Mark fork `fork_id` busy, unless it already is. The returned claim keeps it busy
     /// until it is dropped.
     pub(crate) fn claim(self: &Arc<Self>, fork_id: &str) -> Option<Claim> {

@@ -80,6 +80,12 @@ export function rememberTurnNotes(sessionId: string, notes: unknown) {
   else sessions.delete(sessionId);
 }
 
+// The turn notes kept for `sessionId`, as its last answered request listed them. A fork
+// carries its head's (index.ts `forkBase`).
+export function keptTurnNotes(sessionId: string): readonly TurnNote[] | undefined {
+  return notesBySession().get(sessionId);
+}
+
 // A copy of `policy` with only the members it has. A member is never present with an
 // `undefined` value: common-auth's `sessionCachePolicy` checks members by key, and refuses
 // the whole policy for an `hours` key beside any mode but `hours`.

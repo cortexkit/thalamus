@@ -205,6 +205,21 @@ export function createStitcher(sessionsKept: number = SESSIONS_KEPT) {
     },
     // The messages kept as handed over for `session`'s last request.
     handed: (session: string) => kept.get(session)?.handed,
+    // The newest stored message `session`'s last request carried (a compaction marker
+    // isn't one), or undefined when nothing is kept or it carried none.
+    through(session: string): string | undefined {
+      const last = kept.get(session);
+      return last?.handed.findLast((message) => typeof message.id === "string" && message.id !== last.under.marker)?.id;
+    },
+    // The request `session` would send next if OpenCode handed it `extra` after the
+    // messages of its last request, prepared as that request would be. Nothing kept is
+    // changed, and nothing is kept for it: a fork is built from this (index.ts
+    // `forkBase`), and the session's own next request must still find what it left.
+    ahead(session: string, extra: readonly Message[]): Prepared | { not: NotJoined } {
+      const last = kept.get(session);
+      if (!last) return { not: "nothing_kept" };
+      return this.prepare(session, undefined, [...last.handed, ...extra]);
+    },
     forget(session: string) {
       kept.delete(session);
     },

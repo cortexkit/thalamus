@@ -100,8 +100,9 @@ function attachmentParts(files: readonly FileAttachment[], media: Media): Part[]
  * of its base are taken from that text, so the order is part of the bytes.
  *
  * - `"handed"` is OpenCode's own order for a tool result it hands the hook: `result`
- *   before `providerExecuted`. A fork rebuilds from stored rows the messages OpenCode
- *   handed the head, so it needs this one.
+ *   before `providerExecuted`. A stored row that stands in for a message OpenCode would
+ *   hand the hook next needs this one: a fork adds the head's answer that way, as the
+ *   head's own next request will carry it (index.ts `forkBase`).
  * - `"restored"` is the order this function has always written (`providerExecuted`
  *   before `result`). Rows kept below a compaction marker were sent in that order, and
  *   stay in it: changing their order would change bytes heads have already sent and

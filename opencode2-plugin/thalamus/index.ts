@@ -25,19 +25,19 @@ import type {
   ToolContext,
   ToolEditor,
 } from "./host.ts";
-import { branchMessages, differingParts, FORK_BASE_UNAVAILABLE, rebuildFromMarker, servedDigest, servedParts, servedRows } from "./fork.ts";
+import { branchMessages, FORK_BASE_UNAVAILABLE } from "./fork.ts";
 import { rememberHostMedia } from "./host-media.ts";
 import { createRecorder, requestText } from "./record.ts";
 import { createAsks, factsOf, followsToolResult } from "./asks.ts";
 import { createStitcher } from "./stitch.ts";
-import type { Appended, Held, Prepared, RenderedUnder } from "./stitch.ts";
+import type { Appended, Head, Held, Prepared, RenderedUnder } from "./stitch.ts";
 import type { Gathered, Recorder } from "./record.ts";
 import { compareWithPlan } from "./number.ts";
 import type { NumbersCompared } from "./number.ts";
 import { carriesRides, placePlanNotes, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutParts, withRides, withRidesByCall } from "./render.ts";
 import type { Message } from "./render.ts";
 import { restoreRow } from "./restore.ts";
-import { installRouting, rememberCache, rememberTurnNotes, toolCallStarted } from "./routing.ts";
+import { installRouting, keptTurnNotes, rememberCache, rememberTurnNotes, toolCallStarted } from "./routing.ts";
 import { installVaultOnce } from "./vault-accessor/index.ts";
 import { load } from "./vendor/compaction-view/index.mjs";
 import type {
@@ -141,14 +141,11 @@ function moduleFailure(answer: unknown): string | null {
 // wait on the module's answer and the view the request rendered from. `missing` names the
 // plan notes whose anchor message the request didn't carry, and `cached` whether the
 // rows kept below the session's compaction marker came from the plugin's cache.
-// `served` is what a head's request handed OpenCode, which the module keeps so a fork can
-// rebuild it (`StepRenderedBody.served`).
 type Timing = {
   wait_ms: number;
   view_version: number | null;
   missing: string[];
   cached: boolean;
-  served?: NonNullable<StepRenderedBody["served"]>;
   // Where the render's time went, in microseconds by part (`StepRenderedBody.parts_us`).
   parts_us?: Record<string, number>;
   // Set for a render that is being recorded (record.ts): what it gathers for its record.
@@ -161,9 +158,6 @@ type Timing = {
   // Whether the request had anything to ask the module for, and what the answer held
   // that a request with nothing to ask would have missed.
   asked?: StepRenderedBody["asked"];
-  // Set by a request that went out joined (`renderShort`): what it reports as served,
-  // worked out after the hook has returned.
-  serve?: () => StepRenderedBody["served"];
   joined?: StepRenderedBody["joined"];
 };
 
@@ -856,7 +850,6 @@ export function createThalamus({
       recorder!.write(recordDir, { session: event.sessionID, at_ms: Date.now(), input: input!, output: requestText(event), surface, rows, below });
     }
     if (timing.missing.length) report.plan_notes_missing = timing.missing;
-    if (timing.served) report.served = timing.served;
     setTimeout(() => {
       Promise.resolve().then(async () => {
         // The comparison with a joined request is made here, once the request is on its
@@ -867,14 +860,6 @@ export function createThalamus({
           (report.parts_us ??= {}).joined = Math.round((performance.now() - began) * 1000);
         }
         if (timing.joined) report.joined = timing.joined;
-        if (timing.serve) {
-          try {
-            const served = timing.serve();
-            if (served) report.served = served;
-          } catch (error) {
-            onError(error);
-          }
-        }
         return call("/oc2/step/rendered", report, ROUTE_MS);
       }).catch(() => {});
     }, 0);
@@ -1047,20 +1032,6 @@ export function createThalamus({
     }]));
     lap("tools");
     if (surface.install === true) await confirm(event.sessionID, surface.generation, true);
-    // The request as handed to OpenCode, for a fork to rebuild and check. A digest that
-    // can't be computed leaves the request unrecorded, so no fork is based on it; the
-    // request itself goes out unchanged.
-    if (Number.isSafeInteger(surface.serve_id)) {
-      try {
-        timing.served = {
-          serve_id: surface.serve_id!, digest: servedDigest(event), parts: servedParts(event),
-          newest: newest ?? null, marker, model: event.model,
-        };
-      } catch (error) {
-        onError(error);
-      }
-    }
-    lap("digest");
     const sent: readonly Message[] = event.messages;
     const head = { system: event.system, tools: event.tools };
     timing.join = () => joinedFromLast(event.sessionID, handed, sent, head, prepared, surface, rows, marker, epoch);
@@ -1088,7 +1059,7 @@ export function createThalamus({
   // `answered` is, for a request that goes out without asking, the sends the module
   // delivered with the tool calls answered since the last request (`answeredRides`).
   async function renderShort(ctx: HostContext, event: SessionContext, handed: readonly Message[],
-    surface: Pick<Surface, "turn_notes" | "plan_notes" | "cache" | "limits" | "serve_id">,
+    surface: Pick<Surface, "turn_notes" | "plan_notes" | "cache" | "limits">,
     answer: { tail: PlanItem[] }, prepared: Prepared, newest: string | undefined, timing: Timing,
     answered?: ReadonlyMap<string, readonly Ride[]>) {
     const began = performance.now();
@@ -1121,13 +1092,6 @@ export function createThalamus({
     stitcher.keep(event.sessionID, under, handed, event.messages, prepared.next, head);
     timing.joined = { tail: prepared.tail, short: true };
     (timing.parts_us ??= {}).short = Math.round((performance.now() - began) * 1000);
-    if (Number.isSafeInteger(surface.serve_id)) {
-      const request = { system: event.system, messages: event.messages, tools: event.tools, model: event.model, options: event.options };
-      timing.serve = () => ({
-        serve_id: surface.serve_id!, digest: servedDigest(request), parts: servedParts(request),
-        newest: newest ?? null, marker: under.marker, model: event.model,
-      });
-    }
   }
 
   // What the appended messages need beyond their numbers, taken from the module's plan
@@ -1238,61 +1202,96 @@ export function createThalamus({
     }
   }
 
-  // A fork's model request (llm-runner `fork_answer`), in the head's empty child session.
-  // The head's last served request is rebuilt from the head's stored rows and the module's
-  // answer to that request's step, exactly as `render` built it then, and checked against
-  // the digest recorded when it was served. Only an exact rebuild goes out, with the
-  // fork's earlier questions and answers and its new question after it; anything else is
-  // refused `fork_base_unavailable`, so a fork never sends near-identical bytes.
+  // A fork's base, taken once: the system text, tools and messages its every request
+  // starts with. They are the head's own objects (stitch.ts keeps them and never changes
+  // one), so a fork's request starts with the bytes the head sent.
+  // `notes` are the head's turn notes when the base was taken, which the auth plugin
+  // writes into the request beside the messages.
+  type ForkBase = { head: Head; messages: readonly Message[]; notes: readonly unknown[] | undefined };
+  // Each fork's base, by fork id. The module doesn't say when a fork ends, so the forks
+  // used longest ago are let go; a fork asked again without its base is refused
+  // `fork_base_unavailable`, and its caller prepares a new one.
+  const forkBases = new Map<string, ForkBase>();
+  const FORK_BASES_KEPT = 64;
+
+  // Take `fork`'s base: the head's newest model request as it went out, which is what
+  // the plugin kept for the head, with the head's answer to it when that answer is
+  // finished and asks for no tool. The answer is rendered as the head's own next request
+  // would carry it (`stitcher.ahead`), so the fork's request is a prefix of that request
+  // and the provider cache it writes is the one the head reads next.
+  //
+  // The module named the base when the fork was prepared: `fork.at`, the head's newest
+  // stored message then. The kept request must be the one that was the head's newest at
+  // that moment: a head that sent another request since keeps that one, whose newest
+  // message comes after `fork.at`. Such a head, one whose kept request is gone (a
+  // replaced server, too many sessions), or an answer OpenCode continued by itself, is
+  // no base: refused, never answered from another request than the one named.
+  //
+  // One request can't be told from the next this way: a reply and the results of its
+  // tool calls are one stored row, so a fork prepared while a tool ran, and asked after
+  // the request that carried the tool's result went out, takes that later request. It is
+  // the newer of the two, in the same turn.
+  async function forkBase(ctx: HostContext, event: SessionContext, fork: ForkStep, record?: Gathered): Promise<ForkBase> {
+    const gone = (why: string) => Object.assign(new Error(`${FORK_BASE_UNAVAILABLE}: ${why}`), { code: FORK_BASE_UNAVAILABLE });
+    const through = stitcher.through(fork.head);
+    if (through === undefined) throw gone("the head's last request isn't kept");
+    const headRows = await ctx.session.context({ sessionID: fork.head });
+    if (record) record.rows = headRows;
+    const at = headRows.findIndex((row) => row.id === through);
+    if (at < 0) throw gone("the head no longer stores its last request's newest message");
+    // What the head stored after its last request: nothing, or its answer to it. Rows
+    // that are no message (the `idle` row that ends a turn, say) say nothing here.
+    const after = headRows.slice(at + 1).filter((row) => row.type === "compaction" || restoreRow(row, event.model, undefined, "handed").length > 0);
+    if (after.length > 1 || (after.length === 1 && after[0]!.type !== "assistant")) throw gone("the head ran on after its last request");
+    const answer = after[0];
+    const named = headRows.findIndex((row) => row.id === fork.at);
+    if (named < at) throw gone("the head's last request isn't the one the fork was prepared on");
+    const reply = answer as { error?: unknown; time?: { completed?: number }; content?: readonly { type: string }[] } | undefined;
+    const finished = reply !== undefined && reply.error === undefined && reply.time?.completed !== undefined
+      && !(reply.content ?? []).some((part) => part.type === "tool");
+    const prepared = stitcher.ahead(fork.head, finished ? restoreRow(answer!, event.model, undefined, "handed") : []);
+    if ("not" in prepared) throw gone(`the head's answer can't be joined to its last request (${prepared.not})`);
+    if (!prepared.head) throw gone("the head's last request went out without a kept system text and tools");
+    const messages = prepared.render(await clean(), appendedFrom([], undefined, prepared.under.epoch));
+    return { head: prepared.head, messages, notes: keptTurnNotes(fork.head) };
+  }
+
+  // A fork's model request (llm-runner `fork_answer`), in the head's empty child session:
+  // the fork's base (`forkBase`), then the fork's earlier questions and answers and its
+  // new question. The base is taken at the fork's first request and kept, so the fork
+  // answers from the same request whatever the head does afterwards.
   async function renderFork(ctx: HostContext, event: SessionContext, fork: ForkStep, record?: Gathered) {
-    const base = fork.surface;
-    const epoch = Number.isSafeInteger(base.render_epoch) ? base.render_epoch! : UNRECORDED_RENDER_EPOCH;
-    // The auth plugin writes the head's turn notes into the fork's request too, as it did
-    // into the head's.
-    rememberTurnNotes(event.sessionID, base.turn_notes);
+    let base = forkBases.get(fork.id);
+    if (!base) {
+      // A fork that has asked before and lost its base must not be given another one:
+      // its earlier questions were answered from the first.
+      if (fork.branch.length > 0) {
+        throw Object.assign(new Error(`${FORK_BASE_UNAVAILABLE}: the fork's base is no longer kept`), { code: FORK_BASE_UNAVAILABLE });
+      }
+      base = await forkBase(ctx, event, fork, record);
+    }
+    // Set last, so the map's order is the order of use.
+    forkBases.delete(fork.id);
+    forkBases.set(fork.id, base);
+    while (forkBases.size > FORK_BASES_KEPT) forkBases.delete(forkBases.keys().next().value!);
+    // The auth plugin writes the head's turn notes into the fork's request too, as it
+    // did into the head's.
+    rememberTurnNotes(event.sessionID, base.notes);
     // The head's tools are offered byte for byte, but the gate refuses every call a
     // fork's model makes: a fork only answers.
     allowed.set(event.sessionID, new Map());
-    const tools = Array.isArray(base.tools) ? base.tools.filter((tool) => typeof tool?.name === "string") : [];
+    const tools = base.head.tools as SessionContext["tools"];
     const offered: SessionContext["tools"] = event.tools ?? {};
-    if (tools.some((tool) => !offered[tool.name])) throw failure(FORK_BASE_UNAVAILABLE);
-    const headRows = await ctx.session.context({ sessionID: fork.head });
-    if (record) record.rows = headRows;
-    const cut = servedRows(headRows, { newest: fork.newest, marker: fork.marker });
-    if (!cut) throw failure(FORK_BASE_UNAVAILABLE);
-    let rows: StoredRow[] = cut;
-    let messages: readonly Message[] = rebuildFromMarker(cut, event.model);
-    if (fork.marker !== null) {
-      const below = await keptBelow(fork.head, fork.marker);
-      if (record) record.below = below.texts;
-      messages = [...below.rows.flatMap((row) => restoreRow(row, event.model)), ...messages];
-      rows = [...below.rows, ...rows];
-    }
-    const system: SessionContext["system"] = typeof base.system_text === "string" ? [{ type: "text", text: base.system_text }] : [];
-    if (base.plan) messages = renderWithPlan(messages, rows, base.plan, await clean(), epoch);
-    const items = base.plan?.items ?? base.ride_plan?.items;
-    if (carriesRides(items)) messages = withRides(messages, rows, items, epoch);
-    messages = placePlanNotes(messages, base.plan_notes).messages;
+    if (Object.keys(tools).some((name) => !offered[name])) throw failure(FORK_BASE_UNAVAILABLE);
     let options = event.options;
-    const cap = base.limits?.max_output_tokens;
+    const cap = fork.limits?.max_output_tokens;
     if (Number.isSafeInteger(cap) && cap! > 0) {
       const own = options?.maxTokens;
       options = { ...options, maxTokens: Number.isSafeInteger(own) && own! > 0 ? Math.min(own!, cap!) : cap! };
     }
-    const offeredTools: SessionContext["tools"] = Object.fromEntries(tools.map((tool) => [tool.name, {
-      description: typeof tool.description === "string" ? tool.description : "",
-      input: structuredClone(inputSchema(tool)) as SessionContext["tools"][string]["input"],
-    }]));
-    const rebuilt = { system, messages: asRequestMessages(messages), tools: offeredTools, model: event.model, options };
-    if (servedDigest(rebuilt) !== fork.digest) {
-      // The message names which parts differ, for the module's log; never their content.
-      const parts = differingParts(rebuilt, fork.parts).join(",") || "order";
-      throw Object.assign(new Error(`${FORK_BASE_UNAVAILABLE}: the rebuilt request differs from the head's in ${parts}`),
-        { code: FORK_BASE_UNAVAILABLE });
-    }
-    event.system = system;
-    event.messages = asRequestMessages([...messages, ...branchMessages(event.messages, new Set([...fork.branch, fork.question]))]);
-    event.tools = offeredTools;
+    event.system = base.head.system as SessionContext["system"];
+    event.messages = asRequestMessages([...base.messages, ...branchMessages(event.messages, new Set([...fork.branch, fork.question]))]);
+    event.tools = tools;
     event.options = options;
   }
 

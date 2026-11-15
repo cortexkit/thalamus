@@ -131,14 +131,9 @@ fn a_fork_expires_after_its_idle_lifetime() {
         principal: "caller".into(),
         head: "ses_head".into(),
         child: "ses_forkx".into(),
-        base: Served {
-            surface: json!({}),
-            digest: "0".repeat(64),
-            parts: json!({}),
-            newest: None,
-            marker: None,
-            model: json!({}),
-        },
+        at: "msg_1".into(),
+        model: json!({}),
+        base: FormerBase::default(),
         account: None,
         prepared_at_ms: 1_000,
         active_at_ms: 1_000,
@@ -157,73 +152,30 @@ fn a_fork_expires_after_its_idle_lifetime() {
     assert_eq!(fork.finished_at(5_000), Some(5_000));
 }
 
-/// A served report becomes the head's served request only for the newest step answer it
-/// names; a report for an older answer, or one whose digest isn't a SHA-256, is dropped.
-/// What a fork rebuilds from leaves out the answer's number and its install offer.
+/// A record a build before the plugin-kept base wrote has a full `base` and names no
+/// message; one this build writes is read by such a build as a base nothing matches.
 #[test]
-fn a_served_report_pairs_only_with_the_newest_step_answer() {
-    let forks = Forks::default();
-    let mut first = json!({"managed": true, "system_text": "s", "tools": [], "install": true});
-    forks.answered("ses_h", &mut first);
-    let mut second = json!({"managed": true, "system_text": "s2", "tools": []});
-    forks.answered("ses_h", &mut second);
-    let digest = "a".repeat(64);
-    let report = |serve: &Value| {
-        json!({"serve_id": serve, "digest": digest, "newest": "msg_1", "marker": null,
-            "model": {"providerID": "probe", "id": "probe"}})
-    };
-    forks.served("ses_h", &report(&first["serve_id"]));
-    assert!(forks.served_request("ses_h").is_none(), "an older answer");
-    forks.served(
-        "ses_h",
-        &json!({"serve_id": second["serve_id"], "digest": "short"}),
-    );
-    assert!(forks.served_request("ses_h").is_none(), "not a digest");
-    forks.served("ses_h", &report(&second["serve_id"]));
-    let served = forks.served_request("ses_h").unwrap();
-    assert_eq!(served.digest, digest);
-    assert_eq!(served.newest.as_deref(), Some("msg_1"));
-    assert_eq!(served.marker, None);
-    assert_eq!(
-        served.surface,
-        json!({"managed": true, "system_text": "s2", "tools": []})
-    );
-}
-
-/// A head that sends a request the module didn't answer has no served request any more:
-/// the one the module last answered is older than the head's newest. A report for that
-/// older answer arriving afterwards doesn't bring it back, and the next answered request
-/// is the served one again.
-#[test]
-fn a_request_sent_without_asking_drops_the_served_request() {
-    let forks = Forks::default();
-    let digest = "b".repeat(64);
-    let report = |serve: &Value| {
-        json!({"serve_id": serve, "digest": digest, "newest": "msg_1", "marker": null,
-            "model": {"providerID": "probe", "id": "probe"}})
-    };
-    let mut first = json!({"managed": true, "system_text": "s", "tools": []});
-    forks.answered("ses_h", &mut first);
-    forks.served("ses_h", &report(&first["serve_id"]));
-    assert!(forks.served_request("ses_h").is_some());
-    // Another head is untouched by this one's request.
-    let mut other = json!({"managed": true, "system_text": "o", "tools": []});
-    forks.answered("ses_other", &mut other);
-    forks.served("ses_other", &report(&other["serve_id"]));
-
-    forks.sent_unanswered("ses_h");
-    assert!(forks.served_request("ses_h").is_none());
-    assert!(forks.served_request("ses_other").is_some());
-    forks.served("ses_h", &report(&first["serve_id"]));
-    assert!(
-        forks.served_request("ses_h").is_none(),
-        "a late report for the older answer"
-    );
-
-    let mut next = json!({"managed": true, "system_text": "s", "tools": []});
-    forks.answered("ses_h", &mut next);
-    forks.served("ses_h", &report(&next["serve_id"]));
-    assert!(forks.served_request("ses_h").is_some());
+fn a_fork_record_reads_across_the_change_of_its_base() {
+    let earlier = json!({
+        "fork_id": "fork_1", "session_ref": "s", "principal": "caller", "head": "ses_head",
+        "child": "ses_forkx",
+        "base": {"surface": {"managed": true}, "digest": "a".repeat(64), "parts": {},
+            "newest": "msg_1", "marker": null, "model": {"providerID": "probe", "id": "probe"}},
+        "prepared_at_ms": 1, "active_at_ms": 1,
+    });
+    let read: ForkRecord = serde_json::from_value(earlier).unwrap();
+    assert_eq!(read.at, "", "an earlier build's fork names no base");
+    let written = serde_json::to_value(ForkRecord {
+        at: "msg_9".into(),
+        model: json!({"providerID": "probe", "id": "probe"}),
+        ..read
+    })
+    .unwrap();
+    assert_eq!(written["at"], "msg_9");
+    // What the earlier build requires of `base`: a surface, a digest and a model.
+    for member in ["surface", "digest", "model"] {
+        assert!(written["base"].get(member).is_some(), "{member}");
+    }
 }
 
 /// A fork asks one question at a time: a second claim fails until the first is dropped,
@@ -392,169 +344,6 @@ async fn fork_prepare_admits_only_listed_callers() {
     assert_eq!(refused.code, errors::FORK_UNSUPPORTED);
 }
 
-fn indexed_fork_base(
-    newest: Option<&str>,
-    rows: &[(&str, &str, &str)],
-) -> (crate::runner::stand_in::Fixture, Served) {
-    use crate::runner::store::entries::{EntryInput, SourceCheckpoint};
-    let f = crate::runner::stand_in::fixture();
-    let reference = crate::runner::stand_in::owner().session_ref().unwrap();
-    f.runner
-        .store
-        .write(&reference, |tx| {
-            tx.create_lineage("fork-base")?;
-            for &(mid, role, origin) in rows {
-                let raw = json!({"id":mid, "type":role, "content":[{"type":"text", "text":mid}]})
-                    .to_string();
-                tx.append_entries(
-                    "fork-base",
-                    &[EntryInput {
-                        mid,
-                        raw: &raw,
-                        written_at: 1,
-                        role,
-                        parent_mid: None,
-                        origin,
-                        host_semantic_digest: "semantic",
-                        entry_digest: "content",
-                        run_id: None,
-                        delivered_as: None,
-                        anchor_mid: None,
-                        tag_rendered: false,
-                    }],
-                    SourceCheckpoint::default(),
-                )?;
-            }
-            Ok(())
-        })
-        .unwrap();
-    let base = Served {
-        surface: json!({}),
-        digest: "a".repeat(64),
-        parts: json!({}),
-        newest: newest.map(str::to_owned),
-        marker: None,
-        model: json!({}),
-    };
-    (f, base)
-}
-
-#[test]
-fn fork_base_is_current_with_no_reply_or_its_own_reply() {
-    for replies in 0..=1 {
-        let mut rows = vec![
-            ("older-reply", "assistant", "host"),
-            ("base", "user", "host"),
-        ];
-        if replies == 1 {
-            rows.push(("own-reply", "assistant", "host"));
-        }
-        let (f, base) = indexed_fork_base(Some("base"), &rows);
-        f.runner
-            .fork_base_is_newest(
-                &crate::runner::stand_in::owner().session_ref().unwrap(),
-                "fork-base",
-                &base,
-            )
-            .unwrap();
-    }
-}
-
-#[test]
-fn fork_base_with_two_later_model_replies_is_unavailable() {
-    let (f, base) = indexed_fork_base(
-        Some("base"),
-        &[
-            ("base", "user", "host"),
-            ("own-reply", "assistant", "host"),
-            ("later-reply", "assistant", "host"),
-        ],
-    );
-    let refusal = f
-        .runner
-        .fork_base_is_newest(
-            &crate::runner::stand_in::owner().session_ref().unwrap(),
-            "fork-base",
-            &base,
-        )
-        .unwrap_err();
-    assert_eq!(refusal.code, errors::FORK_BASE_UNAVAILABLE);
-    assert_eq!(
-        refusal.message,
-        "the head's newest model request isn't the one the module last answered"
-    );
-}
-
-#[test]
-fn fork_base_whose_newest_message_is_missing_is_unavailable() {
-    let (f, base) = indexed_fork_base(Some("missing"), &[("other", "user", "host")]);
-    let refusal = f
-        .runner
-        .fork_base_is_newest(
-            &crate::runner::stand_in::owner().session_ref().unwrap(),
-            "fork-base",
-            &base,
-        )
-        .unwrap_err();
-    assert_eq!(refusal.code, errors::FORK_BASE_UNAVAILABLE);
-    assert_eq!(
-        refusal.message,
-        "the head no longer holds its served request's newest message"
-    );
-}
-
-#[test]
-fn fork_base_ignores_runner_entries_and_user_messages_after_its_newest() {
-    for replies in 0..=1 {
-        let mut rows = vec![
-            ("base", "user", "host"),
-            ("runner-1", "assistant", "runner"),
-            ("runner-2", "assistant", "runner"),
-            ("user-1", "user", "host"),
-            ("user-2", "user", "host"),
-        ];
-        if replies == 1 {
-            rows.push(("own-reply", "assistant", "host"));
-        }
-        let (f, base) = indexed_fork_base(Some("base"), &rows);
-        f.runner
-            .fork_base_is_newest(
-                &crate::runner::stand_in::owner().session_ref().unwrap(),
-                "fork-base",
-                &base,
-            )
-            .unwrap();
-    }
-}
-
-#[test]
-fn fork_base_without_a_newest_message_counts_replies_from_the_start() {
-    for replies in 0..=2 {
-        let rows: Vec<_> = [
-            ("reply-1", "assistant", "host"),
-            ("reply-2", "assistant", "host"),
-        ]
-        .into_iter()
-        .take(replies)
-        .collect();
-        let (f, base) = indexed_fork_base(None, &rows);
-        let result = f.runner.fork_base_is_newest(
-            &crate::runner::stand_in::owner().session_ref().unwrap(),
-            "fork-base",
-            &base,
-        );
-        if replies < 2 {
-            result.unwrap();
-        } else {
-            assert_eq!(result.unwrap_err().code, errors::FORK_BASE_UNAVAILABLE);
-        }
-    }
-}
-
-/// A fork child whose delete fails is tried again only after a wait that starts at two
-/// seconds and doubles with each failure up to five minutes, never every second; its
-/// failure is worth a log line the first time and whenever the reason changes. A delete
-/// that succeeds forgets the failures and says how many there were.
 #[test]
 fn a_failing_child_delete_backs_off_and_is_logged_once_per_reason() {
     let forks = Forks::default();

@@ -684,7 +684,7 @@ session are refused `expired`.
 
 ## Forks (`fork_answer`)
 
-On OpenCode 2 a fork answers side questions against a head's last served model request,
+On OpenCode 2 a fork answers side questions against a head's newest model request,
 without touching the head. Its request reaches the head's prompt cache, so the head's
 part of it costs only a cache read.
 
@@ -695,22 +695,32 @@ part of it costs only a cache read.
   principal revokes every fork it prepared, permanently. Pi, which serves no forks,
   keeps `fork_callers` in the frozen plan verbatim and never interprets it. A fork is
   bound to its principal: anyone else's ask or end is `unknown_fork`.
-- **The base.** The plugin records a SHA-256 over every head request it hands OpenCode
-  (its system text, messages, tools, model and options, each object's keys in their own
-  order) and reports it after the request goes out; the module keeps the newest per head,
-  in memory. `session.fork_prepare {}` copies it into the fork's own stored record, so a
-  head with no step since the module started is refused `fork_base_unavailable`.
+- **The base.** A fork's base is the head's newest model request exactly as it went out,
+  with the head's answer to it when that answer is finished and asks for no tool. The
+  answer is rendered as the head's own next request carries it, so the fork's request is
+  a prefix of that request. The module never holds a head's request: the plugin inside
+  the OpenCode 2 server builds most requests itself and keeps each session's last one.
+  `session.fork_prepare {}` names the base by the newest message the head stores at that
+  moment, and is refused `fork_base_unavailable` only for a head that stores none.
+  Preparing is allowed while the head runs.
 - **The fork's session.** Prepare creates an empty child session of the head on the shared
-  server, on the base's model. OpenCode gives a child its parent's prompt-cache identity,
+  server, on the head's model. OpenCode gives a child its parent's prompt-cache identity,
   so its requests reach the head's cache shard. Nothing of the head is copied.
 - **An ask.** `session.fork_ask {fork_id, ask_id, question}` posts the question in the
-  child session. For its model request the plugin rebuilds the head's request from the
-  head's stored rows and the module's answer to that request's step, checks it against
-  the recorded digest, and only then appends the fork's earlier questions and answers and
-  the new question. A rebuild that differs, or a head whose rows are gone (an undo, a
-  prune, a newer compaction marker), is refused `fork_base_unavailable`: a fork never sends
-  near-identical bytes. On a route that marks prompt-cache breakpoints, OpenCode moves the
-  last one onto the fork's newest message; nothing else differs.
+  child session. At the fork's first model request the plugin takes the base from the
+  request it kept for the head, and keeps it for the fork's life; a later question starts
+  with the same base whatever the head has done since. The fork's earlier questions and
+  answers and the new question follow it. An ask is refused `fork_base_unavailable`, and
+  reaches no model, when the head sent another request between the prepare and the
+  fork's first question, when the plugin no longer keeps the head's request or the fork's
+  base (a replaced server), or when the head no longer holds the message the base was
+  named by (an undo, a cut of its history). The caller's remedy is a new fork. A fork
+  never answers from another request than the one it was prepared on, with one
+  exception that follows from how OpenCode stores a turn: a reply and the results of its
+  tool calls are one stored message, so a fork prepared while a tool runs, and first
+  asked after the request carrying that tool's result went out, is based on that later
+  request. On a route that marks prompt-cache breakpoints, OpenCode moves the last one
+  onto the fork's newest message; nothing else differs from the head's bytes.
 - **Answers.** `{answer, finish, usage}`: `end_turn`, `max_tokens`, `tool_call_refused`
   (the text before a tool call; no tool runs, and the fork ends) or `model_error` (the
   question and any partial answer never join the fork). Answers are stored per
@@ -915,7 +925,7 @@ The codes are the contract's. The ones this runner gives most often:
 | `session_busy`, `session_not_held` | `session.export` while a run is active, or while something is still on its way to the session. |
 | `context_ceiling` | The session's last model step was refused at the context ceiling and no newer view has arrived. |
 | `unknown_fork`, `fork_ended`, `fork_busy`, `ask_id_reuse` | A fork that isn't the caller's (or expired, or revoked), an ended fork, a question already in flight on the fork, or an `ask_id` reused with another question. |
-| `fork_base_unavailable` | No served request to fork from, or a head request that can no longer be rebuilt exactly. |
+| `fork_base_unavailable` | The head stores no message yet; or the head's request the fork was prepared on is no longer the one the plugin keeps, or is no longer kept at all; or the head no longer holds the message the base was named by. Prepare a new fork. |
 | `fork_account_held`, `fork_account_blocked` | Routing couldn't supply the head's account for a fork's question now (retryable), or refused it. |
 | `transient` | The host is unavailable or its transport failed; retrying may succeed. When the host's launch failed, `detail.host_error` names the host's own code, including one this runner doesn't know. |
 | `host_unavailable` | The host can't start sessions until an operator fixes it: its configuration is invalid, its version or platform is unsupported, or its executable is missing. `detail.host_error` names the host's code (`host_configuration_invalid`, `host_version_unsupported`, `host_platform_unsupported`, `host_executable_missing`). Not retried. When a session's host is relaunched after a module restart and meets one of these faults, the runner stops retrying: it parks the session, recording why the relaunch failed, and the session's next send tries the relaunch again. |
