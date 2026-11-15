@@ -350,6 +350,12 @@ impl Tx<'_> {
             "DELETE FROM harness_runner_message_index WHERE session_ref=?1 AND ordinal>=?2",
             params![self.session_ref, keep_end],
         )?;
+        // The part numbers of the messages from the cut on go with their index rows: the
+        // messages stored after the cut count on from the last row it keeps.
+        self.cut_execute(
+            "DELETE FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal>=?2",
+            params![self.session_ref, keep_end],
+        )?;
         // What is keyed by the removed messages' ids.
         for entry in &removed {
             let mid = entry.mid.as_str();

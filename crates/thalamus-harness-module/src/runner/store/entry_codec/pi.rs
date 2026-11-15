@@ -158,6 +158,17 @@ impl EntryCodec for Pi {
         })
     }
 
+    /// The stored entry is the one Pi's journal serves, any `context_edit` applied: the
+    /// row the compaction mapping reads. A tool's result is in an entry of its own, so a
+    /// call's part is numbered with or without it.
+    fn numbered_parts(&self, value: &Value, _mid: &str, _written_at: u64) -> Option<u64> {
+        let known = crate::neutral::Known::default();
+        let entry =
+            crate::neutral::pi::entry(0, value, 1, &known, &std::collections::HashMap::new())
+                .ok()?;
+        Some(entry.as_ref().map_or(0, crate::neutral::numbered_parts))
+    }
+
     fn exposed(&self, value: &Value, _tag_rendered: bool) -> Value {
         value.clone()
     }

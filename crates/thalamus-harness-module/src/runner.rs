@@ -1743,6 +1743,9 @@ pub struct Runner {
     /// compaction view, kept while nothing they were read from can change
     /// ([`signed_floor::FloorDrops`]).
     floor_drops: signed_floor::FloorDrops,
+    /// The check of the index's message numbers against the ones mapping gives
+    /// ([`compaction::numbers`]).
+    message_numbers: compaction::numbers::Checks,
     /// How many times compaction read a session's transcript from its host, for tests
     /// that check a path doesn't read it.
     #[cfg(test)]
@@ -2067,6 +2070,7 @@ impl Runner {
             carry_containment: std::sync::atomic::AtomicBool::new(false),
             deferred_drains: Mutex::new(std::collections::BTreeSet::new()),
             floor_drops: Default::default(),
+            message_numbers: Default::default(),
             #[cfg(test)]
             transcript_reads: std::sync::atomic::AtomicU64::new(0),
         }))
@@ -2087,6 +2091,12 @@ impl Runner {
     pub(crate) fn carry_containment(&self) -> bool {
         self.carry_containment
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many messages this run found the index's part numbers of to differ from the
+    /// ones mapping gives them ([`compaction::numbers`]).
+    pub(crate) fn message_numbers_differ(&self) -> u64 {
+        self.message_numbers.differ()
     }
 
     fn describe_restart_survival(&self, binding: &Binding, description: Value) -> Value {

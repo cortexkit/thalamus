@@ -1,0 +1,304 @@
+//! Each message's part numbers, kept beside the runner's message index.
+//!
+//! Every part the model sees has a number, given by position: one above the numbered
+//! part before it, from the session's first message (a session moved here from another
+//! host numbers the messages after its move's cut from above the checkpoint its provider
+//! gave, `crate::neutral::number_session`). A read of old history must give each message
+//! the numbers a read of the whole session would. This table holds, for each message of
+//! the session's current history line, the lowest and highest number its parts take, or
+//! nulls when none of its parts takes one, so such a read needs no other message's body.
+//!
+//! A row is written when its message is taken in, in the same write that indexes it
+//! ([`Tx::append_decoded_entries`]): the message is mapped on its own by its host's entry
+//! codec ([`super::entry_codec::EntryCodec::numbered_parts`]) and its numbers follow the
+//! row of the message before it. A message whose previous message has no row (one taken
+//! in before this table existed, or below a cut) gets none; the rows of a session's
+//! window are then written from the numbers the runner gives the window when it maps it
+//! for a model request ([`Tx::seed_message_numbers`]), and the messages after it follow
+//! those.
+//!
+//! The table is keyed as the lifetime message index is, by the session and the
+//! message's ordinal on its line, and is cut back the same way: an undo in place deletes
+//! the rows from its cut on ([`Tx::truncate_line`]), a move to a new line deletes the rows
+//! of the messages the new line doesn't hold ([`Tx::forget_numbers_off_line`]). A row
+//! names its message's id, so a row left at an ordinal another message now holds is
+//! never taken for that message.
+use super::*;
+
+/// The migration chain creating the table, a namespace of its own: a build that doesn't
+/// know the namespace ignores it, so rolling back leaves the table unread.
+pub(crate) const NAMESPACE: &str = "runner_message_numbers";
+pub(crate) const VERSION: u32 = 1;
+pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
+    version: VERSION,
+    statements: "CREATE TABLE harness_runner_message_numbers (
+    session_ref TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    mid TEXT NOT NULL,
+    low INTEGER,
+    high INTEGER,
+    PRIMARY KEY(session_ref, ordinal)
+) WITHOUT ROWID;",
+}];
+
+pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
+    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
+        return Err("runner message numbers schema ahead".into());
+    }
+    Ok(())
+}
+
+/// A message's numbers: the lowest and highest its parts take, or `None` when none of
+/// its parts takes one.
+pub(crate) type Numbers = Option<(u64, u64)>;
+
+/// What the table holds for a message the runner mapped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stored {
+    /// The runner's index doesn't hold the message.
+    NotIndexed,
+    /// The index holds it, the table has no row for it yet.
+    NoRow,
+    Row(Numbers),
+}
+
+impl Tx<'_> {
+    /// The highest part number given through the message at `ordinal` on the session's
+    /// line, as the table says, or `None` when the table can't say. `mid` is that
+    /// message's id when the caller knows it (the line's newest entry); without it, the
+    /// row's own id must be the one the lifetime index puts at `ordinal`. Ordinal 0 is
+    /// before the line's first message, where no number is given yet.
+    ///
+    /// A message without numbered parts says nothing of the count, so the rows before
+    /// it are read back to the newest one with a number, which must follow it with no
+    /// row missing. That reads the run of such messages, never more.
+    pub(super) fn numbers_through(
+        &self,
+        ordinal: u64,
+        mid: Option<&str>,
+    ) -> rusqlite::Result<Option<u64>> {
+        if ordinal == 0 {
+            return Ok(Some(0));
+        }
+        let row: Option<(String, Option<u64>)> = self
+            .tx
+            .query_row(
+                "SELECT mid, high FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal=?2",
+                params![self.session_ref, ordinal],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((stored, high)) = row else {
+            return Ok(None);
+        };
+        let names_it = match mid {
+            Some(mid) => stored == mid,
+            None => self.tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?2 AND ordinal=?3)",
+                params![self.session_ref, stored, ordinal],
+                |r| r.get(0),
+            )?,
+        };
+        if !names_it {
+            return Ok(None);
+        }
+        if high.is_some() {
+            return Ok(high);
+        }
+        let (from, through): (u64, u64) = self
+            .tx
+            .query_row(
+                "SELECT ordinal, high FROM harness_runner_message_numbers
+                 WHERE session_ref=?1 AND ordinal<?2 AND high IS NOT NULL
+                 ORDER BY ordinal DESC LIMIT 1",
+                params![self.session_ref, ordinal],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((0, 0));
+        let held: u64 = self.tx.query_row(
+            "SELECT COUNT(*) FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal>?2 AND ordinal<=?3",
+            params![self.session_ref, from, ordinal],
+            |r| r.get(0),
+        )?;
+        Ok((held == ordinal - from).then_some(through))
+    }
+
+    /// Store the numbers of message `mid`, taken in at `ordinal`: its `count` numbered
+    /// parts follow `through`, the highest number given before it. Answers the highest
+    /// number given through it, for the message after it. Without either, the message
+    /// gets no row (one left there by a removed message is deleted), and neither does
+    /// the message after it.
+    pub(super) fn put_message_numbers(
+        &self,
+        ordinal: u64,
+        mid: &str,
+        through: Option<u64>,
+        count: Option<u64>,
+    ) -> rusqlite::Result<Option<u64>> {
+        let (Some(through), Some(count)) = (through, count) else {
+            self.tx.execute(
+                "DELETE FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal=?2",
+                params![self.session_ref, ordinal],
+            )?;
+            return Ok(None);
+        };
+        let numbers = (count > 0).then(|| (through + 1, through + count));
+        self.tx.execute(
+            "INSERT OR REPLACE INTO harness_runner_message_numbers(session_ref,ordinal,mid,low,high) VALUES (?1,?2,?3,?4,?5)",
+            params![
+                self.session_ref,
+                ordinal,
+                mid,
+                numbers.map(|(low, _)| low),
+                numbers.map(|(_, high)| high)
+            ],
+        )?;
+        Ok(Some(through + count))
+    }
+
+    /// What the table holds for each of `mids`, found by the ordinal the lifetime index
+    /// gives each.
+    pub(crate) fn message_numbers(&self, mids: &[&str]) -> rusqlite::Result<Vec<Stored>> {
+        let mut index = self
+            .tx
+            .prepare_cached("SELECT ordinal FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?2")?;
+        let mut numbers = self.tx.prepare_cached(
+            "SELECT mid, low, high FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal=?2",
+        )?;
+        let mut out = Vec::with_capacity(mids.len());
+        for mid in mids {
+            let Some(ordinal) = index
+                .query_row(params![self.session_ref, mid], |r| r.get::<_, u64>(0))
+                .optional()?
+            else {
+                out.push(Stored::NotIndexed);
+                continue;
+            };
+            let row: Option<(String, Option<u64>, Option<u64>)> = numbers
+                .query_row(params![self.session_ref, ordinal], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .optional()?;
+            out.push(match row {
+                Some((stored, low, high)) if stored == *mid => Stored::Row(low.zip(high)),
+                _ => Stored::NoRow,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Store the numbers `mapped` gives messages of line `lineage`, numbers the runner
+    /// gave them mapping its window, oldest first. A message the line doesn't hold is
+    /// skipped. Rows already there for the same message are kept unless `overwrite`. The
+    /// line's other entries between the oldest and newest of them are messages that
+    /// mapping leaves out of the entries (entries the runner wrote itself, a host's own
+    /// markers): they take no number, and get rows saying so, so the messages after them
+    /// can follow. Answers how many rows were written.
+    pub(crate) fn seed_message_numbers(
+        &self,
+        lineage: &str,
+        mapped: &[(String, Numbers)],
+        overwrite: bool,
+    ) -> rusqlite::Result<usize> {
+        let mut at = Vec::with_capacity(mapped.len());
+        for (mid, numbers) in mapped {
+            if let Some(ordinal) = self.entry_ordinal(lineage, mid)? {
+                at.push((ordinal, mid.as_str(), *numbers));
+            }
+        }
+        at.sort_by_key(|(ordinal, ..)| *ordinal);
+        let (Some(oldest), Some(newest)) = (at.first().map(|a| a.0), at.last().map(|a| a.0))
+        else {
+            return Ok(0);
+        };
+        let mapped_at: std::collections::BTreeSet<u64> = at.iter().map(|a| a.0).collect();
+        let others: Vec<(u64, String)> = {
+            let mut query = self.tx.prepare(
+                "SELECT ordinal, mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal>?3 AND ordinal<?4 ORDER BY ordinal",
+            )?;
+            let rows = query
+                .query_map(params![self.session_ref, lineage, oldest, newest], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.into_iter()
+                .filter(|(ordinal, _)| !mapped_at.contains(ordinal))
+                .collect()
+        };
+        let write = if overwrite {
+            "INSERT OR REPLACE INTO harness_runner_message_numbers(session_ref,ordinal,mid,low,high) VALUES (?1,?2,?3,?4,?5)"
+        } else {
+            "INSERT INTO harness_runner_message_numbers(session_ref,ordinal,mid,low,high) VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(session_ref,ordinal) DO UPDATE SET mid=excluded.mid, low=excluded.low, high=excluded.high
+             WHERE mid<>excluded.mid"
+        };
+        let mut written = 0;
+        let rows = at
+            .iter()
+            .map(|(ordinal, mid, numbers)| (*ordinal, *mid, *numbers))
+            .chain(others.iter().map(|(ordinal, mid)| (*ordinal, mid.as_str(), None)));
+        for (ordinal, mid, numbers) in rows {
+            written += self.tx.execute(
+                write,
+                params![
+                    self.session_ref,
+                    ordinal,
+                    mid,
+                    numbers.map(|(low, _)| low),
+                    numbers.map(|(_, high)| high)
+                ],
+            )?;
+        }
+        Ok(written)
+    }
+
+    /// Delete the row of message `mid`, found by the ordinal the lifetime index gives it.
+    /// Answers how many rows went.
+    pub(crate) fn forget_message_numbers(&self, mid: &str) -> rusqlite::Result<usize> {
+        self.tx.execute(
+            "DELETE FROM harness_runner_message_numbers WHERE session_ref=?1 AND mid=?2
+             AND ordinal=(SELECT ordinal FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?2)",
+            params![self.session_ref, mid],
+        )
+    }
+
+    /// Every row the table holds for the session, by ordinal: its message and numbers.
+    #[cfg(test)]
+    pub(crate) fn message_number_rows(&self) -> rusqlite::Result<Vec<(u64, String, Numbers)>> {
+        let mut query = self.tx.prepare(
+            "SELECT ordinal, mid, low, high FROM harness_runner_message_numbers WHERE session_ref=?1 ORDER BY ordinal",
+        )?;
+        let rows = query
+            .query_map([self.session_ref], |r| {
+                let (low, high): (Option<u64>, Option<u64>) = (r.get(2)?, r.get(3)?);
+                Ok((r.get(0)?, r.get(1)?, low.zip(high)))
+            })?
+            .collect();
+        rows
+    }
+
+    /// Replace the numbers of the row at `ordinal`, or delete every row of the session
+    /// with `None`, as a store from before the table (or a wrong row) would hold them.
+    #[cfg(test)]
+    pub(crate) fn alter_message_numbers(
+        &self,
+        at: Option<(u64, Numbers)>,
+    ) -> rusqlite::Result<usize> {
+        match at {
+            Some((ordinal, numbers)) => self.tx.execute(
+                "UPDATE harness_runner_message_numbers SET low=?3, high=?4 WHERE session_ref=?1 AND ordinal=?2",
+                params![
+                    self.session_ref,
+                    ordinal,
+                    numbers.map(|(low, _)| low),
+                    numbers.map(|(_, high)| high)
+                ],
+            ),
+            None => self.tx.execute(
+                "DELETE FROM harness_runner_message_numbers WHERE session_ref=?1",
+                [self.session_ref],
+            ),
+        }
+    }
+}

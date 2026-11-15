@@ -139,6 +139,7 @@ fn version_and_migration_chains_are_offline() {
                 ("runner_history_rewrite", 1_u32),
                 ("runner_media", 1_u32),
                 ("runner_media_backfill", 1_u32),
+                ("runner_message_numbers", 1_u32),
                 ("runner_model_digest", 1_u32),
                 ("runner_output_ref_index", 1_u32),
                 ("runner_output_refs", 1_u32),

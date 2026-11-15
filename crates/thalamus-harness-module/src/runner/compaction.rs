@@ -312,10 +312,12 @@ impl Runner {
             let Read::Whole(reason) = read else {
                 unreachable!()
             };
-            return self
+            let read = self
                 .whole_transcript_for(session_ref, session, reason)
                 .await
-                .map(whole);
+                .map(whole)?;
+            self.check_message_numbers(session_ref, session, &read.entries, false);
+            return Ok(read);
         };
         let reading = span("window_state");
         let state = match self.compaction() {
@@ -370,6 +372,7 @@ impl Runner {
                     .unwrap_or(false);
                 drop(checking);
                 if !outside {
+                    self.check_message_numbers(session_ref, session, &entries, true);
                     return Ok(TranscriptRead {
                         rows,
                         entries,
@@ -380,9 +383,14 @@ impl Runner {
                 reason = WholeTranscriptReason::ViewOutsideWindow;
             }
         }
-        self.whole_transcript_for(session_ref, session, reason)
+        let read = self
+            .whole_transcript_for(session_ref, session, reason)
             .await
-            .map(whole)
+            .map(whole)?;
+        // A session with no cut yet has its whole history as its window.
+        let window = matches!(reason, WholeTranscriptReason::NoWindow);
+        self.check_message_numbers(session_ref, session, &read.entries, window);
+        Ok(read)
     }
 
     /// The window after a moved session's first cut, numbered from its provider's
@@ -1593,6 +1601,9 @@ impl Runner {
                 }
                 None => Err(crate::neutral::views::InstallRefusal::Outside(String::new())),
             };
+            // The entries after the move's cut, numbered as the installed view numbers them:
+            // from above the provider's checkpoint.
+            let mut after_cut = window.map(|(entries, _)| entries);
             if matches!(
                 installed,
                 Err(crate::neutral::views::InstallRefusal::Outside(_))
@@ -1615,6 +1626,19 @@ impl Runner {
                         None,
                     )
                     .await;
+                after_cut = cut.as_ref().map(|cut| {
+                    let mut entries = entries;
+                    let moved = crate::neutral::views::Moved {
+                        through: cut.clone(),
+                        checkpoint: waiting.tag_checkpoint,
+                    };
+                    crate::neutral::number_session(&mut entries, Some(&moved));
+                    let at = entries
+                        .iter()
+                        .position(|entry| entry.mid == moved.through)
+                        .map_or(0, |at| at + 1);
+                    entries.split_off(at)
+                });
             }
             if let Err(refusal) = installed {
                 tracing::warn!(target: "runner", session = %session_ref, version,
@@ -1622,6 +1646,12 @@ impl Runner {
                 return Err(unavailable(format!(
                     "the moved session's first view was refused: {refusal:?}"
                 )));
+            }
+            // The messages after the move's cut were taken into the index numbered on from
+            // the moved history, before the move's checkpoint was known: their rows take
+            // the installed numbering, and the messages after them follow it.
+            if let (Some(entries), Some(cut)) = (after_cut, &cut) {
+                self.number_moved_window(session_ref, session, cut, &entries);
             }
             tracing::info!(target: "runner", session = %session_ref, version,
                 checkpoint = waiting.tag_checkpoint, "installed a moved session's first view");
@@ -2122,6 +2152,9 @@ mod cost_tests;
 #[cfg(test)]
 mod host_rows_tests;
 mod notes;
+pub(crate) mod numbers;
+#[cfg(test)]
+mod numbers_tests;
 #[cfg(test)]
 mod reuse_tests;
 #[cfg(test)]

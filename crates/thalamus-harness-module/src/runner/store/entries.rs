@@ -1290,6 +1290,9 @@ impl Tx<'_> {
         let mut assistant = catalog.last_assistant_ordinal;
         let mut run = catalog.latest_attributed_run.as_deref();
         let mut last = catalog.last_mid.as_deref();
+        // The highest part number given through the message before each one stored here,
+        // which its own numbers follow (`message_numbers`).
+        let mut through = self.numbers_through(start.saturating_sub(1), last)?;
         for (offset, input) in inputs.iter().enumerate() {
             if input.raw.len() > MAX_ENTRY_BYTES {
                 return Err(refusal(EntryError::StorageTooLarge {
@@ -1364,6 +1367,14 @@ impl Tx<'_> {
             // new number here (`Tx::line_assignment`); a message keeping its number, as the
             // survivors of such a move do, keeps its row as it was.
             self.tx.execute("INSERT INTO harness_runner_message_index(session_ref,mid,ordinal,written_at) VALUES (?1,?2,?3,?4) ON CONFLICT(session_ref,mid) DO UPDATE SET ordinal=excluded.ordinal,written_at=excluded.written_at WHERE ordinal<>excluded.ordinal", params![self.session_ref,input.mid,ordinal,input.written_at])?;
+            // An entry the runner wrote itself is no message of the host's transcript, so
+            // none of its parts is numbered.
+            let counted = if input.origin == "host" {
+                codec.numbered_parts(decoded[offset].value, input.mid, input.written_at)
+            } else {
+                Some(0)
+            };
+            through = self.put_message_numbers(ordinal, input.mid, through, counted)?;
             if let Some(run) = input.run_id {
                 self.count_step_facts(&crate::runner::step_events::RecordedStep {
                     lineage,

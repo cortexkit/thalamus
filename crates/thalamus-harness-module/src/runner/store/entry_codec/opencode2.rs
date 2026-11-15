@@ -183,6 +183,14 @@ impl EntryCodec for OpenCode2 {
             .and_then(|item| tool_ref(value, item))
     }
 
+    /// The stored row is the message as OpenCode 2's HTTP API serves it, the row its
+    /// compaction mapping reads.
+    fn numbered_parts(&self, value: &Value, _mid: &str, _written_at: u64) -> Option<u64> {
+        let known = crate::neutral::Known::default();
+        let entry = crate::neutral::opencode2::entry(0, value, 1, &known).ok()?;
+        Some(entry.as_ref().map_or(0, crate::neutral::numbered_parts))
+    }
+
     /// An OpenCode 2 tool item, by its `state.status`. OpenCode 2 finishes a reply only
     /// once its step's tools have answered, so an item a finished reply left neither
     /// completed nor failed was cut off with its step: one that was running may or may

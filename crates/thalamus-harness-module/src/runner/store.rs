@@ -97,6 +97,7 @@ pub(crate) mod harness_content;
 pub(crate) mod lifetime_numbers;
 pub(crate) mod media;
 pub(crate) mod media_backfill;
+pub(crate) mod message_numbers;
 pub(crate) mod model_digest;
 mod native_sessions;
 pub(crate) mod output_refs;
@@ -1156,6 +1157,7 @@ impl Store {
         scenario_copies::enable(&store)?;
         payer_queue::enable(&store)?;
         signed_floor::enable(&store)?;
+        message_numbers::enable(&store)?;
         // A late chain may have created a table the earlier fence pass skipped.
         // Retired sessions must be fenced there before any writer is exposed.
         if fenced {

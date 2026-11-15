@@ -71,6 +71,16 @@ pub(crate) trait EntryCodec: Sync {
     fn answer_stored_before_its_results(&self) -> bool {
         false
     }
+    /// How many of this message's parts take a part number: the message as its host's
+    /// compaction mapping (`crate::neutral`) maps it, counted by the contract's rule
+    /// ([`crate::neutral::numbered_parts`]). A message's parts, and which of them take a
+    /// number, follow from its own body alone (a tool part takes one whether or not its
+    /// result is stored yet), so mapping it on its own counts what mapping the whole
+    /// session gives it. `mid` and `written_at` are its index row's, for a body that names
+    /// neither. 0 for a message the mapping leaves out of the entries (a host's own
+    /// marker); `None` when the mapping can't read it, as a read of the whole session then
+    /// can't either.
+    fn numbered_parts(&self, value: &Value, mid: &str, written_at: u64) -> Option<u64>;
 }
 
 /// What became of a tool call, as the stored message holding it says.

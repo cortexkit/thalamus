@@ -190,6 +190,15 @@ impl Tx<'_> {
             &format!("DELETE FROM harness_runner_message_index WHERE {NUMBERS_OFF_LINE}"),
             params![self.session_ref, lineage, first],
         )?;
+        // The part numbers of the messages the line no longer holds where they stood go
+        // too (`message_numbers`); those below the retained window stay, as the index's do.
+        self.tx.execute(
+            "DELETE FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal>=?3
+             AND NOT EXISTS(SELECT 1 FROM harness_runner_entry e WHERE e.session_ref=?1
+                 AND e.lineage=?2 AND e.ordinal=harness_runner_message_numbers.ordinal
+                 AND e.mid=harness_runner_message_numbers.mid)",
+            params![self.session_ref, lineage, first],
+        )?;
         Ok(())
     }
 

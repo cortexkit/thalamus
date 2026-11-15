@@ -82,6 +82,16 @@ pub fn number(checkpoint: u64, entries: &mut [Entry]) {
     cortexkit_compaction_view::tags::assign_tags(checkpoint, entries);
 }
 
+/// How many of `entry`'s parts [`number`] gives a number, by the contract's rule
+/// (`cortexkit_compaction_view::tags::is_numbered`), without numbering them.
+pub fn numbered_parts(entry: &Entry) -> u64 {
+    entry
+        .parts
+        .iter()
+        .filter(|part| cortexkit_compaction_view::tags::is_numbered(&entry.role, &part.body))
+        .count() as u64
+}
+
 /// Number the parts of all of a session's `entries` by position from 1, except that a
 /// session moved here from another host numbers the parts after its first cut from one
 /// above the checkpoint its provider gave ([`views::Moved`]). The moved parts keep their

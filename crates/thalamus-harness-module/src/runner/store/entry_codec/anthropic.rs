@@ -122,6 +122,31 @@ impl EntryCodec for Anthropic {
             .and_then(tool_ref)
     }
 
+    /// The stored body is the Messages API message in the form the runner serves it; the
+    /// compaction mapping reads it as the `message` of a row Claude Code's journal gives
+    /// (`claude_code::journal::Journal::transcript`), which adds the id, role and time the
+    /// body doesn't name. A call's results come in the next message, so a call's part is
+    /// numbered with or without them, and a `tool_result` block is no part of its own.
+    fn numbered_parts(&self, value: &Value, mid: &str, written_at: u64) -> Option<u64> {
+        let row = serde_json::json!({
+            "id": mid,
+            "type": "message",
+            "role": value["role"],
+            "message": value,
+            "time": {"created": written_at},
+        });
+        let known = crate::neutral::Known::default();
+        let entry = crate::neutral::claude_code::entry(
+            0,
+            &row,
+            1,
+            &known,
+            &std::collections::HashMap::new(),
+        )
+        .ok()?;
+        Some(entry.as_ref().map_or(0, crate::neutral::numbered_parts))
+    }
+
     fn exposed(&self, value: &Value, _tag_rendered: bool) -> Value {
         value.clone()
     }
