@@ -87,20 +87,22 @@ async fn a_rows_file_is_taken_in_holding_one_batch_however_long_it_is() {
     );
 }
 
-/// A file that stops at an unfinished reply amid its lines is refused there; one whose
-/// newest message is an unfinished reply is taken in up to it, as a server intake is.
+/// An unfinished reply amid a file is one its old host gave up on: it is stored as it is,
+/// and the messages after it too. One that is the file's newest message may still
+/// finish, so the file is taken in up to it, as a server intake is.
 #[tokio::test]
-async fn an_unfinished_reply_is_taken_only_as_the_files_newest_message() {
+async fn an_unfinished_reply_amid_the_file_is_stored_and_only_the_newest_one_waits() {
     let (f, runner, session) = opencode2_setup().await;
     let path = f._dir.path().join("unfinished.jsonl");
     let rows = [
         json!({"id": "msg_u1", "type": "user", "time": {"created": 10}, "text": "one"}),
         json!({"id": "msg_a1", "type": "assistant", "time": {"created": 11}, "content": []}),
         json!({"id": "msg_u2", "type": "user", "time": {"created": 12}, "text": "two"}),
+        json!({"id": "msg_a2", "type": "assistant", "time": {"created": 13}, "content": []}),
     ];
-    let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
+    let text: String = rows[..3].iter().map(|row| format!("{row}\n")).collect();
     std::fs::write(&path, text).unwrap();
-    let refused = take_lines(
+    let intake = take_lines(
         &runner,
         &key(),
         &session.lineage,
@@ -111,14 +113,27 @@ async fn an_unfinished_reply_is_taken_only_as_the_files_newest_message() {
         &|_, _| Ok(()),
     )
     .await
-    .unwrap_err();
-    assert!(
-        refused
-            .to_string()
-            .contains("unfinished reply amid the file"),
-        "{refused}"
-    );
-    let text: String = rows[..2].iter().map(|row| format!("{row}\n")).collect();
+    .unwrap();
+    assert_eq!(intake.lines, 3);
+    for mid in ["msg_u1", "msg_a1", "msg_u2"] {
+        assert!(
+            runner.message_stored(&key(), mid).unwrap(),
+            "{mid} is stored"
+        );
+    }
+    let ordinal = |mid: &str| {
+        runner
+            .store
+            .snapshot(&key(), |tx| tx.entry_ordinal(&session.lineage, mid))
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(ordinal("msg_u2") - ordinal("msg_u1"), 2, "stored in order");
+
+    // The same history with an unfinished newest reply: everything before it is taken.
+    let (f, runner, session) = opencode2_setup().await;
+    let path = f._dir.path().join("newest.jsonl");
+    let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
     std::fs::write(&path, text).unwrap();
     let intake = take_lines(
         &runner,
@@ -126,13 +141,14 @@ async fn an_unfinished_reply_is_taken_only_as_the_files_newest_message() {
         &session.lineage,
         &path,
         0,
-        "msg_a1",
+        "msg_a2",
         runner.dispatch_mark(),
         &|_, _| Ok(()),
     )
     .await
     .unwrap();
-    assert_eq!(intake.lines, 2);
-    assert!(runner.message_stored(&key(), "msg_u1").unwrap());
-    assert!(!runner.message_stored(&key(), "msg_a1").unwrap());
+    assert_eq!(intake.lines, 4);
+    assert!(runner.message_stored(&key(), "msg_a1").unwrap());
+    assert!(runner.message_stored(&key(), "msg_u2").unwrap());
+    assert!(!runner.message_stored(&key(), "msg_a2").unwrap());
 }

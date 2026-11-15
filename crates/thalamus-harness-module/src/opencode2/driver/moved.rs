@@ -139,24 +139,19 @@ pub(crate) async fn take_lines(
             .and_then(|row| row["id"].as_str())
             .map(str::to_owned);
         let held = rows.len();
-        let stored = store_rows(runner, reference, lineage, rows, read_at, land)
+        let stored = store_rows(runner, reference, lineage, rows, read_at, land, Some(last))
             .await
             .map_err(|error| handing_failure(error.to_string(), oldest))?;
         intake.kept_most = intake.kept_most.max(held + stored.replies.len());
         intake.batches += 1;
         intake.wrote |= stored.wrote;
         settle_replies(runner, reference, &stored.replies).await;
-        if let Some(unfinished) = stored.stopped_at {
+        if stored.stopped_at.is_some() {
             // A server intake stops at an unfinished reply and takes the rest in once it
-            // is finished. In a moved history only the newest message can be one: the
-            // pass's list reads it again from there. One amid the file would leave
-            // everything after it to that list, which is what the file is there to avoid.
-            if unfinished != last {
-                return Err(refusal(
-                    "an unfinished reply amid the file".into(),
-                    &unfinished,
-                ));
-            }
+            // is finished. In a moved history only the newest message can still finish,
+            // so only it stops the file (`store_rows` stores older unfinished replies as
+            // abandoned). The same pass then lists the session's newest messages from the
+            // server, as for any session, and that takes the reply in once it has finished.
             break;
         }
         // Other sessions' work runs between batches.

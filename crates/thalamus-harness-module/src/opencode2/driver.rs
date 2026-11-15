@@ -959,7 +959,7 @@ pub(crate) async fn ingest(
     read_at: crate::runner::DispatchMark,
     land: impl Fn(&str, &str) -> Result<(), crate::Error>,
 ) -> Result<(), crate::Error> {
-    let stored = store_rows(runner, reference, lineage, fresh, read_at, &land).await?;
+    let stored = store_rows(runner, reference, lineage, fresh, read_at, &land, None).await?;
     settle_replies(runner, reference, &stored.replies).await;
     after_intake(runner, reference, stored.wrote).await;
     Ok(())
@@ -977,6 +977,12 @@ pub(crate) struct Stored {
 
 /// The first part of [`ingest`]: land the receipts of `fresh`'s delivered messages and
 /// store its messages, up to the first unfinished reply, in batches of [`BATCH`].
+///
+/// With `abandoned_before`, `fresh` is part of a history that has ended at that message
+/// (a moved session's rows file). There an unfinished reply other than that message can
+/// never finish: it is a reply its old host gave up on (OpenCode 1 left 56 in one
+/// 131,000-message session), so it is stored as it is, not waited for. It is not among
+/// the finished replies, so nothing settles it.
 pub(crate) async fn store_rows(
     runner: &Arc<Runner>,
     reference: &str,
@@ -984,6 +990,7 @@ pub(crate) async fn store_rows(
     fresh: Vec<Value>,
     read_at: crate::runner::DispatchMark,
     land: &impl Fn(&str, &str) -> Result<(), crate::Error>,
+    abandoned_before: Option<&str>,
 ) -> Result<Stored, crate::Error> {
     for row in &fresh {
         let delivery = &row["metadata"][crate::runner::store::entry_codec::opencode2::DELIVERY_KEY];
@@ -1001,7 +1008,12 @@ pub(crate) async fn store_rows(
             continue;
         }
         if row["type"] == "assistant" && !row["time"]["completed"].is_number() {
-            stopped_at = row["id"].as_str().map(str::to_owned);
+            let id = row["id"].as_str();
+            if abandoned_before.is_some_and(|newest| id != Some(newest)) {
+                messages.push(message(row)?);
+                continue;
+            }
+            stopped_at = id.map(str::to_owned);
             break;
         }
         if row["type"] == "assistant" {
