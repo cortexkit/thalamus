@@ -132,6 +132,11 @@ impl Runner {
             self.write_message_numbers(session_ref, |tx| {
                 tx.seed_message_numbers(&lineage, &mapped, false)
             });
+            // The window's rows are what the fill of the older messages counts down from;
+            // a window from the session's first message leaves nothing older.
+            if entries.first().is_some_and(|entry| entry.ordinal > 1) {
+                self.queue_number_fill(session_ref, super::number_fill::Priority::Background);
+            }
         }
     }
 
@@ -155,6 +160,7 @@ impl Runner {
             let forgotten = tx.forget_message_numbers(through)?;
             Ok(forgotten + tx.seed_message_numbers(&lineage, &mapped, true)?)
         });
+        self.queue_number_fill(session_ref, super::number_fill::Priority::Background);
     }
 
     /// Make `write`, a write of the index's message numbers, which answers how many rows

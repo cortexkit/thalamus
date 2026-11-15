@@ -42,6 +42,7 @@ const CONTENT_TABLES: &[&str] = &[
     "harness_runner_window_tag",
     "harness_runner_message_index",
     "harness_runner_message_numbers",
+    "harness_runner_number_fill",
     "harness_runner_run_summary",
     "harness_runner_crash_edit",
     "harness_runner_transition",

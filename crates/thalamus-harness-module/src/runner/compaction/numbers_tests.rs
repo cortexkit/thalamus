@@ -8,53 +8,12 @@
 
 use serde_json::{json, Value};
 
-use super::rig::{mid, pi_row, surface, Rig, Shape};
+use super::rig::{indexed_body as body, mid, pi_row, surface, taken, Rig, Shape};
 use crate::runner::store::entries::{EntryInput, SourceCheckpoint};
 use crate::runner::store::message_numbers::Numbers;
 
 /// The history line the session moves to when its messages are first taken in.
 const LINE: u64 = 100;
-
-/// Whether the runner's intake takes host row `row` into its index: every OpenCode 2 row,
-/// a Pi journal row that is a message, Claude Code's message rows (not its markers).
-fn taken(shape: Shape, row: &Value) -> bool {
-    match shape {
-        Shape::Opencode2 => true,
-        Shape::Pi => matches!(
-            row["type"].as_str(),
-            Some("message" | "custom_message" | "branch_summary")
-        ),
-        Shape::ClaudeCode => row["type"] == "message",
-    }
-}
-
-/// Host row `row` as the runner's index stores it: its body, write time and role. Claude
-/// Code's body is the Messages API message alone; the others' is the row itself.
-fn body(shape: Shape, row: &Value) -> (String, u64, String) {
-    match shape {
-        Shape::Opencode2 => (
-            row.to_string(),
-            row["time"]["created"].as_u64().unwrap(),
-            if row["type"] == "assistant" {
-                "assistant"
-            } else {
-                "user"
-            }
-            .to_owned(),
-        ),
-        Shape::Pi => (
-            row.to_string(),
-            row["message"]["timestamp"].as_u64().unwrap(),
-            row["message"]["role"].as_str().unwrap().to_owned(),
-        ),
-        Shape::ClaudeCode => (
-            row["message"].to_string(),
-            row["time"]["created"].as_u64().unwrap(),
-            row["role"].as_str().unwrap().to_owned(),
-        ),
-    }
-}
-
 /// An entry the runner wrote itself after row `n`, which the host's transcript doesn't
 /// hold, as an older build stored a send delivered with a tool result: its id and body.
 fn runner_entry(shape: Shape, n: usize, at: u64) -> (String, String) {
@@ -444,10 +403,12 @@ async fn claude_code_an_undo_deletes_the_rows_of_the_messages_it_removes() {
 /// step with a checkpoint above the positional numbers: the moved history keeps its
 /// positional rows, the messages after the cut (one taken in before the view installed,
 /// the rest after) are numbered from above the checkpoint, as the whole read numbers them.
-/// The cut's own row is gone, as one below the window.
+/// The cut's own row is gone, as one below the window, until the fill of old part numbers
+/// (held until then) numbers it by position.
 async fn a_moved_session_counts_on_from_its_providers_checkpoint(shape: Shape, after: bool) {
     let (system, tools) = surface();
     let mut rig = mixed(shape).await;
+    rig.runner.number_fills().gate.allow(Some(0));
     rig.step(&system, &tools).await;
     let rows = rig.host.rows.lock().unwrap().clone();
     let cut = (0..rows.len())
@@ -495,6 +456,11 @@ async fn a_moved_session_counts_on_from_its_providers_checkpoint(shape: Shape, a
     );
     let compared = rows_are_the_whole_reads(&rig, &[mid(cut)]).await;
     assert_eq!(rig.runner.message_numbers_differ(), 0);
+    // The fill, held until here, then numbers the cut's message by position, as the
+    // moved history's.
+    rig.runner.number_fills().gate.allow(None);
+    rig.runner.fill_numbers_now(&rig.key).await;
+    assert_eq!(rows_are_the_whole_reads(&rig, &[]).await, compared + 1);
     println!("{shape:?}: a moved session's {compared} rows equal the whole read's");
 }
 
@@ -519,10 +485,12 @@ async fn claude_code_a_moved_session_counts_on_from_its_providers_checkpoint() {
 /// A session taken in before the index held numbers has no rows. Its next message gets
 /// none either, having none to follow, until a request maps the session's window, which
 /// writes the window's rows; the messages after follow them. With no cut the window is
-/// the whole session; with one, the messages up to the cut stay without rows.
+/// the whole session; with one, the messages up to the cut stay without rows until the
+/// fill of old part numbers, held here until then, gives them theirs.
 async fn a_session_from_before_the_numbers_is_written_from_its_window(shape: Shape) {
     let (system, tools) = surface();
     let mut rig = mixed(shape).await;
+    rig.runner.number_fills().gate.allow(Some(0));
     let forget = |rig: &Rig| {
         rig.runner
             .store
@@ -553,8 +521,13 @@ async fn a_session_from_before_the_numbers_is_written_from_its_window(shape: Sha
     let below = mids_through(&rig, &through).await;
     let window = rows_are_the_whole_reads(&rig, &below).await;
     assert_eq!(rig.runner.message_numbers_differ(), 0);
+    // The fill then gives the messages below the cut theirs.
+    rig.runner.number_fills().gate.allow(None);
+    rig.runner.fill_numbers_now(&rig.key).await;
+    let filled = rows_are_the_whole_reads(&rig, &[]).await;
+    assert_eq!(filled, window + below.len());
     println!(
-        "{shape:?}: {whole_session} rows written from a whole session, {window} from a window"
+        "{shape:?}: {whole_session} rows written from a whole session, {window} from a window, {filled} after the fill"
     );
 }
 

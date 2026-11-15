@@ -1746,6 +1746,9 @@ pub struct Runner {
     /// The check of the index's message numbers against the ones mapping gives
     /// ([`compaction::numbers`]).
     message_numbers: compaction::numbers::Checks,
+    /// The background fill of the part numbers of each session's old messages
+    /// ([`compaction::number_fill`]).
+    number_fill: compaction::number_fill::Fills,
     /// How many times compaction read a session's transcript from its host, for tests
     /// that check a path doesn't read it.
     #[cfg(test)]
@@ -2071,6 +2074,7 @@ impl Runner {
             deferred_drains: Mutex::new(std::collections::BTreeSet::new()),
             floor_drops: Default::default(),
             message_numbers: Default::default(),
+            number_fill: Default::default(),
             #[cfg(test)]
             transcript_reads: std::sync::atomic::AtomicU64::new(0),
         }))
@@ -2097,6 +2101,19 @@ impl Runner {
     /// ones mapping gives them ([`compaction::numbers`]).
     pub(crate) fn message_numbers_differ(&self) -> u64 {
         self.message_numbers.differ()
+    }
+
+    /// How many sessions this run found whose old part numbers can't be filled: counting
+    /// down from the window doesn't give the first numbered part the number it must take
+    /// ([`compaction::number_fill`]).
+    pub(crate) fn numbers_unfillable(&self) -> u64 {
+        self.number_fill.unfillable()
+    }
+
+    /// How many times this run a read found a message's part-number row not fitting the
+    /// message, deleted the rows from there down and filled them again.
+    pub(crate) fn message_numbers_refilled(&self) -> u64 {
+        self.number_fill.refilled()
     }
 
     fn describe_restart_survival(&self, binding: &Binding, description: Value) -> Value {
@@ -2156,6 +2173,16 @@ impl Runner {
     }
     /// Host a compaction provider for sessions whose plan names one.
     pub(crate) fn set_compaction(&self, compaction: Arc<Compacting>) {
+        // A session's provider reads its history as it answers a Setup or a ride: the
+        // fill of its old part numbers goes first.
+        let runner = self.self_ref.clone();
+        compaction
+            .sessions
+            .on_provider_reads(Arc::new(move |session_ref: &str| {
+                if let Some(runner) = runner.upgrade() {
+                    runner.number_fill_first(session_ref);
+                }
+            }));
         *self.compaction.write().unwrap_or_else(|p| p.into_inner()) = Some(compaction);
     }
     /// The provider that fetches plan catalogs and runs plan tools, when this runner

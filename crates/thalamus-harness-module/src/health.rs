@@ -396,6 +396,8 @@ impl Health {
             metrics["placement_live_runs"] = serde_json::json!(runner.placement_live_runs());
             metrics["carry_containment"] = json!(runner.carry_containment());
             metrics["message_numbers_differ"] = json!(runner.message_numbers_differ());
+            metrics["numbers_unfillable"] = json!(runner.numbers_unfillable());
+            metrics["message_numbers_refilled"] = json!(runner.message_numbers_refilled());
             if let Some(payer) = runner.payer() {
                 metrics["payer"] = payer.health_detail();
             }
@@ -492,6 +494,8 @@ mod tests {
         health.runner(&fixture.runner);
         let (status, detail, metrics) = health.report();
         assert_eq!(metrics["message_numbers_differ"], json!(0));
+        assert_eq!(metrics["numbers_unfillable"], json!(0));
+        assert_eq!(metrics["message_numbers_refilled"], json!(0));
         assert!(metrics["components"]
             .get("message_numbers_differ")
             .is_none());
