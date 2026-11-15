@@ -108,6 +108,37 @@ fn unavailable(message: impl Into<String>) -> Refusal {
     Refusal::new(super::steps::COMPACTION_UNAVAILABLE, &message.into(), None)
 }
 
+/// The compaction contract's code, from its version 0.4.4, for a read the runner can't
+/// answer yet but will: the provider asks again.
+pub(crate) const TRANSIENT: &str = "transient";
+
+/// The cause a [`TRANSIENT`] refusal names, from the contract's version 0.4.4, when the
+/// part numbers a `session.entries` read needs are still being filled
+/// ([`number_fill`]).
+pub(crate) const INDEX_FILLING: &str = "index_filling";
+
+/// How long an [`INDEX_FILLING`] refusal tells the provider to wait before it reads again.
+/// The runner also sends the session a notice once its part numbers are filled.
+const INDEX_FILLING_RETRY_MS: u64 = 5_000;
+
+/// The refusal of a read whose part numbers are still being filled.
+fn index_filling() -> Refusal {
+    Refusal::new(
+        TRANSIENT,
+        "the part numbers of the session's messages before its window are still being filled; read again",
+        Some(json!({"cause": INDEX_FILLING, "retry_after_ms": INDEX_FILLING_RETRY_MS})),
+    )
+}
+
+/// The refusal of a read before the window of a session whose old part numbers can't be
+/// filled ([`number_fill`]): counting down from its window gives its first numbered part
+/// `found`, not `expected`. Named, and never answered from the whole transcript instead.
+fn numbers_unfillable(found: i64, expected: u64) -> Refusal {
+    unavailable(format!(
+        "numbers_unfillable: the part numbers of this session's messages before its window can't be counted (its first numbered part would take {found}, not {expected})"
+    ))
+}
+
 impl Runner {
     /// Leave a provider's child sessions on their parent's harness when its host can
     /// start them from a send. Otherwise name a hosted host that can, preferring
@@ -1924,7 +1955,18 @@ impl Runner {
                     }
                     reason = "the entries read before the window didn't answer it";
                 }
-                Err(why) => reason = why,
+                Err(before::NotRead::Whole(why)) => reason = why,
+                // A read never reads the whole transcript for want of part numbers.
+                Err(before::NotRead::Filling) => {
+                    tracing::info!(target: "compaction", session = %session_ref, method,
+                        select = selection.kind, after_ordinal = selection.after_ordinal,
+                        waited_ms = crate::logging::elapsed_ms(before_started),
+                        "a read before the window was refused: the session's old part numbers are still being filled");
+                    return Err(index_filling());
+                }
+                Err(before::NotRead::Unfillable { found, expected }) => {
+                    return Err(numbers_unfillable(found, expected));
+                }
             }
         }
         // Otherwise the whole transcript is read from the host: by far the slowest way to
@@ -2155,6 +2197,8 @@ mod notes;
 pub(crate) mod number_fill;
 #[cfg(test)]
 mod number_fill_tests;
+#[cfg(test)]
+mod number_reads_tests;
 pub(crate) mod numbers;
 #[cfg(test)]
 mod numbers_tests;

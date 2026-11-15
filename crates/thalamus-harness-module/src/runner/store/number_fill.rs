@@ -496,7 +496,6 @@ impl Tx<'_> {
     /// A read found the row at `ordinal` doesn't fit its message: delete that row and
     /// every row below it, and start the session's fill again from the rows left. Answers
     /// how many rows went.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn refill_numbers_through(&self, ordinal: u64) -> rusqlite::Result<usize> {
         let deleted = self.tx.execute(
             "DELETE FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal<=?2",

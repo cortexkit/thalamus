@@ -28,14 +28,17 @@
 //!   its result from that later message: one of the window's messages, already read, when
 //!   the call is the cut's, otherwise read too;
 //! - its part numbers are the ones the whole-transcript read gives it, which numbers
-//!   every part of the session in order ([`Numbering`]). The window's base records the
-//!   highest number up to the cut, so the messages that end at the cut take the numbers
-//!   just below it, one after another. Any other message takes the numbers requests
-//!   showed it under, which the runner recorded when it rendered them. The one exception
-//!   is the cut message of a session's move, whose numbers no request may have shown:
-//!   it takes the numbers the first whole-transcript read that served it gave it, which
-//!   the runner recorded then ([`Runner::record_moved_cut`]). A message whose recorded
-//!   numbers don't fit its parts, or disagree with the base, isn't served this way.
+//!   every part of the session in order. The runner's numbers table
+//!   (`store::message_numbers`) holds, for each message, the lowest and highest number
+//!   its parts take: the message's parts, mapped from its body, are numbered from that
+//!   row's lowest number, and the count of its numbered parts must be the row's span. A
+//!   message with no row yet (its old history isn't filled yet, [`super::number_fill`])
+//!   makes the read ask the fill to serve this session first and wait for the row, at
+//!   most [`super::number_fill::NUMBERS_WAIT`]; past that the read is refused as one to
+//!   ask again. A row whose span doesn't fit the mapped message is never served: the
+//!   session's rows from that message down are deleted and filled again, and the read
+//!   waits for them as for any missing row. A read naming part numbers (`tags`) still
+//!   finds its messages and numbers by the numbers requests recorded ([`Numbering`]).
 //!
 //! The window itself doesn't change: model requests still render from the messages
 //! after the cut. Only the read's answer holds the entries before it.
@@ -45,7 +48,9 @@
 //! message as the body a model request carried, its row from the session file's journal
 //! ([`super::super::host::Host::transcript_rows`]).
 //!
-//! Whenever any of that can't be established, the caller reads the whole transcript.
+//! Whenever anything but a message's part numbers can't be established, the caller reads
+//! the whole transcript ([`NotRead::Whole`]). A read never does that for want of part
+//! numbers.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -60,11 +65,6 @@ use crate::neutral::views::WindowBase;
 /// than the read's own count, so the page knows whether another entry follows it, but
 /// never more than this.
 const PAGE: u64 = 64;
-
-/// The most entries before the window one read is served by reading them one by one.
-/// Past this, one read of the whole transcript, which the host serves in large pages,
-/// costs about as much.
-const MOST: usize = 1_000;
 
 /// How many messages are asked of the host at once.
 const READS_AT_ONCE: usize = 4;
@@ -105,8 +105,63 @@ pub(super) struct ReadBefore {
 /// Why a read couldn't be answered from the entries it needs before the window alone.
 type Why = &'static str;
 
+/// Why a read before the window wasn't answered from the messages it names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum NotRead {
+    /// Something other than the messages' part numbers can't be established: the caller
+    /// reads the whole transcript, and logs why.
+    Whole(Why),
+    /// A message the read needs has no part-number row yet, and the fill of the session's
+    /// old part numbers didn't give it one in time: the read is refused, to be asked
+    /// again.
+    Filling,
+    /// The session's old part numbers can't be filled: counting down from its window
+    /// gives its first numbered part `found`, not `expected` ([`super::number_fill`]).
+    /// The read is refused by that name.
+    Unfillable { found: i64, expected: u64 },
+}
+
+impl From<Why> for NotRead {
+    fn from(why: Why) -> Self {
+        Self::Whole(why)
+    }
+}
+
 /// The lowest and highest part numbers requests recorded for a message, if any did.
 type Recorded = Option<(u64, u64)>;
+
+/// How long a read waiting for the fill lets pass before it asks again a fill that
+/// stopped without giving the row it waits for.
+const RECHECK: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// A read's wait for the fill of its session's old part numbers.
+#[derive(Default)]
+pub(super) struct Waits {
+    /// When the read stops waiting: [`super::number_fill::NUMBERS_WAIT`] after it first
+    /// found a row missing.
+    deadline: Option<tokio::time::Instant>,
+    /// The read asked the fill for the session at least once.
+    asked: bool,
+}
+
+/// `entry`, mapped and not numbered yet, numbered from its row's `numbers`: its numbered
+/// parts take the numbers from the row's lowest on. `None` when their count isn't the
+/// row's span (a row with no numbers fits only a message none of whose parts takes one).
+fn numbered_by_row(
+    mut entry: Entry,
+    numbers: crate::runner::store::message_numbers::Numbers,
+) -> Option<Entry> {
+    let count = crate::neutral::numbered_parts(&entry);
+    let below = match numbers {
+        None if count == 0 => 0,
+        Some((low, high)) if low >= 1 && high >= low && high - low + 1 == count => low - 1,
+        _ => return None,
+    };
+    // Numbering also sets the entry's checksum, which covers its parts' numbers, so an
+    // entry with no numbered part is numbered too.
+    crate::neutral::number(below, std::slice::from_mut(&mut entry));
+    Some(entry)
+}
 
 /// How the runner's index numbers the session's line up to the window's cut, against the
 /// ordinals the whole-transcript read gives the same messages. The index numbers every
@@ -151,21 +206,16 @@ impl Line {
     }
 }
 
-/// How the whole-transcript read numbers the parts of the messages up to a window's cut,
-/// as far as the window's base and the session's move tell without reading them all.
+/// How a read naming part numbers (`tags`) numbers the messages up to a window's cut, as
+/// far as the window's base, the session's move and the numbers requests recorded tell.
 ///
 /// The whole transcript numbers every part one above the part before it, from 1. A
 /// session moved here from another host is the exception
 /// ([`crate::neutral::number_session`]): its moved history, up to the move's own cut,
 /// keeps those positional numbers, and the parts after that cut are numbered from one
 /// above the checkpoint its provider gave. The window's base records the highest number
-/// up to its cut, so the parts after the move's cut (every part, on a session that didn't
-/// move) end at the base's checkpoint, one after another: a run of messages ending at
-/// the cut takes the numbers just below it. A moved history's positional numbers count
-/// every part before them, which only the whole transcript holds, so a message there
-/// takes the numbers recorded for it: by a request that showed it, or, for the move's
-/// cut message, by a whole-transcript read that served it
-/// ([`Runner::record_moved_cut`]).
+/// up to its cut, so the cut's own message ends at the base's checkpoint; any other
+/// message takes the numbers recorded for it by a request that showed it.
 struct Numbering {
     /// The ordinal of the window's cut, and the highest number up to it.
     cut: u64,
@@ -219,52 +269,6 @@ impl Numbering {
             .map(|(entry, recorded)| self.one(entry, recorded))
             .collect()
     }
-
-    /// The entries of `read`, every one from some ordinal up to the cut's, oldest first,
-    /// numbered: those after the move's cut (all of them, on a session that didn't move)
-    /// take the numbers just below the base's checkpoint, one after another; a moved
-    /// history's take the numbers recorded for them, which follow one another too.
-    fn through_cut(&self, read: Vec<(Entry, Recorded)>) -> Result<Vec<Entry>, Why> {
-        let (mut entries, recorded): (Vec<Entry>, Vec<Recorded>) = read.into_iter().unzip();
-        let split = entries.partition_point(|entry| !self.below_checkpoint(entry.ordinal));
-        let after = &mut entries[split..];
-        crate::neutral::number(0, after);
-        let count = after
-            .iter()
-            .filter_map(tagged)
-            .map(|(_, high)| high)
-            .max()
-            .unwrap_or(0);
-        let below = self
-            .checkpoint
-            .checked_sub(count)
-            .ok_or("the window's checkpoint is below the numbers of the messages before it")?;
-        crate::neutral::number(below, after);
-        // A run reaching back past the move's cut holds every part after that cut, so its
-        // numbers start just above the provider's checkpoint.
-        if let Some((_, provided)) = self.moved.filter(|_| split > 0 && !after.is_empty()) {
-            if below != provided {
-                return Err(
-                    "the numbers after a move's cut don't start above its provider's checkpoint",
-                );
-            }
-        }
-        for (entry, recorded) in entries[split..].iter().zip(&recorded[split..]) {
-            self.check(entry, *recorded)?;
-        }
-        let mut last = None;
-        for (entry, recorded) in entries[..split].iter_mut().zip(&recorded[..split]) {
-            *entry = self.one(entry.clone(), *recorded)?;
-            if let Some((low, high)) = tagged(entry) {
-                if last.is_some_and(|last: u64| low != last + 1) {
-                    return Err("the recorded numbers of a moved history's messages don't follow one another");
-                }
-                last = Some(high);
-            }
-        }
-        Ok(entries)
-    }
-
     /// Whether numbered `entry` carries the numbers recorded for it, when any were, and
     /// numbers the base leaves to the messages up to its cut: no higher than its
     /// checkpoint and, after a move's cut, above the provider's.
@@ -292,15 +296,15 @@ impl Numbering {
 impl Runner {
     /// The entries `params`, a `session.entries` read that `window` couldn't answer,
     /// needs from before the window's cut, read from the host, followed by the window's
-    /// own: see the module doc. `Err` says why they can't be read alone, and the caller
-    /// reads the whole transcript instead.
+    /// own: see the module doc. `Err` says why they weren't read alone: the caller reads
+    /// the whole transcript instead ([`NotRead::Whole`]), or refuses the read.
     pub(super) async fn read_before_window(
         &self,
         session_ref: &str,
         session: &SessionRecord,
         params: &Value,
         window: &Window<'_>,
-    ) -> Result<ReadBefore, Why> {
+    ) -> Result<ReadBefore, NotRead> {
         let _span = span("read_before_window");
         let base = window.base;
         let request: ReadRequest = cortexkit_role_compaction::wire::params(params.clone())
@@ -325,19 +329,22 @@ impl Runner {
             })
             .map_err(|_| "the runner's index is unreadable")?;
         let Some(line) = line.filter(|line| line.mapped(line.cut) == Some(base.ordinal)) else {
-            return Err("the runner's index doesn't number the cut as the window does");
+            return Err("the runner's index doesn't number the cut as the window does".into());
         };
-        let numbering = self.numbering(session_ref, session, base, &line)?;
         let mut messages = 0;
+        // When the read started waiting for a message's part numbers, if it did.
+        let mut waits = Waits::default();
         let mut before = match wanted {
             Before::Mids(mids) => {
                 let at = self.indexed(session_ref, session, &mids, &line)?;
-                numbering.each(
-                    self.entries_at(session_ref, session, &at, window, &line, &mut messages)
-                        .await?,
-                )?
+                let read = self
+                    .entries_at(session_ref, session, &at, window, &line, &mut messages)
+                    .await?;
+                self.numbered_from_rows(session_ref, session, read, &line, &mut waits)
+                    .await?
             }
             Before::Tags(tags) => {
+                let numbering = self.numbering(session_ref, session, base, &line)?;
                 self.tagged_before(
                     session_ref,
                     session,
@@ -357,7 +364,7 @@ impl Runner {
                     from,
                     window,
                     &line,
-                    &numbering,
+                    &mut waits,
                     &mut messages,
                 )
                 .await?
@@ -367,11 +374,12 @@ impl Runner {
         // holding nothing yet leaves the cut's entry the newest.
         if window.entries.is_empty() && !before.iter().any(|entry| entry.ordinal == base.ordinal) {
             let at = [(base.ordinal, base.through.clone())];
+            let read = self
+                .entries_at(session_ref, session, &at, window, &line, &mut messages)
+                .await?;
             before.extend(
-                numbering.each(
-                    self.entries_at(session_ref, session, &at, window, &line, &mut messages)
-                        .await?,
-                )?,
+                self.numbered_from_rows(session_ref, session, read, &line, &mut waits)
+                    .await?,
             );
         }
         before.sort_by_key(|entry| entry.ordinal);
@@ -390,10 +398,9 @@ impl Runner {
     /// A session moved here keeps positional numbers for its moved history
     /// ([`crate::neutral::number_session`]). When its first step here renders from its
     /// moved view, no request ever shows those numbers, so none records them, and only
-    /// the whole transcript gives them. A provider reads the move's cut message, the
-    /// newest summary's end, and pages from it on, every time it sets the session up.
-    /// With its numbers recorded, [`Numbering::one`] numbers it on its own, and those
-    /// reads stop reading the whole transcript.
+    /// the whole transcript gives them. A read naming part numbers finds a message by the
+    /// numbers recorded for it ([`Numbering`]); the other reads before the window number
+    /// messages from the runner's numbers table and need no record.
     ///
     /// Only that one message is recorded, because no revert can make its record wrong:
     /// a revert that removes it takes it out of the runner's index, and one that drops
@@ -571,10 +578,10 @@ impl Runner {
         }
         let mids: Vec<String> = mids.into_iter().collect();
         let at = self.indexed(session_ref, session, &mids, line)?;
-        let entries = numbering.each(
-            self.entries_at(session_ref, session, &at, window, line, messages)
-                .await?,
-        )?;
+        let read = self
+            .entries_at(session_ref, session, &at, window, line, messages)
+            .await?;
+        let entries = numbering.each(self.recorded(session_ref, read)?)?;
         let carried = |tag: u64| {
             entries
                 .iter()
@@ -588,12 +595,11 @@ impl Runner {
 
     /// The entries from ordinal `from` on, before the window, read a page at a time until
     /// the `after` read `request` fills its page inside them, or the cut is reached. A
-    /// read from the cut's own entry on reads that one message. While every entry read
-    /// can be numbered on its own ([`Numbering::one`]), the page may end before the cut;
-    /// otherwise every entry up to the cut is read, and numbered from the cut down
-    /// ([`Numbering::through_cut`]). Ordinals are the whole-transcript read's; each is
-    /// looked up in the index at the ordinal `line` gives it there, so the entries the
-    /// runner wrote itself are passed over.
+    /// read from the cut's own entry on reads that one message. Each entry is numbered on
+    /// its own, from its row in the runner's numbers table ([`Self::numbered_from_rows`]).
+    /// Ordinals are the whole-transcript read's; each is looked up in the index at the
+    /// ordinal `line` gives it there, so the entries the runner wrote itself are passed
+    /// over.
     #[allow(clippy::too_many_arguments)]
     async fn range_before(
         &self,
@@ -603,31 +609,19 @@ impl Runner {
         from: u64,
         window: &Window<'_>,
         line: &Line,
-        numbering: &Numbering,
+        waits: &mut Waits,
         messages: &mut usize,
-    ) -> Result<Vec<Entry>, Why> {
+    ) -> Result<Vec<Entry>, NotRead> {
         let base = window.base;
         let limit = match &request.select {
             Select::After { limit, .. } => *limit,
             _ => None,
         };
-        // A read with neither a count nor a size to stop at takes every entry up to the
-        // cut.
-        let span = base.ordinal.saturating_sub(from) + 1;
-        if limit.is_none() && request.max_bytes.is_none() && span > MOST as u64 {
-            return Err("the read takes more entries before the window than one read of the whole transcript costs");
-        }
         let page = limit.map_or(PAGE, |limit| limit.saturating_add(1).clamp(1, PAGE));
         let lineage = session.lineage.clone();
-        // Every entry read, oldest first, with the numbers recorded for it; and the same
-        // entries each numbered on its own, while every one of them can be.
-        let mut read: Vec<(Entry, Recorded)> = Vec::new();
-        let mut alone: Option<Vec<Entry>> = Some(Vec::new());
+        let mut numbered: Vec<Entry> = Vec::new();
         let mut next = from;
         loop {
-            if read.len() >= MOST {
-                return Err("the read takes more entries before the window than one read of the whole transcript costs");
-            }
             let last = next.saturating_add(page - 1).min(base.ordinal);
             let mids = self
                 .store
@@ -642,35 +636,25 @@ impl Runner {
                 .map(|(ordinal, mid)| mid.map(|mid| (ordinal, mid)))
                 .collect::<Option<Vec<_>>>()
                 .ok_or("the runner's index misses an entry before the cut")?;
-            let page = self
+            let read = self
                 .entries_at(session_ref, session, &at, window, line, messages)
                 .await?;
-            alone = alone.and_then(|mut numbered| {
-                numbered.extend(numbering.each(page.clone()).ok()?);
-                Some(numbered)
-            });
-            read.extend(page);
-            if alone
-                .as_ref()
-                .is_some_and(|numbered| page_ends_within(request, numbered))
-            {
-                return Ok(alone.unwrap_or_default());
-            }
-            if last == base.ordinal {
-                break;
+            numbered.extend(
+                self.numbered_from_rows(session_ref, session, read, line, waits)
+                    .await?,
+            );
+            if last == base.ordinal || page_ends_within(request, &numbered) {
+                return Ok(numbered);
             }
             next = last + 1;
         }
-        // Every entry from `from` up to the cut was read.
-        numbering.through_cut(read)
     }
 
     /// The entries of the messages `at`, each the ordinal the whole-transcript read gives
-    /// it and its message id, all before `window`, oldest first, each with the numbers
-    /// requests recorded for it: read from the host, with what each one's mapping reads
-    /// beside it, and mapped as the whole-transcript read maps them. Their parts aren't
-    /// numbered yet ([`Numbering`]). A message after one of them is found in the index at
-    /// the ordinal `line` gives it there.
+    /// it and its message id, all before `window`, oldest first: read from the host, with
+    /// what each one's mapping reads beside it, and mapped as the whole-transcript read
+    /// maps them. Their parts aren't numbered yet. A message after one of them is found in
+    /// the index at the ordinal `line` gives it there.
     async fn entries_at(
         &self,
         session_ref: &str,
@@ -679,7 +663,7 @@ impl Runner {
         window: &Window<'_>,
         line: &Line,
         messages: &mut usize,
-    ) -> Result<Vec<(Entry, Recorded)>, Why> {
+    ) -> Result<Vec<Entry>, Why> {
         let mids: Vec<String> = at.iter().map(|(_, mid)| mid.clone()).collect();
         let mut rows = self.host_messages(session_ref, session, &mids).await?;
         *messages += mids.len();
@@ -745,21 +729,164 @@ impl Runner {
             .await
             .map_err(|_| "the runner's facts about the messages are unreadable")?;
         let results = Results::of(&session.harness, &order, &read);
-        let compaction = self
-            .compaction()
-            .ok_or("this module holds no compaction state")?;
         let mut entries = Vec::with_capacity(at.len());
         for (ordinal, mid) in at {
             let entry = map_one(&session.harness, &rows[mid], *ordinal, &known, &results)?
                 .ok_or("the index holds a message that is no entry")?;
-            let recorded = compaction
-                .sessions
-                .shown_numbers(session_ref, mid)
-                .map_err(|_| "the recorded part numbers are unreadable")?
-                .filter(|(low, _)| *low > 0);
-            entries.push((entry, recorded));
+            entries.push(entry);
         }
         Ok(entries)
+    }
+
+    /// Each of `entries` with the numbers requests recorded for it, if any did.
+    fn recorded(
+        &self,
+        session_ref: &str,
+        entries: Vec<Entry>,
+    ) -> Result<Vec<(Entry, Recorded)>, Why> {
+        let compaction = self
+            .compaction()
+            .ok_or("this module holds no compaction state")?;
+        entries
+            .into_iter()
+            .map(|entry| {
+                let recorded = compaction
+                    .sessions
+                    .shown_numbers(session_ref, &entry.mid)
+                    .map_err(|_| "the recorded part numbers are unreadable")?
+                    .filter(|(low, _)| *low > 0);
+                Ok((entry, recorded))
+            })
+            .collect()
+    }
+
+    /// `entries`, mapped from messages before the window and not numbered yet, each
+    /// numbered from its row in the runner's numbers table: its parts take the numbers
+    /// from the row's lowest on, and must take exactly the row's span. A message without
+    /// a row makes the read wait for the fill of the session's old part numbers, which it
+    /// asks to serve this session first ([`Self::wait_for_numbers`]); a row that doesn't
+    /// fit its message is deleted with every row below it, and filled again, and the read
+    /// waits for it the same way. Each entry is found in the table at the ordinal `line`
+    /// gives it in the index.
+    async fn numbered_from_rows(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        entries: Vec<Entry>,
+        line: &Line,
+        waits: &mut Waits,
+    ) -> Result<Vec<Entry>, NotRead> {
+        let indexed: Vec<u64> = entries
+            .iter()
+            .map(|entry| line.indexed(entry.ordinal))
+            .collect();
+        loop {
+            // Asked for before the rows are read, so a step of the fill that ends between
+            // the read and the wait still wakes it.
+            let progress = self.number_fill.progress.notified();
+            let lineage = session.lineage.clone();
+            let (state, rows) = self
+                .store
+                .read(session_ref, |tx| {
+                    let state = tx
+                        .number_fill_state()?
+                        .filter(|state| state.lineage == lineage);
+                    let rows = indexed
+                        .iter()
+                        .map(|&ordinal| tx.message_number_row(ordinal))
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok((state, rows))
+                })
+                .map_err(|_| "the runner's numbers table is unreadable")?;
+            if let Some((found, expected)) = state.and_then(|state| state.unfillable) {
+                return Err(NotRead::Unfillable { found, expected });
+            }
+            let mut numbered = Vec::with_capacity(entries.len());
+            let mut missing = false;
+            for ((entry, row), &ordinal) in entries.iter().zip(rows).zip(&indexed) {
+                let numbers = match row {
+                    Some((mid, numbers)) if mid == entry.mid => numbers,
+                    _ => {
+                        missing = true;
+                        break;
+                    }
+                };
+                match numbered_by_row(entry.clone(), numbers) {
+                    Some(entry) => numbered.push(entry),
+                    None => {
+                        self.refill_numbers(session_ref, entry, numbers, ordinal);
+                        missing = true;
+                        break;
+                    }
+                }
+            }
+            if !missing {
+                return Ok(numbered);
+            }
+            self.wait_for_numbers(session_ref, waits, progress).await?;
+        }
+    }
+
+    /// A read found the row of `entry`, at index ordinal `ordinal`, holding `numbers`,
+    /// which don't fit the entry's parts: delete that row and every row below it, log and
+    /// count it, and fill them again. A wrong number is never served.
+    fn refill_numbers(
+        &self,
+        session_ref: &str,
+        entry: &Entry,
+        numbers: crate::runner::store::message_numbers::Numbers,
+        ordinal: u64,
+    ) {
+        let parts = crate::neutral::numbered_parts(entry);
+        match self
+            .store
+            .write(session_ref, |tx| tx.refill_numbers_through(ordinal))
+        {
+            Ok(deleted) => {
+                self.number_fill.count_refilled();
+                tracing::warn!(target: "compaction", session = session_ref, mid = %entry.mid,
+                    ordinal, parts, row_low = numbers.map(|(low, _)| low),
+                    row_high = numbers.map(|(_, high)| high), deleted,
+                    "a message's part-number row doesn't fit its parts; the rows from it down are filled again");
+            }
+            Err(error) => {
+                tracing::warn!(target: "compaction", session = session_ref, mid = %entry.mid,
+                    %error, "a message's part-number row doesn't fit its parts, and the rows weren't deleted");
+            }
+        }
+        self.queue_number_fill(session_ref, super::number_fill::Priority::Waited);
+    }
+
+    /// Wait for the fill of `session_ref`'s old part numbers to take a step, having asked
+    /// it to serve this session first and without its pause: until `progress` (taken
+    /// before the caller found a row missing) fires, or the read's wait, which starts at
+    /// its first call here, has lasted [`super::number_fill::NUMBERS_WAIT`]. Past that
+    /// the read is refused as one to ask again ([`NotRead::Filling`]). No lock or store
+    /// write is held meanwhile.
+    async fn wait_for_numbers(
+        &self,
+        session_ref: &str,
+        waits: &mut Waits,
+        progress: tokio::sync::futures::Notified<'_>,
+    ) -> Result<(), NotRead> {
+        let now = tokio::time::Instant::now();
+        let deadline = *waits
+            .deadline
+            .get_or_insert_with(|| now + self.number_fill.wait_bound());
+        if now >= deadline {
+            return Err(NotRead::Filling);
+        }
+        // A fill that stopped without giving the row (one that can't count down from the
+        // window yet) is asked again, but not in a tight loop.
+        if waits.asked && !self.number_fill.busy(session_ref) {
+            tokio::time::sleep_until(deadline.min(now + RECHECK)).await;
+        }
+        waits.asked = true;
+        self.queue_number_fill(session_ref, super::number_fill::Priority::Waited);
+        match tokio::time::timeout_at(deadline, progress).await {
+            Ok(()) => Ok(()),
+            Err(_) => Err(NotRead::Filling),
+        }
     }
 
     /// Messages `mids` of the session, by id, each as [`Self::host_rows`] gives it: from

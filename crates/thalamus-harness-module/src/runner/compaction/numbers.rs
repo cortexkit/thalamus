@@ -4,8 +4,9 @@
 //!
 //! The index's numbers are written as each message is taken in, from that message alone;
 //! a read maps the session's window (or the whole session) and numbers every part in
-//! order. Nothing reads the index's numbers yet, so this check is what shows them right
-//! on live sessions: a message whose stored numbers differ from the mapped ones is
+//! order. A read before the window numbers its messages from the index's numbers
+//! (`before`); this check shows them right on live sessions for every other read too: a
+//! message whose stored numbers differ from the mapped ones is
 //! logged once per module run (`message numbers differ`, with both pairs and no content)
 //! and counted in the module's health (`message_numbers_differ`). Agreement logs
 //! nothing. A message with no row yet is no difference.
@@ -164,7 +165,8 @@ impl Runner {
     }
 
     /// Make `write`, a write of the index's message numbers, which answers how many rows
-    /// it changed. A failure is logged and left: the numbers aren't read yet.
+    /// it changed. A failure is logged and left: a read that finds a row missing waits for
+    /// the fill of old part numbers to write it.
     fn write_message_numbers(
         &self,
         session_ref: &str,

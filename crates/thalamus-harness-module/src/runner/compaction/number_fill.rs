@@ -35,9 +35,14 @@ const AT_ONCE: usize = 2;
 /// The pause between two steps of a session no read waits for.
 const PAUSE: Duration = Duration::from_millis(200);
 
-/// How long a session whose step failed (its host unreadable, say) waits before its fill
-/// is tried again.
+/// How long the fill of old part numbers waits before it is tried again after a step
+/// failed (its host unreadable, say).
 const RETRY: Duration = Duration::from_secs(30);
+
+/// The longest a provider's read waits for the fill to give the part numbers of the
+/// messages it needs. A provider gives each call 30 seconds, so a read refused after
+/// this still reaches it, as one to ask again.
+pub(crate) const NUMBERS_WAIT: Duration = Duration::from_secs(20);
 
 /// How urgently a session's fill is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +69,9 @@ pub(crate) struct Fills {
     unfillable_count: AtomicU64,
     /// How many times a read found a row that doesn't fit its message.
     refilled: AtomicU64,
+    /// [`NUMBERS_WAIT`], unless a test set it shorter.
+    #[cfg(test)]
+    pub(crate) wait: Mutex<Option<Duration>>,
     /// For tests: how many more steps the fill may take (`None`: any number), and what
     /// it read.
     #[cfg(test)]
@@ -209,8 +217,7 @@ impl Fills {
     }
 
     /// Whether `session_ref`'s fill is queued or runs.
-    #[cfg(test)]
-    fn busy(&self, session_ref: &str) -> bool {
+    pub(crate) fn busy(&self, session_ref: &str) -> bool {
         let queue = self.queue();
         queue.active.contains(session_ref)
             || queue.first.iter().any(|queued| queued == session_ref)
@@ -225,6 +232,19 @@ impl Fills {
     /// How many rows reads found not fitting their messages in this run.
     pub(crate) fn refilled(&self) -> u64 {
         self.refilled.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_refilled(&self) {
+        self.refilled.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The longest a read waits for the fill ([`NUMBERS_WAIT`]).
+    pub(crate) fn wait_bound(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(wait) = *self.wait.lock().unwrap() {
+            return wait;
+        }
+        NUMBERS_WAIT
     }
 }
 
