@@ -43,8 +43,9 @@ pub(crate) const SAMPLES: usize = 32;
 /// How long a refused file waits before a pass checks it again.
 pub(crate) const RECHECK: Duration = Duration::from_secs(60);
 
-/// For tests: per session, by reference, the number of batches after which its file
-/// intake stops for good, as a module that stops in the middle of one leaves it.
+/// For tests: keyed by the session's `session_ref`, the number of batches after which
+/// that session's file intake stops for good, as a module that stops in the middle of
+/// one leaves it.
 #[cfg(test)]
 pub(crate) static STOP_AFTER: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, usize>>,
