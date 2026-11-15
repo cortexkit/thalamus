@@ -1011,6 +1011,172 @@ fn chosen(account: &str) -> Result<Value, Value> {
     )
 }
 
+#[tokio::test]
+async fn head_turn_marks_admission_later_questions_and_retries_only_for_a_declaring_router() {
+    for head in [false, true] {
+        for groups in [None, Some(false), Some(true)] {
+            let f = super::super::tests::fixture();
+            let mut binding = super::super::tests::owner();
+            if head {
+                binding.stamp.as_mut().unwrap().kind = subc_protocol::scope::ScopeKind::Head;
+            }
+            let session = binding.session_ref().unwrap();
+            let fake = Fake::new();
+            *fake.capabilities.lock().unwrap() = groups.map(|declares| {
+                if declares {
+                    [cortexkit_role_routing::capabilities::ACCOUNT_HEAD_TURN.to_owned()].into()
+                } else {
+                    Default::default()
+                }
+            });
+            f.runner.set_routing(Relay::new(fake.clone()));
+            send(&f, &binding, &session, "first").await;
+            assert_eq!(
+                f.runner.session(&session).unwrap().unwrap().head_scope,
+                head
+            );
+            for request in ["admission", "later", "later"] {
+                f.runner
+                    .route_account(&session, &account_for(request))
+                    .await;
+            }
+            let asked: Vec<_> = fake
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, method, _)| method == "route.account_for")
+                .map(|(_, _, body)| body.clone())
+                .collect();
+            assert_eq!(asked.len(), 3);
+            for body in asked {
+                assert_eq!(
+                    body.get("head_turn"),
+                    (head && groups == Some(true)).then_some(&json!(true)),
+                    "{body}"
+                );
+                let typed: cortexkit_role_routing::account::AccountForRequest =
+                    serde_json::from_value(body.clone()).unwrap();
+                assert_eq!(serde_json::to_value(typed).unwrap(), body);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn head_turn_existing_unmarked_record_is_marked_before_the_sends_account_question() {
+    let (f, mut binding, session, fake) = started(false).await;
+    f.host.answer(&f.host.only(), "synthetic answer");
+    f.observe(&session).await;
+    let record = f.runner.session(&session).unwrap().unwrap();
+    let mut old = serde_json::to_value(&record).unwrap();
+    assert!(old.get("head_scope").is_none());
+    // Old readers ignore a newer writer's optional record member, and old records
+    // default it to false without changing the scope's persisted ledger identity.
+    old["future_member"] = json!(true);
+    let restored: SessionRecord = serde_json::from_value(old).unwrap();
+    assert!(!restored.head_scope);
+    let ledger = restored.launch.scope.as_ref().unwrap().ledger_id();
+    binding.stamp.as_mut().unwrap().kind = subc_protocol::scope::ScopeKind::Head;
+    *fake.capabilities.lock().unwrap() = Some(["account_head_turn".into()].into());
+    send(&f, &binding, &session, "next").await;
+    let record = f.runner.session(&session).unwrap().unwrap();
+    assert!(record.head_scope);
+    assert_eq!(record.launch.scope.as_ref().unwrap().ledger_id(), ledger);
+    admit(&f, &session).await;
+    let calls = fake.calls.lock().unwrap();
+    let body = &calls
+        .iter()
+        .find(|(_, method, _)| method == "route.account_for")
+        .unwrap()
+        .2;
+    assert_eq!(body["head_turn"], true, "{body}");
+}
+
+#[tokio::test]
+async fn head_turn_scope_updates_require_the_own_scope_at_a_current_or_newer_epoch() {
+    let (f, binding, session, _) = started(false).await;
+    let record = f.runner.session(&session).unwrap().unwrap();
+    let stamp = binding.stamp.unwrap();
+    for mismatch in ["none", "owner", "ref", "older", "same", "newer"] {
+        let mut record = record.clone();
+        let mut candidate = stamp.clone();
+        candidate.kind = subc_protocol::scope::ScopeKind::Head;
+        match mismatch {
+            "owner" => {
+                candidate.owner = Principal::Reserved {
+                    module_id: "other".into(),
+                }
+            }
+            "ref" => candidate.scope_ref = "other".into(),
+            "older" => candidate.scope_epoch = 0,
+            "newer" => candidate.scope_epoch += 1,
+            _ => {}
+        }
+        record.observe_head_scope((mismatch != "none").then_some(&candidate));
+        assert_eq!(
+            record.head_scope,
+            matches!(mismatch, "same" | "newer"),
+            "{mismatch}"
+        );
+        if record.head_scope {
+            candidate.kind = subc_protocol::scope::ScopeKind::Worker;
+            record.observe_head_scope(Some(&candidate));
+            assert!(!record.head_scope);
+        }
+    }
+}
+
+#[tokio::test]
+async fn head_turn_refresh_marks_an_existing_record_from_its_own_scope() {
+    let f = super::super::tests::fixture();
+    let mut binding = super::super::tests::owner();
+    let session = binding.session_ref().unwrap();
+    let plan = super::super::tests::worker_plan();
+    f.call(
+        &binding,
+        "session.send",
+        json!({
+            "prompt": "synthetic prompt", "send_id": "first", "plan": plan
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!f.runner.session(&session).unwrap().unwrap().head_scope);
+    binding.stamp.as_mut().unwrap().kind = subc_protocol::scope::ScopeKind::Head;
+    f.call(
+        &binding,
+        "session.refresh",
+        json!({
+            "plan": plan, "policy": "immediately", "generation": 1
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(f.runner.session(&session).unwrap().unwrap().head_scope);
+}
+
+#[tokio::test]
+async fn head_turn_expired_admission_retry_keeps_the_mark() {
+    let expired = Ok(json!({"account": {"account_id": "a", "credential_id": "c"},
+        "admission": {"state": "expired"}}));
+    let (f, session, routing) = scripted(vec![expired, chosen("a")]).await;
+    let mut binding = super::super::tests::owner();
+    binding.stamp.as_mut().unwrap().kind = subc_protocol::scope::ScopeKind::Head;
+    send(&f, &binding, &session, "marked").await;
+    *routing.capabilities.lock().unwrap() = Some(["account_head_turn".into()].into());
+    let choice = f
+        .runner
+        .route_account(&session, &account_for("retry"))
+        .await;
+    assert_eq!(choice["account_id"], "a");
+    let asked = routing.asked.lock().unwrap();
+    assert_eq!(asked.len(), 2);
+    for body in asked.iter() {
+        assert_eq!(body["head_turn"], true, "{body}");
+    }
+}
+
 /// An account request asks routing under an admission id made from the session and the
 /// plugin's request id, the same for a retry of that request and another for another
 /// request, so routing answers a retry after a stop with the admission it committed.

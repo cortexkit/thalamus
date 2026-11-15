@@ -812,7 +812,11 @@ fn supervise(
                     libc::_exit(73);
                 }
             }
-            child.stop(None)?;
+            // The host has already ended: reap it at once. The stop ladder's SIGTERM and
+            // grace are for a host that still runs; here they would only hold this
+            // supervisor, and the process that launched it and waits for its exit (a
+            // holder, for a keeper), half a second for nothing.
+            child.reap()?;
             let _ = frame(exit, control::DONE, 0);
             if owner.is_some() {
                 let _ = word(owner_fd, -libc::ECHILD);

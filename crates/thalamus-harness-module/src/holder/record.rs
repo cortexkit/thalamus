@@ -197,7 +197,11 @@ pub fn open_launch_log(path: &Path) -> io::Result<(std::fs::File, Option<io::Err
             None
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => Some(error),
+        // Said with both paths: the error alone ("Is a directory", say) may be about either.
+        Err(error) => Some(io::Error::new(
+            error.kind(),
+            format!("moving it to {}: {error}", previous.display()),
+        )),
     };
     let mut options = std::fs::OpenOptions::new();
     options.create(true);

@@ -46,6 +46,30 @@ type Kept = {
   // The system text and the tools the request went out with, for a request joined
   // without the module sending them again.
   head: Head | undefined;
+  // The session's last requests as they went out, oldest first, this one last.
+  earlier: readonly Sent[];
+};
+
+// One request a session sent, kept after the session has sent newer ones: when it went
+// out, the newest stored message it carried, the messages that went out, and what
+// numbering a message appended to it needs. A fork is based on the request that was its
+// head's newest when the fork was prepared (index.ts `forkBase`), and the head may have
+// sent others by the time the fork first asks.
+//
+// Requests joined from the one before share their message objects with it, so a kept
+// request usually costs one array of references. A request rendered in full holds its own
+// copy of the window, which is why only a few are kept.
+export type Sent = {
+  at: number;
+  under: RenderedUnder;
+  through: string | undefined;
+  sent: readonly Message[];
+  next: number | undefined;
+  calls: OpenCalls | undefined;
+  head: Head | undefined;
+  // What else went out with the request and isn't a message (the head's turn notes),
+  // as the caller of `keep` gave it.
+  beside: unknown;
 };
 
 // A request's system text and tools as they were sent.
@@ -132,12 +156,41 @@ function unanswered(messages: readonly Message[]) {
   return open;
 }
 
+// How many of a session's last requests are kept (`Sent`). A fork prepared before more
+// than this many newer requests of its head has no base and is refused; its caller
+// prepares a new fork, which is based on the head's newest request.
+export const REQUESTS_KEPT = 8;
+
 // How many sessions' last requests are kept. A kept request holds every message OpenCode
 // handed over in the session's last request, and nothing says when a session has ended,
 // so the sessions used longest ago are let go: their next request is rendered in full.
 export const SESSIONS_KEPT = 64;
 
-export function createStitcher(sessionsKept: number = SESSIONS_KEPT) {
+// The numbers counting on gives `tail`, the messages appended to a request that left
+// `next` as its first free number and `open` as its unanswered calls: what each message
+// shows, the numbers its own parts took, the first number free after them, and the calls
+// still unanswered. Undefined numbers mean they can't be counted on from that request.
+function numberTail(under: RenderedUnder, tail: readonly Message[], next: number | undefined, open: OpenCalls | undefined):
+  { next: number | undefined; calls: OpenCalls; shown: (number | null)[][]; numbered: Numbered[] } | { not: NotJoined } {
+  const calls: OpenCalls = new Map(open);
+  const shown: (number | null)[][] = [];
+  const numbered: Numbered[] = [];
+  if (under.numbered && tail.length > 0) {
+    if (next === undefined || open === undefined) return { not: "numbers_unknown" };
+    for (const message of tail) {
+      const numbers = numberMessage(message, next, calls, under.marker);
+      if (!numbers) return { not: "result_without_call" };
+      const first: number = next;
+      numbered.push({ id: message.id, given: Array.from({ length: numbers.next - first }, (_, index) => first + index) });
+      shown.push(numbers.shown);
+      next = numbers.next;
+    }
+  }
+  return { next, calls, shown, numbered };
+}
+
+// `now` is the clock a kept request is stamped with, in Unix milliseconds.
+export function createStitcher(sessionsKept: number = SESSIONS_KEPT, now: () => number = Date.now, requestsKept: number = REQUESTS_KEPT) {
   const kept = new Map<string, Kept>();
   return {
     // Whether the request `handed` can be joined from what is kept for `session`, and if
@@ -156,21 +209,9 @@ export function createStitcher(sessionsKept: number = SESSIONS_KEPT) {
         return { not: "earlier_messages_changed" };
       }
       const tail = handed.slice(held);
-      let next = last.next;
-      const calls: OpenCalls = new Map(last.calls);
-      const shown: (number | null)[][] = [];
-      const numbered: Numbered[] = [];
-      if (rendersUnder.numbered && tail.length > 0) {
-        if (next === undefined || last.calls === undefined) return { not: "numbers_unknown" };
-        for (const message of tail) {
-          const numbers = numberMessage(message, next, calls, rendersUnder.marker);
-          if (!numbers) return { not: "result_without_call" };
-          const first = next;
-          numbered.push({ id: message.id, given: Array.from({ length: numbers.next - first }, (_, index) => first + index) });
-          shown.push(numbers.shown);
-          next = numbers.next;
-        }
-      }
+      const counted = numberTail(rendersUnder, tail, last.next, last.calls);
+      if ("not" in counted) return counted;
+      const { next, calls, shown, numbered } = counted;
       const { view, generation, marker, epoch } = rendersUnder;
       const through = last.handed.findLast((message) => typeof message.id === "string" && message.id !== marker)?.id;
       const tells = rendersUnder.numbered && last.next !== undefined && last.calls !== undefined
@@ -196,15 +237,42 @@ export function createStitcher(sessionsKept: number = SESSIONS_KEPT) {
     },
     // Keep a request for the session's next one: what was handed over, what went out,
     // and the system text and tools it went out with. `next` is the first number still
-    // free after it, when that is known.
-    keep(session: string, under: RenderedUnder, handed: readonly Message[], sent: readonly Message[], next: number | undefined, head?: Head) {
+    // free after it, when that is known. `beside` is kept with the request untouched.
+    keep(session: string, under: RenderedUnder, handed: readonly Message[], sent: readonly Message[], next: number | undefined, head?: Head, beside?: unknown) {
+      const calls: OpenCalls | undefined = unanswered(handed).size === 0 ? new Map() : undefined;
+      const through = handed.findLast((message) => typeof message.id === "string" && message.id !== under.marker)?.id;
+      const earlier = [...(kept.get(session)?.earlier ?? []), { at: now(), under, through, sent, next, calls, head, beside }].slice(-requestsKept);
       // Set last, so the map's order is the order of use.
       kept.delete(session);
-      kept.set(session, { under, handed, sent, next, calls: unanswered(handed).size === 0 ? new Map() : undefined, head });
+      kept.set(session, { under, handed, sent, next, calls, head, earlier });
       while (kept.size > sessionsKept) kept.delete(kept.keys().next().value!);
     },
     // The messages kept as handed over for `session`'s last request.
     handed: (session: string) => kept.get(session)?.handed,
+    // Whether any request of `session` is kept. None is for a session that has sent
+    // nothing since this plugin instance was loaded: OpenCode loads a directory's plugins
+    // again after unloading them for an idle hour, and after a restart.
+    keeps: (session: string) => kept.has(session),
+    // The newest request `session` sent at or before `ms` (Unix milliseconds), when it
+    // is still kept.
+    sentBy(session: string, ms: number): Sent | undefined {
+      return kept.get(session)?.earlier.findLast((request) => request.at <= ms);
+    },
+    // The request a session would have sent after `request` if OpenCode had handed it
+    // `extra` next: `request`'s own messages, then `extra` numbered by counting on from
+    // it and rendered as any appended message is. Nothing kept is changed and nothing is
+    // kept for it: a fork is built from this (index.ts `forkBase`).
+    after(request: Sent, extra: readonly Message[]): { head: Head | undefined; render(clean: (text: string) => string, appended: Appended): Message[] } | { not: NotJoined } {
+      const counted = numberTail(request.under, extra, request.next, request.calls);
+      if ("not" in counted) return counted;
+      return {
+        head: request.head,
+        render(clean, appended) {
+          const rendered = counted.shown.length === 0 ? extra : extra.map((message, index) => renderNumbered(message, counted.shown[index]!, clean, request.under.epoch));
+          return [...request.sent, ...appended.finish(rendered, counted.calls)];
+        },
+      };
+    },
     forget(session: string) {
       kept.delete(session);
     },

@@ -513,7 +513,7 @@ impl Tx<'_> {
 
     /// The index entries at ordinals `from..=through` of line `lineage`, oldest first,
     /// their bodies there only when the runner holds them: the caller reads the rest back
-    /// from the harness after its transaction ([`Store::entries_later`]).
+    /// from the harness after its transaction ([`Store::number_fill_entries_later`]).
     pub(crate) fn number_fill_entries(
         &self,
         lineage: &str,
@@ -535,6 +535,32 @@ impl Tx<'_> {
 }
 
 impl Store {
+    /// Read a fill step's contiguous range and its host predecessor in one snapshot,
+    /// then release the connection before asking the host for bodies. Runner-written
+    /// ordinals do not have host ids, so only a host predecessor can anchor the page.
+    pub(crate) async fn number_fill_entries_later(
+        &self,
+        session_ref: &str,
+        lineage: &str,
+        from: u64,
+        through: u64,
+    ) -> Result<Vec<super::entries::Entry>, Error> {
+        let (found, read, previous) = self.snapshot(session_ref, |tx| {
+            let mut found = tx.number_fill_entries(lineage, from, through)?;
+            let previous: Option<String> = tx.tx.query_row(
+                "SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3 AND origin='host' ORDER BY ordinal DESC LIMIT 1",
+                params![session_ref, lineage, from], |row| row.get(0),
+            ).optional()?;
+            let read = tx.body_read(&mut found)?;
+            Ok((found, read, previous))
+        })?;
+        Ok(super::entries::fill_run_bodies_later(found, read, previous).await?)
+    }
+
+    pub(crate) fn number_fill_page_fallbacks(&self) -> u64 {
+        self.content.number_fill_pages.fallbacks()
+    }
+
     /// The sessions whose fill may have work: every live session with rows whose stored
     /// fill isn't finished, or was finished on another history line than its current one.
     #[track_caller]

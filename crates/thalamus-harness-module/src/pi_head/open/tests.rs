@@ -2244,6 +2244,85 @@ async fn routing_is_relayed_for_the_attached_session_only_while_a_run_is_active(
     assert_ne!(status, StatusCode::OK);
 }
 
+#[tokio::test]
+async fn head_turn_pi_send_marks_an_unmarked_record_before_its_account_question() {
+    let f = fixture();
+    let core = adopted_head(&f, "pi-one").await;
+    let key = reference("pi-one");
+    let record = f.endpoint.runner.session(&key).unwrap().unwrap();
+    assert!(
+        !record.head_scope,
+        "attaching without a daemon stamp must not mark a head"
+    );
+    assert!(serde_json::to_value(record)
+        .unwrap()
+        .get("head_scope")
+        .is_none());
+    let token = f
+        .endpoint
+        .sessions
+        .lock()
+        .unwrap()
+        .get("pi-one")
+        .unwrap()
+        .clone();
+    let fake = crate::routing::tests::Fake::new();
+    *fake.capabilities.lock().unwrap() = Some(["account_head_turn".into()].into());
+    f.endpoint
+        .runner
+        .set_routing(crate::routing::Relay::new(fake.clone()));
+    call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.send",
+        json!({
+            "send_id": "head-turn", "prompt": "synthetic prompt"
+        }),
+    )
+    .await
+    .unwrap();
+    given_to_pi(&f, 1).await;
+    assert!(f.endpoint.runner.session(&key).unwrap().unwrap().head_scope);
+    let mut request = payload("pi-one");
+    request["op"] = json!("account_for");
+    request["provider"] = json!("test");
+    request["model"] = json!("pi-model");
+    let (status, reply) = f
+        .endpoint
+        .exchange(&token, shim_v4::PI_ROUTING, request)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(reply["choice"]["account_id"].is_string(), "{reply}");
+    let calls = fake.calls.lock().unwrap();
+    let body = &calls
+        .iter()
+        .find(|(_, method, _)| method == "route.account_for")
+        .unwrap()
+        .2;
+    assert_eq!(body["head_turn"], true, "{body}");
+}
+
+#[tokio::test]
+async fn head_turn_pi_reattach_preserves_the_existing_scope_mark() {
+    let f = fixture();
+    let core = adopted_head(&f, "pi-one").await;
+    let key = reference("pi-one");
+    call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.send",
+        json!({
+            "send_id": "before-reattach", "prompt": "synthetic prompt"
+        }),
+    )
+    .await
+    .unwrap();
+    given_to_pi(&f, 1).await;
+    assert!(f.endpoint.runner.session(&key).unwrap().unwrap().head_scope);
+    open(&f, "pi-one").await;
+    assert!(f.endpoint.runner.session(&key).unwrap().unwrap().head_scope);
+}
+
 /// A Pi started again resumes its session's last model, and the reattach records it as
 /// the session's model; the selection a send without a model runs under stays the model
 /// the first attach reported.

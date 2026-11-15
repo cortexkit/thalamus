@@ -1308,6 +1308,39 @@ impl Runner {
         Ok(Some(super::plan_notes::First::of_plan(&plan)))
     }
 
+    /// The plan the session's last model request was rendered from, with its view's
+    /// version and lowering rules: the applied view over the session's entries, read as
+    /// a step reads them, under the signed floor a step renders by. `None` for a session
+    /// whose plan names no compaction provider.
+    ///
+    /// Unlike [`Self::compaction_step`] this sends the provider nothing (no Setup, no
+    /// ride), applies no waiting view and records no request: a fork of the session is
+    /// based on it (`runner::fork`), and a fork leaves its head as it found it.
+    pub(super) async fn plan_in_force(
+        &self,
+        session_ref: &str,
+    ) -> Result<Option<(crate::neutral::plan::HostPlan, Option<u64>, u32)>, Refusal> {
+        let Some(session) = self.session(session_ref)? else {
+            return Ok(None);
+        };
+        let Some(mut facts) = self.compaction_facts(&session).await? else {
+            return Ok(None);
+        };
+        let Some(compaction) = self.compaction() else {
+            return Ok(None);
+        };
+        facts.signed_floor = self.render_floor(session_ref, &session, None)?;
+        facts.reported_floor =
+            self.reported_floor(session_ref, &session, facts.signed_floor.clone())?;
+        let (entries, window) = self.compaction_entries(session_ref, &session).await?;
+        compaction
+            .sessions
+            .applied_plan(session_ref, &facts, &entries, window.as_ref())
+            .await
+            .map(Some)
+            .map_err(unavailable)
+    }
+
     /// Before a model request of the session: Setup when its provider doesn't manage
     /// it yet, a ride when the request rewrites the cache anyway or wouldn't fit, then
     /// the plan the request renders. `surface` digests the request's system text and

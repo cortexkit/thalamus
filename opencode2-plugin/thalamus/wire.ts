@@ -107,6 +107,10 @@ export type PlanNote = { after: string; texts: string[] };
 export type SurfaceBody = {
   session_id: string; step?: true; at_ms?: number; model?: string; provider?: string; newest?: string;
   held?: import("./stitch.ts").Held; after_tool?: true; fresh_results?: boolean;
+  // Asked for a fork's child session before the fork's first request, by a plugin that
+  // keeps no request of the fork's head: the answer is the head's surface and the plan
+  // its last request was rendered from (`Runner::fork_base`).
+  fork_base?: true;
 };
 export type Surface = {
   managed: true;
@@ -139,11 +143,7 @@ export type Surface = {
   limits?: { max_output_tokens?: number | null; final_step?: boolean };
   turn_notes?: TurnNote[];
   plan_notes?: PlanNote[];
-  // A head's model request is numbered (`opencode2::endpoint`), and the plugin names the
-  // number when it reports what it served (`StepRenderedBody.served`), so the module pairs
-  // the report with this answer.
-  serve_id?: number;
-  // A fork's model request (`runner::fork`): what to rebuild the head's request from.
+  // A fork's model request (`runner::fork`): which request of the head it is based on.
   fork?: ForkStep;
   // The cache policy the request's run renders under, `null` for a provider whose auth
   // plugin the module doesn't hand one to.
@@ -154,21 +154,25 @@ export type Surface = {
   report?: { run_id?: string };
 };
 
-// What a fork's model request is built from: the head's last served request, named by
-// the head's session, the newest stored message the request carried and the compaction
-// marker it was built from, the module's answer to that request's step, and the digest
-// the plugin recorded when it served it. `branch` lists the child session's stored
-// messages that are the fork's earlier questions and answers, and `question` is the one
-// this request asks.
+// What a fork's model request is built from. A fork answers from a base: the newest
+// model request its head had sent when the fork was prepared, as it went out, with the
+// head's answer to it when that answer was finished by then and asks for no tool. The
+// plugin holds that request (stitch.ts keeps each session's last few), and the module
+// can't see it, so the module says which one it is: `head` is the head's session and
+// `based_at_ms` the moment the fork was prepared, in Unix milliseconds on this
+// machine's clock. `at` is the newest message the head stored then; a head that no
+// longer stores it has no base. The plugin takes the base at the fork's first request
+// and keeps it under `id` for the fork's later questions. `branch` lists the child
+// session's stored messages that are the fork's earlier questions and answers, and
+// `question` is the one this request asks. `limits` is the head's output cap.
 export type ForkStep = {
+  id: string;
   head: string;
-  digest: string;
-  parts?: Record<string, string>;
-  newest: string | null;
-  marker: string | null;
-  surface: Surface;
+  at: string;
+  based_at_ms?: number;
   branch: string[];
   question: string;
+  limits?: Surface["limits"];
 };
 
 // POST /oc2/surface/confirm (`Runner::confirm_surface`): the surface after the
@@ -273,13 +277,6 @@ export type StepRenderedBody = {
   };
   // The `after` of each plan note whose anchor message the request no longer carried.
   plan_notes_missing?: string[];
-  // What a head's request handed OpenCode, for forks to rebuild it: the step answer's
-  // `serve_id`, the request's digest (fork.ts `servedDigest`) and each part's
-  // (`servedParts`), the newest stored message it carried, the compaction marker it was
-  // built from, and the model it went to, which a fork's child session is created on.
-  served?: {
-    serve_id: number; digest: string; parts: Record<string, string>; newest: string | null; marker: string | null; model: unknown;
-  };
 };
 
 // POST /oc2/routing (`Runner::route_account`): an auth plugin's account question or

@@ -389,6 +389,57 @@ numbers answer no read yet, so a difference never degrades health. Proven by
 `health::tests::message_numbers_differ_is_reported_without_degrading_health` and
 `runner::compaction::numbers_tests::a_row_that_differs_from_the_mapped_numbers_is_logged_and_counted_once`.
 
+Beside it the metrics report three counts of the background fill that gives the messages
+below a session's compaction cut their part numbers in that index, all since the
+module started:
+
+- `numbers_unfillable`: how many sessions the fill gave up on. It counts each old
+  message's numbered parts down from the session's window, and at the session's first
+  message the count must arrive at number 1 (after a move's cut: one above the move's
+  checkpoint). When it doesn't, the rows the fill wrote are deleted and the session is
+  logged once as a WARN `numbers_unfillable` with both numbers. A session is also given up,
+  until the module starts again, when one of its old messages is no longer stored by
+  its host as it was taken in: that message can't be counted, and it is logged once as
+  a WARN `numbers_unfillable` naming the message.
+- `message_numbers_refilled`: how many times a read found a row that didn't fit its
+  message and had the rows from there down filled again.
+- `number_fill_page_fallbacks`: how many OpenCode 2 fill reads fell back from a list
+  page to reading the still-missing message ids. The host lists every row; the index
+  holds only the rows making up the model's transcript. Other rows, including rows
+  past the wanted range, are ignored. Pages continue after their last host row in
+  sequence order, not lexical id order, with at most 72 rows requested (missing ids
+  plus eight). An empty page, more rows than requested, no progress, a refused cursor
+  or host error triggers the fallback, as does wanted ids arriving in another order
+  than the index records (named in the reason). A last row lacking its continuation
+  id is unusable too. Every used body still passes the intake digest check. Each
+  fallback logs a DEBUG with the session and reason; the first per session and module
+  run also logs a WARN.
+
+None degrades health. Proven by
+`health::tests::message_numbers_differ_is_reported_without_degrading_health` and
+`runner::compaction::number_fill_tests`.
+
+When the runner is ready, the metrics also report `hook_times`: for OpenCode 2 and Pi,
+how long the plugin's or extension's hook took before each model request, as the hook
+itself reported after the request went out. Each host that reported a request since the
+module started has an object named after its harness:
+
+```json
+{"opencode2": {"requests": 2048, "asked": 180,
+  "hook_ms": {"p50": 1, "p95": 70, "p99": 240},
+  "asked_hook_ms": {"p50": 66, "p95": 310, "p99": 570},
+  "unasked_hook_ms": {"p50": 1, "p95": 2, "p99": 4}}}
+```
+
+`requests` is how many of the host's newest requests are counted (at most 2,048) and
+`asked` how many of them asked the module what to send. The percentiles are whole
+milliseconds by the host process's clock: of all counted requests, of those that asked,
+and of those that went out without asking (only OpenCode 2 has such requests today). A
+group with no request is left out, a host with no report is absent, and a module restart
+starts the count again. The values are kept in memory only and never degrade health.
+Proven by `health::tests::hook_times_are_reported_per_host_without_degrading_health`
+and the tests in `runner::hook_times`.
+
 `opencode_sign_in` degrades when a configured sign-in failed at the shared OpenCode 2
 server's last start. Its reason lists every failure, naming the sign-in's optional
 `plugin` config field (or `(unspecified)`), provider and method, for example

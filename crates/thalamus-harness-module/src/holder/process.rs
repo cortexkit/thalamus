@@ -33,6 +33,32 @@ use tokio::sync::mpsc;
 /// [`thalamus_host_supervisor::NOTICE_MARGIN`].
 pub const WATCH_POLL: Duration = Duration::from_millis(50);
 
+/// How long after its host's end the holder waits, at most, for the copies of the host's
+/// output to finish before it exits.
+///
+/// The copies run on threads (and, for a host that speaks line records, a task) that read
+/// the host's pipes, while the host's end is known from its keeper. When the holder exits it
+/// takes the copies with it, so what the host wrote just before it ended (often what says
+/// why it ended) would be lost if a copy hadn't caught up. A pipe ends only once every
+/// process holding it is gone, and a process the host started may hold it for good, so the
+/// wait is bounded. The wait runs alongside the holder's wait for its keeper, from the
+/// moment the host's end is known, so a holder whose copies are done leaves no later.
+///
+/// The bound is the room the module's stop arithmetic leaves between a host's end and its
+/// holder being gone, `thalamus_host_supervisor::REAP_MARGIN` plus `NOTICE_MARGIN`
+/// (`opencode2::STOP_WITHIN`, and the hosted Pi's sum beside it in `wire.rs`), less the two
+/// polls that can pass before the holder acts: one [`WATCH_POLL`] until it learns of the
+/// host's end, one [`OUTPUT_POLL`] until it sees the bound has passed. So a holder still
+/// waiting for a copy at the bound is gone within that room, not just after it.
+pub const OUTPUT_BOUND: Duration = thalamus_host_supervisor::REAP_MARGIN
+    .saturating_add(thalamus_host_supervisor::NOTICE_MARGIN)
+    .saturating_sub(WATCH_POLL)
+    .saturating_sub(OUTPUT_POLL);
+
+/// How often the holder looks whether the copies of its host's output have finished, while
+/// it waits for them before it exits: short, so a copy finishing barely delays the exit.
+const OUTPUT_POLL: Duration = Duration::from_millis(10);
+
 /// With no module instance attached for this long, the holder stops its host and exits:
 /// the backstop for a restart whose new instance never attaches. The daemon ends the whole
 /// containment on every terminal stop, so this only matters when it doesn't.
@@ -279,12 +305,19 @@ fn run_inner() -> io::Result<i32> {
         Some(_) => Some(std::net::TcpListener::bind(("127.0.0.1", 0))?),
         None => None,
     };
-    let launched = launch_host(&spec, &writer, plugin_env)?;
+    let mut launched = launch_host(&spec, &writer, plugin_env)?;
     overrides::pause("holder:after_start");
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
-        .build()?;
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            launched.stop_if_keeper_lost(&writer, &error);
+            return Err(error);
+        }
+    };
     runtime.block_on(serve(
         spec, writer, secret, listener, launched, plugin, proxy,
     ))
@@ -330,8 +363,28 @@ struct LaunchedHost {
     control: Option<HostControl>,
     /// The host's stdin and stdout, for a host that speaks line records on them.
     rpc: Option<(std::process::ChildStdin, std::process::ChildStdout)>,
+    /// The copies of the host's output started so far ([`Follower`]).
+    followers: Vec<(&'static str, Follower)>,
     #[cfg(target_os = "linux")]
     host_pin: HostPin,
+}
+
+/// A copy of one of the host's output streams (into its log, or into events for a host that
+/// speaks line records), running until the stream ends. The holder keeps every one so that
+/// it leaves only once they have copied what the host wrote before it ended
+/// ([`OUTPUT_BOUND`]).
+enum Follower {
+    Thread(std::thread::JoinHandle<()>),
+    Task(tokio::task::JoinHandle<()>),
+}
+
+impl Follower {
+    fn is_finished(&self) -> bool {
+        match self {
+            Self::Thread(thread) => thread.is_finished(),
+            Self::Task(task) => task.is_finished(),
+        }
+    }
 }
 
 /// The host held by a pidfd opened while its keeper held it unreaped, verified against its
@@ -481,6 +534,7 @@ fn launch_host(
     drop(inherited);
     let output = keeper.stdout.take();
     let input = keeper.stdin.take();
+    let mut followers = Vec::new();
     match (keeper.stderr.take(), &spec.stderr) {
         (Some(stderr), Some(own)) => {
             let file = {
@@ -494,12 +548,14 @@ fn launch_host(
                 options.open(&own.path)?
             };
             let limit = own.limit;
-            std::thread::Builder::new()
+            let copy = std::thread::Builder::new()
                 .name("holder-host-stderr".into())
                 .spawn(move || copy_capped(stderr, file, limit))?;
+            followers.push(("stderr", Follower::Thread(copy)));
         }
         (Some(stderr), None) => {
-            log.follow(stderr, "stderr", |_| {})?;
+            let copy = log.follow(stderr, "stderr", |_| {})?;
+            followers.push(("stderr", Follower::Thread(copy)));
         }
         (None, _) => {}
     }
@@ -534,41 +590,111 @@ fn launch_host(
     overrides::pause("holder:after_host_record");
     #[cfg(all(feature = "test-support", debug_assertions))]
     super::request_recorder::lifecycle("HOST_START", 0, Some(&started));
-    watch.start()?;
-    if spec.rpc {
-        let (Some(input), Some(output)) = (input, output) else {
-            return Err(io::Error::other(
-                "the host's stdin and stdout were not piped",
-            ));
-        };
-        return Ok(LaunchedHost {
-            watch,
-            control: None,
-            rpc: Some((input, output)),
-            #[cfg(target_os = "linux")]
-            host_pin,
-        });
-    }
-    let control = match (&spec.control, output, password) {
-        (Some(control), Some(output), Some(password)) => Some(HostControl::follow(
-            output,
-            &log,
-            &control.username,
-            &password,
-        )?),
-        (_, Some(output), _) => {
-            log.follow(output, "stdout", |_| {})?;
-            None
-        }
-        _ => None,
-    };
-    Ok(LaunchedHost {
+    let mut launched = LaunchedHost {
         watch,
-        control,
+        control: None,
         rpc: None,
+        followers,
         #[cfg(target_os = "linux")]
         host_pin,
-    })
+    };
+    let started = (|| -> io::Result<()> {
+        launched.watch.start()?;
+        if spec.rpc {
+            let (Some(input), Some(output)) = (input, output) else {
+                return Err(io::Error::other(
+                    "the host's stdin and stdout were not piped",
+                ));
+            };
+            launched.rpc = Some((input, output));
+            return Ok(());
+        }
+        launched.control = match (&spec.control, output, password) {
+            (Some(control), Some(output), Some(password)) => {
+                let (control, copy) =
+                    HostControl::follow(output, &log, &control.username, &password)?;
+                launched.followers.push(("stdout", Follower::Thread(copy)));
+                Some(control)
+            }
+            (_, Some(output), _) => {
+                let copy = log.follow(output, "stdout", |_| {})?;
+                launched.followers.push(("stdout", Follower::Thread(copy)));
+                None
+            }
+            _ => None,
+        };
+        Ok(())
+    })();
+    if let Err(error) = started {
+        launched.stop_if_keeper_lost(writer, &error);
+        return Err(error);
+    }
+    Ok(launched)
+}
+
+impl LaunchedHost {
+    /// Make sure a failed start leaves no host running that nothing can stop.
+    ///
+    /// Once the keeper has been told to let the host run, the host may be running. While
+    /// the keeper lives, a holder that exits is no danger: the keeper sees its holder go and
+    /// stops the host. But the holder watches its keeper only once it serves, so a keeper
+    /// that died during the start (killed after it let the host run and before its
+    /// acknowledgement arrived, say) would leave the host running with no keeper and, once
+    /// the holder exits on the failure, no holder: nothing would ever stop it, and the
+    /// module could start no other host for the id while it runs. So when the keeper is
+    /// gone, or its state can't be read, the holder stops the host itself, the way
+    /// [`Holder::keeper_lost`] does, and records the end as `keeper_lost` before it exits.
+    fn stop_if_keeper_lost(&mut self, writer: &RecordWriter, failure: &io::Error) {
+        let Some(host) = writer.snapshot().host.map(|host| host.identity) else {
+            return;
+        };
+        let keeper = match self.watch.supervisor_exit() {
+            Ok(None) => return,
+            Ok(Some(status)) => format!("exited ({status})"),
+            Err(error) => format!("can't be read ({error})"),
+        };
+        log_line!(
+            "holder_start_keeper_lost: the start failed ({failure}) and the keeper {keeper}; the holder stops host {} itself",
+            host.pid
+        );
+        // The same ladder as the keeper's and as `Holder::keeper_lost`: SIGTERM, SIGKILL after
+        // the keeper's grace, then the margin within which whatever now parents the host
+        // reaps it.
+        if self.signal_lost_host(&host, TERM) {
+            std::thread::sleep(thalamus_host_supervisor::KEEPER_GRACE);
+            if !proven_gone(&host) {
+                self.signal_lost_host(&host, KILL);
+            }
+            let deadline = Instant::now() + thalamus_host_supervisor::REAP_MARGIN;
+            while !proven_gone(&host) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        if !proven_gone(&host) {
+            log_line!("holder_start_host_not_proven_gone: host {}", host.pid);
+        }
+        if let Err(error) = writer.update(|record| {
+            record.stopped = true;
+            record.exit_reason = Some(ExitReason::KeeperLost);
+            record.exit_status = None;
+        }) {
+            log_line!("holder_record_write_failed: {error}");
+        }
+    }
+
+    /// Signal the host after its keeper died: whether it could be signalled.
+    #[cfg(target_os = "linux")]
+    fn signal_lost_host(&self, host: &ProcessIdentity, signal: i32) -> bool {
+        signal_lost(&self.host_pin, host, signal)
+    }
+
+    /// Signal the host after its keeper died: by its pid, after re-checking its identity, on
+    /// a system with no process handles ([`Holder::signal_lost_host`]).
+    #[cfg(not(target_os = "linux"))]
+    fn signal_lost_host(&self, host: &ProcessIdentity, signal: i32) -> bool {
+        let _ = signal_process(host, signal);
+        true
+    }
 }
 
 /// Copy the host's stderr to `log`, keeping its first `limit` bytes and reading on past
@@ -628,6 +754,8 @@ struct State {
     stopping: Option<ExitReason>,
     /// The host has ended; the holder exits once its notice is delivered.
     ended: bool,
+    /// When the holder learnt of the host's end, which starts [`OUTPUT_BOUND`].
+    ended_at: Option<Instant>,
     /// Since when no instance is attached; `None` while one is.
     detached_since: Option<Instant>,
     next_connection: u64,
@@ -710,6 +838,9 @@ pub(super) struct Holder {
     control: Option<HostControl>,
     /// The host's stdin, for a host that speaks line records.
     rpc: Option<Arc<Rpc>>,
+    /// The copies of the host's output, waited for before the holder exits
+    /// ([`OUTPUT_BOUND`]).
+    followers: Mutex<Vec<(&'static str, Follower)>>,
     #[cfg(target_os = "linux")]
     host_pin: HostPin,
     /// The host-call listener's grants, for a host with a control listener.
@@ -750,6 +881,20 @@ fn signal_pinned<P, E: std::fmt::Display>(
             false
         }
     }
+}
+
+/// Signal `host` through `pin` ([`signal_pinned`]): through its verified descriptor, or by
+/// its re-checked pid on a system with none. Whether a signal could be sent.
+#[cfg(target_os = "linux")]
+fn signal_lost(pin: &HostPin, host: &ProcessIdentity, signal: i32) -> bool {
+    signal_pinned(
+        pin,
+        signal,
+        |pin, signal| pin.signal(signal),
+        |signal| {
+            let _ = signal_process(host, signal);
+        },
+    )
 }
 
 impl Holder {
@@ -1213,14 +1358,7 @@ impl Holder {
     /// Signal the host for a polite stop or after keeper loss: whether it can be signalled.
     #[cfg(target_os = "linux")]
     fn signal_lost_host(&self, host: &ProcessIdentity, signal: i32) -> bool {
-        signal_pinned(
-            &self.host_pin,
-            signal,
-            |pin, signal| pin.signal(signal),
-            |signal| {
-                let _ = signal_process(host, signal);
-            },
-        )
+        signal_lost(&self.host_pin, host, signal)
     }
 
     /// Signal the host for a polite stop or after keeper loss: whether it can be signalled.
@@ -1250,6 +1388,7 @@ impl Holder {
         }
         let mut state = self.state();
         state.ended = true;
+        state.ended_at = Some(Instant::now());
         log_line!(
             "holder_host_ended: phase={} status={status:?}",
             state.stop_phase.unwrap_or("unexpected")
@@ -1267,6 +1406,35 @@ impl Holder {
             let _ = attached.sender.send(FromHolder::Exit(notice));
         }
     }
+
+    /// Wait until every copy of the host's output has finished, at most until
+    /// [`OUTPUT_BOUND`] after the host's end became known. A copy still running then is
+    /// logged by its stream: the rest of that stream is lost when the holder exits.
+    async fn output_copied(&self) {
+        let deadline = self.state().ended_at.unwrap_or_else(Instant::now) + OUTPUT_BOUND;
+        loop {
+            let running: Vec<&'static str> = self
+                .followers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .filter(|(_, follower)| !follower.is_finished())
+                .map(|(stream, _)| *stream)
+                .collect();
+            if running.is_empty() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                for stream in running {
+                    log_line!(
+                        "holder_host_output_cut_short: the host's {stream} was still being copied {OUTPUT_BOUND:?} after the host's end; the rest of it is not kept"
+                    );
+                }
+                return;
+            }
+            tokio::time::sleep(OUTPUT_POLL).await;
+        }
+    }
 }
 
 // Every argument is one of the holder's parts, each made on the main thread before the
@@ -1276,35 +1444,61 @@ async fn serve(
     writer: RecordWriter,
     secret: String,
     listener: std::net::TcpListener,
-    launched: LaunchedHost,
+    mut launched: LaunchedHost,
     plugin: Option<(std::net::TcpListener, String)>,
     proxy: Option<std::net::TcpListener>,
 ) -> io::Result<i32> {
+    // Everything here that can fail runs before the holder watches its keeper, so a failure
+    // first makes sure the host isn't left running with nothing to stop it.
+    type Prepared = (
+        Option<Arc<Rpc>>,
+        Option<std::process::ChildStdout>,
+        tokio::net::TcpListener,
+        Option<(tokio::net::TcpListener, Arc<super::proxy::Proxy>)>,
+        Option<(tokio::net::TcpListener, String)>,
+    );
+    let prepared = (|| -> io::Result<Prepared> {
+        let (rpc, stdout) = match launched.rpc.take() {
+            Some((stdin, stdout)) => (Some(Arc::new(Rpc::new(stdin)?)), Some(stdout)),
+            None => (None, None),
+        };
+        listener.set_nonblocking(true)?;
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        let proxy = match proxy {
+            Some(proxy) => {
+                proxy.set_nonblocking(true)?;
+                let endpoint = format!("http://{}", proxy.local_addr()?);
+                Some((
+                    tokio::net::TcpListener::from_std(proxy)?,
+                    Arc::new(super::proxy::Proxy::new(endpoint)),
+                ))
+            }
+            None => None,
+        };
+        let plugin = match plugin {
+            Some((listener, token)) => {
+                listener.set_nonblocking(true)?;
+                Some((tokio::net::TcpListener::from_std(listener)?, token))
+            }
+            None => None,
+        };
+        Ok((rpc, stdout, listener, proxy, plugin))
+    })();
+    let (rpc, stdout, listener, proxy, plugin) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            launched.stop_if_keeper_lost(&writer, &error);
+            return Err(error);
+        }
+    };
     #[cfg(target_os = "linux")]
     let host_pin = launched.host_pin;
     let LaunchedHost {
         watch,
         control,
-        rpc,
+        followers,
         ..
     } = launched;
-    let (rpc, stdout) = match rpc {
-        Some((stdin, stdout)) => (Some(Arc::new(Rpc::new(stdin)?)), Some(stdout)),
-        None => (None, None),
-    };
-    listener.set_nonblocking(true)?;
-    let listener = tokio::net::TcpListener::from_std(listener)?;
-    let proxy = match proxy {
-        Some(proxy) => {
-            proxy.set_nonblocking(true)?;
-            let endpoint = format!("http://{}", proxy.local_addr()?);
-            Some((
-                tokio::net::TcpListener::from_std(proxy)?,
-                Arc::new(super::proxy::Proxy::new(endpoint)),
-            ))
-        }
-        None => None,
-    };
     let holder = Arc::new(Holder {
         term_grace: spec.term_grace,
         host_end: tokio::sync::Notify::new(),
@@ -1322,6 +1516,7 @@ async fn serve(
         done: tokio::sync::Notify::new(),
         control,
         rpc,
+        followers: Mutex::new(followers),
         #[cfg(target_os = "linux")]
         host_pin,
         ops: Mutex::new(OpTable::default()),
@@ -1329,8 +1524,6 @@ async fn serve(
         ops_changed: tokio::sync::Notify::new(),
     });
     if let Some((listener, token)) = plugin {
-        listener.set_nonblocking(true)?;
-        let listener = tokio::net::TcpListener::from_std(listener)?;
         tokio::spawn(super::plugin::serve(listener, token, holder.clone()));
     }
     if let Some((listener, proxy)) = proxy {
@@ -1347,10 +1540,17 @@ async fn serve(
     if let Some(stdout) = stdout {
         // A host that speaks line records announces nothing: it runs once recorded.
         holder.write_inventory(None);
-        let holder = holder.clone();
-        tokio::spawn(async move {
-            super::rpc::follow(stdout, |line| holder.host_line(line)).await;
-        });
+        let copy = {
+            let holder = holder.clone();
+            tokio::spawn(async move {
+                super::rpc::follow(stdout, |line| holder.host_line(line)).await;
+            })
+        };
+        holder
+            .followers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(("stdout", Follower::Task(copy)));
     }
     if let Some(path) = spec.control.as_ref().and_then(|c| c.events_path.clone()) {
         let holder = holder.clone();
@@ -1386,24 +1586,28 @@ async fn serve(
         }
     }
     // Give the delivered notice a moment to leave, then wait for the keeper to finish its
-    // ladder and exit, so the holder never leaves before its keeper.
+    // ladder and exit, so the holder never leaves before its keeper; and, alongside, for
+    // the copies of the host's output to finish, so what the host wrote last isn't lost.
     tokio::time::sleep(Duration::from_millis(100)).await;
     accepter.abort();
     watcher.abort();
-    let deadline = tokio::time::Instant::now()
-        + thalamus_host_supervisor::KEEPER_GRACE
-        + thalamus_host_supervisor::REAP_MARGIN;
-    while tokio::time::Instant::now() < deadline {
-        let exited = holder
-            .watch
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .supervisor_exit();
-        if !matches!(exited, Ok(None)) {
-            break;
+    let keeper_gone = async {
+        let deadline = tokio::time::Instant::now()
+            + thalamus_host_supervisor::KEEPER_GRACE
+            + thalamus_host_supervisor::REAP_MARGIN;
+        while tokio::time::Instant::now() < deadline {
+            let exited = holder
+                .watch
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .supervisor_exit();
+            if !matches!(exited, Ok(None)) {
+                break;
+            }
+            tokio::time::sleep(WATCH_POLL).await;
         }
-        tokio::time::sleep(WATCH_POLL).await;
-    }
+    };
+    tokio::join!(keeper_gone, holder.output_copied());
     Ok(0)
 }
 

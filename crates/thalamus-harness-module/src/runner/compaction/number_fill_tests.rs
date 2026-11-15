@@ -10,6 +10,8 @@ use serde_json::Value;
 use super::number_fill::Priority;
 use super::rig::{mid, surface, Rig, Shape};
 
+mod pages;
+
 /// The newest row before row `before` that is a model step's own row.
 fn step_row(rows: &[Value], before: usize) -> usize {
     (0..before)

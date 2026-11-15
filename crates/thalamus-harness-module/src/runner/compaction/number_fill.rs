@@ -7,7 +7,7 @@
 //! the table existed (or moved here from another host) have none, and this fill gives
 //! them theirs, once per session: walking down from the oldest row of the run that
 //! reaches the window, 64 messages a step, it reads those messages' bodies from the host
-//! by id, counts each one's numbered parts as the intake does
+//! in host-consecutive runs, counts each one's numbered parts as the intake does
 //! ([`crate::runner::store::entry_codec::EntryCodec::numbered_parts`]), and writes their
 //! rows in one short store write. What the walk does next, and how it checks its count
 //! at the end, is the store's (`store::number_fill`), which also keeps where it got to,
@@ -29,8 +29,11 @@ use std::time::Duration;
 use super::Runner;
 use crate::runner::store::number_fill::{Counted, Next};
 
-/// How many sessions fill at once.
-const AT_ONCE: usize = 2;
+/// One session fills at a time. Measured on a real OpenCode 2 server with a second
+/// agent taking turns on it while the fill ran: two fills at once lowered neither the
+/// server's peak CPU nor that agent's slower turns (their 95th percentile). Nothing
+/// waits for this background work, so it takes the gentler setting and longer overall.
+const AT_ONCE: usize = 1;
 
 /// The pause between two steps of a session no read waits for.
 const PAUSE: Duration = Duration::from_millis(200);
@@ -310,11 +313,18 @@ impl Runner {
         if !cut {
             return;
         }
+        // A stored state that names a line the session has left says nothing about its
+        // current one.
+        let lineage = match self.session(session_ref) {
+            Ok(Some(session)) => session.lineage,
+            _ => return,
+        };
         let settled = self
             .store
             .read(session_ref, |tx| tx.number_fill_state())
             .ok()
             .flatten()
+            .filter(|state| state.lineage == lineage)
             .is_some_and(|state| state.filled || state.unfillable.is_some());
         if !settled {
             self.queue_number_fill(session_ref, Priority::Front);
@@ -336,6 +346,28 @@ impl Runner {
                     break;
                 }
                 Ok(Step::Stopped) => break,
+                // A message whose body its host no longer stores as it was taken in can't
+                // be counted, and trying again reads the same body. The fill gives the
+                // session up until the module starts again: logged and counted once.
+                Err(error)
+                    if error
+                        .starts_with(cortexkit_role_llm_runner::errors::SERVED_BYTES_CHANGED) =>
+                {
+                    let first = self
+                        .number_fill
+                        .unfillable
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(session_ref.to_owned());
+                    if first {
+                        self.number_fill
+                            .unfillable_count
+                            .fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(target: "compaction", session = session_ref, %error,
+                            "numbers_unfillable: a message below the session's window changed in its host's store since it was taken in, so the old messages past it can't be counted; the fill stops for this session");
+                    }
+                    break;
+                }
                 Err(error) => {
                     tracing::warn!(target: "compaction", session = session_ref, %error,
                         retry_in_ms = RETRY.as_millis() as u64,
@@ -514,11 +546,9 @@ impl Runner {
         let lineage = session.lineage.clone();
         let codec = crate::runner::store::entry_codec::for_session(session)
             .map_err(|error| error.to_string())?;
-        let ((), entries) = self
+        let entries = self
             .store
-            .entries_later(session_ref, false, |tx| {
-                Ok(((), tx.number_fill_entries(&lineage, from, through)?))
-            })
+            .number_fill_entries_later(session_ref, &lineage, from, through)
             .await
             .map_err(|error| error.to_string())?;
         if entries.len() as u64 != through - from + 1
@@ -612,5 +642,23 @@ impl Runner {
     /// The fill's queue and hold, for tests.
     pub(crate) fn number_fills(&self) -> &Fills {
         &self.number_fill
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    #[test]
+    fn number_fill_starts_only_one_background_worker() {
+        let fills = Fills::default();
+        assert!(fills.ask("first", Priority::Background));
+        assert!(!fills.ask("second", Priority::Background));
+        assert_eq!(fills.take().as_deref(), Some("first"));
+        fills.stopped("first", false);
+        assert_eq!(fills.take().as_deref(), Some("second"));
+        fills.stopped("second", false);
+        assert_eq!(fills.take(), None);
+        assert_eq!(fills.queue().workers, 0);
     }
 }

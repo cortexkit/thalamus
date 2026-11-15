@@ -48,14 +48,25 @@ for name in sys.stdin.buffer.read().split(b"\0"):
   test -z "$(git -C "$destination" status --porcelain)"
 }
 
+# Each archived tree builds into its own target/ folder, whatever CARGO_TARGET_DIR the
+# job was started with. A build runner may set one target folder for a whole job. This
+# script builds the module twice, from two trees of this workspace at different commits
+# (the current build and the next one the swap case places over it). Sharing one target
+# folder lets cargo reuse the first tree's build-script output for the second, so both
+# binaries report the same commit and the swap case finds no second build.
 target_directory() {
-  cargo metadata --locked --offline --no-deps --format-version 1 --manifest-path "$1/Cargo.toml" \
-    | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])'
+  printf '%s/target\n' "$1"
+}
+
+build_in_own_target() {
+  local source=$1
+  shift
+  CARGO_TARGET_DIR="$(target_directory "$source")" nice -n 10 cargo build --locked --offline --release --manifest-path "$source/Cargo.toml" "$@"
 }
 
 archive_tree "$SUBC_REPOSITORY" "$PIN" "$WORK/subconscious"
 export THALAMUS_SUBCONSCIOUS_ROOT="$WORK/subconscious"
-nice -n 10 cargo build --locked --offline --release --manifest-path "$THALAMUS_SUBCONSCIOUS_ROOT/Cargo.toml" -p subc-core --bin ck-subc --bin ck
+build_in_own_target "$THALAMUS_SUBCONSCIOUS_ROOT" -p subc-core --bin ck-subc --bin ck
 mkdir -p "$WORK/bin"
 cp "$(target_directory "$THALAMUS_SUBCONSCIOUS_ROOT")/release/ck-subc" "$WORK/bin/ck-subc"
 cp "$(target_directory "$THALAMUS_SUBCONSCIOUS_ROOT")/release/ck" "$WORK/bin/ck"
@@ -64,7 +75,7 @@ printf 'pinned daemon source: %s (%s)\n' "$PIN" "$(git -C "$THALAMUS_SUBCONSCIOU
 
 build_card() {
   local source=$1 label=$2 output=$WORK/bin/$2/ck-thalamus-harness
-  nice -n 10 cargo build --locked --offline --release --manifest-path "$source/Cargo.toml" -p thalamus-harness-module --bin ck-thalamus-harness
+  build_in_own_target "$source" -p thalamus-harness-module --bin ck-thalamus-harness
   mkdir -p "$(dirname "$output")"
   cp "$(target_directory "$source")/release/ck-thalamus-harness" "$output"
   source "$ROOT/scripts/stage-compatibility.sh"

@@ -2613,6 +2613,7 @@ async fn warm_account_params_are_recorded_from_the_real_serializer() {
 #[tokio::test]
 async fn a_fork_admission_asks_for_the_heads_account_and_is_released_on_its_own() {
     let fake = Fake::new();
+    *fake.capabilities.lock().unwrap() = Some(["account_head_turn".into()].into());
     let relay = Relay::new(fake.clone());
     let requested = Choice {
         account_id: "a".into(),
@@ -2697,6 +2698,89 @@ async fn a_fork_admission_asks_for_the_heads_account_and_is_released_on_its_own(
         panic!("admitted");
     };
     assert_eq!(fast.service_tier.as_deref(), Some("fast"));
+}
+
+#[tokio::test]
+async fn head_turn_account_params_are_recorded_from_the_real_serializer() {
+    use sha2::{Digest, Sha256};
+    let fake = Fake::new();
+    *fake.capabilities.lock().unwrap() = Some(["account_head_turn".into()].into());
+    let relay = Relay::new(fake.clone());
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/routing-head-turn-v1");
+    let rewrite = std::env::var_os("THALAMUS_WRITE_HEAD_TURN_VECTORS").is_some();
+    let mut sums = String::new();
+    for (name, session, id, head) in [
+        (
+            "head-admission.json",
+            "synthetic-head-session",
+            "synthetic-admission",
+            true,
+        ),
+        (
+            "head-later-question.json",
+            "synthetic-head-session",
+            "synthetic-later",
+            true,
+        ),
+        (
+            "non-head-admission.json",
+            "synthetic-worker-session",
+            "synthetic-worker-admission",
+            false,
+        ),
+    ] {
+        let selection = relay
+            .select_with_hint_until(
+                session,
+                "synthetic-run",
+                "anthropic",
+                "synthetic-model",
+                None,
+                None,
+                None,
+                Some(id.into()),
+                head,
+                tokio::time::Instant::now() + TIMEOUT,
+                || 100,
+            )
+            .await;
+        assert!(matches!(selection.admission, Admission::Chosen(_)));
+        let params = fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(_, method, _)| method == "route.account_for")
+            .unwrap()
+            .2
+            .clone();
+        let typed = cortexkit_role_routing::account::AccountForRequest::new(
+            "anthropic",
+            "synthetic-model",
+            session,
+            id,
+        )
+        .with_head_turn(head);
+        assert_eq!(params, serde_json::to_value(typed).unwrap());
+        let bytes = serde_json::to_vec(&params).unwrap();
+        sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(&bytes)));
+        if rewrite {
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join(name), &bytes).unwrap();
+        } else {
+            assert_eq!(std::fs::read(root.join(name)).unwrap(), bytes, "{name}");
+        }
+    }
+    if rewrite {
+        std::fs::write(root.join("SHA256SUMS"), sums).unwrap();
+    } else {
+        assert_eq!(
+            std::fs::read_to_string(root.join("SHA256SUMS")).unwrap(),
+            sums
+        );
+    }
 }
 
 /// Which run endings back the run's account off, and until when, for the run errors both

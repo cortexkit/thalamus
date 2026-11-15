@@ -10,11 +10,17 @@ pub(crate) const DEAD_LINE: &str = "lin_g1_dead";
 
 /// Tables that name a line but are kept when it is deleted: each is keyed by session,
 /// or holds evidence about a retired lifetime that outlives the line.
+///
+/// `harness_runner_number_fill` holds one row per session, saying how far the fill of
+/// old part numbers got and on which line. A row naming a line the session has left is
+/// never used: its readers take it only when it names the session's current line, and
+/// the fill's next step on the new line overwrites it.
 const KEPT: &[&str] = &[
     "harness_runner_tombstone",
     "harness_runner_cleanup",
     "harness_runner_system",
     "harness_runner_window_view",
+    "harness_runner_number_fill",
 ];
 
 fn open_db(path: &Path) -> Arc<SqliteStore> {

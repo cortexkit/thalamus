@@ -131,15 +131,11 @@ fn a_fork_expires_after_its_idle_lifetime() {
         principal: "caller".into(),
         head: "ses_head".into(),
         child: "ses_forkx".into(),
-        base: Served {
-            surface: json!({}),
-            digest: "0".repeat(64),
-            parts: json!({}),
-            newest: None,
-            marker: None,
-            model: json!({}),
-        },
+        at: "msg_1".into(),
+        model: json!({}),
+        base: FormerBase::default(),
         account: None,
+        based_at_ms: 1_000,
         prepared_at_ms: 1_000,
         active_at_ms: 1_000,
         ended_at_ms: None,
@@ -157,37 +153,30 @@ fn a_fork_expires_after_its_idle_lifetime() {
     assert_eq!(fork.finished_at(5_000), Some(5_000));
 }
 
-/// A served report becomes the head's served request only for the newest step answer it
-/// names; a report for an older answer, or one whose digest isn't a SHA-256, is dropped.
-/// What a fork rebuilds from leaves out the answer's number and its install offer.
+/// A record a build before the plugin-kept base wrote has a full `base` and names no
+/// message; one this build writes is read by such a build as a base nothing matches.
 #[test]
-fn a_served_report_pairs_only_with_the_newest_step_answer() {
-    let forks = Forks::default();
-    let mut first = json!({"managed": true, "system_text": "s", "tools": [], "install": true});
-    forks.answered("ses_h", &mut first);
-    let mut second = json!({"managed": true, "system_text": "s2", "tools": []});
-    forks.answered("ses_h", &mut second);
-    let digest = "a".repeat(64);
-    let report = |serve: &Value| {
-        json!({"serve_id": serve, "digest": digest, "newest": "msg_1", "marker": null,
-            "model": {"providerID": "probe", "id": "probe"}})
-    };
-    forks.served("ses_h", &report(&first["serve_id"]));
-    assert!(forks.served_request("ses_h").is_none(), "an older answer");
-    forks.served(
-        "ses_h",
-        &json!({"serve_id": second["serve_id"], "digest": "short"}),
-    );
-    assert!(forks.served_request("ses_h").is_none(), "not a digest");
-    forks.served("ses_h", &report(&second["serve_id"]));
-    let served = forks.served_request("ses_h").unwrap();
-    assert_eq!(served.digest, digest);
-    assert_eq!(served.newest.as_deref(), Some("msg_1"));
-    assert_eq!(served.marker, None);
-    assert_eq!(
-        served.surface,
-        json!({"managed": true, "system_text": "s2", "tools": []})
-    );
+fn a_fork_record_reads_across_the_change_of_its_base() {
+    let earlier = json!({
+        "fork_id": "fork_1", "session_ref": "s", "principal": "caller", "head": "ses_head",
+        "child": "ses_forkx",
+        "base": {"surface": {"managed": true}, "digest": "a".repeat(64), "parts": {},
+            "newest": "msg_1", "marker": null, "model": {"providerID": "probe", "id": "probe"}},
+        "prepared_at_ms": 1, "active_at_ms": 1,
+    });
+    let read: ForkRecord = serde_json::from_value(earlier).unwrap();
+    assert_eq!(read.at, "", "an earlier build's fork names no base");
+    let written = serde_json::to_value(ForkRecord {
+        at: "msg_9".into(),
+        model: json!({"providerID": "probe", "id": "probe"}),
+        ..read
+    })
+    .unwrap();
+    assert_eq!(written["at"], "msg_9");
+    // What the earlier build requires of `base`: a surface, a digest and a model.
+    for member in ["surface", "digest", "model"] {
+        assert!(written["base"].get(member).is_some(), "{member}");
+    }
 }
 
 /// A fork asks one question at a time: a second claim fails until the first is dropped,
@@ -356,10 +345,6 @@ async fn fork_prepare_admits_only_listed_callers() {
     assert_eq!(refused.code, errors::FORK_UNSUPPORTED);
 }
 
-/// A fork child whose delete fails is tried again only after a wait that starts at two
-/// seconds and doubles with each failure up to five minutes, never every second; its
-/// failure is worth a log line the first time and whenever the reason changes. A delete
-/// that succeeds forgets the failures and says how many there were.
 #[test]
 fn a_failing_child_delete_backs_off_and_is_logged_once_per_reason() {
     let forks = Forks::default();

@@ -48,6 +48,17 @@ step "windows check passed"
 cargo test --locked --workspace --lib --bins --tests >$T/unit 2>&1 || { grep -E '^---- |panicked at' $T/unit | head; fail "unit and integration tests" $T/unit; }
 grep -E '^test result' $T/unit | awk '{p+=$4; f+=$6} END {print "unit and integration tests: " p " passed, " f " failed"}'
 step "unit and integration tests passed"
+# One holder case needs a hold point that is compiled into the keeper only for tests (the
+# `keeper-test-seams` feature builds it into the module image the test launches; no other
+# step does). It makes the keeper wait after it lets its host run and before it
+# acknowledges the start, so the test can end the keeper in exactly that gap and check
+# that no host is left running. The count is checked so a renamed test can't make this
+# step pass by running nothing.
+cargo test --locked -p thalamus-harness-module --features keeper-test-seams --test host_supervisor -- \
+  holders::a_keeper_lost_before_its_start_acknowledgement_leaves_no_host_running >$T/seam 2>&1 \
+  || { grep -E '^---- |panicked at' $T/seam | head; fail "holder start-gap case" $T/seam; }
+grep -q '^test result: ok. 1 passed' $T/seam || fail "holder start-gap case did not run" $T/seam
+step "holder start-gap case passed"
 # The real-daemon suite: every integration test, ignored ones included, of each crate with
 # tests/real_daemon_e2e.rs, against the subconscious commit Cargo.toml pins. It runs here,
 # not on the Mac, so the Mac only builds and signs the harness binary for deployment. The

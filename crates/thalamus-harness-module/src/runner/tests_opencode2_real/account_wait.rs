@@ -265,11 +265,14 @@ async fn real_opencode2_a_refusal_told_to_the_plugin_sends_nothing_and_ends_as_a
 /// account `exhausted` for the run's held admission, with its reset time. The run ends
 /// on that 429, and its error says the account's usage limit is reached, with the
 /// report's reset time, never OpenCode's rate-limit text. The head says the same.
+/// The head's daemon stamp also reaches the declaring router on the account question.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_run_ending_on_a_reported_limit_ends_as_an_account_wait() {
-    let (rig, _fake, folder) = routed_rig("real-opencode2-reported-limit").await;
-    let binding = rig.binding("ses_waitlimit001");
+    let (rig, fake, folder) = routed_rig("real-opencode2-reported-limit").await;
+    *fake.capabilities.lock().unwrap() = Some(["account_head_turn".into()].into());
+    let mut binding = rig.binding("ses_waitlimit001");
+    binding.stamp.as_mut().unwrap().kind = subc_protocol::scope::ScopeKind::Head;
     let status = rig
         .turn(
             &binding,
@@ -304,6 +307,17 @@ async fn real_opencode2_run_ending_on_a_reported_limit_ends_as_an_account_wait()
         )
         .await;
     assert_eq!(send_status["state"], "finished", "{send_status}");
+    {
+        let calls = fake.calls.lock().unwrap();
+        let questions: Vec<_> = calls
+            .iter()
+            .filter(|(_, method, _)| method == "route.account_for")
+            .collect();
+        assert!(!questions.is_empty(), "the real host never asked routing");
+        for (_, _, body) in questions {
+            assert_eq!(body["head_turn"], true, "{body}");
+        }
+    }
     record(&rig.root, "opencode2-limit-with-reset-run-status", &status);
     record(&rig.root, "opencode2-limit-with-reset-session-head", &head);
     record(

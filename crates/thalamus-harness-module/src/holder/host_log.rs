@@ -56,6 +56,11 @@ impl HostLog {
     /// Copy `piece`, masked ([`mask`]), while the cap allows; `cut_short` says it is the
     /// start of a line too long to keep, whose rest is dropped. The one place a piece is
     /// masked and written, so a whole line and a cut one are masked alike.
+    ///
+    /// A known limit: the lock is held across the write, and stdout and stderr share it. A
+    /// write that blocks rather than fails (a stalled disk, a log that is a pipe nobody
+    /// reads) therefore stops the copy of the other stream as well, and a host that keeps
+    /// writing to that stream then blocks once its pipe is full.
     fn piece(&self, piece: &[u8], cut_short: bool) {
         let mut inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
         if inner.cut {

@@ -920,9 +920,6 @@ impl Endpoint {
                     self.runner
                         .answer_cache(reference, provider, &mut surface)
                         .map_err(|_| "shim_unavailable")?;
-                    // Numbered and kept until the plugin reports the request it served from
-                    // it, which a fork of this head is then based on.
-                    self.host.forks().answered(session, &mut surface);
                     // What the plugin keys a report about this request with, should it have
                     // to queue one: the run the request belongs to and the store it was
                     // answered from.
@@ -1091,6 +1088,7 @@ impl Endpoint {
             }
             STEP_RENDERED => {
                 crate::logging::step_render(session, &value)?;
+                self.runner.note_hook_time(super::HARNESS, &value);
                 crate::logging::step_render_parts(session, &value);
                 crate::logging::step_numbers(session, &value);
                 crate::logging::step_joined(session, &value);
@@ -1119,10 +1117,6 @@ impl Endpoint {
                     .take(64)
                     .collect();
                 self.runner.plan_notes_lost(reference, &missing).await;
-                // What the request handed OpenCode, which a fork of this head is based on.
-                if let Some(served) = value.get("served") {
-                    self.host.forks().served(session, served);
-                }
                 Ok(json!({}))
             }
             ROWS => {
@@ -1151,6 +1145,12 @@ impl Endpoint {
         value: &Value,
     ) -> Value {
         match path {
+            // Asked before a fork's first model request, by a plugin that kept none of
+            // the head's requests: what to rebuild the head's last request from.
+            SURFACE if value["fork_base"] == true => {
+                let model = value["model"].as_str().filter(|model| !model.is_empty());
+                self.runner.fork_base(flight, model).await
+            }
             SURFACE if value["step"] == true => self.runner.fork_step(flight).await,
             SURFACE => flight.tools.clone(),
             STEP_REFUSED => {

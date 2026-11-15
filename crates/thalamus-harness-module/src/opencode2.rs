@@ -2613,24 +2613,31 @@ impl Opencode2Host {
         self.client().await
     }
 
-    /// Create fork session `child` as an empty child of head session `head` (attached as
-    /// host key `key`), in the head's folder and on `model`, the model the head's served
-    /// request went to (`{providerID, id, variant?}`). The server gives a child its
-    /// parent's prompt-cache identity, and every session on this server runs under its
-    /// one default agent, as the head does.
+    /// The model on head session `head`'s record on the server, as OpenCode names it
+    /// (`{providerID, id, variant?}`): the model a fork's child session is created on.
+    /// `None` when the server can't say. The head need not be attached: a module that
+    /// has just started attaches a session only when it next sends to it, and an idle
+    /// head can be forked before that.
+    pub(crate) async fn session_model(&self, head: &str) -> Option<Value> {
+        let info = self.client().await.ok()?.session(head).await.ok()??;
+        info.get("model").filter(|model| model.is_object()).cloned()
+    }
+
+    /// Create fork session `child` as an empty child of head session `head`, in the
+    /// head's folder `directory` and on `model`, the model the head is on
+    /// (`{providerID, id, variant?}`). The server gives a child its parent's prompt-cache
+    /// identity, and every session on this server runs under its one default agent, as
+    /// the head does.
     pub(crate) async fn create_fork_child(
         &self,
-        key: &str,
+        directory: &str,
         head: &str,
         child: &str,
         model: Value,
     ) -> Result<(), String> {
-        let directory = self
-            .directory(key, &SessionId(head.to_owned()))
-            .ok_or_else(|| "the head isn't attached".to_owned())?;
         let client = self.client().await.map_err(|error| error.to_string())?;
         client
-            .create_child_session(child, &directory, head, model)
+            .create_child_session(child, directory, head, model)
             .await
             .map(drop)
             .map_err(|error| error.to_string())

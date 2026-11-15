@@ -467,8 +467,27 @@ pub(crate) fn needs_harness(entries: &mut [Entry], read: Option<&BodyRead>) -> b
 
 /// [`fill_bodies`], awaiting the harness instead of blocking the calling thread on it.
 pub(crate) async fn fill_bodies_later(
+    entries: Vec<Entry>,
+    read: Option<BodyRead>,
+) -> rusqlite::Result<Vec<Entry>> {
+    fill_bodies_with_run(entries, read, None).await
+}
+
+/// The number fill's consecutive index range, using host runs rather than unrelated
+/// by-id reads. `previous` is the nearest host message below the range. Runner-written
+/// entries are never sent to the host, and held host bodies can split a missing run.
+pub(crate) async fn fill_run_bodies_later(
+    entries: Vec<Entry>,
+    read: Option<BodyRead>,
+    previous: Option<String>,
+) -> rusqlite::Result<Vec<Entry>> {
+    fill_bodies_with_run(entries, read, Some(previous)).await
+}
+
+async fn fill_bodies_with_run(
     mut entries: Vec<Entry>,
     read: Option<BodyRead>,
+    run_after: Option<Option<String>>,
 ) -> rusqlite::Result<Vec<Entry>> {
     let Some(read) = read else {
         return Ok(entries);
@@ -477,11 +496,45 @@ pub(crate) async fn fill_bodies_later(
     if wanted.is_empty() {
         return Ok(entries);
     }
-    let mids: Vec<String> = wanted.iter().map(|&i| entries[i].mid.clone()).collect();
     read.counted();
-    let mut found = messages_later(&read, mids)
-        .await
-        .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
+    let mut found = if let Some(mut previous) =
+        run_after.filter(|_| !super::super::recovery_reads::local_only())
+    {
+        let mut found = std::collections::HashMap::new();
+        let mut run = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            if entry.origin != "host" {
+                continue;
+            }
+            if wanted.binary_search(&index).is_ok() {
+                run.push(entry.mid.clone());
+            } else {
+                if !run.is_empty() {
+                    found.extend(
+                        read.reader
+                            .messages_run_later(std::mem::take(&mut run), previous)
+                            .await
+                            .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?,
+                    );
+                }
+                previous = Some(entry.mid.clone());
+            }
+        }
+        if !run.is_empty() {
+            found.extend(
+                read.reader
+                    .messages_run_later(run, previous)
+                    .await
+                    .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?,
+            );
+        }
+        found
+    } else {
+        let mids: Vec<String> = wanted.iter().map(|&i| entries[i].mid.clone()).collect();
+        messages_later(&read, mids)
+            .await
+            .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?
+    };
     read.served(&mut entries, wanted, &mut found)?;
     Ok(entries)
 }

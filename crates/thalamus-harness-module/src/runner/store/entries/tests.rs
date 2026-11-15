@@ -90,6 +90,59 @@ fn seed(store: &Store, count: usize) -> Vec<String> {
 }
 
 #[test]
+fn the_newest_host_message_is_read_per_session_and_line_and_skips_runner_entries() {
+    let (_, store) = fixture();
+    let append = |session: &str, line: &str, rows: &[(&str, &str, &str)]| {
+        store
+            .write(session, |tx| {
+                tx.create_lineage(line)?;
+                for &(mid, role, origin) in rows {
+                    let raw = serde_json::json!({
+                        "id": mid, "type": role, "content": [{"type":"text", "text":mid}]
+                    })
+                    .to_string();
+                    tx.append_entries(
+                        line,
+                        &[EntryInput {
+                            role,
+                            origin,
+                            ..input(mid, &raw)
+                        }],
+                        SourceCheckpoint::default(),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    };
+    append("session", "lineage", &[("base", "assistant", "host")]);
+    // Neither another line of this session nor the same line name in another
+    // session can make the base stale.
+    for (session, line) in [("session", "other-line"), ("other-session", "lineage")] {
+        append(
+            session,
+            line,
+            &[
+                ("other-1", "assistant", "host"),
+                ("other-2", "assistant", "host"),
+            ],
+        );
+    }
+    let newest =
+        |session: &str, line: &str| store.read(session, |tx| tx.newest_host_mid(line)).unwrap();
+    assert_eq!(newest("session", "lineage").as_deref(), Some("base"));
+    assert_eq!(newest("session", "other-line").as_deref(), Some("other-2"));
+    assert_eq!(newest("session", "no-such-line"), None);
+    // An entry the runner wrote itself is not one of the host's messages.
+    append(
+        "session",
+        "lineage",
+        &[("user", "user", "host"), ("runner", "assistant", "runner")],
+    );
+    assert_eq!(newest("session", "lineage").as_deref(), Some("user"));
+}
+
+#[test]
 fn fresh_and_missing_namespace_install_all_entry_tables() {
     for unrelated in [false, true] {
         let (_, db) = database("entry-fresh");

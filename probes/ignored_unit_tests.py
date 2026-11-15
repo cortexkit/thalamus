@@ -188,6 +188,7 @@ LOCAL_HOST_BINARY = {
     # with python3): after turns that call tools, every message's row holds the numbers
     # mapping the whole session gives it.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_the_index_numbers_each_message_as_the_whole_read",
+    "thalamus-harness-module runner::tests_opencode2_real::number_fill::real_opencode2_number_fill_skips_idle_rows_from_real_tool_turns",
     "thalamus-harness-module runner::compaction::numbers_tests::real_pi_the_index_numbers_each_message_as_the_whole_read",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_the_index_numbers_each_message_as_the_whole_read",
     # The fill of old part numbers on each real host (same binaries): the rows up to a cut
@@ -491,6 +492,13 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_extends_the_heads_last_request_on_the_anthropic_route",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_refuses_tool_calls_and_answers_model_failures",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_extends_a_request_built_past_a_marker",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_keeps_tool_results_on_both_sides_of_a_marker",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_is_based_on_the_request_the_plugin_kept",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_fork_keeps_the_base_it_was_prepared_on_when_the_head_runs_on",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_fork_keeps_its_base_when_the_server_is_replaced",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_an_idle_head_is_forked_after_a_module_restart",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_an_idle_head_is_forked_after_the_server_is_replaced",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_head_past_a_marker_is_forked_after_the_server_is_replaced",
     # The same server with a stand-in Astrocyte: a fork's child session is declared in the
     # billing roots file before its first model request, and deleted only once Astrocyte's
     # read watermark is past its done time plus the grace period.
@@ -858,6 +866,7 @@ LOCAL_CAPACITY = {
     # Real OpenCode 2.2.3 imported-history measurements, one size per isolated Linux
     # release test process, with a loopback model and output capture.
     "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::opencode2_runner_cost_at_48000_messages",
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::number_fill_cost::opencode2_number_fill_host_cost",
     "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::opencode2_runner_cost_at_123000_messages",
     "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::opencode2_runner_cost_at_240000_messages",
     "thalamus-harness-module runner::store::entries::tests::stores_175000_entries_beyond_single_value_limit_and_pages",

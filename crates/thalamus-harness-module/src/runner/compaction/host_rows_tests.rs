@@ -217,7 +217,12 @@ async fn fixed_claude_journal_facts_flow_through_entry_page_and_notice() {
 
 #[test]
 fn published_host_row_samples_decode_with_the_pinned_contracts_and_agree() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/host-rows-v1");
+    let vectors = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors");
+    // OpenCode 2's samples come from the second recording. In the first one the read and
+    // tag-read samples named the continuation row's text by its stored key, `text`, which
+    // a reader of the llm-runner contract cannot match: that contract's projection keys
+    // the part `0`. The first folder was published, so it stays as it is.
+    let dir = vectors.join("host-rows-v2");
     let load = |name: &str| -> Value {
         serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap()
     };
@@ -236,23 +241,41 @@ fn published_host_row_samples_decode_with_the_pinned_contracts_and_agree() {
             )
         );
         let code = entry.host_parts[0].host_code.as_deref().unwrap();
+        // The compaction entry names the part by its stored key.
+        let compaction_fact = serde_json::to_value(&entry.host_parts).unwrap();
+        assert_eq!(
+            compaction_fact,
+            json!([{"part": "text", "host_code": code}])
+        );
+        // The read entry names it by the projection's key, and passes the llm-runner
+        // contract's own check against the row projected from its body.
         let read = load(&format!("{code}-read.json"));
-        let _: cortexkit_role_llm_runner::read::ReadMessage =
+        let typed_read: cortexkit_role_llm_runner::read::ReadMessage =
             serde_json::from_value(read.clone()).unwrap();
         assert_eq!(read["mid"], entry.mid);
         assert_eq!(
             read["host_parts"],
-            serde_json::to_value(&entry.host_parts).unwrap()
+            json!([{"part": "0", "host_code": code}])
         );
+        let projected = cortexkit_role_llm_runner::display::project(
+            crate::compaction::OPENCODE2_SERIALIZER_PROFILE,
+            &read["message"],
+            None,
+        )
+        .unwrap();
+        let keys: Vec<&str> = projected.parts.iter().map(|part| part.part()).collect();
+        typed_read.check_host_parts(&projected.role, &keys).unwrap();
         let display = load(&format!("{code}-display.json"));
         let _: cortexkit_role_llm_runner::display::DisplayRow =
             serde_json::from_value(display.clone()).unwrap();
         assert_eq!(display["parts"][0]["text"], read["message"]["text"]);
         assert_eq!(display["parts"][0]["host_code"], code);
+        assert_eq!(display["parts"][0]["part"], read["host_parts"][0]["part"]);
         let tag = load(&format!("{code}-tag-read.json"));
         let _: cortexkit_role_llm_runner::read::TagReadAnswer =
             serde_json::from_value(tag.clone()).unwrap();
         assert_eq!(tag["entry"]["mid"], read["mid"]);
+        assert_eq!(tag["entry"]["host_parts"], read["host_parts"]);
         assert_eq!(tag["host_code"], code);
         let notice = load(&format!("{code}-notice.json"));
         let _: cortexkit_role_compaction::notice::NoticeRequest =
@@ -261,8 +284,14 @@ fn published_host_row_samples_decode_with_the_pinned_contracts_and_agree() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|row| row["mid"] == read["mid"] && row["host_parts"] == read["host_parts"]));
+            .any(|row| row["mid"] == read["mid"] && row["host_parts"] == compaction_fact));
     }
+    // Claude Code's samples are compaction bodies only, and compaction names parts by
+    // their stored keys, so the first folder's files are right as they are.
+    let dir = vectors.join("host-rows-v1");
+    let load = |name: &str| -> Value {
+        serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap()
+    };
     let page = load("claude-code-entries.json");
     let _: cortexkit_role_compaction::read::ReadPage =
         serde_json::from_value(page.clone()).unwrap();
@@ -451,10 +480,26 @@ async fn continuation_host_rows_agree_on_reads_pages_and_notices_only_after_decl
             .runner
             .host_parts_of(&rig.key, &session, &mid(n), "user", row, false)
             .unwrap();
+        // The two contracts name this part differently. A read's fact uses the key the
+        // llm-runner projection gives the part, `0`, and must pass that contract's own
+        // check against the projected row. The compaction entry uses the stored key.
         assert_eq!(
             serde_json::to_value(&read).unwrap(),
-            after["entries"][n]["host_parts"]
+            json!([{"part": "0", "host_code": code}])
         );
+        let shown = cortexkit_role_llm_runner::display::project(
+            crate::compaction::OPENCODE2_SERIALIZER_PROFILE,
+            row,
+            None,
+        )
+        .unwrap();
+        let keys: Vec<&str> = shown.parts.iter().map(|part| part.part()).collect();
+        let entry: cortexkit_role_llm_runner::read::ReadMessage = serde_json::from_value(
+            json!({"ordinal": n + 1, "mid": mid(n), "role": "user", "message": row,
+                "host_parts": read}),
+        )
+        .unwrap();
+        entry.check_host_parts(&shown.role, &keys).unwrap();
         assert_eq!(
             after["entries"][n]["host_parts"],
             json!([{"part": "text", "host_code": code}])

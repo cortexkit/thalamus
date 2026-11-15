@@ -19,6 +19,35 @@ fn provider(binding: &super::super::Binding) -> super::super::Binding {
     provider
 }
 
+/// The fact a compaction entry or notice carries for a coded continuation row: the
+/// compaction contract names the row's one text by its stored key.
+fn compaction_fact(code: &str) -> Value {
+    json!([{"part": "text", "host_code": code}])
+}
+
+/// Check a read entry's host fact the way a reader of the llm-runner contract applies it:
+/// project the entry's stored body with the contract's own projection, and require the
+/// fact to name one of the projected parts by its key (`ReadMessage::check_host_parts`).
+/// For a native `synthetic` row that key is `0`.
+fn assert_read_fact(entry: &Value, code: &str) {
+    assert_eq!(
+        entry["host_parts"],
+        json!([{"part": "0", "host_code": code}])
+    );
+    let typed: cortexkit_role_llm_runner::read::ReadMessage =
+        serde_json::from_value(entry.clone()).unwrap();
+    let shown = cortexkit_role_llm_runner::display::project(
+        crate::compaction::OPENCODE2_SERIALIZER_PROFILE,
+        &entry["message"],
+        None,
+    )
+    .unwrap();
+    let keys: Vec<&str> = shown.parts.iter().map(|part| part.part()).collect();
+    typed
+        .check_host_parts(&shown.role, &keys)
+        .unwrap_or_else(|error| panic!("{error}: {entry}"));
+}
+
 async fn assert_row(rig: &Rig, binding: &super::super::Binding, code: &str) -> Value {
     let read = rig
         .call(
@@ -34,12 +63,7 @@ async fn assert_row(rig: &Rig, binding: &super::super::Binding, code: &str) -> V
         .find(|entry| host_code(&entry["message"]) == Some(code))
         .unwrap_or_else(|| panic!("no {code} row: {read}"))
         .clone();
-    assert_eq!(
-        entry["host_parts"],
-        json!([{"part": "text", "host_code": code}])
-    );
-    let _: cortexkit_role_llm_runner::read::ReadMessage =
-        serde_json::from_value(entry.clone()).unwrap();
+    assert_read_fact(&entry, code);
     let page = rig
         .call(
             &provider(binding),
@@ -48,7 +72,7 @@ async fn assert_row(rig: &Rig, binding: &super::super::Binding, code: &str) -> V
         )
         .await;
     assert_eq!(page["entries"][0]["mid"], entry["mid"]);
-    assert_eq!(page["entries"][0]["host_parts"], entry["host_parts"]);
+    assert_eq!(page["entries"][0]["host_parts"], compaction_fact(code));
     let display = rig
         .call(
             binding,
@@ -64,6 +88,11 @@ async fn assert_row(rig: &Rig, binding: &super::super::Binding, code: &str) -> V
         .unwrap_or_else(|| panic!("no display row: {display}"));
     assert_eq!(shown["row"]["parts"][0]["host_code"], code, "{shown}");
     assert_eq!(shown["row"]["parts"][0]["host"], true, "{shown}");
+    // The row's part and the read's fact carry the same key.
+    assert_eq!(
+        shown["row"]["parts"][0]["part"],
+        entry["host_parts"][0]["part"]
+    );
     entry
 }
 
@@ -148,7 +177,10 @@ async fn real_opencode2_continuation_host_rows_and_model_request_bytes() {
             .find(|row| row["mid"] == entry["mid"])
             .unwrap();
         if declares {
-            assert_eq!(compact["host_parts"], entry["host_parts"]);
+            assert_eq!(
+                compact["host_parts"],
+                compaction_fact(CONTINUED_AFTER_INTERRUPTION)
+            );
             assert_row(&rig, &binding, CONTINUED_AFTER_INTERRUPTION).await;
             assert_row(&rig, &binding, CONTINUED_AFTER_RESTART).await;
             assert_row(&rig, &binding, CONTINUED_AFTER_OUTPUT_LIMIT).await;
@@ -338,6 +370,8 @@ async fn record_samples(
         let _: cortexkit_role_llm_runner::read::TagReadAnswer =
             serde_json::from_value(tagged.clone()).unwrap();
         assert_eq!(tagged["host_code"], code);
+        // The answer's entry is the read entry: its fact names the projected part.
+        assert_read_fact(&tagged["entry"], code);
         record(rig, &format!("{code}-tag-read.json"), &tagged);
         let calls = mc.calls_to("compaction.notice");
         let notice = calls
@@ -347,7 +381,7 @@ async fn record_samples(
                     .as_array()
                     .is_some_and(|entries| {
                         entries.iter().any(|row| {
-                            row["mid"] == entry["mid"] && row["host_parts"] == entry["host_parts"]
+                            row["mid"] == entry["mid"] && row["host_parts"] == compaction_fact(code)
                         })
                     })
             })

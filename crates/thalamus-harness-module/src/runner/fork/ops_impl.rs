@@ -3,8 +3,10 @@
 use super::*;
 
 impl Runner {
-    /// `session.fork_prepare {}`: fix the base at the head's newest served request, create
-    /// the fork's child session and answer its id.
+    /// `session.fork_prepare {}`: name the fork's base, create the fork's child session
+    /// and answer its id. The base is the head's newest model request, which only the
+    /// plugin holds; it is named here by the newest message the head stores now, and
+    /// taken when the fork asks its first question (`runner::fork`).
     pub(super) async fn fork_prepare(
         &self,
         binding: &Binding,
@@ -29,17 +31,27 @@ impl Runner {
         let forks = host.forks();
         let session = self
             .session(&session_ref)?
-            .ok_or_else(|| base_unavailable("the session has no served request"))?;
+            .ok_or_else(|| base_unavailable("the session has sent no model request"))?;
         let head = session
             .host
             .as_ref()
             .map(|handle| handle.id.0.clone())
-            .ok_or_else(|| base_unavailable("the session has no served request"))?;
-        let base = forks
-            .served_request(&head)
-            .ok_or_else(|| base_unavailable("the session has no served request"))?;
-        let provider = base.model["providerID"].as_str().unwrap_or_default();
-        let model = base.model["id"].as_str().unwrap_or_default();
+            .ok_or_else(|| base_unavailable("the session has sent no model request"))?;
+        // A head that stores no message has sent no request a fork could be based on.
+        let at = self
+            .store
+            .read(&session_ref, |tx| tx.newest_host_mid(&session.lineage))?
+            .ok_or_else(|| base_unavailable("the session has sent no model request"))?;
+        // The base is the newest request the head has sent by this moment. It is taken
+        // before anything below waits, so a request the head sends meanwhile is not it.
+        let based_at_ms = crate::now().0;
+        // The model the head is on now is the one its newest request went to, or the one
+        // its next request goes to.
+        let Some(model) = host.session_model(&head).await else {
+            return Err(Refusal::transient("the head's model couldn't be read"));
+        };
+        let provider = model["providerID"].as_str().unwrap_or_default();
+        let model_id = model["id"].as_str().unwrap_or_default();
         let relay = self
             .store
             .routing
@@ -47,22 +59,22 @@ impl Runner {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         // The head's account is the one routing admitted last for the head. Admitted for
-        // another route than the base's, it isn't the account the base was served on.
+        // another route than the head's model, it isn't the account the base was sent on.
         let account = match relay.and_then(|relay| relay.latest_admission(&session_ref)) {
             Some((choice, admitted_provider, admitted_model))
-                if admitted_provider == provider && admitted_model == model =>
+                if admitted_provider == provider && admitted_model == model_id =>
             {
                 Some(FrozenAccount {
                     account_id: choice.account_id,
                     credential_id: choice.credential_id,
                     provider: provider.to_owned(),
-                    model: model.to_owned(),
+                    model: model_id.to_owned(),
                     head_key: session_ref.clone(),
                 })
             }
             Some(_) => {
                 return Err(base_unavailable(
-                    "the head's account for its served request's route isn't known",
+                    "the head's account for its model's route isn't known",
                 ))
             }
             None => None,
@@ -80,7 +92,10 @@ impl Runner {
             principal,
             head,
             child: child.clone(),
-            base: (*base).clone(),
+            at,
+            based_at_ms,
+            model: model.clone(),
+            base: FormerBase::default(),
             account,
             prepared_at_ms: now,
             active_at_ms: now,
@@ -116,7 +131,7 @@ impl Runner {
             ));
         }
         if let Err(error) = host
-            .create_fork_child(&session.key, &record.head, &child, base.model.clone())
+            .create_fork_child(&session.launch.project_root, &record.head, &child, model)
             .await
         {
             tracing::warn!(target: "runner", session = %session_ref, %error,
@@ -211,7 +226,7 @@ impl Runner {
         self.store.write(&fork.session_ref, |tx| {
             tx.put_fork_ask(&fork.fork_id, &request.ask_id, &in_flight)
         })?;
-        let flight = fork_flight(&fork, &request.ask_id, attempt, &run_id, &question_mid);
+        let flight = self.fork_flight(&fork, &request.ask_id, attempt, &run_id, &question_mid);
         claim.fly(flight.clone());
         let outcome = self
             .fork_turn(host, &fork, &flight, &question_mid, &request.question)
@@ -441,7 +456,7 @@ impl Runner {
                 .fork_client()
                 .await
                 .map_err(|error| server_unavailable(fork, &error))?;
-            let flight = fork_flight(
+            let flight = self.fork_flight(
                 fork,
                 &ask_id,
                 record.attempt,
@@ -632,13 +647,75 @@ impl Runner {
         }
     }
 
+    /// The flight of attempt `attempt` (`run_id`) of ask `ask_id` on `fork`, whose question
+    /// is message `question_mid`: what the plugin is told to build the attempt's model
+    /// request (`ForkStep` in opencode2-plugin/thalamus/wire.ts). The request's base is the
+    /// plugin's own (`runner::fork`); the module names it, lists the fork's earlier
+    /// questions and answers, and gives the head's output cap.
+    fn fork_flight(
+        &self,
+        fork: &ForkRecord,
+        ask_id: &str,
+        attempt: u64,
+        run_id: &str,
+        question_mid: &str,
+    ) -> Arc<Flight> {
+        let session = self.session(&fork.session_ref).ok().flatten();
+        let mut step = json!({
+            "id": fork.fork_id,
+            "head": fork.head,
+            "at": fork.at,
+            "based_at_ms": fork.based_at_ms,
+            "branch": fork.branch,
+            "question": question_mid,
+        });
+        let cap = session.as_ref().and_then(|session| {
+            crate::runner::run_params::of_session(&session.frozen).max_output_tokens
+        });
+        if let Some(cap) = cap {
+            step["limits"] = json!({"max_output_tokens": cap});
+        }
+        // The child session is offered the tools of the head's plan in force, so that
+        // OpenCode has each of them registered there; the fork's request itself goes out
+        // with the tools the head's request carried, which the plugin kept.
+        let surface = session
+            .as_ref()
+            .map(crate::runner::session_change::surface)
+            .unwrap_or_default();
+        let tools = json!({
+            "managed": true,
+            "system_text": surface["system_text"],
+            "tools": surface["tools"],
+        });
+        Arc::new(Flight::new(
+            fork.fork_id.clone(),
+            ask_id.to_owned(),
+            attempt,
+            run_id.to_owned(),
+            fork.session_ref.clone(),
+            fork.child.clone(),
+            step,
+            fork.account.clone(),
+            tools,
+        ))
+    }
+
     /// Answer the plugin's model-request step for a fork's child session: the fork's own
-    /// routing admission for the head's account first, then what the plugin rebuilds the
-    /// head's request from. A second request in one ask is refused: it is OpenCode
+    /// routing admission for the head's account first, then the name of the fork's base. A second request in one ask is refused: it is OpenCode
     /// carrying on after a tool call, which a fork never runs.
     pub(crate) async fn fork_step(&self, flight: &Flight) -> Value {
         if flight.step() > 1 {
             return json!({"managed": true, "refused": STEP_LIMIT});
+        }
+        // The base is gone once the head no longer holds the message it was named by: a
+        // person undid the turn, or the head's history was cut. The plugin keeps the
+        // base's messages for the fork's life and can't see either, so it is refused
+        // here, before any model call.
+        if !self.fork_base_stands(flight) {
+            let refusal = base_unavailable("the head no longer holds the fork's base");
+            let code = refusal.code.clone();
+            flight.refuse(refusal);
+            return json!({"managed": true, "refused": code});
         }
         if let Err(refusal) = self.fork_admit(flight).await {
             let code = refusal.code.clone();
@@ -648,6 +725,94 @@ impl Runner {
         let mut answer = flight.tools.clone();
         answer["fork"] = flight.step.clone();
         answer
+    }
+
+    /// Answer the plugin what a fork's base is rendered from when the plugin kept none
+    /// of the head's requests: its instance was unloaded after an idle hour, or the server
+    /// was replaced, and the head has sent nothing since. The head's own next request
+    /// would be rendered in full from its stored messages then, and the base is rendered
+    /// the same way, from what this answers: the head's system text and tools, and the
+    /// plan, notes and lowering rules its last request went out under.
+    ///
+    /// Those are what is in force now: a view or a plan change handed over since the
+    /// head's last request waits for its next one. Nothing of the head changes here: no
+    /// messages are taken in, its provider is sent nothing, no view is applied, no send
+    /// lands and no request is recorded. `model` is the model the fork's request goes to,
+    /// which is the head's.
+    ///
+    /// Refused `fork_base_unavailable` when the head has stored a message since the fork
+    /// was prepared: its stored messages then hold more than the base, and it will soon
+    /// have sent a request the plugin keeps. The plugin asks only before a fork's first
+    /// question, so this is not one of the fork's model requests.
+    pub(crate) async fn fork_base(&self, flight: &Flight, model: Option<&str>) -> Value {
+        match self.fork_base_surface(flight, model).await {
+            Ok(surface) => surface,
+            Err(refusal) => {
+                tracing::info!(target: "runner", fork = %flight.fork_id, code = %refusal.code,
+                    message = %refusal.message, "a fork's base could not be rebuilt from its head's stored messages");
+                json!({"managed": true, "refused": refusal.code})
+            }
+        }
+    }
+
+    async fn fork_base_surface(
+        &self,
+        flight: &Flight,
+        model: Option<&str>,
+    ) -> Result<Value, Refusal> {
+        let head = flight.session_ref.as_str();
+        let session = self
+            .session(head)?
+            .ok_or_else(|| base_unavailable("the fork's head is gone"))?;
+        let newest = self
+            .store
+            .read(head, |tx| tx.newest_host_mid(&session.lineage))?;
+        if newest.as_deref() != flight.step["at"].as_str() {
+            return Err(base_unavailable(
+                "the head has stored messages since the fork was prepared",
+            ));
+        }
+        let mut surface = self.surface_in_effect(head).await?;
+        surface["managed"] = json!(true);
+        match self.plan_in_force(head).await? {
+            Some((plan, view_version, render_epoch)) => {
+                surface["plan"] = serde_json::to_value(&plan).map_err(crate::Error::from)?;
+                surface["view_version"] = json!(view_version);
+                surface["render_epoch"] = json!(render_epoch);
+            }
+            // A head without a compaction provider renders from its own messages, with
+            // the sends its history put on tool results and without the signed reasoning
+            // its signed floor retired, as its own requests do.
+            None => {
+                let rides = self.request_ride_plan(head)?;
+                let drops = self.floor_drops(head, None).await?;
+                if let Some(plan) =
+                    crate::runner::request_rides::RidePlan::with_drops(rides, &drops)
+                {
+                    surface["ride_plan"] =
+                        serde_json::to_value(&plan).map_err(crate::Error::from)?;
+                }
+            }
+        }
+        self.answer_turn_notes(head, &mut surface, model)?;
+        self.answer_plan_notes(head, &mut surface)?;
+        Ok(surface)
+    }
+
+    /// Whether the head still holds, on its current history line, the message `flight`'s
+    /// fork was prepared at. A head or a line that can't be read is one that doesn't.
+    fn fork_base_stands(&self, flight: &Flight) -> bool {
+        let Some(at) = flight.step["at"].as_str().filter(|at| !at.is_empty()) else {
+            return false;
+        };
+        let Ok(Some(session)) = self.session(&flight.session_ref) else {
+            return false;
+        };
+        self.store
+            .read(&flight.session_ref, |tx| {
+                tx.entry_ordinal(&session.lineage, at)
+            })
+            .is_ok_and(|ordinal| ordinal.is_some())
     }
 
     /// The fork attempt's own routing admission (llm-runner `fork_answer.routing_admission`
@@ -859,43 +1024,6 @@ async fn delete_child(
 
 /// The rows the fork's child session `child` stored after its question `question_mid`,
 /// oldest first.
-/// The flight of attempt `attempt` (`run_id`) of ask `ask_id` on `fork`, whose question is
-/// message `question_mid`: what the plugin builds the attempt's model request from.
-fn fork_flight(
-    fork: &ForkRecord,
-    ask_id: &str,
-    attempt: u64,
-    run_id: &str,
-    question_mid: &str,
-) -> Arc<Flight> {
-    let step = json!({
-        "head": fork.head,
-        "digest": fork.base.digest,
-        "parts": fork.base.parts,
-        "newest": fork.base.newest,
-        "marker": fork.base.marker,
-        "surface": fork.base.surface,
-        "branch": fork.branch,
-        "question": question_mid,
-    });
-    let tools = json!({
-        "managed": true,
-        "system_text": fork.base.surface["system_text"],
-        "tools": fork.base.surface["tools"],
-    });
-    Arc::new(Flight::new(
-        fork.fork_id.clone(),
-        ask_id.to_owned(),
-        attempt,
-        run_id.to_owned(),
-        fork.session_ref.clone(),
-        fork.child.clone(),
-        step,
-        fork.account.clone(),
-        tools,
-    ))
-}
-
 async fn fork_rows_after(
     client: &thalamus_harness_opencode::v2::Client,
     child: &str,

@@ -1,71 +1,34 @@
-// Fork answers (llm-runner `fork_answer`): a side question asked against a head's last
-// served model request, answered in an empty child session of the head, so the head's
-// history, events and usage never change.
+// Fork answers (llm-runner `fork_answer`): a side question asked against a head's newest
+// model request, answered in an empty child session of the head, so the head's history,
+// events and usage never change.
 //
-// The fork's request must be the head's last request byte for byte, followed by the
-// fork's own questions and answers. Only then does the provider read the head's request
-// from its prompt cache instead of paying for it again. So the plugin records a digest of
-// every head request it hands to OpenCode (`servedDigest`). For a fork it rebuilds that
-// request from the head's stored rows and the module's answer to the head's step, checks
-// the rebuild against the recorded digest, and only then appends the fork's messages. A
-// rebuild that differs by a single byte is refused (`fork_base_unavailable`) rather than
-// sent: the contract never allows near-identical bytes.
-import { createHash } from "node:crypto";
-import type { ModelRef, SessionContext, StoredRow } from "./host.ts";
+// The fork's request must start with the head's request byte for byte. Only then does the
+// provider read the head's request from its prompt cache instead of paying for it again.
+// The plugin keeps each session's last few requests as they went out (stitch.ts), so a
+// fork's base is those kept messages themselves, with nothing rebuilt and nothing to
+// compare (`forkBase` in index.ts): the request that was the head's newest when the fork
+// was prepared, whatever the head has sent since. A head whose request of that moment is
+// no longer kept has no base: the fork is refused (`fork_base_unavailable`) rather than
+// answered from another request.
+//
+// A head the plugin keeps no request of at all is different: OpenCode unloads a
+// directory's plugins after an idle hour, and a replaced server starts with nothing kept.
+// That head's own next request would be rendered in full from its stored rows, so the
+// fork's base is rendered the same way (`rebuiltBase` in index.ts).
+import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Message } from "./render.ts";
 import { restoreRow } from "./restore.ts";
+import type { ModelRef, StoredRow } from "./host.ts";
 
-// The module's refusal when the head's request can't be rebuilt exactly.
+// The module's refusal when a fork has no base.
 export const FORK_BASE_UNAVAILABLE = "fork_base_unavailable";
 
-// The parts of a model request the plugin hands to OpenCode and that decide its bytes:
-// the system text, the messages, the tools, the model (with its variant) and the request
-// options (generation settings and provider options).
-export type Served = Pick<SessionContext, "system" | "messages" | "tools" | "model" | "options">;
-
-// SHA-256, as lowercase hex, over the JSON text of a request's `system`, `messages`,
-// `tools`, `model` and `options`, exactly as the hook hands them to OpenCode. The text
-// keeps every object's own key order, never a sorted one: OpenCode serializes these
-// objects in that order, so a rebuild whose keys come out in another order would send
-// other bytes, and must not match.
-export function servedDigest(request: Served): string {
-  const text = JSON.stringify({
-    system: request.system,
-    messages: request.messages,
-    tools: request.tools,
-    model: request.model,
-    options: request.options,
-  });
-  return createHash("sha256").update(text).digest("hex");
-}
-
-// The parts `servedDigest` covers, each hashed alone, so a rebuild that doesn't match can
-// say which part differs: the module logs it, and a fork that is refused for it says why.
-export const SERVED_PARTS = ["system", "messages", "tools", "model", "options"] as const;
-export function servedParts(request: Served): Record<string, string> {
-  return Object.fromEntries(SERVED_PARTS.map((part) => [
-    part,
-    createHash("sha256").update(JSON.stringify(request[part]) ?? "").digest("hex"),
-  ]));
-}
-
-// The parts of `rebuilt` whose hash differs from the one recorded in `recorded`.
-export function differingParts(rebuilt: Served, recorded: unknown): string[] {
-  const own = servedParts(rebuilt);
-  const kept = (recorded ?? {}) as Record<string, unknown>;
-  return SERVED_PARTS.filter((part) => kept[part] !== own[part]);
-}
-
-// What the plugin records about a head's served request, beside its digest, so a fork
-// can rebuild it: the newest stored message the request carried, and the compaction
-// marker the request was built from (null for a session without one).
-export type ServedPlace = { newest: string | null; marker: string | null };
-
-// The model messages OpenCode builds for the head's stored rows from its newest
-// compaction marker on. Each row is rebuilt as restore.ts rebuilds a row kept below the
-// marker; the marker row itself is OpenCode's summary of what came before, which it sends
-// as a user message carrying the marker's id. A row this misses only makes the rebuild
-// differ from the recorded digest, which refuses the fork: it never sends other bytes.
+// The model messages OpenCode builds for a session's stored rows from its newest
+// compaction marker on, as it hands them to the hook. Each row is rebuilt with
+// OpenCode's own member order (`"handed"`), which is not the order restore.ts writes for
+// a row kept below the marker. The marker row itself is OpenCode's summary of what came
+// before, which it sends as a user message carrying the marker's id.
 export function rebuildFromMarker(rows: readonly StoredRow[], model: ModelRef): Message[] {
   return rows.flatMap((row): Message[] => {
     if (row.type === "compaction") {
@@ -74,19 +37,8 @@ export function rebuildFromMarker(rows: readonly StoredRow[], model: ModelRef): 
         ? [{ id: row.id, role: "user", content: [{ type: "text", text: summary }] } as Message]
         : [];
     }
-    return restoreRow(row, model);
+    return restoreRow(row, model, undefined, "handed");
   });
-}
-
-// The head's stored rows a served request was built from, in order: the rows from its
-// compaction marker (when it had one) up to and including the newest message it carried.
-// Null when they are gone: the head's newest marker is no longer the one the request was
-// built from, or the newest message is no longer stored (a revert or a prune).
-export function servedRows(rows: readonly StoredRow[], place: ServedPlace): StoredRow[] | null {
-  if (place.marker !== null && (rows[0]?.type !== "compaction" || rows[0]?.id !== place.marker)) return null;
-  if (place.newest === null) return [...rows];
-  const at = rows.findIndex((row) => row.id === place.newest);
-  return at < 0 ? null : rows.slice(0, at + 1);
 }
 
 // The fork's own messages: from the child session's request messages, the ones built
@@ -100,3 +52,98 @@ export function branchMessages(messages: readonly Message[], kept: ReadonlySet<s
     return keep;
   });
 }
+
+// A fork's base as a fork's requests start with it: the system text and tools, the
+// messages, and what the auth plugin writes beside them (the head's turn notes).
+export type ForkBase = { head: { system: unknown; tools: unknown }; messages: readonly Message[]; notes: readonly unknown[] | undefined };
+
+// Why `value`, written out as JSON and read back, would not be sent as the same bytes:
+// the place of the first member that JSON changes, or undefined when there is none.
+// Null, booleans, finite numbers, strings, arrays and objects read back as themselves; an
+// object of any class does too, by its own members, and a member that is `undefined` is
+// left out both times. What doesn't: bytes (an attachment's `Uint8Array`), a `URL`, a
+// `Date`, a `Map` or `Set`, anything with its own `toJSON`, a function, a `bigint`, a
+// number that isn't finite, and an empty slot in an array. Those are read back as another
+// kind of value, which the code that builds the provider's request treats differently.
+export function notCarriedByJson(value: unknown, at = "base"): string | undefined {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return undefined;
+  if (typeof value === "number") return Number.isFinite(value) ? undefined : `${at}: a number that isn't finite`;
+  if (typeof value !== "object") return `${at}: a ${typeof value}`;
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index++) {
+      if (value[index] === undefined) return `${at}[${index}]: undefined in an array`;
+      const why = notCarriedByJson(value[index], `${at}[${index}]`);
+      if (why) return why;
+    }
+    return undefined;
+  }
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer || value instanceof URL || value instanceof Date
+    || value instanceof Map || value instanceof Set || typeof (value as { toJSON?: unknown }).toJSON === "function") {
+    return `${at}: a ${Object.getPrototypeOf(value)?.constructor?.name ?? "value"} JSON reads back as something else`;
+  }
+  for (const [name, member] of Object.entries(value)) {
+    if (member === undefined) continue;
+    const why = notCarriedByJson(member, `${at}.${name}`);
+    if (why) return why;
+  }
+  return undefined;
+}
+
+// How long a fork's base file is kept. A fork ends ten minutes after its last answered
+// question, but one asked steadily lives on; a fork older than this whose server is
+// replaced is refused, and its caller prepares a new one.
+export const BASE_FILE_KEPT_MS = 6 * 3_600_000;
+
+// Fork bases on disk, one file per fork in `dir`, which is in the server's own state
+// folder. A fork's base lives in this plugin's memory, and a fork must keep answering
+// from the same base after the server is replaced (a deploy, a crash): the new server's
+// plugin starts with nothing in memory and no request of the head kept. So a base is
+// written here when it is taken, and read back when a fork asks again and its base
+// isn't in memory. The file holds what the fork's requests send, which the server's own
+// database beside it holds too, and is readable by this user only. Without a folder,
+// nothing is written and a fork doesn't outlive its server.
+export function createBaseFiles(dir: string | undefined, now: () => number = Date.now) {
+  // A fork id is `fork_` and hexadecimal digits; anything else names no file.
+  const file = (id: string) => (dir !== undefined && /^[A-Za-z0-9_-]{1,128}$/.test(id) ? join(dir, `${id}.json`) : undefined);
+  return {
+    // Write `base` for fork `id`, and let go of files past their time. A base holding a
+    // value JSON reads back as something else (bytes of an attachment, say) is not
+    // written: it would not be the bytes the fork sent. That, like a failure to write,
+    // loses nothing a running server needs, so it is reported and not thrown; the fork
+    // then doesn't outlive its server.
+    save(id: string, base: ForkBase, onError: (error: unknown) => void = () => {}) {
+      const path = file(id);
+      if (path === undefined || dir === undefined) return;
+      try {
+        const why = notCarriedByJson(base);
+        if (why) {
+          onError(new Error(`fork ${id}'s base is not written, so the fork won't outlive this server: ${why}`));
+          return;
+        }
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        for (const name of readdirSync(dir)) {
+          const other = join(dir, name);
+          if (now() - statSync(other).mtimeMs > BASE_FILE_KEPT_MS) rmSync(other, { force: true });
+        }
+        writeFileSync(`${path}.part`, JSON.stringify(base), { mode: 0o600 });
+        renameSync(`${path}.part`, path);
+      } catch (error) {
+        onError(error);
+      }
+    },
+    // Fork `id`'s base as it was written, or undefined when there is none to read.
+    load(id: string): ForkBase | undefined {
+      const path = file(id);
+      if (path === undefined) return undefined;
+      try {
+        const base = JSON.parse(readFileSync(path, "utf8")) as Partial<ForkBase> | null;
+        if (!base || typeof base.head !== "object" || base.head === null || !Array.isArray(base.messages)) return undefined;
+        return { head: base.head, messages: base.messages, notes: Array.isArray(base.notes) ? base.notes : undefined };
+      } catch {
+        return undefined;
+      }
+    },
+  };
+}
+
+export type BaseFiles = ReturnType<typeof createBaseFiles>;

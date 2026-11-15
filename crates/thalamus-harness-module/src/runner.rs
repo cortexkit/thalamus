@@ -36,6 +36,7 @@ pub(crate) mod fork;
 mod head_selection;
 pub(crate) mod held_ends;
 mod history;
+mod hook_times;
 pub mod host;
 pub(crate) mod host_journal;
 mod host_parts;
@@ -1379,6 +1380,15 @@ pub(crate) struct SessionRecord {
     #[serde(default)]
     pub history_version: u64,
     pub owner: Owner,
+    /// True when the daemon stamped this session's own scope as a head scope: the
+    /// session is a long-lived agent a person talks to. The routing relay tells the
+    /// router so on each account question (`head_turn`), and the router ranks a head's
+    /// turn before background work when accounts are busy. The stamp is the only source:
+    /// nothing infers it from the host, the plan or the owner. An older build drops the
+    /// mark when it rewrites the record; the next send or refresh under the session's
+    /// own scope restores it from the daemon's stamp.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub head_scope: bool,
     /// The manager caller key the private host is launched under.
     pub key: String,
     pub launch: host::Launch,
@@ -1746,6 +1756,9 @@ pub struct Runner {
     /// The check of the index's message numbers against the ones mapping gives
     /// ([`compaction::numbers`]).
     message_numbers: compaction::numbers::Checks,
+    /// How long each host's per-request hook took on its newest requests, as reported
+    /// ([`hook_times`]).
+    hook_times: hook_times::HookTimes,
     /// The background fill of the part numbers of each session's old messages
     /// ([`compaction::number_fill`]).
     number_fill: compaction::number_fill::Fills,
@@ -1863,6 +1876,19 @@ pub(crate) fn cleans_replies(
 }
 
 impl SessionRecord {
+    /// Learn head status only from the daemon's stamp for the session's own scope.
+    /// A sender from another scope, or an older epoch, cannot change that status.
+    fn observe_head_scope(&mut self, stamp: Option<&subc_protocol::scope::ScopeStamp>) {
+        if let (Some(scope), Some(stamp)) = (self.launch.scope.as_ref(), stamp) {
+            if scope.owner == stamp.owner
+                && scope.scope_ref == stamp.scope_ref
+                && stamp.scope_epoch >= scope.epoch
+            {
+                self.head_scope = stamp.kind == subc_protocol::scope::ScopeKind::Head;
+            }
+        }
+    }
+
     /// The identity the session's tool and command routes bind with, to every module:
     /// its harness and session id, as its compaction route binds
     /// ([`crate::native_tools::tool_bind`]).
@@ -2074,6 +2100,7 @@ impl Runner {
             deferred_drains: Mutex::new(std::collections::BTreeSet::new()),
             floor_drops: Default::default(),
             message_numbers: Default::default(),
+            hook_times: Default::default(),
             number_fill: Default::default(),
             #[cfg(test)]
             transcript_reads: std::sync::atomic::AtomicU64::new(0),
@@ -2103,11 +2130,33 @@ impl Runner {
         self.message_numbers.differ()
     }
 
+    /// Note a model request's hook time from the report `harness`'s plugin or extension
+    /// sent after the request went out ([`hook_times`]). `report` is one
+    /// `logging::step_render` accepted. A request went out without asking the module only
+    /// when the report says so (`asked.unasked_at_ms`, which only OpenCode 2 sends).
+    pub(crate) fn note_hook_time(&self, harness: &'static str, report: &Value) {
+        let Some(elapsed_ms) = report["elapsed_ms"].as_u64() else {
+            return;
+        };
+        let asked = !report["asked"]["unasked_at_ms"].is_u64();
+        self.hook_times.note(harness, elapsed_ms, asked);
+    }
+
+    /// Each host's hook times for the module's health ([`hook_times::HookTimes::snapshot`]).
+    pub(crate) fn hook_times(&self) -> Value {
+        self.hook_times.snapshot()
+    }
+
     /// How many sessions this run found whose old part numbers can't be filled: counting
     /// down from the window doesn't give the first numbered part the number it must take
     /// ([`compaction::number_fill`]).
     pub(crate) fn numbers_unfillable(&self) -> u64 {
         self.number_fill.unfillable()
+    }
+
+    /// How many number-fill page reads fell back to message ids in this module run.
+    pub(crate) fn number_fill_page_fallbacks(&self) -> u64 {
+        self.store.number_fill_page_fallbacks()
     }
 
     /// How many times this run a read found a message's part-number row not fitting the

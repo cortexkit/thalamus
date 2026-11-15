@@ -1,7 +1,7 @@
 # The llm-runner surface
 
 The `thalamus-harness` module serves the CortexKit `llm-runner/v1` role, as defined by
-`cortexkit-role-llm-runner` (pinned at `=0.8.35` in `Cargo.toml`), for OpenCode 2
+`cortexkit-role-llm-runner` (pinned at `=0.8.53` in `Cargo.toml`), for OpenCode 2
 sessions and Pi heads alike. This document says what it declares to each harness's
 sessions and how this runner behaves where the contract leaves a choice; the contract
 crate defines every op, member and code.
@@ -508,8 +508,9 @@ lists them as `host_parts` by stored part key, and the display row marks the sam
 OpenCode 2.2.3's three fixed continuation sentences carries a code:
 `continued_after_interruption`, `continued_after_output_limit` or
 `continued_after_restart`. A delivery receipt naming a runner send excludes the row,
-even if its words match. Reads, display rows and `tag_read` name the same text part;
-other synthetic notes keep only the uncoded `tag_read` host fact. Compaction entries
+even if its words match. Reads, display rows and `tag_read` name the same text part by
+the key the contract's projection gives it, `0`; compaction entries name it by its
+stored key, `text`. Other synthetic notes keep only the uncoded `tag_read` host fact. Compaction entries
 carry those three facts on pages and notices only after this process's Setup read
 `compaction-host-parts/v1` in the provider's catalog. The marks are outside every
 checksum and part digest; providers without the declaration receive the old bytes.
@@ -697,7 +698,7 @@ session are refused `expired`.
 
 ## Forks (`fork_answer`)
 
-On OpenCode 2 a fork answers side questions against a head's last served model request,
+On OpenCode 2 a fork answers side questions against a head's newest model request,
 without touching the head. Its request reaches the head's prompt cache, so the head's
 part of it costs only a cache read.
 
@@ -708,22 +709,43 @@ part of it costs only a cache read.
   principal revokes every fork it prepared, permanently. Pi, which serves no forks,
   keeps `fork_callers` in the frozen plan verbatim and never interprets it. A fork is
   bound to its principal: anyone else's ask or end is `unknown_fork`.
-- **The base.** The plugin records a SHA-256 over every head request it hands OpenCode
-  (its system text, messages, tools, model and options, each object's keys in their own
-  order) and reports it after the request goes out; the module keeps the newest per head,
-  in memory. `session.fork_prepare {}` copies it into the fork's own stored record, so a
-  head with no step since the module started is refused `fork_base_unavailable`.
+- **The base.** A fork's base is the newest model request the head had sent when the
+  fork was prepared, exactly as it went out, with the head's answer to it when that
+  answer was finished by then and asks for no tool. The answer is rendered as the head's
+  own next request carries it, so the fork's request is a prefix of that request. The
+  module never holds a head's request: the plugin inside the OpenCode 2 server builds
+  most requests itself and keeps each session's last eight, each stamped with the time
+  it went out. `session.fork_prepare {}` records the moment of the prepare and the
+  newest message the head stores then, and is refused `fork_base_unavailable` only for a
+  head that stores none. Preparing is allowed while the head runs.
+- **A head with no kept request.** The plugin keeps requests in memory only. OpenCode
+  unloads a session folder's plugins after an hour without session activity, and a
+  replaced server starts with none kept. A head in that state has sent nothing since,
+  and its own next request would be rendered in full from its stored messages. Its
+  fork's base is rendered the same way: the messages the head stored at the prepare,
+  under the system text, tools, compaction view and notes its last request went out
+  under, which are the ones in force (a view or plan change handed over meanwhile waits
+  for the head's next request). The head's last reply is part of the base when it is
+  finished and asks for no tool. Nothing of the head changes, and its compaction
+  provider is sent nothing.
 - **The fork's session.** Prepare creates an empty child session of the head on the shared
-  server, on the base's model. OpenCode gives a child its parent's prompt-cache identity,
+  server, on the head's model. OpenCode gives a child its parent's prompt-cache identity,
   so its requests reach the head's cache shard. Nothing of the head is copied.
 - **An ask.** `session.fork_ask {fork_id, ask_id, question}` posts the question in the
-  child session. For its model request the plugin rebuilds the head's request from the
-  head's stored rows and the module's answer to that request's step, checks it against
-  the recorded digest, and only then appends the fork's earlier questions and answers and
-  the new question. A rebuild that differs, or a head whose rows are gone (an undo, a
-  prune, a newer compaction marker), is refused `fork_base_unavailable`: a fork never sends
-  near-identical bytes. On a route that marks prompt-cache breakpoints, OpenCode moves the
-  last one onto the fork's newest message; nothing else differs.
+  child session. At the fork's first model request the plugin takes the base, the newest
+  request it sent for the head at or before the prepare, and keeps it for the fork's
+  life. What the head sends after the prepare never moves the base, before the first
+  question or after it. The fork's earlier questions and answers and the new question
+  follow the base. A base once taken is also written to a file in the shared server's
+  own state folder (readable by this user only, deleted after six hours), so a fork
+  keeps answering from it after the server is replaced. An ask is refused
+  `fork_base_unavailable`, and reaches no model, when the plugin no longer keeps the
+  request for a fork's first question because the head has sent more than eight since,
+  when a head with no kept request stored a message after the prepare, when a fork that already asked has
+  its base neither in memory nor in its file, or when the head no longer holds the
+  message it stored at the prepare or the messages the request carried (an undo, a cut
+  of its history). The caller's remedy is a new fork. On a route that marks prompt-cache breakpoints, OpenCode moves the last
+  one onto the fork's newest message; nothing else differs from the head's bytes.
 - **Answers.** `{answer, finish, usage}`: `end_turn`, `max_tokens`, `tool_call_refused`
   (the text before a tool call; no tool runs, and the fork ends) or `model_error` (the
   question and any partial answer never join the fork). Answers are stored per
@@ -928,7 +950,7 @@ The codes are the contract's. The ones this runner gives most often:
 | `session_busy`, `session_not_held` | `session.export` while a run is active, or while something is still on its way to the session. |
 | `context_ceiling` | The session's last model step was refused at the context ceiling and no newer view has arrived. |
 | `unknown_fork`, `fork_ended`, `fork_busy`, `ask_id_reuse` | A fork that isn't the caller's (or expired, or revoked), an ended fork, a question already in flight on the fork, or an `ask_id` reused with another question. |
-| `fork_base_unavailable` | No served request to fork from, or a head request that can no longer be rebuilt exactly. |
+| `fork_base_unavailable` | The head stores no message yet; or the head has sent more requests since the prepare than are kept; or a head with no kept request stored a message after the prepare; or the head no longer holds the messages the base carried or the message it stored at the prepare. Prepare a new fork. |
 | `fork_account_held`, `fork_account_blocked` | Routing couldn't supply the head's account for a fork's question now (retryable), or refused it. |
 | `transient` | The host is unavailable or its transport failed; retrying may succeed. When the host's launch failed, `detail.host_error` names the host's own code, including one this runner doesn't know. |
 | `host_unavailable` | The host can't start sessions until an operator fixes it: its configuration is invalid, its version or platform is unsupported, or its executable is missing. `detail.host_error` names the host's code (`host_configuration_invalid`, `host_version_unsupported`, `host_platform_unsupported`, `host_executable_missing`). Not retried. When a session's host is relaunched after a module restart and meets one of these faults, the runner stops retrying: it parks the session, recording why the relaunch failed, and the session's next send tries the relaunch again. |

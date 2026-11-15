@@ -1,6 +1,7 @@
 //! Opt-in measurements of imported histories, using the real-host rig and its seed copier.
 
 use super::*;
+mod number_fill_cost;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;

@@ -217,6 +217,7 @@ impl Runner {
                     lineage,
                     lineage_no,
                     history_version: self.history_floor(&reference),
+                    head_scope: false,
                     owner: Owner {
                         principal: Principal::Reserved {
                             module_id: crate::MODULE_ID.into(),
