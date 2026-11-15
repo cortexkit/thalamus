@@ -1588,6 +1588,10 @@ impl Runner {
         let rich_ui = admitted
             .as_ref()
             .and_then(|admitted| admitted.rich_ui.clone());
+        let rich_ui_answers = admitted
+            .as_ref()
+            .map(|admitted| admitted.rich_ui_answers.clone())
+            .unwrap_or_default();
         let reference_slots = admitted
             .as_ref()
             .map(|admitted| admitted.reference_slots.clone())
@@ -1629,6 +1633,12 @@ impl Runner {
             frozen.insert(super::session_change::HOST_TOOLS.into(), host_tools);
         }
         super::rich_ui::freeze(&mut frozen, rich_ui.as_ref());
+        super::rich_ui::freeze_answers(
+            &mut frozen,
+            &rich_ui_answers,
+            plan_identity.as_deref(),
+            baseline.applied_generation,
+        );
         super::cache_policy::accept(&mut frozen, cache.as_ref());
         if let Some(value) = object
             .get(cortexkit_role_llm_runner::structured_output::FIELD)
@@ -2389,7 +2399,7 @@ impl Runner {
                         // Provisional: the head reports a run whose prompt was handed
                         // to the host as active before it lands, and its stamp then.
                         // Landing overwrites it from the plan in effect at that point.
-                        rich_ui: super::rich_ui::of_frozen(&session.frozen),
+                        rich_ui: super::rich_ui::for_start(session),
                         route_decision_id: route_decision_id.clone(),
                         model: run_model.clone(),
                         // Provisional like the stamp: landing fixes it as the run starts.

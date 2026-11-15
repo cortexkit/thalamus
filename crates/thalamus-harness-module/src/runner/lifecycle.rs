@@ -199,6 +199,12 @@ impl Runner {
                 // Core records the attach's model and repeats it on every send.
                 frozen.insert("model".into(), request.recorded_model());
                 super::rich_ui::freeze(&mut frozen, admitted.rich_ui.as_ref());
+                super::rich_ui::freeze_answers(
+                    &mut frozen,
+                    &admitted.rich_ui_answers,
+                    Some(&spec.identity),
+                    admitted.baseline.applied_generation,
+                );
                 // Pi installs the plan's tools itself, so the module runs each on the
                 // provider whose catalog answered it.
                 let registrations =

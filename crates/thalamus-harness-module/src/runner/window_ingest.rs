@@ -554,6 +554,7 @@ impl Runner {
                 }
                 for (run_id, mid) in &person_runs {
                     if tx.run_state::<super::RunRecord>(run_id)?.is_none() {
+                        super::rich_ui::record_start(tx, &mut session, now)?;
                         tx.put_run(run_id, &person_run(&session, run_id, mid, now))?;
                         tx.event(super::rich_ui::run_started(
                             run_id,
@@ -871,6 +872,7 @@ impl Runner {
         let codec = store::entry_codec::for_session(session)?;
         let now = self.now();
         let settled = self.store.write(session_ref, |tx| {
+            let mut session = session.clone();
             // Read again under the write, so a turn recorded since the read above is kept.
             let deferred = tx.transport()?.1[DEFERRED_TURNS]
                 .as_array()
@@ -907,7 +909,8 @@ impl Runner {
                         let run_id = joined
                             .unwrap_or_else(|| person_run_id(session_ref, &session.lineage, mid));
                         if started && tx.run_state::<super::RunRecord>(&run_id)?.is_none() {
-                            tx.put_run(&run_id, &person_run(session, &run_id, mid, now))?;
+                            super::rich_ui::record_start(tx, &mut session, now)?;
+                            tx.put_run(&run_id, &person_run(&session, &run_id, mid, now))?;
                             tx.event(super::rich_ui::run_started(
                                 &run_id,
                                 super::rich_ui::of_frozen(&session.frozen).as_ref(),

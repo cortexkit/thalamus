@@ -128,6 +128,7 @@ pub struct Admitted {
     pub baseline: Baseline,
     /// The rich UI stamp the fetched system-text answers agree on, if any declares one.
     pub rich_ui: Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
+    pub(crate) rich_ui_answers: Vec<super::rich_ui::Answer>,
 }
 
 fn invalid(field: impl Into<String>) -> Refusal {
@@ -695,6 +696,7 @@ pub async fn fetch(
     let mut texts = Vec::new();
     // Each fetched system-text answer's provider and rich UI stamp, in plan order.
     let mut stamps = Vec::new();
+    let mut rich_ui_answers = Vec::new();
     for (index, item) in plan.system_text_items.iter().enumerate() {
         let system_text = match combined.remove(&index) {
             Some(system_text) => system_text,
@@ -714,6 +716,9 @@ pub async fn fetch(
                 match answer {
                     Ok(answer) => answer.catalog.system_text,
                     Err((reason, code)) if item.optional => {
+                        // Keep an absent identity too: a duplicate optional item must
+                        // not make the other answer look unambiguous for stamp updates.
+                        rich_ui_answers.push(super::rich_ui::Answer::new(item, None, None));
                         absent.push(AbsentItem {
                             provider: item.provider.clone(),
                             kind: "system_text".into(),
@@ -737,6 +742,11 @@ pub async fn fetch(
         };
         stamps.push((
             item.provider.clone(),
+            super::rich_ui::of_answer(text.rich_ui.as_ref()),
+        ));
+        rich_ui_answers.push(super::rich_ui::Answer::new(
+            item,
+            text.text.as_deref(),
             super::rich_ui::of_answer(text.rich_ui.as_ref()),
         ));
         if let Some(got) = &text.composition_digest {
@@ -818,5 +828,6 @@ pub async fn fetch(
         tool_definitions,
         baseline,
         rich_ui,
+        rich_ui_answers,
     })
 }
