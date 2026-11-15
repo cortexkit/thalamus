@@ -200,8 +200,12 @@ module on the same root and store.
 
 From the development machine, run `probes/harness-llm-runner-conformance/kit-shards.sh <full commit sha> [shards]`
 to check the complete pinned catalogue against OpenCode 2 and a real daemon before
-a build of that commit is placed. The default is three parallel build-server jobs,
-about an hour, after one short job builds the `inventory` example to list all cases.
+a build of that commit is placed. The default is six parallel build-server jobs of 8
+processors and 10 GiB each (`KIT_SHARD_MEMORY_GIB` changes the memory), about half an hour,
+after one short job builds the `inventory` example to list all cases. The kit's rule that
+a run must kill a real process at least once is applied to the jobs together: a job whose
+crash cases are all skipped passes on its other cases, and the launcher requires a crash
+case to have passed in some job.
 It keeps detached checkouts under `${KIT_SHARD_ROOT:-$HOME/Work/Projects/CortexKit-scratch}`
 and uses `${KIT_SUBCONSCIOUS_CHECKOUT:-$HOME/Work/Projects/CortexKit/subconscious}` as
 the daemon source. It prints a fresh local log directory and per-shard results;

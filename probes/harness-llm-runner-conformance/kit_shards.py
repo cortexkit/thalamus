@@ -130,7 +130,27 @@ def decide(names, assignments, gaps, shards, sha):
             errors.append(f"case not in inventory: {name}")
         if count != 1:
             errors.append(f"case run {count} times: {name}")
-    return summaries, errors
+    return summaries, errors + kill_rule(names, shards)
+
+
+def kill_rule(names, shards):
+    """The kit's whole-suite rule, applied to the shards together.
+
+    The kit passes a run only when at least one crash case killed a real process. A
+    shard whose crash cases are all skipped has no such case, and its own runner excuses
+    that, so the rule is checked here over every shard: some crash case must have passed
+    somewhere. Without it, a kit split so that no crash case can run would pass.
+    """
+    if not any(name.startswith("crash_at_") for name in names):
+        return []
+    for shard in shards:
+        try:
+            rows = parse_report(shard["report"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if any(name.startswith("crash_at_") and outcome == "PASS" for name, outcome, _ in rows):
+            return []
+    return ["no crash case passed in any shard: the kit needs at least one kill of a real process"]
 
 
 def git(*args, cwd=None):

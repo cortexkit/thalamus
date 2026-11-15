@@ -118,7 +118,7 @@ printed `KIT_SHARDS_OK <sha>` for its commit. It runs every case of the pinned
 llm-runner conformance kit against a real OpenCode 2 under a real daemon, split over
 parallel build-server jobs, and passes only when every case ran once, each failure is
 listed in `known-adapter-gaps.txt` and the module never exited abnormally. Run it on
-the development machine; it submits the jobs itself. Three shards take about an hour.
+the development machine; it submits the jobs itself. Its six jobs take about half an hour.
 
 ### CI
 

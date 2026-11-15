@@ -190,8 +190,12 @@ kit_test=(cargo test --offline --manifest-path "$mirror/probes/harness-llm-runne
 "${kit_test[@]}" 2>&1 | tee "$evidence/kit.log"
 status=${PIPESTATUS[0]}
 # The kit's whole-suite verdict passes only when at least one crash case killed a real
-# process, so a selection without a crash case always fails it. In that case alone the
-# run is judged by the selected cases' own outcomes; any FAIL still fails the run.
+# process, so a selection in which no crash case could run always fails it: one with no
+# crash case, or one whose crash cases were all skipped or not applicable for what the
+# adapter declares. In that case alone the run is judged by the selected cases' own
+# outcomes; any FAIL still fails the run. A crash case that ran without the kit counting a
+# kill is not excused. The launcher that splits the whole kit over several runs applies
+# the kit's rule to them together (kit_shards.py).
 set +e
 python3 - "$evidence" "$status" <<'PY'
 import json, pathlib, sys, time
@@ -216,8 +220,11 @@ failed = sorted(parts[1].rstrip(':') for line in report.splitlines() if (parts :
 verdict = next((line for line in report.splitlines() if line.startswith('VERDICT')), 'VERDICT missing from the kit report')
 print('FILTERED_KIT_FAILED ' + json.dumps(failed))
 print(verdict)
-no_kill_only = ('no kill was made in this run' in verdict
-                and not any(name.startswith('crash_at_') for name in selected))
+outcomes = {parts[1].rstrip(':'): parts[0] for line in report.splitlines()
+            if (parts := line.split()) and parts[0] in ('PASS', 'FAIL', 'SKIP', 'N/A')}
+ran_crash = sorted(name for name, outcome in outcomes.items()
+                   if name.startswith('crash_at_') and outcome in ('PASS', 'FAIL'))
+no_kill_only = 'no kill was made in this run' in verdict and not ran_crash
 passed = not failed and (sys.argv[2] == '0' or no_kill_only)
 print('FILTERED_KIT_RESULT ' + ('passed' if passed else 'failed'))
 for line in report.splitlines():

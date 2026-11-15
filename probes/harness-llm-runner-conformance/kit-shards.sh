@@ -11,7 +11,12 @@ if [[ $# -lt 1 || $# -gt 2 ]]; then
     exit 2
 fi
 sha="$1"
-shards="${2-3}"
+shards="${2-6}"
+# What each job states as its memory, in GiB. The build server books a job's stated
+# memory, and it runs out of memory to book long before it runs out of processors, so a
+# smaller statement lets more shards run at once. A shard has peaked at 8.8 GiB at most,
+# and the server lets a job use half as much again as it states.
+memory="${KIT_SHARD_MEMORY_GIB:-10}"
 # KIT_SHORT_ANSWERS, when set, runs every case on a module that answers model requests
 # short (`opencode2.short_answers`); the pass line then says so. KIT_UNASKED_STEPS, when
 # set, also lets a request with nothing to ask the module for go out without asking
@@ -60,7 +65,7 @@ printf -v quoted_sha '%q' "$sha"
 # The two streams are also kept apart here, for the same reason.
 inventory_manifest=probes/harness-llm-runner-conformance/Cargo.toml
 inventory_command="set -euo pipefail; export CARGO_NET_OFFLINE=false; test \"\$(git rev-parse HEAD)\" = $quoted_sha; cargo build --locked --manifest-path $inventory_manifest --example inventory >&2; cargo run --quiet --locked --manifest-path $inventory_manifest --example inventory"
-if ! ck motor run --vcpus 8 --net --timeout 5400 --sibling "$subconscious" \
+if ! ck motor run --vcpus 8 --memory "$memory" --net --timeout 5400 --sibling "$subconscious" \
     --cwd "${worktrees[0]}" -- "$inventory_command" \
     >"$logs/inventory.log" 2>"$logs/inventory.err"; then
     echo "kit-shards: inventory job failed; see $logs/inventory.err" >&2
@@ -94,7 +99,7 @@ for ((index=1; index<=shards; index++)); do
         'test "${statuses[1]}" = 0' \
         "python3 -c $collector collect \"\$LINUX_FILTERED_EVIDENCE\" \"\$LINUX_FILTERED_EVIDENCE/filtered-kit.log\" \"\${statuses[0]}\"")"
     echo "Submitting shard $index at $sha; log: $logs/shard-$index.log"
-    ck motor run --vcpus 8 --net --timeout 5400 --sibling "$subconscious" \
+    ck motor run --vcpus 8 --memory "$memory" --net --timeout 5400 --sibling "$subconscious" \
         --cwd "${worktrees[index-1]}" -- "$inner" >"$logs/shard-$index.log" 2>&1 &
     pids+=("$!")
 done

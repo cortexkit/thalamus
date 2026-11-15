@@ -195,6 +195,20 @@ class Decisions(unittest.TestCase):
         self.shards.reverse()
         self.assertIn("shard 1: report cases do not match its assigned cases", self.decision()[1])
 
+    def test_a_kit_with_crash_cases_needs_one_to_pass_in_some_shard(self):
+        names = ["crash_at_Admitted", "crash_at_Terminal", "plain"]
+        assignments = [["crash_at_Admitted", "plain"], ["crash_at_Terminal"]]
+        missing = "no crash case passed in any shard: the kit needs at least one kill of a real process"
+        # One shard holds only a skipped crash case, so its own run made no kill and its
+        # suite exited 101; the other shard's crash case passed, which satisfies the kit.
+        split = [evidence("PASS crash_at_Admitted\nPASS plain\n"),
+                 evidence("SKIP crash_at_Terminal: unavailable\n", suite_exit=101)]
+        self.assertEqual(kit.decide(names, assignments, {}, split, SHA)[1], [])
+        # No crash case ran anywhere: every shard is excused alone, the kit as a whole is not.
+        none = [evidence("SKIP crash_at_Admitted: unavailable\nPASS plain\n", suite_exit=101),
+                evidence("SKIP crash_at_Terminal: unavailable\n", suite_exit=101)]
+        self.assertEqual(kit.decide(names, assignments, {}, none, SHA)[1], [missing])
+
 
 if __name__ == "__main__":
     unittest.main()
