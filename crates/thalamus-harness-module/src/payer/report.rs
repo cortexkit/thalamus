@@ -459,7 +459,8 @@ impl Row {
     ) -> Self {
         let mut row = Self::from_report(report, harness, session, kinds::MAIN);
         row.step_ref = step_ref;
-        if harness == "claude-code" {
+        // Claude Code's session file already records both lifetimes per request.
+        if harness == super::CLAUDE_CODE {
             return row;
         }
         let Some(usage) = &report.usage else {
