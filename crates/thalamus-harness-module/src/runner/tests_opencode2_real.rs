@@ -14455,6 +14455,115 @@ async fn real_opencode2_a_fork_keeps_the_base_it_was_prepared_on_when_the_head_r
     rig.running.shutdown().await;
 }
 
+/// Every line holding `needle` in any file under `root`, for a failure message.
+fn lines_under(root: &std::path::Path, needle: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if let Ok(text) = std::fs::read_to_string(&path) {
+                found.extend(
+                    text.lines()
+                        .filter(|line| line.contains(needle))
+                        .map(|line| line.chars().take(400).collect()),
+                );
+            }
+        }
+    }
+    found
+}
+
+/// A fork that has asked keeps its base when the shared server is replaced: the plugin
+/// wrote the base to the server's state folder when it took it, and the new server's
+/// plugin, which starts with nothing in memory, reads it back. The fork's next request
+/// starts with the same messages as its first and carries the fork's earlier question
+/// and answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_fork_keeps_its_base_when_the_server_is_replaced() {
+    let mut rig = Rig::start("real-opencode2-fork-server-replaced").await;
+    let binding = rig.binding("ses_fork_server_replaced");
+    let mut head_plan = plan(&["prefrontal-core"]);
+    head_plan["fork_callers"] = json!(["prefrontal-core"]);
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "HEAD_KEPT turn.", "send_id": "head-1", "model": model(), "plan": head_plan}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let fork = rig.call(&binding, "session.fork_prepare", json!({})).await["fork_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let answer = fork_ask(&rig, &binding, &fork, "first", "FORK_FIRST question")
+        .await
+        .unwrap_or_else(|refusal| panic!("the fork's first question was refused: {refusal:?}"));
+    assert_eq!(answer["finish"], "end_turn", "{answer}");
+    let first = raw_requests(&rig).pop().unwrap().body;
+    let bases = rig.root.join("opencode2-server/state/thalamus-fork-bases");
+    let written = || -> Vec<String> {
+        std::fs::read_dir(&bases)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !written().contains(&format!("{fork}.json")) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the fork's base was never written to {}: {:?}; the plugin said: {:?}",
+            bases.display(),
+            written(),
+            lines_under(&rig.root, "base is not written")
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let pid = rig.running.server_pid().await.expect("a running server");
+    rig._watcher.abort();
+    let killed = std::process::Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    replaced_server(&rig, pid, 60).await;
+    rig._watcher = rig.runner.spawn_watcher();
+    let answer = fork_ask(&rig, &binding, &fork, "second", "FORK_SECOND question")
+        .await
+        .unwrap_or_else(|refusal| {
+            panic!("the fork's question after the server was replaced was refused: {refusal:?}")
+        });
+    assert_eq!(answer["finish"], "end_turn", "{answer}");
+    let second = raw_requests(&rig).pop().unwrap().body;
+    assert!(second.contains("FORK_SECOND question"), "{second}");
+    assert!(second.contains("FORK_FIRST question"), "{second}");
+    let messages = |body: &str| -> Vec<Value> {
+        let body: Value = serde_json::from_str(body).unwrap();
+        body["messages"]
+            .as_array()
+            .or_else(|| body["input"].as_array())
+            .cloned()
+            .unwrap_or_else(|| panic!("a request without messages: {body}"))
+    };
+    // The first request ends with the fork's first question; everything before it is
+    // the base, and the second request starts with the same messages.
+    let (before, after) = (messages(&first), messages(&second));
+    let base = &before[..before.len() - 1];
+    assert!(after.len() > before.len());
+    assert_eq!(
+        &after[..base.len()],
+        base,
+        "the base after the server was replaced"
+    );
+    rig.running.shutdown().await;
+}
+
 /// A fork's base lives in the plugin, inside the OpenCode 2 server, so a module restart
 /// that keeps the server keeps it: an idle head is forked by the new module instance
 /// without sending a request of its own first.

@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { mkdtempSync, readdirSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BASE_FILE_KEPT_MS, branchMessages, carriedByJson, createBaseFiles } from "../fork.ts";
+import { BASE_FILE_KEPT_MS, branchMessages, createBaseFiles, notCarriedByJson } from "../fork.ts";
 import type { BaseFiles } from "../fork.ts";
 import type { HostContext, ModelRef, SessionContext, StoredRow, ToolCallEvent } from "../host.ts";
 import { createThalamus } from "../index.ts";
@@ -269,15 +269,24 @@ test("a fork keeps its base when the server is replaced: the new plugin reads it
   assert.deepEqual(readdirSync(dir), ["fork_2.json"]);
 });
 
-test("a base is written only when JSON carries all of it, and only under a fork's id", () => {
-  assert.ok(carriedByJson({ a: [1, "two", null, { b: true }], c: undefined }));
-  for (const value of [new Uint8Array([1]), new URL("https://example.invalid/"), { at: new Date(0) }, [undefined], Number.NaN, () => 1]) {
-    assert.equal(carriedByJson(value), false);
+test("a base is written only when JSON reads all of it back the same, and only under a fork's id", () => {
+  class Part { type = "text"; text = "hi"; skipped = undefined; }
+  assert.equal(notCarriedByJson({ a: [1, "two", null, { b: true }], c: undefined, d: new Part(), e: Object.create(null) }), undefined);
+  for (const [value, why] of [
+    [new Uint8Array([1]), /^base: a Uint8Array/], [new URL("https://example.invalid/"), /^base: a URL/],
+    [{ at: new Date(0) }, /^base\.at: a Date/], [[1, undefined], /^base\[1\]: undefined in an array/],
+    [{ n: Number.NaN }, /^base\.n: a number that isn't finite/], [{ f: () => 1 }, /^base\.f: a function/],
+    [{ m: [new Map()] }, /^base\.m\[0\]: a Map/],
+  ] as const) {
+    assert.match(String(notCarriedByJson(value)), why);
   }
   const dir = mkdtempSync(join(tmpdir(), "thalamus-fork-bases-"));
   const files = createBaseFiles(dir);
   const base = { head: { system: [], tools: {} }, messages: [], notes: undefined };
-  files.save("fork_bytes", { ...base, messages: [{ role: "user", content: [{ type: "file", data: new Uint8Array([1]) }] }] as never });
+  const errors: string[] = [];
+  files.save("fork_bytes", { ...base, messages: [{ role: "user", content: [{ type: "file", data: new Uint8Array([1]) }] }] as never },
+    (error) => errors.push((error as Error).message));
+  assert.match(errors[0]!, /^fork fork_bytes's base is not written.*base\.messages\[0\]\.content\[0\]\.data: a Uint8Array/);
   files.save("../outside", base);
   assert.deepEqual(readdirSync(dir), []);
   assert.equal(files.load("../outside"), undefined);

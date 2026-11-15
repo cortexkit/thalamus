@@ -33,17 +33,36 @@ export function branchMessages(messages: readonly Message[], kept: ReadonlySet<s
 // messages, and what the auth plugin writes beside them (the head's turn notes).
 export type ForkBase = { head: { system: unknown; tools: unknown }; messages: readonly Message[]; notes: readonly unknown[] | undefined };
 
-// Whether `value` is made only of what JSON carries (null, booleans, finite numbers,
-// strings, arrays, plain objects), so that written out and read back it is serialized to
-// the same bytes. A member that is `undefined` is left out both times, which is the same.
-export function carriedByJson(value: unknown): boolean {
-  if (value === null || typeof value === "string" || typeof value === "boolean") return true;
-  if (typeof value === "number") return Number.isFinite(value);
-  if (Array.isArray(value)) return value.every((item) => item !== undefined && carriedByJson(item));
-  if (typeof value !== "object") return false;
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) return false;
-  return Object.values(value as object).every((member) => member === undefined || carriedByJson(member));
+// Why `value`, written out as JSON and read back, would not be sent as the same bytes:
+// the place of the first member that JSON changes, or undefined when there is none.
+// Null, booleans, finite numbers, strings, arrays and objects read back as themselves; an
+// object of any class does too, by its own members, and a member that is `undefined` is
+// left out both times. What doesn't: bytes (an attachment's `Uint8Array`), a `URL`, a
+// `Date`, a `Map` or `Set`, anything with its own `toJSON`, a function, a `bigint`, a
+// number that isn't finite, and an empty slot in an array. Those are read back as another
+// kind of value, which the code that builds the provider's request treats differently.
+export function notCarriedByJson(value: unknown, at = "base"): string | undefined {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return undefined;
+  if (typeof value === "number") return Number.isFinite(value) ? undefined : `${at}: a number that isn't finite`;
+  if (typeof value !== "object") return `${at}: a ${typeof value}`;
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index++) {
+      if (value[index] === undefined) return `${at}[${index}]: undefined in an array`;
+      const why = notCarriedByJson(value[index], `${at}[${index}]`);
+      if (why) return why;
+    }
+    return undefined;
+  }
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer || value instanceof URL || value instanceof Date
+    || value instanceof Map || value instanceof Set || typeof (value as { toJSON?: unknown }).toJSON === "function") {
+    return `${at}: a ${Object.getPrototypeOf(value)?.constructor?.name ?? "value"} JSON reads back as something else`;
+  }
+  for (const [name, member] of Object.entries(value)) {
+    if (member === undefined) continue;
+    const why = notCarriedByJson(member, `${at}.${name}`);
+    if (why) return why;
+  }
+  return undefined;
 }
 
 // How long a fork's base file is kept. A fork ends ten minutes after its last answered
@@ -64,14 +83,19 @@ export function createBaseFiles(dir: string | undefined, now: () => number = Dat
   const file = (id: string) => (dir !== undefined && /^[A-Za-z0-9_-]{1,128}$/.test(id) ? join(dir, `${id}.json`) : undefined);
   return {
     // Write `base` for fork `id`, and let go of files past their time. A base holding a
-    // value JSON can't carry (bytes of an attachment, say) is not written: read back, it
-    // would not be the bytes the fork sent. Failing to write loses nothing a running
-    // server needs, so it is reported and not thrown.
+    // value JSON reads back as something else (bytes of an attachment, say) is not
+    // written: it would not be the bytes the fork sent. That, like a failure to write,
+    // loses nothing a running server needs, so it is reported and not thrown; the fork
+    // then doesn't outlive its server.
     save(id: string, base: ForkBase, onError: (error: unknown) => void = () => {}) {
       const path = file(id);
       if (path === undefined || dir === undefined) return;
       try {
-        if (!carriedByJson(base)) return;
+        const why = notCarriedByJson(base);
+        if (why) {
+          onError(new Error(`fork ${id}'s base is not written, so the fork won't outlive this server: ${why}`));
+          return;
+        }
         mkdirSync(dir, { recursive: true, mode: 0o700 });
         for (const name of readdirSync(dir)) {
           const other = join(dir, name);

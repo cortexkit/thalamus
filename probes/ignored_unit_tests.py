@@ -488,6 +488,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_keeps_tool_results_on_both_sides_of_a_marker",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_is_based_on_the_request_the_plugin_kept",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_fork_keeps_the_base_it_was_prepared_on_when_the_head_runs_on",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_fork_keeps_its_base_when_the_server_is_replaced",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_an_idle_head_is_forked_after_a_module_restart",
     # The same server with a stand-in Astrocyte: a fork's child session is declared in the
     # billing roots file before its first model request, and deleted only once Astrocyte's
