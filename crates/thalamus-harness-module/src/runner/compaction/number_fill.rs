@@ -29,9 +29,10 @@ use std::time::Duration;
 use super::Runner;
 use crate::runner::store::number_fill::{Counted, Next};
 
-/// Two fills did not improve peak server CPU or another agent's p95 turn time in
-/// real-host measurements. Nothing waits for this background work, so the first
-/// live fill uses the gentler setting at the cost of taking longer overall.
+/// One session fills at a time. Measured on a real OpenCode 2 server with a second
+/// agent taking turns on it while the fill ran: two fills at once lowered neither the
+/// server's peak CPU nor that agent's slower turns (their 95th percentile). Nothing
+/// waits for this background work, so it takes the gentler setting and longer overall.
 const AT_ONCE: usize = 1;
 
 /// The pause between two steps of a session no read waits for.
