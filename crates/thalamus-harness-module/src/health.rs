@@ -411,6 +411,9 @@ impl Health {
             metrics["number_fill_page_fallbacks"] = json!(runner.number_fill_page_fallbacks());
             metrics["message_numbers_refilled"] = json!(runner.message_numbers_refilled());
             metrics["read_refusals"] = runner.read_refusals();
+            metrics["dropped_applied_views"] = json!(runner
+                .compaction()
+                .map_or(0, |c| c.sessions.dropped_applied_views()));
             if let Some(payer) = runner.payer() {
                 metrics["payer"] = payer.health_detail();
             }
@@ -510,6 +513,7 @@ mod tests {
         assert_eq!(metrics["numbers_unfillable"], json!(0));
         assert_eq!(metrics["number_fill_page_fallbacks"], json!(0));
         assert_eq!(metrics["message_numbers_refilled"], json!(0));
+        assert_eq!(metrics["dropped_applied_views"], json!(0));
         assert_eq!(
             metrics["read_refusals"],
             json!({"waiting": 0, "refused": {}, "index_mismatch_sessions": 0})
@@ -517,6 +521,33 @@ mod tests {
         assert!(metrics["components"]
             .get("message_numbers_differ")
             .is_none());
+        assert_eq!(status, HealthStatus::Ok);
+        assert_eq!(detail, None);
+    }
+
+    #[tokio::test]
+    async fn dropped_applied_views_are_reported_without_degrading_health() {
+        let fixture = crate::runner::stand_in::fixture();
+        let compaction = fixture.runner.compaction().unwrap();
+        let stored = crate::neutral::store::Stored {
+            views: std::sync::Arc::new(crate::neutral::views::Views {
+                applied: Some(cortexkit_role_compaction::view::View::seal(7, vec![])),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        compaction
+            .sessions
+            .store_for_test()
+            .put("s1", &stored)
+            .unwrap();
+        compaction.sessions.drop_applied_view_for_test("s1").await;
+        let health = Health::default();
+        health.storage(None);
+        health.connected(true);
+        health.runner(&fixture.runner);
+        let (status, detail, metrics) = health.report();
+        assert_eq!(metrics["dropped_applied_views"], json!(1));
         assert_eq!(status, HealthStatus::Ok);
         assert_eq!(detail, None);
     }

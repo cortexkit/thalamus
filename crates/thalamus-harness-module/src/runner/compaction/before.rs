@@ -37,8 +37,9 @@
 //!   most [`super::number_fill::NUMBERS_WAIT`]; past that the read is refused as one to
 //!   ask again. A row whose span doesn't fit the mapped message is never served: the
 //!   session's rows from that message down are deleted and filled again, and the read
-//!   waits for them as for any missing row. A read naming part numbers (`tags`) still
-//!   finds its messages and numbers by the numbers requests recorded ([`Numbering`]).
+//!   waits for them as for any missing row. A read naming part numbers (`tags`) first
+//!   uses numbers requests recorded, then searches the table within each numbering
+//!   stretch for numbers no request showed.
 //!
 //! The window itself doesn't change: model requests still render from the messages
 //! after the cut. Only the read's answer holds the entries before it.
@@ -57,9 +58,8 @@
 //!
 //! Whenever anything else can't be established, the read is refused ([`NotRead::Failed`]):
 //! as one to ask again later when the store or the host couldn't be read just now, or
-//! because the runner's index and the host's history disagree. Only a read naming part
-//! numbers whose messages the recorded numbers don't find reads the whole transcript
-//! ([`NotRead::Whole`]); no read does that for want of part numbers.
+//! because the runner's index and the host's history disagree. No provider read falls
+//! back to reading the whole transcript.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -117,10 +117,6 @@ type Why = &'static str;
 /// Why a read before the window wasn't answered from the messages it names.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum NotRead {
-    /// A read naming part numbers (`tags`) couldn't establish what it needs from the
-    /// numbers requests recorded: the caller reads the whole transcript, and logs why.
-    /// Only such a read does that.
-    Whole(Why),
     /// Something other than the messages' part numbers can't be established: the read is
     /// refused, and the caller logs why. [`passing`] tells a cause a later attempt can
     /// cure (the store or the host unreadable for now) from one it can't (the runner's
@@ -363,8 +359,7 @@ impl Numbering {
 impl Runner {
     /// The entries `params`, a `session.entries` read that `window` couldn't answer,
     /// needs from before the window's cut, read from the host, followed by the window's
-    /// own: see the module doc. `Err` says why they weren't read alone: the caller reads
-    /// the whole transcript instead ([`NotRead::Whole`]), or refuses the read.
+    /// own: see the module doc. `Err` says why the caller must refuse the read.
     pub(super) async fn read_before_window(
         &self,
         session_ref: &str,
@@ -434,9 +429,7 @@ impl Runner {
                         tags: Some(covered),
                     });
                 }
-                let numbering = self
-                    .numbering(session_ref, session, base, &line)
-                    .map_err(NotRead::Whole)?;
+                let numbering = self.numbering(session_ref, session, base, &line)?;
                 self.tagged_before(
                     session_ref,
                     session,
@@ -444,10 +437,10 @@ impl Runner {
                     window,
                     &line,
                     &numbering,
+                    &mut waits,
                     &mut messages,
                 )
-                .await
-                .map_err(NotRead::Whole)?
+                .await?
             }
             Before::From(from) => {
                 self.range_before(
@@ -483,81 +476,6 @@ impl Runner {
             entries: before,
             messages,
         })
-    }
-
-    /// Record the numbers the whole transcript gave the cut message of the session's move,
-    /// once `answer`, a call the whole transcript (`entries`) answered, served that
-    /// message, unless something recorded its numbers already.
-    ///
-    /// A session moved here keeps positional numbers for its moved history
-    /// ([`crate::neutral::number_session`]). When its first step here renders from its
-    /// moved view, no request ever shows those numbers, so none records them, and only
-    /// the whole transcript gives them. A read naming part numbers finds a message by the
-    /// numbers recorded for it ([`Numbering`]); the other reads before the window number
-    /// messages from the runner's numbers table and need no record.
-    ///
-    /// Only that one message is recorded, because no revert can make its record wrong:
-    /// a revert that removes it takes it out of the runner's index, and one that drops
-    /// some of its parts leaves the recorded numbers no longer fitting them
-    /// ([`Numbering::check`]). The moved messages before it are different. A revert that
-    /// removes the move's cut renumbers every one of them that stays above the provider's
-    /// checkpoint. Reverts leave recorded numbers in place, and a request records only the
-    /// newest messages back to the first one already recorded, so a record of theirs
-    /// would go on naming the old numbers.
-    ///
-    /// The record holds from time 0, older than any request's. The provider's checkpoint
-    /// can sit below the positional numbers, so one number can name a moved part and a
-    /// part after the move's cut. A request's record of the later part then stays what
-    /// that number names for every request after it.
-    pub(super) fn record_moved_cut(&self, session_ref: &str, entries: &[Entry], answer: &Value) {
-        if let Err(error) = self.try_record_moved_cut(session_ref, entries, answer) {
-            tracing::warn!(target: "compaction", session = %session_ref, %error,
-                "the numbers a whole-transcript read gave a moved session's cut message weren't recorded");
-        }
-    }
-
-    /// [`Self::record_moved_cut`]. `Err` when the session's compaction state can't be
-    /// read or written.
-    fn try_record_moved_cut(
-        &self,
-        session_ref: &str,
-        entries: &[Entry],
-        answer: &Value,
-    ) -> Result<(), String> {
-        let Some(compaction) = self.compaction() else {
-            return Ok(());
-        };
-        let Some(moved) = compaction.sessions.moved(session_ref)? else {
-            return Ok(());
-        };
-        let served = answer["entries"].as_array().is_some_and(|served| {
-            served
-                .iter()
-                .any(|entry| entry["mid"] == moved.through.as_str())
-        });
-        if !served {
-            return Ok(());
-        }
-        // Not among the entries when a revert removed it.
-        let Some(cut) = entries.iter().find(|entry| entry.mid == moved.through) else {
-            return Ok(());
-        };
-        let Some((low, high)) = tagged(cut) else {
-            return Ok(());
-        };
-        if compaction
-            .sessions
-            .shown_numbers(session_ref, &moved.through)?
-            .is_some()
-        {
-            return Ok(());
-        }
-        compaction
-            .sessions
-            .record_numbers(session_ref, 0, std::slice::from_ref(cut))?;
-        tracing::info!(target: "compaction", session = %session_ref, mid = %moved.through,
-            low, high, "recorded the numbers a whole-transcript read gave a moved session's cut message");
-        Ok(())
     }
 
     /// How the parts of the messages up to `base`'s cut are numbered ([`Numbering`]), with
@@ -637,9 +555,10 @@ impl Runner {
         Ok(at)
     }
 
-    /// The entries carrying part numbers `tags`, all at or below the window's checkpoint:
-    /// the message each number was recorded for, read and numbered, and each number
-    /// found on it.
+    /// The entries carrying `tags`: recorded request numbers keep their existing path;
+    /// numbers no request showed are found in the table. A session moved here from
+    /// another host searches both sides of its move's cut, since the whole-transcript
+    /// selector returns every matching entry, including two carrying the same number.
     #[allow(clippy::too_many_arguments)]
     async fn tagged_before(
         &self,
@@ -649,31 +568,30 @@ impl Runner {
         window: &Window<'_>,
         line: &Line,
         numbering: &Numbering,
+        waits: &mut Waits,
         messages: &mut usize,
-    ) -> Result<Vec<Entry>, Why> {
+    ) -> Result<Vec<Entry>, NotRead> {
         let compaction = self
             .compaction()
             .ok_or("this module holds no compaction state")?;
-        // A session moved here keeps the numbers its history had before the move and
-        // numbers what came after from its provider's checkpoint, so one number can name
-        // a part on each side; only the whole transcript has both.
-        if compaction
-            .sessions
-            .moved(session_ref)
-            .map_err(|_| "the session's compaction state is unreadable")?
-            .is_some()
-        {
-            return Err("a moved session can give one number to two parts");
-        }
         let mut mids = BTreeSet::new();
+        let mut recorded_tags = Vec::new();
+        let mut unrecorded = Vec::new();
         for &tag in tags {
             // The newest record of each number: what it names now.
-            let (mid, _) = compaction
+            let recorded = compaction
                 .sessions
                 .numbered(session_ref, tag, u64::MAX)
-                .map_err(|_| "the recorded part numbers are unreadable")?
-                .ok_or("the read names a number no request recorded")?;
-            mids.insert(mid);
+                .map_err(|_| "the recorded part numbers are unreadable")?;
+            match recorded {
+                Some((mid, _)) if numbering.moved.is_none() => {
+                    mids.insert(mid);
+                    recorded_tags.push(tag);
+                }
+                // A record can name only one side of an overlap; neither side may be
+                // omitted from a provider's read of the current transcript.
+                _ => unrecorded.push(tag),
+            }
         }
         let mids: Vec<String> = mids.into_iter().collect();
         let at = self.indexed(session_ref, session, &mids, line, false)?;
@@ -686,10 +604,95 @@ impl Runner {
                 .iter()
                 .any(|entry| entry.parts.iter().any(|part| part.tag == Some(tag)))
         };
-        if !tags.iter().all(|&tag| carried(tag)) {
-            return Err("a number isn't on the message it was recorded for");
+        if !recorded_tags.iter().all(|&tag| carried(tag)) {
+            return Err("a number isn't on the message it was recorded for".into());
         }
-        Ok(entries)
+        if unrecorded.is_empty() {
+            return Ok(entries);
+        }
+        // Ordinals here are the index's, not the mapped transcript's. Part numbers
+        // increase independently before and after a move's cut; the provider's
+        // checkpoint bounds only the numbers after it.
+        let stretches = match numbering.moved {
+            Some((cut, checkpoint)) => vec![
+                (1, line.indexed(cut), 0),
+                (line.indexed(cut) + 1, line.cut, checkpoint),
+            ],
+            None => vec![(1, line.cut, 0)],
+        };
+        loop {
+            let progress = self.number_fill.progress.notified();
+            let lineage = session.lineage.clone();
+            let (covered, at, expected, missing) = self
+                .store
+                .read(session_ref, |tx| {
+                    use crate::runner::store::message_numbers::NumberLookup;
+                    let unknown = tx.numbers_unknown(&lineage)?;
+                    let covered = crate::runner::store::number_unknown::covered(&unknown, tags);
+                    let mut at = BTreeSet::new();
+                    let mut expected: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+                    let mut missing = false;
+                    for &tag in &unrecorded {
+                        for &(first, last, floor) in &stretches {
+                            if first > last || tag <= floor {
+                                continue;
+                            }
+                            match tx.message_holding_number(&lineage, first, last, tag)? {
+                                NumberLookup::Found(ordinal, mid) => {
+                                    if let Some(ordinal) = line.mapped(ordinal) {
+                                        expected.entry(mid.clone()).or_default().insert(tag);
+                                        at.insert((ordinal, mid));
+                                    }
+                                }
+                                NumberLookup::Absent => {}
+                                NumberLookup::Filling => missing = true,
+                            }
+                        }
+                    }
+                    Ok((
+                        covered,
+                        at.into_iter().collect::<Vec<_>>(),
+                        expected,
+                        missing,
+                    ))
+                })
+                .map_err(|_| NUMBERS_UNREADABLE)?;
+            if !covered.is_empty() {
+                return Err(NotRead::NumbersUnknown {
+                    tags: Some(covered),
+                });
+            }
+            if missing {
+                self.wait_for_numbers(session_ref, waits, progress).await?;
+                continue;
+            }
+            let read = self
+                .entries_at(session_ref, session, &at, window, line, messages)
+                .await?;
+            let numbered = match self
+                .numbered_from_rows(session_ref, session, read, line, waits, false)
+                .await
+            {
+                Ok(numbered) => numbered,
+                // The fill may have fixed an unknown stretch while this read mapped
+                // its messages. Look up the tags again so its refusal names them.
+                Err(NotRead::NumbersUnknown { .. }) => continue,
+                Err(why) => return Err(why),
+            };
+            // A stale span can refill to different numbers. Every tag found on a row
+            // must still be on that message, not just one of several tags: a shortened
+            // span can move the others to another message which must be looked up too.
+            if numbered.iter().any(|entry| {
+                expected[&entry.mid]
+                    .iter()
+                    .any(|tag| !entry.parts.iter().any(|part| part.tag == Some(*tag)))
+            }) {
+                continue;
+            }
+            let mut all = entries;
+            all.extend(numbered);
+            return Ok(all);
+        }
     }
 
     /// The entries from ordinal `from` on, before the window, read a page at a time until

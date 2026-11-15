@@ -62,7 +62,95 @@ pub(crate) enum Stored {
     Row(Numbers),
 }
 
+/// The result of searching one monotonically numbered stretch of the current line.
+pub(crate) enum NumberLookup {
+    Found(u64, String),
+    Absent,
+    Filling,
+}
+
 impl Tx<'_> {
+    /// Find the message carrying `tag` between index ordinals `first` and `last`.
+    /// The caller holds one read transaction for the entire lookup, so a rewrite cannot
+    /// move its rows between probes. Binary search costs logarithmically many probes in
+    /// the stretch's messages, plus the empty-number runs it crosses: an empty midpoint
+    /// uses the ordinal-key predecessor query to find its last numbered row.
+    pub(crate) fn message_holding_number(
+        &self,
+        lineage: &str,
+        first: u64,
+        last: u64,
+        tag: u64,
+    ) -> rusqlite::Result<NumberLookup> {
+        let state = self.number_fill_state()?.filter(|s| s.lineage == lineage);
+        let checked = |at| {
+            state
+                .as_ref()
+                .is_none_or(|s| s.checked || s.filled || s.start.is_none_or(|start| at >= start))
+        };
+        let unknown = self.numbers_unknown(lineage)?;
+        let (mut left, mut right) = (first, last);
+        // Unknown stretches have no rows to search, but their bounding checkpoints
+        // still tell which side can hold a number outside their refused range.
+        for stretch in unknown
+            .iter()
+            .filter(|s| s.first <= last && s.last >= first)
+        {
+            if tag <= stretch.low {
+                right = right.min(stretch.first - 1);
+            } else if tag > stretch.high {
+                left = left.max(stretch.last + 1);
+            } else {
+                return Ok(NumberLookup::Filling);
+            }
+        }
+        while left <= right {
+            let middle = left + (right - left) / 2;
+            let Some((mid, numbers)) = self.message_number_row(middle)? else {
+                return Ok(NumberLookup::Filling);
+            };
+            if !checked(middle) || self.entry_mid(lineage, middle)?.as_ref() != Some(&mid) {
+                return Ok(NumberLookup::Filling);
+            }
+            let Some((low, high)) = numbers else {
+                let previous: Option<(u64, u64)> = self
+                    .tx
+                    .query_row(
+                        "SELECT ordinal, high FROM harness_runner_message_numbers
+                     WHERE session_ref=?1 AND ordinal>=?2 AND ordinal<?3 AND high IS NOT NULL
+                     ORDER BY ordinal DESC LIMIT 1",
+                        params![self.session_ref, left, middle],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let from = previous.map_or(left, |(at, _)| at);
+                let held: u64 = self.tx.query_row(
+                    "SELECT COUNT(*) FROM harness_runner_message_numbers
+                     WHERE session_ref=?1 AND ordinal>=?2 AND ordinal<=?3",
+                    params![self.session_ref, from, middle],
+                    |r| r.get(0),
+                )?;
+                if held != middle - from + 1 || !checked(from) {
+                    return Ok(NumberLookup::Filling);
+                }
+                if let Some((at, _)) = previous.filter(|(_, high)| tag <= *high) {
+                    right = at;
+                } else {
+                    left = middle + 1;
+                }
+                continue;
+            };
+            if tag < low {
+                right = middle - 1;
+            } else if tag > high {
+                left = middle + 1;
+            } else {
+                return Ok(NumberLookup::Found(middle, mid));
+            }
+        }
+        Ok(NumberLookup::Absent)
+    }
+
     /// The highest part number given through the message at `ordinal` on the session's
     /// line, as the table says, or `None` when the table can't say. `mid` is that
     /// message's id when the caller knows it (the line's newest entry); without it, the

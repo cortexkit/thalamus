@@ -230,8 +230,18 @@ async fn claude_code_a_count_that_does_not_reach_number_one_is_unfillable() {
 /// Its rows up to the later cut are deleted and the fill held. Answers the rig, the
 /// move's cut row and the later cut's.
 pub(super) async fn moved_below_a_cut(shape: Shape, above: u64) -> (Rig, usize, usize) {
+    moved_below_a_cut_with(shape, |positional| positional + above, true).await
+}
+
+/// Install an unrecorded moved history with a chosen provider checkpoint, then cut later.
+pub(super) async fn moved_below_a_cut_with(
+    shape: Shape,
+    checkpoint: impl FnOnce(u64) -> u64,
+    records: bool,
+) -> (Rig, usize, usize) {
     let (system, tools) = surface();
     let mut rig = Rig::new(shape, shape.turns(0, 6, 3, 1_000)).await;
+    rig.records = records;
     rig.runner.number_fills().gate.allow(Some(0));
     rig.index();
     rig.step(&system, &tools).await;
@@ -249,7 +259,7 @@ pub(super) async fn moved_below_a_cut(shape: Shape, above: u64) -> (Rig, usize, 
         .and_then(super::tagged)
         .map(|(_, high)| high)
         .unwrap();
-    rig.move_in(moved, positional + above);
+    rig.move_in(moved, checkpoint(positional));
     rig.prompt();
     rig.step(&system, &tools).await;
     for _ in 0..3 {

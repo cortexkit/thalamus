@@ -454,6 +454,8 @@ pub struct Compaction {
     /// memory only: after a restart the provider sets the session up and reads it again
     /// anyway.
     wakes: Mutex<HashSet<String>>,
+    /// Applied views removed because their named transcript no longer fits, this run.
+    dropped_applied_views: std::sync::atomic::AtomicU64,
     /// Set by tests that compare requests built from kept entries with requests built
     /// afresh, on the runner that builds them afresh: the view library's plan is then
     /// also run again rather than taken from the estimate.
@@ -482,6 +484,7 @@ impl Compaction {
             numbers_unknown: Mutex::new(HashMap::new()),
             provider_reads: std::sync::RwLock::new(None),
             wakes: Mutex::new(HashSet::new()),
+            dropped_applied_views: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             fresh: std::sync::atomic::AtomicBool::new(false),
         }
@@ -490,6 +493,17 @@ impl Compaction {
     /// The entries mapped from each session's window ([`mapped`]).
     pub fn mapped(&self) -> &mapped::MappedWindows {
         &self.mapped
+    }
+
+    /// Report invalidated applied views without changing how a session recovers from one.
+    pub(crate) fn dropped_applied_views(&self) -> u64 {
+        self.dropped_applied_views
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn count_dropped_applied_view(&self) {
+        self.dropped_applied_views
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Tell `hook` each session a Setup or a ride is about to go to the provider of.
@@ -680,6 +694,7 @@ impl Compaction {
         Arc::make_mut(&mut stored.views)
             .take_applied()
             .expect("the session has an applied view");
+        self.count_dropped_applied_view();
         self.save(session_ref, &mut stored).unwrap();
     }
 
@@ -1965,6 +1980,7 @@ impl Compaction {
                 if stored.views.applied.is_some() || stored.views.applied_by.is_some() {
                     let applied = Arc::make_mut(&mut stored.views).take_applied();
                     if let Some(applied) = applied {
+                        self.count_dropped_applied_view();
                         log_refused(session_ref, applied.version, &refusal, "applied view");
                         stored.outbox.event(Event::ViewRefused {
                             version: applied.version,
