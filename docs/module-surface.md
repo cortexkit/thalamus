@@ -397,7 +397,10 @@ module started:
   message's numbered parts down from the session's window, and at the session's first
   message the count must arrive at number 1 (after a move's cut: one above the move's
   checkpoint). When it doesn't, the rows the fill wrote are deleted and the session is
-  logged once as a WARN `numbers_unfillable` with both numbers.
+  logged once as a WARN `numbers_unfillable` with both numbers. A session is also given up,
+  until the module starts again, when one of its old messages is no longer stored by
+  its host as it was taken in: that message can't be counted, and it is logged once as
+  a WARN `numbers_unfillable` naming the message.
 - `message_numbers_refilled`: how many times a read found a row that didn't fit its
   message and had the rows from there down filled again.
 - `number_fill_page_fallbacks`: how many OpenCode 2 fill reads fell back from a list

@@ -321,6 +321,28 @@ impl Runner {
                     break;
                 }
                 Ok(Step::Stopped) => break,
+                // A message whose body its host no longer stores as it was taken in can't
+                // be counted, and trying again reads the same body. The fill gives the
+                // session up until the module starts again: logged and counted once.
+                Err(error)
+                    if error
+                        .starts_with(cortexkit_role_llm_runner::errors::SERVED_BYTES_CHANGED) =>
+                {
+                    let first = self
+                        .number_fill
+                        .unfillable
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(session_ref.to_owned());
+                    if first {
+                        self.number_fill
+                            .unfillable_count
+                            .fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(target: "compaction", session = session_ref, %error,
+                            "numbers_unfillable: a message below the session's window changed in its host's store since it was taken in, so the old messages past it can't be counted; the fill stops for this session");
+                    }
+                    break;
+                }
                 Err(error) => {
                     tracing::warn!(target: "compaction", session = session_ref, %error,
                         retry_in_ms = RETRY.as_millis() as u64,

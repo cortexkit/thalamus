@@ -377,6 +377,20 @@ async fn number_fill_pages_do_not_bypass_the_intake_digest() {
     );
 }
 
+/// A message its host now stores differently than it was taken in can't be counted, and
+/// reading it again would give the same body. The fill stops for that session and counts
+/// it once among the sessions it gave up on; it does not come back every 30 seconds, as
+/// it does for a host that can't be read just now.
+#[tokio::test]
+async fn a_message_changed_in_the_host_store_ends_the_sessions_fill() {
+    let (rig, _) = page_session(false).await;
+    let _server = Server::install(&rig, Reply::ChangedBody).await;
+    rig.runner.number_fills().gate.allow(None);
+    rig.runner.fill_numbers_now(&rig.key).await;
+    assert!(!fill_state(&rig).filled);
+    assert_eq!(rig.runner.numbers_unfillable(), 1);
+}
+
 #[tokio::test]
 async fn number_fill_pages_skip_runner_written_ordinals_and_anchor_on_a_host() {
     let (rig, cut) = page_session(true).await;
