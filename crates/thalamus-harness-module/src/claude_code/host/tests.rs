@@ -333,7 +333,10 @@ async fn a_turns_ending_is_told_once_its_rows_are_stored() {
         .stored(1, idle(false), Instant::now() + SETTLE));
     assert_eq!(told(host, session, id).await, Some(TurnEnding::Completed));
     // An exit's rows are taken once its settle window has passed.
-    let (_dir, host, session, id) = ended(|state| state.exited(1)).await;
+    let (_dir, host, session, id) = ended(|state| {
+        state.exited(1);
+    })
+    .await;
     assert!(!session
         .state
         .lock()
@@ -2332,7 +2335,9 @@ async fn a_steer_claude_code_has_not_taken_keeps_the_session_busy_until_its_turn
         state.register_steer(delivery_uuid(&unsent), 1);
     });
     assert!(busy().await);
-    session.mark(|state| state.exited(1));
+    session.mark(|state| {
+        state.exited(1);
+    });
     assert!(!busy().await);
     assert_eq!(
         session.state.lock().unwrap().prompts[&delivery_uuid(&unsent)]
@@ -2399,7 +2404,10 @@ async fn a_stop_releases_only_the_steers_claude_code_had_not_taken() {
     let all = vec![prompt_id.clone(), taken.clone(), untaken.clone()];
     assert_eq!(
         host.untaken_steers("key", &handle, &all),
-        vec![untaken.clone()]
+        vec![UntakenSteers {
+            steers: vec![untaken.clone()],
+            joins: None
+        }]
     );
     // The stopped run ends now, with or without the released steer still named.
     assert_eq!(ending(all.clone()).await, Some(TurnEnding::Interrupted));

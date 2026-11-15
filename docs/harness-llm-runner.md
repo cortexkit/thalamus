@@ -913,11 +913,23 @@ Code does something of its own. The conformance kit runs against it with
   holds queued when its turn is interrupted: it runs a turn of its own for it right
   after the stop. A run cancelled (or otherwise interrupted) before Claude Code took its
   steer in, as its `command_lifecycle` tells (still `queued` at the stopped turn's
-  `result`), ends with its stop at once, and the steer leaves it: the turn Claude Code
-  runs for it becomes a new run started by that send, like an ordinary prompt, and its
-  receipt lands there `as: "turn"`. Nothing is sent to Claude Code again. A steer
-  Claude Code had taken in (`started` before that `result`) belongs to the stopped run's
-  turn and stays with it.
+  `result`), ends with its stop at once, and the steer leaves it. When an interrupting
+  send waited with it, the steer joins that send's run (`as: "step"`); otherwise the
+  turn Claude Code runs for it becomes a new run started by that send, like an ordinary
+  prompt, its receipt landing there `as: "turn"`, and any other steer that waited with
+  it joins that run. Nothing is sent to Claude Code again. A steer Claude Code had taken
+  in (`started` before that `result`) belongs to the stopped run's turn and stays with
+  it. A steer still `queued` when the process exits ends with it and is settled
+  `outcome_unknown` at once (Claude Code had read it, and its session file records the
+  enqueue); the runner's reconcile wait then makes its result `unknown`.
+- **Messages taken in together.** Claude Code 2.1.318 takes everything it holds queued
+  when a turn ends into its next turn together, and writes them as one user row, their
+  texts joined, under the uuid of the newest, right after one `queue-operation`
+  `dequeue` row per message (those rows name no uuid). The host knows the group from
+  the uuid-keyed `command_lifecycle` `started` events between the one turn's `result`
+  and the next turn's `system/init`, and lands every member on that one row. When the
+  dequeue count before the row isn't the group's size, or no row carries any member's
+  uuid once the turn's rows are read, none is landed and each is `outcome_unknown`.
 - **Reasoning tokens.** Claude Code writes `thinking_tokens: 0` beside every answer, so a
   step's reasoning count is taken from the provider's response as the gateway saw it, and
   is absent when the response reported none.

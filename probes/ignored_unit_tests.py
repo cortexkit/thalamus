@@ -554,6 +554,11 @@ LOCAL_HOST_BINARY = {
     # is a run of its own; one stopped after the intake keeps the steer.
     "thalamus-harness-module runner::tests_claude_code_real::turn_end_steers::real_claude_code_stop_before_a_steer_is_taken_in_starts_a_run_for_it",
     "thalamus-harness-module runner::tests_claude_code_real::turn_end_steers::real_claude_code_stop_after_a_steer_is_taken_in_keeps_it_in_the_run",
+    # Messages Claude Code held queued and takes into one turn together land on its one
+    # row: two steers at a stop, a steer with an interrupting send, two at a turn's end.
+    "thalamus-harness-module runner::tests_claude_code_real::turn_end_steers::real_claude_code_two_steers_waiting_at_a_stop_are_one_new_run",
+    "thalamus-harness-module runner::tests_claude_code_real::turn_end_steers::real_claude_code_an_interrupting_send_takes_the_waiting_steer_into_its_run",
+    "thalamus-harness-module runner::tests_claude_code_real::turn_end_steers::real_claude_code_two_steers_waiting_at_a_turns_end_land_on_their_one_row",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_start_refused_after_launch_leaves_no_session",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_head_refuses_another_plan_as_plan_drift",
     # The same rig with the module's gateway between Claude Code and an in-process stand-in

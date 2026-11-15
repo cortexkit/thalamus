@@ -120,6 +120,17 @@ pub enum HeldClassification {
     NotClassified,
 }
 
+/// Steers a host still held untaken when their runs' turn was stopped, which it runs in
+/// one turn of their own after the stop ([`Host::untaken_steers`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UntakenSteers {
+    /// The steers, in the order they were handed over.
+    pub steers: Vec<DeliveryId>,
+    /// A prompt that is no steer, handed over before the stop and waiting with them, whose
+    /// turn takes them in too: an interrupting send's. The steers then join its run.
+    pub joins: Option<DeliveryId>,
+}
+
 /// How a host takes a steer for its running turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SteerHandoff {
@@ -344,16 +355,17 @@ pub trait Host: Send + Sync {
     fn turn_endings_local(&self) -> bool {
         false
     }
-    /// Among `steers`, the deliveries of steers a run handed this host, the ones the host
-    /// still held untaken when the run's turn was stopped, and which it now runs as a turn
-    /// of their own instead of dropping them: each becomes the start of a run of its own.
-    /// Kept in memory, it must not block: the runner asks while it decides how runs end.
+    /// Among `steers`, the deliveries of steers runs handed this host, the ones the host
+    /// still held untaken when their run's turn was stopped, and which it now runs in a
+    /// turn of their own instead of dropping them, grouped by the turn that takes them in.
+    /// Each group becomes one run. Kept in memory, it must not block: the runner asks while
+    /// it decides how runs end.
     fn untaken_steers(
         &self,
         _key: &str,
         _session: &SessionId,
         _steers: &[DeliveryId],
-    ) -> Vec<DeliveryId> {
+    ) -> Vec<UntakenSteers> {
         Vec::new()
     }
     /// [`Host::turn_ending`]'s answer, from a host whose [`Host::turn_endings_local`] is

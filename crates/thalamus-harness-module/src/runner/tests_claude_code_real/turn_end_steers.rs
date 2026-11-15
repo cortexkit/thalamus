@@ -441,3 +441,208 @@ async fn real_claude_code_stop_after_a_steer_is_taken_in_keeps_it_in_the_run() {
         rig.requests()
     );
 }
+
+/// The phone's run of `cc-last-request`, its only request held, with two more sends from
+/// the phone written to Claude Code while that request is in flight: `ONE` as a delivery
+/// list and `TWO` as a plain steer. Answers the run, after Claude Code has read both lines.
+async fn two_waiting_steers(rig: &Rig, phone: &super::super::Binding) -> Value {
+    let run = rig
+        .start_run(
+            phone,
+            json!({"prompt": format!("[[script:cc-last-request]] {TURN}"),
+                "send_id": "turn", "delivery": ["steer", "idle_start"]}),
+        )
+        .await;
+    rig.wait_for_request(TURN).await;
+    rig.wait_started(phone, "turn").await;
+    for body in [
+        json!({"prompt": ONE, "send_id": "one", "delivery": ["steer", "idle_start"]}),
+        json!({"prompt": TWO, "send_id": "two", "delivery": "steer"}),
+    ] {
+        let sent = rig.call(phone, "session.send", body).await;
+        assert!(sent.get("code").is_none(), "{sent}");
+    }
+    // Claude Code takes a steer as a queued line; let it read both lines.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    run
+}
+
+const ONE: &str = "FIRST_WAITING_STEER";
+const TWO: &str = "SECOND_WAITING_STEER";
+
+/// `send_status` of the phone's `send_id`, which must be final: not `pending`, delivered.
+async fn delivered(rig: &Rig, phone: &super::super::Binding, send_id: &str) -> Value {
+    let status = rig
+        .call(phone, "session.send_status", json!({"send_id": send_id}))
+        .await;
+    assert_ne!(status["state"], "pending", "{status}");
+    assert!(
+        matches!(status["delivered"]["as"].as_str(), Some("turn" | "step")),
+        "{status}"
+    );
+    status
+}
+
+/// The model requests after `before`, as text.
+fn requests_after(rig: &Rig, before: usize) -> Vec<String> {
+    rig.requests()
+        .into_iter()
+        .skip(before)
+        .map(|request| request["messages"].to_string())
+        .collect()
+}
+
+/// Two steers waiting when their run is cancelled: Claude Code takes both into one turn
+/// after the stop, one user row under the newer one's uuid. The cancelled run ends
+/// without them, the first starts a run on that row, and the second joins it there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_two_steers_waiting_at_a_stop_are_one_new_run() {
+    let rig = Rig::start_with("cc-two-steers-at-stop", None, &plans()).await;
+    let binding = rig.binding("cc-two-steers-at-stop");
+    let phone = ready(&rig, &binding).await;
+    let before = rig.requests().len();
+    let run = two_waiting_steers(&rig, &phone).await;
+    let cancelled = rig
+        .call(&binding, "run.cancel", json!({"run_id": run}))
+        .await;
+    assert_eq!(cancelled, "ack", "{cancelled}");
+    let stopped = settle(&rig.runner, &binding, &run, 120).await;
+    rig.release("release-first");
+    assert_eq!(stopped["state"], "cancelled", "{stopped}");
+    assert_eq!(stopped["undelivered_steers"], json!([]), "{stopped}");
+    let next = next_run(&rig, &phone, "one", &run).await;
+    let answered = settle(&rig.runner, &binding, &next, 120).await;
+    assert_eq!(answered["state"], "completed", "{answered}");
+    let one = delivered(&rig, &phone, "one").await;
+    assert_eq!(one["delivered"]["as"], "turn", "{one}");
+    assert_eq!(one["run_id"], next, "{one}");
+    let two = delivered(&rig, &phone, "two").await;
+    assert_eq!(two["delivered"]["as"], "step", "{two}");
+    assert_eq!(two["run_id"], next, "{two}");
+    let runs = runs_after_setup(&rig, &binding);
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    let started = runs.iter().find(|r| json!(r.run_id) == next).unwrap();
+    assert_eq!(
+        two["delivered"]["ref"],
+        json!(started.start_message),
+        "{runs:?}"
+    );
+    let requests = requests_after(&rig, before);
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(
+        requests[1].contains(ONE) && requests[1].contains(TWO),
+        "{requests:?}"
+    );
+}
+
+/// An interrupting send from the owner while a steer of the running run waits: Claude
+/// Code takes both into the turn after the stop, one row under the interrupting send's
+/// uuid. The stopped run ends without the steer; the steer joins the interrupting send's
+/// run on that row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_an_interrupting_send_takes_the_waiting_steer_into_its_run() {
+    const INTERRUPTING: &str = "THE_INTERRUPTING_WORDS";
+    let rig = Rig::start_with("cc-interrupting-with-steer", None, &plans()).await;
+    let binding = rig.binding("cc-interrupting-with-steer");
+    let phone = ready(&rig, &binding).await;
+    let before = rig.requests().len();
+    let run = rig
+        .start_run(
+            &phone,
+            json!({"prompt": format!("[[script:cc-last-request]] {TURN}"),
+                "send_id": "turn", "delivery": ["steer", "idle_start"]}),
+        )
+        .await;
+    rig.wait_for_request(TURN).await;
+    rig.wait_started(&phone, "turn").await;
+    let sent = rig
+        .call(
+            &phone,
+            "session.send",
+            json!({"prompt": ONE, "send_id": "one", "delivery": ["steer", "idle_start"]}),
+        )
+        .await;
+    assert!(sent.get("code").is_none(), "{sent}");
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let interrupting = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": format!("[[script:plain]] {INTERRUPTING}"),
+                "send_id": "interrupting", "delivery": "interrupt"}),
+        )
+        .await;
+    assert!(interrupting.get("code").is_none(), "{interrupting}");
+    let stopped = settle(&rig.runner, &binding, &run, 120).await;
+    rig.release("release-first");
+    assert_eq!(stopped["state"], "cancelled", "{stopped}");
+    assert_eq!(stopped["undelivered_steers"], json!([]), "{stopped}");
+    let next = next_run(&rig, &binding, "interrupting", &run).await;
+    let answered = settle(&rig.runner, &binding, &next, 120).await;
+    assert_eq!(answered["state"], "completed", "{answered}");
+    let started = rig
+        .call(
+            &binding,
+            "session.send_status",
+            json!({"send_id": "interrupting"}),
+        )
+        .await;
+    assert_eq!(started["delivered"]["as"], "turn", "{started}");
+    let one = delivered(&rig, &phone, "one").await;
+    assert_eq!(one["delivered"]["as"], "step", "{one}");
+    assert_eq!(one["run_id"], next, "{one}");
+    let runs = runs_after_setup(&rig, &binding);
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    let record = runs.iter().find(|r| json!(r.run_id) == next).unwrap();
+    assert_eq!(
+        one["delivered"]["ref"],
+        json!(record.start_message),
+        "{runs:?}"
+    );
+    let requests = requests_after(&rig, before);
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(
+        requests[1].contains(ONE) && requests[1].contains(INTERRUPTING),
+        "{requests:?}"
+    );
+}
+
+/// Two steers waiting when their run's last request answers on its own: Claude Code
+/// takes both into one more turn, one row under the newer one's uuid. That turn is the
+/// run's, and both steers land on that row, in the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_two_steers_waiting_at_a_turns_end_land_on_their_one_row() {
+    let rig = Rig::start_with("cc-two-steers-at-end", None, &plans()).await;
+    let binding = rig.binding("cc-two-steers-at-end");
+    let phone = ready(&rig, &binding).await;
+    let before = rig.requests().len();
+    let run = two_waiting_steers(&rig, &phone).await;
+    rig.release("release-first");
+    rig.wait_for_request(TWO).await;
+    let status = rig
+        .call(&binding, "run.status", json!({"run_id": run}))
+        .await;
+    assert_eq!(status["state"], "active", "{status}");
+    rig.release("release-second");
+    let ended = settle(&rig.runner, &binding, &run, 120).await;
+    assert_eq!(ended["state"], "completed", "{ended}");
+    assert_eq!(ended["usage"]["steps"], 2, "{ended}");
+    assert_eq!(ended["undelivered_steers"], json!([]), "{ended}");
+    let one = delivered(&rig, &phone, "one").await;
+    let two = delivered(&rig, &phone, "two").await;
+    for status in [&one, &two] {
+        assert_eq!(status["delivered"]["as"], "step", "{status}");
+        assert_eq!(status["run_id"], run, "{status}");
+    }
+    assert_eq!(one["delivered"]["ref"], two["delivered"]["ref"]);
+    assert_eq!(runs_after_setup(&rig, &binding).len(), 1);
+    let requests = requests_after(&rig, before);
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(
+        requests[1].contains(ONE) && requests[1].contains(TWO),
+        "{requests:?}"
+    );
+}

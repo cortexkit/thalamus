@@ -3495,16 +3495,19 @@ impl Runner {
 }
 
 impl Runner {
-    /// Give each steer the host still held untaken when its run's turn was stopped, and
-    /// which the host now runs as a turn of its own (`Host::untaken_steers`; Claude Code
-    /// starts such a turn right after its interrupt), a run of its own. The steer leaves
-    /// the stopped run, which ends with its stop as usual, and starts a new pending run,
-    /// like an ordinary prompt the host was handed: its receipt is the hand-over already
-    /// made, which lands on the new run once a model request carries it, and nothing is
-    /// sent to the host again. The stopped run may have ended already, in a pass that
-    /// read the runs before the stop was seen; the steer leaves it all the same. This runs
-    /// before any landing is read, and the host releases a steer before its turn's request
-    /// can carry it, so the landing is always read as the new run's.
+    /// Give the steers the host still held untaken when their run's turn was stopped, and
+    /// which it now runs in one turn of their own (`Host::untaken_steers`; Claude Code
+    /// starts that turn right after its interrupt, taking in everything it held queued
+    /// together), the run that turn belongs to. They leave the stopped run, which ends
+    /// with its stop as usual. When an interrupting send was waiting with them, its turn
+    /// takes them in, so they join its run as its steers; otherwise the first of them
+    /// starts a new pending run, like an ordinary prompt the host was handed, and the
+    /// others join that run. Every receipt is the hand-over already made, which lands on
+    /// that run once a model request carries it; nothing is sent to the host again. The
+    /// stopped run may have ended already, in a pass that read the runs before the stop
+    /// was seen; the steers leave it all the same. This runs before any landing is read,
+    /// and the host releases a steer before its turn's request can carry it, so the
+    /// landing is always read as the new run's.
     fn start_runs_for_untaken_steers(
         &self,
         session_ref: &str,
@@ -3513,15 +3516,16 @@ impl Runner {
         (runs, sends): (&mut Vec<RunRecord>, &mut Vec<SendRecord>),
         stored_runs: &mut Vec<(String, String)>,
     ) -> Result<(), Error> {
-        // The steers handed over and still waiting for their result; an ordered one waits
-        // with a `pending` result until its receipt is final.
+        // The sends handed over and still waiting for their result (an ordered steer waits
+        // with a `pending` result until its receipt is final): steers, and a steer an
+        // earlier pass already made the start of a run, which goes as a prompt (`queue`).
         let handed: Vec<(usize, DeliveryId)> = sends
             .iter()
             .enumerate()
             .filter(|(_, send)| {
                 send.lineage == session.lineage
                     && send.state == SendState::Accepted
-                    && send.delivery == "steer"
+                    && matches!(send.delivery.as_str(), "steer" | "queue")
                     && !send.delivery_id.is_empty()
                     && !send.delivered.as_ref().is_some_and(|d| d.is_delivered())
             })
@@ -3531,7 +3535,7 @@ impl Runner {
             return Ok(());
         }
         let ids: Vec<DeliveryId> = handed.iter().map(|(_, id)| id.clone()).collect();
-        let untaken = self
+        let groups = self
             .host_for(session)?
             .untaken_steers(&session.key, host_session, &ids);
         let mut changed_runs = BTreeSet::new();
@@ -3539,51 +3543,105 @@ impl Runner {
         let mut events = Vec::new();
         // Each steer and the run it leaves, which may have ended already.
         let mut left_runs: Vec<(String, String)> = Vec::new();
-        for (index, id) in handed {
-            if !untaken.contains(&id) {
+        for group in groups {
+            let members: Vec<usize> = group
+                .steers
+                .iter()
+                .filter_map(|id| {
+                    handed
+                        .iter()
+                        .find(|(_, handed)| handed == id)
+                        .map(|(index, _)| *index)
+                })
+                .collect();
+            let Some(&first) = members.first() else {
                 continue;
+            };
+            // The run the group's turn belongs to: the interrupting send's while it hasn't
+            // ended; else the run the first steer started, in this pass or an earlier one
+            // (only that start makes a steer go as a prompt).
+            let joined = group
+                .joins
+                .as_ref()
+                .and_then(|id| sends.iter().find(|send| send.delivery_id == id.0))
+                .map(|send| send.run_id.clone())
+                .filter(|run_id| {
+                    runs.iter()
+                        .any(|run| run.run_id == *run_id && !run.terminal())
+                });
+            let target = match joined {
+                Some(target) => target,
+                None if sends[first].delivery != "steer" => sends[first].run_id.clone(),
+                None => {
+                    let send = &mut sends[first];
+                    if let Some(run) = runs.iter_mut().find(|run| run.run_id == send.run_id) {
+                        run.steers.retain(|steer| *steer != send.send_id);
+                        changed_runs.insert(run.run_id.clone());
+                    }
+                    left_runs.push((send.run_id.clone(), send.send_id.clone()));
+                    let left = send.run_id.clone();
+                    super::send::start_untaken_steer(send, session_ref);
+                    runs.push(RunRecord {
+                        held_calls: Vec::new(),
+                        tag_rendered: session.render_tags,
+                        directives: send.directives.clone().unwrap_or_default(),
+                        run_id: send.run_id.clone(),
+                        lineage: session.lineage.clone(),
+                        send_id: send.send_id.clone(),
+                        state: "pending".into(),
+                        reason: None,
+                        error: None,
+                        end_detail: None,
+                        context_ceiling: None,
+                        calls: vec![],
+                        call_cursors: BTreeMap::new(),
+                        calls_lineage_changed: false,
+                        start_message: None,
+                        steers: vec![],
+                        cancel_requested: false,
+                        started_at: None,
+                        ended_at: None,
+                        structured_output: None,
+                        // Provisional, as for a send's run: landing fixes them from the
+                        // plan in effect as the run starts.
+                        rich_ui: super::rich_ui::for_start(session),
+                        route_decision_id: send.route_decision_id.clone(),
+                        model: send.model.clone(),
+                        cache: super::cache_policy::of_frozen(&session.frozen),
+                    });
+                    changed_runs.insert(send.run_id.clone());
+                    changed_sends.push(first);
+                    tracing::info!(target: "runner", session = session_ref, run = %left, send = %send.send_id,
+                        next = %send.run_id, "a steer the host hadn't taken when its run was stopped starts the run of the turn that takes it");
+                    events.push(
+                        json!({"event": "send_requeued", "send_id": send.send_id, "run_id": left}),
+                    );
+                    send.run_id.clone()
+                }
+            };
+            for &index in &members {
+                let send = &mut sends[index];
+                if send.run_id == target {
+                    continue;
+                }
+                let left = send.run_id.clone();
+                if let Some(run) = runs.iter_mut().find(|run| run.run_id == left) {
+                    run.steers.retain(|steer| *steer != send.send_id);
+                    changed_runs.insert(left.clone());
+                }
+                left_runs.push((left.clone(), send.send_id.clone()));
+                send.run_id = target.clone();
+                if let Some(run) = runs.iter_mut().find(|run| run.run_id == target) {
+                    run.steers.push(send.send_id.clone());
+                }
+                changed_runs.insert(target.clone());
+                changed_sends.push(index);
+                tracing::info!(target: "runner", session = session_ref, run = %left, send = %send.send_id,
+                    next = %target, "a steer the host hadn't taken when its run was stopped joins the run of the turn that takes it");
+                events.push(
+                    json!({"event": "send_requeued", "send_id": send.send_id, "run_id": left}),
+                );
             }
-            let send = &mut sends[index];
-            let left = send.run_id.clone();
-            if let Some(run) = runs.iter_mut().find(|run| run.run_id == left) {
-                run.steers.retain(|steer| *steer != send.send_id);
-                changed_runs.insert(left.clone());
-            }
-            left_runs.push((left.clone(), send.send_id.clone()));
-            super::send::start_untaken_steer(send, session_ref);
-            runs.push(RunRecord {
-                held_calls: Vec::new(),
-                tag_rendered: session.render_tags,
-                directives: send.directives.clone().unwrap_or_default(),
-                run_id: send.run_id.clone(),
-                lineage: session.lineage.clone(),
-                send_id: send.send_id.clone(),
-                state: "pending".into(),
-                reason: None,
-                error: None,
-                end_detail: None,
-                context_ceiling: None,
-                calls: vec![],
-                call_cursors: BTreeMap::new(),
-                calls_lineage_changed: false,
-                start_message: None,
-                steers: vec![],
-                cancel_requested: false,
-                started_at: None,
-                ended_at: None,
-                structured_output: None,
-                // Provisional, as for a send's run: landing fixes them from the plan in
-                // effect as the run starts.
-                rich_ui: super::rich_ui::for_start(session),
-                route_decision_id: send.route_decision_id.clone(),
-                model: send.model.clone(),
-                cache: super::cache_policy::of_frozen(&session.frozen),
-            });
-            changed_runs.insert(send.run_id.clone());
-            changed_sends.push(index);
-            tracing::info!(target: "runner", session = session_ref, run = %left, send = %send.send_id,
-                next = %send.run_id, "a steer the host hadn't taken when its run was stopped starts a run of its own");
-            events.push(json!({"event": "send_requeued", "send_id": send.send_id, "run_id": left}));
         }
         if changed_sends.is_empty() {
             return Ok(());
@@ -3595,11 +3653,11 @@ impl Runner {
             for index in &changed_sends {
                 tx.put_send(&sends[*index].send_id, &sends[*index])?;
             }
-            for run in runs.iter().filter(|run| changed_runs.contains(&run.run_id)) {
-                tx.put_run_state(&run.run_id, run)?;
-            }
             for (run_id, send_id) in &left_runs {
                 tx.leave_run(run_id, send_id)?;
+            }
+            for run in runs.iter().filter(|run| changed_runs.contains(&run.run_id)) {
+                tx.put_run_state(&run.run_id, run)?;
             }
             for event in events {
                 tx.event(event);

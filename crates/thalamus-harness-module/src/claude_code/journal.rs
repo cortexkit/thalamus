@@ -334,6 +334,13 @@ pub struct Journal {
     /// The line holding each delivered prompt: a `user` row by its uuid (the uuid the
     /// stdin line carried), or a `queued_command` attachment by the uuid it came from.
     deliveries: HashMap<String, u64>,
+    /// For each `user` row by its uuid, how many `queue-operation` `dequeue` rows came
+    /// right before it (since the user row before). Claude Code 2.1.318 dequeues every
+    /// prompt it takes into a turn just before writing that turn's user row, one row for
+    /// all of them when it took several together ([`Self::dequeued_before`]).
+    dequeued: HashMap<String, usize>,
+    /// The `dequeue` rows read since the newest `user` row.
+    dequeues: usize,
     /// The assistant run answering each request, by request id: its newest prefix.
     replies: HashMap<String, Hash>,
     reply_ids: HashMap<String, String>,
@@ -752,6 +759,8 @@ impl Journal {
             run: None,
             priming: Priming::Off,
             deliveries: HashMap::new(),
+            dequeued: HashMap::new(),
+            dequeues: 0,
             replies: HashMap::new(),
             reply_ids: HashMap::new(),
             unjournalled: HashMap::new(),
@@ -970,10 +979,17 @@ impl Journal {
                     );
                 }
             }
+            Some("queue-operation") => {
+                if entry["operation"] == "dequeue" {
+                    self.dequeues += 1;
+                }
+            }
             Some(kind @ ("user" | "assistant")) => {
                 if kind == "user" {
+                    let dequeues = std::mem::take(&mut self.dequeues);
                     if let Some(uuid) = entry["uuid"].as_str() {
                         self.deliveries.entry(uuid.to_owned()).or_insert(line);
+                        self.dequeued.entry(uuid.to_owned()).or_insert(dequeues);
                     }
                     self.take_marker_row(&entry);
                 }
@@ -2209,6 +2225,13 @@ impl Journal {
             }
         }
         Ok(None)
+    }
+
+    /// How many prompts Claude Code dequeued right before writing the `user` row `uuid`
+    /// (`queue-operation` `dequeue` rows since the user row before): the prompts that row
+    /// holds. `None` while the file holds no user row under `uuid`.
+    pub fn dequeued_before(&self, uuid: &str) -> Option<usize> {
+        self.dequeued.get(uuid).copied()
     }
 
     /// Requests that answers in the file came from but that the journal hasn't recorded

@@ -25,7 +25,9 @@ use super::journal::{Journal, JournalError};
 use super::process::{self, Spec};
 use super::stream::{self, Event, Progress};
 use crate::management::SharedLedger;
-use crate::runner::host::{Host, HostState, Launch, Launched, SteerHandoff, TurnEnding};
+use crate::runner::host::{
+    Host, HostState, Launch, Launched, SteerHandoff, TurnEnding, UntakenSteers,
+};
 use crate::runner::store::harness_content::ContentLocator;
 use crate::runner::Runner;
 use async_trait::async_trait;
@@ -187,6 +189,14 @@ struct Prompt {
     /// longer belongs to that run, and Claude Code starts a turn of its own for it, which
     /// the runner records as a run of its own ([`State::release_untaken_steers`]).
     released: bool,
+    /// The turn whose stop found this prompt still queued, steer or not.
+    queued_at_stop: Option<u64>,
+    /// Its place among the prompts written to the session, oldest first.
+    seq: u64,
+    /// Every prompt Claude Code took into one turn together with this one, this one
+    /// included, when it took more than one ([`State::opening`]). Claude Code 2.1.318
+    /// writes such prompts as one user row, under the uuid of one of them.
+    taken_with: Option<Arc<[String]>>,
 }
 
 impl Prompt {
@@ -198,6 +208,9 @@ impl Prompt {
             ended_at: None,
             steer: false,
             released: false,
+            queued_at_stop: None,
+            seq: 0,
+            taken_with: None,
         }
     }
 
@@ -205,6 +218,17 @@ impl Prompt {
         self.ending = Some((turn, ending));
         self.ended_at = Some(Instant::now());
     }
+}
+
+/// Where prompts Claude Code took into one turn together landed
+/// ([`ClaudeCodeHost::group_landing`]).
+enum GroupLanding {
+    /// On this entry, all of them.
+    At(String),
+    /// Not yet known: the turn's row or request isn't read yet.
+    Wait,
+    /// Not to be told from Claude Code's records: every member's hand-over is unknown.
+    Unknown,
 }
 
 /// How long a prompt that ended is remembered. The runner asks how a run's prompts ended
@@ -309,6 +333,11 @@ struct State {
     last_pass: Option<(u64, Pass)>,
     /// How the newest turn ended, which says what its rows wait for.
     last_end: Option<TurnEnd>,
+    /// The prompts Claude Code reported `started` (`command_lifecycle`) since its last
+    /// turn ended, in order: the ones the next turn (`system/init`) takes in together.
+    opening: Vec<String>,
+    /// How many prompts were written to the session.
+    written: u64,
 }
 
 /// What a whole pass over a session's file took in of its newest answer.
@@ -883,6 +912,8 @@ impl State {
     fn register(&mut self, uuid: String, generation: u64) {
         self.forget_ended(Instant::now());
         let mut prompt = Prompt::queued(generation);
+        self.written += 1;
+        prompt.seq = self.written;
         if generation != self.generation || !self.alive {
             let ending = if generation == self.generation {
                 self.process_ending()
@@ -921,18 +952,48 @@ impl State {
     /// `command_lifecycle` reported `started` before the stopped turn's `result`, was part
     /// of the stopped turn and ends with it. One still `queued` was never part of that turn:
     /// it is released from the stopped run, so the run ends at once, and the turn Claude
-    /// Code runs for it is told as the turn of an ordinary prompt.
+    /// Code runs for it is told as the turn of an ordinary prompt. Every prompt still
+    /// queued at the stop, steer or not, is noted with the stopped turn: Claude Code takes
+    /// all of them into its next turn together ([`State::opening`]).
     fn release_untaken_steers(&mut self, generation: u64) {
+        let turn = self.turns;
         for prompt in self.prompts.values_mut() {
-            if prompt.steer
-                && prompt.generation == generation
+            if prompt.generation == generation
                 && prompt.progress == Progress::Queued
                 && prompt.ending.is_none()
             {
-                prompt.steer = false;
-                prompt.released = true;
+                prompt.queued_at_stop = Some(turn);
+                if prompt.steer {
+                    prompt.steer = false;
+                    prompt.released = true;
+                }
             }
         }
+    }
+
+    /// Claude Code took the prompt `uuid` in (`command_lifecycle` `started`). One taken
+    /// while no turn runs opens the next turn with the others taken since the last turn
+    /// ended; one taken while a turn runs joins that turn at its next request.
+    fn took_in(&mut self, uuid: String) {
+        if !self.busy {
+            self.opening.push(uuid);
+        }
+    }
+
+    /// A turn opened (`system/init`): it took in the prompts reported `started` since the
+    /// last turn ended. Claude Code 2.1.318 merges several such prompts into one user row,
+    /// under the uuid of one of them, so each learns who it was taken in with.
+    fn opened(&mut self) {
+        let opening = std::mem::take(&mut self.opening);
+        if opening.len() > 1 {
+            let group: Arc<[String]> = opening.into();
+            for uuid in group.iter() {
+                if let Some(prompt) = self.prompts.get_mut(uuid) {
+                    prompt.taken_with = Some(group.clone());
+                }
+            }
+        }
+        self.busy = true;
     }
 
     /// Forget the prompts that ended [`ENDED_PROMPT_KEPT`] or longer before `now`.
@@ -947,21 +1008,27 @@ impl State {
     /// The process started `generation`-th exited: the turn it ran ended without its
     /// answer, and every prompt it was handed and hadn't finished ends with it, the ones
     /// still waiting their turn included. Claude Code never wrote those, so none is sent
-    /// again; the runner ends their run, and its owner decides what to send next.
-    fn exited(&mut self, generation: u64) {
+    /// again; the runner ends their run, and its owner decides what to send next. Answers
+    /// the steers the process never took in ([`ClaudeCodeHost::exited`] settles them).
+    fn exited(&mut self, generation: u64) -> Vec<String> {
         if self.generation != generation {
-            return;
+            return Vec::new();
         }
         self.alive = false;
         self.busy = false;
+        self.opening.clear();
         self.turns += 1;
         let turn = self.turns;
         let ending = self.process_ending();
-        for prompt in self.prompts.values_mut() {
+        let mut untaken = Vec::new();
+        for (uuid, prompt) in self.prompts.iter_mut() {
             if prompt.generation == generation
                 && matches!(prompt.progress, Progress::Queued | Progress::Started)
                 && prompt.ending.is_none()
             {
+                if prompt.progress == Progress::Queued && (prompt.steer || prompt.released) {
+                    untaken.push(uuid.clone());
+                }
                 prompt.end(turn, ending.clone());
             }
         }
@@ -972,6 +1039,7 @@ impl State {
             exited: true,
         });
         self.settle_until = Some(Instant::now() + SETTLE);
+        untaken
     }
 
     /// A whole pass, begun after `turns` turns had ended, handed the runner every row the
@@ -2693,7 +2761,8 @@ impl ClaudeCodeHost {
     }
 
     /// Record the landing of every delivery handed to `session` that a model request has
-    /// carried since.
+    /// carried since. Prompts Claude Code took into one turn together land as a group
+    /// ([`Self::group_landing`]).
     fn land(&self, journal: &Journal, session: &Session) -> Result<(), crate::Error> {
         let receipts: Vec<Receipt> = self
             .ledger
@@ -2703,30 +2772,74 @@ impl ClaudeCodeHost {
             .into_iter()
             .filter(|receipt| receipt.state == ReceiptState::HandedToHost)
             .collect();
-        for receipt in receipts {
+        let by_uuid: HashMap<String, &Receipt> = receipts
+            .iter()
+            .map(|receipt| (delivery_uuid(&receipt.request.delivery_id), receipt))
+            .collect();
+        // Who each prompt was taken in with, and whether that turn's rows are all read.
+        let groups: HashMap<String, (Arc<[String]>, bool)> = {
+            let state = session.state.lock().unwrap_or_else(|p| p.into_inner());
+            by_uuid
+                .keys()
+                .filter_map(|uuid| {
+                    let prompt = state.prompts.get(uuid)?;
+                    let group = prompt.taken_with.clone()?;
+                    let read = prompt
+                        .ending
+                        .as_ref()
+                        .is_some_and(|(turn, _)| *turn <= state.stored_through);
+                    Some((uuid.clone(), (group, read)))
+                })
+                .collect()
+        };
+        let mut settled: std::collections::HashSet<String> = Default::default();
+        for receipt in &receipts {
             let id = &receipt.request.delivery_id;
-            // A send of files alone has no text to be found by: it is found by the block
-            // types of its files.
-            let media: Vec<&str> = if receipt.request.text.is_empty() {
-                let runner = self.runner().ok_or("the runner isn't attached")?;
-                runner
-                    .delivery_upload_types(&id.0)?
-                    .iter()
-                    .map(String::as_str)
-                    .filter_map(stream::media_kind)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let Some(mid) = journal.landing(&delivery_uuid(id), &receipt.request.text, &media)?
-            else {
+            let uuid = delivery_uuid(id);
+            if settled.contains(&uuid) {
                 continue;
+            }
+            let landed = match groups.get(&uuid) {
+                Some((group, read)) => {
+                    match self.group_landing(journal, session, group, *read, &by_uuid)? {
+                        GroupLanding::Wait => continue,
+                        GroupLanding::Unknown => {
+                            let mut ledger =
+                                self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
+                            for member in group.iter() {
+                                if let Some(receipt) = by_uuid.get(member) {
+                                    ledger.transition(
+                                        &receipt.request.delivery_id,
+                                        ReceiptState::OutcomeUnknown,
+                                        crate::now(),
+                                    )?;
+                                }
+                                settled.insert(member.clone());
+                            }
+                            continue;
+                        }
+                        GroupLanding::At(mid) => {
+                            settled.extend(group.iter().cloned());
+                            group
+                                .iter()
+                                .filter_map(|member| by_uuid.get(member))
+                                .map(|receipt| (receipt.request.delivery_id.clone(), mid.clone()))
+                                .collect::<Vec<_>>()
+                        }
+                    }
+                }
+                None => {
+                    let media = self.media_kinds(receipt)?;
+                    let Some(mid) = journal.landing(&uuid, &receipt.request.text, &media)? else {
+                        continue;
+                    };
+                    vec![(id.clone(), mid)]
+                }
             };
-            self.ledger
-                .lock()
-                .map_err(|_| "ledger mutex poisoned")?
-                .land_named(
-                    id,
+            let mut ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
+            for (id, mid) in landed {
+                ledger.land_named(
+                    &id,
                     HostDeliveryMetadata {
                         encoding: ENTRY_ENCODING.into(),
                         message_id: MessageId(mid),
@@ -2734,8 +2847,82 @@ impl ClaudeCodeHost {
                     },
                     crate::now(),
                 )?;
+            }
         }
         Ok(())
+    }
+
+    /// The block types (`image`, `document`) of the files a send of files alone carried,
+    /// which find it in a request; empty for a send with text, which its text finds.
+    fn media_kinds(&self, receipt: &Receipt) -> Result<Vec<&'static str>, crate::Error> {
+        if !receipt.request.text.is_empty() {
+            return Ok(Vec::new());
+        }
+        let runner = self.runner().ok_or("the runner isn't attached")?;
+        Ok(runner
+            .delivery_upload_types(&receipt.request.delivery_id.0)?
+            .iter()
+            .map(String::as_str)
+            .filter_map(stream::media_kind)
+            .collect())
+    }
+
+    /// Where the prompts `group`, which Claude Code took into one turn together, landed.
+    /// The group itself is Claude Code's own record: the `command_lifecycle` `started`
+    /// events, keyed by each prompt's uuid, that came between one turn's `result` and the
+    /// next turn's `system/init` ([`State::opened`]). Claude Code 2.1.318 writes such
+    /// prompts as one user row, their texts joined, under the uuid of one of them (the
+    /// newest), right after one `queue-operation` `dequeue` row per prompt; those
+    /// `queue-operation` rows name no uuid. So every member lands on the entry that row's
+    /// own prompt landed on, found as any prompt is ([`Journal::landing`]); a member's text
+    /// is never looked for. The dequeue rows only check the group: when their count before
+    /// that row isn't the group's size, nobody is landed on doubt and every member's
+    /// hand-over is unknown. So is it when the turn's rows are all read (`read`) and no row
+    /// carries any member's uuid.
+    fn group_landing(
+        &self,
+        journal: &Journal,
+        session: &Session,
+        group: &[String],
+        read: bool,
+        receipts: &HashMap<String, &Receipt>,
+    ) -> Result<GroupLanding, crate::Error> {
+        let Some((owner, dequeued)) = group
+            .iter()
+            .find_map(|uuid| Some((uuid, journal.dequeued_before(uuid)?)))
+        else {
+            if read {
+                tracing::warn!(target: "claude_code", session = %session.reference, members = group.len(),
+                    "no row holds the prompts Claude Code took into one turn; their hand-over is unknown");
+                return Ok(GroupLanding::Unknown);
+            }
+            return Ok(GroupLanding::Wait);
+        };
+        if dequeued != group.len() {
+            tracing::warn!(target: "claude_code", session = %session.reference, members = group.len(), dequeued,
+                "the prompts Claude Code took into one turn don't match the dequeues before their row; their hand-over is unknown");
+            return Ok(GroupLanding::Unknown);
+        }
+        let Some(receipt) = receipts.get(owner) else {
+            // The row's own prompt was settled already: its landing names the entry.
+            let landed = self
+                .ledger
+                .lock()
+                .map_err(|_| "ledger mutex poisoned")?
+                .session_receipts(&session.handle())?
+                .into_iter()
+                .find(|receipt| delivery_uuid(&receipt.request.delivery_id) == *owner)
+                .and_then(|receipt| receipt.host_metadata)
+                .map(|ids| ids.message_id.0);
+            return Ok(landed.map_or(GroupLanding::Unknown, GroupLanding::At));
+        };
+        let media = self.media_kinds(receipt)?;
+        Ok(
+            match journal.landing(owner, &receipt.request.text, &media)? {
+                Some(mid) => GroupLanding::At(mid),
+                None => GroupLanding::Wait,
+            },
+        )
     }
 
     /// The image and document blocks of the files the send behind delivery `id` attached,
@@ -2922,6 +3109,42 @@ impl ClaudeCodeHost {
         }
     }
 
+    /// `session`'s process started `generation`-th exited ([`State::exited`]). A steer it
+    /// never took in (still `queued` in its `command_lifecycle`) ends with it, and its
+    /// hand-over is settled `outcome_unknown` at once, not left handed over until a module
+    /// restart sweeps it. It is unknown rather than not sent: Claude Code had read it into
+    /// its input queue, and its session file records the message's enqueue
+    /// (`queue-operation`), so it can't be told from here that none of it reached Claude
+    /// Code's own records. Nothing is sent again.
+    fn exited(&self, session: &Session, generation: u64) {
+        let mut untaken = Vec::new();
+        session.mark(|state| untaken = state.exited(generation));
+        if untaken.is_empty() {
+            return;
+        }
+        let Ok(mut ledger) = self.ledger.lock() else {
+            return;
+        };
+        let receipts = match ledger.session_receipts(&session.handle()) {
+            Ok(receipts) => receipts,
+            Err(error) => {
+                tracing::warn!(target: "claude_code", session = %session.reference, %error,
+                    "the receipts of steers an exited Claude Code never took in couldn't be read");
+                return;
+            }
+        };
+        for receipt in receipts.into_iter().filter(|receipt| {
+            receipt.state == ReceiptState::HandedToHost
+                && untaken.contains(&delivery_uuid(&receipt.request.delivery_id))
+        }) {
+            let id = &receipt.request.delivery_id;
+            if let Err(error) = ledger.transition(id, ReceiptState::OutcomeUnknown, crate::now()) {
+                tracing::warn!(target: "claude_code", session = %session.reference, delivery = %id.0, %error,
+                    "a steer an exited Claude Code never took in couldn't be settled outcome_unknown");
+            }
+        }
+    }
+
     /// Write `line` to `session`'s running process. A write that doesn't finish within
     /// [`WRITE_GRACE`], waiting for an earlier write included, belongs to a process that
     /// stopped reading its input: that process is stopped, since a half-written line
@@ -3100,7 +3323,7 @@ fn apply(state: &mut State, generation: u64, event: Event) {
         return;
     }
     match event {
-        Event::TurnStarted => state.busy = true,
+        Event::TurnStarted => state.opened(),
         Event::TurnEnded(mut ending) => {
             if let Some(why) = &state.policy_refusal {
                 ending = policy_ending(why);
@@ -3131,9 +3354,13 @@ fn apply(state: &mut State, generation: u64, event: Event) {
                 state.release_untaken_steers(generation);
             }
             state.busy = false;
+            state.opening.clear();
             state.settle_until = Some(Instant::now() + SETTLE);
         }
         Event::Prompt { uuid, progress } => {
+            if progress == Progress::Started {
+                state.took_in(uuid.clone());
+            }
             if let Some(prompt) = state.prompts.get_mut(&uuid) {
                 // Progress only moves forward; a late `started` never undoes an end.
                 if !matches!(prompt.progress, Progress::Completed | Progress::Cancelled) {
@@ -3205,7 +3432,12 @@ async fn wait_for_exit(
             );
         }
     }
-    session.mark(|state| state.exited(generation));
+    match host.upgrade() {
+        Some(host) => host.exited(&session, generation),
+        None => session.mark(|state| {
+            state.exited(generation);
+        }),
+    }
 }
 
 /// For tests: the sessions whose processes' exits wait, once published, before what their
@@ -3333,10 +3565,12 @@ impl ClaudeCodeHost {
     /// The played process of the session hosted under `key` exited.
     pub(crate) fn played_exit(&self, key: &str) {
         let session = self.session(key).expect("the session is hosted");
-        session.mark(|state| {
-            let generation = state.generation;
-            state.exited(generation);
-        });
+        let generation = session
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .generation;
+        self.exited(&session, generation);
     }
 
     /// Kill the Claude Code process of the session the runner names `session_ref`, as a
@@ -4813,20 +5047,55 @@ impl Host for ClaudeCodeHost {
         key: &str,
         session: &SessionId,
         steers: &[DeliveryId],
-    ) -> Vec<DeliveryId> {
+    ) -> Vec<UntakenSteers> {
         let Some(found) = self.matching(key, session) else {
             return Vec::new();
         };
+        // Every delivery of the session, whatever its receipt says by now: the prompt a
+        // stopped turn's successor takes in may have landed already. The ledger is read
+        // before the session's state is locked, never while it is.
+        let handed: Vec<DeliveryId> = self
+            .ledger
+            .lock()
+            .ok()
+            .and_then(|ledger| ledger.session_receipts(&found.handle()).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|receipt| receipt.request.delivery_id)
+            .collect();
         let state = found.state.lock().unwrap_or_else(|p| p.into_inner());
-        steers
-            .iter()
-            .filter(|id| {
-                state
-                    .prompts
-                    .get(&delivery_uuid(id))
-                    .is_some_and(|prompt| prompt.released)
+        // Released steers by the stop that left them queued: Claude Code takes everything
+        // queued at a stop into its next turn together.
+        let mut by_stop: std::collections::BTreeMap<u64, Vec<(u64, DeliveryId)>> =
+            Default::default();
+        for id in steers {
+            if let Some(prompt) = state.prompts.get(&delivery_uuid(id)) {
+                if let (true, Some(stop)) = (prompt.released, prompt.queued_at_stop) {
+                    by_stop
+                        .entry(stop)
+                        .or_default()
+                        .push((prompt.seq, id.clone()));
+                }
+            }
+        }
+        by_stop
+            .into_iter()
+            .map(|(stop, mut members)| {
+                members.sort_by_key(|(seq, _)| *seq);
+                let joins = handed
+                    .iter()
+                    .filter_map(|id| {
+                        let prompt = state.prompts.get(&delivery_uuid(id))?;
+                        (prompt.queued_at_stop == Some(stop) && !prompt.released && !prompt.steer)
+                            .then_some((prompt.seq, id))
+                    })
+                    .min_by_key(|(seq, _)| *seq)
+                    .map(|(_, id)| id.clone());
+                UntakenSteers {
+                    steers: members.into_iter().map(|(_, id)| id).collect(),
+                    joins,
+                }
             })
-            .cloned()
             .collect()
     }
 
@@ -4853,7 +5122,13 @@ impl Host for ClaudeCodeHost {
             if state.busy {
                 return None;
             }
-            state.prompts.get(&uuid)?.ending.as_ref()?.1.clone()
+            let prompt = state.prompts.get(&uuid)?;
+            // A prompt taken in with others is carried by their one row, which its own
+            // text needn't be found in; its landing is the group's (`group_landing`).
+            if prompt.taken_with.is_some() {
+                return None;
+            }
+            prompt.ending.as_ref()?.1.clone()
         };
         // Claude Code writes a request to the file before it sends it, so once the turn's
         // `result` came, a request that carried the prompt is in the file.

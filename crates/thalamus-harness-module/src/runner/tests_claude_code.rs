@@ -19,6 +19,7 @@ mod step_cost;
 mod stop_all;
 mod tool_calls;
 mod tools;
+mod untaken_steers;
 
 const SESSION: &str = include_str!("../claude_code/fixtures/session-2.1.318.jsonl");
 
