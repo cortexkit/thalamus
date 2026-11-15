@@ -104,7 +104,7 @@ cortexkit-claustrum-client = "=0.10.0"
 # the view library runners render with. Pinned to Magic Context's settled code until SUBC
 # publishes both to crates.io.
 cortexkit-role-compaction = "=0.4.5"
-cortexkit-tokens = "=0.1.0"
+cortexkit-tokens = "=0.2.0"
 cortexkit-compaction-view = "=0.4.1"
 
 # Managed storage crates share a crates.io source so the daemon's HELLO_ACK
