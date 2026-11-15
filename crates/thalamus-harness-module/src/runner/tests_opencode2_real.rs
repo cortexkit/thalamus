@@ -16427,3 +16427,34 @@ async fn real_opencode2_plan_view_is_what_the_model_was_sent() {
     rig.running.shutdown().await;
     plan_view_record::finish();
 }
+
+/// Real OpenCode 2.2.3: after a plain turn and two turns that each call a tool, every
+/// message the runner took in holds, in its index, the part numbers mapping the whole
+/// session gives it (`runner::store::message_numbers`), written as each was taken in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_the_index_numbers_each_message_as_the_whole_read() {
+    let rig = Rig::start("real-opencode2-message-numbers").await;
+    let binding = rig.binding("ses_messagenumbers01");
+    let prompts = [
+        "First turn.",
+        "TOOL_TURN, then answer.",
+        "TOOL_TURN, then answer again.",
+    ];
+    for (n, prompt) in prompts.iter().enumerate() {
+        let mut send = json!({"prompt": prompt, "send_id": format!("numbers-{n}")});
+        if n == 0 {
+            send["model"] = model();
+            send["plan"] = plan(&["aft", "prefrontal-core"]);
+        }
+        let status = rig.turn(&binding, send).await;
+        assert_eq!(status["state"], "completed", "{status}");
+    }
+    let compared = rig
+        .runner
+        .until_numbers_are_the_whole_reads(&binding.session_ref().unwrap())
+        .await;
+    assert!(compared >= 6, "{compared} messages");
+    println!("{compared} messages' index numbers equal the whole read's");
+    rig.running.shutdown().await;
+}

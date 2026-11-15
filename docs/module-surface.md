@@ -380,6 +380,15 @@ described in [the placement steps](deploy-and-rollback.md#31-host-code-and-confi
 Proven by `health::tests::carry_containment_true_is_reported_without_degrading_health`
 and `health::tests::carry_containment_false_is_reported_without_degrading_health`.
 
+When the runner is ready, the metrics also report `message_numbers_differ`: how many
+messages, since the module started, held part numbers in the runner's index that
+differ from the ones a read of the session's entries mapped for them. Each such message
+is also logged once per module run, as a WARN `message numbers differ` with the
+session, the message id and both lowest/highest pairs, and no content. The index's
+numbers answer no read yet, so a difference never degrades health. Proven by
+`health::tests::message_numbers_differ_is_reported_without_degrading_health` and
+`runner::compaction::numbers_tests::a_row_that_differs_from_the_mapped_numbers_is_logged_and_counted_once`.
+
 `opencode_sign_in` degrades when a configured sign-in failed at the shared OpenCode 2
 server's last start. Its reason lists every failure, naming the sign-in's optional
 `plugin` config field (or `(unspecified)`), provider and method, for example

@@ -88,7 +88,14 @@ fn runner_entry(shape: Shape, n: usize, at: u64) -> (String, String) {
 /// `runner_after` an entry the runner wrote itself. The first call moves the session to a
 /// history line of its own, which then holds only these messages.
 fn take_in(rig: &Rig, runner_after: &[usize]) {
-    if rig.runner.session(&rig.key).unwrap().unwrap().lineage_generation != LINE {
+    if rig
+        .runner
+        .session(&rig.key)
+        .unwrap()
+        .unwrap()
+        .lineage_generation
+        != LINE
+    {
         let key = rig.key.clone();
         rig.rewrite(|session| {
             session.lineage_generation = LINE;
@@ -214,13 +221,13 @@ async fn mids_through(rig: &Rig, through: &str) -> Vec<String> {
 fn file_prompt(shape: Shape, n: usize, at: u64) -> Value {
     match shape {
         Shape::Opencode2 => json!({"id": mid(n), "type": "user", "time": {"created": at},
-            "text": "look at these",
-            "files": [
-                {"mime": "image/png", "name": "a.png", "data": "aGVsbG8=",
-                    "source": {"type": "inline"}},
-                {"mime": "text/plain", "name": "a.txt", "data": "aGVsbG8gdGhlcmU=",
-                    "source": {"type": "inline"}},
-            ]}),
+        "text": "look at these",
+        "files": [
+            {"mime": "image/png", "name": "a.png", "data": "aGVsbG8=",
+                "source": {"type": "inline"}},
+            {"mime": "text/plain", "name": "a.txt", "data": "aGVsbG8gdGhlcmU=",
+                "source": {"type": "inline"}},
+        ]}),
         Shape::Pi => pi_row(
             n,
             at,
@@ -445,8 +452,11 @@ async fn a_moved_session_counts_on_from_its_providers_checkpoint(shape: Shape, a
     let rows = rig.host.rows.lock().unwrap().clone();
     let cut = (0..rows.len())
         .rev()
-        .find(|&n| rows[n]["type"] == "assistant" || rows[n]["role"] == "assistant"
-            || rows[n]["message"]["role"] == "assistant")
+        .find(|&n| {
+            rows[n]["type"] == "assistant"
+                || rows[n]["role"] == "assistant"
+                || rows[n]["message"]["role"] == "assistant"
+        })
         .unwrap();
     let positional = whole(&rig)
         .await
@@ -478,7 +488,11 @@ async fn a_moved_session_counts_on_from_its_providers_checkpoint(shape: Shape, a
         .skip(1)
         .find_map(|(_, numbers)| *numbers)
         .unwrap();
-    assert_eq!(first_after.0, positional + 501, "numbered above the checkpoint");
+    assert_eq!(
+        first_after.0,
+        positional + 501,
+        "numbered above the checkpoint"
+    );
     let compared = rows_are_the_whole_reads(&rig, &[mid(cut)]).await;
     assert_eq!(rig.runner.message_numbers_differ(), 0);
     println!("{shape:?}: a moved session's {compared} rows equal the whole read's");
@@ -655,4 +669,52 @@ async fn taking_in_a_message_reads_no_earlier_body_and_asks_the_host_nothing() {
     let compared = rows_are_the_whole_reads(&rig, &[]).await;
     assert_eq!(compared, 2_001);
     println!("one message taken in after 2,000: {visits:?}, host reads {host_reads:?}");
+}
+
+/// Real Pi 1.5.0: after a plain turn and two turns that each call `bash`, every message the
+/// runner took in from Pi's journal holds, in its index, the part numbers mapping the
+/// whole session gives it, written as each was taken in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_the_index_numbers_each_message_as_the_whole_read() {
+    use crate::pi_head::open::tests as pi;
+    let f = pi::fixture();
+    pi::provider(&f).tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    let real = pi::start_real_pi(&f).await;
+    let core = pi::head_binding(&real.session, "prefrontal-core");
+    let runner = pi::runner(&f);
+    let plan = pi::head_plan(false, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    pi::call_as(
+        &runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap();
+    let prompts = [
+        "Say hello.",
+        "TOOL_TURN Run the probe.",
+        "TOOL_TURN Run the probe again.",
+    ];
+    for (n, prompt) in prompts.iter().enumerate() {
+        let started = pi::went_out(
+            &runner,
+            &core,
+            &json!({"send_id": format!("numbers-{n}"), "prompt": prompt}),
+        )
+        .await;
+        let status = crate::runner::tests::settle(&runner, &core, &started["run_id"], 120).await;
+        assert_eq!(status["state"], "completed", "{status}");
+    }
+    let compared = runner
+        .until_numbers_are_the_whole_reads(&core.session_ref().unwrap())
+        .await;
+    assert!(compared >= 6, "{compared} messages");
+    println!("{compared} messages' index numbers equal the whole read's");
+    drop(real);
 }

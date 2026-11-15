@@ -483,6 +483,22 @@ mod tests {
         carry_containment_is_informational(false);
     }
 
+    #[tokio::test]
+    async fn message_numbers_differ_is_reported_without_degrading_health() {
+        let fixture = crate::runner::stand_in::fixture();
+        let health = Health::default();
+        health.storage(None);
+        health.connected(true);
+        health.runner(&fixture.runner);
+        let (status, detail, metrics) = health.report();
+        assert_eq!(metrics["message_numbers_differ"], json!(0));
+        assert!(metrics["components"]
+            .get("message_numbers_differ")
+            .is_none());
+        assert_eq!(status, HealthStatus::Ok);
+        assert_eq!(detail, None);
+    }
+
     #[test]
     fn health_separates_components_and_never_fails() {
         let health = Health::default();

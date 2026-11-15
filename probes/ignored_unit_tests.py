@@ -183,6 +183,13 @@ LOCAL_HOST_BINARY = {
     # session.plan_view on real OpenCode 2: the view against what the model was sent, a
     # pending change and its note, and the view after it applies.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_plan_view_is_what_the_model_was_sent",
+    # Each message's part numbers in the runner's index, on each real host (OpenCode 2 in
+    # THALAMUS_OPENCODE2_BIN, Pi in PI_BIN, Claude Code in THALAMUS_CLAUDE_CODE_BIN, each
+    # with python3): after turns that call tools, every message's row holds the numbers
+    # mapping the whole session gives it.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_the_index_numbers_each_message_as_the_whole_read",
+    "thalamus-harness-module runner::compaction::numbers_tests::real_pi_the_index_numbers_each_message_as_the_whole_read",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_the_index_numbers_each_message_as_the_whole_read",
     # Agent streams on each real host (OpenCode 2 in THALAMUS_OPENCODE2_BIN, Pi in PI_BIN,
     # Claude Code in THALAMUS_CLAUDE_CODE_BIN, each with python3): a head streamed to a
     # stand-in session door through turns with a tool call and an edit, its harness data

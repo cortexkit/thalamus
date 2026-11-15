@@ -160,9 +160,9 @@ impl Tx<'_> {
     /// What the table holds for each of `mids`, found by the ordinal the lifetime index
     /// gives each.
     pub(crate) fn message_numbers(&self, mids: &[&str]) -> rusqlite::Result<Vec<Stored>> {
-        let mut index = self
-            .tx
-            .prepare_cached("SELECT ordinal FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?2")?;
+        let mut index = self.tx.prepare_cached(
+            "SELECT ordinal FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?2",
+        )?;
         let mut numbers = self.tx.prepare_cached(
             "SELECT mid, low, high FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal=?2",
         )?;
@@ -208,8 +208,7 @@ impl Tx<'_> {
             }
         }
         at.sort_by_key(|(ordinal, ..)| *ordinal);
-        let (Some(oldest), Some(newest)) = (at.first().map(|a| a.0), at.last().map(|a| a.0))
-        else {
+        let (Some(oldest), Some(newest)) = (at.first().map(|a| a.0), at.last().map(|a| a.0)) else {
             return Ok(0);
         };
         let mapped_at: std::collections::BTreeSet<u64> = at.iter().map(|a| a.0).collect();
@@ -237,7 +236,11 @@ impl Tx<'_> {
         let rows = at
             .iter()
             .map(|(ordinal, mid, numbers)| (*ordinal, *mid, *numbers))
-            .chain(others.iter().map(|(ordinal, mid)| (*ordinal, mid.as_str(), None)));
+            .chain(
+                others
+                    .iter()
+                    .map(|(ordinal, mid)| (*ordinal, mid.as_str(), None)),
+            );
         for (ordinal, mid, numbers) in rows {
             written += self.tx.execute(
                 write,

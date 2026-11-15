@@ -68,11 +68,7 @@ impl Runner {
             .iter()
             .map(|entry| {
                 let numbers = tagged(entry);
-                (
-                    entry.mid.as_str(),
-                    numbers,
-                    hash_of((&entry.mid, numbers)),
-                )
+                (entry.mid.as_str(), numbers, hash_of((&entry.mid, numbers)))
             })
             .collect();
         let fresh: Vec<&(&str, Numbers, u64)> = {
@@ -87,10 +83,7 @@ impl Runner {
             return;
         }
         let mids: Vec<&str> = fresh.iter().map(|(mid, ..)| *mid).collect();
-        let stored = match self
-            .store
-            .read(session_ref, |tx| tx.message_numbers(&mids))
-        {
+        let stored = match self.store.read(session_ref, |tx| tx.message_numbers(&mids)) {
             Ok(stored) => stored,
             Err(error) => {
                 tracing::debug!(target: "compaction", session = session_ref, %error,
@@ -190,4 +183,68 @@ fn numbered(entries: &[Entry]) -> Vec<(String, Numbers)> {
         .iter()
         .map(|entry| (entry.mid.clone(), tagged(entry)))
         .collect()
+}
+
+#[cfg(test)]
+impl Runner {
+    /// Whether every message the whole session maps to an entry has a row in the index's
+    /// numbers table holding the numbers that mapping gives it, and every other row is
+    /// an entry the runner wrote itself, with no number. Answers how many messages were
+    /// compared, or what differs. For the tests on real hosts, whose intake runs as the
+    /// host hands messages over.
+    pub(in crate::runner) async fn numbers_against_the_whole_read(
+        &self,
+        session_ref: &str,
+    ) -> Result<usize, String> {
+        let session = self
+            .session(session_ref)
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("no session")?;
+        let (_, entries, _) = self
+            .whole_transcript(session_ref, &session)
+            .await
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        let rows = self
+            .store
+            .read(session_ref, |tx| tx.message_number_rows())
+            .map_err(|error| error.to_string())?;
+        let whole = numbered(&entries);
+        if !whole.iter().any(|(_, numbers)| numbers.is_some()) {
+            return Err(format!("the session numbers no part: {whole:?}"));
+        }
+        for (mid, numbers) in &whole {
+            let row = rows.iter().find(|(_, row_mid, _)| row_mid == mid);
+            if row.map(|(_, _, row)| row) != Some(numbers) {
+                return Err(format!(
+                    "{mid}: whole read {numbers:?}, row {row:?}; rows {rows:?}"
+                ));
+            }
+        }
+        for (ordinal, mid, numbers) in &rows {
+            if numbers.is_some() && !whole.iter().any(|(whole_mid, _)| whole_mid == mid) {
+                return Err(format!(
+                    "row {ordinal} names {mid}, no entry of the session"
+                ));
+            }
+        }
+        Ok(whole.len())
+    }
+
+    /// [`Self::numbers_against_the_whole_read`], asked again for up to 30 seconds while
+    /// a host's intake may still be taking the newest messages in.
+    pub(in crate::runner) async fn until_numbers_are_the_whole_reads(
+        &self,
+        session_ref: &str,
+    ) -> usize {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            match self.numbers_against_the_whole_read(session_ref).await {
+                Ok(compared) => return compared,
+                Err(why) if tokio::time::Instant::now() >= deadline => {
+                    panic!("the index's numbers aren't the whole read's: {why}")
+                }
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+            }
+        }
+    }
 }

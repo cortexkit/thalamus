@@ -4000,3 +4000,29 @@ async fn real_claude_code_plan_view_is_what_the_model_was_sent() {
     assert_eq!(names(&view), offered(&second), "{view}");
     assert!(view["newest_step"]["at_ms"].is_u64(), "{view}");
 }
+
+/// Real Claude Code 2.1.318: after two turns that each call a plan tool, every message the
+/// runner took in holds, in its index, the part numbers mapping the whole session gives
+/// it (`runner::store::message_numbers`), written as each was taken in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_the_index_numbers_each_message_as_the_whole_read() {
+    let rig = Rig::start("real-claude-code-message-numbers").await;
+    let binding = rig.binding("cc-numbers");
+    for (n, prompt) in ["call echo please", "call echo again"].iter().enumerate() {
+        let mut send = json!({"prompt": format!("[[script:cc-echo]] {prompt}"),
+            "send_id": format!("cc-numbers-{n}")});
+        if n == 0 {
+            send["model"] = model();
+            send["plan"] = plan();
+        }
+        let status = rig.turn(&binding, send).await;
+        assert_eq!(status["state"], "completed", "{status}");
+    }
+    let compared = rig
+        .runner
+        .until_numbers_are_the_whole_reads(&binding.session_ref().unwrap())
+        .await;
+    assert!(compared >= 6, "{compared} messages");
+    println!("{compared} messages' index numbers equal the whole read's");
+}
