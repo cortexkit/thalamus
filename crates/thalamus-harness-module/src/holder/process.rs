@@ -279,12 +279,19 @@ fn run_inner() -> io::Result<i32> {
         Some(_) => Some(std::net::TcpListener::bind(("127.0.0.1", 0))?),
         None => None,
     };
-    let launched = launch_host(&spec, &writer, plugin_env)?;
+    let mut launched = launch_host(&spec, &writer, plugin_env)?;
     overrides::pause("holder:after_start");
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
-        .build()?;
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            launched.stop_if_keeper_lost(&writer, &error);
+            return Err(error);
+        }
+    };
     runtime.block_on(serve(
         spec, writer, secret, listener, launched, plugin, proxy,
     ))
@@ -534,41 +541,109 @@ fn launch_host(
     overrides::pause("holder:after_host_record");
     #[cfg(all(feature = "test-support", debug_assertions))]
     super::request_recorder::lifecycle("HOST_START", 0, Some(&started));
-    watch.start()?;
-    if spec.rpc {
-        let (Some(input), Some(output)) = (input, output) else {
-            return Err(io::Error::other(
-                "the host's stdin and stdout were not piped",
-            ));
-        };
-        return Ok(LaunchedHost {
-            watch,
-            control: None,
-            rpc: Some((input, output)),
-            #[cfg(target_os = "linux")]
-            host_pin,
-        });
-    }
-    let control = match (&spec.control, output, password) {
-        (Some(control), Some(output), Some(password)) => Some(HostControl::follow(
-            output,
-            &log,
-            &control.username,
-            &password,
-        )?),
-        (_, Some(output), _) => {
-            log.follow(output, "stdout", |_| {})?;
-            None
-        }
-        _ => None,
-    };
-    Ok(LaunchedHost {
+    let mut launched = LaunchedHost {
         watch,
-        control,
+        control: None,
         rpc: None,
         #[cfg(target_os = "linux")]
         host_pin,
-    })
+    };
+    let started = (|| -> io::Result<()> {
+        launched.watch.start()?;
+        if spec.rpc {
+            let (Some(input), Some(output)) = (input, output) else {
+                return Err(io::Error::other(
+                    "the host's stdin and stdout were not piped",
+                ));
+            };
+            launched.rpc = Some((input, output));
+            return Ok(());
+        }
+        launched.control = match (&spec.control, output, password) {
+            (Some(control), Some(output), Some(password)) => Some(HostControl::follow(
+                output,
+                &log,
+                &control.username,
+                &password,
+            )?),
+            (_, Some(output), _) => {
+                log.follow(output, "stdout", |_| {})?;
+                None
+            }
+            _ => None,
+        };
+        Ok(())
+    })();
+    if let Err(error) = started {
+        launched.stop_if_keeper_lost(writer, &error);
+        return Err(error);
+    }
+    Ok(launched)
+}
+
+impl LaunchedHost {
+    /// Make sure a failed start leaves no host running that nothing can stop.
+    ///
+    /// Once the keeper has been told to let the host run, the host may be running. While
+    /// the keeper lives, a holder that exits is no danger: the keeper sees its holder go and
+    /// stops the host. But the holder watches its keeper only once it serves, so a keeper
+    /// that died during the start (killed after it let the host run and before its
+    /// acknowledgement arrived, say) would leave the host running with no keeper and, once
+    /// the holder exits on the failure, no holder: nothing would ever stop it, and the
+    /// module could start no other host for the id while it runs. So when the keeper is
+    /// gone, or its state can't be read, the holder stops the host itself, the way
+    /// [`Holder::keeper_lost`] does, and records the end as `keeper_lost` before it exits.
+    fn stop_if_keeper_lost(&mut self, writer: &RecordWriter, failure: &io::Error) {
+        let Some(host) = writer.snapshot().host.map(|host| host.identity) else {
+            return;
+        };
+        let keeper = match self.watch.supervisor_exit() {
+            Ok(None) => return,
+            Ok(Some(status)) => format!("exited ({status})"),
+            Err(error) => format!("can't be read ({error})"),
+        };
+        log_line!(
+            "holder_start_keeper_lost: the start failed ({failure}) and the keeper {keeper}; the holder stops host {} itself",
+            host.pid
+        );
+        // The same ladder as the keeper's and as `Holder::keeper_lost`: SIGTERM, SIGKILL after
+        // the keeper's grace, then the margin within which whatever now parents the host
+        // reaps it.
+        if self.signal_lost_host(&host, TERM) {
+            std::thread::sleep(thalamus_host_supervisor::KEEPER_GRACE);
+            if !proven_gone(&host) {
+                self.signal_lost_host(&host, KILL);
+            }
+            let deadline = Instant::now() + thalamus_host_supervisor::REAP_MARGIN;
+            while !proven_gone(&host) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        if !proven_gone(&host) {
+            log_line!("holder_start_host_not_proven_gone: host {}", host.pid);
+        }
+        if let Err(error) = writer.update(|record| {
+            record.stopped = true;
+            record.exit_reason = Some(ExitReason::KeeperLost);
+            record.exit_status = None;
+        }) {
+            log_line!("holder_record_write_failed: {error}");
+        }
+    }
+
+    /// Signal the host after its keeper died: whether it could be signalled.
+    #[cfg(target_os = "linux")]
+    fn signal_lost_host(&self, host: &ProcessIdentity, signal: i32) -> bool {
+        signal_lost(&self.host_pin, host, signal)
+    }
+
+    /// Signal the host after its keeper died: by its pid, after re-checking its identity, on
+    /// a system with no process handles ([`Holder::signal_lost_host`]).
+    #[cfg(not(target_os = "linux"))]
+    fn signal_lost_host(&self, host: &ProcessIdentity, signal: i32) -> bool {
+        let _ = signal_process(host, signal);
+        true
+    }
 }
 
 /// Copy the host's stderr to `log`, keeping its first `limit` bytes and reading on past
@@ -750,6 +825,20 @@ fn signal_pinned<P, E: std::fmt::Display>(
             false
         }
     }
+}
+
+/// Signal `host` through `pin` ([`signal_pinned`]): through its verified descriptor, or by
+/// its re-checked pid on a system with none. Whether a signal could be sent.
+#[cfg(target_os = "linux")]
+fn signal_lost(pin: &HostPin, host: &ProcessIdentity, signal: i32) -> bool {
+    signal_pinned(
+        pin,
+        signal,
+        |pin, signal| pin.signal(signal),
+        |signal| {
+            let _ = signal_process(host, signal);
+        },
+    )
 }
 
 impl Holder {
@@ -1213,14 +1302,7 @@ impl Holder {
     /// Signal the host for a polite stop or after keeper loss: whether it can be signalled.
     #[cfg(target_os = "linux")]
     fn signal_lost_host(&self, host: &ProcessIdentity, signal: i32) -> bool {
-        signal_pinned(
-            &self.host_pin,
-            signal,
-            |pin, signal| pin.signal(signal),
-            |signal| {
-                let _ = signal_process(host, signal);
-            },
-        )
+        signal_lost(&self.host_pin, host, signal)
     }
 
     /// Signal the host for a polite stop or after keeper loss: whether it can be signalled.
@@ -1276,35 +1358,56 @@ async fn serve(
     writer: RecordWriter,
     secret: String,
     listener: std::net::TcpListener,
-    launched: LaunchedHost,
+    mut launched: LaunchedHost,
     plugin: Option<(std::net::TcpListener, String)>,
     proxy: Option<std::net::TcpListener>,
 ) -> io::Result<i32> {
+    // Everything here that can fail runs before the holder watches its keeper, so a failure
+    // first makes sure the host isn't left running with nothing to stop it.
+    type Prepared = (
+        Option<Arc<Rpc>>,
+        Option<std::process::ChildStdout>,
+        tokio::net::TcpListener,
+        Option<(tokio::net::TcpListener, Arc<super::proxy::Proxy>)>,
+        Option<(tokio::net::TcpListener, String)>,
+    );
+    let prepared = (|| -> io::Result<Prepared> {
+        let (rpc, stdout) = match launched.rpc.take() {
+            Some((stdin, stdout)) => (Some(Arc::new(Rpc::new(stdin)?)), Some(stdout)),
+            None => (None, None),
+        };
+        listener.set_nonblocking(true)?;
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        let proxy = match proxy {
+            Some(proxy) => {
+                proxy.set_nonblocking(true)?;
+                let endpoint = format!("http://{}", proxy.local_addr()?);
+                Some((
+                    tokio::net::TcpListener::from_std(proxy)?,
+                    Arc::new(super::proxy::Proxy::new(endpoint)),
+                ))
+            }
+            None => None,
+        };
+        let plugin = match plugin {
+            Some((listener, token)) => {
+                listener.set_nonblocking(true)?;
+                Some((tokio::net::TcpListener::from_std(listener)?, token))
+            }
+            None => None,
+        };
+        Ok((rpc, stdout, listener, proxy, plugin))
+    })();
+    let (rpc, stdout, listener, proxy, plugin) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            launched.stop_if_keeper_lost(&writer, &error);
+            return Err(error);
+        }
+    };
     #[cfg(target_os = "linux")]
     let host_pin = launched.host_pin;
-    let LaunchedHost {
-        watch,
-        control,
-        rpc,
-        ..
-    } = launched;
-    let (rpc, stdout) = match rpc {
-        Some((stdin, stdout)) => (Some(Arc::new(Rpc::new(stdin)?)), Some(stdout)),
-        None => (None, None),
-    };
-    listener.set_nonblocking(true)?;
-    let listener = tokio::net::TcpListener::from_std(listener)?;
-    let proxy = match proxy {
-        Some(proxy) => {
-            proxy.set_nonblocking(true)?;
-            let endpoint = format!("http://{}", proxy.local_addr()?);
-            Some((
-                tokio::net::TcpListener::from_std(proxy)?,
-                Arc::new(super::proxy::Proxy::new(endpoint)),
-            ))
-        }
-        None => None,
-    };
+    let LaunchedHost { watch, control, .. } = launched;
     let holder = Arc::new(Holder {
         term_grace: spec.term_grace,
         host_end: tokio::sync::Notify::new(),
@@ -1329,8 +1432,6 @@ async fn serve(
         ops_changed: tokio::sync::Notify::new(),
     });
     if let Some((listener, token)) = plugin {
-        listener.set_nonblocking(true)?;
-        let listener = tokio::net::TcpListener::from_std(listener)?;
         tokio::spawn(super::plugin::serve(listener, token, holder.clone()));
     }
     if let Some((listener, proxy)) = proxy {
