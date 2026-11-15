@@ -80,6 +80,8 @@ async fn template(rig: &Rig) -> (String, Vec<Value>) {
 /// without the seed's delivery receipts.
 fn history(template: &[Value], seed: &str, id: &str, copies: usize) -> Vec<Value> {
     let start_ms = 1_780_000_000_000u64;
+    // Message ids are unique across a server: each session's carry a tag from its id.
+    let tag = &id[id.len() - 4..];
     let mut rows = Vec::new();
     for copy in 0..copies {
         let mut ids = Vec::new();
@@ -87,13 +89,13 @@ fn history(template: &[Value], seed: &str, id: &str, copies: usize) -> Vec<Value
             let n = (copy * template.len() + at) as u64;
             ids.push((
                 row["id"].as_str().unwrap().to_owned(),
-                format!("msg_{:012x}RWS{:011}", (start_ms + n) * 0x1000, n),
+                format!("msg_{:012x}{tag}{n:010}", (start_ms + n) * 0x1000),
                 start_ms + n,
             ));
         }
         for (row, (_, new, created)) in template.iter().zip(&ids) {
             let mut row = row.clone();
-            if let Some(metadata) = row["metadata"].as_object_mut() {
+            if let Some(metadata) = row.get_mut("metadata").and_then(Value::as_object_mut) {
                 metadata.remove(crate::runner::store::entry_codec::opencode2::DELIVERY_KEY);
             }
             replace_strings(&mut row, seed, id);
@@ -121,6 +123,10 @@ fn import(rig: &Rig, id: &str, folder: &std::path::Path, rows: &[Value]) {
     )["data"]
         .clone();
     info["id"] = json!(id);
+    // On the agent and model the head is started with, so its start writes no switch
+    // rows: those get ids and times of each server's own, which two servers can't share.
+    info["agent"] = json!("build");
+    info["model"] = json!({"providerID": "probe", "id": "probe"});
     let imported = server_api(
         rig,
         "POST",
@@ -281,6 +287,9 @@ fn index(
                     rows.push(columns);
                 }
                 if !rows.is_empty() {
+                    if table == "harness_runner_event" {
+                        events(&mut rows);
+                    }
                     rows.sort_by_key(|row| serde_json::to_string(row).unwrap());
                     out.insert(table, rows);
                 }
@@ -290,12 +299,42 @@ fn index(
         .unwrap()
 }
 
+/// A session's events, with the order of its messages' events kept: each event's
+/// `_order`, the time it was queued at, and its place in the store's log (`wal_seq`,
+/// `sub_index`, which count every session's events) are left out, and an event about a
+/// message gets its position among the session's message events in their place. Where
+/// an event about the session itself (its adoption, a restart's resume) falls among the
+/// message events depends on when the operation came, not on the history.
+fn events(rows: &mut [BTreeMap<String, Value>]) {
+    rows.sort_by_key(|row| (row["wal_seq"].as_i64(), row["sub_index"].as_i64()));
+    let mut position = 0u64;
+    for row in rows.iter_mut() {
+        row.remove("wal_seq");
+        row.remove("sub_index");
+        let mut event: Value = serde_json::from_str(row["event"].as_str().unwrap()).unwrap();
+        event.as_object_mut().unwrap().remove("_order");
+        if event["event"]["mid"].is_string() {
+            row.insert("position".into(), json!(position));
+            position += 1;
+        }
+        row.insert("event".into(), event);
+    }
+}
+
 /// The columns two runners may store differently for the same session's history, each
 /// with the reason.
 const NOT_COMPARED: &[(&str, &str)] = &[
-    // The session's own identifier and the times its own records were written; the
-    // brief for this comparison sets them aside.
+    // The key the rows are read by.
     ("*", "session_ref"),
+    // The session's own record: the server folder its content is read from, and when
+    // its record was written. No message's index is in it.
+    ("harness_runner_session", "record"),
+    ("harness_runner_session", "updated_at"),
+    // The adopt's reply: it names the newest ordinal stored when the adopt answered,
+    // which an adopt answering while the intake still runs gives earlier.
+    ("harness_runner_adopt", "record"),
+    // Where the host's content is read from: the server's state folder, one per rig.
+    ("harness_runner_content_source", "locator"),
 ];
 
 /// Assert that `a` and `b` hold the same index, naming every table and column that
@@ -599,6 +638,9 @@ async fn real_opencode2_a_moved_rows_intake_stopped_midway_goes_on_after_a_resta
     assert!(file.root.join(format!("moved-rows/{ID}.jsonl")).is_file());
     file.restart().await;
     let recorder = recorded::session(ID);
+    // As after any restart, the session's next operation (or server event) starts its
+    // next pass.
+    file.call(&b, "session.head", json!({})).await;
     taken_in(&file, &b, ID).await;
     let (lists, by_id) = listed_no_further_than_the_newest_page(&recorder, &saved);
     assert!(by_id <= SAMPLES + 1, "{:?}", recorder.reads_by_id());

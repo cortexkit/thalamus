@@ -225,7 +225,7 @@ impl Driver {
             }
             Err((detail, message)) => {
                 tracing::error!(target: "opencode2", session = %native, reference = %reference,
-                    message = %message, reason = %detail,
+                    differs = %message, reason = %detail,
                     "a moved session's rows file disagrees with the server; nothing of it is taken in, and the session isn't read from the server instead");
                 let failure = refusal(detail, &message);
                 self.refused.lock().unwrap().insert(

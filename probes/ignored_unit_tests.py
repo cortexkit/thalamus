@@ -869,6 +869,10 @@ LOCAL_CAPACITY = {
     "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::number_fill_cost::opencode2_number_fill_host_cost",
     "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::opencode2_runner_cost_at_123000_messages",
     "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::opencode2_runner_cost_at_240000_messages",
+    # A moved session's 123,000 rows taken in from its rows file while a small session
+    # runs turns (prints the intake's time and longest write, the turns' times, peak
+    # memory and the requests made of the server).
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::opencode2_moved_rows_intake_cost_at_123000_messages",
     "thalamus-harness-module runner::store::entries::tests::stores_175000_entries_beyond_single_value_limit_and_pages",
     # Deleting a million rows of tables nothing reads at module start, in short batches
     # (prints the total time and the longest batch).

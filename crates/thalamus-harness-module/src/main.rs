@@ -24,6 +24,7 @@ fn main() -> Result<(), Error> {
              ck-thalamus-harness restore-install <restored-db> [--into <dir>]\n\
              ck-thalamus-harness session-rows --holder <holder-record> --session <id> [--head]\n\
              ck-thalamus-harness session-rows --harness pi --file <journal> --session <id> [--head]\n\
+             ck-thalamus-harness session-rows --rows <rows.jsonl> [--head --holder <holder-record> --model <provider>/<id> --directory <folder>]\n\
              ck-thalamus-harness install-moved-view --data <module data folder> --session <id> --from <file>\n\
              ck-thalamus-harness install-moved-rows --data <module data folder> --session <id> --from <rows.jsonl>\n\
              ck-thalamus-harness pi-head add --data <module data folder> --name <head> --session-file <file>\n\
