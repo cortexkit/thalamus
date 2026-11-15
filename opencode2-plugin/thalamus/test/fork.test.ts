@@ -1,13 +1,18 @@
 // Fork answers in the plugin (fork.ts, and `forkBase` and `renderFork` in index.ts): a
-// fork's model request is the head's newest request as the plugin kept it, the head's
-// finished answer to it, and the fork's own messages after them.
+// fork's model request is the request its head had sent when the fork was prepared, as
+// the plugin kept it, the head's finished answer to it, and the fork's own messages.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { branchMessages } from "../fork.ts";
+import { mkdtempSync, readdirSync, utimesSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { BASE_FILE_KEPT_MS, branchMessages, carriedByJson, createBaseFiles } from "../fork.ts";
+import type { BaseFiles } from "../fork.ts";
 import type { HostContext, ModelRef, SessionContext, StoredRow, ToolCallEvent } from "../host.ts";
 import { createThalamus } from "../index.ts";
 import type { Message } from "../render.ts";
 import { restoreRow } from "../restore.ts";
+import { REQUESTS_KEPT } from "../stitch.ts";
 import type { ModuleCall } from "../wire.ts";
 import { fake } from "./fakes.ts";
 import type { Recorded } from "./fakes.ts";
@@ -66,22 +71,37 @@ const built = (rows: readonly StoredRow[]) => rows.flatMap((row) => restoreRow(r
 
 // A plugin that has sent the head's request, and so keeps it. The request is kept once
 // the hook has returned, which the wait lets happen.
-async function servedHead(rows: StoredRow[] = headRows(), handed: readonly Message[] = built(rows)) {
+async function servedHead(rows: StoredRow[] = headRows(), handed: readonly Message[] = built(rows), baseFiles?: BaseFiles) {
   const answers: Record<string, unknown> = { "/oc2/surface": surface, "/oc2/step/rendered": {}, "/oc2/step/refused": {} };
   const endpoint = module(answers);
-  const thalamus = createThalamus({ call: endpoint.call, clean: async () => (text: string) => text });
+  const thalamus = createThalamus({ call: endpoint.call, clean: async () => (text: string) => text, baseFiles });
   const head = request("ses_head", handed);
   await thalamus.context(context({ ses_head: rows }), head);
-  await new Promise((resolve) => setTimeout(resolve, 5));
-  // Ask `question` of the fork in its child session, the head's stored rows being `stored`.
+  await settle();
+  // Ask `question` of the fork in its child session, the head's stored rows being
+  // `stored`. A step that doesn't say when the fork was prepared was prepared now.
   const ask = async (step: Record<string, unknown>, stored: unknown[], messages: readonly Message[]) => {
-    answers["/oc2/surface"] = { managed: true, fork: { id: "fork_1", head: "ses_head", branch: [], ...step } };
+    answers["/oc2/surface"] = { managed: true, fork: { id: "fork_1", head: "ses_head", branch: [], based_at_ms: Date.now(), ...step } };
     const fork = request("ses_forkx", messages);
     await thalamus.context(context({ ses_head: stored }), fork);
     return fork;
   };
-  return { thalamus, endpoint, head, ask };
+  // The head sends another request: `more` after the messages of its last one.
+  let sent = handed;
+  const runOn = async (stored: StoredRow[], more: readonly Message[]) => {
+    answers["/oc2/surface"] = surface;
+    sent = [...sent, ...more];
+    const next = request("ses_head", sent);
+    await thalamus.context(context({ ses_head: stored }), next);
+    await settle();
+    return next;
+  };
+  return { thalamus, endpoint, head, ask, runOn };
 }
+
+// A request is kept once its hook has returned, and is stamped with the clock then; the
+// wait lets that happen and puts the next reading of the clock after it.
+const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
 
 // The head's answer to its last request, as OpenCode stores it and as it hands it over.
 const answerRow = (extra: Record<string, unknown> = {}) => fake<StoredRow>({
@@ -129,48 +149,139 @@ test("an answer that isn't finished, failed or asks for a tool is left out of th
   }
 });
 
-test("a fork prepared while the head's answer was still being written takes the request named then", async () => {
-  // The module named the newest message it stored at prepare, the head's prompt; by the
-  // fork's first question the answer to that request is finished, and is the base's.
+test("an answer finished after the fork was prepared is left out of the base", async () => {
   const { head, ask } = await servedHead();
-  const fork = await ask({ at: "msg_u2", question: "msg_q1" }, [...headRows(), answerRow()], [question("msg_q1", "Q?")]);
-  assert.deepEqual(ids(fork.messages), [...ids(head.messages), "msg_a2", "msg_q1"]);
+  const preparedAt = Date.now();
+  const fork = await ask({ at: "msg_u2", based_at_ms: preparedAt, question: "msg_q1" },
+    [...headRows(), answerRow({ time: { created: 1, completed: preparedAt + 60_000 } })], [question("msg_q1", "Q?")]);
+  assert.deepEqual(ids(fork.messages), [...ids(head.messages), "msg_q1"]);
 });
 
-test("a head that ran on, or whose request isn't kept, gives no base", async () => {
+test("a head that ran on after the fork was prepared still gives the request it had sent then", async () => {
+  const { head, ask, runOn } = await servedHead();
+  const preparedAt = Date.now();
+  await settle();
+  const third = fake<StoredRow>({ id: "msg_u3", type: "user", text: "Third turn." });
+  const stored = [...headRows(), answerRow(), third];
+  const next = await runOn(stored, [answerMessage, { id: "msg_u3", role: "user", content: [{ type: "text", text: "Third turn." }] }]);
+  // Prepared before the head's third turn: the base is the request of its second, the
+  // same objects, and the head's answer to it. The third turn is not in it.
+  const fork = await ask({ at: "msg_a2", based_at_ms: preparedAt, question: "msg_q1" }, stored, [question("msg_q1", "Q?")]);
+  head.messages.forEach((message, index) => assert.equal(fork.messages[index], message));
+  assert.deepEqual(ids(fork.messages.slice(head.messages.length)), ["msg_a2", "msg_q1"]);
+  // The head's own third request starts with the same bytes as the fork's base.
+  const base = fork.messages.slice(0, head.messages.length + 1);
+  assert.equal(JSON.stringify(next.messages.slice(0, base.length)), JSON.stringify(base));
+});
+
+test("a fork prepared after the head's newest request is based on that one", async () => {
+  const { ask, runOn } = await servedHead();
+  const third = fake<StoredRow>({ id: "msg_u3", type: "user", text: "Third turn." });
+  const stored = [...headRows(), answerRow(), third];
+  const next = await runOn(stored, [answerMessage, { id: "msg_u3", role: "user", content: [{ type: "text", text: "Third turn." }] }]);
+  const fork = await ask({ at: "msg_u3", question: "msg_q1" }, stored, [question("msg_q1", "Q?")]);
+  next.messages.forEach((message, index) => assert.equal(fork.messages[index], message));
+  assert.deepEqual(ids(fork.messages.slice(next.messages.length)), ["msg_q1"]);
+});
+
+test("a head whose request of that moment isn't kept, or whose messages are gone, gives no base", async () => {
   const refused = async (step: Record<string, unknown>, stored: unknown[], served = servedHead()) => {
     const { ask, endpoint } = await served;
     await assert.rejects(ask({ question: "msg_q1", ...step }, stored, [question("msg_q1", "Q?")]), { code: "fork_base_unavailable" });
     return endpoint.calls.findLast((call) => call.path === "/oc2/step/refused")!.body;
   };
-  // The head asked its model again after the fork was prepared.
-  const ran = [...headRows(), answerRow(), fake<StoredRow>({ id: "msg_u3", type: "user", text: "Third turn." })];
-  const report = await refused({ at: "msg_a2" }, ran);
+  const whole = [...headRows(), answerRow()];
+  // Prepared before the plugin had sent any request of the head.
+  const report = await refused({ at: "msg_a2", based_at_ms: 1 }, whole);
   assert.equal(report.reason, "fork_base_unavailable");
-  assert.match(String(report.detail), /the head ran on after its last request$/);
-  // The fork was prepared on another request than the one the plugin keeps.
-  assert.match(String((await refused({ at: "msg_a1" }, [...headRows(), answerRow()])).detail), /isn't the one the fork was prepared on$/);
-  // A revert removed the newest message the kept request carried.
+  assert.match(String(report.detail), /isn't kept$/);
+  // A fork record an earlier build wrote says no time.
+  assert.match(String((await refused({ at: "msg_a2", based_at_ms: undefined }, whole)).detail), /isn't kept$/);
+  // The head sent more requests since than are kept.
+  const busy = (async () => {
+    const served = await servedHead();
+    const preparedAt = Date.now();
+    await settle();
+    const stored = [...whole];
+    for (let turn = 0; turn < REQUESTS_KEPT; turn++) {
+      stored.push(fake<StoredRow>({ id: `msg_n${turn}`, type: "user", text: "More." }));
+      await served.runOn(stored, [{ id: `msg_n${turn}`, role: "user", content: [{ type: "text", text: "More." }] }]);
+    }
+    return { ...served, ask: (step: Record<string, unknown>, rows: unknown[], messages: readonly Message[]) => served.ask({ based_at_ms: preparedAt, ...step }, rows, messages) };
+  })();
+  assert.match(String((await refused({ at: "msg_a2" }, whole, busy)).detail), /isn't kept$/);
+  // A revert removed the newest message the request carried.
   assert.match(String((await refused({ at: "msg_a1" }, headRows().slice(0, 2))).detail), /no longer stores/);
-  // A compaction marker written after the request: the head's next request starts anew.
-  const marked = [...headRows(), answerRow(), fake<StoredRow>({ id: "msg_mk", type: "compaction", summary: "Before." })];
-  assert.match(String((await refused({ at: "msg_a2" }, marked)).detail), /the head ran on/);
+  // A revert removed the message the fork was prepared at.
+  assert.match(String((await refused({ at: "msg_a2" }, headRows())).detail), /no longer stores/);
   // A plugin that never sent the head's request (a replaced server) keeps none.
   const fresh = (async () => {
     const answers: Record<string, unknown> = { "/oc2/step/refused": {} };
     const endpoint = module(answers);
     const thalamus = createThalamus({ call: endpoint.call, clean: async () => (text: string) => text });
     const ask = async (step: Record<string, unknown>, stored: unknown[], messages: readonly Message[]) => {
-      answers["/oc2/surface"] = { managed: true, fork: { id: "fork_1", head: "ses_head", branch: [], ...step } };
+      answers["/oc2/surface"] = { managed: true, fork: { id: "fork_1", head: "ses_head", branch: [], based_at_ms: Date.now(), ...step } };
       const fork = request("ses_forkx", messages);
       await thalamus.context(context({ ses_head: stored }), fork);
       return fork;
     };
-    return { thalamus, endpoint, head: request("ses_head", []), ask };
+    return { thalamus, endpoint, head: request("ses_head", []), ask, runOn: async () => request("ses_head", []) };
   })();
-  assert.match(String((await refused({ at: "msg_a2" }, [...headRows(), answerRow()], fresh)).detail), /isn't kept$/);
+  assert.match(String((await refused({ at: "msg_a2" }, whole, fresh)).detail), /isn't kept$/);
   // A fork that asked before and lost its base is not given another one.
-  assert.match(String((await refused({ at: "msg_a2", branch: ["msg_q0"] }, [...headRows(), answerRow()])).detail), /no longer kept$/);
+  assert.match(String((await refused({ at: "msg_a2", branch: ["msg_q0"] }, whole)).detail), /no longer kept$/);
+});
+
+test("a fork keeps its base when the server is replaced: the new plugin reads it from its file", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "thalamus-fork-bases-"));
+  const stored = [...headRows(), answerRow()];
+  const { ask } = await servedHead(headRows(), built(headRows()), createBaseFiles(dir));
+  const first = await ask({ at: "msg_a2", question: "msg_q1" }, stored, [question("msg_q1", "First question?")]);
+  await settle();
+  assert.deepEqual(readdirSync(dir), ["fork_1.json"]);
+
+  // A new server's plugin: nothing in memory and no request of the head kept.
+  const answers: Record<string, unknown> = { "/oc2/step/rendered": {}, "/oc2/step/refused": {} };
+  const endpoint = module(answers);
+  const again = (files: BaseFiles | undefined) => {
+    const thalamus = createThalamus({ call: endpoint.call, clean: async () => (text: string) => text, baseFiles: files });
+    answers["/oc2/surface"] = { managed: true, fork: { id: "fork_1", head: "ses_head", at: "msg_a2", based_at_ms: Date.now(), branch: ["msg_q1", "msg_f1"], question: "msg_q2" } };
+    const fork = request("ses_forkx", [
+      question("msg_q1", "First question?"),
+      { id: "msg_f1", role: "assistant", content: [{ type: "text", text: "First fork answer." }] },
+      question("msg_q2", "Second question?"),
+    ]);
+    return thalamus.context(context({ ses_head: stored }), fork).then(() => fork);
+  };
+  const later = await again(createBaseFiles(dir));
+  // The same bytes as the fork's first request, then the fork's branch and new question.
+  const base = first.messages.slice(0, -1);
+  assert.equal(JSON.stringify(later.messages.slice(0, base.length)), JSON.stringify(base));
+  assert.deepEqual(ids(later.messages.slice(base.length)), ["msg_q1", "msg_f1", "msg_q2"]);
+  assert.equal(JSON.stringify(later.system), JSON.stringify(first.system));
+  assert.equal(JSON.stringify(later.tools), JSON.stringify(first.tools));
+  // Without the file the fork has no base, and is refused.
+  await assert.rejects(again(undefined), { code: "fork_base_unavailable" });
+  // A file past its time is let go when the next base is written.
+  const old = (Date.now() - BASE_FILE_KEPT_MS - 60_000) / 1000;
+  utimesSync(join(dir, "fork_1.json"), old, old);
+  createBaseFiles(dir).save("fork_2", { head: { system: [], tools: {} }, messages: [], notes: undefined });
+  assert.deepEqual(readdirSync(dir), ["fork_2.json"]);
+});
+
+test("a base is written only when JSON carries all of it, and only under a fork's id", () => {
+  assert.ok(carriedByJson({ a: [1, "two", null, { b: true }], c: undefined }));
+  for (const value of [new Uint8Array([1]), new URL("https://example.invalid/"), { at: new Date(0) }, [undefined], Number.NaN, () => 1]) {
+    assert.equal(carriedByJson(value), false);
+  }
+  const dir = mkdtempSync(join(tmpdir(), "thalamus-fork-bases-"));
+  const files = createBaseFiles(dir);
+  const base = { head: { system: [], tools: {} }, messages: [], notes: undefined };
+  files.save("fork_bytes", { ...base, messages: [{ role: "user", content: [{ type: "file", data: new Uint8Array([1]) }] }] as never });
+  files.save("../outside", base);
+  assert.deepEqual(readdirSync(dir), []);
+  assert.equal(files.load("../outside"), undefined);
+  assert.equal(files.load("fork_none"), undefined);
 });
 
 test("the answer is added in the order OpenCode hands a message, and the head's own request is left as it was", async () => {

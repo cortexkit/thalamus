@@ -25,7 +25,8 @@ import type {
   ToolContext,
   ToolEditor,
 } from "./host.ts";
-import { branchMessages, FORK_BASE_UNAVAILABLE } from "./fork.ts";
+import { FORK_BASE_UNAVAILABLE, branchMessages, createBaseFiles } from "./fork.ts";
+import type { BaseFiles, ForkBase } from "./fork.ts";
 import { rememberHostMedia } from "./host-media.ts";
 import { createRecorder, requestText } from "./record.ts";
 import { createAsks, factsOf, followsToolResult } from "./asks.ts";
@@ -558,6 +559,9 @@ export type ThalamusOptions = {
   now?: () => number;
   // Writes step records while its switch file says so (record.ts); none records nothing.
   recorder?: Recorder;
+  // Where fork bases are written so a fork outlives this server (fork.ts); none writes
+  // nothing.
+  baseFiles?: BaseFiles;
 };
 
 // A registration OpenCode answers for a tool transform, which removes it.
@@ -571,6 +575,7 @@ export function createThalamus({
   onError = (error) => process.stderr.write(`thalamus: ${(error as Error | undefined)?.message ?? error}\n`),
   now = Date.now,
   recorder,
+  baseFiles,
 }: ThalamusOptions) {
   // Each tool's definition as the server offers it, so a changed one is registered
   // again. OpenCode keeps one definition per name for the whole server. A definition is
@@ -1089,7 +1094,7 @@ export function createThalamus({
       const own = event.options?.maxTokens;
       event.options = { ...event.options, maxTokens: Number.isSafeInteger(own) && own! > 0 ? Math.min(own!, cap!) : cap! };
     }
-    stitcher.keep(event.sessionID, under, handed, event.messages, prepared.next, head);
+    stitcher.keep(event.sessionID, under, handed, event.messages, prepared.next, head, keptTurnNotes(event.sessionID));
     timing.joined = { tail: prepared.tail, short: true };
     (timing.parts_us ??= {}).short = Math.round((performance.now() - began) * 1000);
   }
@@ -1185,7 +1190,7 @@ export function createThalamus({
       // newest stored message, the next free number is known.
       const newest = handed.findLast((message) => typeof message.id === "string" && message.id !== marker)?.id;
       const next = plan && plan.through === newest ? plan.last_tag + 1 : undefined;
-      stitcher.keep(sessionID, under, handed, sent, next, head);
+      stitcher.keep(sessionID, under, handed, sent, next, head, keptTurnNotes(sessionID));
       if ("not" in joined) return { not: joined.not };
       const report: NonNullable<StepRenderedBody["joined"]> = { tail: joined.tail };
       // The kept request's messages must still lead this one unchanged, which joining
@@ -1205,55 +1210,51 @@ export function createThalamus({
   // A fork's base, taken once: the system text, tools and messages its every request
   // starts with. They are the head's own objects (stitch.ts keeps them and never changes
   // one), so a fork's request starts with the bytes the head sent.
-  // `notes` are the head's turn notes when the base was taken, which the auth plugin
+  // `notes` are the turn notes the head's request went out with, which the auth plugin
   // writes into the request beside the messages.
-  type ForkBase = { head: Head; messages: readonly Message[]; notes: readonly unknown[] | undefined };
   // Each fork's base, by fork id. The module doesn't say when a fork ends, so the forks
-  // used longest ago are let go; a fork asked again without its base is refused
-  // `fork_base_unavailable`, and its caller prepares a new one.
+  // used longest ago are let go from memory; such a fork's base, and every fork's after
+  // the server was replaced, is read back from its file (`baseFiles`). A fork asked
+  // again whose base is in neither place is refused `fork_base_unavailable`, and its
+  // caller prepares a new one.
   const forkBases = new Map<string, ForkBase>();
   const FORK_BASES_KEPT = 64;
 
-  // Take `fork`'s base: the head's newest model request as it went out, which is what
-  // the plugin kept for the head, with the head's answer to it when that answer is
-  // finished and asks for no tool. The answer is rendered as the head's own next request
-  // would carry it (`stitcher.ahead`), so the fork's request is a prefix of that request
-  // and the provider cache it writes is the one the head reads next.
+  // Take `fork`'s base: the newest model request the head had sent when the fork was
+  // prepared, as it went out, with the head's answer to it when that answer was finished
+  // by then and asks for no tool. The answer is rendered as the head's own next request
+  // carries it (`stitcher.after`), so the fork's request is a prefix of that request and
+  // reads the provider cache the head wrote.
   //
-  // The module named the base when the fork was prepared: `fork.at`, the head's newest
-  // stored message then. The kept request must be the one that was the head's newest at
-  // that moment: a head that sent another request since keeps that one, whose newest
-  // message comes after `fork.at`. Such a head, one whose kept request is gone (a
-  // replaced server, too many sessions), or an answer OpenCode continued by itself, is
-  // no base: refused, never answered from another request than the one named.
-  //
-  // One request can't be told from the next this way: a reply and the results of its
-  // tool calls are one stored row, so a fork prepared while a tool ran, and asked after
-  // the request that carried the tool's result went out, takes that later request. It is
-  // the newer of the two, in the same turn.
+  // The module can't see the head's requests, so it says when the fork was prepared
+  // (`fork.based_at_ms`), and the plugin, which stamps every request it keeps, picks the
+  // newest one sent by then. What the head sent afterwards doesn't move the base. A head
+  // whose request of that moment is no longer kept (too many newer ones, a replaced
+  // server, too many sessions) or whose stored messages no longer hold what that request
+  // carried (an undo, a newer compaction marker) has no base: the fork is refused, never
+  // answered from another request.
   async function forkBase(ctx: HostContext, event: SessionContext, fork: ForkStep, record?: Gathered): Promise<ForkBase> {
     const gone = (why: string) => Object.assign(new Error(`${FORK_BASE_UNAVAILABLE}: ${why}`), { code: FORK_BASE_UNAVAILABLE });
-    const through = stitcher.through(fork.head);
-    if (through === undefined) throw gone("the head's last request isn't kept");
+    const preparedAt = fork.based_at_ms;
+    const request = typeof preparedAt === "number" ? stitcher.sentBy(fork.head, preparedAt) : undefined;
+    if (!request) throw gone("the request the head had sent when the fork was prepared isn't kept");
     const headRows = await ctx.session.context({ sessionID: fork.head });
     if (record) record.rows = headRows;
-    const at = headRows.findIndex((row) => row.id === through);
-    if (at < 0) throw gone("the head no longer stores its last request's newest message");
-    // What the head stored after its last request: nothing, or its answer to it. Rows
+    const at = request.through === undefined ? -1 : headRows.findIndex((row) => row.id === request.through);
+    if (at < 0 || !headRows.some((row) => row.id === fork.at)) throw gone("the head no longer stores the messages the fork was prepared on");
+    // The head's answer to that request is the first message it stored afterwards. Rows
     // that are no message (the `idle` row that ends a turn, say) say nothing here.
-    const after = headRows.slice(at + 1).filter((row) => row.type === "compaction" || restoreRow(row, event.model, undefined, "handed").length > 0);
-    if (after.length > 1 || (after.length === 1 && after[0]!.type !== "assistant")) throw gone("the head ran on after its last request");
-    const answer = after[0];
-    const named = headRows.findIndex((row) => row.id === fork.at);
-    if (named < at) throw gone("the head's last request isn't the one the fork was prepared on");
-    const reply = answer as { error?: unknown; time?: { completed?: number }; content?: readonly { type: string }[] } | undefined;
-    const finished = reply !== undefined && reply.error === undefined && reply.time?.completed !== undefined
+    const answer = headRows.slice(at + 1).find((row) => row.type === "compaction" || restoreRow(row, event.model, undefined, "handed").length > 0);
+    const reply = answer as { type?: string; error?: unknown; time?: { completed?: number }; content?: readonly { type: string }[] } | undefined;
+    const completed = reply?.time?.completed;
+    const finished = reply?.type === "assistant" && reply.error === undefined
+      && completed !== undefined && completed <= preparedAt!
       && !(reply.content ?? []).some((part) => part.type === "tool");
-    const prepared = stitcher.ahead(fork.head, finished ? restoreRow(answer!, event.model, undefined, "handed") : []);
-    if ("not" in prepared) throw gone(`the head's answer can't be joined to its last request (${prepared.not})`);
-    if (!prepared.head) throw gone("the head's last request went out without a kept system text and tools");
-    const messages = prepared.render(await clean(), appendedFrom([], undefined, prepared.under.epoch));
-    return { head: prepared.head, messages, notes: keptTurnNotes(fork.head) };
+    const prepared = stitcher.after(request, finished ? restoreRow(answer!, event.model, undefined, "handed") : []);
+    if ("not" in prepared) throw gone(`the head's answer can't be joined to its request (${prepared.not})`);
+    if (!prepared.head) throw gone("the head's request went out without a kept system text and tools");
+    const messages = prepared.render(await clean(), appendedFrom([], undefined, request.under.epoch));
+    return { head: prepared.head, messages, notes: request.beside as readonly unknown[] | undefined };
   }
 
   // A fork's model request (llm-runner `fork_answer`), in the head's empty child session:
@@ -1261,7 +1262,7 @@ export function createThalamus({
   // new question. The base is taken at the fork's first request and kept, so the fork
   // answers from the same request whatever the head does afterwards.
   async function renderFork(ctx: HostContext, event: SessionContext, fork: ForkStep, record?: Gathered) {
-    let base = forkBases.get(fork.id);
+    let base = forkBases.get(fork.id) ?? baseFiles?.load(fork.id);
     if (!base) {
       // A fork that has asked before and lost its base must not be given another one:
       // its earlier questions were answered from the first.
@@ -1269,6 +1270,9 @@ export function createThalamus({
         throw Object.assign(new Error(`${FORK_BASE_UNAVAILABLE}: the fork's base is no longer kept`), { code: FORK_BASE_UNAVAILABLE });
       }
       base = await forkBase(ctx, event, fork, record);
+      // Written once the request is on its way: the fork's own request doesn't wait.
+      const taken = base;
+      setTimeout(() => baseFiles?.save(fork.id, taken, onError), 0);
     }
     // Set last, so the map's order is the order of use.
     forkBases.delete(fork.id);
@@ -1440,7 +1444,12 @@ export function setupWith(ctx: HostContext, makeCall: () => ModuleCall) {
   let broken: Error | undefined;
   try {
     const call = makeCall();
-    thalamus = createThalamus({ call, recorder: createRecorder(stateDirOf(process.env)) });
+    const state = stateDirOf(process.env);
+    thalamus = createThalamus({
+      call,
+      recorder: createRecorder(state),
+      baseFiles: createBaseFiles(state === undefined ? undefined : join(state, "thalamus-fork-bases")),
+    });
     // Auth plugins on this server choose accounts through routing, per session.
     installRouting(call);
   } catch (error) {

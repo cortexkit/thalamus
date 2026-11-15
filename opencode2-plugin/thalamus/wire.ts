@@ -150,20 +150,22 @@ export type Surface = {
   report?: { run_id?: string };
 };
 
-// What a fork's model request is built from. A fork answers from a base: the head's
-// newest model request as it went out, which the plugin holds (stitch.ts keeps each
-// session's last request), with the head's answer to it when that answer is finished and
-// asks for no tool. The module can't see that request, so it names it: `head` is the
-// head's session and `at` the newest stored message the head held when the fork was
-// prepared. The plugin takes the base at the fork's first request, only when the head's
-// kept request is still the one that was its newest then, and keeps
-// it under `id` for the fork's later questions. `branch` lists the child session's
-// stored messages that are the fork's earlier questions and answers, and `question` is
-// the one this request asks. `limits` is the head's output cap.
+// What a fork's model request is built from. A fork answers from a base: the newest
+// model request its head had sent when the fork was prepared, as it went out, with the
+// head's answer to it when that answer was finished by then and asks for no tool. The
+// plugin holds that request (stitch.ts keeps each session's last few), and the module
+// can't see it, so the module says which one it is: `head` is the head's session and
+// `based_at_ms` the moment the fork was prepared, in Unix milliseconds on this
+// machine's clock. `at` is the newest message the head stored then; a head that no
+// longer stores it has no base. The plugin takes the base at the fork's first request
+// and keeps it under `id` for the fork's later questions. `branch` lists the child
+// session's stored messages that are the fork's earlier questions and answers, and
+// `question` is the one this request asks. `limits` is the head's output cap.
 export type ForkStep = {
   id: string;
   head: string;
   at: string;
+  based_at_ms?: number;
   branch: string[];
   question: string;
   limits?: Surface["limits"];

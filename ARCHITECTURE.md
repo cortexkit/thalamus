@@ -124,13 +124,15 @@ For a Pi head, it also asks Prefrontal core for the head's plan when the head at
    the message arrived; bodies read lately are kept in memory for repeat reads. A body
    that no longer matches is refused, never served in its place.
 
-A **fork** answers a side question against a head's newest request, in an empty child
-session of the head that shares its prompt cache. The fork's request starts with the
-head's request as the plugin kept it (the same objects, so the same bytes) and the
-head's finished answer, and the question follows. The module only names which request
-that is, when the fork is prepared; a head that sent another request before the fork's
-first question gives no base, and the question is refused. Tools are refused, and
-nothing is written to the head.
+A **fork** answers a side question against the request that was a head's newest when
+the fork was prepared, in an empty child session of the head that shares its prompt
+cache. The fork's request starts with that request as the plugin kept it (the same
+objects, so the same bytes) and the head's finished answer, and the question follows.
+The module only says when the fork was prepared; the plugin keeps each session's last
+few requests with the time they went out and picks the one. What the head sends
+afterwards never moves the base, and a base once taken is written to the server's state
+folder, so the fork keeps it when the server is replaced. Tools are refused, and nothing
+is written to the head.
 
 ## A Pi head
 

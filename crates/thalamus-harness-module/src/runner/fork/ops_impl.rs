@@ -42,8 +42,11 @@ impl Runner {
             .store
             .read(&session_ref, |tx| tx.newest_host_mid(&session.lineage))?
             .ok_or_else(|| base_unavailable("the session has sent no model request"))?;
+        // The base is the newest request the head has sent by this moment. It is taken
+        // before anything below waits, so a request the head sends meanwhile is not it.
+        let based_at_ms = crate::now().0;
         // The model the head is on now is the one its newest request went to, or the one
-        // its next request goes to; the plugin refuses a base whose head changed since.
+        // its next request goes to.
         let Some(model) = host.session_model(&head).await else {
             return Err(Refusal::transient("the head's model couldn't be read"));
         };
@@ -90,6 +93,7 @@ impl Runner {
             head,
             child: child.clone(),
             at,
+            based_at_ms,
             model: model.clone(),
             base: FormerBase::default(),
             account,
@@ -661,6 +665,7 @@ impl Runner {
             "id": fork.fork_id,
             "head": fork.head,
             "at": fork.at,
+            "based_at_ms": fork.based_at_ms,
             "branch": fork.branch,
             "question": question_mid,
         });

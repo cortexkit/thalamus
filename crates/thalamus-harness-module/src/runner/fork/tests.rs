@@ -135,6 +135,7 @@ fn a_fork_expires_after_its_idle_lifetime() {
         model: json!({}),
         base: FormerBase::default(),
         account: None,
+        based_at_ms: 1_000,
         prepared_at_ms: 1_000,
         active_at_ms: 1_000,
         ended_at_ms: None,

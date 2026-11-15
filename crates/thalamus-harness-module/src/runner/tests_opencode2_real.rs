@@ -14382,13 +14382,14 @@ async fn real_opencode2_fork_is_based_on_the_request_the_plugin_kept() {
     rig.running.shutdown().await;
 }
 
-/// A fork is based on the request that was the head's newest when it was prepared. A
-/// head that sends another request before the fork's first question has no such base any
-/// more: the question is refused `fork_base_unavailable` and reaches no model, never
-/// answered from the newer request or the older one. A fork prepared afterwards answers.
+/// A fork is based on the request that was the head's newest when it was prepared, and
+/// the head's later requests never move that base: a head that ran another turn before
+/// the fork's first question is still answered from the request of the turn before, with
+/// the head's answer to it and nothing of the later turn. A fork prepared afterwards is
+/// based on the later request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
-async fn real_opencode2_a_head_that_ran_on_before_the_first_question_gives_no_base() {
+async fn real_opencode2_a_fork_keeps_the_base_it_was_prepared_on_when_the_head_runs_on() {
     let rig = Rig::start("real-opencode2-fork-ran-on").await;
     let binding = rig.binding("ses_fork_ran_on");
     let mut head_plan = plan(&["prefrontal-core"]);
@@ -14396,10 +14397,11 @@ async fn real_opencode2_a_head_that_ran_on_before_the_first_question_gives_no_ba
     let status = rig
         .turn(
             &binding,
-            json!({"prompt": "First head turn.", "send_id": "head-1", "model": model(), "plan": head_plan}),
+            json!({"prompt": "HEAD_FIRST turn.", "send_id": "head-1", "model": model(), "plan": head_plan}),
         )
         .await;
     assert_eq!(status["state"], "completed", "{status}");
+    let first = raw_requests(&rig).pop().unwrap().body;
     let fork = rig.call(&binding, "session.fork_prepare", json!({})).await["fork_id"]
         .as_str()
         .unwrap()
@@ -14407,21 +14409,39 @@ async fn real_opencode2_a_head_that_ran_on_before_the_first_question_gives_no_ba
     let status = rig
         .turn(
             &binding,
-            json!({"prompt": "Second head turn, after the fork was prepared.", "send_id": "head-2"}),
+            json!({"prompt": "HEAD_SECOND turn, after the fork was prepared.", "send_id": "head-2"}),
         )
         .await;
     assert_eq!(status["state"], "completed", "{status}");
-    let sent = raw_requests(&rig).len();
-    let refused = fork_ask(&rig, &binding, &fork, "late", "must not reach the model")
+    let second = raw_requests(&rig).pop().unwrap().body;
+    assert!(second.contains("HEAD_SECOND"), "{second}");
+    let answer = fork_ask(&rig, &binding, &fork, "late", "FORK_LATE question")
         .await
-        .unwrap_err();
-    assert_eq!(refused.code, "fork_base_unavailable", "{refused:?}");
-    assert_eq!(
-        raw_requests(&rig).len(),
-        sent,
-        "a refused base reached the model"
+        .unwrap_or_else(|refusal| panic!("the fork's question was refused: {refusal:?}"));
+    assert_eq!(answer["finish"], "end_turn", "{answer}");
+    let request = raw_requests(&rig).pop().unwrap().body;
+    assert!(request.contains("FORK_LATE question"), "{request}");
+    assert!(request.contains("HEAD_FIRST"), "{request}");
+    assert!(
+        !request.contains("HEAD_SECOND"),
+        "the head's later turn moved the fork's base: {request}"
     );
-    // The caller's remedy: a new fork, prepared on the head as it stands.
+    // The fork's request starts with the messages of the head's first request, byte for
+    // byte, and so does the head's own second request: the three share one cached prefix.
+    let messages = |body: &str| -> Vec<Value> {
+        let body: Value = serde_json::from_str(body).unwrap();
+        body["messages"]
+            .as_array()
+            .or_else(|| body["input"].as_array())
+            .cloned()
+            .unwrap_or_else(|| panic!("a request without messages: {body}"))
+    };
+    let (base, forked, ran_on) = (messages(&first), messages(&request), messages(&second));
+    assert!(forked.len() > base.len() && ran_on.len() > base.len());
+    assert_eq!(&forked[..base.len()], &base[..], "the fork's base");
+    // The head's answer to its first request follows it in both.
+    assert_eq!(forked[base.len()], ran_on[base.len()], "the head's answer");
+    // A fork prepared now is based on the head's second request.
     let again = rig.call(&binding, "session.fork_prepare", json!({})).await["fork_id"]
         .as_str()
         .unwrap()
@@ -14431,7 +14451,7 @@ async fn real_opencode2_a_head_that_ran_on_before_the_first_question_gives_no_ba
         .unwrap_or_else(|refusal| panic!("the new fork's question was refused: {refusal:?}"));
     assert_eq!(answer["finish"], "end_turn", "{answer}");
     let request = raw_requests(&rig).pop().unwrap().body;
-    assert!(request.contains("Second head turn"), "{request}");
+    assert!(request.contains("HEAD_SECOND"), "{request}");
     rig.running.shutdown().await;
 }
 

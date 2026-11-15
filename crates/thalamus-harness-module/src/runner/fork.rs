@@ -1,21 +1,25 @@
 //! Fork answers (llm-runner `fork_answer`, contract §9.20) on OpenCode 2 heads.
 //!
-//! A fork answers side questions against a head's newest model request without touching
-//! the head. That request is not here: an OpenCode 2 head's plugin builds most requests
-//! itself and keeps the last one exactly as it went out, so the fork's base is that kept
-//! request, with the head's answer to it when the answer is finished and asks for no
-//! tool. `session.fork_prepare` names the base, as the newest message the head stores at
-//! that moment. `session.fork_ask` posts the question in the fork's own session on the
-//! shared server: an empty child session of the head, which OpenCode 2.2.3 gives the
-//! head's prompt-cache identity, so the fork's request reaches the head's cache. Nothing
-//! of the head is copied into it. When the plugin asks for the child's model request, the
-//! module answers with the name, and the plugin takes the base from what it kept, only
-//! when the head has sent no request since the fork was prepared, and puts the fork's
-//! earlier questions and answers and the new question after it (`forkBase` and
-//! `renderFork` in opencode2-plugin/thalamus/index.ts). A head that ran on, or whose
-//! kept request is gone (a replaced server), has no base: the question is refused
-//! `fork_base_unavailable`, never answered from another request, and the caller prepares
-//! a new fork. `session.fork_end` ends it.
+//! A fork answers side questions against a head's model request without touching the
+//! head: the newest request the head had sent when the fork was prepared. That request
+//! is not here: an OpenCode 2 head's plugin builds most requests itself and keeps the
+//! last few exactly as they went out, each with the time it went out. So
+//! `session.fork_prepare` records when it ran (`ForkRecord::based_at_ms`) and the newest
+//! message the head stores then. `session.fork_ask` posts the question in the fork's own
+//! session on the shared server: an empty child session of the head, which OpenCode
+//! 2.2.3 gives the head's prompt-cache identity, so the fork's request reaches the head's
+//! cache. Nothing of the head is copied into it. When the plugin asks for the child's
+//! model request, the module answers with that time, and the plugin takes as the base the
+//! newest request it sent for the head by then, with the head's answer to it when that
+//! answer was finished by then and asks for no tool, and puts the fork's earlier
+//! questions and answers and the new question after it (`forkBase` and `renderFork` in
+//! opencode2-plugin/thalamus/index.ts). What the head sends after the prepare never moves
+//! the base, and the plugin writes a base it took to the server's state folder, so a
+//! fork that has asked keeps its base when the server is replaced. A head whose request
+//! of that moment is no longer kept at the fork's first question (too many newer ones, a
+//! replaced server), or that no longer holds the message it stored at the prepare (an
+//! undo), has no base: the question is refused `fork_base_unavailable`, never answered
+//! from another request, and the caller prepares a new fork. `session.fork_end` ends it.
 //!
 //! The head is never touched: its transcript, events, compaction provider, conditions and
 //! usage never see a fork, and a fork takes no head lock. A fork's spend is kept on its
@@ -111,11 +115,18 @@ pub(crate) struct ForkRecord {
     pub head: String,
     /// The fork's child session on the OpenCode 2 server.
     pub child: String,
-    /// The newest message the head stored when the fork was prepared, which names the
-    /// fork's base: the head's newest model request at that moment. Empty in a record an
-    /// earlier build wrote; such a fork has no base any more.
+    /// The newest message the head stored when the fork was prepared. A head that no
+    /// longer holds it (an undo) has no base for this fork. Empty in a record an earlier
+    /// build wrote; such a fork has no base any more.
     #[serde(default)]
     pub at: String,
+    /// When the fork was prepared, on this machine's wall clock in Unix milliseconds.
+    /// It names the fork's base: the newest model request the head had sent by then,
+    /// which only the plugin in the OpenCode 2 server holds, stamped with the same
+    /// clock. It is never a test's clock (`prepared_at_ms` can be), because the plugin
+    /// compares it with real time. Zero in a record an earlier build wrote.
+    #[serde(default)]
+    pub based_at_ms: u64,
     /// The model the head was on when the fork was prepared, as OpenCode names it
     /// (`{providerID, id, variant?}`): the child session is created on it.
     #[serde(default)]
