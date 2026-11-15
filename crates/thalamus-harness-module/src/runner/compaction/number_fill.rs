@@ -285,11 +285,18 @@ impl Runner {
         if !cut {
             return;
         }
+        // A stored state that names a line the session has left says nothing about its
+        // current one.
+        let lineage = match self.session(session_ref) {
+            Ok(Some(session)) => session.lineage,
+            _ => return,
+        };
         let settled = self
             .store
             .read(session_ref, |tx| tx.number_fill_state())
             .ok()
             .flatten()
+            .filter(|state| state.lineage == lineage)
             .is_some_and(|state| state.filled || state.unfillable.is_some());
         if !settled {
             self.queue_number_fill(session_ref, Priority::Front);
