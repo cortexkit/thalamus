@@ -39,6 +39,7 @@ mod retention;
 mod selection;
 mod stop_all;
 mod tools;
+mod turn_end_steers;
 
 struct Kill(std::process::Child);
 impl Drop for Kill {
@@ -977,7 +978,7 @@ async fn real_claude_code_head_starts_idle_and_takes_its_first_message_from_a_pl
     let grant = rig.call(&phone, "session.head", json!({})).await;
     assert_eq!(
         grant["sender"],
-        json!({"modes": ["tool_result", "turn_system", "idle_start"], "interrupt": false}),
+        json!({"modes": ["tool_result", "turn_system", "steer", "idle_start"], "interrupt": false}),
         "{grant}"
     );
     let send = json!({"prompt": "[[script:plain]] first words from the phone",

@@ -543,9 +543,13 @@ LOCAL_HOST_BINARY = {
     # The same notice lifecycle and unkeyed control on real Claude Code.
     "thalamus-harness-module runner::tests_claude_code_real::aft_notices::real_claude_code_aft_notice_replaces_waiting_reminders",
     "thalamus-harness-module runner::tests_claude_code_real::aft_notices::real_claude_code_aft_notice_without_key_delivers_waiting_reminders",
-    "thalamus-harness-module runner::tests_claude_code_real::aft_notices::real_claude_code_aft_notice_without_key_waits_past_a_single_request_turn",
     "thalamus-harness-module runner::tests_claude_code_real::aft_notices::real_claude_code_aft_notice_expired_reminder_never_delivered",
     "thalamus-harness-module runner::tests_claude_code_real::aft_notices::real_claude_code_aft_notice_delivered_reminder_is_not_replaced",
+    # A steer at a run's last model request: the extra pass Claude Code runs for it
+    # belongs to the run; a steer during a tool call joins after the tool's result.
+    "thalamus-harness-module runner::tests_claude_code_real::turn_end_steers::real_claude_code_list_steer_at_the_last_request_runs_its_pass_in_the_run",
+    "thalamus-harness-module runner::tests_claude_code_real::turn_end_steers::real_claude_code_plain_steer_at_the_last_request_runs_its_pass_in_the_run",
+    "thalamus-harness-module runner::tests_claude_code_real::turn_end_steers::real_claude_code_steer_during_a_tool_call_joins_after_its_result",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_start_refused_after_launch_leaves_no_session",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_head_refuses_another_plan_as_plan_drift",
     # The same rig with the module's gateway between Claude Code and an in-process stand-in

@@ -2242,3 +2242,114 @@ fn a_real_gateway_clears_the_direct_model_standin_observation_bypass() {
     host.set_gateway("http://127.0.0.1:1");
     assert!(host.observes_gateway());
 }
+
+/// A steer written while the turn's last model request was on its way is still `queued`
+/// when that turn's `result` comes: Claude Code runs one more turn for it, and that turn
+/// belongs to the run the steer joined. The session reads busy from the `result` until
+/// the steer's own turn ends, the moment between the steer's `started` and the next
+/// turn's `init` included, so the runner never ends the run in between. A prompt that is
+/// not a steer holds nothing open, and a process that exits ends the steer with it.
+#[tokio::test]
+async fn a_steer_claude_code_has_not_taken_keeps_the_session_busy_until_its_turn_ends() {
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let handle = session.handle();
+    let prompt_id = DeliveryId("llmr:prompt".into());
+    let steer_id = DeliveryId("llmr:steer".into());
+    let busy = || {
+        let host = host.clone();
+        let handle = handle.clone();
+        async move { host.state("key", &handle).await.unwrap().0 == HostState::Busy }
+    };
+    let ending = |ids: Vec<DeliveryId>| {
+        let host = host.clone();
+        let handle = handle.clone();
+        async move { host.turn_ending("key", &handle, &ids, None).await }
+    };
+    let rows_stored = |state: &mut State| {
+        let turns = state.turns;
+        assert!(state.stored(turns, idle(true), Instant::now()));
+    };
+    session.mark(|state| {
+        state.generation = 1;
+        state.alive = true;
+        state.register(delivery_uuid(&prompt_id), 1);
+        apply(
+            state,
+            1,
+            Event::Prompt {
+                uuid: delivery_uuid(&prompt_id),
+                progress: Progress::Started,
+            },
+        );
+        apply(state, 1, Event::TurnStarted);
+        state.register_steer(delivery_uuid(&steer_id), 1);
+        apply(
+            state,
+            1,
+            Event::Prompt {
+                uuid: delivery_uuid(&steer_id),
+                progress: Progress::Queued,
+            },
+        );
+        apply(state, 1, Event::TurnEnded(TurnEnding::Completed));
+        rows_stored(state);
+    });
+    assert!(busy().await, "the steer is still owed a turn");
+    // Even asked about the prompt alone, the run's turn hasn't ended.
+    assert_eq!(ending(vec![prompt_id.clone()]).await, None);
+    assert_eq!(
+        ending(vec![prompt_id.clone(), steer_id.clone()]).await,
+        None
+    );
+    session.mark(|state| {
+        apply(
+            state,
+            1,
+            Event::Prompt {
+                uuid: delivery_uuid(&steer_id),
+                progress: Progress::Started,
+            },
+        )
+    });
+    assert!(busy().await, "taken, but its turn hasn't opened yet");
+    session.mark(|state| {
+        apply(state, 1, Event::TurnStarted);
+        apply(state, 1, Event::TurnEnded(TurnEnding::Completed));
+        rows_stored(state);
+    });
+    assert!(!busy().await);
+    assert_eq!(
+        ending(vec![prompt_id.clone(), steer_id.clone()]).await,
+        Some(TurnEnding::Completed)
+    );
+    // A queued prompt that is no steer holds nothing open; a steer the process never took
+    // ends with the process.
+    let queued = DeliveryId("llmr:queued".into());
+    let unsent = DeliveryId("llmr:unsent-steer".into());
+    session.mark(|state| {
+        state.register(delivery_uuid(&queued), 1);
+        state.register_steer(delivery_uuid(&unsent), 1);
+    });
+    assert!(busy().await);
+    session.mark(|state| state.exited(1));
+    assert!(!busy().await);
+    assert_eq!(
+        session.state.lock().unwrap().prompts[&delivery_uuid(&unsent)]
+            .ending
+            .as_ref()
+            .map(|(_, ending)| ending.clone()),
+        Some(TurnEnding::Interrupted)
+    );
+    let mut state = session.state.lock().unwrap();
+    state.alive = true;
+    state
+        .prompts
+        .retain(|uuid, _| *uuid == delivery_uuid(&queued));
+    state
+        .prompts
+        .get_mut(&delivery_uuid(&queued))
+        .unwrap()
+        .ending = None;
+    assert!(!state.steer_open());
+}

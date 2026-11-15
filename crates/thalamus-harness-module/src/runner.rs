@@ -743,9 +743,8 @@ pub const OPS_OPENCODE2: &[&str] = &[
 /// Claude Code's groups: what its host serves end to end for a session it starts as its
 /// own headless `claude` process. Plan tools run through the module's MCP server and the
 /// plan's system text replaces Claude Code's own. A prompt goes in as a stdin line
-/// (`idle_start`), a plain steer as a stdin line Claude Code takes at its next model
-/// request (or in a new turn if the running one ends first), and a run is stopped with
-/// Claude Code's interrupt; a person's text that Claude Code would take
+/// (`idle_start`), a steer as a stdin line Claude Code folds into the running turn, and a
+/// run is stopped with Claude Code's interrupt; a person's text that Claude Code would take
 /// for one of its own commands goes in marked and reaches the model and every reader as
 /// sent (`claude_code::stream::prompt_text`). The host reports each turn's end from
 /// Claude Code's `result` event, and reads serve the messages of Claude Code's own model
@@ -928,18 +927,14 @@ pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::SESSION_UPLOAD_COMMIT,
     ops::SESSION_MEDIA_READ,
 ];
-/// The delivery-list modes Claude Code sessions take: a prompt that starts a turn,
-/// and a send carried by the next tool result a model request sends for the first time.
-/// The module's gateway lands that send before it
+/// The delivery modes Claude Code sessions take, as OpenCode 2's: a prompt that starts a
+/// turn, a steer into the running one, and a send carried by the next tool result a model
+/// request sends for the first time. The module's gateway lands that send before it
 /// forwards the request, then appends a `tool_result` send's text to the result in every
 /// later request, and places a `turn_system` send as a system message right after the
 /// message holding the result while the request's model takes such messages
 /// (`runner::plan_notes::note_form`), appending it to the result otherwise.
-///
-/// Lists omit `steer`: Claude Code starts its own turn with an input message if the
-/// running turn ends before taking it. The `tool_result` boundary already covers the
-/// only point where Claude Code can give the model a mid-run message.
-const CLAUDE_CODE_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "idle_start"];
+const CLAUDE_CODE_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "steer", "idle_start"];
 
 /// Each Pi slice enables its groups here only after both halves are implemented.
 pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[(groups::INTERRUPT, "H9a/H14")];

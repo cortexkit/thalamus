@@ -181,6 +181,8 @@ struct Prompt {
     /// When it got its ending: an ended prompt is kept a while for the runner to ask
     /// about, then forgotten ([`ENDED_PROMPT_KEPT`]).
     ended_at: Option<Instant>,
+    /// Written as a steer into the session's open run ([`State::steer_open`]).
+    steer: bool,
 }
 
 impl Prompt {
@@ -190,6 +192,7 @@ impl Prompt {
             generation,
             ending: None,
             ended_at: None,
+            steer: false,
         }
     }
 
@@ -884,6 +887,27 @@ impl State {
             prompt.end(self.turns, ending);
         }
         self.prompts.insert(uuid, prompt);
+    }
+
+    /// [`Self::register`] for a steer written into the session's open run.
+    fn register_steer(&mut self, uuid: String, generation: u64) {
+        self.register(uuid.clone(), generation);
+        if let Some(prompt) = self.prompts.get_mut(&uuid) {
+            prompt.steer = true;
+        }
+    }
+
+    /// A steer handed to the running process that no turn has ended yet. Claude Code takes
+    /// a stdin message written while a turn runs at that turn's next model request; when
+    /// the turn's last request was already on its way, it ends the turn with its `result`
+    /// and then runs one more turn for the message (`command_lifecycle` reports it
+    /// `queued` until that turn takes it). That turn is part of the run the steer joined,
+    /// so until it ends the session counts as busy and the run stays open.
+    fn steer_open(&self) -> bool {
+        self.alive
+            && self.prompts.values().any(|prompt| {
+                prompt.steer && prompt.generation == self.generation && prompt.ending.is_none()
+            })
     }
 
     /// Forget the prompts that ended [`ENDED_PROMPT_KEPT`] or longer before `now`.
@@ -4731,6 +4755,11 @@ impl Host for ClaudeCodeHost {
         if known.is_empty() || known.iter().any(|prompt| prompt.ending.is_none()) {
             return None;
         }
+        // A steer of the run that Claude Code still owes a turn holds the run open even
+        // when the runner's list of the run's deliveries doesn't name it yet.
+        if state.steer_open() {
+            return None;
+        }
         let (turn, ending) = known
             .into_iter()
             .filter_map(|prompt| prompt.ending.as_ref())
@@ -4950,7 +4979,14 @@ impl Host for ClaudeCodeHost {
                 .map_err(|_| DeliverError::TransportUnavailable)?
         };
         let uuid = delivery_uuid(&id);
-        session.mark(|state| state.register(uuid.clone(), generation));
+        let steer = request.class == DeliveryClass::Steer;
+        session.mark(|state| {
+            if steer {
+                state.register_steer(uuid.clone(), generation);
+            } else {
+                state.register(uuid.clone(), generation);
+            }
+        });
         #[cfg(test)]
         {
             let pause = DELIVER_PAUSES
@@ -5009,7 +5045,10 @@ impl Host for ClaudeCodeHost {
         Err(ReadError::Unsupported)
     }
 
-    /// A session with no process is idle: its next delivery starts one.
+    /// A session with no process is idle: its next delivery starts one. One whose process
+    /// still owes a turn to a steer it was handed is busy ([`State::steer_open`]), also in
+    /// the moment between the `result` that ended the steered turn and the next turn's
+    /// start.
     async fn state(
         &self,
         key: &str,
@@ -5018,7 +5057,7 @@ impl Host for ClaudeCodeHost {
         let found = self.matching(key, session).ok_or(ReadError::NotAdmitted)?;
         let state = found.state.lock().unwrap_or_else(|p| p.into_inner());
         Ok((
-            if state.busy {
+            if state.busy || state.steer_open() {
                 HostState::Busy
             } else {
                 HostState::Idle

@@ -175,13 +175,6 @@ prompt.
   `tool_result`. The plugins list every live note through the routing accessor's
   `turn_notes()`, except on a request to a model the auth plugin reported takes no
   notes, which leaves the note out.
-- **Claude Code delivery lists.** A Claude Code session declares `tool_result`,
-  `turn_system`, and `idle_start`, but not `steer`. Claude Code starts its own turn with
-  an input message if the running turn ends before taking it; the `tool_result`
-  boundary already covers its only mid-run message opportunity. Thus
-  `["tool_result", "steer"]` waits for a tool result, even across runs, and
-  `["steer"]` is refused `delivery_unsupported`. This does not change plain
-  `delivery: "steer"` or the `steer` capability group.
 - **`turn_system_cleared` and `turn_system`.** OpenCode 2 and Pi declare
   `turn_system_cleared`, llm-runner 0.8.29's name for the turn note, and not
   `turn_system` (`runner::TURN_SYSTEM_CLEARED`, on), and the owner's `session.head`
@@ -906,6 +899,16 @@ Code does something of its own. The conformance kit runs against it with
   block under the one part key `"0"`, and splitting it would need part keys no stored
   message has. `session.entries`, digests, ids and ordinals stay as stored. A wrapper no
   recorded steer matches stays a system message.
+- **A steer that comes as the turn's last request is already on its way.** No later
+  request of that turn can carry it, so Claude Code ends the turn with its `result` and
+  then runs one more turn for the steer, which reaches the model as a plain `role: user`
+  message. That turn belongs to the run the steer joined: the run stays open (and
+  `run.status` stays `active`) until it ends, its step, usage and answer count to the
+  run, and the steer's receipt lands on the run `as: "step"`, for a plain
+  `delivery: "steer"` and a delivery list that chose `steer` alike. The host tells that
+  Claude Code still owes the steer a turn from its `command_lifecycle` events, which
+  report the steer `queued` until a turn takes it. A process that exits first ends the
+  steer with it, never sending it again.
 - **Reasoning tokens.** Claude Code writes `thinking_tokens: 0` beside every answer, so a
   step's reasoning count is taken from the provider's response as the gateway saw it, and
   is absent when the response reported none.
