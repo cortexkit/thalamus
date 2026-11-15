@@ -1110,6 +1110,9 @@ impl Endpoint {
                     if let Some(generation) = value["asked"]["generation"].as_u64() {
                         self.runner.request_handed(reference, generation);
                     }
+                    // The module didn't answer this request, so the one it last answered
+                    // is no longer the head's newest: no fork is based on it any more.
+                    self.host.forks().sent_unanswered(session);
                 }
                 // The plan notes whose anchor message the request no longer rendered.
                 let missing: Vec<String> = value["plan_notes_missing"]

@@ -1602,6 +1602,24 @@ impl Tx<'_> {
             params![self.session_ref, lineage, mid], |r| r.get(0)).optional()
     }
 
+    /// How many of the host's model replies `lineage` holds after ordinal `after`,
+    /// counted up to two: none, one, or more than one. The read walks the line from
+    /// `after` on and stops at the second reply, so its cost follows the messages after
+    /// `after`, not the line.
+    pub(crate) fn replies_after_up_to_two(
+        &self,
+        lineage: &str,
+        after: u64,
+    ) -> rusqlite::Result<u64> {
+        self.tx.query_row(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM harness_runner_entry \
+             WHERE session_ref=?1 AND lineage=?2 AND ordinal>?3 AND role='assistant' AND origin='host' \
+             ORDER BY ordinal LIMIT 2)",
+            params![self.session_ref, lineage, after.min(i64::MAX as u64)],
+            |r| r.get(0),
+        )
+    }
+
     /// The ordinals of the entries on `lineage` that the runner wrote itself (origin
     /// `runner`) at or below `through`, lowest first. The host's transcript doesn't hold
     /// them, so a mapping of the host's messages numbers its entries without them. The

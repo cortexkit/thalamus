@@ -190,6 +190,42 @@ fn a_served_report_pairs_only_with_the_newest_step_answer() {
     );
 }
 
+/// A head that sends a request the module didn't answer has no served request any more:
+/// the one the module last answered is older than the head's newest. A report for that
+/// older answer arriving afterwards doesn't bring it back, and the next answered request
+/// is the served one again.
+#[test]
+fn a_request_sent_without_asking_drops_the_served_request() {
+    let forks = Forks::default();
+    let digest = "b".repeat(64);
+    let report = |serve: &Value| {
+        json!({"serve_id": serve, "digest": digest, "newest": "msg_1", "marker": null,
+            "model": {"providerID": "probe", "id": "probe"}})
+    };
+    let mut first = json!({"managed": true, "system_text": "s", "tools": []});
+    forks.answered("ses_h", &mut first);
+    forks.served("ses_h", &report(&first["serve_id"]));
+    assert!(forks.served_request("ses_h").is_some());
+    // Another head is untouched by this one's request.
+    let mut other = json!({"managed": true, "system_text": "o", "tools": []});
+    forks.answered("ses_other", &mut other);
+    forks.served("ses_other", &report(&other["serve_id"]));
+
+    forks.sent_unanswered("ses_h");
+    assert!(forks.served_request("ses_h").is_none());
+    assert!(forks.served_request("ses_other").is_some());
+    forks.served("ses_h", &report(&first["serve_id"]));
+    assert!(
+        forks.served_request("ses_h").is_none(),
+        "a late report for the older answer"
+    );
+
+    let mut next = json!({"managed": true, "system_text": "s", "tools": []});
+    forks.answered("ses_h", &mut next);
+    forks.served("ses_h", &report(&next["serve_id"]));
+    assert!(forks.served_request("ses_h").is_some());
+}
+
 /// A fork asks one question at a time: a second claim fails until the first is dropped,
 /// and while a question flies the child session's calls find it.
 #[test]

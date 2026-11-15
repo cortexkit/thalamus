@@ -5,7 +5,9 @@
 //! to the store would cost a write on every head step. A fork copies it into its own
 //! stored record when it is prepared, so a prepared fork survives a restart; a head with
 //! no step since the module started has no served request, and prepare refuses it
-//! `fork_base_unavailable` until its next step.
+//! `fork_base_unavailable` until its next step. So does a head whose newest request went
+//! out without asking the module ([`Forks::sent_unanswered`]): the module holds only
+//! requests it answered, and an older one is never a fork's base.
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -242,6 +244,23 @@ impl Forks {
             .unwrap_or_else(|p| p.into_inner())
             .get(native)
             .cloned()
+    }
+
+    /// Head session `native` sent a model request the module didn't answer: the plugin
+    /// built it from the request it kept. The request the module last answered is then
+    /// no longer the head's newest, and a fork must never be based on an older request
+    /// than the head's newest, so the head has no served request until the module
+    /// answers one again. The kept step answer goes too: a report for it that arrives
+    /// late, after this one, must not bring the older request back.
+    pub(crate) fn sent_unanswered(&self, native: &str) {
+        self.served
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(native);
+        self.answered
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(native);
     }
 
     /// Mark fork `fork_id` busy, unless it already is. The returned claim keeps it busy
