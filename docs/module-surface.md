@@ -344,7 +344,7 @@ the routes a session's compaction provider opens. Any other method is refused as
 `health.check` answers `Ok` or `Degraded`, never `Failing`, while the process can
 answer. The detail is the first component that is not ready, in this order: `store`,
 `lease`, `migration`, `control`, `host_readiness`, `bridge_handshake`,
-`observation_quality`, `opencode_billing`, `opencode_sign_in`, `routing_outbox`, `agent_streams`. The
+`observation_quality`, `opencode_billing`, `opencode_sign_in`, `routing_outbox`, `agent_streams`, `refusing_steps`. The
 metrics report each as
 `{ready, reason}`, together with `engram_catalog`, `scan_cache`, `high_water`,
 `session_events`, `native_tools` when configured, the sessions, recovery and the
@@ -352,6 +352,25 @@ routing relay. Proven by `health::tests::health_separates_components_and_never_f
 A stopped agent stream degrades the module with the detail `agent stream stopped:
 <session_ref>: <code>`, proven by
 `health::tests::a_stopped_agent_stream_degrades_naming_its_session_and_code`.
+
+`sessions_refusing_steps` counts live sessions whose three newest ended runs all
+ended because a model step could not be sent, with the same refusal reason. Two
+refusals do not count; any other ending clears the streak. The stored encodings counted are
+`error` / `step_refused` with `error.reason`, `error` / `compaction_unavailable`, and
+`error` / `host_relaunch_failed` (including Claude Code rejecting the first request's
+tool list because it differs from the tools the session is configured to expose).
+The latter two use their provider code as the reason. A positive count degrades
+health with `N sessions cannot take a model step (reason)`, naming the most common
+reason (lexicographically first on a tie). Any other degraded component takes
+precedence for the aggregate detail; `components.refusing_steps` retains its `{ready, reason}` even when
+another component supplies the aggregate detail. The tally is rebuilt at runner
+start and maintained with committed run endings and session retirement; health
+reads it from memory. Endings follow commit order while running; restart rebuilds
+them by end timestamp, breaking a same-millisecond tie by run creation order.
+Entry logs one WARN with the session, host session, harness
+and reason; leaving the state logs one INFO. Proven by
+`runner::store::refusal_health::tests::three_refused_runs_degrade_health_and_a_completed_run_clears_it`
+and `runner::store::refusal_health::tests::refusing_steps_count_survives_restart_without_relogging_entry`.
 
 When the runner is ready, the metrics also report `carry_containment` as a boolean
 beside `placement_live_runs`, for example `{"carry_containment":true}`. It is the

@@ -676,26 +676,18 @@ pub(crate) mod tests {
 
     /// A shell script at `dir/name` running `body`, standing in for Claude Code.
     pub(crate) fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        thalamus_harness::test_support::write_executable(
+            &path,
+            format!("#!/bin/sh\n{body}\n").as_bytes(),
+        )
+        .unwrap();
         path
     }
 
-    /// [`start`] `spec`, trying again while the script was just written: another test's
-    /// process started meanwhile may still hold it open for writing (`ETXTBSY`).
+    /// Start a spec whose executable was published by [`script`].
     pub(crate) async fn start_script(spec: &Spec) -> Started {
-        for _ in 0..50 {
-            match start(spec) {
-                Ok(started) => return started,
-                Err(error) if error.contains("busy") => {
-                    tokio::time::sleep(Duration::from_millis(20)).await
-                }
-                Err(error) => panic!("{error}"),
-            }
-        }
-        panic!("the script stayed busy");
+        start(spec).unwrap_or_else(|error| panic!("{error}"))
     }
 
     /// A spec starting `executable` with `dir` as its folder and project.

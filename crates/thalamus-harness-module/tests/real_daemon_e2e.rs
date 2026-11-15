@@ -141,7 +141,6 @@ async fn wait_for_file(path: &std::path::Path) {
 #[tokio::test]
 #[ignore = "requires THALAMUS_SUBCONSCIOUS_ROOT at the pinned test daemon revision"]
 async fn real_daemon_handshake_role_describe_and_clean_eof() {
-    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::CommandExt;
     let rig = scratch::scratch("real-daemon");
     let binary = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
@@ -153,16 +152,16 @@ async fn real_daemon_handshake_role_describe_and_clean_eof() {
     // The shell records wait's exit status for the module, independently of the
     // daemon. Kill only the daemon PID: killing the group would also kill the
     // module and could not prove that observing socket EOF makes it exit itself.
-    std::fs::write(
+    thalamus_harness::test_support::write_executable(
         &wrapper,
         format!(
             "#!/bin/sh\n\"{}\" \"$@\" &\nchild=$!\nwait \"$child\"\necho \"$?\" > \"{}\"\n",
             binary.display(),
             exit_file.display()
-        ),
+        )
+        .as_bytes(),
     )
     .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
     let config = rig.join("config/cortexkit");
     let runtime = rig.join("runtime");
     let data = rig.join("data");

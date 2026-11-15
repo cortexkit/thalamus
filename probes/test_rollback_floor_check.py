@@ -6,7 +6,7 @@ import io
 import json
 import os
 import sqlite3
-import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,6 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rollback_floor_check as probe  # noqa: E402
 
+EXECUTABLE_WRITER = Path(__file__).resolve().parents[1] / "tests/support/executable.sh"
 
 class RollbackFloorCheck(unittest.TestCase):
     def setUp(self) -> None:
@@ -45,8 +46,10 @@ class RollbackFloorCheck(unittest.TestCase):
             body = 'echo "unrecognised argument --migration-chains" >&2; exit 1'
         else:
             body = f"echo '{json.dumps(chains)}'"
-        path.write_text(f"#!/bin/sh\n{body}\n")
-        path.chmod(path.stat().st_mode | stat.S_IEXEC)
+        subprocess.run(
+            ["/bin/sh", str(EXECUTABLE_WRITER), str(path)],
+            input=f"#!/bin/sh\n{body}\n".encode(), check=True,
+        )
         return str(path)
 
     def run_probe(self, *argv: str) -> tuple[int, str]:

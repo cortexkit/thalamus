@@ -549,3 +549,39 @@ test("a request rendered after a wait for the module is byte-identical to one re
     assert.deepEqual(outage.module.calls, [{ at_ms: 7, model: "probe" }]);
   }
 });
+
+
+test("a step forwards the stored view render epoch and an absent epoch keeps Pi's old bytes", async () => {
+  const image = { type: "image", mimeType: "image/png", data: "AAAA" };
+  const entries: TestEntry[] = [
+    { type: "message", id: "a", parentId: null, message: { role: "assistant", content: [{ type: "toolCall", id: "call", name: "read", arguments: {} }] } },
+    { type: "message", id: "r", parentId: "a", message: { role: "toolResult", toolCallId: "call", content: [{ type: "text", text: "first" }, image, { type: "text", text: "last" }, image] } },
+  ];
+  const plan = { items: carrying("a", "call", [], { replace: [{ field: "output", value: "summary" }, { field: "attachments", value: ["3"] }] }), through: "r", last_tag: 0 };
+  const render = async (extra: object) => {
+    const step = makeStep({ connection: connection({ answer: { plan, ...extra } }), helpers: { toMessages }, clean });
+    return (await step.render({}, manager(entries)))[1].content;
+  };
+  assert.deepEqual(await render({}), [{ type: "text", text: "summary" }]);
+  assert.deepEqual(await render({ render_epoch: 2 }), [{ type: "text", text: "summary" }]);
+  assert.deepEqual(await render({ render_epoch: 3 }), [{ type: "text", text: "summary" }, image]);
+});
+
+test("a step with a newer render epoch uses the newest known rules", async () => {
+  const image = { type: "image", mimeType: "image/png", data: "AAAA" };
+  const entries: TestEntry[] = [
+    { type: "message", id: "a", parentId: null, message: { role: "assistant", content: [{ type: "toolCall", id: "call", name: "read", arguments: {} }] } },
+    { type: "message", id: "r", parentId: "a", message: { role: "toolResult", toolCallId: "call", content: [{ type: "text", text: "first" }, image, { type: "text", text: "last" }, image] } },
+  ];
+  const plan = { items: carrying("a", "call", [], { replace: [{ field: "output", value: "summary" }, { field: "attachments", value: ["3"] }] }), through: "r", last_tag: 0 };
+  const render = async (render_epoch: number) => {
+    const module = connection({ answer: { plan, render_epoch } });
+    const step = makeStep({ connection: module, helpers: { toMessages }, clean });
+    const messages = await step.render({}, manager(entries));
+    assert.deepEqual(module.refusals, []);
+    return messages[1].content;
+  };
+  const newest = await render(3);
+  assert.notDeepEqual(newest, await render(2));
+  assert.deepEqual(await render(4), newest);
+});

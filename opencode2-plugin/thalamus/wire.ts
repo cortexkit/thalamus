@@ -286,7 +286,7 @@ export type StepRenderedBody = {
 // report, relayed for its session. `choice` is the routing relay's answer, or null.
 // `refused` is routing's refusal, answered only to a question that set `refusals`.
 export type RoutingBody =
-  | { session_id: string; op: "account_for"; provider: unknown; model: unknown; hold_wait_max_s?: unknown; refusals?: true }
+  | { session_id: string; op: "account_for"; provider: unknown; model: unknown; hold_wait_max_s?: unknown; warm_credential?: string; refusals?: true }
   | { session_id: string; op: "report"; sequence: number; report: unknown };
 export type RoutingChoice = {
   account_id: string;

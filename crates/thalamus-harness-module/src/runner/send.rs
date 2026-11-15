@@ -12,6 +12,7 @@ use cortexkit_role_llm_runner::{
 };
 use cortexkit_role_tool_provider::catalog::composition_digest;
 use sha2::{Digest, Sha256};
+use std::{future::Future, pin::Pin};
 use thalamus_harness::{
     contract::{DeliveryClass, DeliveryId, DeliveryOrigin, NativeSessionId},
     ledger::{
@@ -1071,7 +1072,7 @@ impl Runner {
         super::send_clock::mark("hook");
         match record {
             None => {
-                self.admit(
+                self.admit_boxed(
                     binding,
                     &session_ref,
                     object,
@@ -1100,7 +1101,7 @@ impl Runner {
                     urgent,
                 );
                 let reply = self
-                    .follow(
+                    .follow_boxed(
                         binding,
                         &session_ref,
                         session,
@@ -1204,6 +1205,37 @@ impl Runner {
                 .is_none_or(|d| d.r#as == delivered_as::PENDING)
             && !self.handed(&send);
         Ok(waiting && (!chosen_now || run.is_some_and(|run| run.state == "active")))
+    }
+
+    /// Boxed here so unoptimised callers keep pointers, not stack copies of the awaited future.
+    #[allow(clippy::too_many_arguments)]
+    fn admit_boxed<'a>(
+        &'a self,
+        binding: &'a Binding,
+        session_ref: &'a str,
+        object: Map<String, Value>,
+        prompt: String,
+        send_id: String,
+        delivery: String,
+        retention: Option<u64>,
+        fields: BTreeMap<String, String>,
+        ordered: Option<delivery::OrderedSend>,
+        head: Option<NativeSessionId>,
+        guard: &'a mut Option<super::session_lock::SessionGuard>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, Refusal>> + Send + 'a>> {
+        Box::pin(self.admit(
+            binding,
+            session_ref,
+            object,
+            prompt,
+            send_id,
+            delivery,
+            retention,
+            fields,
+            ordered,
+            head,
+            guard,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1724,7 +1756,7 @@ impl Runner {
             self.publish_billing_change(None, &session)?;
             return Ok(json!({"started": true}));
         }
-        self.accept(
+        self.accept_boxed(
             session_ref,
             session,
             prompt,
@@ -1748,6 +1780,37 @@ impl Runner {
             guard,
         )
         .await
+    }
+
+    /// Boxed for the same stack-copy reason as [`Self::admit_boxed`].
+    #[allow(clippy::too_many_arguments)]
+    fn follow_boxed<'a>(
+        &'a self,
+        binding: &'a Binding,
+        session_ref: &'a str,
+        session: SessionRecord,
+        object: Map<String, Value>,
+        prompt: String,
+        send_id: String,
+        delivery: String,
+        retention: Option<u64>,
+        fields: BTreeMap<String, String>,
+        ordered: Option<delivery::OrderedSend>,
+        guard: &'a mut Option<super::session_lock::SessionGuard>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, Refusal>> + Send + 'a>> {
+        Box::pin(self.follow(
+            binding,
+            session_ref,
+            session,
+            object,
+            prompt,
+            send_id,
+            delivery,
+            retention,
+            fields,
+            ordered,
+            guard,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1887,7 +1950,7 @@ impl Runner {
                 }
             }
         }
-        self.accept(
+        self.accept_boxed(
             session_ref,
             session,
             prompt,
@@ -1911,6 +1974,49 @@ impl Runner {
             guard,
         )
         .await
+    }
+
+    /// Boxed for the same stack-copy reason as [`Self::admit_boxed`].
+    #[allow(clippy::too_many_arguments)]
+    fn accept_boxed<'a>(
+        &'a self,
+        session_ref: &'a str,
+        session: SessionRecord,
+        prompt: String,
+        send_id: String,
+        delivery: String,
+        fields: BTreeMap<String, String>,
+        read: Option<Box<SessionRecord>>,
+        ordered: Option<delivery::OrderedSend>,
+        directives: Option<Vec<cortexkit_role_llm_runner::directives::DirectiveName>>,
+        client_message_id: Option<String>,
+        route_decision_id: Option<String>,
+        send_model: Option<RunModel>,
+        interactive: Option<bool>,
+        reference_slots: Option<super::output_refs::Catalog>,
+        uploads: Vec<String>,
+        marks: cortexkit_role_llm_runner::message_marks::MessageMarks,
+        guard: &'a mut Option<super::session_lock::SessionGuard>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, Refusal>> + Send + 'a>> {
+        Box::pin(self.accept(
+            session_ref,
+            session,
+            prompt,
+            send_id,
+            delivery,
+            fields,
+            read,
+            ordered,
+            directives,
+            client_message_id,
+            route_decision_id,
+            send_model,
+            interactive,
+            reference_slots,
+            uploads,
+            marks,
+            guard,
+        ))
     }
 
     /// Write the send, its run and the session in one transaction, then hand the prompt

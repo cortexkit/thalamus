@@ -1256,12 +1256,25 @@ impl Opencode2Host {
 
     /// The context window and output limit the server gives `model` in `directory`.
     async fn limits_in(&self, model: &OpenModel, directory: &str) -> Option<(u64, u64)> {
+        self.listed_limits(model, directory).await.ok().flatten()
+    }
+
+    /// [`Self::limits_in`], telling a model the server doesn't list (`Ok(None)`) from one
+    /// it couldn't be asked about: its model list wasn't read (`ModelsUnknown`), say while
+    /// the server is restarting or too busy to answer within the read's budget.
+    async fn listed_limits(
+        &self,
+        model: &OpenModel,
+        directory: &str,
+    ) -> Result<Option<(u64, u64)>, crate::runner::host::ModelsUnknown> {
         let wanted = (model.provider.clone(), model.id.clone());
         if let Some(limits) = self.limits.lock().unwrap().get(&wanted) {
-            return Some(*limits);
+            return Ok(Some(*limits));
         }
-        self.learn_models(directory).await;
-        self.limits.lock().unwrap().get(&wanted).copied()
+        if !self.learn_models(directory).await {
+            return Err(crate::runner::host::ModelsUnknown);
+        }
+        Ok(self.limits.lock().unwrap().get(&wanted).copied())
     }
 
     /// The input kinds the server says `model` takes in `directory`, when it says.
@@ -1275,12 +1288,24 @@ impl Opencode2Host {
     }
 
     /// Learn the limits and input kinds of every model the server offers in `directory`.
-    async fn learn_models(&self, directory: &str) {
-        let Ok(client) = self.client().await else {
-            return;
+    /// Answers whether the server's list was read; a list that couldn't be read teaches
+    /// nothing, and is logged.
+    async fn learn_models(&self, directory: &str) -> bool {
+        let client = match self.client().await {
+            Ok(client) => client,
+            Err(error) => {
+                tracing::warn!(target: "opencode2", %directory, %error,
+                    "the server's model list couldn't be read: the server can't be reached");
+                return false;
+            }
         };
-        let Ok(models) = client.models(directory).await else {
-            return;
+        let models = match client.models(directory).await {
+            Ok(models) => models,
+            Err(error) => {
+                tracing::warn!(target: "opencode2", %directory, %error,
+                    "the server's model list couldn't be read");
+                return false;
+            }
         };
         let mut limits = self.limits.lock().unwrap();
         let mut inputs = self.inputs.lock().unwrap();
@@ -1306,6 +1331,7 @@ impl Opencode2Host {
                 }
             }
         }
+        true
     }
 
     /// The attached session `key`'s folder, when it is attached as `session`.
@@ -2998,12 +3024,14 @@ impl Host for Opencode2Host {
     /// A model the server lists for `directory` can be selected there: the server lists
     /// only models of providers its configuration enables. Its wire API follows the
     /// provider, as the routing pairs this runner declares do (`wire::OPENCODE2_PAIRS`).
+    /// A list that couldn't be read says nothing about the model: the caller is told the
+    /// models are unknown for now, never that this one can't be selected.
     async fn model_route(
         &self,
         model: &OpenModel,
         directory: &str,
     ) -> Result<Option<String>, crate::runner::host::ModelsUnknown> {
-        if self.limits_in(model, directory).await.is_none() {
+        if self.listed_limits(model, directory).await?.is_none() {
             return Ok(None);
         }
         Ok(Some(
@@ -3772,6 +3800,54 @@ mod tests {
 
     fn row(id: &str, text: &str) -> Value {
         json!({"id": id, "type": "user", "text": text})
+    }
+
+    /// A model is reported unselectable only from a model list the server answered. When
+    /// the list can't be read (here the server is Unknown, so no client is handed out; a
+    /// server too busy to answer within the read's budget fails the same way), the answer
+    /// is that the models are unknown for now, which a send is refused as retryable, not
+    /// as naming a model the host can't select. A model learned from an earlier read
+    /// still routes without a read.
+    #[tokio::test]
+    async fn a_model_list_that_cant_be_read_leaves_the_model_unknown_not_unselectable() {
+        use crate::runner::host::Host;
+        let root = tempfile::tempdir().unwrap();
+        let (_, ledger) = crate::tests::open(&root.path().join("store.db"));
+        let host = Opencode2Host::new(
+            ledger,
+            Config {
+                executable: root.path().join("opencode"),
+                plugin: root.path().join("plugin"),
+                providers: json!({}),
+                hosts: Default::default(),
+                short_answers: false,
+                unasked_steps: false,
+            },
+            root.path(),
+        );
+        host.mark_unknown("holder did not answer".into());
+        let model = OpenModel {
+            provider: "anthropic".into(),
+            id: "claude-opus-5".into(),
+        };
+        let route = host.model_route(&model, "/work").await;
+        assert!(
+            route.is_err(),
+            "a model list that couldn't be read answered {:?}, as if the server had listed it or not",
+            route.ok()
+        );
+        host.limits.lock().unwrap().insert(
+            (model.provider.clone(), model.id.clone()),
+            (200_000, 32_000),
+        );
+        assert_eq!(
+            host.model_route(&model, "/work")
+                .await
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("anthropic.messages")
+        );
     }
 
     /// A dead holder's runs end once, by the one caller that claimed the ending. A second

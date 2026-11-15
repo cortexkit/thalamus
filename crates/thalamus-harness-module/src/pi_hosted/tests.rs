@@ -630,7 +630,6 @@ pub(crate) mod identity {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "a module process that vault_relay's a_started_pi_head_holds_no_daemon_identity starts"]
     async fn pi_head_module() {
-        use std::os::unix::fs::PermissionsExt;
         let Some(report) = module::report_path() else {
             return;
         };
@@ -638,8 +637,11 @@ pub(crate) mod identity {
         let layout = Layout::new("demo");
         let bin = layout.root.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("pi"), "#!/bin/sh\nexec /bin/cat > /dev/null\n").unwrap();
-        std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        thalamus_harness::test_support::write_executable(
+            &bin.join("pi"),
+            b"#!/bin/sh\nexec /bin/cat > /dev/null\n".as_slice(),
+        )
+        .unwrap();
         std::fs::create_dir_all(layout.root.join("node")).unwrap();
         let (_home_dir, home) = home_with(json!(["../../auth/@cortexkit/pi-anthropic-auth"]));
         let extension = layout.data.join("pi-extension-012345678");
@@ -764,12 +766,11 @@ exec /bin/cat > /dev/null
     /// behind.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_listed_head_is_kept_running_and_a_removed_one_stopped() {
-        use std::os::unix::fs::PermissionsExt;
         let layout = Layout::new("demo");
         let bin = layout.root.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("pi"), FAKE_PI).unwrap();
-        std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        thalamus_harness::test_support::write_executable(&bin.join("pi"), FAKE_PI.as_bytes())
+            .unwrap();
         std::fs::create_dir_all(layout.root.join("node")).unwrap();
         let (_home_dir, home) = home_with(json!(["../../auth/@cortexkit/pi-anthropic-auth"]));
         let extension = layout.data.join("pi-extension-012345678");
@@ -833,12 +834,11 @@ exec /bin/cat > /dev/null
     /// started again with the backoff. A refused attach never stops a held Pi.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_pi_that_doesnt_attach_or_is_refused_is_stopped_and_started_again() {
-        use std::os::unix::fs::PermissionsExt;
         let layout = Layout::new("demo");
         let bin = layout.root.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("pi"), SILENT_PI).unwrap();
-        std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        thalamus_harness::test_support::write_executable(&bin.join("pi"), SILENT_PI.as_bytes())
+            .unwrap();
         std::fs::create_dir_all(layout.root.join("node")).unwrap();
         let (_home_dir, home) = home_with(json!(["../../auth/@cortexkit/pi-anthropic-auth"]));
         let extension = layout.data.join("pi-extension-012345678");
@@ -918,12 +918,11 @@ done
 
     /// Lay out a head whose Pi is `script`, listed on the layout's session file.
     fn head_with(script: &str) -> (Layout, PathBuf, tempfile::TempDir, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let layout = Layout::new("demo");
         let bin = layout.root.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("pi"), script).unwrap();
-        std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        thalamus_harness::test_support::write_executable(&bin.join("pi"), script.as_bytes())
+            .unwrap();
         std::fs::create_dir_all(layout.root.join("node")).unwrap();
         let (home_dir, home) = home_with(json!(["../../auth/@cortexkit/pi-anthropic-auth"]));
         let extension = layout.data.join("pi-extension-012345678");

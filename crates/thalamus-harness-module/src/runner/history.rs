@@ -492,6 +492,7 @@ impl Runner {
                     .store
                     .snapshot(reference, |tx| tx.message_send_facts(&entry.mid))?,
             };
+            let sent = facts.wrote_message;
             row.sender = facts.sender;
             row.client_message_id = facts.client_message_id;
             row.speaks_for = facts.marks.speaks_for;
@@ -499,7 +500,13 @@ impl Runner {
             row.keep = facts.marks.keep;
             // The parts the host wrote, the same facts an opted-in read lists as
             // `host_parts` (none while the switch is off).
-            let host = self.host_parts_of(reference, session, &entry.mid, role)?;
+            let mut host =
+                self.host_parts_of(reference, session, &entry.mid, role, &entry.message, sent)?;
+            let codec = super::store::entry_codec::for_session(session)
+                .map_err(|_| Refusal::transient("the entry codec is unreadable"))?;
+            for fact in &mut host {
+                fact.part = codec.display_part_key(&entry.message, &fact.part);
+            }
             super::host_parts::mark_row(&mut row, &host);
         }
         if super::declares_group(&session.harness, groups::NOTICES) {

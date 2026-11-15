@@ -1,7 +1,7 @@
 # Harness llm-runner private-daemon conformance
 
 `real_runner_conformance` (`tests/live.rs`) runs the
-`cortexkit-role-llm-runner-conformance = 0.17.43` kit against the real
+`cortexkit-role-llm-runner-conformance = 0.17.55` kit against the real
 `ck-thalamus-harness`, running as the `thalamus-harness` module and hosting its sessions
 on a stock OpenCode **2.2.3** server, or, with `KIT_HOST=claude-code`, on real Claude
 Code **2.1.318** (see [Claude Code](#claude-code)). It is an opt-in, Linux-only test
@@ -10,7 +10,7 @@ that the module and its private daemon start.
 
 This is a separate workspace with its own lockfile, so the kit and its fixtures never
 enter the production dependency graph. It pins the same runner contract as the
-production workspace (`cortexkit-role-llm-runner = 0.8.35`) and consumes
+production workspace (`cortexkit-role-llm-runner = 0.8.45`) and consumes
 `thalamus-harness-module` by path with its test-only `test-support` and
 `runner-crash-hooks` features. The `ck-thalamus-harness` it runs is built from the
 module's own `src/main.rs`, not a stand-in wire server.
@@ -77,6 +77,31 @@ item to an uncompacted session from its next run and refuses removing or switchi
 prefix, `tests/support/shown.rs`). A part no request has shown yet, such as a run's
 final reply, takes its number from `session.entries`, read over a route the daemon
 attests as `conformance-compaction`, as the session's compaction provider would read it.
+
+## Step events and stop all
+
+The `step_events_*` fixtures enable session events and start a private NATS server,
+the real `ckbus` module, and the bus testkit's private signer alongside the daemon.
+A normal subscriber flushes its subscription before the first session route is
+returned, so it observes the module's actual `step.finished.v1` subjects and bodies.
+The count and position cases compare those publications with the module's counted-step
+index joined to its immutable transcript positions, read directly from SQLite.
+No publication is reconstructed from retained event bodies or runner read replies.
+
+`step_events_after_durability` remains a named adapter gap: a subscriber sees a
+publication only after it has left the module, not the store's state at that instant.
+The adapter refuses that observation rather than claiming the record was durable.
+
+For `stop_all*`, the session plan includes both `conformance-tools` and
+`conformance-compaction` as tool providers. Both declare `stop-session/v1` and handle
+real session-bound `tool.stop_session` requests; the failure case makes the second
+provider refuse. A third stop-capable provider, `conformance-stop-outsider`, is absent
+from the plan. The observer captures the applied plan while the model request is held,
+reads it independently again after Stop, and reads the terminal run row at provider
+request intake before assigning the request its observation sequence. The first
+reply comes from `harness_runner_stop_all`, not the route's response. With
+`KIT_KEEP_LOGS=1`, `step-event-observation.log` and `stop-all-observation.log` retain
+the evidence under `filtered-kit.sh`'s log folder.
 
 ## Cleared-ride cases
 
@@ -260,7 +285,7 @@ OpenCode or daemon:
 
 ## Status
 
-No full-suite result against OpenCode 2.2.3 and kit 0.17.43 is recorded here; run the
+No full-suite result against OpenCode 2.2.3 and kit 0.17.55 is recorded here; run the
 kit before quoting a verdict.
 
 The workspace's own checks:

@@ -2,6 +2,7 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
+use thalamus_harness::test_support::{write_executable, write_fixture_executable};
 
 #[tokio::test]
 async fn owner_sigkill_stops_the_opencode_host() {
@@ -145,27 +146,6 @@ impl Fixture {
             .map(|e| e.unwrap().path())
             .collect()
     }
-}
-
-// Write executable fixtures in a separate process, not in the multithreaded test runner.
-// Even a CLOEXEC writer can be inherited by a concurrent fork until that child execs,
-// causing Linux to reject our exec with ETXTBSY. Waiting for the writer process to exit
-// leaves no writable descriptor for another test's child to inherit.
-// The callback lets the regression pause an unrelated fork at the publication boundary.
-fn write_fixture_executable(path: &Path, script: &str, before_write: impl FnOnce()) {
-    before_write();
-    let status = Command::new("/bin/sh")
-        .args([
-            "-c",
-            "umask 077; printf '%s' \"$2\" > \"$1\"",
-            "fixture-writer",
-        ])
-        .arg(path)
-        .arg(script)
-        .status()
-        .unwrap();
-    assert!(status.success(), "fixture writer failed: {status}");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]
@@ -1822,15 +1802,14 @@ fn logins_run_under_the_hosts_private_roots_once_each_and_failures_are_retried()
     fs::create_dir_all(&plugin).unwrap();
     let seen = scratch.path().join("seen");
     let executable = scratch.path().join("opencode");
-    fs::write(
+    write_executable(
         &executable,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" \"$XDG_DATA_HOME\" \"$AUTH_ENROLLMENT\" \"$(cat \"$OPENCODE_CONFIG\")\" > {}\n[ \"$5\" = native-claude-vault ] || {{ echo '│  ■  Approve vault access first'; exit 1; }}\n",
             seen.display()
-        ),
+        ).as_bytes(),
     )
     .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let mut config = HostConfig {
         executable: executable.clone(),
         state_dir: state_dir.clone(),
@@ -1913,12 +1892,11 @@ fn a_login_loads_the_vault_accessor_before_the_auth_plugins() {
     fs::create_dir_all(&accessor).unwrap();
     let seen = scratch.path().join("seen");
     let executable = scratch.path().join("opencode");
-    fs::write(
+    write_executable(
         &executable,
-        format!("#!/bin/sh\ncat \"$OPENCODE_CONFIG\" > {}\n", seen.display()),
+        format!("#!/bin/sh\ncat \"$OPENCODE_CONFIG\" > {}\n", seen.display()).as_bytes(),
     )
     .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let uri = |path: &Path| file_uri(&fs::canonicalize(path).unwrap()).unwrap();
     let loaded = |vault_accessor: Option<PathBuf>, folder: &str| {
         let state_dir = scratch.path().join(folder);
@@ -2028,12 +2006,11 @@ fn login_outcomes_name_plugins_and_retry_failures_across_starts() {
         fs::create_dir_all(state_dir.join(name)).unwrap();
     }
     let executable = scratch.path().join("opencode");
-    fs::write(
+    write_executable(
         &executable,
-        "#!/bin/sh\n[ \"$3\" != bad ] || { echo 'private login material'; exit 7; }\n",
+        b"#!/bin/sh\n[ \"$3\" != bad ] || { echo 'private login material'; exit 7; }\n".as_slice(),
     )
     .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let config = HostConfig {
         executable: executable.clone(),
         state_dir: state_dir.clone(),
@@ -2085,7 +2062,7 @@ fn login_outcomes_name_plugins_and_retry_failures_across_starts() {
     let done: serde_json::Value =
         serde_json::from_slice(&fs::read(state_dir.join(LOGINS_DONE)).unwrap()).unwrap();
     assert_eq!(done, serde_json::json!([["a", "vault"], ["b", "vault"]]));
-    fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
+    write_executable(&executable, b"#!/bin/sh\nexit 0\n".as_slice()).unwrap();
     let mut recovered = Vec::new();
     assert!(login(&executable, &state_dir, &config, &mut recovered)
         .unwrap()
@@ -2099,8 +2076,7 @@ fn login_leaves_retired_timestamp_sidecars_untouched() {
     let scratch = Scratch(crate::test_scratch_dir("login-times-failures"));
     fs::create_dir_all(scratch.path()).unwrap();
     let executable = scratch.path().join("opencode");
-    fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    write_executable(&executable, b"#!/bin/sh\nexit 0\n".as_slice()).unwrap();
     for scenario in ["corrupt", "unreadable", "staging"] {
         let state_dir = scratch.path().join(scenario);
         fs::create_dir_all(&state_dir).unwrap();

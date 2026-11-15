@@ -208,6 +208,13 @@ LOCAL_HOST_BINARY = {
     # the module with no permission prompt and its result reaching the model.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_plan_without_edit_runs_its_apply_patch",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_renders_its_compaction_view",
+    # OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN and python3: a view edits real
+    # image-bearing tool results, including kept rows restored below a marker.
+    "thalamus-harness-module runner::tests_opencode2_real::tool_result_views::real_opencode2_tool_result_view_replaces_output_then_removes_attachments",
+    "thalamus-harness-module runner::tests_opencode2_real::tool_result_views::real_opencode2_tool_result_view_removes_attachments_only",
+    "thalamus-harness-module runner::tests_opencode2_real::tool_result_views::real_opencode2_tool_result_view_replaces_output_only",
+    "thalamus-harness-module runner::tests_opencode2_real::tool_result_views::real_opencode2_tool_result_view_replaces_output_then_keeps_one_attachment",
+    "thalamus-harness-module runner::tests_opencode2_real::tool_result_views::real_opencode2_tool_result_view_restores_both_edits_below_a_marker",
     # The prompt-size reading a notice carries names the view its request was rendered
     # with, and still names the older view while a request rendered under a newer one is
     # in flight (`Conditions.last_prompt_view`).
@@ -380,6 +387,14 @@ LOCAL_HOST_BINARY = {
     # out of later requests; a call made after the cut gets unknown_tag.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_tag_read_answers_a_person_message_through_a_cut",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_tag_read_of_a_native_synthetic_message_says_host_with_the_switch_on",
+    "thalamus-harness-module runner::tests_opencode2_real::host_rows::real_opencode2_continuation_host_rows_and_model_request_bytes",
+    "thalamus-harness-module runner::tests_opencode2_real::host_rows::real_opencode2_output_limit_stores_a_coded_host_row_before_the_guard",
+    "thalamus-harness-module runner::tests_claude_code_real::compaction::host_rows::real_claude_code_interrupt_compaction_facts_and_model_request_bytes",
+    "thalamus-harness-module runner::tests_opencode2_real::retry_observations::real_opencode2_observes_retry_after_run_error_managed",
+    "thalamus-harness-module runner::tests_opencode2_real::retry_observations::real_opencode2_observes_retry_after_run_error_unmanaged",
+    "thalamus-harness-module runner::tests_opencode2_real::retry_observations::real_opencode2_observes_truncated_stream_managed_at_a_pending_bound",
+    "thalamus-harness-module runner::tests_opencode2_real::retry_observations::real_opencode2_observes_truncated_stream_unmanaged_at_a_pending_bound",
+    "thalamus-harness-module runner::tests_opencode2_real::retry_observations::real_opencode2_observes_server_restart_after_output_began",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_sends_an_upload_in_the_prompt_and_reads_it_back",
     # A stored photo reads back with media: "media_refs" as the descriptors media_ref, on
     # session.read and raw session.history, and its bytes by that ref's digest.
@@ -674,6 +689,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::compaction::real_claude_code_reports_the_model_limits_the_host_lists",
     "thalamus-harness-module runner::tests_claude_code_real::compaction::real_claude_code_writes_the_runners_marker_and_numbers_on_across_it",
     "thalamus-harness-module runner::tests_claude_code_real::compaction::real_claude_code_renders_each_request_from_its_view_across_a_marker_and_a_resume",
+    "thalamus-harness-module runner::tests_claude_code_real::compaction::real_claude_code_tool_result_view_replaces_output_only",
+    "thalamus-harness-module runner::tests_claude_code_real::compaction::real_claude_code_tool_result_view_replaces_output_and_keeps_one_attachment",
     "thalamus-harness-module runner::tests_claude_code_real::compaction::real_claude_code_without_a_compaction_provider_forwards_as_before",
     "thalamus-harness-module runner::tests_claude_code_real::compaction::real_claude_code_reads_its_unchanged_file_again_without_a_rewrite",
     # The same rig with --features test-support, run by hand: THALAMUS_CC_LIVE=1 sends one
@@ -824,6 +841,11 @@ LOCAL_BENCHMARKS = {
 # Explicit capacity proofs, run on Linux with --ignored --nocapture. 175,000 synthetic
 # rows exceed SQLite's single-value limit (prints time, peak RSS and database/WAL size).
 LOCAL_CAPACITY = {
+    # Real OpenCode 2.2.3 imported-history measurements, one size per isolated Linux
+    # release test process, with a loopback model and output capture.
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::opencode2_runner_cost_at_48000_messages",
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::opencode2_runner_cost_at_123000_messages",
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::opencode2_runner_cost_at_240000_messages",
     "thalamus-harness-module runner::store::entries::tests::stores_175000_entries_beyond_single_value_limit_and_pages",
     # Deleting a million rows of tables nothing reads at module start, in short batches
     # (prints the total time and the longest batch).
@@ -850,9 +872,15 @@ LIVE_CANARIES = {
     "thalamus-harness-module vault_relay::tests::relay::canary_reads_through_a_running_relay",
 }
 
+# Explicit Linux fork/exec stress proof: five minutes of concurrent fixture writers
+# and unrelated children, rather than a timing-sensitive assertion in ordinary CI.
+LOCAL_STRESS = {
+    "thalamus-harness test_support::executable_tests::executable_writer_survives_concurrent_fork_exec_stress",
+}
+
 
 REGISTERED = (
-    CORPUS_REPLAYS | LOCAL_HOST_BINARY | LOCAL_BENCHMARKS | LOCAL_CAPACITY | MODULE_PROCESSES | LIVE_CANARIES
+    CORPUS_REPLAYS | LOCAL_HOST_BINARY | LOCAL_BENCHMARKS | LOCAL_CAPACITY | MODULE_PROCESSES | LIVE_CANARIES | LOCAL_STRESS
 )
 
 # Test modules that compile only on Linux (`#![cfg(target_os = "linux")]`): they start and
@@ -861,6 +889,7 @@ REGISTERED = (
 # design, so they are checked only on Linux. A new Linux-only module not named here shows up
 # on other systems as VANISHED, which is the safe way for this list to be out of date.
 LINUX_ONLY_MODULES = (
+    "thalamus-harness test_support::executable_tests::executable_writer_survives_concurrent_fork_exec_stress",
     "harness-llm-runner-conformance::live ",
     "thalamus-harness-claude host::tests::",
     "thalamus-harness-claude mcp::tests::live::",

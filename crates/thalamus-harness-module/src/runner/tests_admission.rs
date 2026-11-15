@@ -192,6 +192,57 @@ fn a_plan_with_apply_patch_and_write_but_no_edit_is_admitted() {
     }
 }
 
+/// A plan's composition lists every provider the plan names, also one that only compacts
+/// the session and has no tool or system-text item of its own. Such a plan is admitted.
+/// A composition that lists a provider no item names, or leaves out the provider of a
+/// tool item, is refused naming `plan.composition`.
+#[test]
+fn a_plan_whose_compaction_provider_has_no_tool_or_text_item_is_admitted() {
+    let digest = |plan: &mut Value| {
+        plan["composition_digest"] = json!(
+            cortexkit_role_tool_provider::catalog::composition_digest(&plan["composition"])
+                .unwrap()
+        );
+    };
+    let refused = |plan: &Value| {
+        plan::PlanSpec::decode(plan.as_object().unwrap(), true, GROUPS_OPENCODE2)
+            .expect_err("the plan was admitted")
+    };
+    // The fixture names `aft` and `prefrontal-core`; `magic-context` only compacts.
+    let mut plan = worker_plan();
+    plan["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    plan["composition"]["providers"] = json!([
+        plan["composition"]["providers"][0],
+        {"provider": "magic-context", "tools": []},
+        plan["composition"]["providers"][1],
+    ]);
+    digest(&mut plan);
+    if let Err(refusal) = plan::PlanSpec::decode(plan.as_object().unwrap(), true, GROUPS_OPENCODE2)
+    {
+        panic!("the plan was refused: {refusal:?}");
+    }
+
+    // Listed, and named by no item of any kind.
+    let mut unnamed = plan.clone();
+    unnamed["composition"]["providers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"provider": "zz-nobody", "tools": []}));
+    digest(&mut unnamed);
+    let refusal = refused(&unnamed);
+    assert_eq!(refusal.detail.unwrap()["field"], "plan.composition");
+
+    // A tool item whose provider the composition leaves out.
+    let mut unlisted = plan.clone();
+    unlisted["composition"]["providers"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    digest(&mut unlisted);
+    let refusal = refused(&unlisted);
+    assert_eq!(refusal.detail.unwrap()["field"], "plan.composition");
+}
+
 /// llm-runner `notice_keep`: the scope owner may mark its notice as carrying the person's
 /// own words (`keep`). The mark is refused, naming `keep`, without `notice: true`, from
 /// anyone but the owner of the route's scope, and on a runner that doesn't declare the

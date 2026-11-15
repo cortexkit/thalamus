@@ -265,7 +265,7 @@ fn copy_node(source: &Path, destination: &Path) -> std::io::Result<&'static str>
     ) {
         return Err(error);
     }
-    std::fs::copy(source, destination)?;
+    thalamus_harness::test_support::write_executable(destination, std::fs::File::open(source)?)?;
     Ok("plain_copy_volume_unsupported")
 }
 

@@ -75,6 +75,8 @@ class Reports(unittest.TestCase):
                 kit.parse_packet(text)
 
     def test_known_gaps_require_unique_names_and_reasons(self):
+        self.assertEqual(kit.known_gaps(""), {})
+        self.assertEqual(kit.known_gaps("# No unjudgeable adapter cases\n\n"), {})
         self.assertEqual(kit.known_gaps("# heading\n\ngap # unavailable\n"),
                          {"gap": "unavailable"})
         for text in ("gap", "gap #", "bad-name # why", "gap # why\ngap # twice"):

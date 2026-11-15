@@ -22,7 +22,8 @@ pub(crate) mod tests;
 pub(crate) use outbox::ParkedSink;
 use outbox::{Next, Pushed};
 
-const TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(2);
+const WARM_HINT_WAIT: Duration = Duration::from_millis(300);
 
 /// How many of the outbox's oldest observations the relay holds in memory
 /// ([`outbox::Outbox`]). The outbox itself has no bound: while routing is away it keeps
@@ -125,6 +126,25 @@ pub(crate) trait Provider: Send + Sync {
     async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, CallFailure>;
     /// The routing module to ask, or why there is none to ask.
     async fn discover(&self) -> Result<String, Undiscovered>;
+    /// The optional groups routing's `role.describe` says it reads, including names
+    /// this build does not know. `None` means not read yet or a failed read: do not
+    /// send optional members on that evidence.
+    fn capabilities(&self, _module: &str) -> Option<BTreeSet<String>> {
+        None
+    }
+    /// The routing module and its current capability snapshot, starting a background
+    /// read if needed. A `None` snapshot means not yet read or failed, so optional
+    /// members must be omitted unless a subsequent read establishes support.
+    async fn target(&self) -> Result<(String, Option<BTreeSet<String>>), Undiscovered> {
+        let module = self.discover().await?;
+        let capabilities = self.capabilities(&module);
+        Ok((module, capabilities))
+    }
+    /// Wait only for a capability read already in flight. Return `None` immediately
+    /// if no read is pending, or when it fails; the caller bounds this wait.
+    async fn wait_capabilities(&self, module: &str) -> Option<BTreeSet<String>> {
+        self.capabilities(module)
+    }
 }
 
 /// Why no routing module could be asked.
@@ -503,6 +523,21 @@ pub(crate) struct Selection {
 /// old pin would be refused `pin_generation_conflict`.
 pub(crate) const DERIVED_ADMISSION_IDS: bool = true;
 
+/// A malformed optional hint must not prevent an account question. Credential ids
+/// name accounts, so the warning deliberately records no value.
+pub(crate) fn warm_credential<'a>(session: &str, value: Option<&'a Value>) -> Option<&'a str> {
+    let value = value?;
+    if let Some(id) = value
+        .as_str()
+        .filter(|id| !id.is_empty() && id.len() <= 256)
+    {
+        return Some(id);
+    }
+    tracing::warn!(target: "routing", session_ref = session,
+        "account_for warm_credential is not a nonempty string of at most 256 bytes; left out");
+    None
+}
+
 /// The admission id for attempt `attempt` (from 0) of plugin request `request_id` of
 /// `session`: a UUID made from a SHA-256 of the three, the same on every retry of the
 /// request. A later attempt is asked only after routing answered the earlier one expired.
@@ -747,6 +782,7 @@ pub(crate) struct Relay {
     counters: Arc<Counters>,
     // Retain keys after run end so late replies cannot log the same run again.
     no_choice_logged: Mutex<BTreeSet<(String, String)>>,
+    hint_wait_warned: Mutex<BTreeSet<String>>,
     /// The held admissions routing has been told of as `account_limit_exhausted`, by
     /// admission id, until their run releases them. A run ending on a rate limit routing
     /// never heard of this way backs its last admission's account off instead (see
@@ -786,7 +822,8 @@ impl Relay {
     }
 
     /// A relay asking `provider`, its observations stored in `store`'s outbox. It starts
-    /// sending at once, beginning with whatever an earlier run left there.
+    /// sending at once, beginning with whatever an earlier run left there, and primes
+    /// routing discovery in the background before any session asks for an account.
     pub(crate) fn open(
         provider: Arc<dyn Provider>,
         store: Arc<cortexkit_store::SqliteStore>,
@@ -801,6 +838,12 @@ impl Relay {
             outbox.clone(),
             deadline,
         ));
+        let startup = provider.clone();
+        tokio::spawn(async move {
+            // Discovery primes capability knowledge before sessions ask for accounts.
+            // Missing identity, routing or a connection must never hold up module start.
+            let _ = tokio::time::timeout(TIMEOUT, startup.discover()).await;
+        });
         Ok(Arc::new(Self {
             provider,
             latest: Mutex::new(BTreeMap::new()),
@@ -813,6 +856,7 @@ impl Relay {
             stopping,
             counters,
             no_choice_logged: Mutex::new(BTreeSet::new()),
+            hint_wait_warned: Mutex::new(BTreeSet::new()),
             limited: Mutex::new(BTreeSet::new()),
             account_events: Mutex::new(BTreeMap::new()),
         }))
@@ -993,6 +1037,113 @@ impl Relay {
         admission_id: Option<String>,
         now: impl Fn() -> u64,
     ) -> Selection {
+        self.select_with_hint(
+            session,
+            run,
+            provider,
+            model,
+            hold_wait_max_s,
+            None,
+            decision_id,
+            admission_id,
+            now,
+        )
+        .await
+    }
+
+    /// The caller's hint only when routing declares that it reads one, using a fresh
+    /// routing budget. Callers store the answer with the admission attempt so a
+    /// repeated request asks the same question.
+    #[cfg(test)]
+    pub(crate) async fn warm_hint(&self, hint: Option<&str>) -> Option<String> {
+        self.warm_hint_until(hint, tokio::time::Instant::now() + TIMEOUT)
+            .await
+    }
+
+    /// The hint to send: the caller's hint only when routing declares that it reads
+    /// one. The caller stores this answer with the admission attempt so a repeat of
+    /// the same request asks the same question. Keeping a warm account can avoid an
+    /// account switch that rewrites the conversation's prompt cache. A pending read
+    /// gets at most 300 ms, counted inside the caller's existing routing deadline.
+    pub(crate) async fn warm_hint_until(
+        &self,
+        hint: Option<&str>,
+        deadline: tokio::time::Instant,
+    ) -> Option<String> {
+        let hint = hint?;
+        let (module, mut capabilities) = tokio::time::timeout_at(deadline, self.provider.target())
+            .await
+            .ok()?
+            .ok()?;
+        if capabilities.is_none() {
+            let bound = deadline.min(tokio::time::Instant::now() + WARM_HINT_WAIT);
+            match tokio::time::timeout_at(bound, self.provider.wait_capabilities(&module)).await {
+                Ok(names) => capabilities = names,
+                Err(_) => {
+                    if self
+                        .hint_wait_warned
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(module.clone())
+                    {
+                        tracing::warn!(target: "routing", module,
+                            "a warm-account hint was left out: routing's capabilities were not known in time");
+                    }
+                }
+            }
+        }
+        capabilities
+            .as_ref()
+            .is_some_and(|names| {
+                names.contains(cortexkit_role_routing::capabilities::ACCOUNT_WARM_CREDENTIAL)
+            })
+            .then(|| hint.to_owned())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn select_with_hint(
+        self: &Arc<Self>,
+        session: &str,
+        run: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: Option<u64>,
+        warm_credential: Option<&str>,
+        decision_id: Option<&str>,
+        admission_id: Option<String>,
+        now: impl Fn() -> u64,
+    ) -> Selection {
+        self.select_with_hint_until(
+            session,
+            run,
+            provider,
+            model,
+            hold_wait_max_s,
+            warm_credential,
+            decision_id,
+            admission_id,
+            tokio::time::Instant::now() + TIMEOUT,
+            now,
+        )
+        .await
+    }
+
+    /// Use the account question's absolute deadline, shared with its capability wait
+    /// and any expired-admission retry, rather than starting another routing budget.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn select_with_hint_until(
+        self: &Arc<Self>,
+        session: &str,
+        run: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: Option<u64>,
+        warm_credential: Option<&str>,
+        decision_id: Option<&str>,
+        admission_id: Option<String>,
+        deadline: tokio::time::Instant,
+        now: impl Fn() -> u64,
+    ) -> Selection {
         let counters = &self.counters.account_for;
         counters.total.fetch_add(1, Ordering::Relaxed);
         let mut expired = false;
@@ -1005,8 +1156,8 @@ impl Relay {
             _ => None,
         };
         let id = admission_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let result = tokio::time::timeout(TIMEOUT, async {
-            let module = self.provider.discover().await.map_err(|why| match why {
+        let result = tokio::time::timeout_at(deadline, async {
+            let (module, _) = self.provider.target().await.map_err(|why| match why {
                 Undiscovered::NoRouter => AccountForError::NoRouter,
                 Undiscovered::Unavailable => AccountForError::Unavailable,
             })?;
@@ -1018,6 +1169,9 @@ impl Relay {
             // prompt cache expires); without it routing keeps its default.
             if let Some(seconds) = hold_wait_max_s {
                 params["hold_wait_max_s"] = json!(seconds);
+            }
+            if let Some(credential) = warm_credential {
+                params["warm_credential"] = json!(credential);
             }
             if let Some(decision) = decision_id {
                 params["decision_id"] = json!(decision);
@@ -1212,7 +1366,7 @@ impl Relay {
             _ => (None, None),
         };
         tracing::info!(target: "routing", session_ref = session, run_id = run, provider, model,
-            outcome, account_id, credential_id, routing_code = refused.as_deref(),
+            outcome, account_id, credential_id, warm_hint_present = warm_credential.is_some(), routing_code = refused.as_deref(),
             admission_id = %id,
             "account request answered");
         if admission.choice().is_null()
@@ -1443,6 +1597,42 @@ impl Relay {
                 let mut attempt = json!({"run_id": admission.run,
                     "served_account_id": admission.account.account_id,
                     "credential_id": admission.account.credential_id});
+                // Success can clear the block this admission was retesting. Only claim
+                // it for the credential the plugin actually confirms, and only after
+                // routing's describe has established that it reads the typed member.
+                // An unknown capability snapshot keeps the legacy attempt unchanged.
+                if report["credential_id"].as_str()
+                    == Some(admission.account.credential_id.as_str())
+                    && !admission.id.is_empty()
+                    && !admission.account.account_id.is_empty()
+                    && !admission.account.credential_id.is_empty()
+                    && self
+                        .provider
+                        .capabilities(&admission.module)
+                        .as_ref()
+                        .is_some_and(|names| {
+                            names.contains(
+                                cortexkit_role_routing::capabilities::ACCOUNT_OBSERVE_SUCCESS,
+                            )
+                        })
+                {
+                    use cortexkit_role_routing::{
+                        attempt::{AttemptOutcome, AttemptStatus},
+                        observe::{AccountObserveRequest, ObserveKind},
+                    };
+                    attempt = serde_json::to_value(
+                        AccountObserveRequest::new(
+                            format!("{}:{seq}:attempt", admission.id),
+                            ObserveKind::Attempt,
+                        )
+                        .with_admission_id(&admission.id)
+                        .with_run_id(&admission.run)
+                        .with_served_account_id(&admission.account.account_id)
+                        .with_credential_id(&admission.account.credential_id)
+                        .with_attempt_outcome(AttemptOutcome::new(AttemptStatus::Served)),
+                    )
+                    .expect("a typed account attempt serializes");
+                }
                 if let Some(headers) = report["headers"].as_object() {
                     let headers: serde_json::Map<String, Value> = headers
                         .iter()

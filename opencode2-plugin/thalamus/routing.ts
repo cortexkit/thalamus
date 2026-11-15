@@ -21,7 +21,8 @@ const ROUTING = "/oc2/routing";
 
 // What an auth plugin passes when it asks for an account: the provider and model the
 // request goes to, and how long it can wait out a held account.
-export type AccountRequest = { provider?: string; modelId?: string; hold_wait_max_s?: number; refusals?: boolean };
+// The warm credential avoids an account switch that would rewrite the conversation's prompt cache.
+export type AccountRequest = { provider?: string; modelId?: string; hold_wait_max_s?: number; warmCredentialId?: string; refusals?: boolean };
 // The handle the routing accessor answers for one session.
 export type RoutingHandle = {
   accountFor(request: AccountRequest | undefined, options?: { deadlineMs?: number }): Promise<RoutingChoice | RoutingRefusal | null>;
@@ -202,6 +203,7 @@ export function installRouting(call: ModuleCall) {
         try {
           const body: RoutingBody = { session_id: sessionId, op: "account_for", provider: request?.provider, model: request?.modelId };
           if (request?.hold_wait_max_s !== undefined) body.hold_wait_max_s = request.hold_wait_max_s;
+          if (typeof request?.warmCredentialId === "string" && request.warmCredentialId) body.warm_credential = request.warmCredentialId;
           const asks = request?.refusals === true;
           if (asks) body.refusals = true;
           const reply = await call(ROUTING, body, deadline(options));

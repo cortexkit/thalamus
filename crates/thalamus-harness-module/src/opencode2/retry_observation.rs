@@ -1,5 +1,6 @@
 //! Opt-in, unit-test-only evidence of what the module saw of a session, in order: what
-//! each model request's render reported about joining it from the one before.
+//! each model request's render reported about joining it from the one before, and what
+//! the host did when it retried a request after its runner run had ended.
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex,

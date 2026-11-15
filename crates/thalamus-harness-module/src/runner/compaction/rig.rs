@@ -281,6 +281,11 @@ impl Rig {
         let mc = Arc::new(Mc::default());
         mc.unrecorded.store(true, Ordering::Relaxed);
         attach_to_runner(&runner, &f.store, &mc);
+        if shape == Shape::ClaudeCode {
+            runner
+                .store
+                .install_test_reader(&key, Arc::new(NoJournalHostFacts));
+        }
         let mut provider = binding;
         provider.role_versions = Some(BTreeMap::from([(
             "compaction-runner".to_owned(),
@@ -795,6 +800,19 @@ pub(in crate::runner) struct WindowHost {
     /// its row, as Claude Code's host serves the body a model request carried: its rows
     /// are then read only with [`crate::runner::host::Host::transcript_rows`].
     pub serves_bodies: std::sync::atomic::AtomicBool,
+}
+
+/// This fake host has no journal and writes no host parts. Bodies still come from
+/// WindowHost, so a facts lookup must not change the fixture's body-read cost.
+struct NoJournalHostFacts;
+
+impl crate::runner::store::harness_content::HarnessContent for NoJournalHostFacts {
+    fn profile(&self) -> &'static str {
+        crate::compaction::ANTHROPIC_SERIALIZER_PROFILE
+    }
+    fn messages(&self, _: &[&str]) -> Result<std::collections::HashMap<String, Value>, String> {
+        panic!("WindowHost serves the fixture's bodies")
+    }
 }
 
 impl WindowHost {

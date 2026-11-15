@@ -2197,16 +2197,19 @@ fn stream_frame(request: &Frame, event: serde_json::Value) -> Result<Frame, Erro
     reply(request, FrameType::StreamData, event)
 }
 
-/// Log a refused `session.send`: who sent it, to which session, the refusal's code and the
-/// member it names. A refusal writes nothing to the store, so without this line a sender
-/// whose messages never arrive can't be told from one whose sends are refused. Only sends
-/// are logged: a refused read or status poll can repeat many times a second.
+/// Log a refused `session.send` or `harness.host_start`: who sent it, to which session,
+/// the refusal's code and the member it names. A refusal writes nothing to the store, so
+/// without this line a sender whose messages never arrive, or an owner whose session
+/// never starts, can't be told from one whose requests are refused. Only these two are
+/// logged: a refused read or status poll can repeat many times a second.
 fn log_refused_send(
     method: &str,
     binding: &crate::runner::Binding,
     refusal: &crate::runner::Refusal,
 ) {
-    if method != cortexkit_role_llm_runner::ops::SESSION_SEND {
+    if method != cortexkit_role_llm_runner::ops::SESSION_SEND
+        && method != crate::runner::HOST_START_EXTENSION
+    {
         return;
     }
     let caller = binding
@@ -2218,9 +2221,9 @@ fn log_refused_send(
         .as_ref()
         .and_then(|detail| detail["field"].as_str())
         .unwrap_or("-");
-    tracing::info!(target: "runner", caller = %caller, harness = %binding.identity.harness,
+    tracing::info!(target: "runner", method, caller = %caller, harness = %binding.identity.harness,
         session = %binding.identity.session, code = %refusal.code, field,
-        "a session.send was refused");
+        "a send or session start was refused");
 }
 
 fn refusal_frame(request: &Frame, refusal: &crate::runner::Refusal) -> Result<Frame, Error> {

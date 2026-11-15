@@ -20,6 +20,30 @@ pub(crate) const DELIVERY_KEY: &str = "cortexkit_delivery";
 
 pub(crate) struct OpenCode2;
 
+pub(crate) const CONTINUED_AFTER_INTERRUPTION: &str =
+    cortexkit_role_llm_runner::display::host_codes::CONTINUED_AFTER_INTERRUPTION;
+pub(crate) const CONTINUED_AFTER_OUTPUT_LIMIT: &str =
+    cortexkit_role_llm_runner::display::host_codes::CONTINUED_AFTER_OUTPUT_LIMIT;
+pub(crate) const CONTINUED_AFTER_RESTART: &str =
+    cortexkit_role_llm_runner::display::host_codes::CONTINUED_AFTER_RESTART;
+pub(crate) const CONTINUED_AFTER_INTERRUPTION_TEXT: &str = "The previous response was interrupted. Continue from where you left off without repeating completed content.";
+pub(crate) const CONTINUED_AFTER_OUTPUT_LIMIT_TEXT: &str = "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.";
+pub(crate) const CONTINUED_AFTER_RESTART_TEXT: &str = "The server restarted while you were working. Continue from where you left off without repeating completed work.";
+
+/// Recognize only OpenCode's fixed continuation rows. The caller must also exclude
+/// messages written by a runner send: a sender can deliver these same words.
+pub(crate) fn host_code(row: &Value) -> Option<&'static str> {
+    if row["type"] != "synthetic" {
+        return None;
+    }
+    match row["text"].as_str()? {
+        CONTINUED_AFTER_INTERRUPTION_TEXT => Some(CONTINUED_AFTER_INTERRUPTION),
+        CONTINUED_AFTER_OUTPUT_LIMIT_TEXT => Some(CONTINUED_AFTER_OUTPUT_LIMIT),
+        CONTINUED_AFTER_RESTART_TEXT => Some(CONTINUED_AFTER_RESTART),
+        _ => None,
+    }
+}
+
 /// The role the model sees a row in, or `None` for a row OpenCode never sends: its
 /// compaction markers, idle and agent-switch rows, and background shell runs.
 pub(crate) fn model_role(row: &Value) -> Option<&'static str> {
@@ -39,6 +63,23 @@ fn content(row: &Value) -> &[Value] {
 }
 
 impl EntryCodec for OpenCode2 {
+    fn display_part_key(&self, value: &Value, part: &str) -> String {
+        if value["type"] == "synthetic" && part == "text" {
+            "0".into()
+        } else {
+            part.to_owned()
+        }
+    }
+    fn host_parts(&self, value: &Value) -> Option<Vec<cortexkit_role_llm_runner::read::HostPart>> {
+        Some(
+            host_code(value)
+                .into_iter()
+                .map(|code| {
+                    cortexkit_role_llm_runner::read::HostPart::new("text").with_host_code(code)
+                })
+                .collect(),
+        )
+    }
     fn profile(&self) -> &'static str {
         crate::compaction::OPENCODE2_SERIALIZER_PROFILE
     }

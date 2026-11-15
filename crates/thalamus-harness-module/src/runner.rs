@@ -1768,6 +1768,39 @@ pub(crate) struct StepRefusal {
     pub reason: String,
 }
 
+impl StepRefusal {
+    fn run_error(&self, session: &SessionRecord) -> cortexkit_role_llm_runner::run::RunError {
+        (self.reason == steps::COMPACTION_UNAVAILABLE)
+            .then(|| steps::compaction_unavailable(session))
+            .flatten()
+            .unwrap_or_else(|| {
+                cortexkit_role_llm_runner::run::RunError::new(
+                    "runner",
+                    format!("the model step was refused: {}", self.reason),
+                    "step_refused",
+                )
+                .with_reason(self.reason.clone())
+            })
+    }
+
+    /// Interpret stored endings that prevented a model request in one place, beside
+    /// the ordinary step-refusal constructor. Compaction and host relaunch failures
+    /// can also end a run before the host receives its prompt or takes its first step.
+    fn ending_reason<'a>(state: &str, error: &'a Value) -> Option<&'a str> {
+        if state != "error" {
+            return None;
+        }
+        match error["provider_code"].as_str()? {
+            "step_refused" => error["reason"].as_str(),
+            steps::COMPACTION_UNAVAILABLE => Some(steps::COMPACTION_UNAVAILABLE),
+            cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED => {
+                Some(cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// What the runner needs to host compaction providers: each session's provider state,
 /// the per-session routes to the providers, and module-level routes to other provider
 /// modules (step-transform hooks).
@@ -2444,7 +2477,6 @@ impl Runner {
         if !params.is_object() {
             return Err(Refusal::invalid("params"));
         }
-        let text = |value: Value| Ok(value.to_string());
         // A compaction provider's own route carries only its three ops, admitted to the
         // session's provider alone (compaction contract W2.5).
         if binding.serves_compaction_provider() {
@@ -2455,7 +2487,9 @@ impl Runner {
                     Some(json!({"method": method})),
                 ));
             }
-            return text(self.compaction_serve(binding, method, params).await?);
+            return self
+                .dispatch_method_boxed(binding, method, params, deadline, provider_notice)
+                .await;
         }
         if !self.serves_method(binding.harness(), method) {
             return Err(Refusal::invalid("method"));
@@ -2463,13 +2497,17 @@ impl Runner {
         // Fork operations admit their own callers, the principals a plan lists in
         // `fork_callers`, and never write the head's session (`runner::fork`).
         if fork::OPS.contains(&method) && declares_group(binding.harness(), groups::FORK_ANSWER) {
-            return text(self.fork_dispatch(binding, method, &params).await?);
+            return self
+                .dispatch_method_boxed(binding, method, params, deadline, provider_notice)
+                .await;
         }
         self.admit_session(binding, method)?;
         // A send status is exactly the currently stored receipt and run records.
         // It needs neither adoption nor native catch-up, even on an attached host.
         if matches!(method, ops::SESSION_SEND_STATUS | ops::SEND_STATUS) {
-            return text(self.send_status(binding, &params).await?);
+            return self
+                .dispatch_method_boxed(binding, method, params, deadline, provider_notice)
+                .await;
         }
         let held_recovering = if method == ops::ROLE_DESCRIBE {
             false
@@ -2589,21 +2627,53 @@ impl Runner {
             self.awaken(&reference).await?;
         }
         send_clock::mark("awaken");
-        // The future of a request is as large as the largest operation it can await, and
-        // every caller holding one carries that size. A send, a host start and a stop-all
-        // need far more state than the other operations (a send's is about 25 KB, several
-        // times the rest), so they run boxed, at the cost of one allocation each. Unboxed,
-        // they sized every request's future; a debug build sets stack aside for that
-        // future at each place a caller awaits one, and a long real Pi test overflowed its
-        // thread's 2 MiB stack.
-        let answered = match method {
-            ops::ROLE_DESCRIBE => {
+        let answered = self
+            .dispatch_method_boxed(binding, method, params, deadline, provider_notice)
+            .await;
+        // An accepted plan names the session's fork callers: an admitting one when none
+        // are recorded yet, a refresh from now on.
+        if let (Ok(_), Some(plan)) = (&answered, &fork_plan) {
+            if method == ops::SESSION_REFRESH {
+                self.fork_refreshed(binding, plan);
+            } else {
+                self.fork_admitted(binding, plan);
+            }
+        }
+        answered
+    }
+
+    /// Boxed for the same stack-copy reason as [`Self::admit_boxed`], separately for each arm.
+    fn dispatch_method_boxed<'a>(
+        &'a self,
+        binding: &'a Binding,
+        method: &'a str,
+        params: Value,
+        deadline: tokio::time::Instant,
+        provider_notice: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, Refusal>> + Send + 'a>>
+    {
+        let text = |value: Value| Ok(value.to_string());
+        if binding.serves_compaction_provider() {
+            return Box::pin(
+                async move { text(self.compaction_serve(binding, method, params).await?) },
+            );
+        }
+        if fork::OPS.contains(&method) && declares_group(binding.harness(), groups::FORK_ANSWER) {
+            return Box::pin(
+                async move { text(self.fork_dispatch(binding, method, &params).await?) },
+            );
+        }
+        match method {
+            ops::ROLE_DESCRIBE => Box::pin(async move {
                 // A Pi head's caller is told what Pi heads get, whatever other harness this
                 // module also hosts.
                 if binding.harness() == crate::pi_head::HARNESS
                     && self.hosts.contains_key(crate::pi_head::HARNESS)
                 {
-                    return text(self.describe_restart_survival(binding, describe_pi_with(self.turn_system_cleared())));
+                    return text(self.describe_restart_survival(
+                        binding,
+                        describe_pi_with(self.turn_system_cleared()),
+                    ));
                 }
                 // A Claude Code session's caller is told what Claude Code sessions get,
                 // whatever other harness this module also hosts.
@@ -2614,9 +2684,12 @@ impl Runner {
                 }
                 // The module serving OpenCode 2 sessions describes what they get.
                 if self.hosts.contains_key(crate::opencode2::HARNESS) {
-                    return text(self.describe_restart_survival(binding, self.describe_cache_policy(describe_opencode2_with(
-                        self.turn_system_cleared(),
-                    ))));
+                    return text(self.describe_restart_survival(
+                        binding,
+                        self.describe_cache_policy(describe_opencode2_with(
+                            self.turn_system_cleared(),
+                        )),
+                    ));
                 }
                 // Advertised limits must be enforced by every registered host.
                 let limits = self
@@ -2630,43 +2703,66 @@ impl Runner {
                     })
                     .unwrap_or_default();
                 text(self.describe_restart_survival(binding, describe_with(limits)))
+            }),
+            ops::SESSION_BASELINE => {
+                Box::pin(async move { text(self.baseline(binding, &params).await?) })
             }
-            ops::SESSION_BASELINE => text(self.baseline(binding, &params).await?),
-            ops::SESSION_USER_COMMAND => text(self.user_command(binding, &params, deadline).await?),
-            ops::SESSION_USER_COMMAND_STATUS => {
+            ops::SESSION_USER_COMMAND => {
+                Box::pin(async move { text(self.user_command(binding, &params, deadline).await?) })
+            }
+            ops::SESSION_USER_COMMAND_STATUS => Box::pin(async move {
                 text(self.user_command_status(binding, &params, deadline).await?)
-            }
-            ops::SESSION_SEND => text(if provider_notice {
-                Box::pin(self.send_inner(binding, params, true)).await?
-            } else {
-                Box::pin(self.send(binding, params)).await?
+            }),
+            ops::SESSION_SEND => Box::pin(async move {
+                text(if provider_notice {
+                    Box::pin(self.send_inner(binding, params, true)).await?
+                } else {
+                    Box::pin(self.send(binding, params)).await?
+                })
             }),
             ops::SESSION_UPLOAD_BEGIN
             | ops::SESSION_UPLOAD_APPEND
             | ops::SESSION_UPLOAD_STATUS
-            | ops::SESSION_UPLOAD_COMMIT => text(self.upload(binding, method, &params).await?),
-            ops::SESSION_MEDIA_READ => text(self.media_read(binding, &params).await?),
+            | ops::SESSION_UPLOAD_COMMIT => {
+                Box::pin(async move { text(self.upload(binding, method, &params).await?) })
+            }
+            ops::SESSION_MEDIA_READ => {
+                Box::pin(async move { text(self.media_read(binding, &params).await?) })
+            }
             ops::SESSION_OUTPUT_REFS | ops::SESSION_OUTPUT_REF_READ => {
-                text(self.output_refs(binding, method, &params)?)
+                Box::pin(async move { text(self.output_refs(binding, method, &params)?) })
             }
             // `send.status` is the older name, served until the contract's next break.
             ops::SESSION_SEND_STATUS | ops::SEND_STATUS => {
-                text(self.send_status(binding, &params).await?)
+                Box::pin(async move { text(self.send_status(binding, &params).await?) })
             }
             ops::SESSION_ADOPT if GROUPS.contains(&groups::ADOPT) => {
-                text(self.adopt(binding, &params).await?)
+                Box::pin(async move { text(self.adopt(binding, &params).await?) })
             }
-            ops::SESSION_RETRACT => text(self.retract(binding, &params).await?),
-            ops::RUN_CANCEL => text(self.cancel(binding, &params).await?),
-            ops::RUN_STATUS => text(self.run_status(binding, &params).await?),
-            ops::RUN_RESULT => text(self.run_result(binding, &params).await?),
-            ops::RUN_TOOL_CALLS => text(self.tool_calls(binding, &params).await?),
-            ops::SESSION_HEAD => text(self.head(binding, &params).await?),
-            ops::SESSION_READ => self.read(binding, &params).await,
-            ops::SESSION_PLAN_VIEW => self.plan_view(binding, &params).await,
-            ops::SESSION_HISTORY => self.history(binding, &params).await,
-            HOST_START_EXTENSION => text(Box::pin(self.host_start(binding, &params)).await?),
-            ops::SESSION_REFRESH => text(
+            ops::SESSION_RETRACT => {
+                Box::pin(async move { text(self.retract(binding, &params).await?) })
+            }
+            ops::RUN_CANCEL => Box::pin(async move { text(self.cancel(binding, &params).await?) }),
+            ops::RUN_STATUS => {
+                Box::pin(async move { text(self.run_status(binding, &params).await?) })
+            }
+            ops::RUN_RESULT => {
+                Box::pin(async move { text(self.run_result(binding, &params).await?) })
+            }
+            ops::RUN_TOOL_CALLS => {
+                Box::pin(async move { text(self.tool_calls(binding, &params).await?) })
+            }
+            ops::SESSION_HEAD => Box::pin(async move { text(self.head(binding, &params).await?) }),
+            ops::SESSION_READ => Box::pin(async move { self.read(binding, &params).await }),
+            ops::SESSION_PLAN_VIEW => {
+                Box::pin(async move { self.plan_view(binding, &params).await })
+            }
+            ops::SESSION_HISTORY => Box::pin(async move { self.history(binding, &params).await }),
+            HOST_START_EXTENSION => {
+                Box::pin(async move { text(Box::pin(self.host_start(binding, &params)).await?) })
+            }
+            ops::SESSION_REFRESH => Box::pin(async move {
+                text(
                 self.refresh(binding, &params)
                     .await
                     .inspect(|_| {
@@ -2690,25 +2786,24 @@ impl Runner {
                         tracing::warn!(target: "runner", code = %refusal.code, detail = ?refusal.detail,
                         generation = ?params.get("generation"), "a plan change was refused");
                     })?,
-            ),
-            ops::SESSION_REFRESH_POLICY => text(self.refresh_policy(binding, &params).await?),
-            ops::SESSION_FLUSH_PREFIX => text(self.flush_prefix(binding, &params).await?),
-            export::SESSION_EXPORT => text(self.export(binding, &params).await?),
-            ops::SESSION_STOP_ALL => text(Box::pin(self.stop_all(binding, &params)).await?),
-            // Subscriptions stream; the wire serves them through `subscribe`.
-            ops::SESSION_SUBSCRIBE => Err(Refusal::invalid("method")),
-            _ => Err(Refusal::invalid("method")),
-        };
-        // An accepted plan names the session's fork callers: an admitting one when none
-        // are recorded yet, a refresh from now on.
-        if let (Ok(_), Some(plan)) = (&answered, &fork_plan) {
-            if method == ops::SESSION_REFRESH {
-                self.fork_refreshed(binding, plan);
-            } else {
-                self.fork_admitted(binding, plan);
+            )
+            }),
+            ops::SESSION_REFRESH_POLICY => {
+                Box::pin(async move { text(self.refresh_policy(binding, &params).await?) })
             }
+            ops::SESSION_FLUSH_PREFIX => {
+                Box::pin(async move { text(self.flush_prefix(binding, &params).await?) })
+            }
+            export::SESSION_EXPORT => {
+                Box::pin(async move { text(self.export(binding, &params).await?) })
+            }
+            ops::SESSION_STOP_ALL => {
+                Box::pin(async move { text(Box::pin(self.stop_all(binding, &params)).await?) })
+            }
+            // Subscriptions stream; the wire serves them through `subscribe`.
+            ops::SESSION_SUBSCRIBE => Box::pin(async { Err(Refusal::invalid("method")) }),
+            _ => Box::pin(async { Err(Refusal::invalid("method")) }),
         }
-        answered
     }
 
     /// The model the oldest live run uses, falling back to the host and launch models

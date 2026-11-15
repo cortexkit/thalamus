@@ -2,7 +2,7 @@ import { pathToFileURL } from "node:url";
 import { failure, within } from "../shim/deadline.ts";
 import { load } from "../vendor/compaction-view/index.mjs";
 import { readPiPackage, SUPPORTED_VERSIONS } from "./bootstrap.ts";
-import { blockId, renderWithPlan } from "./plan.ts";
+import { blockId, renderWithPlan, UNRECORDED_RENDER_EPOCH } from "./plan.ts";
 import type { Row, ToMessages } from "./plan.ts";
 import { exchangeOf, OUTAGE_MS } from "./connect.ts";
 import type { HeadConnection } from "./connect.ts";
@@ -439,6 +439,7 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       if (typeof answer?.refused === "string") {
         throw Object.assign(failure(answer.refused), { fromModule: true });
       }
+      const epoch = Number.isSafeInteger(answer?.render_epoch) ? answer!.render_epoch! : UNRECORDED_RENDER_EPOCH;
       // The module has already taken the notes out of the plan's rides, so none is
       // appended to its tool result here; the auth plugin places them.
       onTurnNotes(answer?.turn_notes);
@@ -457,7 +458,7 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       mark = performance.now();
       const rows = activeRows(manager, answer.plan);
       part("rows");
-      const rendered = renderWithPlan(rows, answer.plan, { clean: cleaner, toMessages: helpers.toMessages });
+      const rendered = renderWithPlan(rows, answer.plan, { clean: cleaner, toMessages: helpers.toMessages, epoch });
       part("plan");
       const messages = withRides(rendered.messages, answer.plan.items, rendered.owners);
       part("rides");

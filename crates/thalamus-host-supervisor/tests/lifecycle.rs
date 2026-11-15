@@ -9,6 +9,10 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use thalamus_host_supervisor::{Environment, OwnerWatch, PreparedWatch};
 
+#[path = "../../../tests/support/executable.rs"]
+mod executable;
+use executable::write_executable;
+
 const BINARY: &str = env!("CARGO_BIN_EXE_ckdev-host-supervisor");
 const ROLE: &str = "THALAMUS_TEST_SUPERVISOR_ROLE";
 const READY: &str = "THALAMUS_TEST_SUPERVISOR_READY";
@@ -1010,19 +1014,7 @@ fn supervisor_early_exit_is_startup_failure_with_status() {
         let scratch = Scratch::new();
         let executable = scratch.0.join("ckdev-early-supervisor");
         let script = format!("#!/bin/sh\n{body}\n");
-        // A separate writer avoids inheriting a writable script descriptor in
-        // one of the other lifecycle tests' concurrently forked children.
-        assert!(Command::new("/bin/sh")
-            .args([
-                "-c",
-                "umask 077; printf '%s' \"$2\" > \"$1\"; chmod 700 \"$1\"",
-                "fixture"
-            ])
-            .arg(&executable)
-            .arg(script)
-            .status()
-            .unwrap()
-            .success());
+        write_executable(&executable, script.as_bytes()).unwrap();
         let marker = scratch.0.join("host-started");
         let mut command = Command::new("/bin/sh");
         command
@@ -1067,14 +1059,7 @@ fn supervisor_early_exit_is_startup_failure_with_status() {
 fn linux_reexec_uses_the_running_image_after_atomic_replacement() {
     let scratch = Scratch::new();
     let installed = scratch.0.join("owner");
-    // A separate writer cannot leave its writable executable fd in another
-    // concurrently forked test child, which would make Linux reject exec as busy.
-    assert!(Command::new("/bin/cp")
-        .arg(BINARY)
-        .arg(&installed)
-        .status()
-        .unwrap()
-        .success());
+    write_executable(&installed, fs::File::open(BINARY).unwrap()).unwrap();
     let ready = scratch.0.join("ready");
     let trigger = scratch.0.join("go");
     let marker = scratch.0.join("host-started");
@@ -1098,12 +1083,7 @@ fn linux_reexec_uses_the_running_image_after_atomic_replacement() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let replacement = scratch.0.join("replacement");
-    assert!(Command::new("/bin/cp")
-        .arg("/bin/false")
-        .arg(&replacement)
-        .status()
-        .unwrap()
-        .success());
+    write_executable(&replacement, fs::File::open("/bin/false").unwrap()).unwrap();
     fs::rename(replacement, installed).unwrap();
     let running_image = fs::read_link(format!("/proc/{}/exe", owner.0.id())).unwrap();
     assert!(running_image

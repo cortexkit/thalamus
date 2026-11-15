@@ -236,14 +236,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         tokio::net::TcpStream::connect((endpoint.host.as_str(), endpoint.port)).await?;
     authenticate_client(&mut stream, &config, Duration::from_secs(3)).await?;
     let flags = Flags::new(false, Priority::Interactive, false);
-    let provides = if id == "conformance-compaction" {
+    let provides = if matches!(
+        id.as_str(),
+        "conformance-compaction" | "conformance-stop-outsider"
+    ) {
         json!([{"role":"tool_provider","tools":[],"identity_scope":[],"concurrency":"module_managed","emits_push":false,"sub_supervises":false}])
     } else if id == "conformance-tools" {
         json!([{"role":"tool_provider","tools":[{"name":"conformance_echo","execution_mode":"pure","schema":{"type":"object"}}],"identity_scope":[],"concurrency":"module_managed","emits_push":false,"sub_supervises":false}])
     } else {
         json!([])
     };
-    let hello = json!({"manifest":{"module_id":id,"module_version":"0.1.0","protocol_ver":2,"provides":provides},"protocol_ver":2,"launch_nonce":nonce.value()});
+    let capabilities = if matches!(
+        id.as_str(),
+        "conformance-tools" | "conformance-compaction" | "conformance-stop-outsider"
+    ) {
+        vec!["stop-session/v1"]
+    } else {
+        vec![]
+    };
+    let hello = json!({"manifest":{"module_id":id,"module_version":"0.1.0","protocol_ver":2,"provides":provides,"capabilities":{"provides":capabilities,"requires":[],"must_never_reach":[]}},"protocol_ver":2,"launch_nonce":nonce.value()});
     write_frame(
         &mut stream,
         &Frame::build(
@@ -262,13 +273,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     // The tool provider and the command-collision provider are supervised peers; the
     // remaining fixture modules own the caller scopes.
-    let owner = !matches!(id.as_str(), "conformance-tools" | "conformance-compaction");
+    let owner = !matches!(
+        id.as_str(),
+        "conformance-tools" | "conformance-compaction" | "conformance-stop-outsider"
+    );
     if owner {
         // Under protocol 0.34 a route bind carries no project, and the runner takes a
         // new session's folder only from its scope, so the owner's scope names it.
         let workdir = std::env::var("CONFORMANCE_WORKDIR")?;
         let mut carriers = vec![
-            json!({"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":["conformance-tools","conformance-compaction"]}),
+            json!({"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":["conformance-tools","conformance-compaction","conformance-stop-outsider"]}),
         ];
         // The owner's scope also admits one other module as a carrier to the harness, so
         // a case can open a non-owner's route under the owner's plain scope (the adapter's
@@ -386,6 +400,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 json!({"op":"route.bind"})
             } else if body["op"] == "health.check" {
                 json!({"status":"ok","reason":null,"metrics":{}})
+            } else if body["name"] == "tool.stop_session" {
+                match post(
+                    "/stop-all",
+                    &json!({"provider":id,"bind":bind,"request":body}),
+                )
+                .await
+                {
+                    Ok((true, answer)) => answer,
+                    Ok((false, answer)) => {
+                        ty = FrameType::Error;
+                        answer
+                    }
+                    Err(error) => {
+                        ty = FrameType::Error;
+                        json!({"code":"fixture_failed","message":error.to_string()})
+                    }
+                }
             } else if id == "conformance-tools" && body["name"] == "late_results.ack" {
                 json!({})
             } else if id == "conformance-tools" && body["name"] == "tool.yield" {

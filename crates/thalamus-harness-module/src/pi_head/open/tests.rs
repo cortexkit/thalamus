@@ -8194,3 +8194,25 @@ async fn real_pi_head_billing_report_matches_its_row_by_response_id() {
         "declared before its row: {declared:?} {row:?}"
     );
 }
+
+/// The extension and module agree on the original epoch and the start of result edits,
+/// independently of a later build raising the newest render epoch.
+#[test]
+fn the_extension_renders_by_the_modules_render_epochs() {
+    use crate::neutral::views::{RENDER_EPOCH_RESULT_EDITS, UNRECORDED_RENDER_EPOCH};
+    let source = include_str!("../../../../../pi-extension/thalamus/head/plan.ts");
+    let declared = |name: &str| -> u32 {
+        source
+            .lines()
+            .find_map(|line| {
+                let value = line.strip_prefix(&format!("export const {name} = "))?;
+                Some(value.trim_end_matches(';').parse().unwrap())
+            })
+            .unwrap_or_else(|| panic!("{name} not found"))
+    };
+    assert_eq!(declared("UNRECORDED_RENDER_EPOCH"), UNRECORDED_RENDER_EPOCH);
+    assert_eq!(
+        declared("RENDER_EPOCH_RESULT_EDITS"),
+        RENDER_EPOCH_RESULT_EDITS
+    );
+}

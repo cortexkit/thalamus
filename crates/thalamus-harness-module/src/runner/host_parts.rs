@@ -10,9 +10,9 @@
 //!   opted-in `session.read` entry and as `host` on that message's display row. Both come
 //!   from [`Runner::host_parts_of`], so the two forms always mark the same parts with the
 //!   same codes, as the contract's agreement rule requires.
-//! - OpenCode 2: a native `synthetic` message is host text by its own role, which carries
-//!   no part facts. A `tag_read` answer resolving into one says `host`, with no code
-//!   ([`tag_read_host`]). OpenCode 2's user messages have no per-part flag to mark.
+//! - OpenCode 2: only its three fixed continuation texts carry codes, identified by the
+//!   entry codec and excluded when a runner send wrote the message. Other native
+//!   `synthetic` messages keep their uncoded `tag_read` host fact.
 //! - Pi: nothing; Pi writes no text of its own into a user entry.
 //!
 //! Raw `session.history` entries carry no host facts: the contract has no such member on
@@ -25,17 +25,25 @@ use serde_json::Value;
 impl Runner {
     /// The host-written parts of entry `mid` of `session`, whose role the index recorded
     /// as `role`, keyed as its stored parts are and in their order. Empty while the switch
-    /// is off, for any entry but a user message, and on every host but Claude Code.
+    /// is off or for any entry but a user message. Body facts come from the entry codec;
+    /// journal-only facts come from the harness's reader.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn host_parts_of(
         &self,
         session_ref: &str,
         session: &SessionRecord,
         mid: &str,
         role: &str,
+        message: &Value,
+        sent: bool,
     ) -> Result<Vec<HostPart>, Refusal> {
-        if !self.host_parts_on() || role != "user" || session.harness != crate::claude_code::HARNESS
-        {
+        if !self.host_parts_on() || role != "user" {
             return Ok(Vec::new());
+        }
+        let codec = super::store::entry_codec::for_session(session)
+            .map_err(|_| Refusal::transient("the entry codec is unreadable"))?;
+        if let Some(parts) = codec.host_parts(message) {
+            return Ok(if sent { Vec::new() } else { parts });
         }
         self.store
             .snapshot(session_ref, |tx| {
@@ -48,10 +56,10 @@ impl Runner {
     }
 }
 
-/// Mark each part of `row`, a user message's display row, that `facts` names by its key:
+/// Mark each part of a user or native synthetic display row that `facts` names by its key:
 /// `host: true`, with the fact's code when it has one.
 pub(super) fn mark_row(row: &mut DisplayRow, facts: &[HostPart]) {
-    if row.role != "user" || facts.is_empty() {
+    if !matches!(row.role.as_str(), "user" | "synthetic") || facts.is_empty() {
         return;
     }
     for part in &mut row.parts {
@@ -71,14 +79,16 @@ pub(super) fn mark_row(row: &mut DisplayRow, facts: &[HostPart]) {
 /// or because the entry is OpenCode 2's native `synthetic` message; `None` when the part
 /// is the sender's.
 pub(super) fn tag_read_host(harness: &str, entry: &Value, key: &str) -> Option<Option<String>> {
+    if let Some(fact) = entry["host_parts"]
+        .as_array()
+        .and_then(|parts| parts.iter().find(|fact| fact["part"] == key))
+    {
+        return Some(fact["host_code"].as_str().map(str::to_owned));
+    }
     if harness == crate::opencode2::HARNESS && entry["message"]["type"] == "synthetic" {
         return Some(None);
     }
-    entry["host_parts"]
-        .as_array()?
-        .iter()
-        .find(|fact| fact["part"] == key)
-        .map(|fact| fact["host_code"].as_str().map(str::to_owned))
+    None
 }
 
 #[cfg(test)]

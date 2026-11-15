@@ -7,7 +7,7 @@ use super::*;
 #[path = "macos_cases.rs"]
 mod cases;
 use sha2::{Digest, Sha256};
-use std::os::unix::fs::PermissionsExt;
+use thalamus_harness::test_support::write_executable;
 
 fn quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\"'\"'"))
@@ -81,16 +81,16 @@ impl Rig {
         }
         let ck = staged("THALAMUS_STAGING_CK_BIN", "the pinned daemon's real ck CLI");
         let router = self.root.join("router/ck");
-        std::fs::write(
+        write_executable(
             &router,
             format!(
                 "#!/bin/sh\nexec {} --subc {} \"$@\"\n",
                 quote(&ck),
                 quote(&self.root.join("runtime/subc-connection.json"))
-            ),
+            )
+            .as_bytes(),
         )
         .unwrap();
-        std::fs::set_permissions(router, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     async fn fleet_place(&self, binary: &Path, label: &str, marker: &str, placement: &str) {
@@ -99,7 +99,7 @@ impl Rig {
         let folder = self.root.join("staging").join(label);
         scratch::create_private_dir_all(&folder).unwrap();
         let card = folder.join(format!("ck-thalamus-harness.{}", &revision[..9]));
-        std::fs::copy(binary, &card).unwrap();
+        write_executable(&card, std::fs::File::open(binary).unwrap()).unwrap();
         let digest = format!("{:x}", Sha256::digest(std::fs::read(&card).unwrap()));
         std::fs::write(
             card.with_extension(format!("{}.sha256", &revision[..9])),

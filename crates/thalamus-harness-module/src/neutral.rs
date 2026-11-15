@@ -38,6 +38,12 @@ pub mod views;
 /// What the runner records about a session's messages that the host does not store.
 #[derive(Clone, Debug, Default)]
 pub struct Known {
+    /// Raw journal-derived host facts, keyed as the served message's parts are. Each
+    /// host's entry mapping chooses which facts belong on its compaction entries.
+    pub host_parts: HashMap<String, Vec<cortexkit_role_llm_runner::read::HostPart>>,
+    /// Message ids written by a runner send, including sends made before sender facts
+    /// were recorded. Their words are never inferred to be a host continuation.
+    pub sent: std::collections::HashSet<String>,
     /// For a user-role message a module's send delivered, by message id: the sending
     /// module and the template it was rendered from.
     pub notices: HashMap<String, NoticeOrigin>,
@@ -108,4 +114,17 @@ pub fn speaks_for_as_declared(entry: &mut Entry, declared: bool) {
     if !declared {
         entry.speaks_for = None;
     }
+}
+
+/// Project entries for a provider without host-part support before page and notice
+/// budgets are measured. These facts belong to no checksum or part digest.
+pub fn host_parts_as_declared(entries: &[Entry], declared: bool) -> std::borrow::Cow<'_, [Entry]> {
+    if declared || entries.iter().all(|entry| entry.host_parts.is_empty()) {
+        return std::borrow::Cow::Borrowed(entries);
+    }
+    let mut legacy = entries.to_vec();
+    for entry in &mut legacy {
+        entry.host_parts.clear();
+    }
+    std::borrow::Cow::Owned(legacy)
 }

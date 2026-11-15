@@ -22,6 +22,7 @@ pub(crate) struct Fake {
     pub calls: Mutex<Vec<(String, String, Value)>>,
     pub answer: Mutex<Result<Value, Value>>,
     pub module: Mutex<Option<String>>,
+    pub capabilities: Mutex<Option<BTreeSet<String>>>,
     /// Discovery fails as when the daemon can't be reached.
     pub unreachable: std::sync::atomic::AtomicBool,
     account_pending: std::sync::atomic::AtomicBool,
@@ -42,6 +43,7 @@ impl Fake {
                 json!({"account":{"account_id":"a","credential_id":"c"}}),
             )),
             module: Mutex::new(Some("router".into())),
+            capabilities: Mutex::new(Some(BTreeSet::from(["account_warm_credential".into()]))),
             unreachable: std::sync::atomic::AtomicBool::new(false),
             account_pending: std::sync::atomic::AtomicBool::new(false),
             account_daemon: Mutex::new(None),
@@ -75,6 +77,9 @@ impl Fake {
 }
 #[async_trait]
 impl Provider for Fake {
+    fn capabilities(&self, _: &str) -> Option<BTreeSet<String>> {
+        self.capabilities.lock().unwrap().clone()
+    }
     async fn discover(&self) -> Result<String, Undiscovered> {
         if self.unreachable.load(Ordering::Relaxed) {
             return Err(Undiscovered::Unavailable);
@@ -448,6 +453,240 @@ async fn served_without_headers_still_queues_an_attempt_with_the_admitted_ids() 
     );
     assert!(o[1].get("headers").is_none());
     assert!(o[1].get("upstream_origin").is_none());
+}
+
+async fn admit_served_sample(fake: &Arc<Fake>) -> Arc<Relay> {
+    let relay = Relay::new(fake.clone());
+    relay
+        .select_with_hint(
+            "s",
+            "r",
+            "anthropic",
+            "opus",
+            None,
+            None,
+            None,
+            Some("served-sample-admission".into()),
+            || 100,
+        )
+        .await;
+    relay
+}
+
+fn success_capability(fake: &Fake) {
+    *fake.capabilities.lock().unwrap() = Some(BTreeSet::from(["account_observe_success".into()]));
+}
+
+#[tokio::test]
+async fn served_with_capability_sends_one_typed_success() {
+    let fake = Fake::new();
+    success_capability(&fake);
+    let relay = admit_served_sample(&fake).await;
+    relay.report(
+        "s",
+        7,
+        &json!({"account_id":"a", "credential_id":"c", "outcome":"served",
+        "headers":{"X-Unknown":"  raw "}}),
+    );
+    let o = fake.observations(2).await;
+    assert_eq!(o.len(), 2, "one start followed by exactly one attempt");
+    assert_start(&o[0], &json!("served-sample-admission"), "r");
+    assert_eq!(
+        o[1],
+        json!({
+            "kind":"attempt", "admission_id":"served-sample-admission",
+            "event_id":"served-sample-admission:7:attempt", "run_id":"r",
+            "served_account_id":"a", "credential_id":"c", "attempt_outcome":{"status":"served"},
+            "headers":{"x-unknown":"  raw "}, "upstream_origin":"upstream"
+        })
+    );
+    cortexkit_role_routing::observe::parse_account_observe_request_serving(
+        &o[1],
+        &["account_observe_success"],
+    )
+    .expect("routing's serving parser accepts the generated success");
+    println!("TYPED_SUCCESS_SAMPLE={}", o[1]);
+}
+
+#[tokio::test]
+async fn served_without_capability_keeps_legacy_bytes() {
+    for capabilities in [
+        None,
+        Some(BTreeSet::new()),
+        Some(BTreeSet::from(["future_group".into()])),
+    ] {
+        let fake = Fake::new();
+        *fake.capabilities.lock().unwrap() = capabilities;
+        let relay = admit_served_sample(&fake).await;
+        relay.report(
+            "s",
+            7,
+            &json!({"account_id":"a", "credential_id":"c", "outcome":"served",
+            "headers":{"X-Unknown":"  raw "}}),
+        );
+        let o = fake.observations(2).await;
+        assert_eq!(o.len(), 2);
+        assert_eq!(serde_json::to_vec(&o[1]).unwrap(), br#"{"admission_id":"served-sample-admission","credential_id":"c","event_id":"served-sample-admission:7:attempt","headers":{"x-unknown":"  raw "},"kind":"attempt","run_id":"r","served_account_id":"a","upstream_origin":"upstream"}"#);
+        println!("PLAIN_ATTEMPT_SAMPLE={}", o[1]);
+    }
+}
+
+#[tokio::test]
+async fn served_uses_capabilities_learned_after_admission() {
+    let fake = Fake::new();
+    *fake.capabilities.lock().unwrap() = None;
+    let relay = admit_served_sample(&fake).await;
+    let report = json!({"account_id":"a", "credential_id":"c", "outcome":"served"});
+    relay.report("s", 7, &report);
+    success_capability(&fake);
+    relay.report("s", 8, &report);
+    let o = fake.observations(3).await;
+    assert_eq!(o.len(), 3);
+    assert!(o[1].get("attempt_outcome").is_none());
+    assert_eq!(o[2]["attempt_outcome"], json!({"status":"served"}));
+}
+
+#[tokio::test]
+async fn served_success_replay_keeps_event_id_but_another_reply_is_distinct() {
+    let fake = Fake::new();
+    success_capability(&fake);
+    let relay = admit_served_sample(&fake).await;
+    let report = json!({"account_id":"a", "credential_id":"c", "outcome":"served"});
+    relay.report("s", 7, &report);
+    relay.report("s", 7, &report);
+    assert_eq!(relay.snapshot()["observations"]["repeated"], 1);
+    let o = fake.observations(2).await;
+    assert_eq!(o.len(), 2, "a pending reply is not sent twice");
+    assert_eq!(o[1]["attempt_outcome"], json!({"status":"served"}));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while relay.outbox.held() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("delivered observations leave the outbox");
+    // Routing's replay rule is per event id, not per admission. A delivered replay
+    // retains its id and has no new effect; another completed reply has its own id.
+    relay.report("s", 7, &report);
+    relay.report("s", 8, &report);
+    let o = fake.observations(4).await;
+    assert_eq!(o.len(), 4);
+    assert_eq!(o[1], o[2]);
+    assert_ne!(o[2]["event_id"], o[3]["event_id"]);
+    assert_eq!(o[3]["attempt_outcome"], json!({"status":"served"}));
+}
+
+#[tokio::test]
+async fn served_success_requires_latest_account_and_credential() {
+    let fake = Fake::new();
+    success_capability(&fake);
+    let relay = admit_served_sample(&fake).await;
+    *fake.answer.lock().unwrap() = Ok(json!({"account":{"account_id":"b","credential_id":"d"}}));
+    relay
+        .account_for("s", "r", "anthropic", "opus", None, || 100)
+        .await;
+    for (sequence, account, credential) in [(7, "a", "c"), (8, "b", "other-key"), (9, "b", "d")] {
+        relay.report(
+            "s",
+            sequence,
+            &json!({"account_id":account, "credential_id":credential,
+            "outcome":"served", "headers":{"X-Unknown":"raw"}}),
+        );
+    }
+    let o = fake.observations(5).await;
+    assert_eq!(o.len(), 5);
+    let latest = &o[1]["admission_id"];
+    assert_start(&o[1], latest, "r");
+    for (observation, sequence, account, credential) in
+        [(&o[2], 7, "a", "c"), (&o[3], 8, "b", "other-key")]
+    {
+        assert_eq!(
+            *observation,
+            json!({"kind":"attempt", "admission_id":latest,
+            "event_id":format!("{}:{sequence}:attempt", latest.as_str().unwrap()), "run_id":"r",
+            "served_account_id":account, "credential_id":credential})
+        );
+    }
+    assert_eq!(o[4]["attempt_outcome"], json!({"status":"served"}));
+    assert_eq!(o[4]["admission_id"], *latest);
+}
+
+#[tokio::test]
+async fn served_after_run_end_sends_no_success_or_attempt() {
+    let fake = Fake::new();
+    success_capability(&fake);
+    let relay = admit_served_sample(&fake).await;
+    relay.run_finished("s", "r");
+    relay.report(
+        "s",
+        7,
+        &json!({"account_id":"a", "credential_id":"c", "outcome":"served"}),
+    );
+    let o = fake.observations(2).await;
+    assert_eq!(o.len(), 2);
+    assert_eq!(o[0]["kind"], "admission_started");
+    assert_eq!(o[1]["kind"], "run_finished");
+    assert_eq!(relay.snapshot()["observations"]["total"], 2);
+    assert_eq!(relay.snapshot()["reports"]["ignored_run_ended"], 1);
+}
+
+#[tokio::test]
+async fn served_without_reported_credential_keeps_plain_attempt() {
+    for credential in [None, Some(Value::Null)] {
+        let fake = Fake::new();
+        success_capability(&fake);
+        let relay = admit_served_sample(&fake).await;
+        let mut report = json!({"account_id":"a", "outcome":"served"});
+        if let Some(credential) = credential {
+            report["credential_id"] = credential;
+        }
+        relay.report("s", 7, &report);
+        let o = fake.observations(2).await;
+        assert_eq!(o.len(), 2);
+        assert_eq!(
+            o[1],
+            json!({"kind":"attempt", "admission_id":"served-sample-admission",
+            "event_id":"served-sample-admission:7:attempt", "run_id":"r",
+            "served_account_id":"a", "credential_id":"c"})
+        );
+    }
+}
+
+#[tokio::test]
+async fn served_with_empty_binding_id_keeps_plain_attempt() {
+    for (admission, account, credential) in [("", "a", "c"), ("ad", "", "c"), ("ad", "a", "")] {
+        let fake = Fake::new();
+        success_capability(&fake);
+        *fake.answer.lock().unwrap() =
+            Ok(json!({"account":{"account_id":account,"credential_id":credential}}));
+        let relay = Relay::new(fake.clone());
+        relay
+            .select_with_hint(
+                "s",
+                "r",
+                "anthropic",
+                "opus",
+                None,
+                None,
+                None,
+                Some(admission.into()),
+                || 100,
+            )
+            .await;
+        relay.report(
+            "s",
+            7,
+            &json!({"account_id":account, "credential_id":credential, "outcome":"served"}),
+        );
+        let o = fake.observations(2).await;
+        assert_eq!(o.len(), 2);
+        assert_eq!(
+            o[1],
+            json!({"kind":"attempt", "admission_id":admission,
+            "event_id":format!("{admission}:7:attempt"), "run_id":"r",
+            "served_account_id":account, "credential_id":credential})
+        );
+    }
 }
 
 /// Another account's reply identifies which account the plugin actually used,
@@ -1025,7 +1264,7 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
 /// Every log line the relay writes under its `routing` target, in order: its level and
 /// its fields by name.
 #[derive(Clone, Default)]
-struct RoutingLog(Arc<Mutex<Vec<Line>>>);
+pub(crate) struct RoutingLog(Arc<Mutex<Vec<Line>>>);
 
 impl crate::test_tracing::Capture for RoutingLog {
     fn event(&self, event: &tracing::Event<'_>) {
@@ -1056,7 +1295,10 @@ impl RoutingLog {
     }
 
     /// Every line logged so far at `level`, as its fields by name.
-    fn at(&self, level: tracing::Level) -> Vec<std::collections::BTreeMap<String, String>> {
+    pub(crate) fn at(
+        &self,
+        level: tracing::Level,
+    ) -> Vec<std::collections::BTreeMap<String, String>> {
         self.0
             .lock()
             .unwrap()
@@ -2178,6 +2420,189 @@ async fn the_plugins_hold_cap_is_forwarded_only_when_it_sent_one() {
         calls[1].2.get("hold_wait_max_s").is_none(),
         "routing keeps its default"
     );
+}
+
+#[tokio::test]
+async fn warm_hint_is_validated_gated_and_never_logged() {
+    let log = RoutingLog::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    let cases = [
+        None,
+        Some(json!("")),
+        Some(json!("private-too-long-".repeat(20))),
+        Some(json!("é".repeat(129))),
+        Some(json!({"private":"do-not-log"})),
+        Some(json!(7)),
+        Some(Value::Null),
+        Some(json!("oauth:anthropic:private-valid-hint")),
+        Some(json!("v".repeat(256))),
+    ];
+    for (i, value) in cases.iter().enumerate() {
+        let hint = relay
+            .warm_hint(warm_credential("warm-validation-session", value.as_ref()))
+            .await;
+        let result = relay
+            .select_with_hint(
+                "warm-validation-session",
+                "r",
+                "anthropic",
+                "opus",
+                Some(30),
+                hint.as_deref(),
+                None,
+                Some(format!("sample-admission-{i}")),
+                || 100,
+            )
+            .await;
+        assert!(matches!(result.admission, Admission::Chosen(_)));
+        let params = fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(_, op, _)| op == "route.account_for")
+            .unwrap()
+            .2
+            .clone();
+        let expected = if i >= 7 {
+            value.as_ref().cloned()
+        } else {
+            None
+        };
+        assert_eq!(params.get("warm_credential").cloned(), expected);
+        assert_eq!(params["hold_wait_max_s"], 30);
+        assert_eq!(params["provider"], "anthropic");
+        assert_eq!(params["model"], "opus");
+    }
+    let warnings: Vec<_> = log
+        .at(tracing::Level::WARN)
+        .into_iter()
+        .filter(|line| {
+            line.get("session_ref").map(String::as_str) == Some("warm-validation-session")
+        })
+        .collect();
+    assert_eq!(warnings.len(), 6, "{warnings:?}");
+    for line in warnings {
+        assert!(line["message"].contains("warm_credential"));
+        assert!(!format!("{line:?}").contains("private"));
+        assert!(!format!("{line:?}").contains('é'));
+    }
+    let info = log.at(tracing::Level::INFO);
+    assert!(!format!("{info:?}").contains("private-valid-hint"));
+    let answers: Vec<_> = info
+        .iter()
+        .filter(|line| {
+            line["message"] == "account request answered"
+                && line.get("session_ref").map(String::as_str) == Some("warm-validation-session")
+        })
+        .collect();
+    assert_eq!(answers.len(), 9);
+    assert!(answers
+        .iter()
+        .all(|line| line.contains_key("warm_hint_present")));
+    for names in [None, Some(BTreeSet::new())] {
+        *fake.capabilities.lock().unwrap() = names;
+        assert_eq!(relay.warm_hint(Some("x")).await, None);
+        let result = relay
+            .select_with_hint(
+                "s",
+                "r",
+                "anthropic",
+                "opus",
+                None,
+                relay.warm_hint(Some("x")).await.as_deref(),
+                None,
+                None,
+                || 100,
+            )
+            .await;
+        assert!(matches!(result.admission, Admission::Chosen(_)));
+        assert!(fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(_, op, _)| op == "route.account_for")
+            .unwrap()
+            .2
+            .get("warm_credential")
+            .is_none());
+    }
+}
+
+pub(crate) fn warm_vector(name: &str, bytes: &[u8]) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("test-vectors/routing-warm-credential-v1");
+    if std::env::var_os("THALAMUS_WRITE_WARM_VECTORS").is_some() {
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(name), bytes).unwrap();
+    } else {
+        assert_eq!(std::fs::read(root.join(name)).unwrap(), bytes, "{name}");
+    }
+}
+
+#[test]
+fn warm_samples_have_checksums() {
+    use sha2::{Digest, Sha256};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("test-vectors/routing-warm-credential-v1");
+    let sums = std::fs::read_to_string(root.join("SHA256SUMS")).unwrap();
+    assert_eq!(sums.lines().count(), 3);
+    for line in sums.lines() {
+        let (digest, name) = line.split_once("  ").unwrap();
+        assert_eq!(
+            digest,
+            format!(
+                "{:x}",
+                Sha256::digest(std::fs::read(root.join(name)).unwrap())
+            )
+        );
+    }
+}
+
+#[tokio::test]
+async fn warm_account_params_are_recorded_from_the_real_serializer() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    for hint in [Some("oauth:anthropic:made-up-cache"), None] {
+        let hint = relay.warm_hint(hint).await;
+        relay
+            .select_with_hint(
+                "made-up-session",
+                "made-up-run",
+                "anthropic",
+                "made-up-model",
+                Some(30),
+                hint.as_deref(),
+                None,
+                Some("made-up-admission".into()),
+                || 100,
+            )
+            .await;
+        let params = fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(_, op, _)| op == "route.account_for")
+            .unwrap()
+            .2
+            .clone();
+        assert_eq!(params.get("warm_credential").is_some(), hint.is_some());
+        warm_vector(
+            if hint.is_some() {
+                "account-with-hint.json"
+            } else {
+                "account-without-hint.json"
+            },
+            &serde_json::to_vec(&params).unwrap(),
+        );
+    }
 }
 
 /// A fork attempt's account request carries exactly the head's frozen route, its own

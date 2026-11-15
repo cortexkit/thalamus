@@ -280,7 +280,14 @@ prompt.
   sends no second start. Starts wait in memory for an outbox writer so account selection
   never waits on the store; a process crash can lose a pending start, whose reservation
   routing then lets lapse. An auth plugin's `served` report becomes one `attempt`, with
-  the run, served account and credential ids, even without headers. When present, headers
+  the run, served account and credential ids, even without headers. Only after routing's
+  `role.describe` advertises `account_observe_success`, a report confirming the latest
+  admission's account and credential while its run is open also carries
+  `attempt_outcome: {status: "served"}`. This lets routing clear the block that admission
+  was retesting. Unknown capabilities or missing ids leave the plain attempt unchanged;
+  a report after the run ends sends no attempt. Reports reuse their event id on replay,
+  so routing applies a completed reply only once; a different reply on the same admission
+  has its own report sequence and event id. When present, headers
   have lowercased names and carry the known upstream origin. If the plugin served another
   account, the attempt names the reported account and credential (when supplied), but
   carries no headers or origin; a limit or refused-key report for another account is
@@ -338,6 +345,34 @@ prompt.
   read from the host's error, so it doesn't change. On Claude Code the run also counts
   one step whose usage nobody reported: Claude Code writes its own error row for the
   request the gateway answered itself.
+
+## Auth-plugin account questions
+
+OpenCode 2 and Pi auth plugins ask their session's routing accessor with
+`accountFor({provider, modelId, warmCredentialId?, refusals?})`; OpenCode 2 also
+accepts `hold_wait_max_s`. The accessor relays these to the module's
+`/oc2/routing` or `/pi/routing` endpoint as
+`{op: "account_for", provider, model, warm_credential?, hold_wait_max_s?, refusals?}`
+(OpenCode 2 also includes `session_id`; Pi uses its attached session scope).
+A non-empty string `warmCredentialId` becomes `warm_credential`; other values
+are silently omitted by the accessor. The module accepts only a non-empty string
+of at most 256 bytes, warning without the value when a supplied hint is malformed.
+
+The hint names the credential the session is already warm on: switching accounts
+can miss the provider's prompt cache and rewrite the whole conversation. The module
+forwards it on `route.account_for` only for the run's own model and only when routing
+advertises `account_warm_credential`. Routing alone decides whether it matters.
+Capabilities are learned by a background `role.describe` on the existing routing
+route, started at module startup and when a routing identity is first discovered.
+A question without a hint never waits for describe. A question with a valid hint
+can wait up to 300 ms for a pending read, within the account question's overall
+two-second routing budget, not in addition to it. If support is still unknown at
+that bound, the hint is omitted and one warning per routing identity records that
+fact without the value. A failed read is retried only on a later question after
+30 seconds; questions during that spacing do not wait.
+For a retried plugin request id, the first hint decision (including no hint) is kept
+with its admission attempt, so a retry after a module restart repeats the same
+question even if capabilities or the plugin's hint changed.
 
 ## Session cache policy (`cache_policy`)
 
@@ -461,8 +496,20 @@ output. Please continue and produce a user-visible response.]` (`host_code`
 `no_visible_output`), which it writes as a meta row of its own and merges into the user
 message before that answer. `session.read` with `include_display_facts`
 lists them as `host_parts` by stored part key, and the display row marks the same parts
-`host`. On OpenCode 2 a `tag_read` answer resolving into a native `synthetic` message says
-`host`; OpenCode 2's user messages have no per-part flag to mark. Pi marks nothing. Raw
+`host`. On OpenCode 2, only a native `synthetic` row whose entire text equals one of
+OpenCode 2.2.3's three fixed continuation sentences carries a code:
+`continued_after_interruption`, `continued_after_output_limit` or
+`continued_after_restart`. A delivery receipt naming a runner send excludes the row,
+even if its words match. Reads, display rows and `tag_read` name the same text part;
+other synthetic notes keep only the uncoded `tag_read` host fact. Compaction entries
+carry those three facts on pages and notices only after this process's Setup read
+`compaction-host-parts/v1` in the provider's catalog. The marks are outside every
+checksum and part digest; providers without the declaration receive the old bytes.
+Claude Code compaction entries use the journal's same part keys and only its two
+interrupt codes. Image notes remain unmarked there: they represent the person's
+attachment and must survive summaries, including a message whose only content is an
+image. Other Claude Code host facts remain read-only facts, not compaction marks.
+Pi marks nothing. Raw
 `session.history` entries carry no host facts. The facts are computed at each read and
 never stored, and model requests don't change.
 
@@ -670,7 +717,7 @@ part of it costs only a cache read.
   record, under the attempt's own run id.
 - **Accounts.** When routing admitted the head's account, each attempt asks routing for
   that account itself (`requested_account`, `hold_wait_max_s: 0`, a `fork:` conversation
-  key and admission id) when the plugin asks for its model request, before any model
+  key and admission id, without a `warm_credential` hint) when the plugin asks for its model request, before any model
   call. Another account, credential or tier, or a hold, is refused `fork_account_held`;
   any other routing refusal `fork_account_blocked`. Every admission is released with
   `run_finished`.

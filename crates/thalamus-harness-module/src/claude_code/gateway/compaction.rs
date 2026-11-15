@@ -289,6 +289,7 @@ struct Ready {
     messages: Vec<Message>,
     known: Vec<KnownMessage>,
     plan: crate::neutral::plan::HostPlan,
+    render_epoch: u32,
 }
 
 async fn restored(
@@ -343,7 +344,7 @@ async fn restored(
         .into_iter()
         .map(Message::parse)
         .collect::<Result<Vec<_>, _>>()?;
-    let plan = match sessions.compaction_step(session, now_ms()).await {
+    let (plan, render_epoch) = match sessions.compaction_step(session, now_ms()).await {
         Ok(Some(plan)) => plan,
         Ok(None) if !marked => return Ok(None),
         Ok(None) => {
@@ -365,6 +366,7 @@ async fn restored(
         messages,
         known,
         plan,
+        render_epoch,
     }))
 }
 
@@ -375,7 +377,12 @@ async fn rendered(
     rendering: &Rendering,
 ) -> Result<Option<Compacted>, Refused> {
     let render = || -> Result<Compacted, String> {
-        let mut out = anthropic::render_anthropic(&ready.messages, &ready.known, &ready.plan)?;
+        let mut out = anthropic::render_anthropic(
+            &ready.messages,
+            &ready.known,
+            &ready.plan,
+            ready.render_epoch,
+        )?;
         let (missing, unplaced) =
             anthropic::place_notes(&mut out, &rendering.notes, &rendering.sends)?;
         // Claude Code's own marker, with whatever lifetime it asks for, else the default.
