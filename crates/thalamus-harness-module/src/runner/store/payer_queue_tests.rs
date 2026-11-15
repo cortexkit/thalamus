@@ -175,6 +175,109 @@ fn opencode2_row(input: u64, output: u64) -> Value {
         "cache": {"read": 0, "write": 0}}})
 }
 
+#[test]
+fn payer_cache_split_vectors_are_recorded_through_the_real_intake() {
+    use rusqlite::types::ValueRef;
+    use sha2::{Digest, Sha256};
+
+    let rig = rig();
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/payer-cache-split-v1");
+    let rewrite = std::env::var_os("THALAMUS_WRITE_PAYER_CACHE_SPLIT_VECTORS").is_some();
+    let mut sums = String::new();
+    for (index, (name, suffix, parts, expected)) in [
+        (
+            "split.json",
+            "split",
+            json!({"cache_write_5m": 8192, "cache_write_1h": 16384}),
+            Some(r#"{"cache_write_1h_tokens":16384,"cache_write_5m_tokens":8192}"#),
+        ),
+        ("total-only.json", "total-only", json!({}), None),
+        (
+            "one-part-only.json",
+            "one-part-only",
+            json!({"cache_write_5m": 8192}),
+            None,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reference = format!("synthetic-runner-{suffix}");
+        let session = format!("ses_synthetic_{suffix}");
+        let attempt = format!("synthetic-attempt-{suffix}");
+        let step = format!("msg_synthetic_{suffix}");
+        rig.clock.store((index as u64 + 1) * 1000, Ordering::SeqCst);
+        rig.session(&reference, "opencode2", &session);
+        let mut usage = json!({"input": 128, "output": 256, "cache_read": 65536,
+            "cache_write": 24576});
+        usage
+            .as_object_mut()
+            .unwrap()
+            .extend(parts.as_object().unwrap().clone());
+        let mut report = primary(&attempt, 1, "completed", Some(usage));
+        report["credential_id"] = json!("synthetic-vault-anthropic-subscription");
+        report["account_id"] = json!("synthetic-anthropic-account");
+        report["user_message_id"] = json!(format!("synthetic-user-{suffix}"));
+        rig.report(&reference, report);
+        assert_eq!(
+            rig.queued(&reference).as_slice(),
+            std::slice::from_ref(&attempt)
+        );
+        let mut transcript = opencode2_row(128, 256);
+        transcript["tokens"]["cache"] = json!({"read": 65536, "write": 24576});
+        rig.stored(&reference, &step, transcript);
+        assert!(rig.queued(&reference).is_empty());
+        assert_eq!(rig.store.payer_drain(&rig.payer).unwrap(), 1);
+
+        // Read every stored column, including SQL NULLs and the store-assigned fields,
+        // so the samples describe payer.db rather than the in-memory row serializer.
+        let stored = rig
+            .payer_db
+            .with_read(|conn| {
+                let mut query = conn.prepare("SELECT * FROM payer_record WHERE attempt_id=?1")?;
+                let columns: Vec<String> = query
+                    .column_names()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                query.query_row([&attempt], |row| {
+                    let mut object = serde_json::Map::new();
+                    for (index, name) in columns.iter().enumerate() {
+                        let value = match row.get_ref(index)? {
+                            ValueRef::Null => Value::Null,
+                            ValueRef::Integer(value) => json!(value),
+                            ValueRef::Text(value) => json!(std::str::from_utf8(value).unwrap()),
+                            other => panic!("unexpected payer column type: {name}: {other:?}"),
+                        };
+                        object.insert(name.clone(), value);
+                    }
+                    Ok(Value::Object(object))
+                })
+            })
+            .unwrap();
+        assert_eq!(stored["request_kind"], "main");
+        assert_eq!(stored["step_ref"], step);
+        assert_eq!(stored["usage_json"], json!(expected));
+        let bytes = serde_json::to_vec_pretty(&stored).unwrap();
+        sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(&bytes)));
+        if rewrite {
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join(name), &bytes).unwrap();
+        } else {
+            assert_eq!(std::fs::read(root.join(name)).unwrap(), bytes, "{name}");
+        }
+    }
+    if rewrite {
+        std::fs::write(root.join("SHA256SUMS"), sums).unwrap();
+    } else {
+        assert_eq!(
+            std::fs::read_to_string(root.join("SHA256SUMS")).unwrap(),
+            sums
+        );
+    }
+}
+
 fn kinds_of(rows: &[Row]) -> Vec<(String, String, Option<String>)> {
     rows.iter()
         .map(|row| {

@@ -24,6 +24,169 @@ fn usage_of(report: &Report) -> Value {
     serde_json::from_str(&report::usage_json(report)).unwrap()
 }
 
+fn assert_main_split(usage: Value, expected: &str) {
+    let report = with_usage("synthetic-cache-split", usage);
+    for harness in ["opencode", "pi"] {
+        let row = Row::main(
+            &report,
+            harness,
+            "synthetic-session",
+            Some("synthetic-step".into()),
+        );
+        assert_eq!(row.usage_json.as_deref(), Some(expected), "{harness}");
+        let parsed: Value = serde_json::from_str(row.usage_json.as_deref().unwrap()).unwrap();
+        let object = parsed.as_object().unwrap();
+        assert_eq!(object.len(), 2);
+        assert!(object["cache_write_5m_tokens"].as_u64().is_some());
+        assert!(object["cache_write_1h_tokens"].as_u64().is_some());
+    }
+}
+
+#[test]
+fn main_cache_split_is_exactly_the_two_reported_parts() {
+    assert_main_split(
+        json!({"input": 123, "output": 45, "cache_read": 600, "cache_write": 700,
+            "cache_write_5m": 300, "cache_write_1h": 400, "reasoning": 20,
+            "reasoning_included_in_output": true}),
+        r#"{"cache_write_1h_tokens":400,"cache_write_5m_tokens":300}"#,
+    );
+    assert_main_split(
+        json!({"cache_write_5m": 300, "cache_write_1h": 400}),
+        r#"{"cache_write_1h_tokens":400,"cache_write_5m_tokens":300}"#,
+    );
+}
+
+#[test]
+fn main_cache_split_leaves_missing_parts_null() {
+    for usage in [
+        json!({"cache_write": 700}),
+        json!({"cache_write_5m": 300}),
+        json!({"cache_write_1h": 400}),
+        json!({"cache_write": 700, "cache_write_5m": 300}),
+        json!({"cache_write": 700, "cache_write_1h": 400}),
+        json!({"cache_write_5m": -1, "cache_write_1h": 400}),
+        json!({"cache_write_5m": 300, "cache_write_1h": 1.5}),
+    ] {
+        let report = with_usage("synthetic-incomplete-split", usage.clone());
+        for harness in ["opencode", "pi"] {
+            assert_eq!(
+                Row::main(&report, harness, "synthetic-session", None).usage_json,
+                None,
+                "{harness}: {usage}"
+            );
+        }
+    }
+}
+
+#[test]
+fn main_cache_split_keeps_reported_zero_parts() {
+    assert_main_split(
+        json!({"cache_write": 400, "cache_write_5m": 0, "cache_write_1h": 400}),
+        r#"{"cache_write_1h_tokens":400,"cache_write_5m_tokens":0}"#,
+    );
+    assert_main_split(
+        json!({"cache_write": 300, "cache_write_5m": 300, "cache_write_1h": 0}),
+        r#"{"cache_write_1h_tokens":0,"cache_write_5m_tokens":300}"#,
+    );
+}
+
+#[test]
+fn main_cache_split_keeps_disagreeing_parts_and_warns_with_the_counts() {
+    use std::collections::BTreeMap;
+
+    type Events = Vec<(tracing::Level, BTreeMap<String, String>)>;
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Events>>);
+    impl crate::test_tracing::Capture for Logs {
+        fn event(&self, event: &tracing::Event<'_>) {
+            if event.metadata().target() != "payer" {
+                return;
+            }
+            struct Fields(BTreeMap<String, String>);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.insert(field.name().into(), format!("{value:?}"));
+                }
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    self.0.insert(field.name().into(), value.into());
+                }
+            }
+            let mut fields = Fields(BTreeMap::new());
+            event.record(&mut fields);
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), fields.0));
+        }
+    }
+
+    let logs = Logs::default();
+    let _capture = crate::test_tracing::enter(logs.clone());
+    let report = with_usage(
+        "synthetic-disagreeing-split",
+        json!({"cache_write": 900, "cache_write_5m": 300, "cache_write_1h": 400}),
+    );
+    let row = Row::main(&report, "opencode", "synthetic-disagreeing-session", None);
+    assert_eq!(
+        row.usage_json.as_deref(),
+        Some(r#"{"cache_write_1h_tokens":400,"cache_write_5m_tokens":300}"#)
+    );
+    let events = logs.0.lock().unwrap();
+    assert_eq!(events.len(), 1, "one warning for the inconsistent report");
+    let (level, fields) = &events[0];
+    assert_eq!(*level, tracing::Level::WARN);
+    assert_eq!(fields["session"], "synthetic-disagreeing-session");
+    assert_eq!(fields["attempt_id"], "synthetic-disagreeing-split");
+    assert_eq!(fields["cache_write"], "900");
+    assert_eq!(fields["cache_write_5m"], "300");
+    assert_eq!(fields["cache_write_1h"], "400");
+    assert_eq!(
+        fields.len(),
+        6,
+        "only identifiers, counts and the message are logged"
+    );
+}
+
+#[test]
+fn main_cache_split_does_not_change_claude_code_rows() {
+    let report = with_usage(
+        "synthetic-claude-split",
+        json!({"cache_write_5m": 300, "cache_write_1h": 400}),
+    );
+    assert_eq!(
+        Row::main(
+            &report,
+            "claude-code",
+            "synthetic-session",
+            Some("synthetic-request".into())
+        )
+        .usage_json,
+        None
+    );
+}
+
+#[test]
+fn main_cache_split_does_not_change_row_less_bytes() {
+    let mut report = with_usage(
+        "synthetic-keep-warm",
+        json!({"input": 1, "output": 2, "cache_read": 3, "cache_write": 7,
+            "cache_write_5m": 3, "cache_write_1h": 4, "reasoning": 5,
+            "reasoning_included_in_output": true}),
+    );
+    report.request_kind = "keep_warm".into();
+    let row = Row::row_less(&report, "opencode", "synthetic-session", kinds::KEEP_WARM);
+    assert_eq!(
+        row.usage_json.as_deref(),
+        Some(
+            r#"{"cache_write_1h_tokens":4,"cache_write_5m_tokens":3,"reasoning_included_in_output":true,"usage":{"cache_write_tokens":7,"cached_input_tokens":3,"input_tokens":1,"output_tokens":2,"reasoning_tokens":5}}"#
+        )
+    );
+}
+
 #[test]
 fn a_billing_report_is_read_and_its_cache_facts_are_ignored() {
     let mut value = report::stand_in("a1", "primary", "completed");
