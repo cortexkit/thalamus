@@ -851,9 +851,11 @@ impl Runner {
             Some(_) => self.next_shown_numbers(&session_ref).await,
             None => Ok(None),
         };
+        super::send_clock::mark("template");
         let send_gate = self.send_gate(&session_ref).await;
         // The send gate serializes intake even while host I/O releases the session lock.
         let mut _guard = Some(self.lock(&session_ref).await);
+        super::send_clock::mark("gate");
         let object = params.as_object().cloned().unwrap_or_default();
         // An unkeyed send is refused first, by who sent it, before any other check reads
         // the send. Only the session record is read; nothing is written.
@@ -1054,6 +1056,7 @@ impl Runner {
         // A prompt to a running session passes the plan's `pre_user` hooks before the
         // record holding it is written, and only once: a retried send was answered from
         // that record above.
+        super::send_clock::mark("checks");
         let prompt = match &record {
             Some(session) if !session.step_items.is_empty() => {
                 self.session_io_host(
@@ -1065,6 +1068,7 @@ impl Runner {
             }
             _ => prompt,
         };
+        super::send_clock::mark("hook");
         match record {
             None => {
                 self.admit(
@@ -2294,6 +2298,7 @@ impl Runner {
             }
             Ok(())
         };
+        super::send_clock::mark("prepare");
         match &base {
             None => self.store.write(session_ref, |tx| {
                 tx.put_session(&session, now)?;
@@ -2311,6 +2316,7 @@ impl Runner {
             }
         }
         self.publish_billing_change(base.as_deref().map(billing::declared_part), &session)?;
+        super::send_clock::mark("write");
         // The conformance kit's Admitted and SendRecorded crash points both fire here:
         // after the transaction above has durably written the session, this send and its
         // run, and before the prompt is handed to the host. A crash here must leave the
@@ -2361,6 +2367,7 @@ impl Runner {
             }
             _ => false,
         };
+        super::send_clock::mark("routing");
         // Most hosts take the prompt first and then stop the running turn; a host that
         // drops a prompt posted before its interrupt takes it after.
         let interrupt_first = interrupting && self.host_for(&session)?.interrupts_before_delivery();
@@ -2388,6 +2395,7 @@ impl Runner {
         if interrupting && !interrupt_first {
             self.interrupt_host(session_ref, guard, &session).await?;
         }
+        super::send_clock::mark("deliver");
         self.observe_locked(session_ref, guard).await;
         let (session, send, run) = self.store.read(session_ref, |tx| {
             let send: SendRecord = tx.send(&send_id)?.expect("send was written");
@@ -2398,7 +2406,9 @@ impl Runner {
                 run,
             ))
         })?;
-        Ok(self.reply_for(&session, &send, run.as_ref()))
+        let reply = self.reply_for(&session, &send, run.as_ref());
+        super::send_clock::mark("observe");
+        Ok(reply)
     }
 
     /// Stop the session's running turn on its host, for an interrupting send. A failed

@@ -15,6 +15,7 @@ mod attachments;
 mod billing;
 mod cache_policy;
 pub(crate) mod compaction;
+mod send_clock;
 // Test-only crash points for the conformance kit; see the module's doc.
 mod admission;
 pub(crate) mod call_identity;
@@ -2403,8 +2404,13 @@ impl Runner {
         body: &[u8],
         deadline: tokio::time::Instant,
     ) -> Result<String, Refusal> {
-        self.dispatch_with_notice(binding, body, deadline, false)
-            .await
+        // Boxed, so the clock's wrapper holds a pointer and not the request's whole
+        // future: a send's future is tens of kilobytes, and a debug build sets stack
+        // aside for it again at every wrapper that holds it by value.
+        send_clock::timed(Box::pin(
+            self.dispatch_with_notice(binding, body, deadline, false),
+        ))
+        .await
     }
 
     async fn dispatch_with_notice(
@@ -2543,6 +2549,13 @@ impl Runner {
             self.wait_for_recovery(&binding.session_ref()?, deadline)
                 .await?;
         }
+        // From here a send is timed part by part until it answers (`send_clock`).
+        if method == ops::SESSION_SEND {
+            if let Ok(reference) = binding.session_ref() {
+                send_clock::begin(&reference);
+            }
+        }
+        send_clock::mark("admit");
         if method == ops::SESSION_ADOPT {
             // Adopt reads nothing of the history but where it stands, and a head moved in
             // with a long history is still being taken in when its owner adopts it: that
@@ -2565,10 +2578,12 @@ impl Runner {
                 self.catch_up(&reference).await;
             }
         }
+        send_clock::mark("catch_up");
         if matches!(method, ops::SESSION_SEND | ops::SESSION_USER_COMMAND) {
             let reference = binding.session_ref()?;
             self.awaken(&reference).await?;
         }
+        send_clock::mark("awaken");
         // The future of a request is as large as the largest operation it can await, and
         // every caller holding one carries that size. A send, a host start and a stop-all
         // need far more state than the other operations (a send's is about 25 KB, several
