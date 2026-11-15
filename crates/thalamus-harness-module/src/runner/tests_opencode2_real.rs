@@ -14529,8 +14529,11 @@ async fn real_opencode2_fork_extends_a_request_built_past_a_marker() {
     fork_marker_proof(false).await;
 }
 
-/// A fork past a marker must reproduce both a kept tool result below the marker and
-/// a new tool result above it, just as the head's request carried each one.
+/// A compaction marker is the row OpenCode writes where a compaction view cuts the
+/// session's history: its requests start from that row, and the plugin puts back the
+/// rows the view still keeps below it. A fork past a marker must reproduce both a kept
+/// tool result below the marker and a new tool result above it, just as the head's
+/// request carried each one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_fork_keeps_tool_results_on_both_sides_of_a_marker() {
