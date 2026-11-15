@@ -690,6 +690,8 @@ struct Spent {
     /// boundary), putting back the earlier messages the view still keeps. Zero on a
     /// session without a compaction provider.
     view: u64,
+    /// The parts of `view`; all zero on a request that wasn't rendered from a view.
+    view_parts: compaction::ViewSpent,
     /// Placing the plan's system text, tools, notes and output cap.
     render: u64,
     /// What follows the rendering: telling the session which notes found no place, and
@@ -734,6 +736,10 @@ impl Spent {
             plan_us = self.plan, view_us = self.view, render_us = self.render,
             strips_us = self.strips, floor_us = self.floor, check_us = self.check,
             account_us = ?account,
+            view_restore_us = self.view_parts.restore, view_hash_us = self.view_parts.hash,
+            view_known_us = self.view_parts.known, view_asks = self.view_parts.asks,
+            view_prepare_us = self.view_parts.prepare, view_step_us = self.view_parts.step,
+            view_render_us = self.view_parts.render,
             "gateway step");
     }
 }
@@ -817,6 +823,7 @@ async fn serve(
                 None
             };
             if let Some(compacted) = &compacted {
+                spent.view_parts = compacted.spent;
                 if !compacted.missing.is_empty() {
                     state
                         .sessions

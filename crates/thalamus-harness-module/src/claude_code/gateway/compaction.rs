@@ -98,6 +98,39 @@ pub(super) struct Compacted {
     pub missing: Vec<String>,
     /// The call key of every turn note whose call's result the request doesn't carry.
     pub unplaced: Vec<String>,
+    /// Where the time went.
+    pub spent: ViewSpent,
+}
+
+/// Where the time of rendering a request from its view went, each part in microseconds.
+/// The parts are in the order they happen.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ViewSpent {
+    /// Finding the request's messages, and putting back the ones before a compaction
+    /// marker when the request starts with one.
+    pub restore: u64,
+    /// Hashing each message as Claude Code hashes it.
+    pub hash: u64,
+    /// Finding each message's entry in the session's history, with the waits for the
+    /// session file to hold the newest ones.
+    pub known: u64,
+    /// How many times the history was asked before it knew every message: 1 when the
+    /// session file already held them all.
+    pub asks: u32,
+    /// Writing the request as the model sees it and walking its messages.
+    pub prepare: u64,
+    /// The session's compaction step, which answers the render plan.
+    pub step: u64,
+    /// Rendering the plan over the messages, placing notes and cache markers.
+    pub render: u64,
+}
+
+/// The time since `mark` in microseconds; `mark` moves to now.
+fn lap(mark: &mut Instant) -> u64 {
+    let now = Instant::now();
+    let spent = u64::try_from(now.duration_since(*mark).as_micros()).unwrap_or(u64::MAX);
+    *mark = now;
+    spent
 }
 
 /// A marker taken out of a request's first message.
@@ -220,21 +253,24 @@ async fn refuse(sessions: &dyn GatewaySessions, session: &str, why: String) -> R
 }
 
 /// What the session's history knows of each of `hashes`, asked again until it knows them
-/// all or [`NEWEST_WAIT`] has passed. `Err` names why not.
+/// all or [`NEWEST_WAIT`] has passed, with how many times it was asked. `Err` names why
+/// not.
 async fn known(
     sessions: &dyn GatewaySessions,
     session: &str,
     hashes: &[String],
-) -> Result<Vec<KnownMessage>, String> {
+) -> Result<(Vec<KnownMessage>, u32), String> {
     let started = Instant::now();
+    let mut asks = 0u32;
     loop {
+        asks = asks.saturating_add(1);
         let known = sessions.known_messages(session, hashes).await?;
         if known.len() != hashes.len() {
             return Err("the session's history answered for another number of messages".into());
         }
         let unknown = known.iter().position(Option::is_none);
         let Some(unknown) = unknown else {
-            return Ok(known.into_iter().flatten().collect());
+            return Ok((known.into_iter().flatten().collect(), asks));
         };
         if started.elapsed() >= NEWEST_WAIT {
             return Err(format!(
@@ -290,6 +326,7 @@ struct Ready {
     known: Vec<KnownMessage>,
     plan: crate::neutral::plan::HostPlan,
     render_epoch: u32,
+    spent: ViewSpent,
 }
 
 async fn restored(
@@ -298,6 +335,8 @@ async fn restored(
     body: &[u8],
 ) -> Result<Option<Ready>, Unrestored> {
     let session = hosted.session_ref.as_str();
+    let mut mark = Instant::now();
+    let mut spent = ViewSpent::default();
     let (span, mut sent) = split(body)?;
     let taken = match sent.first() {
         Some(first) => taken_marker(first)?,
@@ -318,6 +357,7 @@ async fn restored(
         messages.extend(sent.drain(1..));
         sent = messages;
     }
+    spent.restore = lap(&mut mark);
     // Each message's entry is named by Claude Code's hash of it as Claude Code sends it.
     let hashes = sent
         .iter()
@@ -327,7 +367,10 @@ async fn restored(
                 .map_err(|_| "a message of the request is not JSON".to_owned())
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let known = known(sessions, session, &hashes).await?;
+    spent.hash = lap(&mut mark);
+    let (known, asks) = known(sessions, session, &hashes).await?;
+    spent.known = lap(&mut mark);
+    spent.asks = asks;
     // The tools and messages as the model sees them, and on a session whose host-text
     // rules say so, without the continuations a run's output cap held and Claude Code's
     // image notes, as the history reads the messages.
@@ -344,6 +387,7 @@ async fn restored(
         .into_iter()
         .map(Message::parse)
         .collect::<Result<Vec<_>, _>>()?;
+    spent.prepare = lap(&mut mark);
     let (plan, render_epoch) = match sessions.compaction_step(session, now_ms()).await {
         Ok(Some(plan)) => plan,
         Ok(None) if !marked => return Ok(None),
@@ -360,6 +404,7 @@ async fn restored(
             }))
         }
     };
+    spent.step = lap(&mut mark);
     Ok(Some(Ready {
         body,
         span,
@@ -367,6 +412,7 @@ async fn restored(
         known,
         plan,
         render_epoch,
+        spent,
     }))
 }
 
@@ -377,6 +423,7 @@ async fn rendered(
     rendering: &Rendering,
 ) -> Result<Option<Compacted>, Refused> {
     let render = || -> Result<Compacted, String> {
+        let mut mark = Instant::now();
         let mut out = anthropic::render_anthropic(
             &ready.messages,
             &ready.known,
@@ -394,10 +441,15 @@ async fn rendered(
             .unwrap_or_else(|| br#"{"type":"ephemeral"}"#.to_vec());
         anthropic::cache_markers(&mut out, anthropic::run_start(&ready.messages), &marker)?;
         let messages: Vec<Vec<u8>> = out.into_iter().map(|message| message.bytes).collect();
+        let body = spliced(&ready.body, &ready.span, &messages)?;
         Ok(Compacted {
-            body: spliced(&ready.body, &ready.span, &messages)?,
+            body,
             missing,
             unplaced,
+            spent: ViewSpent {
+                render: lap(&mut mark),
+                ..ready.spent
+            },
         })
     };
     match render() {
