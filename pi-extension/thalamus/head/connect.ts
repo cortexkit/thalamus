@@ -180,6 +180,24 @@ export function isOutage(error: unknown) {
   return error !== null && typeof error === "object" && (error as { [OUTAGE]?: boolean })[OUTAGE] === true;
 }
 
+// Where one answered request's time went, in microseconds: from sending it to the
+// response's headers, reading the response's body, and parsing it; `chars` is the
+// answer's length as read. `holder` is what the holder process in front of the module
+// says the request spent there, receiving its body and waiting for the module's answer
+// (its two timing headers); both lie inside `headers_us`. A direct connection has none.
+export type Exchange = { headers_us: number; body_us: number; parse_us: number; chars: number; holder?: { body_us: number; forward_us: number } };
+// Kept beside each answer, so the answer itself stays exactly what the module sent.
+const exchanges = new WeakMap<object, Exchange>();
+// The exchange that brought `answer`, when `answer` came from a head route.
+export const exchangeOf = (answer: unknown): Exchange | undefined =>
+  answer !== null && typeof answer === "object" ? exchanges.get(answer) : undefined;
+const microsSince = (began: number) => Math.round((performance.now() - began) * 1000);
+// A timing header's value, when the response carries a whole number there.
+function headerMicros(response: Response, name: string): number | undefined {
+  const value = Number(response.headers?.get?.(name) ?? Number.NaN);
+  return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
 // One request to a head route. The answer is the module's JSON, checked here only for its
 // envelope and, for an open, for the fields the connector needs: it is untyped at this
 // boundary, and `HeadConnection` gives each route's answer its declared type, whose
@@ -194,6 +212,7 @@ async function post(credentials: Credentials, request: Prepared,
   try {
     return await within((async () => {
       let response: Response;
+      const sent = performance.now();
       try {
         response = await fetchImpl(credentials.origin + path, {
           method: "POST", redirect: "error", signal: controller.signal,
@@ -209,6 +228,8 @@ async function post(credentials: Credentials, request: Prepared,
         throw response.status >= 500 ? outageFailure(refused) : refused;
       }
       answered();
+      const headers_us = microsSince(sent);
+      const reading = performance.now();
       const reader = response.body?.getReader();
       if (!reader) throw failure("invalid_head_reply");
       const chunks: Uint8Array[] = [];
@@ -230,7 +251,16 @@ async function post(credentials: Credentials, request: Prepared,
       } finally {
         await reader.cancel();
       }
-      const reply = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const text = Buffer.concat(chunks).toString("utf8");
+      const body_us = microsSince(reading);
+      const parsing = performance.now();
+      const reply = JSON.parse(text);
+      if (reply !== null && typeof reply === "object") {
+        const exchange: Exchange = { headers_us, body_us, parse_us: microsSince(parsing), chars: text.length };
+        const [held, forwarded] = [headerMicros(response, "x-thalamus-holder-body-us"), headerMicros(response, "x-thalamus-holder-forward-us")];
+        if (held !== undefined && forwarded !== undefined) exchange.holder = { body_us: held, forward_us: forwarded };
+        exchanges.set(reply, exchange);
+      }
       if (reply?.protocol_version !== 4 || reply.request_id !== request.requestId) throw failure("invalid_head_reply");
       if (reply.accepted === false) {
         const error: CodedError & { field?: string } = failure(/^[a-z][a-z0-9_]{0,63}$/.test(reply.reason ?? "") ? reply.reason : "invalid_head_reply");

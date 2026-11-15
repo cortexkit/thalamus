@@ -113,6 +113,7 @@ export function registerWindow(pi: ExtensionAPI,
         entries: (messages ?? event?.messages ?? []).length,
         // The renderer renders each request afresh; it never reuses an earlier one.
         view_version: timing.view_version!, cached: false,
+        ...(timing.parts_us ? { parts_us: timing.parts_us } : {}),
       });
       // A message the module gave Pi with its command mark goes to the model without it,
       // in a request rendered from a plan and in one Pi built alike (head/mark.ts).

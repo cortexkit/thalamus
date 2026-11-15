@@ -4,7 +4,7 @@ import { load } from "../vendor/compaction-view/index.mjs";
 import { readPiPackage, SUPPORTED_VERSIONS } from "./bootstrap.ts";
 import { blockId, renderWithPlan } from "./plan.ts";
 import type { Row, ToMessages } from "./plan.ts";
-import { OUTAGE_MS } from "./connect.ts";
+import { exchangeOf, OUTAGE_MS } from "./connect.ts";
 import type { HeadConnection } from "./connect.ts";
 import type { AgentMessage, ContentBlock, EntryOf, SessionEntry, SessionManager, TextBlock, ToolResultMessage } from "../host.ts";
 import type { HostPlan, PlanItem, Ride, TurnNote } from "../wire.ts";
@@ -15,7 +15,12 @@ export type Clean = (text: string) => string;
 // Pi's own helpers the renderer uses, from the running Pi.
 export type PiHelpers = { toMessages: ToMessages };
 // How long a request's render waited on the module, and the view it rendered from.
-export type Timing = { wait_ms?: number; view_version?: number | null };
+// `parts_us` says where the time went, in microseconds by part, when the module's answer
+// came over a real connection: `headers`, `body` and `parse` of that exchange,
+// `answer_chars` (the answer's length), the holder's `holder_body` and `holder_forward`,
+// then the extension's own work: `rows` (walking Pi's entries the plan names), `plan`
+// (rendering them) and `rides` (placing messages delivered with a tool's result).
+export type Timing = { wait_ms?: number; view_version?: number | null; parts_us?: Record<string, number> };
 // The parts of a session manager the renderer reads.
 export type EntryReader = Pick<SessionManager, "getLeafId" | "getEntry">;
 
@@ -419,6 +424,18 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       const answer = await bounded(connection.step(request, Math.max(1, limit.at - now())), limit);
       timing.wait_ms = now() - asked;
       timing.view_version = Number.isSafeInteger(answer?.view_version) ? answer.view_version : null;
+      const exchange = exchangeOf(answer);
+      if (exchange) {
+        timing.parts_us = { headers: exchange.headers_us, body: exchange.body_us, parse: exchange.parse_us, answer_chars: exchange.chars };
+        if (exchange.holder) Object.assign(timing.parts_us, { holder_body: exchange.holder.body_us, holder_forward: exchange.holder.forward_us });
+      }
+      // Ends a part of the extension's own work: its time since the part before it.
+      let mark = performance.now();
+      const part = (name: string) => {
+        const ended = performance.now();
+        if (timing.parts_us) timing.parts_us[name] = Math.round((ended - mark) * 1000);
+        mark = ended;
+      };
       if (typeof answer?.refused === "string") {
         throw Object.assign(failure(answer.refused), { fromModule: true });
       }
@@ -436,8 +453,15 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
         return withRides(messages, items, contextOwners(messages, items, manager));
       }
       const cleaner = await clean();
-      const rendered = renderWithPlan(activeRows(manager, answer.plan), answer.plan, { clean: cleaner, toMessages: helpers.toMessages });
-      return withRides(rendered.messages, answer.plan.items, rendered.owners);
+      // The parts timed below start here, after the answer's notes were taken.
+      mark = performance.now();
+      const rows = activeRows(manager, answer.plan);
+      part("rows");
+      const rendered = renderWithPlan(rows, answer.plan, { clean: cleaner, toMessages: helpers.toMessages });
+      part("plan");
+      const messages = withRides(rendered.messages, answer.plan.items, rendered.owners);
+      part("rides");
+      return messages;
     } catch (error) {
       const thrown = error as { fromModule?: boolean; code?: unknown; message?: unknown } | null | undefined;
       if (!thrown?.fromModule) {

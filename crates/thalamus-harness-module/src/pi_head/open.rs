@@ -89,6 +89,11 @@ fn answered_once(path: &str) -> bool {
     )
 }
 
+/// `time` in whole microseconds, for the exchange timings the module logs.
+fn micros(time: std::time::Duration) -> u64 {
+    u64::try_from(time.as_micros()).unwrap_or(u64::MAX)
+}
+
 pub struct Endpoint {
     runner: Arc<Runner>,
     host: Arc<PiHeadHost>,
@@ -301,6 +306,7 @@ impl Endpoint {
 
     /// A request already admitted by its credential.
     async fn admitted(&self, path: &str, value: Value) -> (StatusCode, Value) {
+        let arrived = std::time::Instant::now();
         let session = value["session_id"].as_str().unwrap_or_default();
         // Refused before any handler runs, as "module unavailable" rather than as a route's
         // own refusal, so the request reaches nothing in the runner.
@@ -351,16 +357,40 @@ impl Endpoint {
             }
             // A route with effects answers a repeat of one request id (a retry after a
             // lost reply) with the answer it gave, rather than running again.
-            match crate::runner::answers::request_id(&value).filter(|_| answered_once(path)) {
-                Some(id) => {
-                    self.runner
-                        .answer_once(&reference, path, id, || {
-                            self.request(&reference, session, path, value.clone())
-                        })
-                        .await
-                }
-                None => self.request(&reference, session, path, value.clone()).await,
+            let admitted = arrived.elapsed();
+            // The microseconds the route's own handler took, set when it returns.
+            let handled = std::sync::atomic::AtomicU64::new(0);
+            let handle = || async {
+                let started = std::time::Instant::now();
+                let answer = self.request(&reference, session, path, value.clone()).await;
+                handled.store(
+                    micros(started.elapsed()),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                answer
+            };
+            let result =
+                match crate::runner::answers::request_id(&value).filter(|_| answered_once(path)) {
+                    Some(id) => self.runner.answer_once(&reference, path, id, handle).await,
+                    None => handle().await,
+                };
+            // A model request's exchange is logged part by part, as OpenCode 2's is: the
+            // `step answer` line times only the handler, and keeping the answer for a
+            // retry happens around it.
+            if path == shim_v4::PI_STEP {
+                let handler = handled.load(std::sync::atomic::Ordering::Relaxed);
+                let answered = arrived.elapsed();
+                crate::logging::step_exchange(
+                    session,
+                    [
+                        micros(admitted),
+                        handler,
+                        micros(answered.saturating_sub(admitted)).saturating_sub(handler),
+                        0,
+                    ],
+                );
             }
+            result
         };
         if result == Err(crate::pi_head::RECOVERING) {
             // A held Pi this module instance hasn't adopted yet: not a refusal, its
@@ -523,9 +553,11 @@ impl Endpoint {
                 self.runner.refuse_step(reference, reason);
                 return Ok(json!({}));
             }
-            // How long a model request's render took, logged once per request.
+            // How long a model request's render took, logged once per request, and
+            // where that time went when the extension says.
             shim_v4::PI_STEP_RENDERED => {
                 crate::logging::step_render(session, &value)?;
+                crate::logging::step_render_parts(session, &value);
                 return Ok(json!({}));
             }
             // Pi is writing a compaction marker: its text and checkpoint, when the runner
@@ -610,7 +642,7 @@ impl Endpoint {
             Err(crate::pi_head::RECOVERING) => return Err(crate::pi_head::RECOVERING),
             Err(reason) => return Ok(json!({"refused": reason})),
         }
-        phases.mark("journal");
+        phases.mark("bring_in");
         // A landing that can't be recorded refuses the request, which never goes out
         // without it. Sends going out as turn notes land here too, on a model the auth
         // plugin said takes them.

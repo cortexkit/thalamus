@@ -160,6 +160,9 @@ export type StepRenderedBody = {
   entries: number;
   view_version: number | null;
   cached: boolean;
+  // Where the render's time went, in microseconds by part (`Timing.parts_us` in
+  // head/step.ts names the parts). Absent when the answer came over no real connection.
+  parts_us?: Record<string, number>;
 };
 
 // POST /pi/surface (`Runner::run_surface`): the tools and system text a run must use.
