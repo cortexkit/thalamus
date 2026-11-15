@@ -54,6 +54,9 @@ CORPUS_REPLAYS: set[str] = set()
 # run by hand on a machine that has the program, and their fake-backed siblings are the
 # CI gate. Kept apart from CORPUS_REPLAYS because what they need is different.
 LOCAL_HOST_BINARY = {
+    # A move script's marker must bound the first real OpenCode turn without replacing
+    # the provider's moved view or changing its cached request prefix.
+    "thalamus-harness-module runner::tests_opencode2_real::moved_script_marker::real_opencode2_a_moved_head_with_a_script_marker",
     # Private pinned hosts expose the effective bootstrap config/runtime; no operator state or quota.
     "thalamus-harness-pi host::tests::real_pi_bootstrap_config",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery",

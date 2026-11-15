@@ -14,6 +14,7 @@ mod aft_notices;
 mod agent_streams;
 mod long_session_cost;
 mod moved_rows;
+mod moved_script_marker;
 mod number_fill;
 pub(super) mod plan_view_record;
 mod tool_result_views;
