@@ -116,6 +116,8 @@ fn describe_declares_exactly_the_served_groups_and_the_delete_extension() {
 mod media_refs_reads;
 #[path = "tests_output_refs.rs"]
 mod output_references;
+#[path = "tests_moved_rows.rs"]
+mod moved_rows;
 
 pub(super) fn worker_plan() -> Value {
     let text = std::fs::read_to_string(concat!(

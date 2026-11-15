@@ -25,6 +25,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use thalamus_harness_opencode::v2::Client;
 
+pub(crate) mod moved;
 mod schedule;
 
 /// Messages per page read from the server, and per batch handed to the runner.
@@ -79,6 +80,9 @@ pub struct Driver {
     /// Per session, the newest durable sequence of its events the stream delivered: where
     /// a read of the session's log starts after the stream drops ([`Self::connected`]).
     seqs: Mutex<HashMap<String, u64>>,
+    /// Per session, the moved rows file a pass refused ([`moved`]), until a later check
+    /// passes or the file is gone.
+    refused: Mutex<HashMap<String, moved::Refused>>,
     /// For tests: `true` keeps the event stream down (it is left, and not connected
     /// again until this is `false`), and how many times it connected.
     #[cfg(test)]
@@ -97,6 +101,7 @@ impl Driver {
             handed: Mutex::new(HashMap::new()),
             rewritten: Mutex::new(HashMap::new()),
             seqs: Mutex::new(HashMap::new()),
+            refused: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
             #[cfg(test)]
             stream_down: tokio::sync::watch::channel(false).0,
@@ -343,6 +348,7 @@ impl Driver {
         self.handed.lock().unwrap().remove(native);
         self.rewritten.lock().unwrap().remove(native);
         self.seqs.lock().unwrap().remove(native);
+        self.refused.lock().unwrap().remove(native);
     }
 
     /// Whether a step of `native` needs a pass before it reads the session: `false` only
@@ -466,9 +472,29 @@ impl Driver {
             .map_err(|refusal| stored(format!("{refusal:?}")))?
             .ok_or_else(|| stored("session_missing".into()))?;
         // Newest first, back to the newest message the runner holds.
-        let newest_held = runner
+        let mut newest_held = runner
             .newest_stored_mid(&reference)
             .map_err(|error| stored(error.to_string()))?;
+        // A session moved in whose history waits in a rows file takes the file in first,
+        // so the list below stops at the file's last message instead of reading the whole
+        // session ([`moved`]). The check's read of the server's newest page is this list's
+        // first page.
+        let mut first_page = Box::pin(self.moved_rows(
+            &runner,
+            &client,
+            native,
+            &reference,
+            &record.lineage,
+            newest_held.as_deref(),
+            read_at,
+        ))
+        .await?;
+        let took_file = first_page.is_some();
+        if took_file {
+            newest_held = runner
+                .newest_stored_mid(&reference)
+                .map_err(|error| stored(error.to_string()))?;
+        }
         let mut fresh = Vec::new();
         let mut survivor = None;
         // What the server lists just older than the survivor: the rest of the page it was
@@ -482,10 +508,13 @@ impl Driver {
         let started = std::time::Instant::now();
         'pages: loop {
             let size = if cursor.is_none() { FIRST_PAGE } else { PAGE };
-            let (rows, cursors) = client
-                .messages(native, "desc", cursor.as_deref(), size)
-                .await
-                .map_err(read)?;
+            let (rows, cursors) = match first_page.take() {
+                Some(page) => page,
+                None => client
+                    .messages(native, "desc", cursor.as_deref(), size)
+                    .await
+                    .map_err(read)?,
+            };
             #[cfg(test)]
             {
                 PASS_COUNTS
@@ -560,7 +589,7 @@ impl Driver {
             .filter_map(|row| Some((row["id"].as_str()?.to_owned(), row_hash(row))))
             .collect();
         let unchanged = self.handed.lock().unwrap().get(native) == Some(&hashes);
-        if quiet && unchanged && !removed {
+        if quiet && unchanged && !removed && !took_file {
             return Ok((Activity::Unknown, false));
         }
         let kept = started.elapsed();
@@ -661,7 +690,7 @@ impl Driver {
                 crate::agent_streams::note(&reference, crate::agent_streams::Change::RunEnded);
             }
         }
-        Ok((activity, removed || !unchanged))
+        Ok((activity, removed || !unchanged || took_file))
     }
 
     /// Keep in the host how each turn among `fresh` ended ([`turn_ends`]), each named by
@@ -930,6 +959,32 @@ pub(crate) async fn ingest(
     read_at: crate::runner::DispatchMark,
     land: impl Fn(&str, &str) -> Result<(), crate::Error>,
 ) -> Result<(), crate::Error> {
+    let stored = store_rows(runner, reference, lineage, fresh, read_at, &land).await?;
+    settle_replies(runner, reference, &stored.replies).await;
+    after_intake(runner, reference, stored.wrote).await;
+    Ok(())
+}
+
+/// What [`store_rows`] stored.
+pub(crate) struct Stored {
+    /// Whether it stored any message.
+    pub wrote: bool,
+    /// The finished replies among the rows, as they were handed over.
+    pub replies: Vec<Value>,
+    /// The id of the unfinished reply it stopped at, when it stopped at one.
+    pub stopped_at: Option<String>,
+}
+
+/// The first part of [`ingest`]: land the receipts of `fresh`'s delivered messages and
+/// store its messages, up to the first unfinished reply, in batches of [`BATCH`].
+pub(crate) async fn store_rows(
+    runner: &Arc<Runner>,
+    reference: &str,
+    lineage: &str,
+    fresh: Vec<Value>,
+    read_at: crate::runner::DispatchMark,
+    land: &impl Fn(&str, &str) -> Result<(), crate::Error>,
+) -> Result<Stored, crate::Error> {
     for row in &fresh {
         let delivery = &row["metadata"][crate::runner::store::entry_codec::opencode2::DELIVERY_KEY];
         if let (Some(id), Some(mid)) = (delivery["delivery_id"].as_str(), row["id"].as_str()) {
@@ -940,11 +995,13 @@ pub(crate) async fn ingest(
     }
     let mut messages = Vec::new();
     let mut replies = Vec::new();
+    let mut stopped_at = None;
     for row in fresh {
         if model_role(&row).is_none() {
             continue;
         }
         if row["type"] == "assistant" && !row["time"]["completed"].is_number() {
+            stopped_at = row["id"].as_str().map(str::to_owned);
             break;
         }
         if row["type"] == "assistant" {
@@ -965,18 +1022,32 @@ pub(crate) async fn ingest(
         runner.batch_read_at(reference, batch, read_at).await?;
         messages = rest;
     }
+    Ok(Stored {
+        wrote,
+        replies,
+        stopped_at,
+    })
+}
+
+/// The second part of [`ingest`], for `replies`, the finished replies just stored.
+pub(crate) async fn settle_replies(runner: &Arc<Runner>, reference: &str, replies: &[Value]) {
     // Each reply's output references: the tagged tool outputs the model named in its
     // reply, resolved against the part numbers its own request showed it. Also called
     // with no new reply, so references left unresolved by a failure or a restart are
     // finished on the session's next pass.
     runner
-        .record_opencode2_output_refs(reference, &replies)
+        .record_opencode2_output_refs(reference, replies)
         .await;
     // The stored replies replace the live text readers were shown while they were written.
     runner.finish_live(
         reference,
         replies.iter().filter_map(|row| row["id"].as_str()),
     );
+}
+
+/// The last part of [`ingest`], once per intake: the runner observes the host, and hears
+/// whether anything was `wrote`.
+pub(crate) async fn after_intake(runner: &Arc<Runner>, reference: &str, wrote: bool) {
     runner.host_reported(reference).await;
     // A user message's `message_started` event is held until the message is stored and
     // the send that delivered it is bound to it, so its sender reads back; any held
@@ -986,7 +1057,6 @@ pub(crate) async fn ingest(
     if wrote {
         runner.compaction_wrote(reference);
     }
-    Ok(())
 }
 
 fn message(row: Value) -> Result<Message, crate::Error> {

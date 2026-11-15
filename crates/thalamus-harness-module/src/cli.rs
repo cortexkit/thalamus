@@ -17,6 +17,8 @@ pub enum Command {
     SessionRows(Vec<OsString>),
     /// `install-moved-view` and the arguments after it, which its own parser reads.
     InstallMovedView(Vec<OsString>),
+    /// `install-moved-rows` and the arguments after it, which its own parser reads.
+    InstallMovedRows(Vec<OsString>),
     /// `pi-head` and the arguments after it, which its own parser reads.
     PiHead(Vec<OsString>),
     /// `move-sessions` and the arguments after it, which its own parser reads.
@@ -58,6 +60,13 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error>
     {
         args.next();
         return Ok(Command::InstallMovedView(args.collect()));
+    }
+    if args
+        .peek()
+        .is_some_and(|arg| arg == crate::moved_rows::SUBCOMMAND)
+    {
+        args.next();
+        return Ok(Command::InstallMovedRows(args.collect()));
     }
     if args
         .peek()

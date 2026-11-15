@@ -335,6 +335,14 @@ impl Health {
             .unwrap_or_else(|p| p.into_inner())
             .upgrade()
             .and_then(|host| host.sign_in_health_reason());
+        // Moved sessions whose rows file disagrees with the server: each stays un-taken
+        // until an operator replaces or removes the file.
+        let moved_rows = self
+            .opencode2
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .upgrade()
+            .and_then(|host| host.moved_rows_health_reason());
         let detail = [
             &r.preflight,
             &r.store,
@@ -347,6 +355,7 @@ impl Health {
             &billing,
             &held_runs,
             &restored,
+            &moved_rows,
             &sign_in,
             &r.routing_outbox,
             &r.agent_streams,
@@ -378,6 +387,7 @@ impl Health {
             "held_runs":component(&held_runs),
             "refusing_steps":component(&refusing_steps),
             "opencode_sign_in":component(&sign_in),
+            "moved_rows":component(&moved_rows),
         },"sessions":r.sessions,"observations":self.observed.load(Ordering::Relaxed)});
         if r.native_tools_configured {
             metrics["components"]["native_tools"] = json!({"configured":true,"offered":r.native_sessions.values().any(|s| s["offered"] == true),"sessions":r.native_sessions});

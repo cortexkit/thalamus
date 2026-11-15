@@ -49,6 +49,7 @@ pub mod holder;
 pub(crate) mod host_db;
 pub mod management;
 pub mod move_sessions;
+pub mod moved_rows;
 pub mod moved_view;
 pub mod native_tools;
 pub mod neutral;

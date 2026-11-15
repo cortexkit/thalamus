@@ -67,6 +67,12 @@ impl<'a> WriterTiming<'a> {
 impl Drop for WriterTiming<'_> {
     fn drop(&mut self) {
         let elapsed = self.started.elapsed();
+        if WATCHING.load(Ordering::Relaxed) > 0 && !self.session.is_empty() {
+            let mut watched = WATCHED_WRITES.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(longest) = watched.get_mut(self.session) {
+                *longest = (*longest).max(elapsed);
+            }
+        }
         if elapsed <= LONG_WRITER_CALL {
             return;
         }
@@ -78,6 +84,53 @@ impl Drop for WriterTiming<'_> {
             tracing::warn!(target: "store", session = self.session, held_ms, %caller,
                 "long writer call");
         }
+    }
+}
+
+/// The sessions whose longest store write call someone measures ([`WriteWatch`]), each
+/// with the longest so far, and how many watches are open, so that a write of an
+/// unwatched session costs one atomic read.
+static WATCHED_WRITES: Mutex<std::collections::BTreeMap<String, std::time::Duration>> =
+    Mutex::new(std::collections::BTreeMap::new());
+static WATCHING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Measures the longest store write call (waiting for the writer and holding it, as the
+/// "long writer call" warning counts it) made for one session while it is open. One watch
+/// per session at a time.
+pub(crate) struct WriteWatch {
+    session: String,
+}
+
+impl WriteWatch {
+    pub(crate) fn new(session: &str) -> Self {
+        WATCHED_WRITES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session.to_owned(), std::time::Duration::ZERO);
+        WATCHING.fetch_add(1, Ordering::Relaxed);
+        Self {
+            session: session.to_owned(),
+        }
+    }
+
+    /// The longest write call for the session since the watch opened.
+    pub(crate) fn longest(&self) -> std::time::Duration {
+        WATCHED_WRITES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&self.session)
+            .copied()
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for WriteWatch {
+    fn drop(&mut self) {
+        WATCHED_WRITES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.session);
+        WATCHING.fetch_sub(1, Ordering::Relaxed);
     }
 }
 

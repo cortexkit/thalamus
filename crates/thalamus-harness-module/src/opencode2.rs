@@ -1184,6 +1184,23 @@ impl Opencode2Host {
             .collect();
         (!failures.is_empty()).then(|| failures.join("; "))
     }
+
+    /// The sessions whose moved rows file the driver refused, each with the first message
+    /// that differs from the server, or `None` when there is none.
+    pub(crate) fn moved_rows_health_reason(&self) -> Option<String> {
+        let driver = self.driver.get().and_then(std::sync::Weak::upgrade)?;
+        let refused = driver.moved_rows_refused();
+        (!refused.is_empty()).then(|| {
+            let named: Vec<String> = refused
+                .iter()
+                .map(|(session, message)| format!("{session} (at {message})"))
+                .collect();
+            format!(
+                "moved rows file refused for {}: it disagrees with the OpenCode 2 server",
+                named.join(", ")
+            )
+        })
+    }
     /// The key this host's server is known by in content locators: its state folder,
     /// which stays the same across server and module restarts.
     fn server_key(&self) -> String {
