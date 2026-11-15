@@ -188,6 +188,7 @@ LOCAL_HOST_BINARY = {
     # with python3): after turns that call tools, every message's row holds the numbers
     # mapping the whole session gives it.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_the_index_numbers_each_message_as_the_whole_read",
+    "thalamus-harness-module runner::tests_opencode2_real::number_fill::real_opencode2_number_fill_skips_idle_rows_from_real_tool_turns",
     "thalamus-harness-module runner::compaction::numbers_tests::real_pi_the_index_numbers_each_message_as_the_whole_read",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_the_index_numbers_each_message_as_the_whole_read",
     # Agent streams on each real host (OpenCode 2 in THALAMUS_OPENCODE2_BIN, Pi in PI_BIN,
