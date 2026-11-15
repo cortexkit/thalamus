@@ -175,6 +175,13 @@ prompt.
   `tool_result`. The plugins list every live note through the routing accessor's
   `turn_notes()`, except on a request to a model the auth plugin reported takes no
   notes, which leaves the note out.
+- **Claude Code delivery lists.** A Claude Code session declares `tool_result`,
+  `turn_system`, and `idle_start`, but not `steer`. Claude Code starts its own turn with
+  an input message if the running turn ends before taking it; the `tool_result`
+  boundary already covers its only mid-run message opportunity. Thus
+  `["tool_result", "steer"]` waits for a tool result, even across runs, and
+  `["steer"]` is refused `delivery_unsupported`. This does not change plain
+  `delivery: "steer"` or the `steer` capability group.
 - **`turn_system_cleared` and `turn_system`.** OpenCode 2 and Pi declare
   `turn_system_cleared`, llm-runner 0.8.29's name for the turn note, and not
   `turn_system` (`runner::TURN_SYSTEM_CLEARED`, on), and the owner's `session.head`

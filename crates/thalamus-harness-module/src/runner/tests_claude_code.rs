@@ -525,7 +525,7 @@ async fn the_follower_takes_in_lines_another_reader_read_first() {
 /// `check_describe` (each declared group has its operations and dependencies), names
 /// `harness.host_start` for starting a head, and declares what a head needs: adoption,
 /// plan-named senders with their grants on `session.head`, ordered delivery lists of the
-/// two modes Claude Code takes, and plan-named readers. It also declares the read groups
+/// modes Claude Code takes, and plan-named readers. It also declares the read groups
 /// served from Claude Code's session file and the MCP gate's call records (finish,
 /// display facts, run and session usage, call keys and pins, and `run.tool_calls`), and
 /// the send-side groups the shared runner serves (retract, sender succession, client
@@ -600,7 +600,6 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
         Some(vec![
             "tool_result".into(),
             "turn_system".into(),
-            "steer".into(),
             "idle_start".into()
         ])
     );
@@ -2049,6 +2048,80 @@ async fn dispatch(runner: &Arc<Runner>, binding: &Binding, method: &str, params:
         .await
         .unwrap_or_else(|refusal| panic!("{method}: {refusal:?}"));
     serde_json::from_str(&reply).unwrap()
+}
+
+/// Claude Code lists cannot steer, even while a run is active: only a tool-result
+/// boundary can take a waiting reminder. OpenCode 2 still admits a steer-only list.
+#[tokio::test]
+async fn claude_code_delivery_lists_refuse_only_steer_and_wait_without_a_tool_result() {
+    let opencode = stand_in::fixture();
+    let only_steer = json!({"prompt": "reminder", "send_id": "only-steer", "delivery": ["steer"]});
+    let accepted = opencode
+        .call(&stand_in::owner(), "session.send", only_steer.clone())
+        .await
+        .unwrap();
+    assert_eq!(accepted["state"], "pending", "{accepted}");
+    assert!(accepted["submission_id"].is_string(), "{accepted}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let reporting = Arc::new(ReportingHost::new(ledger.clone()));
+    let runner = Runner::with_hosts(
+        store.clone(),
+        crate::high_water::test_handle(&store),
+        ledger,
+        BTreeMap::from([(
+            crate::claude_code::HARNESS.into(),
+            reporting.clone() as Arc<dyn host::Host>,
+        )]),
+        None,
+    )
+    .unwrap();
+    let mut binding = stand_in::owner();
+    binding.identity = subc_protocol::BindIdentity::new(crate::claude_code::HARNESS, "list-steer");
+    binding.set_folder(dir.path());
+    let body = json!({"method": "session.send", "params": only_steer}).to_string();
+    let refused = runner
+        .dispatch(&binding, body.as_bytes())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, errors::DELIVERY_UNSUPPORTED, "{refused:?}");
+    assert_eq!(refused.detail, Some(json!({"delivery": ["steer"]})));
+
+    let first = dispatch(
+        &runner,
+        &binding,
+        "session.send",
+        json!({
+            "prompt": "start", "send_id": "first",
+            "model": {"provider": "anthropic", "model": "claude-haiku-5-5"}
+        }),
+    )
+    .await;
+    let reference = binding.session_ref().unwrap();
+    let run = first["run_id"].as_str().unwrap();
+    reporting
+        .busy
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    start_reported_turn(&runner, &reporting, &reference, 0, "prompt", run).await;
+    let reminder = json!({"prompt": "waiting reminder", "send_id": "reminder",
+        "delivery": ["tool_result", "steer"]});
+    let waiting = dispatch(&runner, &binding, "session.send", reminder.clone()).await;
+    assert_eq!(waiting["state"], "pending", "{waiting}");
+    runner.observe(&reference).await;
+    let receipt = dispatch(&runner, &binding, "session.send", reminder).await;
+    assert_eq!(receipt["state"], "pending", "{receipt}");
+    assert_eq!(receipt["submission_id"], waiting["submission_id"]);
+    assert!(receipt["delivered"].is_null(), "{receipt}");
+    assert_eq!(
+        reported_run_state(&runner, &reference, run).as_deref(),
+        Some("active")
+    );
+    assert_eq!(
+        reporting.handed.lock().unwrap().len(),
+        1,
+        "the reminder was handed to the host without a tool result"
+    );
 }
 
 /// Claude Code's prompt lands only once a model request has carried it, so a run's first

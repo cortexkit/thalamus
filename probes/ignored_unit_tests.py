@@ -490,6 +490,7 @@ LOCAL_HOST_BINARY = {
     # The same notice lifecycle and unkeyed control on real Claude Code.
     "thalamus-harness-module runner::tests_claude_code_real::aft_notices::real_claude_code_aft_notice_replaces_waiting_reminders",
     "thalamus-harness-module runner::tests_claude_code_real::aft_notices::real_claude_code_aft_notice_without_key_delivers_waiting_reminders",
+    "thalamus-harness-module runner::tests_claude_code_real::aft_notices::real_claude_code_aft_notice_without_key_waits_past_a_single_request_turn",
     "thalamus-harness-module runner::tests_claude_code_real::aft_notices::real_claude_code_aft_notice_expired_reminder_never_delivered",
     "thalamus-harness-module runner::tests_claude_code_real::aft_notices::real_claude_code_aft_notice_delivered_reminder_is_not_replaced",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_start_refused_after_launch_leaves_no_session",
