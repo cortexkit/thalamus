@@ -131,8 +131,12 @@ objects, so the same bytes) and the head's finished answer, and the question fol
 The module only says when the fork was prepared; the plugin keeps each session's last
 few requests with the time they went out and picks the one. What the head sends
 afterwards never moves the base, and a base once taken is written to the server's state
-folder, so the fork keeps it when the server is replaced. Tools are refused, and nothing
-is written to the head.
+folder, so the fork keeps it when the server is replaced. The plugin keeps requests only
+in memory, and OpenCode unloads a session folder's plugins after an idle hour, so a head
+it keeps no request of (idle that long, or not run since the server was replaced) has
+its base rendered in full from its stored messages and the plan its last request went
+out under, as that head's own next request is. Tools are refused, and nothing is written
+to the head.
 
 ## A Pi head
 

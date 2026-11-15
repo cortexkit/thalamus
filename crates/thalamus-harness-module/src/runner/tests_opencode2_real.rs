@@ -14916,7 +14916,7 @@ async fn real_opencode2_a_forks_question_in_flight_carries_on_across_a_restart()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_fork_extends_a_request_built_past_a_marker() {
-    fork_marker_proof(false).await;
+    fork_marker_proof(false, false).await;
 }
 
 /// A compaction marker is the row OpenCode writes where a compaction view cuts the
@@ -14927,14 +14927,26 @@ async fn real_opencode2_fork_extends_a_request_built_past_a_marker() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_fork_keeps_tool_results_on_both_sides_of_a_marker() {
-    fork_marker_proof(true).await;
+    fork_marker_proof(true, false).await;
 }
 
-async fn fork_marker_proof(with_tools: bool) {
+/// A head past a compaction marker that the server's plugin has sent no request of (the
+/// server was replaced since the head last ran) is forked from its stored rows: the rows
+/// the view keeps below the marker, a tool result among them, and the rows above it. The
+/// fork's request is the head's last request with its answer and the question after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_head_past_a_marker_is_forked_after_the_server_is_replaced() {
+    fork_marker_proof(true, true).await;
+}
+
+async fn fork_marker_proof(with_tools: bool, server_replaced: bool) {
     use cortexkit_role_compaction::read::Role;
     use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
     let mc = Arc::new(super::test_providers::Mc::default());
-    let rig = if with_tools {
+    let mut rig = if server_replaced {
+        Rig::start_unasked("real-opencode2-fork-marker-replaced", Some(mc.clone())).await
+    } else if with_tools {
         Rig::start_unasked("real-opencode2-fork-marker-tools", Some(mc.clone())).await
     } else {
         Rig::start_with("real-opencode2-fork-marker", Some(mc.clone())).await
@@ -15057,13 +15069,13 @@ async fn fork_marker_proof(with_tools: bool) {
         )
         .await;
     assert_eq!(status["state"], "completed", "{status}");
-    let requests = || {
-        raw_requests(&rig)
+    let requests = |rig: &Rig| {
+        raw_requests(rig)
             .into_iter()
             .filter(|request| request.path.ends_with("/chat/completions"))
             .collect::<Vec<_>>()
     };
-    let head = requests().pop().expect("the head's request").body;
+    let head = requests(&rig).pop().expect("the head's request").body;
     assert!(
         head.contains("SUMMARY_MARKER"),
         "the head's request isn't the view's: {head}"
@@ -15111,6 +15123,19 @@ async fn fork_marker_proof(with_tools: bool) {
         );
     }
 
+    // A new server's plugin has sent no request of the head: the base is then rebuilt
+    // from the head's stored rows, the ones kept below the marker included.
+    if server_replaced {
+        let pid = rig.running.server_pid().await.expect("a running server");
+        rig._watcher.abort();
+        let killed = std::process::Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(killed.success());
+        replaced_server(&rig, pid, 60).await;
+        rig._watcher = rig.runner.spawn_watcher();
+    }
     let fork = rig.call(&binding, "session.fork_prepare", json!({})).await["fork_id"]
         .as_str()
         .expect("a fork id")
@@ -15119,7 +15144,7 @@ async fn fork_marker_proof(with_tools: bool) {
         .await
         .unwrap_or_else(|refusal| panic!("the fork past a marker was refused: {refusal:?}"));
     assert_eq!(answer["finish"], "end_turn", "{answer}");
-    let (appended, lost) = appended_to(&head, &requests().pop().unwrap().body).unwrap_or_else(
+    let (appended, lost) = appended_to(&head, &requests(&rig).pop().unwrap().body).unwrap_or_else(
         |why| panic!("the fork's request isn't the head's last request with its question after it: {why}"),
     );
     assert_eq!(lost, None, "this route marks no breakpoints");

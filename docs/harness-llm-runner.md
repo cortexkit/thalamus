@@ -704,6 +704,16 @@ part of it costs only a cache read.
   it went out. `session.fork_prepare {}` records the moment of the prepare and the
   newest message the head stores then, and is refused `fork_base_unavailable` only for a
   head that stores none. Preparing is allowed while the head runs.
+- **A head with no kept request.** The plugin keeps requests in memory only. OpenCode
+  unloads a session folder's plugins after an hour without session activity, and a
+  replaced server starts with none kept. A head in that state has sent nothing since,
+  and its own next request would be rendered in full from its stored messages. Its
+  fork's base is rendered the same way: the messages the head stored at the prepare,
+  under the system text, tools, compaction view and notes its last request went out
+  under, which are the ones in force (a view or plan change handed over meanwhile waits
+  for the head's next request). The head's last reply is part of the base when it is
+  finished and asks for no tool. Nothing of the head changes, and its compaction
+  provider is sent nothing.
 - **The fork's session.** Prepare creates an empty child session of the head on the shared
   server, on the head's model. OpenCode gives a child its parent's prompt-cache identity,
   so its requests reach the head's cache shard. Nothing of the head is copied.
@@ -716,8 +726,8 @@ part of it costs only a cache read.
   own state folder (readable by this user only, deleted after six hours), so a fork
   keeps answering from it after the server is replaced. An ask is refused
   `fork_base_unavailable`, and reaches no model, when the plugin no longer keeps the
-  request for a fork's first question (the head has sent more than eight since, or the
-  shared server was replaced before that question), when a fork that already asked has
+  request for a fork's first question because the head has sent more than eight since,
+  when a head with no kept request stored a message after the prepare, when a fork that already asked has
   its base neither in memory nor in its file, or when the head no longer holds the
   message it stored at the prepare or the messages the request carried (an undo, a cut
   of its history). The caller's remedy is a new fork. On a route that marks prompt-cache breakpoints, OpenCode moves the last
@@ -926,7 +936,7 @@ The codes are the contract's. The ones this runner gives most often:
 | `session_busy`, `session_not_held` | `session.export` while a run is active, or while something is still on its way to the session. |
 | `context_ceiling` | The session's last model step was refused at the context ceiling and no newer view has arrived. |
 | `unknown_fork`, `fork_ended`, `fork_busy`, `ask_id_reuse` | A fork that isn't the caller's (or expired, or revoked), an ended fork, a question already in flight on the fork, or an `ask_id` reused with another question. |
-| `fork_base_unavailable` | The head stores no message yet; or the request the head had sent when the fork was prepared is no longer kept; or the head no longer holds the messages that request carried or the message it stored at the prepare. Prepare a new fork. |
+| `fork_base_unavailable` | The head stores no message yet; or the head has sent more requests since the prepare than are kept; or a head with no kept request stored a message after the prepare; or the head no longer holds the messages the base carried or the message it stored at the prepare. Prepare a new fork. |
 | `fork_account_held`, `fork_account_blocked` | Routing couldn't supply the head's account for a fork's question now (retryable), or refused it. |
 | `transient` | The host is unavailable or its transport failed; retrying may succeed. When the host's launch failed, `detail.host_error` names the host's own code, including one this runner doesn't know. |
 | `host_unavailable` | The host can't start sessions until an operator fixes it: its configuration is invalid, its version or platform is unsupported, or its executable is missing. `detail.host_error` names the host's code (`host_configuration_invalid`, `host_version_unsupported`, `host_platform_unsupported`, `host_executable_missing`). Not retried. When a session's host is relaunched after a module restart and meets one of these faults, the runner stops retrying: it parks the session, recording why the relaunch failed, and the session's next send tries the relaunch again. |
