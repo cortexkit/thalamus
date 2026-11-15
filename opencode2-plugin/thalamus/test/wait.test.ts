@@ -154,7 +154,11 @@ test("a model request waits out the module's absence and renders the same bytes"
   const direct = await holder(t, (path) => (path === "/oc2/surface" ? [200, plan] : [200, {}]));
   setTimeout(() => { up = true; }, 150);
   const waited = await render(createClient({ url: away.url, token: TOKEN }, fetch, { ...fast, outageMs: 2_000 }));
-  const without = await render(createClient({ url: direct.url, token: TOKEN }, fetch, fast));
+  // After a model request the plugin tells the module what it sent (`/oc2/step/rendered`),
+  // and keeps trying while the module is away, for as long as the client's outage bound.
+  // Both clients get two seconds here: with the default five minutes the second one would
+  // keep trying this test's closed server for that long after the test has passed.
+  const without = await render(createClient({ url: direct.url, token: TOKEN }, fetch, { ...fast, outageMs: 2_000 }));
   assert.equal(waited, without, "the wait changed the request");
   assert(away.received.filter((seen) => seen.path === "/oc2/surface").length >= 2, "the request waited");
   assert.equal(away.received.filter((seen) => seen.path === "/oc2/step/refused").length, 0, "nothing was refused while the module was away");
