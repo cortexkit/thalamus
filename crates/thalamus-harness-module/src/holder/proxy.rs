@@ -122,10 +122,16 @@ impl ProxyBody {
     /// The host's answer, passed through as it arrives, holding the call's connection to
     /// the host open until the answer is read or dropped.
     fn forwarded(body: Incoming, connection: Connection) -> Self {
-        Self(Box::pin(Guarded {
+        let mut guarded = Guarded {
             body,
-            _connection: connection,
-        }))
+            connection: Some(connection),
+        };
+        // An answer with no body (a `HEAD`, a `204`) is whole already, and may never be
+        // polled: hyper sends it without reading the body.
+        if guarded.body.is_end_stream() {
+            guarded.release();
+        }
+        Self(Box::pin(guarded))
     }
 
     /// Frames handed over by a mutation's own task.
@@ -135,9 +141,23 @@ impl ProxyBody {
 }
 
 /// A forwarded answer's body together with the connection it arrives on.
+///
+/// The connection is released for the next read only once the body has given its last
+/// frame. Until then it is held here, and if the caller leaves first (its connection to
+/// the holder closes, so hyper drops this body unread), the connection is dropped with it
+/// and closes: the host sees its caller gone, as it did when every call had a connection
+/// of its own.
 struct Guarded {
     body: Incoming,
-    _connection: Connection,
+    connection: Option<Connection>,
+}
+
+impl Guarded {
+    fn release(&mut self) {
+        if let Some(connection) = self.connection.take() {
+            connection.release();
+        }
+    }
 }
 
 impl Body for Guarded {
@@ -148,9 +168,21 @@ impl Body for Guarded {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
-        Pin::new(&mut self.body)
+        let polled = Pin::new(&mut self.body)
             .poll_frame(cx)
-            .map_err(|error| Box::new(error) as BoxError)
+            .map_err(|error| Box::new(error) as BoxError);
+        // The last frame: either the end itself, or a frame after which the body knows it
+        // is over (an answer of known length), when hyper stops polling without waiting
+        // for the end. A failed body is never released; its connection closes on drop.
+        let ended = match &polled {
+            Poll::Ready(None) => true,
+            Poll::Ready(Some(Ok(_))) => self.body.is_end_stream(),
+            _ => false,
+        };
+        if ended {
+            self.release();
+        }
+        polled
     }
 
     fn is_end_stream(&self) -> bool {
@@ -820,3 +852,6 @@ pub(super) async fn serve(
         });
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -8,7 +8,8 @@
 //! in its environment, so no module instance ever holds it.
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::combinators::UnsyncBoxBody;
+use http_body_util::{BodyExt, Empty, Full, Limited};
 use hyper::header;
 use serde_json::Value;
 use std::time::Duration;
@@ -59,20 +60,203 @@ impl std::fmt::Display for CallError {
     }
 }
 
-/// Ends a call's connection to the host when dropped: a cancelled call closes its socket,
-/// so the host sees the caller gone.
-pub struct Connection(tokio::task::JoinHandle<()>);
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Every request body the holder sends its host, boxed, so that one kept connection can
+/// carry any read whatever body type its caller had.
+type HostBody = UnsyncBoxBody<Bytes, BoxError>;
+
+type Sender = hyper::client::conn::http1::SendRequest<HostBody>;
+
+/// How many idle connections to the host the holder keeps for reads. A replay of a long
+/// session reads stored message bodies 4 at a time, and several sessions may replay at
+/// once after a restart: 16 keeps every read of four such replays on a reused connection,
+/// for 16 idle sockets on each side. Reads beyond that still work; the connections they
+/// open are closed after their answer, as every connection was before this pool existed.
+pub const IDLE_CONNECTIONS: usize = 16;
+
+/// How long an idle connection is kept for the next read. OpenCode 2.2.3 answers with
+/// `Keep-Alive: timeout=5` and closes an idle connection about 6 s after its last answer
+/// (measured on the Linux build); a read sent on a connection the host is closing at that
+/// moment fails. Kept connections are never used past this, and are closed between this
+/// and one and a half times this after their last answer, well before the host's 5 s.
+pub const IDLE_FOR: Duration = Duration::from_secs(2);
+
+/// How long a kept connection may take to be ready for its next request. hyper marks it
+/// ready a moment after the previous answer's last byte; one that isn't by then is closed.
+const READY_WITHIN: Duration = Duration::from_millis(500);
+
+/// The task that drives one connection to the host. Dropping it aborts the task, and with
+/// it the socket closes.
+struct Driver(tokio::task::JoinHandle<()>);
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// A call's hold on its connection to the host. Ends the connection when dropped or
+/// aborted, so a cancelled call closes its socket and the host sees the caller gone. The
+/// one exception is [`Connection::release`], for a read whose answer was read to its end:
+/// that connection goes back to the holder's pool for the next read.
+pub struct Connection {
+    /// A task that lives as long as the call does, so the proxy can end the call from
+    /// elsewhere ([`Connection::abort_handle`]) and tell a finished call from a running one.
+    /// Aborting it closes the connection, unless the call released it first.
+    call: tokio::task::JoinHandle<()>,
+    /// The connection while this call owns it: taken by whichever comes first, the release
+    /// (which pools it) or the call's end (which closes it), so the two can't both have it.
+    driver: std::sync::Arc<std::sync::Mutex<Option<Driver>>>,
+    /// Where a read's connection goes back to; `None` for a call whose connection is
+    /// never reused (a mutation, a read with a body, the event stream).
+    reuse: Option<(Sender, std::sync::Arc<Pool>)>,
+}
+
+/// Closes the connection it watches when dropped, unless the call released it first.
+struct CloseOnDrop(std::sync::Arc<std::sync::Mutex<Option<Driver>>>);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        drop(self.0.lock().unwrap_or_else(|p| p.into_inner()).take());
+    }
+}
 
 impl Connection {
+    fn new(driver: Driver, reuse: Option<(Sender, std::sync::Arc<Pool>)>) -> Self {
+        let driver = std::sync::Arc::new(std::sync::Mutex::new(Some(driver)));
+        let close = CloseOnDrop(driver.clone());
+        let call = tokio::spawn(async move {
+            let _close = close;
+            std::future::pending::<()>().await;
+        });
+        Self {
+            call,
+            driver,
+            reuse,
+        }
+    }
+
     /// Ends the connection from elsewhere, as dropping it would.
     pub fn abort_handle(&self) -> tokio::task::AbortHandle {
-        self.0.abort_handle()
+        self.call.abort_handle()
+    }
+
+    /// Ends the call after its answer was read to its end: a read's connection goes back
+    /// to the pool for the next read; any other call's connection closes, as on a drop.
+    /// Call this only once the response body has given its last frame: a connection with
+    /// unread answer bytes can't carry another request, and closing it is how the host
+    /// learns that a caller who left early is gone.
+    pub fn release(mut self) {
+        let driver = self.driver.lock().unwrap_or_else(|p| p.into_inner()).take();
+        self.call.abort();
+        if let (Some(driver), Some((sender, pool))) = (driver, self.reuse.take()) {
+            pool.put(Idle {
+                sender,
+                _driver: driver,
+                since: std::time::Instant::now(),
+            });
+        }
     }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.0.abort();
+        self.call.abort();
+        // Close at once rather than when the aborted task is next scheduled.
+        drop(self.driver.lock().unwrap_or_else(|p| p.into_inner()).take());
+    }
+}
+
+/// An idle connection to the host, kept for the next read.
+struct Idle {
+    sender: Sender,
+    _driver: Driver,
+    /// When its last answer was read to the end.
+    since: std::time::Instant,
+}
+
+impl Idle {
+    fn usable(&self) -> bool {
+        self.since.elapsed() < IDLE_FOR && !self.sender.is_closed()
+    }
+}
+
+/// Whether a request may go on a kept connection: a read (`GET` or `HEAD`) with no body. A
+/// read has no effect on the host, so one sent on a connection the host was closing can be
+/// sent again; and with no body, there is nothing to send again but its head.
+fn reusable<B: hyper::body::Body>(method: &str, body: &B) -> bool {
+    (method == "GET" || method == "HEAD") && body.is_end_stream()
+}
+
+fn boxed<B>(body: B) -> HostBody
+where
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    body.map_err(Into::into).boxed_unsync()
+}
+
+/// The holder's idle connections to its host, newest last. Only reads use them (see
+/// [`HostControl::open`]); an idle connection dropped from here closes.
+#[derive(Default)]
+struct Pool {
+    state: std::sync::Mutex<PoolState>,
+}
+
+#[derive(Default)]
+struct PoolState {
+    idle: Vec<Idle>,
+    /// Whether a task is closing the connections that stay idle past [`IDLE_FOR`].
+    reaping: bool,
+}
+
+impl Pool {
+    fn state(&self) -> std::sync::MutexGuard<'_, PoolState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The newest idle connection that is ready for a request, closing every stale one
+    /// met on the way.
+    async fn take(&self) -> Option<Idle> {
+        loop {
+            let mut idle = {
+                let mut state = self.state();
+                state.idle.retain(Idle::usable);
+                state.idle.pop()?
+            };
+            if let Ok(Ok(())) = tokio::time::timeout(READY_WITHIN, idle.sender.ready()).await {
+                return Some(idle);
+            }
+        }
+    }
+
+    /// Keep `idle` for the next read, unless the pool is full, in which case it closes.
+    fn put(self: &std::sync::Arc<Self>, idle: Idle) {
+        let mut state = self.state();
+        state.idle.retain(Idle::usable);
+        if state.idle.len() >= IDLE_CONNECTIONS {
+            return;
+        }
+        state.idle.push(idle);
+        if !state.reaping {
+            state.reaping = true;
+            tokio::spawn(reap(std::sync::Arc::downgrade(self)));
+        }
+    }
+}
+
+/// Close the pool's connections once they are idle past [`IDLE_FOR`], until none is left.
+async fn reap(pool: std::sync::Weak<Pool>) {
+    loop {
+        tokio::time::sleep(IDLE_FOR / 2).await;
+        let Some(pool) = pool.upgrade() else { return };
+        let mut state = pool.state();
+        state.idle.retain(Idle::usable);
+        if state.idle.is_empty() {
+            state.reaping = false;
+            return;
+        }
     }
 }
 
@@ -81,6 +265,7 @@ impl Drop for Connection {
 pub struct HostControl {
     address: tokio::sync::watch::Receiver<Option<String>>,
     authorization: String,
+    pool: std::sync::Arc<Pool>,
 }
 
 impl HostControl {
@@ -109,8 +294,21 @@ impl HostControl {
                 "Basic {}",
                 base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"))
             ),
+            pool: std::sync::Arc::default(),
         };
         Ok((control, copy))
+    }
+
+    /// A control for a host already listening at `address` (`127.0.0.1:<port>`).
+    #[cfg(test)]
+    pub(super) fn reaching(address: String) -> Self {
+        // A watch keeps its last value for its receivers after its sender is gone.
+        let (_, address) = tokio::sync::watch::channel(Some(address));
+        Self {
+            address,
+            authorization: "Basic c3RhbmQtaW46aG9zdA==".into(),
+            pool: std::sync::Arc::default(),
+        }
     }
 
     /// The announced port, once the host announced one.
@@ -139,12 +337,16 @@ impl HostControl {
         Ok(found.unwrap_or_default())
     }
 
+    /// One request with a JSON `body`, if any. `may_reuse` lets a read go on a kept
+    /// connection ([`Self::open`]); the event stream says no, as it holds its connection for
+    /// as long as the holder runs and never gives it back.
     async fn send(
         &self,
         method: &str,
         path: &str,
         body: Option<&Value>,
         accept: Option<&str>,
+        may_reuse: bool,
     ) -> Result<(hyper::Response<hyper::body::Incoming>, Connection), CallError> {
         let bytes = match body {
             Some(body) => {
@@ -164,14 +366,26 @@ impl HostControl {
                 .map_err(|error| CallError::NotSent(error.to_string()))?;
             headers.push((header::ACCEPT, accept));
         }
-        self.open(method, path, &headers, Full::new(Bytes::from(bytes)))
+        let body = Full::new(Bytes::from(bytes));
+        let reusable = may_reuse && reusable(method, &body);
+        let address = self.address().await?;
+        self.exchange(&address, method, path, &headers, boxed(body), reusable)
             .await
     }
 
     /// Send one request to the host with `headers` and `body`, which streams through
     /// unchanged, and answer the response as it arrives, its body still streaming. The
     /// request is authorized with the host's password, which never leaves the holder.
-    /// Dropping the returned [`Connection`] ends the call, so the host sees its caller gone.
+    /// Dropping the returned [`Connection`] ends the call and closes its connection, so the
+    /// host sees its caller gone; [`Connection::release`] after the answer's last byte keeps
+    /// a read's connection for the next read instead.
+    ///
+    /// A read (`GET` or `HEAD`) without a body goes on a kept connection when one is idle,
+    /// else on a new one that may be kept after it. Every other request (a mutation, or a
+    /// read with a body) gets a connection of its own that is never reused, so whether a
+    /// mutation was sent is never confused by an earlier call's connection: it is not sent
+    /// (`NotSent`) when the connection or its handshake fails, and its outcome is unknown
+    /// (`Lost`) once the request may have been written.
     pub async fn open<B>(
         &self,
         method: &str,
@@ -181,36 +395,99 @@ impl HostControl {
     ) -> Result<(hyper::Response<hyper::body::Incoming>, Connection), CallError>
     where
         B: hyper::body::Body<Data = Bytes> + Send + 'static,
-        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+        B::Error: Into<BoxError>,
     {
+        let reusable = reusable(method, &body);
         let address = self.address().await?;
-        let stream = tokio::net::TcpStream::connect(&address)
+        self.exchange(&address, method, path, headers, boxed(body), reusable)
             .await
-            .map_err(|error| CallError::NotSent(error.to_string()))?;
-        let (mut sender, connection) =
-            hyper::client::conn::http1::handshake::<_, B>(hyper_util::rt::TokioIo::new(stream))
-                .await
-                .map_err(|error| CallError::NotSent(error.to_string()))?;
-        let connection = Connection(tokio::spawn(async move {
-            let _ = connection.await;
-        }));
+    }
+
+    async fn exchange(
+        &self,
+        address: &str,
+        method: &str,
+        path: &str,
+        headers: &[(header::HeaderName, header::HeaderValue)],
+        body: HostBody,
+        reusable: bool,
+    ) -> Result<(hyper::Response<hyper::body::Incoming>, Connection), CallError> {
+        if !reusable {
+            return self
+                .fresh(
+                    address,
+                    self.request(address, method, path, headers, body),
+                    None,
+                )
+                .await;
+        }
+        // A reusable read has no body to send (`reusable`), so it can be sent twice.
+        let request = || self.request(address, method, path, headers, boxed(Empty::new()));
+        if let Some(Idle {
+            mut sender,
+            _driver: driver,
+            ..
+        }) = self.pool.take().await
+        {
+            if let Ok(response) = sender.send_request(request()?).await {
+                let reuse = Some((sender, self.pool.clone()));
+                return Ok((response, Connection::new(driver, reuse)));
+            }
+            // The host closed this kept connection, most likely as the request went out (it
+            // ends idle connections on its own timer). A read changes nothing on the host, so
+            // it is sent once more, on a new connection; whatever happens there is final.
+        }
+        self.fresh(address, request(), Some(self.pool.clone()))
+            .await
+    }
+
+    fn request(
+        &self,
+        address: &str,
+        method: &str,
+        path: &str,
+        headers: &[(header::HeaderName, header::HeaderValue)],
+        body: HostBody,
+    ) -> Result<hyper::Request<HostBody>, CallError> {
         let mut request = hyper::Request::builder()
             .method(method)
             .uri(path)
-            .header(header::HOST, &address)
+            .header(header::HOST, address)
             .header(header::AUTHORIZATION, &self.authorization);
         for (name, value) in headers {
             request = request.header(name, value);
         }
-        let request = request
+        request
             .body(body)
+            .map_err(|error| CallError::NotSent(error.to_string()))
+    }
+
+    /// Send `request` on a new connection, which goes back to `pool` on release when given.
+    async fn fresh(
+        &self,
+        address: &str,
+        request: Result<hyper::Request<HostBody>, CallError>,
+        pool: Option<std::sync::Arc<Pool>>,
+    ) -> Result<(hyper::Response<hyper::body::Incoming>, Connection), CallError> {
+        let request = request?;
+        let stream = tokio::net::TcpStream::connect(address)
+            .await
             .map_err(|error| CallError::NotSent(error.to_string()))?;
+        let (mut sender, connection) = hyper::client::conn::http1::handshake::<_, HostBody>(
+            hyper_util::rt::TokioIo::new(stream),
+        )
+        .await
+        .map_err(|error| CallError::NotSent(error.to_string()))?;
+        let driver = Driver(tokio::spawn(async move {
+            let _ = connection.await;
+        }));
         // From here the request may have reached the host: a failure is a lost answer.
         let response = sender
             .send_request(request)
             .await
             .map_err(|error| CallError::Lost(error.to_string()))?;
-        Ok((response, connection))
+        let reuse = pool.map(|pool| (sender, pool));
+        Ok((response, Connection::new(driver, reuse)))
     }
 
     /// One call: its status and its answer, as JSON when it parses, else as text.
@@ -221,13 +498,15 @@ impl HostControl {
         body: Option<&Value>,
     ) -> Result<(u16, Value), CallError> {
         let work = async {
-            let (response, _connection) = self.send(method, path, body, None).await?;
+            let (response, connection) = self.send(method, path, body, None, true).await?;
             let status = response.status().as_u16();
             let bytes = Limited::new(response.into_body(), ANSWER_BYTES)
                 .collect()
                 .await
                 .map_err(|error| CallError::Lost(error.to_string()))?
                 .to_bytes();
+            // The answer was read to its end: a read's connection can serve the next read.
+            connection.release();
             let answer = serde_json::from_slice(&bytes)
                 .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
             Ok((status, answer))
@@ -245,7 +524,7 @@ impl HostControl {
         let mut connected_before = false;
         loop {
             match self
-                .send("GET", path, None, Some("text/event-stream"))
+                .send("GET", path, None, Some("text/event-stream"), false)
                 .await
             {
                 Ok((response, _connection)) if response.status().is_success() => {
