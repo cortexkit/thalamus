@@ -398,6 +398,7 @@ impl Health {
             metrics["message_numbers_differ"] = json!(runner.message_numbers_differ());
             metrics["hook_times"] = runner.hook_times();
             metrics["numbers_unfillable"] = json!(runner.numbers_unfillable());
+            metrics["number_fill_page_fallbacks"] = json!(runner.number_fill_page_fallbacks());
             metrics["message_numbers_refilled"] = json!(runner.message_numbers_refilled());
             if let Some(payer) = runner.payer() {
                 metrics["payer"] = payer.health_detail();
@@ -496,6 +497,7 @@ mod tests {
         let (status, detail, metrics) = health.report();
         assert_eq!(metrics["message_numbers_differ"], json!(0));
         assert_eq!(metrics["numbers_unfillable"], json!(0));
+        assert_eq!(metrics["number_fill_page_fallbacks"], json!(0));
         assert_eq!(metrics["message_numbers_refilled"], json!(0));
         assert!(metrics["components"]
             .get("message_numbers_differ")

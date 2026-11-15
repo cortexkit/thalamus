@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use serde_json::json;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Where one session's messages live in its harness's store.
@@ -100,6 +101,16 @@ pub(crate) trait HarnessContent: Send + Sync {
     ) -> futures_util::future::BoxFuture<'static, Result<HashMap<String, Value>, String>> {
         let mids: Vec<&str> = mids.iter().map(String::as_str).collect();
         Box::pin(std::future::ready(self.messages(&mids)))
+    }
+    /// Read consecutive host messages, oldest first, starting just after `previous`
+    /// (`None` at the host session's start). File readers need no pagination; HTTP
+    /// readers can use the known position without listing the session from its start.
+    fn messages_run_later(
+        &self,
+        mids: Vec<String>,
+        _previous: Option<String>,
+    ) -> futures_util::future::BoxFuture<'static, Result<HashMap<String, Value>, String>> {
+        self.messages_later(mids)
     }
     /// The serializer profile whose strip list gives a message's served form.
     fn profile(&self) -> &'static str;
@@ -419,6 +430,7 @@ impl EarlierSeals {
 #[derive(Default)]
 pub(crate) struct ContentSources {
     open: Mutex<HashMap<String, Arc<dyn HarnessContent>>>,
+    pub(crate) number_fill_pages: Arc<NumberFillPages>,
     /// Replies whose stored digest names an earlier served form ([`EarlierSeals`]).
     pub(crate) earlier: Arc<EarlierSeals>,
     /// Whether each session's model replies are served cleaned
@@ -461,6 +473,7 @@ impl ContentSources {
             ContentLocator::Opencode2 { session, server } => Arc::new(Opencode2 {
                 session: session.clone(),
                 server: server.clone(),
+                pages: self.number_fill_pages.clone(),
             }),
             ContentLocator::ClaudeCode { file, .. } => claude_code_journal(file, host_text_rules),
         };
@@ -799,6 +812,107 @@ impl HarnessContent for ClaudeCodeJournal {
 struct Opencode2 {
     session: String,
     server: String,
+    pages: Arc<NumberFillPages>,
+}
+
+/// Page failures belong to the module run, not an open reader: reopening a session
+/// must not repeat its warning or reset the health counter.
+#[derive(Default)]
+pub(crate) struct NumberFillPages {
+    warned: Mutex<HashSet<String>>,
+    fallbacks: AtomicU64,
+}
+
+impl NumberFillPages {
+    pub(crate) fn fallbacks(&self) -> u64 {
+        self.fallbacks.load(Ordering::Relaxed)
+    }
+
+    fn fallback(&self, session: &str, reason: &str) {
+        self.fallbacks.fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(target: "compaction", session, reason,
+            "number fill page read fell back to message ids");
+        if self
+            .warned
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session.to_owned())
+        {
+            tracing::warn!(target: "compaction", session, reason,
+                "number_fill_page_fallbacks: old part numbers are being filled by message id because a host page could not be used");
+        }
+    }
+}
+
+/// OpenCode 2.2.3 hands out this cursor shape, but it is not a documented interface.
+/// It is safe to construct here because every page must match the indexed ids in
+/// order, every used body is digest-checked, and a refused cursor falls back by id.
+fn number_fill_cursor(previous: &str) -> String {
+    use base64::Engine;
+    #[derive(Serialize)]
+    struct Cursor<'a> {
+        id: &'a str,
+        order: &'static str,
+        direction: &'static str,
+    }
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        serde_json::to_vec(&Cursor {
+            id: previous,
+            order: "asc",
+            direction: "next",
+        })
+        .expect("a cursor contains only strings"),
+    )
+}
+
+async fn read_message_run(
+    client: &thalamus_harness_opencode::v2::Client,
+    session: &str,
+    mids: &[String],
+    mut previous: Option<String>,
+    pages: &NumberFillPages,
+) -> Result<HashMap<String, Value>, String> {
+    let mut out = HashMap::with_capacity(mids.len());
+    let mut done = 0;
+    while done < mids.len() {
+        let limit = (mids.len() - done).min(64);
+        let cursor = previous.as_deref().map(number_fill_cursor);
+        let reason = match client
+            .messages(session, "asc", cursor.as_deref(), limit as u32)
+            .await
+        {
+            Ok((rows, _)) if rows.is_empty() => "the host returned an empty page".to_owned(),
+            Ok((rows, _)) if rows.len() > limit => format!(
+                "the host returned {} messages for a limit of {limit}",
+                rows.len()
+            ),
+            Ok((rows, _)) => {
+                let mismatch = rows
+                    .iter()
+                    .zip(&mids[done..])
+                    .position(|(row, mid)| row["id"].as_str() != Some(mid.as_str()));
+                if let Some(at) = mismatch {
+                    format!(
+                        "the host page id at offset {at} was {:?}, expected {}",
+                        rows[at]["id"],
+                        mids[done + at]
+                    )
+                } else {
+                    for (row, mid) in rows.into_iter().zip(&mids[done..]) {
+                        previous = Some(mid.clone());
+                        out.insert(mid.clone(), row);
+                        done += 1;
+                    }
+                    continue;
+                }
+            }
+            Err(error) => format!("the host refused or failed the page: {error}"),
+        };
+        pages.fallback(session, &reason);
+        out.extend(read_messages(client, session, &mids[done..]).await?);
+        break;
+    }
+    Ok(out)
 }
 
 /// How many messages one read asks the OpenCode 2 server for at once.
@@ -899,6 +1013,27 @@ impl HarnessContent for Opencode2 {
             };
             runtime
                 .spawn(async move { read_messages(&client, &session, &mids).await })
+                .await
+                .map_err(|_| "harness store unreadable: the read stopped".to_owned())?
+        })
+    }
+
+    fn messages_run_later(
+        &self,
+        mids: Vec<String>,
+        previous: Option<String>,
+    ) -> futures_util::future::BoxFuture<'static, Result<HashMap<String, Value>, String>> {
+        let prepared = (!mids.is_empty())
+            .then(|| Ok::<_, String>((self.client()?, reader_runtime()?)))
+            .transpose();
+        let session = self.session.clone();
+        let pages = self.pages.clone();
+        Box::pin(async move {
+            let Some((client, runtime)) = prepared? else {
+                return Ok(HashMap::new());
+            };
+            runtime
+                .spawn(async move { read_message_run(&client, &session, &mids, previous, &pages).await })
                 .await
                 .map_err(|_| "harness store unreadable: the read stopped".to_owned())?
         })
@@ -1081,6 +1216,7 @@ mod tests {
         let reader = Opencode2 {
             session: "native".into(),
             server: directory.path().to_str().unwrap().into(),
+            pages: Arc::default(),
         };
         let found = reader.recovery_messages(&["user"]).unwrap();
         assert_eq!(
@@ -1096,6 +1232,14 @@ mod tests {
         assert!(!database.with_extension("db-shm").exists());
     }
     use super::*;
+
+    #[test]
+    fn number_fill_cursor_matches_opencode_2_2_3_bytes() {
+        assert_eq!(
+            number_fill_cursor("msg_19e7044883f000rge0SD00000063"),
+            "eyJpZCI6Im1zZ18xOWU3MDQ0ODgzZjAwMHJnZTBTRDAwMDAwMDYzIiwib3JkZXIiOiJhc2MiLCJkaXJlY3Rpb24iOiJuZXh0In0"
+        );
+    }
 
     /// A read of many messages from the OpenCode 2 server reuses a few connections
     /// instead of opening one per message.

@@ -389,8 +389,8 @@ numbers answer no read yet, so a difference never degrades health. Proven by
 `health::tests::message_numbers_differ_is_reported_without_degrading_health` and
 `runner::compaction::numbers_tests::a_row_that_differs_from_the_mapped_numbers_is_logged_and_counted_once`.
 
-Beside it the metrics report two counts of the background fill that gives the messages
-below a session's compaction cut their part numbers in that index, both since the
+Beside it the metrics report three counts of the background fill that gives the messages
+below a session's compaction cut their part numbers in that index, all since the
 module started:
 
 - `numbers_unfillable`: how many sessions the fill gave up on. It counts each old
@@ -400,8 +400,14 @@ module started:
   logged once as a WARN `numbers_unfillable` with both numbers.
 - `message_numbers_refilled`: how many times a read found a row that didn't fit its
   message and had the rows from there down filled again.
+- `number_fill_page_fallbacks`: how many OpenCode 2 fill reads fell back from a list
+  page to reading the missing message ids. Pages must match the index's ids in order;
+  an empty, mismatched or oversized page, a refused cursor or a host error triggers
+  the fallback. Short matching pages continue from their last message. Every used
+  body still passes the intake digest check. Each fallback logs a DEBUG with the
+  session and reason; the first per session and module run also logs a WARN.
 
-Neither degrades health. Proven by
+None degrades health. Proven by
 `health::tests::message_numbers_differ_is_reported_without_degrading_health` and
 `runner::compaction::number_fill_tests`.
 

@@ -606,6 +606,16 @@ impl Rig {
     /// own, as an older build did for a send delivered with a tool result. Every later
     /// entry then takes an index ordinal one above the one the mapping gives it.
     pub fn index_with(&self, extra: &[(usize, &str)]) {
+        self.index_with_digests(extra, false);
+    }
+
+    /// Index with real intake digests, so the held bodies can be released and reads
+    /// checked against an HTTP stand-in rather than the rig's kept fixture copies.
+    pub fn index_with_host_digests(&self, extra: &[(usize, &str)]) {
+        self.index_with_digests(extra, true);
+    }
+
+    fn index_with_digests(&self, extra: &[(usize, &str)], host_digests: bool) {
         use crate::runner::store::entries::{EntryInput, SourceCheckpoint};
         const LINE: u64 = 100;
         if self
@@ -656,17 +666,24 @@ impl Rig {
                         ));
                     }
                 }
+                let digests: Vec<_> = written.iter().map(|(_, raw, ..)| {
+                    if host_digests {
+                        let value: Value = serde_json::from_str(raw).unwrap();
+                        crate::runner::store::harness_content::entry_digest(&value)
+                    } else { "rig".to_owned() }
+                }).collect();
                 let inputs: Vec<EntryInput<'_>> = written
                     .iter()
-                    .map(|(id, raw, written_at, origin, delivered)| EntryInput {
+                    .zip(&digests)
+                    .map(|((id, raw, written_at, origin, delivered), digest)| EntryInput {
                         mid: id,
                         raw,
                         written_at: *written_at,
                         role: "user",
                         parent_mid: None,
                         origin,
-                        host_semantic_digest: "rig",
-                        entry_digest: "rig",
+                        host_semantic_digest: digest,
+                        entry_digest: digest,
                         run_id: None,
                         delivered_as: delivered.as_deref(),
                         anchor_mid: None,

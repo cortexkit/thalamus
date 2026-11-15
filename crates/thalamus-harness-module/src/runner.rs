@@ -2132,6 +2132,11 @@ impl Runner {
         self.number_fill.unfillable()
     }
 
+    /// How many number-fill page reads fell back to message ids in this module run.
+    pub(crate) fn number_fill_page_fallbacks(&self) -> u64 {
+        self.store.number_fill_page_fallbacks()
+    }
+
     /// How many times this run a read found a message's part-number row not fitting the
     /// message, deleted the rows from there down and filled them again.
     pub(crate) fn message_numbers_refilled(&self) -> u64 {
