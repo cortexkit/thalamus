@@ -851,6 +851,7 @@ LOCAL_CAPACITY = {
     # Real OpenCode 2.2.3 imported-history measurements, one size per isolated Linux
     # release test process, with a loopback model and output capture.
     "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::opencode2_runner_cost_at_48000_messages",
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::number_fill_cost::opencode2_number_fill_host_cost",
     "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::opencode2_runner_cost_at_123000_messages",
     "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::opencode2_runner_cost_at_240000_messages",
     "thalamus-harness-module runner::store::entries::tests::stores_175000_entries_beyond_single_value_limit_and_pages",
