@@ -17,12 +17,17 @@ enum Reply {
     Extra,
     ChangedBody,
     ShortThenWrongId,
+    NoProgress,
+    ReorderedWanted,
+    MissingWanted,
+    ThroughControl,
 }
 
 #[derive(Default)]
 struct Calls {
     lists: Vec<(Option<String>, usize, Vec<String>)>,
     ids: Vec<String>,
+    missing: Option<String>,
 }
 
 struct Server {
@@ -40,7 +45,16 @@ impl Drop for Server {
 
 impl Server {
     async fn install(rig: &Rig, reply: Reply) -> Self {
-        let rows = Arc::new(rig.host.rows.lock().unwrap().clone());
+        let rows = rig.host.rows.lock().unwrap().clone();
+        Self::install_rows(rig, reply, rows).await
+    }
+
+    async fn install_rows(rig: &Rig, reply: Reply, rows: Vec<Value>) -> Self {
+        // Source position is the stand-in store's seq, not a message-id ordering.
+        // Host-only control rows participate in that same sequence.
+        let mut by_seq: Vec<_> = rows.into_iter().enumerate().collect();
+        by_seq.sort_by_key(|(seq, _)| *seq);
+        let rows = Arc::new(by_seq.into_iter().map(|(_, row)| row).collect::<Vec<_>>());
         let calls = Arc::new(Mutex::new(Calls::default()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -126,7 +140,7 @@ fn respond(path: &str, rows: &[Value], calls: &mut Calls, reply: Reply) -> (&'st
             .map(|p| p.split_once('=').unwrap())
             .collect();
         let limit: usize = params["limit"].parse().unwrap();
-        assert!((1..=64).contains(&limit), "unbounded fill request: {path}");
+        assert!((1..=72).contains(&limit), "unbounded fill request: {path}");
         let previous = params.get("cursor").map(|cursor| {
             let decoded: Value =
                 serde_json::from_slice(&URL_SAFE_NO_PAD.decode(cursor).unwrap()).unwrap();
@@ -183,6 +197,21 @@ fn respond(path: &str, rows: &[Value], calls: &mut Calls, reply: Reply) -> (&'st
                 page[0]["content"] = json!([{"type":"text", "text":"changed after intake"}]);
                 page[0]["text"] = json!("changed after intake");
             }
+            Reply::NoProgress if first => {
+                for (n, row) in page.iter_mut().enumerate() {
+                    row["id"] = json!(format!("host-only-{n}"));
+                }
+            }
+            Reply::ReorderedWanted if first => {
+                page.swap(0, 1);
+            }
+            Reply::MissingWanted if first => {
+                calls.missing = page[0]["id"].as_str().map(str::to_owned);
+                page.remove(0);
+            }
+            Reply::ThroughControl if first => {
+                page.truncate(21);
+            }
             _ => {}
         }
         ("200 OK", json!({"data":page, "cursor":{"next":"not-used"}}))
@@ -191,6 +220,9 @@ fn respond(path: &str, rows: &[Value], calls: &mut Calls, reply: Reply) -> (&'st
             .strip_prefix("/api/session/session/message/")
             .expect("only list and by-id routes are used");
         calls.ids.push(mid.to_owned());
+        if calls.missing.as_deref() == Some(mid) {
+            return ("404 Not Found", json!({}));
+        }
         match rows.iter().find(|row| row["id"] == mid) {
             Some(row) => ("200 OK", json!({"data":row})),
             None => ("404 Not Found", json!({})),
@@ -212,11 +244,15 @@ async fn fill_with(reply: Reply) -> (Rig, Server, u64) {
 }
 
 async fn page_session(runner_entries: bool) -> (Rig, u64) {
+    page_session_with_ids(runner_entries, false).await
+}
+
+async fn page_session_with_ids(runner_entries: bool, nonlexical: bool) -> (Rig, u64) {
     let shape = Shape::Opencode2;
     let (system, tools) = surface();
     // The general mapping fixtures include fields predating the strip list. A modern
     // intake stores their served form; old unstripped copies deliberately stay held.
-    let rows: Vec<_> = shape
+    let mut rows: Vec<_> = shape
         .turns(0, 25, 3, 1_000)
         .iter()
         .map(|row| {
@@ -228,6 +264,11 @@ async fn page_session(runner_entries: bool) -> (Rig, u64) {
             .unwrap()
         })
         .collect();
+    if nonlexical {
+        let first = rows[0]["id"].clone();
+        rows[0]["id"] = rows[1]["id"].clone();
+        rows[1]["id"] = first;
+    }
     let extra: Vec<_> = (0..rows.len())
         .filter(|_| runner_entries)
         .map(|n| (n, "runner"))
@@ -250,7 +291,7 @@ async fn a_number_fill_step_uses_one_list_request_and_no_by_id_reads() {
         assert_eq!(calls.lists.len() as u64, cut.div_ceil(64));
         assert!(calls.ids.is_empty(), "by-id requests: {:?}", calls.ids);
         assert!(calls.lists[0].0.is_some());
-        assert_eq!(calls.lists[0].1, 64);
+        assert_eq!(calls.lists[0].1, 72);
         assert!(
             calls.lists.last().unwrap().0.is_none(),
             "the first host message needs no cursor"
@@ -267,7 +308,7 @@ async fn a_short_number_fill_page_continues_after_its_last_message() {
         let calls = server.calls.lock().unwrap();
         assert_eq!(calls.lists.len() as u64, cut.div_ceil(64) + 1);
         assert_eq!(calls.lists[1].0.as_ref(), Some(&calls.lists[0].2[6]));
-        assert_eq!(calls.lists[1].1, 57);
+        assert_eq!(calls.lists[1].1, 65);
         assert!(calls.ids.is_empty());
     }
     assert_eq!(rig.runner.number_fill_page_fallbacks(), 0);
@@ -281,7 +322,7 @@ async fn falls_back(reply: Reply, missing: usize) {
         assert_eq!(calls.ids.len(), missing);
         let mut actual = calls.ids.clone();
         actual.sort();
-        let mut expected = calls.lists[0].2[64 - missing..].to_vec();
+        let mut expected = calls.lists[0].2[64 - missing..64].to_vec();
         expected.sort();
         assert_eq!(actual, expected, "only the still-missing ids are read");
     }
@@ -291,7 +332,7 @@ async fn falls_back(reply: Reply, missing: usize) {
 
 #[tokio::test]
 async fn a_wrong_id_number_fill_page_falls_back_and_counts() {
-    falls_back(Reply::WrongId, 64).await;
+    falls_back(Reply::WrongId, 63).await;
 }
 
 #[tokio::test]
@@ -365,9 +406,11 @@ async fn number_fill_pages_skip_runner_written_ordinals_and_anchor_on_a_host() {
             .map(|e| e.mid.clone())
             .collect();
         expected.sort();
+        asked.retain(|id| expected.binary_search(id).is_ok());
+        asked.dedup();
         assert_eq!(
             asked, expected,
-            "no runner-written id or skipped host message"
+            "every indexed host message appeared in a page"
         );
         let from = cut - 63;
         let previous = indexed
@@ -379,4 +422,181 @@ async fn number_fill_pages_skip_runner_written_ordinals_and_anchor_on_a_host() {
     }
     assert_eq!(rig.runner.number_fill_page_fallbacks(), 0);
     rows_are_the_whole_reads(&rig).await;
+}
+
+fn interleaved_rows(rig: &Rig, cut: u64) -> Vec<Value> {
+    let first = cut as usize - 64;
+    let mut rows = Vec::new();
+    let control = |where_: &str, kind: &str| {
+        json!({
+            "id":format!("host-only-{where_}-{kind}"), "type":kind,
+            "time":{"created":1}
+        })
+    };
+    for (n, row) in rig.host.rows.lock().unwrap().iter().enumerate() {
+        if n == first {
+            rows.extend([
+                control("start", "idle"),
+                control("start", "compaction"),
+                control("start", "agent-switched"),
+            ]);
+        }
+        if n == first + 16 {
+            rows.extend([control("middle", "idle"), control("middle", "compaction")]);
+        }
+        rows.push(row.clone());
+        if n == cut as usize - 1 {
+            rows.extend([
+                control("end", "idle"),
+                control("end", "compaction"),
+                control("end", "agent-switched"),
+            ]);
+        }
+    }
+    rows
+}
+
+#[tokio::test]
+async fn interleaved_host_control_rows_fill_without_fallbacks_or_by_id_reads() {
+    let (rig, cut) = page_session(false).await;
+    let server = Server::install_rows(&rig, Reply::Exact, interleaved_rows(&rig, cut)).await;
+    rig.runner.number_fills().gate.allow(None);
+    rig.runner.fill_numbers_now(&rig.key).await;
+    assert!(fill_state(&rig).filled);
+    assert_eq!(
+        rig.runner.number_fill_page_fallbacks(),
+        0,
+        "host-only rows must not cause a page fallback"
+    );
+    {
+        let calls = server.calls.lock().unwrap();
+        assert_eq!(calls.lists.len() as u64, cut.div_ceil(64));
+        assert!(calls.ids.is_empty());
+        let first = &calls.lists[0];
+        assert_eq!(first.1, 72);
+        assert_eq!(first.2.len(), 72);
+        assert_eq!(
+            &first.2[..3],
+            &[
+                "host-only-start-idle",
+                "host-only-start-compaction",
+                "host-only-start-agent-switched"
+            ]
+        );
+        assert_eq!(
+            &first.2[69..],
+            &[
+                "host-only-end-idle",
+                "host-only-end-compaction",
+                "host-only-end-agent-switched"
+            ]
+        );
+    }
+    rows_are_the_whole_reads(&rig).await;
+}
+
+#[tokio::test]
+async fn a_number_fill_page_continues_after_its_last_host_only_row() {
+    let (rig, cut) = page_session(false).await;
+    let server =
+        Server::install_rows(&rig, Reply::ThroughControl, interleaved_rows(&rig, cut)).await;
+    rig.runner.number_fills().gate.allow(None);
+    rig.runner.fill_numbers_now(&rig.key).await;
+    assert!(fill_state(&rig).filled);
+    assert_eq!(rig.runner.number_fill_page_fallbacks(), 0);
+    {
+        let calls = server.calls.lock().unwrap();
+        assert_eq!(calls.lists.len() as u64, cut.div_ceil(64) + 1);
+        assert_eq!(
+            calls.lists[1].0.as_deref(),
+            Some("host-only-middle-compaction")
+        );
+        assert_eq!(calls.lists[1].1, 56);
+        assert!(calls.ids.is_empty());
+    }
+    rows_are_the_whole_reads(&rig).await;
+}
+
+#[tokio::test]
+async fn number_fill_pages_follow_seq_not_lexical_message_ids() {
+    let (rig, cut) = page_session_with_ids(false, true).await;
+    let server = Server::install(&rig, Reply::Exact).await;
+    rig.runner.number_fills().gate.allow(None);
+    rig.runner.fill_numbers_now(&rig.key).await;
+    assert!(fill_state(&rig).filled);
+    assert_eq!(rig.runner.number_fill_page_fallbacks(), 0);
+    {
+        let calls = server.calls.lock().unwrap();
+        assert_eq!(calls.lists.len() as u64, cut.div_ceil(64));
+        assert!(calls.ids.is_empty());
+        assert!(calls
+            .lists
+            .iter()
+            .any(|call| call.2.windows(2).any(|ids| ids[0] > ids[1])));
+    }
+    rows_are_the_whole_reads(&rig).await;
+}
+
+#[tokio::test]
+async fn a_number_fill_page_with_no_wanted_ids_falls_back_with_no_progress_reason() {
+    let (rig, _server, _) = fill_with(Reply::NoProgress).await;
+    assert_eq!(rig.runner.number_fill_page_fallbacks(), 1);
+    let reasons = rig
+        .runner
+        .store
+        .content
+        .number_fill_pages
+        .reasons
+        .lock()
+        .unwrap()
+        .clone();
+    assert_eq!(reasons.len(), 1);
+    assert!(reasons[0].contains("no progress"), "{reasons:?}");
+    rows_are_the_whole_reads(&rig).await;
+}
+
+#[tokio::test]
+async fn wanted_ids_in_another_order_fall_back_with_the_index_order_reason() {
+    let (rig, _server, _) = fill_with(Reply::ReorderedWanted).await;
+    assert_eq!(rig.runner.number_fill_page_fallbacks(), 1);
+    let reasons = rig
+        .runner
+        .store
+        .content
+        .number_fill_pages
+        .reasons
+        .lock()
+        .unwrap()
+        .clone();
+    assert_eq!(reasons.len(), 1);
+    assert!(
+        reasons[0].contains("wanted message order differs from the index"),
+        "{reasons:?}"
+    );
+    assert!(
+        reasons[0].contains("received msg_") && reasons[0].contains("expected msg_"),
+        "{reasons:?}"
+    );
+    rows_are_the_whole_reads(&rig).await;
+}
+
+#[tokio::test]
+async fn a_wanted_row_missing_from_the_host_still_returns_content_missing() {
+    let (rig, cut) = page_session(false).await;
+    let _server = Server::install(&rig, Reply::MissingWanted).await;
+    let lineage = rig.runner.session(&rig.key).unwrap().unwrap().lineage;
+    let error = rig
+        .runner
+        .store
+        .number_fill_entries_later(&rig.key, &lineage, cut - 63, cut)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("content_missing"), "{error}");
+    assert_eq!(rig.runner.number_fill_page_fallbacks(), 1);
+    let rows = rig
+        .runner
+        .store
+        .read(&rig.key, |tx| tx.message_number_rows())
+        .unwrap();
+    assert!(rows.iter().all(|(ordinal, ..)| *ordinal > cut));
 }

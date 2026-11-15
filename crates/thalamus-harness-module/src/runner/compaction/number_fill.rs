@@ -29,8 +29,10 @@ use std::time::Duration;
 use super::Runner;
 use crate::runner::store::number_fill::{Counted, Next};
 
-/// How many sessions fill at once.
-const AT_ONCE: usize = 2;
+/// Two fills did not improve peak server CPU or another agent's p95 turn time in
+/// real-host measurements. Nothing waits for this background work, so the first
+/// live fill uses the gentler setting at the cost of taking longer overall.
+const AT_ONCE: usize = 1;
 
 /// The pause between two steps of a session no read waits for.
 const PAUSE: Duration = Duration::from_millis(200);
@@ -560,5 +562,23 @@ impl Runner {
     /// The fill's queue and hold, for tests.
     pub(crate) fn number_fills(&self) -> &Fills {
         &self.number_fill
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    #[test]
+    fn number_fill_starts_only_one_background_worker() {
+        let fills = Fills::default();
+        assert!(fills.ask("first", Priority::Background));
+        assert!(!fills.ask("second", Priority::Background));
+        assert_eq!(fills.take().as_deref(), Some("first"));
+        fills.stopped("first", false);
+        assert_eq!(fills.take().as_deref(), Some("second"));
+        fills.stopped("second", false);
+        assert_eq!(fills.take(), None);
+        assert_eq!(fills.queue().workers, 0);
     }
 }

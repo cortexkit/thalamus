@@ -401,11 +401,16 @@ module started:
 - `message_numbers_refilled`: how many times a read found a row that didn't fit its
   message and had the rows from there down filled again.
 - `number_fill_page_fallbacks`: how many OpenCode 2 fill reads fell back from a list
-  page to reading the missing message ids. Pages must match the index's ids in order;
-  an empty, mismatched or oversized page, a refused cursor or a host error triggers
-  the fallback. Short matching pages continue from their last message. Every used
-  body still passes the intake digest check. Each fallback logs a DEBUG with the
-  session and reason; the first per session and module run also logs a WARN.
+  page to reading the still-missing message ids. The host lists every row; the index
+  holds only the rows making up the model's transcript. Other rows, including rows
+  past the wanted range, are ignored. Pages continue after their last host row in
+  sequence order, not lexical id order, with at most 72 rows requested (missing ids
+  plus eight). An empty page, more rows than requested, no progress, a refused cursor
+  or host error triggers the fallback, as does wanted ids arriving in another order
+  than the index records (named in the reason). A last row lacking its continuation
+  id is unusable too. Every used body still passes the intake digest check. Each
+  fallback logs a DEBUG with the session and reason; the first per session and module
+  run also logs a WARN.
 
 None degrades health. Proven by
 `health::tests::message_numbers_differ_is_reported_without_degrading_health` and

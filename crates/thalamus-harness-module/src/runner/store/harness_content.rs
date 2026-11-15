@@ -102,9 +102,11 @@ pub(crate) trait HarnessContent: Send + Sync {
         let mids: Vec<&str> = mids.iter().map(String::as_str).collect();
         Box::pin(std::future::ready(self.messages(&mids)))
     }
-    /// Read consecutive host messages, oldest first, starting just after `previous`
-    /// (`None` at the host session's start). File readers need no pagination; HTTP
-    /// readers can use the known position without listing the session from its start.
+    /// Read the indexed messages of a host run, oldest first, starting just after
+    /// `previous` (`None` at the host session's start). The host lists every row, but
+    /// the index holds only the rows making up the model's transcript, so pages may
+    /// contain other rows to skip. File readers need no pagination; HTTP readers can
+    /// use the known position without listing the session from its start.
     fn messages_run_later(
         &self,
         mids: Vec<String>,
@@ -821,6 +823,10 @@ struct Opencode2 {
 pub(crate) struct NumberFillPages {
     warned: Mutex<HashSet<String>>,
     fallbacks: AtomicU64,
+    /// The reasons logged by fallbacks, for tests that check the diagnostic as well
+    /// as the counter.
+    #[cfg(test)]
+    pub(crate) reasons: Mutex<Vec<String>>,
 }
 
 impl NumberFillPages {
@@ -830,6 +836,8 @@ impl NumberFillPages {
 
     fn fallback(&self, session: &str, reason: &str) {
         self.fallbacks.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        self.reasons.lock().unwrap().push(reason.to_owned());
         tracing::debug!(target: "compaction", session, reason,
             "number fill page read fell back to message ids");
         if self
@@ -845,8 +853,10 @@ impl NumberFillPages {
 }
 
 /// OpenCode 2.2.3 hands out this cursor shape, but it is not a documented interface.
-/// It is safe to construct here because every page must match the indexed ids in
-/// order, every used body is digest-checked, and a refused cursor falls back by id.
+/// Its id anchors the host's sequence order, not lexical id order. The host lists
+/// every row, including rows outside the model's indexed transcript. Only wanted
+/// ids are used, in index order and digest-checked; unusable pages fall back by id,
+/// so a changed cursor interface can cost speed but never change served content.
 fn number_fill_cursor(previous: &str) -> String {
     use base64::Engine;
     #[derive(Serialize)]
@@ -873,9 +883,16 @@ async fn read_message_run(
     pages: &NumberFillPages,
 ) -> Result<HashMap<String, Value>, String> {
     let mut out = HashMap::with_capacity(mids.len());
+    let wanted: HashMap<&str, usize> = mids
+        .iter()
+        .enumerate()
+        .map(|(at, mid)| (mid.as_str(), at))
+        .collect();
     let mut done = 0;
     while done < mids.len() {
-        let limit = (mids.len() - done).min(64);
+        // A few host-only rows usually fit beside the indexed messages without a
+        // second request. The bound also applies to pages containing large bodies.
+        let limit = (mids.len() - done + 8).min(72);
         let cursor = previous.as_deref().map(number_fill_cursor);
         let reason = match client
             .messages(session, "asc", cursor.as_deref(), limit as u32)
@@ -887,22 +904,39 @@ async fn read_message_run(
                 rows.len()
             ),
             Ok((rows, _)) => {
-                let mismatch = rows
-                    .iter()
-                    .zip(&mids[done..])
-                    .position(|(row, mid)| row["id"].as_str() != Some(mid.as_str()));
-                if let Some(at) = mismatch {
-                    format!(
-                        "the host page id at offset {at} was {:?}, expected {}",
-                        rows[at]["id"],
-                        mids[done + at]
-                    )
-                } else {
-                    for (row, mid) in rows.into_iter().zip(&mids[done..]) {
-                        previous = Some(mid.clone());
-                        out.insert(mid.clone(), row);
-                        done += 1;
+                let last = rows
+                    .last()
+                    .and_then(|row| row["id"].as_str())
+                    .map(str::to_owned);
+                let before = done;
+                let mut wrong_order = None;
+                for row in rows {
+                    let Some(&at) = row["id"].as_str().and_then(|id| wanted.get(id)) else {
+                        // The host includes control rows the index never took in,
+                        // and the page can extend past the end of this wanted run.
+                        continue;
+                    };
+                    if at < done {
+                        continue;
                     }
+                    if at != done {
+                        wrong_order = Some(format!(
+                            "wanted message order differs from the index: received {}, expected {}",
+                            mids[at], mids[done]
+                        ));
+                        break;
+                    }
+                    out.insert(mids[done].clone(), row);
+                    done += 1;
+                }
+                if let Some(reason) = wrong_order {
+                    reason
+                } else if done == before {
+                    "the host page made no progress: none of the still-missing message ids were present".to_owned()
+                } else if done < mids.len() && last.is_none() {
+                    "the host page's last row has no id for continuation".to_owned()
+                } else {
+                    previous = last;
                     continue;
                 }
             }
