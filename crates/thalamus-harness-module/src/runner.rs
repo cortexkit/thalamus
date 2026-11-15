@@ -36,6 +36,7 @@ pub(crate) mod fork;
 mod head_selection;
 pub(crate) mod held_ends;
 mod history;
+mod hook_times;
 pub mod host;
 pub(crate) mod host_journal;
 mod host_parts;
@@ -1746,6 +1747,9 @@ pub struct Runner {
     /// The check of the index's message numbers against the ones mapping gives
     /// ([`compaction::numbers`]).
     message_numbers: compaction::numbers::Checks,
+    /// How long each host's per-request hook took on its newest requests, as reported
+    /// ([`hook_times`]).
+    hook_times: hook_times::HookTimes,
     /// How many times compaction read a session's transcript from its host, for tests
     /// that check a path doesn't read it.
     #[cfg(test)]
@@ -2071,6 +2075,7 @@ impl Runner {
             deferred_drains: Mutex::new(std::collections::BTreeSet::new()),
             floor_drops: Default::default(),
             message_numbers: Default::default(),
+            hook_times: Default::default(),
             #[cfg(test)]
             transcript_reads: std::sync::atomic::AtomicU64::new(0),
         }))
@@ -2097,6 +2102,23 @@ impl Runner {
     /// ones mapping gives them ([`compaction::numbers`]).
     pub(crate) fn message_numbers_differ(&self) -> u64 {
         self.message_numbers.differ()
+    }
+
+    /// Note a model request's hook time from the report `harness`'s plugin or extension
+    /// sent after the request went out ([`hook_times`]). `report` is one
+    /// `logging::step_render` accepted. A request went out without asking the module only
+    /// when the report says so (`asked.unasked_at_ms`, which only OpenCode 2 sends).
+    pub(crate) fn note_hook_time(&self, harness: &'static str, report: &Value) {
+        let Some(elapsed_ms) = report["elapsed_ms"].as_u64() else {
+            return;
+        };
+        let asked = !report["asked"]["unasked_at_ms"].is_u64();
+        self.hook_times.note(harness, elapsed_ms, asked);
+    }
+
+    /// Each host's hook times for the module's health ([`hook_times::HookTimes::snapshot`]).
+    pub(crate) fn hook_times(&self) -> Value {
+        self.hook_times.snapshot()
     }
 
     fn describe_restart_survival(&self, binding: &Binding, description: Value) -> Value {

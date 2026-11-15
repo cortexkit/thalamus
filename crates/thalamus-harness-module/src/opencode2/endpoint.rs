@@ -1091,6 +1091,7 @@ impl Endpoint {
             }
             STEP_RENDERED => {
                 crate::logging::step_render(session, &value)?;
+                self.runner.note_hook_time(super::HARNESS, &value);
                 crate::logging::step_render_parts(session, &value);
                 crate::logging::step_numbers(session, &value);
                 crate::logging::step_joined(session, &value);

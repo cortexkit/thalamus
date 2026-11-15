@@ -558,6 +558,7 @@ impl Endpoint {
             // one joined from the session's last request when the extension compared them.
             shim_v4::PI_STEP_RENDERED => {
                 crate::logging::step_render(session, &value)?;
+                self.runner.note_hook_time(crate::pi_head::HARNESS, &value);
                 crate::logging::step_render_parts(session, &value);
                 crate::logging::step_joined(session, &value);
                 return Ok(json!({}));

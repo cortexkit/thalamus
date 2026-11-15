@@ -396,6 +396,7 @@ impl Health {
             metrics["placement_live_runs"] = serde_json::json!(runner.placement_live_runs());
             metrics["carry_containment"] = json!(runner.carry_containment());
             metrics["message_numbers_differ"] = json!(runner.message_numbers_differ());
+            metrics["hook_times"] = runner.hook_times();
             if let Some(payer) = runner.payer() {
                 metrics["payer"] = payer.health_detail();
             }
@@ -495,6 +496,50 @@ mod tests {
         assert!(metrics["components"]
             .get("message_numbers_differ")
             .is_none());
+        assert_eq!(status, HealthStatus::Ok);
+        assert_eq!(detail, None);
+    }
+
+    /// Health shows each host's hook times from the reports its requests sent, split by
+    /// whether the request asked the module, and a slow hook doesn't degrade health.
+    #[tokio::test]
+    async fn hook_times_are_reported_per_host_without_degrading_health() {
+        let fixture = crate::runner::stand_in::fixture();
+        let health = Health::default();
+        health.storage(None);
+        health.connected(true);
+        health.runner(&fixture.runner);
+        assert_eq!(health.report().2["hook_times"], json!({}));
+        // As the OpenCode 2 plugin reports a request that asked, and one that did not.
+        let asked = json!({"elapsed_ms": 900, "asked": {"must": "first", "bytes": 10}});
+        let unasked = json!({"elapsed_ms": 1, "asked": {"bytes": 10, "unasked_at_ms": 5}});
+        fixture
+            .runner
+            .note_hook_time(crate::opencode2::HARNESS, &asked);
+        fixture
+            .runner
+            .note_hook_time(crate::opencode2::HARNESS, &unasked);
+        // A Pi report has no `asked` member: every Pi request asks the module.
+        fixture
+            .runner
+            .note_hook_time(crate::pi_head::HARNESS, &json!({"elapsed_ms": 30}));
+        let (status, detail, metrics) = health.report();
+        assert_eq!(
+            metrics["hook_times"],
+            json!({
+                "opencode2": {
+                    "requests": 2, "asked": 1,
+                    "hook_ms": {"p50": 1, "p95": 900, "p99": 900},
+                    "asked_hook_ms": {"p50": 900, "p95": 900, "p99": 900},
+                    "unasked_hook_ms": {"p50": 1, "p95": 1, "p99": 1},
+                },
+                "pi": {
+                    "requests": 1, "asked": 1,
+                    "hook_ms": {"p50": 30, "p95": 30, "p99": 30},
+                    "asked_hook_ms": {"p50": 30, "p95": 30, "p99": 30},
+                },
+            })
+        );
         assert_eq!(status, HealthStatus::Ok);
         assert_eq!(detail, None);
     }

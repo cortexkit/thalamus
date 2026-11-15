@@ -389,6 +389,27 @@ numbers answer no read yet, so a difference never degrades health. Proven by
 `health::tests::message_numbers_differ_is_reported_without_degrading_health` and
 `runner::compaction::numbers_tests::a_row_that_differs_from_the_mapped_numbers_is_logged_and_counted_once`.
 
+When the runner is ready, the metrics also report `hook_times`: for OpenCode 2 and Pi,
+how long the plugin's or extension's hook took before each model request, as the hook
+itself reported after the request went out. Each host that reported a request since the
+module started has an object named after its harness:
+
+```json
+{"opencode2": {"requests": 2048, "asked": 180,
+  "hook_ms": {"p50": 1, "p95": 70, "p99": 240},
+  "asked_hook_ms": {"p50": 66, "p95": 310, "p99": 570},
+  "unasked_hook_ms": {"p50": 1, "p95": 2, "p99": 4}}}
+```
+
+`requests` is how many of the host's newest requests are counted (at most 2,048) and
+`asked` how many of them asked the module what to send. The percentiles are whole
+milliseconds by the host process's clock: of all counted requests, of those that asked,
+and of those that went out without asking (only OpenCode 2 has such requests today). A
+group with no request is left out, a host with no report is absent, and a module restart
+starts the count again. The values are kept in memory only and never degrade health.
+Proven by `health::tests::hook_times_are_reported_per_host_without_degrading_health`
+and the tests in `runner::hook_times`.
+
 `opencode_sign_in` degrades when a configured sign-in failed at the shared OpenCode 2
 server's last start. Its reason lists every failure, naming the sign-in's optional
 `plugin` config field (or `(unspecified)`), provider and method, for example
