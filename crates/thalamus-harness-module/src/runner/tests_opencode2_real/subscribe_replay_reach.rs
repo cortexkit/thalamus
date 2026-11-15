@@ -4,19 +4,21 @@
 //!
 //! Each replay page whose tool events belong to stored messages reads those messages'
 //! bodies back from the server. The counters distinguish paged reads from one
-//! `GET /api/session/<id>/message/<mid>` per message. The holder opens a new TCP
-//! connection to the server for every call it forwards
-//! (`holder::host_calls::HostControl::open`). Each closed connection keeps a local port in
-//! TIME_WAIT. This probe seeds a session of `SUBSCRIBE_REPLAY_MESSAGES` messages (80,000 by
-//! default, every reply carrying one tool call), lets the runner take it in, then replays
-//! its whole event log as core does (reopening from the last cursor whenever a stream ends
-//! with an error) while a second task makes ordinary reads through the holder. It prints:
+//! `GET /api/session/<id>/message/<mid>` per message. The holder forwards each read on
+//! one of a few kept connections to the server (`holder::host_calls::HostControl::open`);
+//! before it kept them, every forwarded call opened a new TCP connection, and each closed
+//! one held a local port in TIME_WAIT. This probe seeds a session of
+//! `SUBSCRIBE_REPLAY_MESSAGES` messages (80,000 by default, every reply carrying one tool
+//! call), lets the runner take it in, then replays its whole event log as prefrontal does
+//! (reopening from the last cursor whenever a stream ends with an error) while a second
+//! task makes ordinary reads through the holder. It prints:
 //!
 //! - `SUBSCRIBE_REPLAY_PHASE`: frames, streams, stream errors by text, the module's
-//!   requests to the holder (each one connection from the holder to the server), and the
-//!   ordinary reads' failures with the holder's own `message`;
+//!   requests to the holder per second, and the ordinary reads' failures with the
+//!   holder's own `message`;
 //! - `SUBSCRIBE_REPLAY_SAMPLE`: once a second, the TIME_WAIT sockets on each side of the
-//!   server's port, from `ss`.
+//!   server's port, from `ss`. The holder's side counts the connections it really opened
+//!   and closed, which the request rate no longer does.
 //!
 //! Linux reuses a loopback TIME_WAIT port after about a second (`tcp_tw_reuse=2`), and a
 //! build-server job can't change that or its port range. So a phase may first take all but
@@ -179,7 +181,8 @@ struct Ordinary {
 
 /// Read through the holder every [`ORDINARY_EVERY`], as the module's passes and liveness
 /// probe do (a session's newest messages, then `/api/info`), on a pooled client of its
-/// own, until `stop`. Every read is one new connection from the holder to the server.
+/// own, until `stop`. These reads compete with the replay's for the holder's connections
+/// to the server.
 async fn ordinary_load(
     endpoint: thalamus_harness_opencode::http::HolderEndpoint,
     session: String,
@@ -502,7 +505,7 @@ async fn real_opencode2_probe_subscribe_replay_and_the_holders_connections() {
                 "frames_per_s": frames as f64 / elapsed, "streams": streams,
                 "stream_errors": errors, "frames_per_stream": per_stream,
                 "module_requests_to_holder": requests.len(), "message_reads_by_id": by_id,
-                "holder_connections_per_s": requests.len() as f64 / elapsed,
+                "module_requests_per_s": requests.len() as f64 / elapsed,
                 "holder_connections_per_frame": requests.len() as f64 / frames.max(1) as f64,
                 "peak_time_wait_holder_side": peak.load(Ordering::SeqCst),
                 "ordinary_ok": ordinary.ok, "ordinary_failed": ordinary.failed,
