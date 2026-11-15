@@ -674,6 +674,20 @@ answered with HTTP 400 `invalid_request_error`, which Claude Code doesn't retry,
 run ends `error` with `compaction_unavailable`; nothing reaches the model. A Claude Code
 session whose plan names no compaction provider sends its requests as before.
 
+A `session.entries` read that needs messages from before the session's window (the
+messages after its cut) reads just those messages from the host, and numbers their parts
+from the part numbers the runner keeps for each message. The messages a session held
+before the runner kept those numbers get them from a fill that runs in the background
+after the module starts, a few sessions at a time; a read that needs a message the fill
+hasn't reached asks it to serve that session first and waits up to 20 s. Past that the
+read is refused `transient` with detail `{"cause": "index_filling", "retry_after_ms":
+5000}` (the compaction contract's names from its 0.4.4), and once the fill completes the
+session's provider gets one notice with nothing new in it (the next `seq`, the session's
+newest entry, no entries, no events), so it reads again. A session whose old messages'
+numbers can't be counted (`numbers_unfillable` in the log and in health) has such reads
+refused `compaction_unavailable` with a message naming `numbers_unfillable`. Neither
+is ever answered by reading the session's whole transcript instead.
+
 ## Retention
 
 On OpenCode 2 a send may set `retention` in seconds, at most one year. An idle session

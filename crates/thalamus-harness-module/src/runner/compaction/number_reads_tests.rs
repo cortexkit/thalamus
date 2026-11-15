@@ -121,6 +121,15 @@ pub(super) fn base(rig: &Rig) -> WindowBase {
 /// newest dozen rows; its rows up to the cut are deleted, as a session taken in before
 /// the index held numbers has none there, and the fill is held.
 pub(super) async fn far_session(shape: Shape, below: usize) -> Rig {
+    far_session_with(shape, below, |_| {}).await
+}
+
+/// [`far_session`], with `prepare` run on the rig before its first request.
+pub(super) async fn far_session_with(
+    shape: Shape,
+    below: usize,
+    prepare: impl FnOnce(&mut Rig),
+) -> Rig {
     let (system, tools) = surface();
     let mut rows = Vec::new();
     while rows.len() < below + 60 {
@@ -132,6 +141,7 @@ pub(super) async fn far_session(shape: Shape, below: usize) -> Rig {
         }
     }
     let mut rig = Rig::new(shape, rows).await;
+    prepare(&mut rig);
     rig.runner.number_fills().gate.allow(Some(0));
     rig.records = false;
     rig.index();

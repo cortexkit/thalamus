@@ -436,6 +436,10 @@ pub struct Compaction {
     /// reads the session's history: the runner moves the fill of the session's old part
     /// numbers to the front of its queue.
     provider_reads: std::sync::RwLock<Option<ProviderReads>>,
+    /// The sessions owed a notice even when nothing changed ([`Self::wake`]). Kept in
+    /// memory only: after a restart the provider sets the session up and reads it again
+    /// anyway.
+    wakes: Mutex<HashSet<String>>,
     /// Set by tests that compare requests built from kept entries with requests built
     /// afresh, on the runner that builds them afresh: the view library's plan is then
     /// also run again rather than taken from the estimate.
@@ -462,6 +466,7 @@ impl Compaction {
             setups: Mutex::new(HashMap::new()),
             host_parts: Mutex::new(HashMap::new()),
             provider_reads: std::sync::RwLock::new(None),
+            wakes: Mutex::new(HashSet::new()),
             #[cfg(test)]
             fresh: std::sync::atomic::AtomicBool::new(false),
         }
@@ -490,6 +495,20 @@ impl Compaction {
         if let Some(hook) = hook {
             hook(session_ref);
         }
+    }
+
+    /// Owe `session_ref`'s provider one notice even when nothing changed since the last
+    /// one it received. The compaction contract allows exactly this one: after the runner
+    /// refused one of the provider's reads as one to ask again, once it can answer, it
+    /// sends the session's next notice (the next `seq`, its newest entry, the same
+    /// conditions and applied view, no entries and no events), through the one-at-a-time
+    /// path every notice takes, so the provider reads again. The notice goes with the
+    /// session's next notice pass, which the caller starts.
+    pub fn wake(&self, session_ref: &str) {
+        self.wakes
+            .lock()
+            .expect("wakes")
+            .insert(session_ref.to_owned());
     }
 
     /// Build every request afresh: map every message of the window again, and run the
@@ -1437,10 +1456,18 @@ impl Compaction {
                 let was_dirty = stored.outbox.dirty;
                 let entries =
                     super::host_parts_as_declared(entries, self.host_parts_declared(session_ref));
+                // A provider refused a read to ask again later is owed one notice once the
+                // runner can answer it, even when nothing changed ([`Self::wake`]).
+                let wake = self.wakes.lock().expect("wakes").contains(session_ref);
+                stored.outbox.wake = wake;
                 let notice =
                     stored
                         .outbox
                         .next(&entries, applied, conditions, Some(&counting), speaks_for);
+                // Any notice that goes wakes the provider.
+                if wake && notice.is_some() {
+                    self.wakes.lock().expect("wakes").remove(session_ref);
+                }
                 // Suppressing a redundant write also settles its stored obligation.
                 if notice.is_some() || was_dirty != stored.outbox.dirty {
                     self.save(session_ref, &mut stored)?;
@@ -1455,12 +1482,20 @@ impl Compaction {
                     notice.conditions.statement_epoch = Some(epoch);
                     notice.conditions.statement_seq = Some(seq);
                 }
-                notice
+                (notice, wake)
             };
+            let (notice, woke) = notice;
             let started = std::time::Instant::now();
             let (answer, clear_absence) = provider::notice_observed(route, &notice).await;
             if clear_absence {
                 self.away.answered(session_ref, &facts.provider);
+            }
+            // A wake the provider may not have taken is owed again.
+            if woke && answer.is_none() {
+                self.wakes
+                    .lock()
+                    .expect("wakes")
+                    .insert(session_ref.to_owned());
             }
             tracing::info!(target: "compaction", session = session_ref,
                 elapsed_ms = crate::logging::elapsed_ms(started), answered = answer.is_some(),

@@ -691,3 +691,56 @@ async fn real_pi_the_index_numbers_each_message_as_the_whole_read() {
     println!("{compared} messages' index numbers equal the whole read's");
     drop(real);
 }
+
+/// Real Pi 1.5.0: after a plain turn and two turns that each call `bash`, the part-number
+/// rows up to a cut halfway through the session are deleted; the fill reads those
+/// messages' bodies back from Pi's journal and writes their rows again, and every page
+/// below the cut, read as a provider's read before that window is, equals the whole
+/// read's entries ([`crate::runner::Runner::pages_below_a_cut_are_the_whole_reads`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_pages_below_a_cut_are_the_whole_reads_after_the_fill() {
+    use crate::pi_head::open::tests as pi;
+    let f = pi::fixture();
+    pi::provider(&f).tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    let real = pi::start_real_pi(&f).await;
+    let core = pi::head_binding(&real.session, "prefrontal-core");
+    let runner = pi::runner(&f);
+    let plan = pi::head_plan(false, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    pi::call_as(
+        &runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap();
+    let prompts = [
+        "Say hello.",
+        "TOOL_TURN Run the probe.",
+        "TOOL_TURN Run the probe again.",
+    ];
+    for (n, prompt) in prompts.iter().enumerate() {
+        let started = pi::went_out(
+            &runner,
+            &core,
+            &json!({"send_id": format!("fill-{n}"), "prompt": prompt}),
+        )
+        .await;
+        let status = crate::runner::tests::settle(&runner, &core, &started["run_id"], 120).await;
+        assert_eq!(status["state"], "completed", "{status}");
+    }
+    let session_ref = core.session_ref().unwrap();
+    runner.until_numbers_are_the_whole_reads(&session_ref).await;
+    let compared = runner
+        .pages_below_a_cut_are_the_whole_reads(&session_ref, 2)
+        .await
+        .unwrap_or_else(|why| panic!("{why}"));
+    assert!(compared >= 3, "{compared} entries below the cut");
+    println!("{compared} entries below the cut equal the whole read's after the fill");
+    drop(real);
+}

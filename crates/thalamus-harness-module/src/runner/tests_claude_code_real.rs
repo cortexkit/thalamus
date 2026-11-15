@@ -4026,3 +4026,36 @@ async fn real_claude_code_the_index_numbers_each_message_as_the_whole_read() {
     assert!(compared >= 6, "{compared} messages");
     println!("{compared} messages' index numbers equal the whole read's");
 }
+
+/// Real Claude Code 2.1.318: after two turns that each call a plan tool, the part-number
+/// rows up to a cut halfway through the session are deleted; the fill reads those
+/// messages' bodies back from the session file and writes their rows again, and every
+/// page below the cut, read as a provider's read before that window is, equals the whole
+/// read's entries ([`Runner::pages_below_a_cut_are_the_whole_reads`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_pages_below_a_cut_are_the_whole_reads_after_the_fill() {
+    let rig = Rig::start("real-claude-code-number-fill").await;
+    let binding = rig.binding("cc-number-fill");
+    for (n, prompt) in ["call echo please", "call echo again"].iter().enumerate() {
+        let mut send = json!({"prompt": format!("[[script:cc-echo]] {prompt}"),
+            "send_id": format!("cc-fill-{n}")});
+        if n == 0 {
+            send["model"] = model();
+            send["plan"] = plan();
+        }
+        let status = rig.turn(&binding, send).await;
+        assert_eq!(status["state"], "completed", "{status}");
+    }
+    let session_ref = binding.session_ref().unwrap();
+    rig.runner
+        .until_numbers_are_the_whole_reads(&session_ref)
+        .await;
+    let compared = rig
+        .runner
+        .pages_below_a_cut_are_the_whole_reads(&session_ref, 2)
+        .await
+        .unwrap_or_else(|why| panic!("{why}"));
+    assert!(compared >= 3, "{compared} entries below the cut");
+    println!("{compared} entries below the cut equal the whole read's after the fill");
+}

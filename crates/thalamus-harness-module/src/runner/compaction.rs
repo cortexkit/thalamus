@@ -1962,6 +1962,7 @@ impl Runner {
                         select = selection.kind, after_ordinal = selection.after_ordinal,
                         waited_ms = crate::logging::elapsed_ms(before_started),
                         "a read before the window was refused: the session's old part numbers are still being filled");
+                    self.number_fill_refused(&session_ref);
                     return Err(index_filling());
                 }
                 Err(before::NotRead::Unfillable { found, expected }) => {
@@ -2199,6 +2200,8 @@ pub(crate) mod number_fill;
 mod number_fill_tests;
 #[cfg(test)]
 mod number_reads_tests;
+#[cfg(test)]
+mod number_wake_tests;
 pub(crate) mod numbers;
 #[cfg(test)]
 mod numbers_tests;

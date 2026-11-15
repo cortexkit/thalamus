@@ -72,6 +72,11 @@ pub(crate) struct Fills {
     /// [`NUMBERS_WAIT`], unless a test set it shorter.
     #[cfg(test)]
     pub(crate) wait: Mutex<Option<Duration>>,
+    /// The sessions one of whose reads was refused because its fill hadn't given the
+    /// part numbers it needed in time: when the fill completes, the session's provider
+    /// gets one notice, so it reads again. Kept in memory only: after a restart the
+    /// provider sets the session up and reads it again anyway.
+    refused: Mutex<HashSet<String>>,
     /// For tests: how many more steps the fill may take (`None`: any number), and what
     /// it read.
     #[cfg(test)]
@@ -358,10 +363,42 @@ impl Runner {
         self.number_fill.progress.notify_waiters();
     }
 
-    /// `session_ref`'s fill completed.
+    /// `session_ref`'s fill completed: a provider refused a read of the session while it
+    /// ran is told, once, with a notice that it can read again.
     fn number_fill_ended(&self, session_ref: &str) {
         tracing::debug!(target: "compaction", session = session_ref,
             "every message below the session's cut has its part numbers");
+        let refused = self
+            .number_fill
+            .refused
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_ref);
+        if !refused {
+            return;
+        }
+        let (Some(runner), Some(compaction)) = (self.self_ref.upgrade(), self.compaction()) else {
+            return;
+        };
+        tracing::info!(target: "compaction", session = session_ref,
+            "the session's old part numbers are filled after a read was refused for them; its provider is told to read again");
+        compaction.sessions.wake(session_ref);
+        runner.compaction_wrote(session_ref);
+    }
+
+    /// A read of `session_ref` was refused because its fill hadn't given the part numbers
+    /// it needs in time: the session's provider is told when the fill completes
+    /// ([`Self::number_fill_ended`]).
+    pub(crate) fn number_fill_refused(&self, session_ref: &str) {
+        self.number_fill
+            .refused
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session_ref.to_owned());
+        // A fill that completed just after the read gave up has no completion to come.
+        if !self.number_fill.busy(session_ref) {
+            self.queue_number_fill(session_ref, Priority::Background);
+        }
     }
 
     /// One step of `session_ref`'s fill: plan it in the store, read and count what it
