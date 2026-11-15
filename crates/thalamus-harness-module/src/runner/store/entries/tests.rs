@@ -90,6 +90,76 @@ fn seed(store: &Store, count: usize) -> Vec<String> {
 }
 
 #[test]
+fn fork_base_replies_count_only_later_host_assistants_on_the_requested_session_and_line() {
+    let (_, store) = fixture();
+    let append = |session: &str, line: &str, rows: &[(&str, &str, &str)]| {
+        store
+            .write(session, |tx| {
+                tx.create_lineage(line)?;
+                for &(mid, role, origin) in rows {
+                    let raw = serde_json::json!({
+                        "id": mid, "type": role, "content": [{"type":"text", "text":mid}]
+                    })
+                    .to_string();
+                    tx.append_entries(
+                        line,
+                        &[EntryInput {
+                            role,
+                            origin,
+                            ..input(mid, &raw)
+                        }],
+                        SourceCheckpoint::default(),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    };
+    append("session", "lineage", &[("base", "assistant", "host")]);
+    // Neither another line of this session nor the same line name in another
+    // session can make the base stale.
+    for (session, line) in [("session", "other-line"), ("other-session", "lineage")] {
+        append(
+            session,
+            line,
+            &[
+                ("other-1", "assistant", "host"),
+                ("other-2", "assistant", "host"),
+            ],
+        );
+    }
+    let count = |after| {
+        store
+            .read("session", |tx| tx.replies_after_up_to_two("lineage", after))
+            .unwrap()
+    };
+    assert_eq!(count(1), 0);
+    append(
+        "session",
+        "lineage",
+        &[("runner", "assistant", "runner"), ("user", "user", "host")],
+    );
+    assert_eq!(count(1), 0);
+    append("session", "lineage", &[("reply-1", "assistant", "host")]);
+    assert_eq!(count(1), 1);
+    append("session", "lineage", &[("reply-2", "assistant", "host")]);
+    assert_eq!(count(1), 2);
+    append(
+        "session",
+        "lineage",
+        &[
+            ("reply-3", "assistant", "host"),
+            ("reply-4", "assistant", "host"),
+            ("reply-5", "assistant", "host"),
+        ],
+    );
+    assert_eq!(count(1), 2, "five replies are counted only up to two");
+    assert_eq!(count(7), 1, "the boundary itself is excluded");
+    assert_eq!(count(8), 0);
+    assert_eq!(count(u64::MAX), 0);
+}
+
+#[test]
 fn fresh_and_missing_namespace_install_all_entry_tables() {
     for unrelated in [false, true] {
         let (_, db) = database("entry-fresh");

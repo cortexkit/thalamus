@@ -151,6 +151,14 @@ class Mock(BaseHTTPRequestHandler):
                 "reasoning_content": "Weigh the request before answering it.",
                 "content": "Thought it through."}
             answer["usage"] = {"prompt_tokens": 1, "completion_tokens": 400, "total_tokens": 401}
+        elif "TWO_TOOLS" in asked:
+            # Two calls in the current turn, followed by an ordinary model answer:
+            # the next request must include both tool results.
+            answer["choices"][0]["message"] = {"role": "assistant", "content": None,
+                "tool_calls": [{"id": f"call_two_{n}", "type": "function", "function": {
+                    "name": "bash", "arguments": json.dumps({"command": f"printf TOOL_{n}",
+                        "description": "Print a probe marker"})}} for n in range(2)]}
+            answer["choices"][0]["finish_reason"] = "tool_calls"
         elif "EACH_TOOL" in asked:
             # One `bash` call in every turn that asks for it; TOOL_TURN asks only in a
             # session's first turn with a call.

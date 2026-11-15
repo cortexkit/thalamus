@@ -392,6 +392,165 @@ async fn fork_prepare_admits_only_listed_callers() {
     assert_eq!(refused.code, errors::FORK_UNSUPPORTED);
 }
 
+fn indexed_fork_base(
+    newest: Option<&str>,
+    rows: &[(&str, &str, &str)],
+) -> (crate::runner::stand_in::Fixture, Served) {
+    use crate::runner::store::entries::{EntryInput, SourceCheckpoint};
+    let f = crate::runner::stand_in::fixture();
+    let reference = crate::runner::stand_in::owner().session_ref().unwrap();
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            tx.create_lineage("fork-base")?;
+            for &(mid, role, origin) in rows {
+                let raw = json!({"id":mid, "type":role, "content":[{"type":"text", "text":mid}]})
+                    .to_string();
+                tx.append_entries(
+                    "fork-base",
+                    &[EntryInput {
+                        mid,
+                        raw: &raw,
+                        written_at: 1,
+                        role,
+                        parent_mid: None,
+                        origin,
+                        host_semantic_digest: "semantic",
+                        entry_digest: "content",
+                        run_id: None,
+                        delivered_as: None,
+                        anchor_mid: None,
+                        tag_rendered: false,
+                    }],
+                    SourceCheckpoint::default(),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let base = Served {
+        surface: json!({}),
+        digest: "a".repeat(64),
+        parts: json!({}),
+        newest: newest.map(str::to_owned),
+        marker: None,
+        model: json!({}),
+    };
+    (f, base)
+}
+
+#[test]
+fn fork_base_is_current_with_no_reply_or_its_own_reply() {
+    for replies in 0..=1 {
+        let mut rows = vec![
+            ("older-reply", "assistant", "host"),
+            ("base", "user", "host"),
+        ];
+        if replies == 1 {
+            rows.push(("own-reply", "assistant", "host"));
+        }
+        let (f, base) = indexed_fork_base(Some("base"), &rows);
+        f.runner
+            .fork_base_is_newest(
+                &crate::runner::stand_in::owner().session_ref().unwrap(),
+                "fork-base",
+                &base,
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn fork_base_with_two_later_model_replies_is_unavailable() {
+    let (f, base) = indexed_fork_base(
+        Some("base"),
+        &[
+            ("base", "user", "host"),
+            ("own-reply", "assistant", "host"),
+            ("later-reply", "assistant", "host"),
+        ],
+    );
+    let refusal = f
+        .runner
+        .fork_base_is_newest(
+            &crate::runner::stand_in::owner().session_ref().unwrap(),
+            "fork-base",
+            &base,
+        )
+        .unwrap_err();
+    assert_eq!(refusal.code, errors::FORK_BASE_UNAVAILABLE);
+    assert_eq!(
+        refusal.message,
+        "the head's newest model request isn't the one the module last answered"
+    );
+}
+
+#[test]
+fn fork_base_whose_newest_message_is_missing_is_unavailable() {
+    let (f, base) = indexed_fork_base(Some("missing"), &[("other", "user", "host")]);
+    let refusal = f
+        .runner
+        .fork_base_is_newest(
+            &crate::runner::stand_in::owner().session_ref().unwrap(),
+            "fork-base",
+            &base,
+        )
+        .unwrap_err();
+    assert_eq!(refusal.code, errors::FORK_BASE_UNAVAILABLE);
+    assert_eq!(
+        refusal.message,
+        "the head no longer holds its served request's newest message"
+    );
+}
+
+#[test]
+fn fork_base_ignores_runner_entries_and_user_messages_after_its_newest() {
+    for replies in 0..=1 {
+        let mut rows = vec![
+            ("base", "user", "host"),
+            ("runner-1", "assistant", "runner"),
+            ("runner-2", "assistant", "runner"),
+            ("user-1", "user", "host"),
+            ("user-2", "user", "host"),
+        ];
+        if replies == 1 {
+            rows.push(("own-reply", "assistant", "host"));
+        }
+        let (f, base) = indexed_fork_base(Some("base"), &rows);
+        f.runner
+            .fork_base_is_newest(
+                &crate::runner::stand_in::owner().session_ref().unwrap(),
+                "fork-base",
+                &base,
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn fork_base_without_a_newest_message_counts_replies_from_the_start() {
+    for replies in 0..=2 {
+        let rows: Vec<_> = [
+            ("reply-1", "assistant", "host"),
+            ("reply-2", "assistant", "host"),
+        ]
+        .into_iter()
+        .take(replies)
+        .collect();
+        let (f, base) = indexed_fork_base(None, &rows);
+        let result = f.runner.fork_base_is_newest(
+            &crate::runner::stand_in::owner().session_ref().unwrap(),
+            "fork-base",
+            &base,
+        );
+        if replies < 2 {
+            result.unwrap();
+        } else {
+            assert_eq!(result.unwrap_err().code, errors::FORK_BASE_UNAVAILABLE);
+        }
+    }
+}
+
 /// A fork child whose delete fails is tried again only after a wait that starts at two
 /// seconds and doubles with each failure up to five minutes, never every second; its
 /// failure is worth a log line the first time and whenever the reason changes. A delete

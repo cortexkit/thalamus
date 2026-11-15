@@ -484,6 +484,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_extends_the_heads_last_request_on_the_anthropic_route",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_refuses_tool_calls_and_answers_model_failures",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_extends_a_request_built_past_a_marker",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_keeps_tool_results_on_both_sides_of_a_marker",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_requires_a_current_base_after_unasked_tool_steps",
     # The same server with a stand-in Astrocyte: a fork's child session is declared in the
     # billing roots file before its first model request, and deleted only once Astrocyte's
     # read watermark is past its done time plus the grace period.

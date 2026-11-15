@@ -3,6 +3,37 @@
 use super::*;
 
 impl Runner {
+    /// Prove that the served base is still the head's newest model request. A missing
+    /// newest message cannot anchor the base in the current history; a second host
+    /// reply after it answered a later request, beyond the base's own possible reply.
+    pub(in crate::runner) fn fork_base_is_newest(
+        &self,
+        session_ref: &str,
+        lineage: &str,
+        base: &Served,
+    ) -> Result<(), Refusal> {
+        let after = match base.newest.as_deref() {
+            Some(newest) => self
+                .store
+                .read(session_ref, |tx| tx.entry_ordinal(lineage, newest))?
+                .ok_or_else(|| {
+                    base_unavailable("the head no longer holds its served request's newest message")
+                })?,
+            None => 0,
+        };
+        let replies = self
+            .store
+            .read(session_ref, |tx| tx.replies_after_up_to_two(lineage, after))?;
+        if replies > 1 {
+            tracing::info!(target: "runner", session = %session_ref,
+                "fork prepare refused: the head sent a model request after the one the module last answered");
+            return Err(base_unavailable(
+                "the head's newest model request isn't the one the module last answered",
+            ));
+        }
+        Ok(())
+    }
+
     /// `session.fork_prepare {}`: fix the base at the head's newest served request, create
     /// the fork's child session and answer its id.
     pub(super) async fn fork_prepare(
@@ -43,27 +74,7 @@ impl Runner {
         // a report can be late or lost, so the head's stored messages are asked too. After
         // the newest message the base carried, the head may hold one model reply, the
         // base's own answer. A second one was the answer to a later request.
-        let after = match base.newest.as_deref() {
-            Some(newest) => self
-                .store
-                .read(&session_ref, |tx| {
-                    tx.entry_ordinal(&session.lineage, newest)
-                })?
-                .ok_or_else(|| {
-                    base_unavailable("the head no longer holds its served request's newest message")
-                })?,
-            None => 0,
-        };
-        let replies = self.store.read(&session_ref, |tx| {
-            tx.replies_after_up_to_two(&session.lineage, after)
-        })?;
-        if replies > 1 {
-            tracing::info!(target: "runner", session = %session_ref,
-                "fork prepare refused: the head sent a model request after the one the module last answered");
-            return Err(base_unavailable(
-                "the head's newest model request isn't the one the module last answered",
-            ));
-        }
+        self.fork_base_is_newest(&session_ref, &session.lineage, &base)?;
         let provider = base.model["providerID"].as_str().unwrap_or_default();
         let model = base.model["id"].as_str().unwrap_or_default();
         let relay = self

@@ -14207,6 +14207,147 @@ async fn fork_proof(
     );
 }
 
+/// Adding a fork caller cannot make an old, module-answered request current again
+/// after the head sent unasked requests. A new head turn repairs the base; a head
+/// that named its caller from the start needs no repair, even after tool calls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_fork_requires_a_current_base_after_unasked_tool_steps() {
+    let recording = crate::opencode2::retry_observation::start().await;
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_unasked("real-opencode2-fork-current-base", Some(mc)).await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "FORK_TOOL_OUTPUT"}]}),
+    );
+    for from_start in [false, true] {
+        let binding = rig.binding(if from_start {
+            "ses_fork_always_current"
+        } else {
+            "ses_fork_initially_stale"
+        });
+        let mut head_plan = plan(&["aft", "prefrontal-core"]);
+        head_plan["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+        if from_start {
+            head_plan["fork_callers"] = json!(["prefrontal-core"]);
+        }
+        // Let the first request establish the cached plan before testing requests
+        // sent without asking, as a head already in use would have done.
+        let status = rig
+            .turn(
+                &binding,
+                json!({"prompt": "Establish this head's plan.", "send_id": "warm-up",
+                    "model": model(), "plan": head_plan}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{status}");
+        let native = native_of(&rig, &binding);
+        let reports = || -> Vec<Value> {
+            recording
+                .rows(&native)
+                .into_iter()
+                .filter(|row| row["kind"] == "step_report")
+                .map(|row| row["asked"].clone())
+                .collect()
+        };
+        wait_until("the first head request was not reported", || {
+            reports().len() == 1
+        })
+        .await;
+        let calls_before = rig.provider.requests.lock().unwrap().len();
+        let requests_before = raw_requests(&rig).len();
+        let status = rig
+            .turn(
+                &binding,
+                json!({"prompt": "TWO_TOOLS in this head turn, then answer.", "send_id": "tools",
+                    "model": model(), "plan": head_plan}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{status}");
+        let calls = rig.provider.requests.lock().unwrap()[calls_before..]
+            .iter()
+            .filter(|(_, body)| body["name"] == "bash")
+            .count();
+        assert_eq!(calls, 2, "the head must actually run both tools");
+        let requests = raw_requests(&rig).len() - requests_before;
+        assert_eq!(requests, 2, "a tool-calling request and its final answer");
+        wait_until("the head's renders were not all reported", || {
+            reports().len() == requests + 1
+        })
+        .await;
+        let unasked: Vec<_> = reports()
+            .iter()
+            .skip(1)
+            .map(|asked| asked["unasked_at_ms"].is_u64())
+            .collect();
+        if from_start {
+            assert_eq!(unasked, [false, false], "{:?}", reports());
+        } else {
+            assert!(unasked.iter().any(|sent| *sent), "{:?}", reports());
+        }
+        if !from_start {
+            head_plan["fork_callers"] = json!(["prefrontal-core"]);
+            let reply = rig
+                .call(
+                    &binding,
+                    "session.refresh",
+                    json!({"plan": head_plan, "policy": "immediately", "generation": 1}),
+                )
+                .await;
+            assert_eq!(reply["accepted_generation"], 1, "{reply}");
+            // Refresh grants admission without running a turn: the unasked request
+            // must still prevent the caller from preparing a stale fork.
+            let body = json!({"method": "session.fork_prepare", "params": {}}).to_string();
+            let refused = rig.runner.dispatch(&binding, body.as_bytes()).await;
+            assert!(
+                refused.is_err(),
+                "fork_prepare accepted a stale base after an unasked request: {refused:?}"
+            );
+            assert_eq!(refused.unwrap_err().code, "fork_base_unavailable");
+            assert_eq!(raw_requests(&rig).len(), requests_before + requests);
+            let status = rig
+                .turn(
+                    &binding,
+                    json!({"prompt": "LATEST_HEAD_TURN after granting the fork caller.", "send_id": "latest"}),
+                )
+                .await;
+            assert_eq!(status["state"], "completed", "{status}");
+            wait_until("the latest head request was not reported", || {
+                reports().len() == requests + 2
+            })
+            .await;
+            assert!(!reports().last().unwrap()["unasked_at_ms"].is_u64());
+        }
+        let head = raw_requests(&rig).pop().unwrap().body;
+        if !from_start {
+            assert!(head.contains("LATEST_HEAD_TURN"), "{head}");
+        }
+        let fork = rig.call(&binding, "session.fork_prepare", json!({})).await["fork_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let answer = fork_ask(&rig, &binding, &fork, "current", "FORK_FRESHNESS question")
+            .await
+            .unwrap();
+        assert_eq!(answer["finish"], "end_turn", "{answer}");
+        assert_eq!(answer["answer"], "PROBE_DONE", "{answer}");
+        let fork_request = raw_requests(&rig).pop().unwrap().body;
+        let (appended, lost) = appended_to(&head, &fork_request).unwrap_or_else(|why| {
+            panic!("the fork did not carry the head's latest request: {why}")
+        });
+        assert_eq!(lost, None);
+        assert!(json!(appended)
+            .to_string()
+            .contains("FORK_FRESHNESS question"));
+        if !from_start {
+            assert!(fork_request.contains("LATEST_HEAD_TURN"), "{fork_request}");
+        }
+        rig.call(&binding, "session.fork_end", json!({"fork_id": fork}))
+            .await;
+    }
+    rig.running.shutdown().await;
+}
+
 /// The fork proof on the stand-in's OpenAI-compatible route, whose requests carry no
 /// prompt-cache breakpoints: each fork request is the head's last request byte for byte,
 /// its `prompt_cache_key` included when OpenCode sends one, with the fork's messages after
@@ -14385,17 +14526,46 @@ async fn real_opencode2_a_forks_question_in_flight_carries_on_across_a_restart()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_fork_extends_a_request_built_past_a_marker() {
+    fork_marker_proof(false).await;
+}
+
+/// A fork past a marker must reproduce both a kept tool result below the marker and
+/// a new tool result above it, just as the head's request carried each one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_fork_keeps_tool_results_on_both_sides_of_a_marker() {
+    fork_marker_proof(true).await;
+}
+
+async fn fork_marker_proof(with_tools: bool) {
     use cortexkit_role_compaction::read::Role;
     use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
     let mc = Arc::new(super::test_providers::Mc::default());
-    let rig = Rig::start_with("real-opencode2-fork-marker", Some(mc.clone())).await;
+    let rig = if with_tools {
+        Rig::start_unasked("real-opencode2-fork-marker-tools", Some(mc.clone())).await
+    } else {
+        Rig::start_with("real-opencode2-fork-marker", Some(mc.clone())).await
+    };
+    if with_tools {
+        rig.provider.tool_replies.lock().unwrap().insert(
+            ("aft".into(), "bash".into()),
+            json!({"content": [{"type": "text", "text": "FORK_MARKER_TOOL_OUTPUT"}]}),
+        );
+    }
     let binding = rig.binding("ses_forkmarker");
     let mut managed = plan(&["aft", "prefrontal-core"]);
     managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
     managed["fork_callers"] = json!(["prefrontal-core"]);
     for (index, (prompt, send)) in [
         ("First turn.", json!({"model": model(), "plan": managed})),
-        ("TOOL_TURN in the second turn.", json!({})),
+        (
+            if with_tools {
+                "EACH_TOOL below the marker."
+            } else {
+                "TOOL_TURN in the second turn."
+            },
+            json!({}),
+        ),
         ("Third turn.", json!({})),
     ]
     .into_iter()
@@ -14490,7 +14660,7 @@ async fn real_opencode2_fork_extends_a_request_built_past_a_marker() {
     let status = rig
         .turn(
             &binding,
-            json!({"prompt": "Fifth turn.", "send_id": "fork-marker-5"}),
+            json!({"prompt": if with_tools { "EACH_TOOL above the marker." } else { "Fifth turn." }, "send_id": "fork-marker-5"}),
         )
         .await;
     assert_eq!(status["state"], "completed", "{status}");
@@ -14505,6 +14675,48 @@ async fn real_opencode2_fork_extends_a_request_built_past_a_marker() {
         head.contains("SUMMARY_MARKER"),
         "the head's request isn't the view's: {head}"
     );
+    if with_tools {
+        let transcript = host.transcript(&session.key, &handle.id).await.unwrap();
+        let marker = transcript
+            .iter()
+            .rposition(|row| row["type"] == "compaction" && row["status"] == "completed")
+            .unwrap();
+        let tool_results: Vec<_> = transcript
+            .iter()
+            .enumerate()
+            .filter_map(|(at, row)| {
+                row["content"]
+                    .as_array()
+                    .is_some_and(|parts| {
+                        parts.iter().any(|part| {
+                            part["type"] == "tool"
+                                && part["name"] == "bash"
+                                && part["state"]["status"] == "completed"
+                        })
+                    })
+                    .then_some(at)
+            })
+            .collect();
+        assert_eq!(tool_results.len(), 2, "{transcript:?}");
+        assert!(
+            tool_results[0] < marker && marker < tool_results[1],
+            "{transcript:?}"
+        );
+        let messages: Value = serde_json::from_str(&head).unwrap();
+        let results: Vec<_> = messages["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .collect();
+        assert_eq!(results.len(), 2, "{head}");
+        assert!(
+            results
+                .iter()
+                .all(|message| message.to_string().contains("FORK_MARKER_TOOL_OUTPUT")),
+            "{head}"
+        );
+    }
 
     let fork = rig.call(&binding, "session.fork_prepare", json!({})).await["fork_id"]
         .as_str()
