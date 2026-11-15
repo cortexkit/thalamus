@@ -86,15 +86,16 @@ pub struct HostControl {
 impl HostControl {
     /// Follow `output`, the host's stdout, for the listener it announces, copying every line
     /// to `log`, which masks the host's secrets ([`super::host_log`]). Answers the control,
-    /// whose calls wait for the announcement.
+    /// whose calls wait for the announcement, and the thread that copies the output, which
+    /// ends when the output does.
     pub fn follow(
         output: std::process::ChildStdout,
         log: &super::host_log::HostLog,
         username: &str,
         password: &str,
-    ) -> std::io::Result<Self> {
+    ) -> std::io::Result<(Self, std::thread::JoinHandle<()>)> {
         let (announce, address) = tokio::sync::watch::channel(None);
-        log.follow(output, "stdout", move |line| {
+        let copy = log.follow(output, "stdout", move |line| {
             if announce.borrow().is_none() {
                 if let Some(found) = announced(&String::from_utf8_lossy(line)) {
                     let _ = announce.send(Some(found));
@@ -102,13 +103,14 @@ impl HostControl {
             }
         })?;
         use base64::Engine;
-        Ok(Self {
+        let control = Self {
             address,
             authorization: format!(
                 "Basic {}",
                 base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"))
             ),
-        })
+        };
+        Ok((control, copy))
     }
 
     /// The announced port, once the host announced one.
