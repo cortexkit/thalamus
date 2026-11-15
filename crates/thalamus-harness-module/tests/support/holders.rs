@@ -380,7 +380,10 @@ impl Drop for Rig {
             // a plain file is read: a log a case points at a device (`/dev/full` reads as
             // endless zeros) is named, not read.
             let tail = |path: PathBuf| {
-                if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+                let Ok(meta) = std::fs::metadata(&path) else {
+                    return format!("--- {}: missing", path.display());
+                };
+                if !meta.is_file() {
                     return format!("--- {}: not a plain file", path.display());
                 }
                 let text = std::fs::read_to_string(&path).unwrap_or_default();
@@ -1214,8 +1217,18 @@ fn a_paused_keeper_leaves_its_host_running_and_unreplaced() {
 fn a_holder_with_a_full_log_still_stops_its_host_when_its_keeper_dies() {
     let rig = Rig::new("holder-full-log");
     record::private_dir(&rig.dir()).unwrap();
-    std::os::unix::fs::symlink("/dev/full", record::holder_log_path(&rig.dir(), HOST_ID)).unwrap();
+    let holder_log = record::holder_log_path(&rig.dir(), HOST_ID);
+    // A launch moves the previous holder log aside before it opens a fresh one, which would
+    // move this link away too. With `.prev` a non-empty directory the move fails, and the
+    // launch opens the log it finds, the link, for append.
+    std::fs::create_dir_all(record::previous_log_path(&holder_log).join("inside")).unwrap();
+    std::os::unix::fs::symlink("/dev/full", &holder_log).unwrap();
     rig.launch(&rig.spec(600)).unwrap();
+    assert_eq!(
+        std::fs::read_link(&holder_log).unwrap(),
+        std::path::Path::new("/dev/full"),
+        "the launch moved the holder's log aside"
+    );
     let record = wait_for_host(&rig);
     let host = record.host.clone().unwrap().identity;
     let keeper = record.keeper.clone().unwrap().identity;
