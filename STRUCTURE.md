@@ -83,6 +83,43 @@ holds the integration tests, including `real_daemon_e2e.rs` against a real daemo
 
 ### The landing gate
 
+From the development machine (the launcher compiles nothing locally):
+
+```sh
+scripts/gate-parallel.sh <full commit sha> [path to a subconscious checkout]
+```
+
+The sibling defaults to `~/Work/Projects/CortexKit/subconscious`. Five Linux jobs
+reuse detached worktrees at
+`${GATE_PART_ROOT:-$HOME/Work/Projects/CortexKit-scratch}/thalamus-gatepart-<part>`.
+Keep these folder names stable: the server retains each folder's build output
+between commits. The launcher preflights **every** destination and the sibling root
+before changing any checkout; it refuses foreign, attached, dirty or symlinked
+destinations and untracked files that the checkout would overwrite.
+
+| Part | Checks | vCPUs | Memory (GiB) | Network |
+| --- | --- | ---: | ---: | --- |
+| `lint` | Formatting, probe lockfiles, both Clippy modes, Windows | 8 | 9 | no |
+| `tests` | Workspace unit/integration tests and all three repository scans | 8 | 9 | no |
+| `start-gap` | Keeper start-acknowledgement gap, with its test-only feature | 4 | 6 | no |
+| `daemon` | Complete real-daemon suite against the pinned sibling | 8 | 9 | yes |
+| `plugins` | npm installs, typechecks, all CI Node and Python unit suites | 2 | 3 | yes |
+
+Only `daemon` sends the sibling. The repository scan that lists tests through Cargo
+stays with the workspace tests so it reuses their executables. With the five folders
+warm the gate takes about 7 minutes; from new folders or on busy servers about 20. The
+serial gate takes about 25.
+
+The launcher submits every part in parallel, waits for all jobs even after a
+failure, and reports each result, elapsed time and log path. Logs are retained in
+the lint worktree's `.cortexkit/gate-logs/`. Success requires exit zero **and**
+exactly one `GATE_PART_OK <part> <full sha>` in each job's own log. Missing,
+duplicate, malformed, foreign-part or foreign-commit markers, submission failures
+and nonzero exits all name the failed part and prevent the whole-gate marker.
+`LINUX_GATE_OK <sha>` is the launcher's last line only after every part passed.
+
+The original serial invocation is still available on the Linux build server:
+
 ```sh
 scripts/gate.sh <full commit sha> <path to a subconscious checkout>
 ```
@@ -94,6 +131,7 @@ subconscious checkout must hold the daemon commit pinned in `Cargo.toml`'s
 1. `cargo fmt --all -- --check`;
 2. `cargo tree --locked --depth 0` for every `probes/*/Cargo.lock`;
 3. `cargo clippy --locked --workspace --all-targets -- -D warnings`;
+   also `cargo clippy --locked -p thalamus-harness-module --tests --features restart-survival-real -- -D warnings`;
 4. `cargo check --locked --all-targets --target x86_64-pc-windows-gnu -p thalamus-high-water`;
 5. `cargo test --locked --workspace --lib --bins --tests`, then one holder case whose
    module image is built with a test-only hold point in the keeper (it holds the keeper
@@ -104,10 +142,14 @@ subconscious checkout must hold the daemon commit pinned in `Cargo.toml`'s
    pinned daemon tree;
 7. `npm ci` and `npm run typecheck` in `pi-extension/thalamus` and
    `opencode2-plugin/thalamus`, then every `node --test` line in `ci.yml`;
-8. `python3 probes/ckdev_test_names.py` and `python3 probes/ignored_unit_tests.py`;
+8. `python3 probes/ckdev_test_names.py`, `python3 probes/ignored_unit_tests.py`
+   and `python3 probes/no_duplicate_subc.py`;
 9. every `python3 -m unittest` line in `ci.yml` except the pin-reachability one.
 
 Its last line, `LINUX_GATE_OK <sha>`, is printed only when every step passed.
+An optional third argument selects one of the five parts instead; it checks the
+same commit/cleanliness preconditions and prints only its part's pass marker.
+Without that argument, the command order and serial output are unchanged.
 `probes/pin_reachability.py` fetches from GitHub, so the gate leaves it out; run it
 where the network is reachable.
 
