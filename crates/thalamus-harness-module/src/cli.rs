@@ -291,6 +291,10 @@ pub fn chain_versions() -> Vec<(&'static str, u32)> {
             crate::runner::store::message_numbers::VERSION,
         ),
         (
+            crate::runner::store::number_fill::NAMESPACE,
+            crate::runner::store::number_fill::VERSION,
+        ),
+        (
             crate::runner::store::media::INDEX_NAMESPACE,
             crate::runner::store::media::INDEX_VERSION,
         ),
@@ -485,6 +489,7 @@ mod tests {
                     ("runner_media_backfill", 1_u32),
                     ("runner_message_numbers", 1_u32),
                     ("runner_model_digest", 1_u32),
+                    ("runner_number_fill", 1_u32),
                     ("runner_output_ref_index", 1_u32),
                     ("runner_output_refs", 1_u32),
                     ("runner_part_numbers", 1_u32),

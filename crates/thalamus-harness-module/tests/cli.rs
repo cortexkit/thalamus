@@ -141,6 +141,7 @@ fn version_and_migration_chains_are_offline() {
                 ("runner_media_backfill", 1_u32),
                 ("runner_message_numbers", 1_u32),
                 ("runner_model_digest", 1_u32),
+                ("runner_number_fill", 1_u32),
                 ("runner_output_ref_index", 1_u32),
                 ("runner_output_refs", 1_u32),
                 ("runner_part_numbers", 1_u32),

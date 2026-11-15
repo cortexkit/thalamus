@@ -2152,6 +2152,9 @@ mod cost_tests;
 #[cfg(test)]
 mod host_rows_tests;
 mod notes;
+pub(crate) mod number_fill;
+#[cfg(test)]
+mod number_fill_tests;
 pub(crate) mod numbers;
 #[cfg(test)]
 mod numbers_tests;

@@ -505,6 +505,9 @@ impl Runner {
                 tracing::warn!(target: "runner", reason = "recovery_scan_failed", error = %error, "startup recovery will retry from the watcher");
             }
             runner.resume_output_refs_at_start();
+            // The part numbers of old messages, filled in the background a few sessions at
+            // a time; nothing waits for it.
+            runner.start_number_fill();
             runner.wake.notify_waiters();
             // Rows earlier builds left in tables nothing reads. Deleting them comes after
             // recovery, in short transactions, so it holds up no session.

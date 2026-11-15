@@ -384,6 +384,9 @@ pub enum MarkerWrite {
     Stale(Marker),
 }
 
+/// What [`Compaction::on_provider_reads`] tells: a session's ref.
+pub type ProviderReads = Arc<dyn Fn(&str) + Send + Sync>;
+
 pub struct Compaction {
     store: CompactionStore,
     away: crate::absent::AwayClock,
@@ -429,6 +432,10 @@ pub struct Compaction {
     setups: Mutex<HashMap<String, Option<String>>>,
     /// Host-part support fixed by each session's Setup in this process, never stored.
     host_parts: Mutex<HashMap<String, bool>>,
+    /// Told a session's ref just before a Setup or a ride goes to its provider, which then
+    /// reads the session's history: the runner moves the fill of the session's old part
+    /// numbers to the front of its queue.
+    provider_reads: std::sync::RwLock<Option<ProviderReads>>,
     /// Set by tests that compare requests built from kept entries with requests built
     /// afresh, on the runner that builds them afresh: the view library's plan is then
     /// also run again rather than taken from the estimate.
@@ -454,6 +461,7 @@ impl Compaction {
             statement_seqs: Mutex::new(HashMap::new()),
             setups: Mutex::new(HashMap::new()),
             host_parts: Mutex::new(HashMap::new()),
+            provider_reads: std::sync::RwLock::new(None),
             #[cfg(test)]
             fresh: std::sync::atomic::AtomicBool::new(false),
         }
@@ -462,6 +470,26 @@ impl Compaction {
     /// The entries mapped from each session's window ([`mapped`]).
     pub fn mapped(&self) -> &mapped::MappedWindows {
         &self.mapped
+    }
+
+    /// Tell `hook` each session a Setup or a ride is about to go to the provider of.
+    pub fn on_provider_reads(&self, hook: ProviderReads) {
+        *self
+            .provider_reads
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(hook);
+    }
+
+    /// A Setup or a ride is about to go to `session_ref`'s provider.
+    fn provider_reads(&self, session_ref: &str) {
+        let hook = self
+            .provider_reads
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(session_ref);
+        }
     }
 
     /// Build every request afresh: map every message of the window again, and run the
@@ -689,6 +717,8 @@ impl Compaction {
         entries: &[Entry],
         now_ms: u64,
     ) -> Result<SetupOutcome, String> {
+        // The provider reads the session's history while it answers.
+        self.provider_reads(session_ref);
         let epoch = self
             .statement_seq_declared(&facts.provider, route)
             .await
@@ -1658,6 +1688,8 @@ impl Compaction {
         let ridden = match &ride {
             Some(ride) => {
                 let _span = span("ride");
+                // The provider may read the session's history to answer.
+                self.provider_reads(session_ref);
                 // Which plan the estimate came from: the window's, the whole transcript's,
                 // or the whole transcript's again after the window's plan failed; and the
                 // view it was made under (none when the applied view didn't plan).

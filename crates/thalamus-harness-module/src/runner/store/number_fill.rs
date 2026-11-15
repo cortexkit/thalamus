@@ -1,0 +1,559 @@
+//! Where the background fill of each session's old part numbers got to
+//! (`runner::compaction::fill`), and the steps that fill reads and writes.
+//!
+//! The runner's numbers table (`message_numbers`) holds rows for the messages it took in
+//! once the table existed, and for a session's window, written from the numbers the
+//! window is mapped with. The messages below a session's cut that were taken in earlier
+//! have none. The fill gives them theirs, a batch at a time: it counts each message's
+//! numbered parts from its own body and numbers it so that its highest number is one
+//! below the lowest number of the numbered message after it. It walks down from the
+//! oldest row of the run of rows that reaches the window to the session's first message,
+//! or, on a session moved here from another host, to the message after the move's cut.
+//! There it checks the count: the first numbered part must take number 1 (after a move's
+//! cut, one above the checkpoint the move's provider gave). A moved session's own moved
+//! history, up to and including the move's cut, is numbered by position from 1, so the
+//! fill writes it upwards from its first message, as the intake would have.
+//!
+//! The state kept here is one row per session: the history line it was taken on, how far
+//! down the walk got (its frontier), the oldest row the walk started from (so a count
+//! that fails the check can delete exactly the rows the walk wrote), whether the check
+//! passed, how far up the moved history is numbered, and the outcome. A restart resumes
+//! from it; a session moved to another history line starts again.
+
+use super::message_numbers::Numbers;
+use super::*;
+
+/// The migration chain creating the fill's state, a namespace of its own: a build that
+/// doesn't know the namespace ignores it, so rolling back leaves the table unread.
+pub(crate) const NAMESPACE: &str = "runner_number_fill";
+pub(crate) const VERSION: u32 = 1;
+pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
+    version: VERSION,
+    statements: "CREATE TABLE harness_runner_number_fill (
+    session_ref TEXT PRIMARY KEY NOT NULL,
+    lineage TEXT NOT NULL,
+    state TEXT NOT NULL,
+    start INTEGER,
+    frontier INTEGER,
+    checked INTEGER NOT NULL DEFAULT 0,
+    forward INTEGER,
+    forward_high INTEGER,
+    found INTEGER,
+    expected INTEGER
+) WITHOUT ROWID;",
+}];
+
+pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
+    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
+        return Err("runner number fill schema ahead".into());
+    }
+    Ok(())
+}
+
+/// How many messages one step of the fill reads.
+pub(crate) const BATCH: u64 = 64;
+
+/// How many of a moved history's existing rows one step looks over before it answers,
+/// so the write that looks stays short.
+const SCAN: u64 = 2_048;
+
+/// A session's fill, as stored.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FillState {
+    /// The history line the state was taken on.
+    pub lineage: String,
+    /// Every message of the line has its row and the count was checked.
+    pub filled: bool,
+    /// The count failed its check: the number the session's first numbered part would
+    /// take, and the one it must take.
+    pub unfillable: Option<(i64, u64)>,
+    /// The oldest row of the run the walk down started from: the rows below it are the
+    /// walk's own.
+    pub start: Option<u64>,
+    /// The lowest ordinal whose row the walk down holds (its rows run from here up to the
+    /// window without a gap).
+    pub frontier: Option<u64>,
+    /// The first numbered part at the walk's end was checked.
+    pub checked: bool,
+    /// On a moved session: the ordinal through which its moved history is numbered by
+    /// position, and the highest number given through it.
+    pub forward: Option<(u64, u64)>,
+}
+
+/// What the fill does next for a session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Next {
+    /// Nothing for now: the session has no rows to count down from, or none of the rows
+    /// above the gap numbers a part.
+    Idle,
+    /// Look again at once: a step looked over existing rows and read nothing.
+    Again,
+    /// Read the messages at ordinals `from..=through` and number them down from the
+    /// numbered row `anchor` (its ordinal and lowest number) above them. The walk ends at
+    /// `bottom`, where the first numbered part must take `expected`.
+    Down {
+        from: u64,
+        through: u64,
+        anchor: (u64, u64),
+        bottom: u64,
+        expected: u64,
+    },
+    /// Read the messages at ordinals `from..=through` of a moved history and number them
+    /// up from `after`, the highest number given before them.
+    Up {
+        from: u64,
+        through: u64,
+        after: u64,
+    },
+    Filled,
+    Unfillable {
+        found: i64,
+        expected: u64,
+    },
+}
+
+/// One message the fill counted: its ordinal, id, and numbers.
+pub(crate) type Counted = (u64, String, Numbers);
+
+impl Tx<'_> {
+    /// The session's fill state, as stored.
+    pub(crate) fn number_fill_state(&self) -> rusqlite::Result<Option<FillState>> {
+        self.tx
+            .query_row(
+                "SELECT lineage, state, start, frontier, checked, forward, forward_high, found, expected
+                 FROM harness_runner_number_fill WHERE session_ref=?1",
+                [self.session_ref],
+                |r| {
+                    let state: String = r.get(1)?;
+                    let forward: Option<u64> = r.get(5)?;
+                    let forward_high: Option<u64> = r.get(6)?;
+                    let found: Option<i64> = r.get(7)?;
+                    let expected: Option<u64> = r.get(8)?;
+                    Ok(FillState {
+                        lineage: r.get(0)?,
+                        filled: state == "filled",
+                        unfillable: (state == "unfillable")
+                            .then(|| found.zip(expected))
+                            .flatten(),
+                        start: r.get(2)?,
+                        frontier: r.get(3)?,
+                        checked: r.get(4)?,
+                        forward: forward.zip(forward_high),
+                    })
+                },
+            )
+            .optional()
+    }
+
+    fn put_number_fill_state(&self, state: &FillState) -> rusqlite::Result<()> {
+        let label = match (state.unfillable, state.filled) {
+            (Some(_), _) => "unfillable",
+            (None, true) => "filled",
+            (None, false) => "filling",
+        };
+        self.tx.execute(
+            "INSERT OR REPLACE INTO harness_runner_number_fill
+             (session_ref, lineage, state, start, frontier, checked, forward, forward_high, found, expected)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                self.session_ref,
+                state.lineage,
+                label,
+                state.start,
+                state.frontier,
+                state.checked,
+                state.forward.map(|(at, _)| at),
+                state.forward.map(|(_, high)| high),
+                state.unfillable.map(|(found, _)| found),
+                state.unfillable.map(|(_, expected)| expected)
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The row at `ordinal`: its message and numbers.
+    pub(crate) fn message_number_row(
+        &self,
+        ordinal: u64,
+    ) -> rusqlite::Result<Option<(String, Numbers)>> {
+        self.tx
+            .query_row(
+                "SELECT mid, low, high FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal=?2",
+                params![self.session_ref, ordinal],
+                |r| {
+                    let (low, high): (Option<u64>, Option<u64>) = (r.get(1)?, r.get(2)?);
+                    Ok((r.get(0)?, low.zip(high)))
+                },
+            )
+            .optional()
+    }
+
+    /// Whether the row at `ordinal` names the message line `lineage` holds there.
+    fn row_names_entry(&self, lineage: &str, ordinal: u64) -> rusqlite::Result<bool> {
+        let row = self.message_number_row(ordinal)?;
+        Ok(match row {
+            Some((mid, _)) => self.entry_mid(lineage, ordinal)?.as_deref() == Some(mid.as_str()),
+            None => false,
+        })
+    }
+
+    /// The oldest row of the newest run of rows with no ordinal missing between them:
+    /// the run that reaches the window. `None` when the session has no row.
+    fn numbers_run_start(&self) -> rusqlite::Result<Option<u64>> {
+        self.tx.query_row(
+            "SELECT MAX(r.ordinal) FROM harness_runner_message_numbers r
+             WHERE r.session_ref=?1 AND NOT EXISTS(SELECT 1 FROM harness_runner_message_numbers p
+                 WHERE p.session_ref=?1 AND p.ordinal=r.ordinal-1)",
+            [self.session_ref],
+            |r| r.get(0),
+        )
+    }
+
+    /// The oldest row at or above `ordinal` that numbers a part: its ordinal and lowest
+    /// number.
+    fn lowest_numbered_from(&self, ordinal: u64) -> rusqlite::Result<Option<(u64, u64)>> {
+        self.tx
+            .query_row(
+                "SELECT ordinal, low FROM harness_runner_message_numbers
+                 WHERE session_ref=?1 AND ordinal>=?2 AND low IS NOT NULL ORDER BY ordinal LIMIT 1",
+                params![self.session_ref, ordinal],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+    }
+
+    /// The ordinal of the first message line `lineage` holds.
+    fn first_entry_ordinal(&self, lineage: &str) -> rusqlite::Result<Option<u64>> {
+        self.tx.query_row(
+            "SELECT MIN(ordinal) FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2",
+            params![self.session_ref, lineage],
+            |r| r.get(0),
+        )
+    }
+
+    /// The session's fill state on line `lineage`: the stored one, or a fresh one when
+    /// none is stored or it was taken on another line.
+    fn number_fill_on(&self, lineage: &str) -> rusqlite::Result<FillState> {
+        Ok(match self.number_fill_state()? {
+            Some(state) if state.lineage == lineage => state,
+            _ => FillState {
+                lineage: lineage.to_owned(),
+                ..FillState::default()
+            },
+        })
+    }
+
+    /// What the fill does next for the session, on its current line `lineage`. `moved`
+    /// is the cut and checkpoint of the session's move here from another host, when it
+    /// moved. Records what it learns on the way (where the walk stands, a passed check,
+    /// how far up a moved history is numbered, the outcome).
+    pub(crate) fn number_fill_next(
+        &self,
+        lineage: &str,
+        moved: Option<(&str, u64)>,
+    ) -> rusqlite::Result<Next> {
+        let mut state = self.number_fill_on(lineage)?;
+        if let Some((found, expected)) = state.unfillable {
+            return Ok(Next::Unfillable { found, expected });
+        }
+        let Some(first) = self.first_entry_ordinal(lineage)? else {
+            return Ok(Next::Idle);
+        };
+        let cut = match moved {
+            Some((through, _)) => self.entry_ordinal(lineage, through)?,
+            None => None,
+        };
+        // Where the walk down ends, and the number the first numbered part there takes. A
+        // moved session whose move's cut a revert removed numbers every message above the
+        // checkpoint (`crate::neutral::number_session`).
+        let (bottom, expected) = match (moved, cut) {
+            (Some((_, checkpoint)), Some(cut)) => (cut + 1, checkpoint + 1),
+            (Some((_, checkpoint)), None) => (first, checkpoint + 1),
+            (None, _) => (first, 1),
+        };
+        let kept = match state.frontier {
+            Some(frontier) if self.row_names_entry(lineage, frontier)? => Some(frontier),
+            _ => None,
+        };
+        let frontier = match kept {
+            Some(frontier) => frontier,
+            None => {
+                state.filled = false;
+                state.checked = false;
+                match self.numbers_run_start()? {
+                    Some(start) => start,
+                    None => return Ok(Next::Idle),
+                }
+            }
+        };
+        state.frontier = Some(frontier);
+        state.start = Some(state.start.map_or(frontier, |start| start.max(frontier)));
+        if frontier > bottom {
+            state.filled = false;
+            let Some(anchor) = self.lowest_numbered_from(frontier)? else {
+                self.put_number_fill_state(&state)?;
+                return Ok(Next::Idle);
+            };
+            self.put_number_fill_state(&state)?;
+            return Ok(Next::Down {
+                from: frontier.saturating_sub(BATCH).max(bottom),
+                through: frontier - 1,
+                anchor,
+                bottom,
+                expected,
+            });
+        }
+        if !state.checked {
+            if let Some((_, low)) = self.lowest_numbered_from(bottom)? {
+                if low != expected {
+                    return self.numbers_unfillable(state, bottom, low as i64, expected);
+                }
+            }
+            state.checked = true;
+        }
+        if let Some(cut) = cut {
+            let (mut at, mut high) = state.forward.unwrap_or((first - 1, 0));
+            let mut looked = 0;
+            while at < cut {
+                if looked == SCAN {
+                    state.forward = Some((at, high));
+                    self.put_number_fill_state(&state)?;
+                    return Ok(Next::Again);
+                }
+                looked += 1;
+                let next = at + 1;
+                let fits = match self.message_number_row(next)? {
+                    Some((mid, numbers))
+                        if self.entry_mid(lineage, next)?.as_deref() == Some(mid.as_str())
+                            && numbers.is_none_or(|(low, _)| low == high + 1) =>
+                    {
+                        numbers
+                    }
+                    _ => {
+                        state.forward = Some((at, high));
+                        state.filled = false;
+                        self.put_number_fill_state(&state)?;
+                        return Ok(Next::Up {
+                            from: next,
+                            through: (next + BATCH - 1).min(cut),
+                            after: high,
+                        });
+                    }
+                };
+                if let Some((_, row_high)) = fits {
+                    high = row_high;
+                }
+                at = next;
+            }
+            state.forward = Some((at, high));
+        }
+        let newly = !state.filled;
+        state.filled = true;
+        if newly || kept.is_none() {
+            self.put_number_fill_state(&state)?;
+        }
+        Ok(Next::Filled)
+    }
+
+    /// Mark the session's count failed: the rows the walk down wrote, below the row it
+    /// started from and down to `bottom`, are deleted, and reads below its window are
+    /// refused until the session moves to another history line.
+    fn numbers_unfillable(
+        &self,
+        mut state: FillState,
+        bottom: u64,
+        found: i64,
+        expected: u64,
+    ) -> rusqlite::Result<Next> {
+        if let Some(start) = state.start {
+            self.tx.execute(
+                "DELETE FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal>=?2 AND ordinal<?3",
+                params![self.session_ref, bottom, start],
+            )?;
+        }
+        state.unfillable = Some((found, expected));
+        state.filled = false;
+        state.frontier = None;
+        state.checked = false;
+        self.put_number_fill_state(&state)?;
+        Ok(Next::Unfillable { found, expected })
+    }
+
+    /// Whether the session's record still names line `lineage`, and the line still holds
+    /// each of `counted` at its ordinal.
+    fn fill_still_holds(&self, lineage: &str, counted: &[Counted]) -> rusqlite::Result<bool> {
+        let current: Option<String> = self
+            .tx
+            .query_row(
+                "SELECT json_extract(record,'$.lineage') FROM harness_runner_session WHERE session_ref=?1",
+                [self.session_ref],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if current.as_deref() != Some(lineage) {
+            return Ok(false);
+        }
+        for (ordinal, mid, _) in counted {
+            if self.entry_mid(lineage, *ordinal)?.as_deref() != Some(mid.as_str()) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn put_counted(&self, counted: &[Counted]) -> rusqlite::Result<()> {
+        let mut put = self.tx.prepare_cached(
+            "INSERT OR REPLACE INTO harness_runner_message_numbers(session_ref,ordinal,mid,low,high) VALUES (?1,?2,?3,?4,?5)",
+        )?;
+        for (ordinal, mid, numbers) in counted {
+            put.execute(params![
+                self.session_ref,
+                ordinal,
+                mid,
+                numbers.map(|(low, _)| low),
+                numbers.map(|(_, high)| high)
+            ])?;
+        }
+        Ok(())
+    }
+
+    /// Store the rows of a step down ([`Next::Down`]): `counted`, oldest first, numbered
+    /// down from `anchor`, which must still be the numbered row the step counted from,
+    /// with the row at `through + 1` still the walk's frontier. Answers `false`, writing
+    /// nothing, when the session changed since the step was planned: it plans again.
+    pub(crate) fn put_numbers_down(
+        &self,
+        lineage: &str,
+        anchor: (u64, u64),
+        counted: &[Counted],
+    ) -> rusqlite::Result<bool> {
+        let (Some(oldest), Some(newest)) = (counted.first(), counted.last()) else {
+            return Ok(false);
+        };
+        let mut state = self.number_fill_on(lineage)?;
+        let anchored = matches!(self.message_number_row(anchor.0)?,
+            Some((_, Some((low, _)))) if low == anchor.1);
+        if state.frontier != Some(newest.0 + 1)
+            || !anchored
+            || !self.row_names_entry(lineage, newest.0 + 1)?
+            || !self.fill_still_holds(lineage, counted)?
+        {
+            return Ok(false);
+        }
+        self.put_counted(counted)?;
+        state.frontier = Some(oldest.0);
+        self.put_number_fill_state(&state)?;
+        Ok(true)
+    }
+
+    /// Store the rows of a step up a moved history ([`Next::Up`]): `counted`, oldest
+    /// first, numbered by position after the rows below them, which must still be where
+    /// the step found the numbering standing. `false`, writing nothing, when the session
+    /// changed since.
+    pub(crate) fn put_numbers_up(
+        &self,
+        lineage: &str,
+        after: u64,
+        counted: &[Counted],
+    ) -> rusqlite::Result<bool> {
+        let (Some(oldest), Some(newest)) = (counted.first(), counted.last()) else {
+            return Ok(false);
+        };
+        let mut state = self.number_fill_on(lineage)?;
+        let standing = state
+            .forward
+            .is_some_and(|(at, high)| at + 1 == oldest.0 && high == after);
+        if !standing || !self.fill_still_holds(lineage, counted)? {
+            return Ok(false);
+        }
+        self.put_counted(counted)?;
+        let high = counted
+            .iter()
+            .filter_map(|(_, _, numbers)| numbers.map(|(_, high)| high))
+            .next_back()
+            .unwrap_or(after);
+        state.forward = Some((newest.0, high));
+        self.put_number_fill_state(&state)?;
+        Ok(true)
+    }
+
+    /// A step down found the session's first numbered part would take `found`, not
+    /// `expected` ([`Next::Down`]'s check, met before the walk's end because the count
+    /// ran past number 1). As [`Self::number_fill_next`] marks a failed check.
+    pub(crate) fn mark_numbers_unfillable(
+        &self,
+        lineage: &str,
+        bottom: u64,
+        found: i64,
+        expected: u64,
+    ) -> rusqlite::Result<()> {
+        let state = self.number_fill_on(lineage)?;
+        self.numbers_unfillable(state, bottom, found, expected)?;
+        Ok(())
+    }
+
+    /// A read found the row at `ordinal` doesn't fit its message: delete that row and
+    /// every row below it, and start the session's fill again from the rows left. Answers
+    /// how many rows went.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn refill_numbers_through(&self, ordinal: u64) -> rusqlite::Result<usize> {
+        let deleted = self.tx.execute(
+            "DELETE FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal<=?2",
+            params![self.session_ref, ordinal],
+        )?;
+        if let Some(mut state) = self.number_fill_state()? {
+            state.filled = false;
+            state.frontier = None;
+            state.checked = false;
+            state.forward = None;
+            self.put_number_fill_state(&state)?;
+        }
+        Ok(deleted)
+    }
+
+    /// The index entries at ordinals `from..=through` of line `lineage`, oldest first,
+    /// their bodies there only when the runner holds them: the caller reads the rest back
+    /// from the harness after its transaction ([`Store::entries_later`]).
+    pub(crate) fn number_fill_entries(
+        &self,
+        lineage: &str,
+        from: u64,
+        through: u64,
+    ) -> rusqlite::Result<Vec<super::entries::Entry>> {
+        let mut query = self.tx.prepare_cached(&format!(
+            "SELECT {} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3 AND ordinal<=?4 ORDER BY ordinal",
+            super::entries::COLUMNS
+        ))?;
+        let found = query
+            .query_map(
+                params![self.session_ref, lineage, from, through],
+                super::entries::extract,
+            )?
+            .collect();
+        found
+    }
+}
+
+impl Store {
+    /// The sessions whose fill may have work: every live session with rows whose stored
+    /// fill isn't finished, or was finished on another history line than its current one.
+    #[track_caller]
+    pub(crate) fn number_fill_sessions(&self) -> Result<Vec<String>, Error> {
+        let _timing = super::WriterTiming::new("");
+        Ok(self.db.with_conn(|c| {
+            let mut query = c.prepare(
+                "SELECT s.session_ref FROM harness_runner_session s
+                 WHERE json_extract(s.record,'$.expired_at') IS NULL
+                   AND EXISTS(SELECT 1 FROM harness_runner_message_numbers n WHERE n.session_ref=s.session_ref)
+                   AND NOT EXISTS(SELECT 1 FROM harness_runner_number_fill f WHERE f.session_ref=s.session_ref
+                       AND f.lineage=json_extract(s.record,'$.lineage') AND f.state<>'filling')
+                 ORDER BY s.session_ref",
+            )?;
+            let sessions = query
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect();
+            sessions
+        })?)
+    }
+}

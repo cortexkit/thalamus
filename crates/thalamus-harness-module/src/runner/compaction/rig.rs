@@ -138,6 +138,46 @@ pub(in crate::runner) fn mid(n: usize) -> String {
     format!("msg_{n:08}")
 }
 
+/// Whether the runner's intake takes host row `row` into its index: every OpenCode 2 row,
+/// a Pi journal row that is a message, Claude Code's message rows (not its markers).
+pub(in crate::runner) fn taken(shape: Shape, row: &Value) -> bool {
+    match shape {
+        Shape::Opencode2 => true,
+        Shape::Pi => matches!(
+            row["type"].as_str(),
+            Some("message" | "custom_message" | "branch_summary")
+        ),
+        Shape::ClaudeCode => row["type"] == "message",
+    }
+}
+
+/// Host row `row` as the runner's index stores it: its body, write time and role. Claude
+/// Code's body is the Messages API message alone; the others' is the row itself.
+pub(in crate::runner) fn indexed_body(shape: Shape, row: &Value) -> (String, u64, String) {
+    match shape {
+        Shape::Opencode2 => (
+            row.to_string(),
+            row["time"]["created"].as_u64().unwrap_or(0),
+            if row["type"] == "assistant" {
+                "assistant"
+            } else {
+                "user"
+            }
+            .to_owned(),
+        ),
+        Shape::Pi => (
+            row.to_string(),
+            row["message"]["timestamp"].as_u64().unwrap_or(0),
+            row["message"]["role"].as_str().unwrap_or("user").to_owned(),
+        ),
+        Shape::ClaudeCode => (
+            row["message"].to_string(),
+            row["time"]["created"].as_u64().unwrap_or(0),
+            row["role"].as_str().unwrap_or("user").to_owned(),
+        ),
+    }
+}
+
 /// A Pi journal row: row `n`, following row `n - 1`, written at `at` milliseconds past
 /// the journal's first second.
 pub(in crate::runner) fn pi_row(n: usize, at: u64, message: Value) -> Value {
@@ -312,6 +352,32 @@ impl Rig {
     /// The session's compaction state.
     pub fn compaction(&self) -> Arc<crate::runner::Compacting> {
         self.runner.compaction().unwrap()
+    }
+
+    /// Start a new runner on the rig's store, host and provider, as a module restart
+    /// does, and use it from here on. The old runner's work in the background is left
+    /// as it stands.
+    pub fn restart(&mut self) {
+        let tick = self._fixture.clock.clone();
+        let runner = Runner::with_hosts_and_clock(
+            self._fixture.store.clone(),
+            crate::high_water::test_handle(&self._fixture.store),
+            self._fixture.ledger.clone(),
+            BTreeMap::from([(
+                self.shape.harness().to_owned(),
+                self.host.clone() as Arc<dyn crate::runner::host::Host>,
+            )]),
+            None,
+            Arc::new(move || tick.load(Ordering::SeqCst)),
+        )
+        .unwrap();
+        attach_to_runner(&runner, &self._fixture.store, &self.mc);
+        if self.shape == Shape::ClaudeCode {
+            runner
+                .store
+                .install_test_reader(&self.key, Arc::new(NoJournalHostFacts));
+        }
+        self.runner = runner;
     }
 
     /// Set up the session before handing over its window. The whole history can exceed
@@ -524,11 +590,12 @@ impl Rig {
             .unwrap();
     }
 
-    /// Take the host's messages that are entries into the runner's index, each under the
-    /// ordinal the session's mapping gives it, as the runner's intake does for a real
-    /// host; messages already taken in are left as they are. Bodies stay with the host:
-    /// the index holds a stand-in body no compaction read uses. The first call moves the
-    /// session to a history line of its own, which then holds only these messages.
+    /// Take the host's messages into the runner's index, each under the ordinal the
+    /// session's mapping gives it, as the runner's intake does for a real host, with its
+    /// body ([`indexed_body`]); messages already taken in are left as they are. The index
+    /// counts each message's numbered parts from that body, as the intake does, and the
+    /// fill of old part numbers reads it back. The first call moves the session to a
+    /// history line of its own, which then holds only these messages.
     pub fn index(&self) {
         self.index_with(&[]);
     }
@@ -556,47 +623,34 @@ impl Rig {
             });
         }
         let rows = self.host.rows.lock().unwrap().clone();
-        let known = crate::neutral::Known::default();
-        let entries = match self.shape {
-            Shape::Opencode2 => crate::neutral::opencode2::entries(&rows, 1, &known),
-            Shape::Pi => crate::neutral::pi::entries(&rows, 1, &known),
-            Shape::ClaudeCode => crate::neutral::claude_code::entries(&rows, 1, &known),
-        }
-        .unwrap();
+        let shape = self.shape;
+        let profile = crate::compaction::serializer_profile(shape.harness()).unwrap();
         let lineage = self.runner.session(&self.key).unwrap().unwrap().lineage;
         self.runner
             .store
             .write(&self.key, |tx| {
                 tx.create_lineage(&lineage)?;
-                let mut new = Vec::new();
-                for entry in &entries {
-                    if tx.entry_ordinal(&lineage, &entry.mid)?.is_none() {
-                        new.push(entry);
-                    }
-                }
-                // Each new entry, then the entries `extra` puts after it: its id, stand-in
-                // body, write time, origin and delivery.
+                // Each new entry, then the entries `extra` puts after it: its id, body, write
+                // time, origin and delivery. Every entry is indexed as a user message, as
+                // the rig always indexed them.
                 let mut written: Vec<(String, String, u64, &str, Option<String>)> = Vec::new();
-                for entry in new {
-                    let body = json!({"id": entry.mid, "type": "user",
-                        "time": {"created": entry.written_at}});
-                    written.push((
-                        entry.mid.clone(),
-                        body.to_string(),
-                        entry.written_at,
-                        "host",
-                        None,
-                    ));
-                    for (n, origin) in extra.iter().filter(|(n, _)| mid(*n) == entry.mid) {
+                for (n, row) in rows.iter().enumerate() {
+                    let id = row["id"].as_str().unwrap();
+                    if !taken(shape, row) || tx.entry_ordinal(&lineage, id)?.is_some() {
+                        continue;
+                    }
+                    let (body, at, _) = indexed_body(shape, row);
+                    written.push((id.to_owned(), body, at, "host", None));
+                    for (_, origin) in extra.iter().filter(|(extra_n, _)| *extra_n == n) {
                         let id = format!("thalamus-send-{n}-{}", written.len());
-                        let delivered = json!({"mode": "tool_result", "call_key": format!("{}/call_{n}", mid(*n))});
+                        let delivered = json!({"mode": "tool_result", "call_key": format!("{}/call_{n}", mid(n))});
                         let body = json!({"id": id, "type": "user",
-                            "time": {"created": entry.written_at}, "text": "a send",
+                            "time": {"created": at}, "text": "a send",
                             "metadata": {"cortexkit_runner_entry": true}});
                         written.push((
                             id,
                             body.to_string(),
-                            entry.written_at,
+                            at,
                             origin,
                             Some(delivered.to_string()),
                         ));
@@ -619,7 +673,7 @@ impl Rig {
                         tag_rendered: false,
                     })
                     .collect();
-                tx.append_entries(&lineage, &inputs, SourceCheckpoint::default())?;
+                tx.append_entries_as(profile, &lineage, &inputs, SourceCheckpoint::default())?;
                 Ok(())
             })
             .unwrap();
