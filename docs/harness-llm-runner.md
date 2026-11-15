@@ -701,8 +701,9 @@ entry marked `numbers_unknown: true`; to any other provider the read is refused
 `numbers_unknown` with detail `{"tags": [...]}`, and llm-runner `tag_read` answers
 `unknown_tag` with `detail.cause: "numbers_unknown"` for a number no request recorded.
 A view must cut through the stretch's newest message holding a numbered part or later,
-else it is refused `cut_before_numbers` with detail `unknown_through` at hand-over, at a
-ride's answer and at each step boundary.
+else it is refused `cut_before_numbers` with detail `unknown_through`: when the provider
+hands it over, when it comes as the answer to a ride (the runner's request for a new view
+before a model request), and at each step boundary.
 
 A read before the window that can't read what it needs is refused `transient` too: cause
 `read_failed` (`retry_after_ms` 5000) when the runner's store or the session's host

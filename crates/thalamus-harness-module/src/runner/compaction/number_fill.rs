@@ -7,7 +7,7 @@
 //! the table existed (or moved here from another host) have none, and this fill gives
 //! them theirs, once per session: walking down from the oldest row of the run that
 //! reaches the window, 64 messages a step, it reads those messages' bodies from the host
-//! in host-consecutive runs, counts each one's numbered parts as the intake does
+//! in runs of messages adjacent in the host's own order, counts each one's numbered parts as the intake does
 //! ([`crate::runner::store::entry_codec::EntryCodec::numbered_parts`]), and writes their
 //! rows in one short store write. What the walk does next, and how it checks its count
 //! at the end, is the store's (`store::number_fill`), which also keeps where it got to,
