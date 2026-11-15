@@ -116,9 +116,10 @@ impl Opencode2Host {
     /// the holder proved it never sent leaves nothing.
     pub(super) fn input_failed(&self, session: &str, message: &str, error: &ClientError) {
         match error {
-            ClientError::NotSent(NotSent { blocking: None }) => return,
+            ClientError::NotSent(NotSent { blocking: None, .. }) => return,
             ClientError::NotSent(NotSent {
                 blocking: Some(blocking),
+                ..
             }) => match &blocking.subject {
                 Some(subject) => {
                     self.note_unresolved(blocking.op_id.clone(), session.into(), subject.clone())

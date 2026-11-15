@@ -107,10 +107,13 @@ pub(crate) trait HarnessContent: Send + Sync {
     /// the index holds only the rows making up the model's transcript, so pages may
     /// contain other rows to skip. File readers need no pagination; HTTP readers can
     /// use the known position without listing the session from its start.
+    /// `full_pages` uses the full bounded page for sparse tool selections, where
+    /// user and non-tool messages can sit between the requested ids.
     fn messages_run_later(
         &self,
         mids: Vec<String>,
         _previous: Option<String>,
+        _full_pages: bool,
     ) -> futures_util::future::BoxFuture<'static, Result<HashMap<String, Value>, String>> {
         self.messages_later(mids)
     }
@@ -881,6 +884,7 @@ async fn read_message_run(
     mids: &[String],
     mut previous: Option<String>,
     pages: &NumberFillPages,
+    full_pages: bool,
 ) -> Result<HashMap<String, Value>, String> {
     let mut out = HashMap::with_capacity(mids.len());
     let wanted: HashMap<&str, usize> = mids
@@ -892,7 +896,11 @@ async fn read_message_run(
     while done < mids.len() {
         // A few host-only rows usually fit beside the indexed messages without a
         // second request. The bound also applies to pages containing large bodies.
-        let limit = (mids.len() - done + 8).min(72);
+        let limit = if full_pages {
+            72
+        } else {
+            (mids.len() - done + 8).min(72)
+        };
         let cursor = previous.as_deref().map(number_fill_cursor);
         let reason = match client
             .messages(session, "asc", cursor.as_deref(), limit as u32)
@@ -1056,6 +1064,7 @@ impl HarnessContent for Opencode2 {
         &self,
         mids: Vec<String>,
         previous: Option<String>,
+        full_pages: bool,
     ) -> futures_util::future::BoxFuture<'static, Result<HashMap<String, Value>, String>> {
         let prepared = (!mids.is_empty())
             .then(|| Ok::<_, String>((self.client()?, reader_runtime()?)))
@@ -1067,7 +1076,9 @@ impl HarnessContent for Opencode2 {
                 return Ok(HashMap::new());
             };
             runtime
-                .spawn(async move { read_message_run(&client, &session, &mids, previous, &pages).await })
+                .spawn(async move {
+                    read_message_run(&client, &session, &mids, previous, &pages, full_pages).await
+                })
                 .await
                 .map_err(|_| "harness store unreadable: the read stopped".to_owned())?
         })
@@ -1266,6 +1277,46 @@ mod tests {
         assert!(!database.with_extension("db-shm").exists());
     }
     use super::*;
+
+    #[tokio::test]
+    async fn host_unreachable_body_read_error_keeps_the_holders_reason() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let reason = "Cannot assign requested address (os error 49)";
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let mut chunk = [0; 512];
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0);
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let body =
+                serde_json::json!({"error":"host_unreachable", "message":reason}).to_string();
+            let reply = format!("HTTP/1.1 502 Bad Gateway\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let client = thalamus_harness_opencode::v2::Client::through_holder(
+            thalamus_harness_opencode::http::HolderEndpoint {
+                base_url: format!("http://{address}"),
+                token: "fixture".into(),
+                generation: Some(1),
+            },
+        )
+        .unwrap();
+        let error = super::read_messages(&client, "session", &["message".into()])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "harness store unreadable: OpenCode client: not sent: host_unreachable: {reason}"
+            )
+        );
+        server.await.unwrap();
+    }
 
     #[test]
     fn number_fill_cursor_matches_opencode_2_2_3_bytes() {

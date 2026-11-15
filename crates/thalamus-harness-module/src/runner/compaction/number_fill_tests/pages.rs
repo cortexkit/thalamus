@@ -638,3 +638,122 @@ async fn a_wanted_row_missing_from_the_host_still_returns_content_missing() {
         .unwrap();
     assert!(rows.iter().all(|(ordinal, ..)| *ordinal > cut));
 }
+
+async fn replay_page(tool_messages: usize, gap: usize) -> (Rig, Vec<Value>) {
+    let mut rows = Vec::new();
+    let mut tools = Vec::new();
+    for tool in 0..tool_messages {
+        for _ in 0..gap {
+            let n = rows.len();
+            let mut row = Shape::Opencode2.prompt(n, 1_000 + n as u64).remove(0);
+            if n % 2 == 1 {
+                row["type"] = json!("assistant");
+                row["time"]["completed"] = json!(1_001 + n as u64);
+            }
+            rows.push(row);
+        }
+        let n = rows.len();
+        rows.extend(Shape::Opencode2.step(n, 1_000 + n as u64));
+        tools.push((mid(n), format!("call_{n}"), tool));
+    }
+    let rows = rows
+        .iter()
+        .map(|row| {
+            crate::runner::store::harness_content::served_message(
+                crate::compaction::OPENCODE2_SERIALIZER_PROFILE,
+                true,
+                row,
+            )
+            .unwrap()
+        })
+        .collect();
+    let rig = Rig::new(Shape::Opencode2, rows).await;
+    rig.runner.number_fills().gate.allow(Some(0));
+    rig.index_with_host_digests(&[]);
+    // The event order need not match transcript order. Reads may sort the messages
+    // containing tool calls, but replay must emit the durable events in their original order.
+    rig.runner
+        .store
+        .write(&rig.key, |tx| {
+            for (mid, call, tool) in tools.iter().rev() {
+                tx.event(json!({"event":{"type":"tool_started", "mid":mid,
+                "tool_call_id":call, "started_at":tool}}));
+            }
+            Ok(())
+        })
+        .unwrap();
+    let mut held = rig
+        .runner
+        .subscribe(&crate::runner::stand_in::owner(), &json!({"from":"start"}))
+        .await
+        .unwrap();
+    let expected = rig.runner.poll(&mut held).unwrap();
+    assert_eq!(
+        expected
+            .iter()
+            .filter(|frame| frame["event"]["type"] == "tool_started")
+            .count(),
+        tool_messages
+    );
+    assert!(
+        rig.runner.poll(&mut held).unwrap().is_empty(),
+        "fixture must fit one replay page"
+    );
+    (rig, expected)
+}
+
+async fn replay_once(rig: &Rig) -> Result<Vec<Value>, crate::Error> {
+    let mut subscription = rig
+        .runner
+        .subscribe(&crate::runner::stand_in::owner(), &json!({"from":"start"}))
+        .await
+        .unwrap();
+    rig.runner.poll_later(&mut subscription).await
+}
+
+#[tokio::test]
+async fn subscribe_replay_pages_skip_short_gaps_without_changing_frames() {
+    let (rig, expected) = replay_page(40, 2).await;
+    let server = Server::install(&rig, Reply::Exact).await;
+    assert_eq!(replay_once(&rig).await.unwrap(), expected);
+    let calls = server.calls.lock().unwrap();
+    assert!(calls.ids.is_empty(), "by-id requests: {:?}", calls.ids);
+    assert_eq!(calls.lists.len(), 118_usize.div_ceil(72));
+    assert!(calls.lists.len() <= 40_usize.div_ceil(72) + 1);
+    assert_eq!(calls.lists[0].0.as_deref(), Some(mid(1).as_str()));
+    assert!(calls.lists.iter().all(|call| call.1 == 72));
+    assert_eq!(rig.runner.number_fill_page_fallbacks(), 0);
+}
+
+#[tokio::test]
+async fn subscribe_replay_pages_fall_back_across_a_large_gap_without_changing_frames() {
+    let (rig, expected) = replay_page(2, 150).await;
+    let server = Server::install(&rig, Reply::Exact).await;
+    assert_eq!(replay_once(&rig).await.unwrap(), expected);
+    let calls = server.calls.lock().unwrap();
+    assert_eq!(calls.lists.len(), 2);
+    assert_eq!(calls.ids, [mid(301)]);
+    assert_eq!(rig.runner.number_fill_page_fallbacks(), 1);
+}
+
+#[tokio::test]
+async fn subscribe_replay_pages_reuse_digest_checked_cached_bodies() {
+    let (rig, expected) = replay_page(8, 2).await;
+    let server = Server::install(&rig, Reply::Exact).await;
+    assert_eq!(replay_once(&rig).await.unwrap(), expected);
+    assert_eq!(server.calls.lock().unwrap().lists.len(), 1);
+    *server.calls.lock().unwrap() = Calls::default();
+    assert_eq!(replay_once(&rig).await.unwrap(), expected);
+    let calls = server.calls.lock().unwrap();
+    assert!(calls.ids.is_empty());
+    assert!(calls.lists.is_empty());
+}
+
+#[tokio::test]
+async fn subscribe_replay_pages_refuse_changed_tool_bodies() {
+    let (rig, _) = replay_page(8, 2).await;
+    let server = Server::install(&rig, Reply::ChangedBody).await;
+    let error = replay_once(&rig).await.unwrap_err().to_string();
+    assert!(error.contains("changed"), "{error}");
+    assert_eq!(server.calls.lock().unwrap().lists.len(), 1);
+}

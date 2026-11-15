@@ -398,7 +398,7 @@ impl Runner {
         } else {
             let (live, stored) = self
                 .store
-                .entries_later(&subscription.session_ref, false, |tx| {
+                .entries_runs_later(&subscription.session_ref, &subscription.lineage, |tx| {
                     tool_index(tx, &subscription.lineage, &page.events)
                 })
                 .await?;

@@ -3,8 +3,9 @@
 //! calls through that holder still reach the server meanwhile.
 //!
 //! Each replay page whose tool events belong to stored messages reads those messages'
-//! bodies back from the server, one `GET /api/session/<id>/message/<mid>` per message, and
-//! the holder opens a new TCP connection to the server for every call it forwards
+//! bodies back from the server. The counters distinguish paged reads from one
+//! `GET /api/session/<id>/message/<mid>` per message. The holder opens a new TCP
+//! connection to the server for every call it forwards
 //! (`holder::host_calls::HostControl::open`). Each closed connection keeps a local port in
 //! TIME_WAIT. This probe seeds a session of `SUBSCRIBE_REPLAY_MESSAGES` messages (80,000 by
 //! default, every reply carrying one tool call), lets the runner take it in, then replays

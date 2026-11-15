@@ -108,6 +108,8 @@ pub struct NotSent {
     /// the holder refused behind it. Its outcome can be read from the server by its
     /// subject, and then resolved, after which inputs to the session are sent again.
     pub blocking: Option<BlockingOp>,
+    /// The holder's reason when it could not reach the server before sending.
+    pub message: Option<String>,
 }
 
 /// An op the holder names in a refusal: its id and the subject it was sent with.
@@ -118,6 +120,13 @@ pub struct BlockingOp {
 }
 impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Self::NotSent(NotSent {
+            message: Some(message),
+            ..
+        }) = self
+        {
+            return write!(f, "OpenCode client: not sent: host_unreachable: {message}");
+        }
         write!(f, "OpenCode client: {self:?}")
     }
 }
@@ -503,11 +512,21 @@ impl Http {
                         op_id: op_id.to_owned(),
                         subject: body["subject"].as_str().map(str::to_owned),
                     }),
+                    message: None,
                 }),
-                None => ClientError::NotSent(NotSent { blocking: None }),
+                None => ClientError::NotSent(NotSent {
+                    blocking: None,
+                    message: None,
+                }),
             },
-            (502, Some("host_unreachable")) => ClientError::NotSent(NotSent { blocking: None }),
-            (_, Some("not_sent")) if replayed => ClientError::NotSent(NotSent { blocking: None }),
+            (502, Some("host_unreachable")) => ClientError::NotSent(NotSent {
+                blocking: None,
+                message: body["message"].as_str().map(str::to_owned),
+            }),
+            (_, Some("not_sent")) if replayed => ClientError::NotSent(NotSent {
+                blocking: None,
+                message: None,
+            }),
             _ => ClientError::InvalidResponse,
         }
     }
@@ -676,6 +695,36 @@ mod keyed_interrupt_tests {
         }
     }
 
+    #[tokio::test]
+    async fn host_unreachable_error_text_keeps_the_holders_reason() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let reason = "Cannot assign requested address (os error 49)";
+        let server = tokio::spawn(answer_each(
+            listener,
+            vec![(
+                502,
+                "",
+                serde_json::json!({
+                    "error": "host_unreachable", "message": reason
+                }),
+            )],
+        ));
+        let held = crate::v2::Client::through_holder(HolderEndpoint {
+            base_url: format!("http://{address}"),
+            token: "fixture".into(),
+            generation: Some(1),
+        })
+        .unwrap();
+        let error = held.messages("ses_1", "asc", None, 72).await.unwrap_err();
+        assert!(matches!(&error, ClientError::NotSent(not_sent) if not_sent.blocking.is_none()));
+        assert_eq!(
+            error.to_string(),
+            format!("OpenCode client: not sent: host_unreachable: {reason}")
+        );
+        server.await.unwrap();
+    }
+
     /// The holder's three refusals that prove a request never reached the server read as
     /// not sent, the one behind an unknown op naming that op; every other failure proves
     /// nothing and stays an invalid response. Without a holder, no answer reads as not sent.
@@ -743,19 +792,24 @@ mod keyed_interrupt_tests {
                 .unwrap_err(),
         );
         server.await.unwrap();
-        let not_sent = |blocking| format!("{:?}", ClientError::NotSent(NotSent { blocking }));
+        let not_sent = |blocking, message| {
+            format!("{:?}", ClientError::NotSent(NotSent { blocking, message }))
+        };
         let invalid = format!("{:?}", ClientError::InvalidResponse);
         assert_eq!(
             seen.iter()
                 .map(|error| format!("{error:?}"))
                 .collect::<Vec<_>>(),
             [
-                not_sent(Some(BlockingOp {
-                    op_id: "input-msg_1".into(),
-                    subject: Some("msg_1".into()),
-                })),
-                not_sent(None),
-                not_sent(None),
+                not_sent(
+                    Some(BlockingOp {
+                        op_id: "input-msg_1".into(),
+                        subject: Some("msg_1".into()),
+                    }),
+                    None
+                ),
+                not_sent(None, Some("refused".into())),
+                not_sent(None, None),
                 invalid.clone(),
                 invalid.clone(),
                 invalid.clone(),

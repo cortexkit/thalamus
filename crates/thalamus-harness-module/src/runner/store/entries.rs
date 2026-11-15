@@ -333,6 +333,8 @@ pub(crate) struct BodyRead {
     earlier: std::sync::Arc<super::harness_content::EarlierSeals>,
     /// Whether this read takes bodies from, and leaves them in, [`Self::cache`].
     cached: bool,
+    /// Sparse tool selections need room for the intervening non-tool host rows.
+    full_pages: bool,
 }
 
 impl BodyRead {
@@ -512,7 +514,7 @@ async fn fill_bodies_with_run(
                 if !run.is_empty() {
                     found.extend(
                         read.reader
-                            .messages_run_later(std::mem::take(&mut run), previous)
+                            .messages_run_later(std::mem::take(&mut run), previous, read.full_pages)
                             .await
                             .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?,
                     );
@@ -523,7 +525,7 @@ async fn fill_bodies_with_run(
         if !run.is_empty() {
             found.extend(
                 read.reader
-                    .messages_run_later(run, previous)
+                    .messages_run_later(run, previous, read.full_pages)
                     .await
                     .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?,
             );
@@ -601,6 +603,39 @@ async fn messages_later(
     }
 }
 
+impl super::Store {
+    /// Hydrate a sparse selection in transcript order, without changing the caller's
+    /// event order. Gaps are skipped by the run reader; an unusable page falls back to
+    /// by-id reads, with the same intake-digest checks on every body served.
+    pub(crate) async fn entries_runs_later<A>(
+        &self,
+        session_ref: &str,
+        lineage: &str,
+        index: impl FnOnce(&Tx<'_>) -> rusqlite::Result<(A, Vec<Entry>)>,
+    ) -> Result<(A, Vec<Entry>), super::Error> {
+        let (first, found, read, previous) = self.snapshot(session_ref, |tx| {
+            let (first, mut found) = index(tx)?;
+            found.sort_by_key(|entry| entry.ordinal);
+            let previous = match found.iter().find(|entry| entry.origin == "host") {
+                Some(entry) => tx.tx.query_row(
+                    "SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3 AND origin='host' ORDER BY ordinal DESC LIMIT 1",
+                    params![session_ref, lineage, entry.ordinal], |row| row.get(0),
+                ).optional()?,
+                None => None,
+            };
+            let read = tx.body_read(&mut found)?;
+            Ok((first, found, read, previous))
+        })?;
+        // Cache keys include the session, message, intake digest and cleaning rule, so
+        // a later page can reuse verified bytes without borrowing another version.
+        let read = read.map(|read| BodyRead {
+            full_pages: true,
+            ..read.cached()
+        });
+        Ok((first, fill_run_bodies_later(found, read, previous).await?))
+    }
+}
+
 #[cfg(test)]
 mod recovery_body_tests {
     use super::super::harness_content::{BodyCache, HarnessContent};
@@ -648,6 +683,7 @@ mod recovery_body_tests {
             cache: Arc::new(BodyCache::default()),
             earlier: Arc::default(),
             cached: false,
+            full_pages: false,
         }
     }
 
@@ -715,6 +751,7 @@ impl Tx<'_> {
             cache: sources.bodies.clone(),
             earlier: sources.earlier.clone(),
             cached: false,
+            full_pages: false,
         }))
     }
 
