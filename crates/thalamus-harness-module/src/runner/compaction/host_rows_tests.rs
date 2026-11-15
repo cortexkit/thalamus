@@ -176,6 +176,7 @@ async fn fixed_claude_journal_facts_flow_through_entry_page_and_notice() {
         }
     }
     let mut rig = Rig::new(Shape::ClaudeCode, Shape::ClaudeCode.prompt(0, 1_000)).await;
+    record_host_parts_notices(&rig, "claude-code");
     rig.runner
         .store
         .install_test_reader(&rig.key, Arc::new(JournalFacts));
@@ -211,6 +212,7 @@ async fn fixed_claude_journal_facts_flow_through_entry_page_and_notice() {
         notice,
         json!({"conditions":{"context_window":1000000,"model":{"model":"claude-opus-5","provider":"anthropic"},"output_reserve":32000,"rules":{"history_edit_cost":"suffix","signed_parts":"none"},"system_tokens":{"count":5965,"exact":false},"tools_tokens":{"count":10047,"exact":false}},"entries":[stopped],"newest":newest,"seq":1,"token_family":"claude-v5/1","token_family_exact":true})
     );
+    record_host_parts_page(&mut rig, "claude-code", &system, &tools).await;
 }
 
 #[test]
@@ -297,6 +299,119 @@ async fn page(rig: &Rig) -> Value {
         .unwrap()
 }
 
+// Keep original wire bodies for checking a compaction reader independently of the
+// runner. Parsing below selects notices to keep; the recorded bytes are never rebuilt.
+struct RecordingHostPartsRoutes {
+    inner: std::sync::Arc<dyn crate::neutral::route::SessionRoutes>,
+    path: std::path::PathBuf,
+}
+
+struct RecordingHostPartsRoute {
+    inner: Box<dyn crate::neutral::provider::Route>,
+    path: std::path::PathBuf,
+}
+
+impl crate::neutral::route::SessionRoutes for RecordingHostPartsRoutes {
+    fn compaction(
+        &self,
+        provider: &str,
+        harness: &str,
+        session: &str,
+        scope: crate::management::SessionScope,
+    ) -> Box<dyn crate::neutral::provider::Route> {
+        Box::new(RecordingHostPartsRoute {
+            inner: self.inner.compaction(provider, harness, session, scope),
+            path: self.path.clone(),
+        })
+    }
+
+    fn hooks(
+        &self,
+        provider: &str,
+        harness: &str,
+        session: &str,
+        scope: crate::management::SessionScope,
+    ) -> Box<dyn crate::neutral::provider::Route> {
+        self.inner.hooks(provider, harness, session, scope)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::neutral::provider::Route for RecordingHostPartsRoute {
+    async fn call(
+        &self,
+        body: Vec<u8>,
+        deadline: std::time::Duration,
+    ) -> Result<Vec<u8>, crate::neutral::provider::CallError> {
+        let call: Value = serde_json::from_slice(&body).unwrap();
+        if call["method"] == "compaction.notice"
+            && call["params"]["entries"].as_array().is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry.get("host_parts").is_some())
+            })
+        {
+            std::fs::write(&self.path, &body).unwrap();
+        }
+        self.inner.call(body, deadline).await
+    }
+
+    async fn provides(&self, capability: &str) -> Result<bool, String> {
+        self.inner.provides(capability).await
+    }
+}
+
+fn host_parts_record_dir() -> Option<std::path::PathBuf> {
+    let dir = std::env::var_os("THALAMUS_RECORD_DIR")?;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    Some(dir)
+}
+
+fn record_host_parts_notices(rig: &Rig, host: &str) {
+    let Some(dir) = host_parts_record_dir() else {
+        return;
+    };
+    let mut slot = rig.runner.compaction.write().unwrap();
+    let compaction = std::sync::Arc::get_mut(slot.as_mut().unwrap()).unwrap();
+    compaction.routes = std::sync::Arc::new(RecordingHostPartsRoutes {
+        inner: compaction.routes.clone(),
+        path: dir.join(format!("{host}-notice.json")),
+    });
+}
+
+async fn record_host_parts_page(rig: &mut Rig, host: &str, system: &str, tools: &str) {
+    let Some(dir) = host_parts_record_dir() else {
+        return;
+    };
+    // Include ordinary conversation beside the host rows in the recorded page.
+    // Without recording, leave the test's transcript and assertions untouched.
+    rig.prompt();
+    rig.reply();
+    rig.step(system, tools).await;
+    let body =
+        br#"{"method":"session.entries","params":{"select":{"by":"after"},"detail":"full"}}"#;
+    let reply = Box::pin(rig.runner.dispatch(&rig.provider, body))
+        .await
+        .unwrap();
+    let page: Value = serde_json::from_str(&reply).unwrap();
+    let entries = page["entries"].as_array().unwrap();
+    assert!(entries
+        .iter()
+        .any(|entry| entry.get("host_parts").is_some()));
+    assert!(entries
+        .iter()
+        .any(|entry| entry["role"] == "user" && entry.get("host_parts").is_none()));
+    assert!(entries.iter().any(|entry| entry["role"] == "assistant"));
+    std::fs::write(
+        dir.join(format!("{host}-entries-page.json")),
+        reply.as_bytes(),
+    )
+    .unwrap();
+}
+
 fn without_marks(mut page: Value) -> Value {
     for entry in page["entries"].as_array_mut().unwrap() {
         entry.as_object_mut().unwrap().remove("host_parts");
@@ -307,6 +422,7 @@ fn without_marks(mut page: Value) -> Value {
 #[tokio::test]
 async fn continuation_host_rows_agree_on_reads_pages_and_notices_only_after_declared_setup() {
     let mut rig = Rig::new(Shape::Opencode2, rows()).await;
+    record_host_parts_notices(&rig, "opencode2");
     rig.runner.set_host_parts(true);
     rig.mc.unrecorded.store(false, Ordering::Relaxed);
     rig.mc
@@ -357,6 +473,7 @@ async fn continuation_host_rows_agree_on_reads_pages_and_notices_only_after_decl
         notice["entries"].as_array().unwrap().last().unwrap()["host_parts"],
         json!([{"part": "text", "host_code": CONTINUED_AFTER_INTERRUPTION}])
     );
+    record_host_parts_page(&mut rig, "opencode2", &system, &tools).await;
 }
 
 #[tokio::test]
