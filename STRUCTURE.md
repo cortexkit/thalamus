@@ -95,7 +95,10 @@ subconscious checkout must hold the daemon commit pinned in `Cargo.toml`'s
 2. `cargo tree --locked --depth 0` for every `probes/*/Cargo.lock`;
 3. `cargo clippy --locked --workspace --all-targets -- -D warnings`;
 4. `cargo check --locked --all-targets --target x86_64-pc-windows-gnu -p thalamus-high-water`;
-5. `cargo test --locked --workspace --lib --bins --tests`;
+5. `cargo test --locked --workspace --lib --bins --tests`, then one holder case whose
+   module image is built with a test-only hold point in the keeper (it holds the keeper
+   between letting its host run and acknowledging the start, so the test can end it there):
+   `cargo test --locked -p thalamus-harness-module --features keeper-test-seams --test host_supervisor -- holders::a_keeper_lost_before_its_start_acknowledgement_leaves_no_host_running`;
 6. `cargo nextest run --locked -p <crate> -E 'kind(test)' --run-ignored=all` for each
    crate with `tests/real_daemon_e2e.rs`, with `THALAMUS_SUBCONSCIOUS_ROOT` set to the
    pinned daemon tree;
@@ -129,6 +132,8 @@ python3 -m unittest discover -s probes -p test_linux_resource_watchdog.py -v
 scripts/check-cortexkit-layout.sh
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --lib --bins --locked
+cargo test --locked -p thalamus-harness-module --features keeper-test-seams --test host_supervisor -- \
+  holders::a_keeper_lost_before_its_start_acknowledgement_leaves_no_host_running
 
 npm ci --ignore-scripts --no-audit --no-fund --prefix pi-extension/thalamus
 npm run --prefix pi-extension/thalamus typecheck

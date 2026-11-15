@@ -42,11 +42,18 @@ pub const WATCH_POLL: Duration = Duration::from_millis(50);
 /// why it ended) would be lost if a copy hadn't caught up. A pipe ends only once every
 /// process holding it is gone, and a process the host started may hold it for good, so the
 /// wait is bounded. The wait runs alongside the holder's wait for its keeper, from the
-/// moment the host's end is known, so a holder whose copies are done leaves no later. Three
-/// seconds is `thalamus_host_supervisor::REAP_MARGIN` plus `NOTICE_MARGIN`: the room the module's stop arithmetic
-/// (`opencode2::STOP_WITHIN`, and the hosted Pi's beside it in `wire.rs`) leaves between a
-/// host's end and its holder being gone.
-pub const OUTPUT_BOUND: Duration = Duration::from_secs(3);
+/// moment the host's end is known, so a holder whose copies are done leaves no later.
+///
+/// The bound is the room the module's stop arithmetic leaves between a host's end and its
+/// holder being gone, `thalamus_host_supervisor::REAP_MARGIN` plus `NOTICE_MARGIN`
+/// (`opencode2::STOP_WITHIN`, and the hosted Pi's sum beside it in `wire.rs`), less the two
+/// polls that can pass before the holder acts: one [`WATCH_POLL`] until it learns of the
+/// host's end, one [`OUTPUT_POLL`] until it sees the bound has passed. So a holder still
+/// waiting for a copy at the bound is gone within that room, not just after it.
+pub const OUTPUT_BOUND: Duration = thalamus_host_supervisor::REAP_MARGIN
+    .saturating_add(thalamus_host_supervisor::NOTICE_MARGIN)
+    .saturating_sub(WATCH_POLL)
+    .saturating_sub(OUTPUT_POLL);
 
 /// How often the holder looks whether the copies of its host's output have finished, while
 /// it waits for them before it exits: short, so a copy finishing barely delays the exit.
