@@ -393,14 +393,20 @@ Beside it the metrics report three counts of the background fill that gives the 
 below a session's compaction cut their part numbers in that index, all since the
 module started:
 
-- `numbers_unfillable`: how many sessions the fill gave up on. It counts each old
-  message's numbered parts down from the session's window, and at the session's first
-  message the count must arrive at number 1 (after a move's cut: one above the move's
-  checkpoint). When it doesn't, the rows the fill wrote are deleted and the session is
-  logged once as a WARN `numbers_unfillable` with both numbers. A session is also given up,
-  until the module starts again, when one of its old messages is no longer stored by
-  its host as it was taken in: that message can't be counted, and it is logged once as
-  a WARN `numbers_unfillable` naming the message.
+- `numbers_unfillable`: how many sessions the fill found history below the window whose
+  part numbers can't be placed. It counts each old message's numbered parts down from
+  the session's window, and at the session's first message the count must arrive at
+  number 1 (after a move's cut: one above the move's checkpoint). When it doesn't, or
+  when one of its old messages is no longer stored by its host as it was taken in (that
+  message can't be counted), that history is fixed as a stretch with unknown numbers
+  (`runner_number_unknown`), its rows are deleted, and the session is logged once as a
+  WARN `numbers_unfillable` with the cause. Reads serve that history without numbers to a
+  provider that takes such entries and refuse it to any other.
+- `read_refusals`: reads before a window refused without reading the whole transcript:
+  `waiting`, how many sessions have a read the store or the host failed waiting to be
+  tried again; `refused`, how many reads were refused, by the cause logged; and
+  `index_mismatch_sessions`, how many sessions had a read refused because the index and
+  the host's history disagree.
 - `message_numbers_refilled`: how many times a read found a row that didn't fit its
   message and had the rows from there down filled again.
 - `number_fill_page_fallbacks`: how many OpenCode 2 fill reads fell back from a list

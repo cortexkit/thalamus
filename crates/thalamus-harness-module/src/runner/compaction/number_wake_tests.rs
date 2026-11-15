@@ -19,7 +19,7 @@ use super::number_reads_tests::{after, base, far_session_with, mids, params, rea
 use super::rig::{Rig, Shape};
 
 /// The bodies of the compaction notices the runner sent, in order, as it wrote them.
-type Bodies = Arc<Mutex<Vec<Vec<u8>>>>;
+pub(super) type Bodies = Arc<Mutex<Vec<Vec<u8>>>>;
 
 /// The routes to a session's providers, keeping each notice's request body.
 struct RecordingRoutes {
@@ -78,7 +78,7 @@ impl crate::neutral::provider::Route for RecordingRoute {
 
 /// Keep the request body of every notice `rig`'s runner sends, and have its provider
 /// declare statement order, so each notice carries an epoch and a stamp.
-fn record_notices(rig: &mut Rig, notices: &Bodies) {
+pub(super) fn record_notices(rig: &mut Rig, notices: &Bodies) {
     rig.mc
         .provides
         .lock()
@@ -92,12 +92,12 @@ fn record_notices(rig: &mut Rig, notices: &Bodies) {
     });
 }
 
-fn notice(notices: &Bodies, at: usize) -> Value {
+pub(super) fn notice(notices: &Bodies, at: usize) -> Value {
     let body = notices.lock().unwrap()[at].clone();
     serde_json::from_slice::<Value>(&body).unwrap()["params"].clone()
 }
 
-fn sent(notices: &Bodies) -> usize {
+pub(super) fn sent(notices: &Bodies) -> usize {
     notices.lock().unwrap().len()
 }
 

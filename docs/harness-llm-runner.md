@@ -684,10 +684,37 @@ hasn't reached asks it to serve that session first and waits up to 20 s. Past th
 read is refused `transient` with detail `{"cause": "index_filling", "retry_after_ms":
 5000}` (the compaction contract's names from its 0.4.4), and once the fill completes the
 session's provider gets one notice with nothing new in it (the next `seq`, the session's
-newest entry, no entries, no events), so it reads again. A session whose old messages'
-numbers can't be counted (`numbers_unfillable` in the log and in health) has such reads
-refused `compaction_unavailable` with a message naming `numbers_unfillable`. Neither
-is ever answered by reading the session's whole transcript instead.
+newest entry, no entries, no events), so it reads again. A message the fill wrote below
+the window is served only once the fill's count passed its check.
+
+The compaction contract (0.4.5, T9) numbers a session's parts per stretch between two
+stored checkpoints. The runner stores none below a window, so its stretches are the
+history from the session's start (or a moved session's move cut) up to the window's base,
+and a moved session's moved history. When counting a stretch's numbered parts doesn't
+land on its checkpoints, or one of its messages no longer matches the body taken in, the
+whole stretch's numbers are unknown (`numbers_unfillable` in the log and in health). The
+stretch is fixed in the store before any read serves it and never changes after. To a
+provider that declares `compaction-numbers-unknown/v1` its entries are served with their
+numbered parts carrying no number, the entry checksum over the parts as served, and the
+entry marked `numbers_unknown: true`; to any other provider the read is refused
+`numbers_unknown`. A `select: tags` read naming a number of the stretch is refused whole,
+`numbers_unknown` with detail `{"tags": [...]}`, and llm-runner `tag_read` answers
+`unknown_tag` with `detail.cause: "numbers_unknown"` for a number no request recorded.
+A view must cut through the stretch's newest message holding a numbered part or later,
+else it is refused `cut_before_numbers` with detail `unknown_through` at hand-over, at a
+ride's answer and at each step boundary.
+
+A read before the window that can't read what it needs is refused `transient` too: cause
+`read_failed` (`retry_after_ms` 5000) when the runner's store or the session's host
+couldn't be read just now, and `index_mismatch` (`retry_after_ms` 600000) when the
+runner's index and the host's history disagree (a message the index names that the host
+no longer holds, say). Each is logged as one WARN with the session, the selection and the
+cause, and counted in health (`read_refusals`). A `read_failed` read is tried again in the
+background, first after 5 s and then after a wait doubling up to 5 minutes, two at a time
+across the module, until it can be answered; the provider then gets one notice as after
+`index_filling`. The retry is dropped when the session writes or its provider reads it
+successfully. None of these reads is ever answered by reading the session's whole
+transcript instead; only a `tags` read whose numbers no request recorded still does.
 
 ## Retention
 

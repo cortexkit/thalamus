@@ -97,6 +97,7 @@ fn facts() -> Facts {
         child_harness: None,
         signed_floor: None,
         reported_floor: None,
+        unknown_through: None,
     }
 }
 

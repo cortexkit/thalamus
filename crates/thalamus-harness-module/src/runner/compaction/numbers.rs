@@ -326,7 +326,7 @@ impl Runner {
             let params = serde_json::to_value(ReadRequest::new(select, Detail::Full))
                 .map_err(|error| error.to_string())?;
             let read = self
-                .read_before_window(session_ref, &session, &params, &beside)
+                .read_before_window(session_ref, &session, &params, &beside, true)
                 .await
                 .map_err(|not| format!("a page after {from}: {not:?}"))?;
             for entry in read.entries.iter().filter(|e| e.ordinal <= cut.ordinal) {

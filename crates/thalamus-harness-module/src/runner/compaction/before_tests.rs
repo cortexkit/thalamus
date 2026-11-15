@@ -109,11 +109,11 @@ async fn why_whole(rig: &Rig, params: &Value) -> Option<&'static str> {
         base: &base,
     };
     rig.runner
-        .read_before_window(&rig.key, &session, params, &window)
+        .read_before_window(&rig.key, &session, params, &window, true)
         .await
         .err()
         .map(|not| match not {
-            super::before::NotRead::Whole(why) => why,
+            super::before::NotRead::Whole(why) | super::before::NotRead::Failed(why) => why,
             other => panic!("{params} wasn't read before the window: {other:?}"),
         })
 }
@@ -417,9 +417,9 @@ async fn claude_code_runner_written_entries_answer_as_the_whole_transcript() {
 
 /// Beside the runner's own entries, the index holds a host message the host's transcript
 /// doesn't, before the window's cut. Leaving the runner's entries out still numbers the
-/// cut one above the window's base, so a read before the window is refused for that, and
-/// the call reads the whole transcript.
-async fn an_index_still_numbering_the_cut_apart_reads_the_whole_transcript(shape: Shape) {
+/// cut one above the window's base: the index and the host's history disagree, so the
+/// read is refused as `index_mismatch`, never answered from the whole transcript.
+async fn an_index_still_numbering_the_cut_apart_is_refused_as_a_mismatch(shape: Shape) {
     let (rig, _, _) = session_with(shape, &["runner", "runner", "host", "runner"]).await;
     let (base, cut, written) = indexed_cut(&rig);
     let before_cut = written.iter().filter(|at| **at < cut).count() as u64;
@@ -432,27 +432,32 @@ async fn an_index_still_numbering_the_cut_apart_reads_the_whole_transcript(shape
         Some("the runner's index doesn't number the cut as the window does")
     );
     let (whole_before, ..) = rig.host.reads();
-    let answer = rig
+    let refusal = rig
         .runner
         .compaction_serve(&rig.provider, "session.entries", read.clone())
         .await
-        .unwrap_or_else(|refusal| panic!("refused: {refusal:?}"));
+        .expect_err("a read the index can't number was answered");
+    assert_eq!(refusal.code, super::TRANSIENT, "{refusal:?}");
+    assert_eq!(
+        refusal.detail.unwrap()["cause"],
+        super::INDEX_MISMATCH,
+        "the cause"
+    );
     assert_eq!(
         rig.host.reads().0,
-        whole_before + 1,
-        "the read wasn't answered from the whole transcript"
+        whole_before,
+        "the read was answered from the whole transcript"
     );
-    same_bytes("the cut message", &answer, &whole(&rig, &read).await);
 }
 
 #[tokio::test]
-async fn opencode2_an_index_still_numbering_the_cut_apart_reads_the_whole_transcript() {
-    an_index_still_numbering_the_cut_apart_reads_the_whole_transcript(Shape::Opencode2).await;
+async fn opencode2_an_index_still_numbering_the_cut_apart_is_refused_as_a_mismatch() {
+    an_index_still_numbering_the_cut_apart_is_refused_as_a_mismatch(Shape::Opencode2).await;
 }
 
 #[tokio::test]
-async fn pi_an_index_still_numbering_the_cut_apart_reads_the_whole_transcript() {
-    an_index_still_numbering_the_cut_apart_reads_the_whole_transcript(Shape::Pi).await;
+async fn pi_an_index_still_numbering_the_cut_apart_is_refused_as_a_mismatch() {
+    an_index_still_numbering_the_cut_apart_is_refused_as_a_mismatch(Shape::Pi).await;
 }
 
 /// Hand over a view whose cut is the newest model step's own row before row `before`:

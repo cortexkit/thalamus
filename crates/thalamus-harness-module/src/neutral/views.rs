@@ -547,6 +547,23 @@ impl Views {
         self.finish_boundary(pending, fit)
     }
 
+    /// At a step boundary, drop the pending view if it doesn't cut through
+    /// `unknown_through` or later ([`cut_before_numbers`]), and return its refusal for the
+    /// next notice (`view_refused`); the applied view stays.
+    pub fn refuse_pending_before_numbers(
+        current: &mut Arc<Self>,
+        entries: &[Entry],
+        window: Option<&WindowBase>,
+        unknown_through: Option<&str>,
+    ) -> Option<(u64, ViewRefusal)> {
+        let refusal =
+            cut_before_numbers(current.pending.as_ref()?, entries, window, unknown_through)?;
+        let current = Arc::make_mut(current);
+        let pending = current.pending.take()?;
+        current.pending_by = None;
+        Some((pending.version, refusal))
+    }
+
     /// An absent pending view, or one waiting for a wider window, changes nothing.
     pub fn at_step_boundary_shared(
         current: &mut Arc<Self>,
@@ -678,6 +695,36 @@ pub fn cut_through(view: &View) -> Option<&String> {
 pub const CUT_BEFORE_MOVE_REFUSAL: fn(&Moved) -> ViewRefusal = |moved| ViewRefusal::CutBeforeMove {
     moved_through: moved.through.clone(),
 };
+
+/// The refusal of `view` when the session's history holds a stretch whose part numbers
+/// can't be placed, and the view doesn't cut through `unknown_through`, the newest message
+/// of that stretch holding a numbered part, or a later message of `entries` read as
+/// `window` says: `cut_before_numbers` (compaction contract T11, W6.5). Such a view would
+/// render an entry of the stretch, whose parts have no number to show. A view with no cut
+/// is refused; a cut whose message the entries don't hold is left to the check over the
+/// whole transcript ([`Fit::Outside`]), as is every check needing what lies before a
+/// window. The view library leaves this check to the runner.
+pub fn cut_before_numbers(
+    view: &View,
+    entries: &[Entry],
+    window: Option<&WindowBase>,
+    unknown_through: Option<&str>,
+) -> Option<ViewRefusal> {
+    let unknown = unknown_through?;
+    let refusal = || ViewRefusal::CutBeforeNumbers {
+        unknown_through: unknown.to_owned(),
+    };
+    let Some(through) = cut_through(view) else {
+        return Some(refusal());
+    };
+    match (
+        ordinal_of(entries, window, through),
+        ordinal_of(entries, window, unknown),
+    ) {
+        (Some(cut), Some(unknown)) if cut < unknown => Some(refusal()),
+        _ => None,
+    }
+}
 
 /// The ordinal of message `mid` in `entries`, read as `window` says: the window's own
 /// base entry, which the window starts after, included. `None` when neither holds it.

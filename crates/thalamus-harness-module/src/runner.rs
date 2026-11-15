@@ -1762,6 +1762,9 @@ pub struct Runner {
     /// The background fill of the part numbers of each session's old messages
     /// ([`compaction::number_fill`]).
     number_fill: compaction::number_fill::Fills,
+    /// The provider reads refused because the store or the host couldn't be read, tried
+    /// again in the background ([`compaction::read_retry`]).
+    read_retries: compaction::read_retry::ReadRetries,
     /// How many times compaction read a session's transcript from its host, for tests
     /// that check a path doesn't read it.
     #[cfg(test)]
@@ -2102,6 +2105,7 @@ impl Runner {
             message_numbers: Default::default(),
             hook_times: Default::default(),
             number_fill: Default::default(),
+            read_retries: Default::default(),
             #[cfg(test)]
             transcript_reads: std::sync::atomic::AtomicU64::new(0),
         }))
@@ -2163,6 +2167,12 @@ impl Runner {
     /// message, deleted the rows from there down and filled them again.
     pub(crate) fn message_numbers_refilled(&self) -> u64 {
         self.number_fill.refilled()
+    }
+
+    /// The provider reads before a window refused without reading the whole transcript,
+    /// for the module's health ([`compaction::read_retry::ReadRetries::health`]).
+    pub(crate) fn read_refusals(&self) -> Value {
+        self.read_retries.health()
     }
 
     fn describe_restart_survival(&self, binding: &Binding, description: Value) -> Value {

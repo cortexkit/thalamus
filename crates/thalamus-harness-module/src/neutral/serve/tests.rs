@@ -66,6 +66,7 @@ fn a_read_after_an_ordinal_is_served_a_page_at_a_time() {
             None,
             &rules,
             cortexkit_compaction_view::rules::Floor::none(),
+            None,
             &mut Stored::default(),
             None,
         )
@@ -109,6 +110,7 @@ fn an_accepted_view_waits_for_the_next_step_and_a_refused_one_changes_nothing() 
             None,
             &rules,
             cortexkit_compaction_view::rules::Floor::none(),
+            None,
             stored,
             None,
         )
@@ -191,6 +193,7 @@ fn the_applied_view_and_entries_are_read_back() {
         None,
         &rules,
         cortexkit_compaction_view::rules::Floor::none(),
+        None,
         &mut stored,
         None,
     )
@@ -206,6 +209,7 @@ fn the_applied_view_and_entries_are_read_back() {
         None,
         &rules,
         cortexkit_compaction_view::rules::Floor::none(),
+        None,
         &mut stored,
         None,
     )
@@ -233,6 +237,7 @@ fn the_applied_view_is_read_back_with_the_module_that_handed_it_over() {
             None,
             &rules,
             cortexkit_compaction_view::rules::Floor::none(),
+            None,
             stored,
             None,
         )
@@ -306,6 +311,7 @@ fn a_window_answers_only_what_lies_inside_it() {
             Some(&base),
             &rules,
             cortexkit_compaction_view::rules::Floor::none(),
+            None,
             stored,
             None,
         )
@@ -329,6 +335,7 @@ fn a_window_answers_only_what_lies_inside_it() {
         Some(&base),
         &rules,
         cortexkit_compaction_view::rules::Floor::none(),
+        None,
         &mut stored,
         None,
     )
@@ -349,6 +356,7 @@ fn bad_requests_and_unknown_methods_are_refused_by_name() {
         None,
         &rules,
         cortexkit_compaction_view::rules::Floor::none(),
+        None,
         &mut stored,
         None,
     )
@@ -362,6 +370,7 @@ fn bad_requests_and_unknown_methods_are_refused_by_name() {
         None,
         &rules,
         cortexkit_compaction_view::rules::Floor::none(),
+        None,
         &mut stored,
         None,
     )

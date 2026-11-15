@@ -157,6 +157,12 @@ pub struct Facts {
     /// a floor through an entry the history lacks, while rendering keeps the floor so it
     /// applies again, with no write, when the entry returns.
     pub reported_floor: Option<crate::runner::signed_floor::Floor>,
+    /// When the session's history holds a stretch whose part numbers can't be placed
+    /// (`crate::runner::store::number_unknown`): the newest of its messages holding a part
+    /// of a numbered kind. Every view must cut through it or a later message (compaction
+    /// contract T11), else it is refused `cut_before_numbers`
+    /// ([`super::views::cut_before_numbers`]).
+    pub unknown_through: Option<String>,
 }
 
 /// The token counts of a request's system text and tool definitions.
@@ -432,6 +438,12 @@ pub struct Compaction {
     setups: Mutex<HashMap<String, Option<String>>>,
     /// Host-part support fixed by each session's Setup in this process, never stored.
     host_parts: Mutex<HashMap<String, bool>>,
+    /// Whether each session's provider declared at its Setup in this process that it takes
+    /// entries whose part numbers can't be placed, served without them
+    /// (`compaction-numbers-unknown/v1`). Never stored: the contract has the runner read
+    /// the declaration at every Setup, and a session set up by an earlier process is set
+    /// up again before its provider reads.
+    numbers_unknown: Mutex<HashMap<String, bool>>,
     /// Told a session's ref just before a Setup or a ride goes to its provider, which then
     /// reads the session's history: the runner moves the fill of the session's old part
     /// numbers to the front of its queue.
@@ -465,6 +477,7 @@ impl Compaction {
             statement_seqs: Mutex::new(HashMap::new()),
             setups: Mutex::new(HashMap::new()),
             host_parts: Mutex::new(HashMap::new()),
+            numbers_unknown: Mutex::new(HashMap::new()),
             provider_reads: std::sync::RwLock::new(None),
             wakes: Mutex::new(HashSet::new()),
             #[cfg(test)]
@@ -539,6 +552,29 @@ impl Compaction {
             .entry(session_ref.to_owned())
             .or_default()
             .clone()
+    }
+
+    /// Whether the session's provider declared at its Setup in this process that it takes
+    /// entries whose part numbers can't be placed
+    /// (`cortexkit_role_compaction::COMPACTION_NUMBERS_UNKNOWN_PROVIDES`). Before this
+    /// process sets the session up, it didn't.
+    pub fn numbers_unknown_declared(&self, session_ref: &str) -> bool {
+        self.numbers_unknown
+            .lock()
+            .expect("numbers unknown")
+            .get(session_ref)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Record whether the session's provider takes entries whose part numbers can't be
+    /// placed, as its Setup does, for tests that don't run one.
+    #[cfg(test)]
+    pub fn set_numbers_unknown_declared_for_test(&self, session_ref: &str, declared: bool) {
+        self.numbers_unknown
+            .lock()
+            .expect("numbers unknown")
+            .insert(session_ref.to_owned(), declared);
     }
 
     fn host_parts_declared(&self, session_ref: &str) -> bool {
@@ -750,6 +786,14 @@ impl Compaction {
             )
             .await
             .unwrap_or(false);
+        let numbers_unknown = self
+            .declares(
+                &facts.provider,
+                route,
+                cortexkit_role_compaction::COMPACTION_NUMBERS_UNKNOWN_PROVIDES,
+            )
+            .await
+            .unwrap_or(false);
         let named = Named::of(entries);
         let newest = named.newest().cloned();
         let (applied, statement_seq) = {
@@ -803,6 +847,10 @@ impl Compaction {
             .lock()
             .expect("host parts")
             .insert(session_ref.to_owned(), host_parts);
+        self.numbers_unknown
+            .lock()
+            .expect("numbers unknown")
+            .insert(session_ref.to_owned(), numbers_unknown);
         stored.setup.signed_floor = signed_floor;
         stored.setup.notes_tokens = notes_declared.unwrap_or_else(|error| {
             tracing::info!(target: "runner", session_ref, provider = %facts.provider, %error,
@@ -1608,6 +1656,15 @@ impl Compaction {
             let _guard = self.lock(session_ref).lock_owned().await;
             let _span = span("step_state");
             let mut stored = self.load(session_ref)?;
+            if let Some((version, refusal)) = Views::refuse_pending_before_numbers(
+                &mut stored.views,
+                entries,
+                window,
+                facts.unknown_through.as_deref(),
+            ) {
+                log_refused(session_ref, version, &refusal, "step boundary");
+                stored.outbox.event(Event::ViewRefused { version, refusal });
+            }
             if let Some((version, refusal)) = Views::at_step_boundary_shared(
                 &mut stored.views,
                 entries,
@@ -1797,15 +1854,25 @@ impl Compaction {
                 // The ride went to the session's provider, the one module the runner asks
                 // for its views, so that module handed this view over.
                 let by = Some(facts.provider.as_str());
-                let refused = match Views::accept_shared(
-                    &mut stored.views,
-                    by,
-                    view.clone(),
+                let before_numbers = super::views::cut_before_numbers(
+                    &view,
                     entries,
                     window,
-                    &rules,
-                    facts.check_floor(),
-                ) {
+                    facts.unknown_through.as_deref(),
+                );
+                let checked = match before_numbers {
+                    Some(refusal) => Err(Fit::Refused(refusal)),
+                    None => Views::accept_shared(
+                        &mut stored.views,
+                        by,
+                        view.clone(),
+                        entries,
+                        window,
+                        &rules,
+                        facts.check_floor(),
+                    ),
+                };
+                let refused = match checked {
                     Ok(()) => None,
                     Err(Fit::Refused(refusal)) => Some(refusal),
                     // It names a message before the window: checked over the whole
@@ -1819,6 +1886,15 @@ impl Compaction {
                     stored.outbox.event(Event::ViewRefused { version, refusal });
                 }
             }
+        }
+        if let Some((version, refusal)) = Views::refuse_pending_before_numbers(
+            &mut stored.views,
+            entries,
+            window,
+            facts.unknown_through.as_deref(),
+        ) {
+            log_refused(session_ref, version, &refusal, "step boundary");
+            stored.outbox.event(Event::ViewRefused { version, refusal });
         }
         if let Some((version, refusal)) = Views::at_step_boundary_shared(
             &mut stored.views,
@@ -2005,6 +2081,12 @@ impl Compaction {
         let mut views = self.read(session_ref)?.views;
         let rules = facts.rules();
         let floor = facts.signed_floor.as_ref();
+        Views::refuse_pending_before_numbers(
+            &mut views,
+            entries,
+            window,
+            facts.unknown_through.as_deref(),
+        );
         Views::at_step_boundary_shared(&mut views, entries, window, &rules, facts.check_floor());
         let version = views.applied_plan_version();
         let mut plan = super::plan::host_plan(
@@ -2192,6 +2274,7 @@ impl Compaction {
             window,
             &facts.rules(),
             facts.check_floor(),
+            facts.unknown_through.as_deref(),
             &mut stored,
             Some(&self.counts.counting(&facts.model)),
         )?

@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use super::Runner;
 use crate::runner::store::number_fill::{Counted, Next};
+use crate::runner::store::number_unknown::Cause;
 
 /// One session fills at a time. Measured on a real OpenCode 2 server with a second
 /// agent taking turns on it while the fill ran: two fills at once lowered neither the
@@ -346,28 +347,6 @@ impl Runner {
                     break;
                 }
                 Ok(Step::Stopped) => break,
-                // A message whose body its host no longer stores as it was taken in can't
-                // be counted, and trying again reads the same body. The fill gives the
-                // session up until the module starts again: logged and counted once.
-                Err(error)
-                    if error
-                        .starts_with(cortexkit_role_llm_runner::errors::SERVED_BYTES_CHANGED) =>
-                {
-                    let first = self
-                        .number_fill
-                        .unfillable
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert(session_ref.to_owned());
-                    if first {
-                        self.number_fill
-                            .unfillable_count
-                            .fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!(target: "compaction", session = session_ref, %error,
-                            "numbers_unfillable: a message below the session's window changed in its host's store since it was taken in, so the old messages past it can't be counted; the fill stops for this session");
-                    }
-                    break;
-                }
                 Err(error) => {
                     tracing::warn!(target: "compaction", session = session_ref, %error,
                         retry_in_ms = RETRY.as_millis() as u64,
@@ -459,9 +438,11 @@ impl Runner {
             Next::Idle => Ok(Step::Stopped),
             Next::Again => Ok(Step::More),
             Next::Filled => Ok(Step::Filled),
+            // The history below the window has unknown numbers now; the fill goes on with
+            // a moved session's moved history, if it has one.
             Next::Unfillable { found, expected } => {
-                self.report_unfillable(session_ref, found, expected);
-                Ok(Step::Stopped)
+                self.report_unfillable(session_ref, found, expected, Cause::CountMissed);
+                Ok(Step::More)
             }
             Next::Down {
                 from,
@@ -470,9 +451,33 @@ impl Runner {
                 bottom,
                 expected,
             } => {
-                let counts = self
-                    .fill_counts(session_ref, &session, from, through)
-                    .await?;
+                let counts = match self.fill_counts(session_ref, &session, from, through).await {
+                    Err(error) if unreadable(&error) => {
+                        self.store
+                            .write(session_ref, |tx| {
+                                tx.mark_numbers_unfillable(
+                                    &lineage,
+                                    bottom,
+                                    0,
+                                    expected,
+                                    Cause::Unreadable,
+                                    None,
+                                )
+                            })
+                            .map_err(|error| error.to_string())?;
+                        self.report_unreadable(session_ref, &error);
+                        return Ok(Step::More);
+                    }
+                    counts => counts?,
+                };
+                // The step's newest message holding a numbered part: the one a view must
+                // cut through if the count misses before any row below the window is
+                // written.
+                let newest_numbered = counts
+                    .iter()
+                    .rev()
+                    .find(|(_, _, count)| *count > 0)
+                    .map(|(_, mid, _)| mid.clone());
                 // Down from the numbered row above: each message ends one below the lowest
                 // number of the numbered message after it.
                 let mut below = anchor.1;
@@ -485,11 +490,23 @@ impl Runner {
                             let found = below as i64 - count as i64;
                             self.store
                                 .write(session_ref, |tx| {
-                                    tx.mark_numbers_unfillable(&lineage, bottom, found, expected)
+                                    tx.mark_numbers_unfillable(
+                                        &lineage,
+                                        bottom,
+                                        found,
+                                        expected,
+                                        Cause::CountMissed,
+                                        newest_numbered.as_deref(),
+                                    )
                                 })
                                 .map_err(|error| error.to_string())?;
-                            self.report_unfillable(session_ref, found, expected);
-                            return Ok(Step::Stopped);
+                            self.report_unfillable(
+                                session_ref,
+                                found,
+                                expected,
+                                Cause::CountMissed,
+                            );
+                            return Ok(Step::More);
                         }
                         count => Some((below - count, below - 1)),
                     };
@@ -511,9 +528,24 @@ impl Runner {
                 through,
                 after,
             } => {
-                let counts = self
-                    .fill_counts(session_ref, &session, from, through)
-                    .await?;
+                let counts = match self.fill_counts(session_ref, &session, from, through).await {
+                    Err(error) if unreadable(&error) => {
+                        if let Some(moved) = &moved {
+                            self.store
+                                .write(session_ref, |tx| {
+                                    tx.mark_moved_unknown(
+                                        &lineage,
+                                        &moved.through,
+                                        moved.checkpoint,
+                                    )
+                                })
+                                .map_err(|error| error.to_string())?;
+                        }
+                        self.report_unreadable(session_ref, &error);
+                        return Ok(Step::More);
+                    }
+                    counts => counts?,
+                };
                 let mut high = after;
                 let counted: Vec<Counted> = counts
                     .into_iter()
@@ -584,8 +616,9 @@ impl Runner {
         Ok(counts)
     }
 
-    /// Log and count, once per session and run, a session whose count failed its check.
-    fn report_unfillable(&self, session_ref: &str, found: i64, expected: u64) {
+    /// Log and count, once per session and run, a session whose history below its window
+    /// was found to have unknown numbers.
+    fn report_unfillable(&self, session_ref: &str, found: i64, expected: u64, cause: Cause) {
         let first = self
             .number_fill
             .unfillable
@@ -597,9 +630,36 @@ impl Runner {
                 .unfillable_count
                 .fetch_add(1, Ordering::Relaxed);
             tracing::warn!(target: "compaction", session = session_ref, found, expected,
-                "numbers_unfillable: counting the session's old messages down from its window doesn't give its first numbered part the number it must take; reads below its window are refused");
+                cause = cause.label(),
+                "numbers_unfillable: counting the session's old messages down from its window doesn't give its first numbered part the number it must take; that history is served with its numbers unknown");
         }
     }
+
+    /// Log and count, once per session and run, a session one of whose old messages
+    /// changed in its host's store since it was taken in: it can't be counted, so the
+    /// stretch holding it has unknown numbers.
+    fn report_unreadable(&self, session_ref: &str, error: &str) {
+        let first = self
+            .number_fill
+            .unfillable
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session_ref.to_owned());
+        if first {
+            self.number_fill
+                .unfillable_count
+                .fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(target: "compaction", session = session_ref, %error,
+                cause = Cause::Unreadable.label(),
+                "numbers_unfillable: a message below the session's window changed in its host's store since it was taken in, so it can't be counted; the history holding it is served with its numbers unknown");
+        }
+    }
+}
+
+/// Whether a step's read failed on a message its host no longer stores as it was taken
+/// in. Reading it again gives the same body, so trying again can't help.
+fn unreadable(error: &str) -> bool {
+    error.starts_with(cortexkit_role_llm_runner::errors::SERVED_BYTES_CHANGED)
 }
 
 /// One of the fill's workers: fill the sessions queued, one after another, until none is

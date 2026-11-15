@@ -4,9 +4,9 @@
 //! the page's messages alone, with the whole transcript's bytes and without reading it;
 //! the read's host reads are the page's messages and their results' messages and no
 //! other; a read arriving before the fill waits for it; a row that doesn't fit its
-//! message is caught, deleted and filled again; a session whose count can't be filled
-//! is refused by name; a moved session's pages on both sides of the move's cut are the
-//! whole transcript's.
+//! message is caught, deleted and filled again; a moved session's pages on both sides of
+//! the move's cut are the whole transcript's. A session whose count misses its check is
+//! `number_unknown_tests`'.
 
 use std::time::Duration;
 
@@ -366,63 +366,6 @@ async fn pi_a_wrong_row_is_caught_and_filled_again() {
 #[tokio::test]
 async fn claude_code_a_wrong_row_is_caught_and_filled_again() {
     a_wrong_row_is_caught_and_filled_again(Shape::ClaudeCode).await;
-}
-
-/// A session whose count down from its window would give its first numbered part 8
-/// (every row above its cut 7 too high) is marked unfillable, and a read of its old page
-/// is refused by that name, without reading the whole transcript.
-async fn an_unfillable_sessions_old_page_is_refused_by_name(shape: Shape) {
-    let rig = far_session(shape, 150).await;
-    let rows = rig
-        .runner
-        .store
-        .read(&rig.key, |tx| tx.message_number_rows())
-        .unwrap();
-    rig.runner
-        .store
-        .write(&rig.key, |tx| {
-            for (ordinal, _, numbers) in &rows {
-                if let Some((low, high)) = numbers {
-                    tx.alter_message_numbers(Some((*ordinal, Some((low + 7, high + 7)))))?;
-                }
-            }
-            Ok(())
-        })
-        .unwrap();
-    rig.runner.number_fills().gate.allow(None);
-    let page = params(after(20, 5), false);
-    let (answer, cost) = read(&rig, &page).await;
-    let refusal = answer.expect_err("an unfillable session's old page is refused");
-    assert_eq!(refusal.code, crate::runner::steps::COMPACTION_UNAVAILABLE);
-    assert!(
-        refusal.message.starts_with("numbers_unfillable"),
-        "{refusal:?}"
-    );
-    assert!(
-        refusal.message.contains("would take 8, not 1"),
-        "{refusal:?}"
-    );
-    assert_eq!(cost.whole, 0, "{cost:?}");
-    assert_eq!(rig.runner.numbers_unfillable(), 1);
-    // Asked again, it is refused the same way, still without the whole transcript.
-    let (answer, cost) = read(&rig, &page).await;
-    assert!(answer.is_err());
-    assert_eq!(cost.whole, 0, "{cost:?}");
-}
-
-#[tokio::test]
-async fn opencode2_an_unfillable_sessions_old_page_is_refused_by_name() {
-    an_unfillable_sessions_old_page_is_refused_by_name(Shape::Opencode2).await;
-}
-
-#[tokio::test]
-async fn pi_an_unfillable_sessions_old_page_is_refused_by_name() {
-    an_unfillable_sessions_old_page_is_refused_by_name(Shape::Pi).await;
-}
-
-#[tokio::test]
-async fn claude_code_an_unfillable_sessions_old_page_is_refused_by_name() {
-    an_unfillable_sessions_old_page_is_refused_by_name(Shape::ClaudeCode).await;
 }
 
 /// A moved session with no rows up to its later cut: pages and messages on both sides of

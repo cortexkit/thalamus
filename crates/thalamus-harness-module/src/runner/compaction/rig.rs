@@ -871,6 +871,9 @@ pub(in crate::runner) struct WindowHost {
     /// its row, as Claude Code's host serves the body a model request carried: its rows
     /// are then read only with [`crate::runner::host::Host::transcript_rows`].
     pub serves_bodies: std::sync::atomic::AtomicBool,
+    /// While set, reading a message one at a time fails as a host that can't be reached
+    /// fails; listing the transcript still works.
+    pub messages_fail: std::sync::atomic::AtomicBool,
 }
 
 /// This fake host has no journal and writes no host parts. Bodies still come from
@@ -984,6 +987,9 @@ impl crate::runner::host::Host for WindowHost {
     ) -> Result<Option<Box<serde_json::value::RawValue>>, thalamus_harness::read_surface::ReadError>
     {
         self.messages.fetch_add(1, Ordering::Relaxed);
+        if self.messages_fail.load(Ordering::Relaxed) {
+            return Err(thalamus_harness::read_surface::ReadError::TransportUnavailable);
+        }
         let bodies = self.serves_bodies.load(Ordering::Relaxed);
         Ok(self
             .rows
@@ -1001,6 +1007,9 @@ impl crate::runner::host::Host for WindowHost {
         mids: &[&str],
     ) -> Result<std::collections::HashMap<String, Value>, thalamus_harness::read_surface::ReadError>
     {
+        if self.messages_fail.load(Ordering::Relaxed) {
+            return Err(thalamus_harness::read_surface::ReadError::TransportUnavailable);
+        }
         let found: std::collections::HashMap<String, Value> = self
             .rows
             .lock()
