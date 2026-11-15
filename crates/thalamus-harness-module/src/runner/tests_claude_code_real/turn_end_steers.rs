@@ -4,7 +4,10 @@
 //! the run the steer joined: the run stays open through it, counts its step, and the
 //! steer's receipt lands on the run, for a delivery list that chose `steer` and a plain
 //! steer alike. A steer that comes while a tool call runs joins the same turn after the
-//! tool's result, as a message of its own and never inside that result.
+//! tool's result, as a message of its own and never inside that result. A run stopped
+//! before Claude Code took its steer in ends at once, and the turn Claude Code runs for the
+//! steer after the stop is a run of its own; one stopped after Claude Code took it in keeps
+//! it.
 use super::*;
 use crate::runner::RunRecord;
 
@@ -12,15 +15,23 @@ const TURN: &str = "LAST_REQUEST_TURN";
 const STEER: &str = "STEERED_AT_THE_LAST_REQUEST";
 const SECOND: &str = "Second pass answered.";
 
-/// A one-request turn whose answer (a final text, no tool call) waits for `release-first`,
-/// then the answer to the request Claude Code makes for the steer, which waits for
-/// `release-second`.
+/// `cc-last-request`: a one-request turn whose answer (a final text, no tool call) waits
+/// for `release-first`, then the answer to the request Claude Code makes for the steer,
+/// which waits for `release-second`. `cc-tool-then-held`: one `echo` call, then an answer
+/// that waits for `release-after-steer`.
 fn plans() -> Value {
-    json!({"cc-last-request": [
-        {"text": "The one-request run is done.", "hold": 120,
-         "hold_file": "{out}/release-first"},
-        {"text": SECOND, "hold": 120, "hold_file": "{out}/release-second"},
-    ]})
+    json!({
+        "cc-last-request": [
+            {"text": "The one-request run is done.", "hold": 120,
+             "hold_file": "{out}/release-first"},
+            {"text": SECOND, "hold": 120, "hold_file": "{out}/release-second"},
+        ],
+        "cc-tool-then-held": [
+            {"text": "Calling echo.",
+             "tools": [{"name": "mcp__thalamus__echo", "input": {"text": "hi"}}]},
+            {"text": "Not reached.", "hold": 120, "hold_file": "{out}/release-after-steer"},
+        ],
+    })
 }
 
 /// The owner's session with a plan naming `occipital` (the phone) as a sender that may
@@ -256,4 +267,177 @@ async fn real_claude_code_steer_during_a_tool_call_joins_after_its_result() {
     assert_eq!(receipt["delivered"]["as"], "step", "{receipt}");
     assert_eq!(receipt["run_id"], run, "{receipt}");
     assert_eq!(runs_after_setup(&rig, &binding).len(), 1);
+}
+
+/// Poll `send_id`'s status until it names a run other than `stopped`, and return that run.
+async fn next_run(
+    rig: &Rig,
+    sender: &super::super::Binding,
+    send_id: &str,
+    stopped: &Value,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let status = rig
+            .call(sender, "session.send_status", json!({"send_id": send_id}))
+            .await;
+        if !status["run_id"].is_null() && status["run_id"] != *stopped {
+            return status["run_id"].clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the steer never started a run of its own: {status}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// A run stopped while the steer sent into it was still waiting for Claude Code to take
+/// it in: the run ends `cancelled` at once, without the steer, and the turn Claude Code
+/// runs for the steer after the stop is a second run, which answers the steer and which
+/// the steer's receipt lands on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_stop_before_a_steer_is_taken_in_starts_a_run_for_it() {
+    const UNTAKEN: &str = "STEER_THE_STOP_LEFT_UNTAKEN";
+    let rig = Rig::start_with("cc-stop-before-steer-intake", None, &plans()).await;
+    let binding = rig.binding("cc-stop-before-steer-intake");
+    let phone = ready(&rig, &binding).await;
+    let before = rig.requests().len();
+    let run = rig
+        .start_run(
+            &phone,
+            json!({"prompt": format!("[[script:cc-last-request]] {TURN}"),
+                "send_id": "turn", "delivery": ["steer", "idle_start"]}),
+        )
+        .await;
+    rig.wait_for_request(TURN).await;
+    rig.wait_started(&phone, "turn").await;
+    let sent = rig
+        .call(
+            &phone,
+            "session.send",
+            json!({"prompt": format!("[[script:plain]] {UNTAKEN}"), "send_id": "steer",
+                "delivery": ["steer", "idle_start"]}),
+        )
+        .await;
+    assert!(sent.get("code").is_none(), "{sent}");
+    // Claude Code takes a steer as a queued line; let it see the line before the stop.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let cancelled = rig
+        .call(&binding, "run.cancel", json!({"run_id": run}))
+        .await;
+    assert_eq!(cancelled, "ack", "{cancelled}");
+    let stopped = settle(&rig.runner, &binding, &run, 120).await;
+    // The stopped request's held answer may go now; Claude Code no longer reads it.
+    rig.release("release-first");
+    assert_eq!(stopped["state"], "cancelled", "{stopped}");
+    assert_eq!(stopped["undelivered_steers"], json!([]), "{stopped}");
+    let next = next_run(&rig, &phone, "steer", &run).await;
+    let answered = settle(&rig.runner, &binding, &next, 120).await;
+    assert_eq!(answered["state"], "completed", "{answered}");
+    let receipt = rig
+        .call(&phone, "session.send_status", json!({"send_id": "steer"}))
+        .await;
+    assert_eq!(receipt["delivered"]["as"], "turn", "{receipt}");
+    assert_eq!(receipt["run_id"], next, "{receipt}");
+    let runs = runs_after_setup(&rig, &binding);
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    let first = runs.iter().find(|r| json!(r.run_id) == run).unwrap();
+    assert_eq!(first.state, "cancelled", "{runs:?}");
+    assert!(first.steers.is_empty(), "{runs:?}");
+    let second = runs.iter().find(|r| json!(r.run_id) == next).unwrap();
+    assert!(second.send_id.contains("\"steer\""), "{runs:?}");
+    // The stopped request and the request Claude Code made for the steer, which answers it.
+    let requests: Vec<String> = rig
+        .requests()
+        .into_iter()
+        .skip(before)
+        .map(|request| request["messages"].to_string())
+        .collect();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(!requests[0].contains(UNTAKEN), "{requests:?}");
+    assert!(requests[1].contains(UNTAKEN), "{requests:?}");
+    let read = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50}),
+        )
+        .await;
+    assert!(read.to_string().contains("Plain answer."), "{read}");
+}
+
+/// A run stopped after Claude Code took the steer in (at the request after the tool's
+/// result, which is then stopped) keeps it: one run, ended `cancelled`, the steer's receipt
+/// on it, and no turn after the stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_stop_after_a_steer_is_taken_in_keeps_it_in_the_run() {
+    const TAKEN: &str = "STEER_TAKEN_BEFORE_THE_STOP";
+    let rig = Rig::start_with("cc-stop-after-steer-intake", None, &plans()).await;
+    let binding = rig.binding("cc-stop-after-steer-intake");
+    let phone = ready(&rig, &binding).await;
+    let before = rig.requests().len();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let run = rig
+        .start_run(
+            &phone,
+            json!({"prompt": "[[script:cc-tool-then-held]] call echo", "send_id": "tool-turn",
+                "delivery": ["steer", "idle_start"]}),
+        )
+        .await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !rig
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(module, body)| module == "prefrontal-core" && body["name"] == "echo")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the held tool never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let sent = rig
+        .call(
+            &phone,
+            "session.send",
+            json!({"prompt": TAKEN, "send_id": "steer", "delivery": ["steer", "idle_start"]}),
+        )
+        .await;
+    assert!(sent.get("code").is_none(), "{sent}");
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    gate.add_permits(1);
+    // The request after the tool's result carries the steer: Claude Code took it in.
+    rig.wait_for_request(TAKEN).await;
+    let cancelled = rig
+        .call(&binding, "run.cancel", json!({"run_id": run}))
+        .await;
+    assert_eq!(cancelled, "ack", "{cancelled}");
+    let stopped = settle(&rig.runner, &binding, &run, 120).await;
+    rig.release("release-after-steer");
+    assert_eq!(stopped["state"], "cancelled", "{stopped}");
+    let receipt = rig
+        .call(&phone, "session.send_status", json!({"send_id": "steer"}))
+        .await;
+    assert_eq!(receipt["delivered"]["as"], "step", "{receipt}");
+    assert_eq!(receipt["run_id"], run, "{receipt}");
+    let runs = runs_after_setup(&rig, &binding);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert!(
+        runs[0].steers.iter().any(|id| id.contains("\"steer\"")),
+        "{runs:?}"
+    );
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert_eq!(
+        rig.requests().len() - before,
+        2,
+        "no turn follows the stop: {:?}",
+        rig.requests()
+    );
 }

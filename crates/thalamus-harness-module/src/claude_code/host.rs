@@ -183,6 +183,10 @@ struct Prompt {
     ended_at: Option<Instant>,
     /// Written as a steer into the session's open run ([`State::steer_open`]).
     steer: bool,
+    /// A steer that Claude Code still held queued when the run's turn was stopped: it no
+    /// longer belongs to that run, and Claude Code starts a turn of its own for it, which
+    /// the runner records as a run of its own ([`State::release_untaken_steers`]).
+    released: bool,
 }
 
 impl Prompt {
@@ -193,6 +197,7 @@ impl Prompt {
             ending: None,
             ended_at: None,
             steer: false,
+            released: false,
         }
     }
 
@@ -908,6 +913,26 @@ impl State {
             && self.prompts.values().any(|prompt| {
                 prompt.steer && prompt.generation == self.generation && prompt.ending.is_none()
             })
+    }
+
+    /// A turn of the process started `generation`-th was stopped (Claude Code's interrupt).
+    /// Claude Code then starts a turn of its own for every stdin message it still holds
+    /// queued, rather than dropping it. A steer it had already taken in, which its
+    /// `command_lifecycle` reported `started` before the stopped turn's `result`, was part
+    /// of the stopped turn and ends with it. One still `queued` was never part of that turn:
+    /// it is released from the stopped run, so the run ends at once, and the turn Claude
+    /// Code runs for it is told as the turn of an ordinary prompt.
+    fn release_untaken_steers(&mut self, generation: u64) {
+        for prompt in self.prompts.values_mut() {
+            if prompt.steer
+                && prompt.generation == generation
+                && prompt.progress == Progress::Queued
+                && prompt.ending.is_none()
+            {
+                prompt.steer = false;
+                prompt.released = true;
+            }
+        }
     }
 
     /// Forget the prompts that ended [`ENDED_PROMPT_KEPT`] or longer before `now`.
@@ -3102,6 +3127,9 @@ fn apply(state: &mut State, generation: u64, event: Event) {
                     prompt.end(turn, ending.clone());
                 }
             }
+            if matches!(ending, TurnEnding::Interrupted) {
+                state.release_untaken_steers(generation);
+            }
             state.busy = false;
             state.settle_until = Some(Instant::now() + SETTLE);
         }
@@ -4747,11 +4775,22 @@ impl Host for ClaudeCodeHost {
         let found = self.matching(key, session)?;
         let state = found.state.lock().unwrap_or_else(|p| p.into_inner());
         // Deliveries this process was never handed (a steer still on its way, or one
-        // handed to a process before a module restart) say nothing either way.
+        // handed to a process before a module restart) say nothing either way. Nor does a
+        // steer released from a stopped run (`State::release_untaken_steers`) say anything
+        // of the run it was handed into, while that run still names it: its turn is a run
+        // of its own.
         let known: Vec<&Prompt> = deliveries
             .iter()
             .filter_map(|id| state.prompts.get(&delivery_uuid(id)))
             .collect();
+        let known: Vec<&Prompt> = if known.iter().all(|prompt| prompt.released) {
+            known
+        } else {
+            known
+                .into_iter()
+                .filter(|prompt| !prompt.released)
+                .collect()
+        };
         if known.is_empty() || known.iter().any(|prompt| prompt.ending.is_none()) {
             return None;
         }
@@ -4767,6 +4806,28 @@ impl Host for ClaudeCodeHost {
         // The run ends once the runner holds its rows: its end is published after its
         // last messages, never ahead of them ([`State::stored`]).
         (*turn <= state.stored_through).then(|| ending.clone())
+    }
+
+    fn untaken_steers(
+        &self,
+        key: &str,
+        session: &SessionId,
+        steers: &[DeliveryId],
+    ) -> Vec<DeliveryId> {
+        let Some(found) = self.matching(key, session) else {
+            return Vec::new();
+        };
+        let state = found.state.lock().unwrap_or_else(|p| p.into_inner());
+        steers
+            .iter()
+            .filter(|id| {
+                state
+                    .prompts
+                    .get(&delivery_uuid(id))
+                    .is_some_and(|prompt| prompt.released)
+            })
+            .cloned()
+            .collect()
     }
 
     /// A prompt whose turn ended with no model request carrying it: Claude Code reported

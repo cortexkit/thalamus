@@ -344,6 +344,18 @@ pub trait Host: Send + Sync {
     fn turn_endings_local(&self) -> bool {
         false
     }
+    /// Among `steers`, the deliveries of steers a run handed this host, the ones the host
+    /// still held untaken when the run's turn was stopped, and which it now runs as a turn
+    /// of their own instead of dropping them: each becomes the start of a run of its own.
+    /// Kept in memory, it must not block: the runner asks while it decides how runs end.
+    fn untaken_steers(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _steers: &[DeliveryId],
+    ) -> Vec<DeliveryId> {
+        Vec::new()
+    }
     /// [`Host::turn_ending`]'s answer, from a host whose [`Host::turn_endings_local`] is
     /// true. It must not block: the session's lock is held while it runs.
     fn local_turn_ending(

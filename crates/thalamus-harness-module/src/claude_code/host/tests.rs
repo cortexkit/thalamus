@@ -2353,3 +2353,83 @@ async fn a_steer_claude_code_has_not_taken_keeps_the_session_busy_until_its_turn
         .ending = None;
     assert!(!state.steer_open());
 }
+
+/// A stop (Claude Code's interrupt) ends the stopped turn's prompts and every steer
+/// Claude Code had taken in before it (`command_lifecycle` `started`). A steer it still
+/// held `queued` was never part of that turn: Claude Code runs a turn of its own for it
+/// after the stop, so it is released from the stopped run, which ends at once, and that
+/// turn's end is told for it alone, as for an ordinary prompt.
+#[tokio::test]
+async fn a_stop_releases_only_the_steers_claude_code_had_not_taken() {
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let handle = session.handle();
+    let prompt_id = DeliveryId("llmr:prompt".into());
+    let taken = DeliveryId("llmr:taken-steer".into());
+    let untaken = DeliveryId("llmr:untaken-steer".into());
+    let ending = |ids: Vec<DeliveryId>| {
+        let host = host.clone();
+        let handle = handle.clone();
+        async move { host.turn_ending("key", &handle, &ids, None).await }
+    };
+    let progress = |state: &mut State, id: &DeliveryId, progress: Progress| {
+        apply(
+            state,
+            1,
+            Event::Prompt {
+                uuid: delivery_uuid(id),
+                progress,
+            },
+        )
+    };
+    session.mark(|state| {
+        state.generation = 1;
+        state.alive = true;
+        state.register(delivery_uuid(&prompt_id), 1);
+        progress(state, &prompt_id, Progress::Started);
+        apply(state, 1, Event::TurnStarted);
+        state.register_steer(delivery_uuid(&taken), 1);
+        state.register_steer(delivery_uuid(&untaken), 1);
+        // Claude Code took the first steer in at the turn's next request.
+        progress(state, &taken, Progress::Started);
+        apply(state, 1, Event::TurnEnded(TurnEnding::Interrupted));
+        let turns = state.turns;
+        assert!(state.stored(turns, idle(true), Instant::now()));
+    });
+    let all = vec![prompt_id.clone(), taken.clone(), untaken.clone()];
+    assert_eq!(
+        host.untaken_steers("key", &handle, &all),
+        vec![untaken.clone()]
+    );
+    // The stopped run ends now, with or without the released steer still named.
+    assert_eq!(ending(all.clone()).await, Some(TurnEnding::Interrupted));
+    assert_eq!(
+        ending(vec![prompt_id.clone(), taken.clone()]).await,
+        Some(TurnEnding::Interrupted)
+    );
+    assert!(!session.state.lock().unwrap().steer_open());
+    // The released steer's own turn, which Claude Code starts after the stop.
+    assert_eq!(ending(vec![untaken.clone()]).await, None);
+    session.mark(|state| {
+        progress(state, &untaken, Progress::Started);
+        apply(state, 1, Event::TurnStarted);
+        apply(state, 1, Event::TurnEnded(TurnEnding::Completed));
+        let turns = state.turns;
+        assert!(state.stored(turns, idle(true), Instant::now()));
+    });
+    assert_eq!(
+        ending(vec![untaken.clone()]).await,
+        Some(TurnEnding::Completed)
+    );
+    // A turn that ends without a stop releases nothing.
+    let waiting = DeliveryId("llmr:waiting-steer".into());
+    session.mark(|state| {
+        state.register_steer(delivery_uuid(&waiting), 1);
+        apply(state, 1, Event::TurnStarted);
+        apply(state, 1, Event::TurnEnded(TurnEnding::Completed));
+    });
+    assert!(host
+        .untaken_steers("key", &handle, std::slice::from_ref(&waiting))
+        .is_empty());
+    assert!(session.state.lock().unwrap().steer_open());
+}

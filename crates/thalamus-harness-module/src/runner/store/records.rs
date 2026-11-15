@@ -1019,6 +1019,19 @@ impl Tx<'_> {
         if self.tx.execute("INSERT OR IGNORE INTO harness_runner_run_steer(session_ref,run_id,seq,send_id) SELECT ?1,?2,COALESCE(MAX(seq)+1,0),?3 FROM harness_runner_run_steer WHERE session_ref=?1 AND run_id=?2",params![self.session_ref,id,send])? > 0 { written(Kind::Run); }
         Ok(())
     }
+    /// Take `send` off run `id`'s steers: a steer that became a run of its own no longer
+    /// joins the run it was handed into. Writing a run's state only adds steers
+    /// ([`Self::put_run_state`]), so leaving one takes this.
+    pub(crate) fn leave_run(&self, id: &str, send: &str) -> rusqlite::Result<()> {
+        if self.tx.execute(
+            "DELETE FROM harness_runner_run_steer WHERE session_ref=?1 AND run_id=?2 AND send_id=?3",
+            params![self.session_ref, id, send],
+        )? > 0
+        {
+            written(Kind::Run);
+        }
+        Ok(())
+    }
     pub(super) fn load_run<T: DeserializeOwned>(
         &self,
         id: &str,

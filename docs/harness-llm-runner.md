@@ -909,6 +909,15 @@ Code does something of its own. The conformance kit runs against it with
   Claude Code still owes the steer a turn from its `command_lifecycle` events, which
   report the steer `queued` until a turn takes it. A process that exits first ends the
   steer with it, never sending it again.
+- **A run stopped while its steer waits.** Claude Code doesn't drop a stdin message it
+  holds queued when its turn is interrupted: it runs a turn of its own for it right
+  after the stop. A run cancelled (or otherwise interrupted) before Claude Code took its
+  steer in, as its `command_lifecycle` tells (still `queued` at the stopped turn's
+  `result`), ends with its stop at once, and the steer leaves it: the turn Claude Code
+  runs for it becomes a new run started by that send, like an ordinary prompt, and its
+  receipt lands there `as: "turn"`. Nothing is sent to Claude Code again. A steer
+  Claude Code had taken in (`started` before that `result`) belongs to the stopped run's
+  turn and stays with it.
 - **Reasoning tokens.** Claude Code writes `thinking_tokens: 0` beside every answer, so a
   step's reasoning count is taken from the provider's response as the gateway saw it, and
   is absent when the response reported none.

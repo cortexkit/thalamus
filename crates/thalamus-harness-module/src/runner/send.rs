@@ -346,6 +346,27 @@ pub(super) fn redeliver_aborted(
     earlier
 }
 
+/// Make `send`, a steer its host was handed for a run that was stopped before the host
+/// took it in, and which the host now runs as a turn of its own, the start of a new run:
+/// it gets a new run id and starts that run as an ordinary prompt does. Its delivery stays
+/// the one already handed over, which lands on the new run, so nothing is sent again.
+pub(super) fn start_untaken_steer(send: &mut SendRecord, session_ref: &str) {
+    // A send is handed over once, so this names the one run it can start this way.
+    send.run_id = format!(
+        "run_{}",
+        short(&format!(
+            "{session_ref}:{}:{}:untaken",
+            send.lineage, send.send_id
+        ))
+    );
+    send.delivery = "queue".into();
+    // Its delivery status follows the hand-over's landing, now on the new run.
+    send.delivered = None;
+    if let Some(order) = send.ordered.as_mut() {
+        order.landed_as = Some(cortexkit_role_llm_runner::delivery_order::Mode::IdleStart);
+    }
+}
+
 /// A stable UUID for a launch, so a retried launch replays the manager's open record.
 fn launch_id(session_ref: &str, lineage_no: u64, launch: u64) -> uuid::Uuid {
     let digest = Sha256::digest(format!("{session_ref}:{lineage_no}:{launch}"));
