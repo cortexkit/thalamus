@@ -553,11 +553,13 @@ impl Endpoint {
                 self.runner.refuse_step(reference, reason);
                 return Ok(json!({}));
             }
-            // How long a model request's render took, logged once per request, and
-            // where that time went when the extension says.
+            // How long a model request's render took, logged once per request, where
+            // that time went when the extension says, and how the request compares with
+            // one joined from the session's last request when the extension compared them.
             shim_v4::PI_STEP_RENDERED => {
                 crate::logging::step_render(session, &value)?;
                 crate::logging::step_render_parts(session, &value);
+                crate::logging::step_joined(session, &value);
                 return Ok(json!({}));
             }
             // Pi is writing a compaction marker: its text and checkpoint, when the runner

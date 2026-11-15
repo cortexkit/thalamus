@@ -42,7 +42,9 @@ def main() -> int:
         sessions = []
         for session in sorted(os.listdir(os.path.join(src, label))):
             folder = os.path.join(src, label, session)
-            files = sorted(os.listdir(folder))
+            # A recorder writes a record as `<name>.json.part` and renames it when it is
+            # whole, so a host stopped mid-write leaves a part file that is not a record.
+            files = sorted(name for name in os.listdir(folder) if name.endswith(".json"))
             if not files:
                 continue
             size = sum(os.path.getsize(os.path.join(folder, name)) for name in files)

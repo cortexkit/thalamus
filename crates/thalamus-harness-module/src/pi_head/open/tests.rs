@@ -1344,6 +1344,26 @@ fn wait(
     }
 }
 
+/// With `THALAMUS_STEP_RECORDS_DIR` set, have the rig's extension record every model
+/// request's render under `<that folder>/<test name>/`: the request as the extension was
+/// handed it, the module's answer, the entries it read and the messages it answered (the
+/// extension's `head/record.ts`). The extension's tests replay those records. The switch
+/// is the file the extension reads beside the module's discovery file, in `root`.
+fn record_steps(root: &Path) {
+    let Some(out) = std::env::var_os("THALAMUS_STEP_RECORDS_DIR") else {
+        return;
+    };
+    // A test's thread is named after the test.
+    let thread = std::thread::current();
+    let label = thread
+        .name()
+        .and_then(|name| name.rsplit("::").next())
+        .unwrap_or("real-pi")
+        .replace('_', "-");
+    let switch = json!({"until_ms": u64::MAX / 2, "dir": Path::new(&out).join(label)});
+    std::fs::write(root.join("thalamus-step-records.json"), switch.to_string()).unwrap();
+}
+
 /// Starts the stand-in model service and a real Pi with this repository's extension,
 /// and waits until the extension has attached Pi's session to `f`'s endpoint.
 pub(crate) async fn start_real_pi(f: &Fixture) -> RealPi {
@@ -1379,6 +1399,7 @@ async fn start_real_pi_on(
         .try_init();
     let root = tempfile::tempdir().unwrap();
     let discovery = root.path().join("pi-heads.json");
+    record_steps(root.path());
     let listener = listen(f.endpoint.clone(), discovery.clone()).await.unwrap();
     eprintln!("pi head test: listening");
 

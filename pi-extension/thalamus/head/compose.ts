@@ -3,8 +3,11 @@ import type { HeadOptions, HeadSession } from "./bootstrap.ts";
 import { MANAGED_HEAD_ENV } from "./connect.ts";
 import { createEvents, registerEvents } from "./events.ts";
 import { registerPreUser } from "./input.ts";
+import { dirname } from "node:path";
 import { createMarker, refuseOwnCompaction } from "./marker.ts";
 import type { BoundaryEvent } from "./marker.ts";
+import { createRecorder } from "./record.ts";
+import type { Recorder } from "./record.ts";
 import { installRouting, validTurnNotes } from "./routing.ts";
 import { createStep, loadPiHelpers } from "./step.ts";
 import type { Clean, PiHelpers } from "./step.ts";
@@ -51,7 +54,8 @@ const WROTE_TRIES = 3;
 const WROTE_RETRY_MS = 300;
 
 // What a test passes in place of the head's real parts: the bootstrap's options, Pi's
-// helpers, the reply cleaner, an error sink, and the watch's retry timing.
+// helpers, the reply cleaner, an error sink, the watch's retry timing, and the step
+// recorder.
 export type ComposeOptions = {
   headOptions?: HeadOptions;
   loadHelpers?: () => Promise<PiHelpers>;
@@ -59,14 +63,19 @@ export type ComposeOptions = {
   onError?: (error: unknown) => void;
   retryMs?: number;
   sleep?: (ms: number) => Promise<unknown>;
+  recorder?: Recorder;
 };
 export type { HeadOptions };
 
 export function registerManagedHead(pi: ExtensionAPI, {
   headOptions, loadHelpers = loadPiHelpers, clean, onError = () => {}, retryMs = 100,
-  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), recorder,
 }: ComposeOptions = {}) {
   const head = registerHead(pi, headOptions);
+  // Step records are switched by a file beside the module's discovery file, so only a
+  // head the module told where that file is can be recorded (head/record.ts).
+  const discovery = (headOptions?.env ?? process.env).THALAMUS_HEAD_DISCOVERY_FILE;
+  const records = recorder ?? (discovery ? createRecorder(dirname(discovery), undefined, onError) : undefined);
   const helpers = new Map<string | undefined, PiHelpers>();
   const markers = new Map<string, ReturnType<typeof createMarker>>();
   // Each session's live turn notes, from the module's answer to its newest model
@@ -172,7 +181,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
           if (kept.length > 0) turnNotes.set(sessionID, kept);
           else turnNotes.delete(sessionID);
         },
-        ...(clean ? { clean } : {}) }),
+        ...(clean ? { clean } : {}), ...(records ? { recorder: records, session: sessionID } : {}) }),
       // The turn's live lifecycle and text go out before the module reads the entries
       // that store it, so a reader never sees the run end ahead of the reply it
       // streamed. A slow module costs at most a second here.

@@ -127,8 +127,9 @@ function inserted(item: PlanInsert) {
 // context messages as Pi sends them; `clean` cleans a reply's text of tag notation (the
 // view library's `clean_reply`). Returns the messages and, for each, the entry or
 // inserted message it came from, and for each tool result the entry holding its call
-// (`owners`), which rides are keyed by. Throws `plan_stale` when the rows no longer hold
-// what the plan names.
+// (`owners`), which rides are keyed by; and `last`, the highest number any part has after
+// this render (the plan's own last number, or the last one given to a newer entry).
+// Throws `plan_stale` when the rows no longer hold what the plan names.
 export function renderWithPlan(rows: readonly Row[], plan: HostPlan,
   { clean, toMessages, epoch = UNRECORDED_RENDER_EPOCH }: { clean: (text: string) => string; toMessages: ToMessages; epoch?: number }) {
   const at = new Map(rows.map((row, index) => [row.id, index]));
@@ -195,5 +196,7 @@ export function renderWithPlan(rows: readonly Row[], plan: HostPlan,
     const instructions = new Map<string, Instruction>([...(tags ?? [])].map(([id, tag]) => [id, { id, tag, prefix: true }]));
     renderRow(index, instructions, new Set());
   }
-  return { messages, sources, owners };
+  let last = plan.last_tag ?? 0;
+  for (const tags of numbers.values()) last += tags.size;
+  return { messages, sources, owners, last };
 }
