@@ -95,11 +95,31 @@ function attachmentParts(files: readonly FileAttachment[], media: Media): Part[]
 }
 
 /**
- * The model messages OpenCode would build for stored `row` in a request to `model`
- * (`{ providerID, id }`). Depends only on the row and the model, so the same row always
- * gives the same messages.
+ * The order of a restored tool result's members. `JSON.stringify` writes members in the
+ * order an object got them, and both the request a provider caches and a fork's digest
+ * of its base are taken from that text, so the order is part of the bytes.
+ *
+ * - `"handed"` is OpenCode's own order for a tool result it hands the hook: `result`
+ *   before `providerExecuted`. A fork rebuilds from stored rows the messages OpenCode
+ *   handed the head, so it needs this one.
+ * - `"restored"` is the order this function has always written (`providerExecuted`
+ *   before `result`). Rows kept below a compaction marker were sent in that order, and
+ *   stay in it: changing their order would change bytes heads have already sent and
+ *   make each of them rewrite its prompt cache.
  */
-export function restoreRow(row: StoredRow, model: ModelRef, media: Media = hostMedia): Message[] {
+export type ResultOrder = "handed" | "restored";
+
+/**
+ * The model messages OpenCode would build for stored `row` in a request to `model`
+ * (`{ providerID, id }`). Depends only on the row, the model and `order`, so the same
+ * row always gives the same messages.
+ */
+export function restoreRow(
+  row: StoredRow,
+  model: ModelRef,
+  media: Media = hostMedia,
+  order: ResultOrder = "restored",
+): Message[] {
   const make = (role: Message["role"], content: Part[], metadata: Message["metadata"] = row.metadata): Message => ({
     id: row.id,
     role,
@@ -183,23 +203,21 @@ export function restoreRow(row: StoredRow, model: ModelRef, media: Media = hostM
     if (!completed) continue;
     const toolContent: readonly ToolContent[] = state.content ?? [];
     const single = toolContent.length === 1 ? toolContent[0] : undefined;
-    const result: ResultPart = {
-      type: "tool-result",
-      id: part.id,
-      name: part.name,
-      providerExecuted: part.executed,
-      providerMetadata: (part.executed === true ? sameProvider : reuse) ? providerMetadata(native) : undefined,
-      // A failed call's result in the form OpenCode's `ToolResultPart.make` gives it:
-      // OpenCode passes `{error, content}` with `resultType: "error"`, which `make`
-      // wraps as `{type: "error", value}`. OpenCode checks every message of a request
-      // against its schema, so a result left unwrapped fails the whole request.
-      result:
-        state.status === "error"
-          ? { type: "error", value: { error: state.error, content: toolContent } }
-          : single?.type === "text"
-            ? { type: "text", value: single.text }
-            : { type: "content", value: toolContent as ResultContent },
-    };
+    // A failed call's result in the form OpenCode's `ToolResultPart.make` gives it:
+    // OpenCode passes `{error, content}` with `resultType: "error"`, which `make`
+    // wraps as `{type: "error", value}`. OpenCode checks every message of a request
+    // against its schema, so a result left unwrapped fails the whole request.
+    const value: ResultPart["result"] =
+      state.status === "error"
+        ? { type: "error", value: { error: state.error, content: toolContent } }
+        : single?.type === "text"
+          ? { type: "text", value: single.text }
+          : { type: "content", value: toolContent as ResultContent };
+    const metadata = (part.executed === true ? sameProvider : reuse) ? providerMetadata(native) : undefined;
+    const result: ResultPart =
+      order === "handed"
+        ? { type: "tool-result", id: part.id, name: part.name, result: value, providerExecuted: part.executed, providerMetadata: metadata }
+        : { type: "tool-result", id: part.id, name: part.name, providerExecuted: part.executed, providerMetadata: metadata, result: value };
     // A provider-executed result stays in the assistant message; any other goes in its
     // own `tool` message after it.
     if (part.executed === true) content.push(result);

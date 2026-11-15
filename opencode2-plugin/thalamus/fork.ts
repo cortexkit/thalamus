@@ -62,10 +62,12 @@ export function differingParts(rebuilt: Served, recorded: unknown): string[] {
 export type ServedPlace = { newest: string | null; marker: string | null };
 
 // The model messages OpenCode builds for the head's stored rows from its newest
-// compaction marker on. Each row is rebuilt as restore.ts rebuilds a row kept below the
-// marker; the marker row itself is OpenCode's summary of what came before, which it sends
-// as a user message carrying the marker's id. A row this misses only makes the rebuild
-// differ from the recorded digest, which refuses the fork: it never sends other bytes.
+// compaction marker on. The head's request carried these messages as OpenCode handed
+// them, so each row is rebuilt with OpenCode's own member order (`"handed"`), which is
+// not the order restore.ts writes for a row kept below the marker. The marker row itself
+// is OpenCode's summary of what came before, which it sends as a user message carrying
+// the marker's id. A row this misses only makes the rebuild differ from the recorded
+// digest, which refuses the fork: it never sends other bytes.
 export function rebuildFromMarker(rows: readonly StoredRow[], model: ModelRef): Message[] {
   return rows.flatMap((row): Message[] => {
     if (row.type === "compaction") {
@@ -74,7 +76,7 @@ export function rebuildFromMarker(rows: readonly StoredRow[], model: ModelRef): 
         ? [{ id: row.id, role: "user", content: [{ type: "text", text: summary }] } as Message]
         : [];
     }
-    return restoreRow(row, model);
+    return restoreRow(row, model, undefined, "handed");
   });
 }
 

@@ -65,11 +65,12 @@ const request = (session: string, messages: readonly Message[]) => fake<SessionC
 const built = (rows: readonly StoredRow[]) => rows.flatMap((row) => restoreRow(row, model));
 
 // Serve the head's request through the plugin, and answer what it reported it served.
-async function serveHead() {
+// `handed` is the request's messages when they aren't simply `built` from `rows`.
+async function serveHead(rows: StoredRow[] = headRows(), handed: readonly Message[] = built(rows)) {
   const endpoint = module({ "/oc2/surface": { ...surface, serve_id: 7 }, "/oc2/step/rendered": {} });
   const thalamus = createThalamus({ call: endpoint.call, clean: async () => (text: string) => text });
-  const head = request("ses_head", built(headRows()));
-  await thalamus.context(context({ ses_head: headRows() }), head);
+  const head = request("ses_head", handed);
+  await thalamus.context(context({ ses_head: rows }), head);
   await new Promise((resolve) => setTimeout(resolve, 0));
   const report = endpoint.calls.find((call) => call.path === "/oc2/step/rendered")!.body;
   return { head, served: report.served as Record<string, unknown> };
@@ -117,6 +118,47 @@ test("a fork's request is the head's served request rebuilt, with the fork's own
   // A fork's request reports nothing a later fork could be based on.
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(endpoint.calls.find((call) => call.path === "/oc2/step/rendered")!.body.served, undefined);
+});
+
+test("a fork rebuilds a tool result with the members in the order OpenCode handed the head", async () => {
+  // The head's messages written out as real OpenCode 2.2.3 hands them to the hook (the
+  // member order of the recorded requests in test/step-records), not built by the
+  // plugin's own restore: a head built by restore would agree with the rebuild whatever
+  // order restore wrote.
+  const rows = fake<StoredRow[]>([
+    { id: "msg_u1", type: "user", text: "Run it." },
+    { id: "msg_a1", type: "assistant", model, content: [
+      { type: "tool", id: "call_1", name: "board", executed: false,
+        state: { status: "completed", input: { path: "a" }, content: [{ type: "text", text: "done" }] } },
+      { type: "tool", id: "call_2", name: "board", executed: false,
+        state: { status: "error", input: { path: "b" }, error: "refused", content: [] } },
+    ] },
+    { id: "msg_a2", type: "assistant", model, content: [{ type: "text", text: "Ran it." }] },
+  ]);
+  const handed = fake<Message[]>([
+    { id: "msg_u1", role: "user", content: [{ type: "text", text: "Run it." }], metadata: {} },
+    { id: "msg_a1", role: "assistant", content: [
+      { type: "tool-call", id: "call_1", name: "board", input: { path: "a" }, providerExecuted: false },
+      { type: "tool-call", id: "call_2", name: "board", input: { path: "b" }, providerExecuted: false },
+    ] },
+    { role: "tool", content: [{ type: "tool-result", id: "call_1", name: "board", result: { type: "text", value: "done" }, providerExecuted: false }] },
+    { role: "tool", content: [{ type: "tool-result", id: "call_2", name: "board",
+      result: { type: "error", value: { error: "refused", content: [] } }, providerExecuted: false }] },
+    { id: "msg_a2", role: "assistant", content: [{ type: "text", text: "Ran it." }] },
+  ]);
+  const { head, served } = await serveHead(rows, handed);
+  const question: Message = { id: "msg_q1", role: "user", content: [{ type: "text", text: "What ran?" }] };
+  const endpoint = module({ "/oc2/surface": forkStep(served, [], "msg_q1"), "/oc2/step/rendered": {}, "/oc2/step/refused": {} });
+  const thalamus = createThalamus({ call: endpoint.call, clean: async () => (text: string) => text });
+  const fork = request("ses_forkx", [question]);
+  await thalamus.context(context({ ses_head: rows }), fork);
+  assert.equal(JSON.stringify(fork.messages.slice(0, head.messages.length)), JSON.stringify(head.messages));
+  assert.deepEqual(fork.messages.slice(head.messages.length).map((message) => message.id), ["msg_q1"]);
+  // A row kept below a compaction marker keeps the order heads have already sent it in.
+  const below = restoreRow(rows[1]!, model)
+    .flatMap((message): unknown[] => (Array.isArray(message.content) ? message.content : []))
+    .find((part) => (part as { type?: unknown }).type === "tool-result");
+  assert.deepEqual(Object.keys(below as object), ["type", "id", "name", "providerExecuted", "providerMetadata", "result"]);
 });
 
 test("a base whose rows changed or are gone is refused, never sent near-identical", async () => {
