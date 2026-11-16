@@ -901,9 +901,12 @@ impl Runner {
         Ok(())
     }
 
-    /// Reopen a window at a view's earlier cut. Resolve the cut's id through the
-    /// index, verify its host body's digest and number its parts from the stored row,
-    /// as a provider's message-id read does. Only the suffix after the cut is listed.
+    /// Reopen a window at a cut before the stored one: a view's earlier cut, a view's cut
+    /// when no window holds the numbers that prove it, or the message reads start after
+    /// once the view's window is gone ([`crate::neutral::views::Views::anchor`]). Resolve
+    /// the cut's id through the index, verify its host body's digest and number its parts
+    /// from the stored row, as a provider's message-id read does. Only the suffix after the
+    /// cut is listed. `None` when the host no longer holds the cut on the session's path.
     pub(super) async fn earlier_view_window(
         &self,
         session_ref: &str,

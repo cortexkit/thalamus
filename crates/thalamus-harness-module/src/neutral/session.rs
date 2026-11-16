@@ -2209,6 +2209,71 @@ impl Compaction {
         })
     }
 
+    /// The session's views as stored now, only to be read.
+    pub fn views(&self, session_ref: &str) -> Result<Arc<Views>, String> {
+        Ok(self.read(session_ref)?.views)
+    }
+
+    /// Why the session's next step must not reach the model whatever it reads
+    /// ([`withheld`]): no view is applied or waiting over history a move or a written
+    /// marker already cut. `None` when a step may go out, or must still read to find
+    /// out. `set_up` asks this only of a session its provider manages now: a step
+    /// of one that isn't reads its window first, so that its Setup names it.
+    pub fn withheld_now(&self, session_ref: &str, set_up: bool) -> Result<Option<&'static str>, String> {
+        let stored = self.read(session_ref)?;
+        // As [`Self::load`] counts it: a Setup an earlier process had answered doesn't.
+        let ready = stored.setup.ready
+            && self
+                .setups
+                .lock()
+                .expect("setups")
+                .contains_key(session_ref);
+        if (set_up && !ready) || stored.views.pending.is_some() {
+            return Ok(None);
+        }
+        Ok(withheld(&stored.views, || false))
+    }
+
+    /// Stop rendering with views that no longer fit the session's history, and tell the
+    /// provider why in its next notice (`view_refused`), as a step does when a view
+    /// stops fitting ([`Self::before_step`]). Each view is named by its version, so one
+    /// replaced meanwhile stays. Dropping the applied view drops its window too; reads
+    /// then start after `drop.anchor`. `drop.changed_from` reports the entries from that
+    /// ordinal on as changed (`transcript_changed`).
+    pub async fn drop_views(&self, session_ref: &str, drop: Dropped) -> Result<(), String> {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self.load(session_ref)?;
+        if let Some(from) = drop.changed_from {
+            stored.outbox.changed_from(from);
+        }
+        let mut refused = Vec::new();
+        let views = Arc::make_mut(&mut stored.views);
+        if let Some((version, refusal)) = drop.applied {
+            if views.applied.as_ref().is_some_and(|view| view.version == version) {
+                views.take_applied();
+                views.base = None;
+                self.count_dropped_applied_view();
+                log_refused(session_ref, version, &refusal, "applied view");
+                refused.push(Event::ViewRefused { version, refusal });
+            }
+        }
+        if let Some((version, refusal)) = drop.pending {
+            if views.pending.as_ref().is_some_and(|view| view.version == version) {
+                views.pending = None;
+                views.pending_by = None;
+                log_refused(session_ref, version, &refusal, "pending view");
+                refused.push(Event::ViewRefused { version, refusal });
+            }
+        }
+        if drop.unanchor || drop.anchor.is_some() {
+            views.anchor = drop.anchor;
+        }
+        for event in refused {
+            stored.outbox.event(event);
+        }
+        self.save(session_ref, &mut stored)
+    }
+
     /// The cut a window could start at when the session has no window yet: the applied
     /// view's cut, else the pending view's. The pending view's holds only if it applies
     /// at the next step boundary ([`STALE_WINDOW`]).
@@ -2348,6 +2413,22 @@ impl Compaction {
     }
 }
 
+/// What [`Compaction::drop_views`] drops, and where reads start after it.
+#[derive(Clone, Debug, Default)]
+pub struct Dropped {
+    /// The applied view's version and why it no longer fits.
+    pub applied: Option<(u64, cortexkit_role_compaction::view::ViewRefusal)>,
+    /// The pending view's version and why it no longer fits.
+    pub pending: Option<(u64, cortexkit_role_compaction::view::ViewRefusal)>,
+    /// The message reads start after from now on ([`super::views::Views::anchor`]).
+    pub anchor: Option<String>,
+    /// Clear the anchor even when `anchor` names none: the change reached the session's
+    /// first message, so reads start at its start.
+    pub unanchor: bool,
+    /// The ordinal from which the entries differ from what the provider was told.
+    pub changed_from: Option<u64>,
+}
+
 /// What a step reads the session's window by ([`Compaction::window_state`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WindowState {
@@ -2386,7 +2467,8 @@ fn keep_request(
 
 /// What [`Compaction::before_step`] answers when the window its `entries` were read as
 /// no longer starts at the applied view's cut: a pending first view didn't apply, or the
-/// applied view stopped fitting. The caller reads the whole transcript and calls again.
+/// applied view stopped fitting. The caller reads the window that is true now and calls
+/// again.
 pub const STALE_WINDOW: &str = "the window no longer starts at the applied view's cut";
 
 /// The start of what [`Compaction::before_step`] answers when the step must not reach the

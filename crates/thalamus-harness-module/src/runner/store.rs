@@ -784,6 +784,21 @@ impl Tx<'_> {
             None => Ok(()),
         }
     }
+    /// The ordinal the session's newest history rewrite changed its history from (an
+    /// undo cut from the end of its line, or a move to a new line), when it recorded one.
+    pub(crate) fn newest_history_change(&self) -> rusqlite::Result<Option<u64>> {
+        let lowest: Option<i64> = self
+            .tx
+            .query_row(
+                "SELECT changed_from FROM harness_runner_history_rewrite WHERE session_ref=?1
+                 ORDER BY history_version DESC LIMIT 1",
+                [self.session_ref],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(lowest.map(|ordinal| ordinal.max(0) as u64))
+    }
     /// Whether every raise of the session's history version after `since`, up to
     /// `current`, left the entries up to `ordinal` unchanged: each raise has its record
     /// ([`Self::record_history_rewrite`]) and none changed an ordinal at or below it.

@@ -77,6 +77,15 @@ pub struct Views {
     /// seen the entry it ends at. `None` reads the whole transcript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<WindowBase>,
+    /// The message reads of the session start after while it has no window
+    /// ([`Self::base`]): set when the applied view went with its window, to that window's
+    /// cut when it is still on the session's path, or, when an undo removed the cut, to
+    /// the newest message the runner's index holds before the change. A notice and the
+    /// provider's reads then page from here through the index instead of from the
+    /// session's start. Cleared once a view's cut gives the session a window again. A
+    /// build that doesn't know the field ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<String>,
     /// The view library's plan version (`PLAN_VERSION`) the applied view was first
     /// rendered under. The view keeps rendering under that version's rules until the
     /// next view applies, so a newer library never changes the bytes of requests a view
@@ -441,14 +450,33 @@ impl Views {
     /// longer in `entries` (a revert removed it, or it lies before the window), reads
     /// the whole transcript next time, which finds it if it is there.
     pub fn rebase(&mut self, entries: &[Entry], window: Option<&WindowBase>) {
-        self.base = self.rebased(entries, window);
+        let base = self.rebased(entries, window);
+        self.anchor = self.anchored(base.as_ref());
+        self.base = base;
     }
 
     /// Keep the shared views when rebasing would leave the window unchanged.
     pub fn rebase_shared(current: &mut Arc<Self>, entries: &[Entry], window: Option<&WindowBase>) {
         let base = current.rebased(entries, window);
-        if base != current.base {
-            Arc::make_mut(current).base = base;
+        let anchor = current.anchored(base.as_ref());
+        if base != current.base || anchor != current.anchor {
+            let current = Arc::make_mut(current);
+            current.base = base;
+            current.anchor = anchor;
+        }
+    }
+
+    /// [`Self::anchor`] once the window becomes `base`: none while the session has a
+    /// window. When the window goes with the applied view (a plan the view no longer
+    /// fits), its cut, which a read just found on the session's path, keeps starting reads.
+    fn anchored(&self, base: Option<&WindowBase>) -> Option<String> {
+        if base.is_some() {
+            return None;
+        }
+        match (&self.anchor, &self.base) {
+            (Some(anchor), _) => Some(anchor.clone()),
+            (None, Some(old)) if self.applied.is_none() => Some(old.through.clone()),
+            (None, _) => None,
         }
     }
 
@@ -519,6 +547,7 @@ impl Views {
         // The accepted view's cut is in `entries`, so the window starts after it, above
         // the provider's checkpoint.
         if let Some(ordinal) = ordinal {
+            self.anchor = None;
             self.base = Some(WindowBase {
                 through,
                 ordinal,
@@ -684,6 +713,75 @@ pub fn cut_through(view: &View) -> Option<&String> {
     view.edits.iter().find_map(|edit| match &edit.op {
         cortexkit_role_compaction::view::EditOp::Cut { through } => Some(through),
         _ => None,
+    })
+}
+
+/// The message an edit names, other than a cut's: a drop's or replace's entry, or the
+/// entry an insert goes before. An insert at the start names none.
+fn edit_names(op: &EditOp) -> Option<&String> {
+    match op {
+        EditOp::Drop { mid, .. } | EditOp::Replace { mid, .. } => Some(mid),
+        EditOp::Insert {
+            at: InsertAt::Before(mid),
+            ..
+        } => Some(mid),
+        _ => None,
+    }
+}
+
+/// The first edit of `view` that names an entry at or before its own cut, as its
+/// zero-based position in `edits` and the entry's id: a drop or replace of such an
+/// entry, or an insert before one. The cut hides those entries, so the runner doesn't
+/// apply such a view ([`edit_before_cut_refusal`]). An insert at the start is the
+/// summary every cut view carries, and an insert before the first entry after the cut
+/// lands after it, so neither counts. `position` gives an entry's ordinal on the
+/// session's active path, `None` for one it can't place, which this check leaves to the
+/// others (`unknown_message`). `None` when the view has no cut or nothing names such an
+/// entry.
+pub fn edit_before_cut(
+    view: &View,
+    mut position: impl FnMut(&str) -> Option<u64>,
+) -> Option<(usize, String)> {
+    let through = position(cut_through(view)?)?;
+    view.edits.iter().enumerate().find_map(|(index, edit)| {
+        let mid = edit_names(&edit.op)?;
+        position(mid)
+            .is_some_and(|at| at <= through)
+            .then(|| (index, mid.clone()))
+    })
+}
+
+/// The refusal of a view an edit of which names an entry at or before its own cut
+/// ([`edit_before_cut`]): `edit_before_cut`, with `index`, that edit's zero-based
+/// position in `edits`, and `mid`, the entry it names (compaction contract 0.4.7, W6.5).
+/// The pinned contract crate predates the code, so the body is built as the contract
+/// row gives it; its decoder keeps it as an unrecognised code.
+pub fn edit_before_cut_refusal(index: usize, mid: &str) -> ViewRefusal {
+    let mut fields = serde_json::Map::new();
+    fields.insert("index".into(), serde_json::json!(index));
+    fields.insert("mid".into(), serde_json::json!(mid));
+    ViewRefusal::Unknown {
+        name: "edit_before_cut".into(),
+        fields,
+    }
+}
+
+/// The first edit of `view` that names a message outside the window `entries` are
+/// ([`window_edits`]), as its zero-based position in `edits` and the message's id.
+pub fn first_outside(
+    view: &View,
+    entries: &[Entry],
+    window: Option<&WindowBase>,
+) -> Option<(usize, String)> {
+    let base = window?;
+    let present: HashSet<&str> = entries.iter().map(|entry| entry.mid.as_str()).collect();
+    view.edits.iter().enumerate().find_map(|(index, edit)| {
+        let mid = match &edit.op {
+            EditOp::Cut { through } if *through == base.through => return None,
+            EditOp::Cut { through } => through,
+            op => edit_names(op)?,
+        };
+        (!present.contains(mid.as_str())).then(|| (index, mid.clone()))
     })
 }
 
