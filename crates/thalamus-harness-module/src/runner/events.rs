@@ -3916,7 +3916,9 @@ impl Runner {
         for send in sends.iter().filter(|send| {
             send.delivery == "steer"
                 && send.lineage == session.lineage
-                && send.delivered.is_none()
+                && send.delivered.as_ref().is_none_or(|delivered| {
+                    delivered.r#as == cortexkit_role_llm_runner::send::delivered_as::PENDING
+                })
                 && !live(&send.run_id)
         }) {
             let Some(receipt) = self

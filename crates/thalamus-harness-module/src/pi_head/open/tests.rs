@@ -3232,6 +3232,18 @@ async fn a_steer_after_pi_settled_waits_for_the_next_turn_and_joins_it() {
 /// is that run's, and the run completes.
 #[tokio::test]
 async fn a_steer_pi_kept_queued_past_its_turn_joins_the_next_run() {
+    kept_steer_joins_the_next_run(json!("steer")).await;
+}
+
+/// The same for an ordered steer, which chose to join core's running turn.
+#[tokio::test]
+async fn an_ordered_steer_pi_kept_queued_past_its_turn_joins_the_next_run() {
+    kept_steer_joins_the_next_run(json!(["steer"])).await;
+}
+
+/// [`a_steer_pi_kept_queued_past_its_turn_joins_the_next_run`], for a steer sent with
+/// `delivery`.
+async fn kept_steer_joins_the_next_run(delivery: Value) {
     let f = fixture();
     let handed = handed_send(&f).await;
     let (key, core) = (handed.key.clone(), handed.core.clone());
@@ -3239,10 +3251,16 @@ async fn a_steer_pi_kept_queued_past_its_turn_joins_the_next_run() {
     f.pi.emit(json!({"type": "agent_start"}));
     f.pi.until_busy(Some(true)).await;
     store_entries(&f, &key, &[pi_user("entry-user", 10, "hello")]).await;
-    let steer = json!({"send_id": "late-steer", "prompt": "late steer", "delivery": "steer"});
+    let steer = json!({"send_id": "late-steer", "prompt": "late steer", "delivery": delivery});
     call_as(&runner, &core, "session.send", steer)
         .await
         .unwrap_or_else(|refusal| panic!("the steer was refused: {refusal:?}"));
+    for _ in 0..10 {
+        if given_to_pi(&f, 1).await.len() >= 2 {
+            break;
+        }
+        runner.host_reported(&key).await;
+    }
     assert_eq!(
         given_to_pi(&f, 2).await[1],
         ("steer".to_owned(), "late steer".to_owned())
