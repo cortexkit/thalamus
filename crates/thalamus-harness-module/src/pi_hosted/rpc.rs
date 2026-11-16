@@ -401,6 +401,16 @@ impl PiRpc {
             .map(drop)
     }
 
+    /// Run the extension command `line` (`/name args`) in Pi: a `prompt` naming the
+    /// command runs its handler at once, even while a turn runs, and stores nothing. It
+    /// carries no `streamingBehavior`, so a Pi whose extension lacks the command refuses
+    /// it while it runs a turn rather than keep it as a message for later.
+    pub(crate) async fn command(&self, line: &str) -> Result<(), RpcError> {
+        self.call(json!({"type": "prompt", "message": line}), COMMAND_DEADLINE)
+            .await
+            .map(drop)
+    }
+
     /// Only a new holder's zero-write marker, for the exact pending operation and
     /// delivery, proves non-delivery. Old holders and lost/partial writes prove nothing.
     pub(crate) fn not_written(&self, op: &crate::holder::protocol::OpRecord) {

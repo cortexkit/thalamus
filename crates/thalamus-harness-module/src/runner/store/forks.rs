@@ -39,7 +39,8 @@ struct BillingFork {
 }
 
 /// Every fork child session still on the shared OpenCode 2 server, as the billing roots
-/// file declares it. A child is listed from before it is created until it is deleted.
+/// file declares it. A child is listed from before it is created until it is deleted. A
+/// Pi fork's session is on no server: its answers are billed by payer rows alone.
 pub(crate) fn billing_forks(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<Vec<crate::runner::billing::ForkItem>> {
@@ -50,7 +51,9 @@ pub(crate) fn billing_forks(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(records
         .into_iter()
-        .filter(|fork| !fork.child_deleted)
+        .filter(|fork| {
+            !fork.child_deleted && !crate::runner::fork::pi::is_fork_session(&fork.child)
+        })
         .map(|fork| crate::runner::billing::ForkItem {
             child: fork.child,
             fork_id: fork.fork_id,

@@ -321,11 +321,16 @@ impl Payer {
     }
 
     /// A fork keeps its parent's owner, but has its own transcript identity. Only a
-    /// declared parent can opt its child into Astrocyte's wait for payer rows.
+    /// declared parent can opt its child into Astrocyte's wait for payer rows. A Pi fork's
+    /// session has no transcript at all, only the payer rows of its answers. Astrocyte
+    /// learns whose work those rows are (the head's owner) only from the session's
+    /// declaration, so it is declared whenever its head is known here.
     pub(crate) fn observe_fork(&self, fork: &crate::runner::fork::ForkRecord) {
+        let pi = crate::runner::fork::pi::is_fork_session(&fork.child);
+        let harness = if pi { "pi" } else { "opencode" };
         let Some(parent) = self
             .known(&fork.session_ref)
-            .filter(|known| known.harness == "opencode")
+            .filter(|known| known.harness == harness)
         else {
             return;
         };
@@ -333,7 +338,7 @@ impl Payer {
         let declare = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
             let known = sessions.entry(reference.clone()).or_insert(Known {
-                harness: "opencode",
+                harness,
                 session: fork.child.clone(),
                 owner: parent.owner.clone(),
                 done: false,
@@ -344,14 +349,14 @@ impl Payer {
                 known.declared = false;
             }
             known.done = fork.finished_at_ms.is_some() || fork.child_deleted;
-            parent.declared && !known.done && !known.declared
+            (parent.declared || pi) && !known.done && !known.declared
         };
         if !declare {
             return;
         }
         match store::declare(
             &self.store,
-            "opencode",
+            harness,
             &fork.child,
             parent.owner.as_deref(),
             self.now(),
@@ -379,6 +384,33 @@ impl Payer {
             .unwrap_or_else(|p| p.into_inner())
             .get(session_ref)
             .cloned()
+    }
+
+    /// Whether the session `(harness, session)` is declared in the payer store.
+    #[cfg(test)]
+    pub(crate) fn declared(&self, harness: &str, session: &str) -> bool {
+        store::sessions(&self.store)
+            .unwrap_or_default()
+            .contains(&(harness.to_owned(), session.to_owned()))
+    }
+
+    /// How the newest payer row of host session `session` (`harness`) was paid, on
+    /// `account` when one is named: a fork of that session bills as the session's own
+    /// request would. `None` when it has no such row, or the store can't be read.
+    pub(crate) fn head_billing(
+        &self,
+        harness: &str,
+        session: &str,
+        account: Option<&str>,
+    ) -> Option<store::Billed> {
+        match store::newest_billed(&self.store, harness, session, account) {
+            Ok(billed) => billed,
+            Err(error) => {
+                tracing::warn!(target: "payer", %session, %error,
+                    "a session's payer rows could not be read");
+                None
+            }
+        }
     }
 
     /// Take in the runner's record of `session_ref` as it is being written, and declare

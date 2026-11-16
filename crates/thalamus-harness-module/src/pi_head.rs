@@ -159,6 +159,10 @@ struct Attached {
     /// Pi's error for each delivery whose model Pi refused, by the message id recorded on
     /// its receipt ([`PI_REFUSED_ENCODING`]).
     refused: BTreeMap<String, Value>,
+    /// The extension of the attach answers a fork's question (`forks: 1` in its open), so
+    /// Pi has the `/thalamus-fork` command. Without the command, the line would reach the
+    /// model as a message, so it is written only to a Pi that has it.
+    answers_forks: bool,
 }
 
 /// A delivery handed to Pi and not yet landed.
@@ -244,6 +248,8 @@ pub struct PiHeadHost {
     /// is checked against them while that Pi is starting again.
     models: Arc<Mutex<BTreeMap<String, Vec<Value>>>>,
     replays_closed: Arc<std::sync::atomic::AtomicBool>,
+    /// The questions forks of this host's heads are asking now (`runner::fork::pi`).
+    forks: Arc<crate::runner::fork::Forks>,
     /// While set, each delivery's message waits before it goes to Pi until this gate is
     /// closed, its receipt already handed ([`Self::hold_handoffs_for_test`]).
     #[cfg(test)]
@@ -378,6 +384,7 @@ impl PiHeadHost {
             listener: std::sync::RwLock::new(None),
             models: Arc::new(Mutex::new(BTreeMap::new())),
             replays_closed: Arc::default(),
+            forks: Arc::default(),
             #[cfg(test)]
             handoff_hold: Mutex::new(None),
             #[cfg(test)]
@@ -498,9 +505,51 @@ impl PiHeadHost {
                 stops: Arc::default(),
                 switching: Vec::new(),
                 refused: BTreeMap::new(),
+                answers_forks: false,
             },
         );
         Ok(())
+    }
+
+    /// The questions forks of this host's heads are asking now.
+    pub(crate) fn fork_flights(&self) -> &Arc<crate::runner::fork::Forks> {
+        &self.forks
+    }
+
+    /// Record whether the extension that attached session `key` answers forks.
+    pub(crate) fn set_answers_forks(&self, key: &str, answers: bool) {
+        if let Some(attached) = self.attached.lock().unwrap().get_mut(key) {
+            attached.answers_forks = answers;
+        }
+    }
+
+    /// The RPC pipe of the Pi session `key` runs in, when one is bound, and whether its
+    /// extension answers forks.
+    pub(crate) fn fork_link(&self, key: &str) -> Option<(Option<Arc<PiRpc>>, bool)> {
+        let attached = self.attached.lock().unwrap();
+        let attached = attached.get(key)?;
+        Some((attached.rpc(), attached.answers_forks))
+    }
+
+    /// The model session `key` runs, as Pi's own state says, else as its attach reported
+    /// it: `(provider, id)`, and the model's output limit when the attach reported it for
+    /// that model.
+    pub(crate) fn fork_model(&self, key: &str) -> Option<((String, String), Option<u64>)> {
+        let attached = self.attached.lock().unwrap();
+        let attached = attached.get(key)?;
+        let reported = (
+            attached.model.model.provider.clone(),
+            attached.model.model.id.clone(),
+        );
+        let model = attached
+            .rpc()
+            .and_then(|rpc| rpc.model())
+            .unwrap_or_else(|| reported.clone());
+        let limit = attached
+            .model
+            .max_output_tokens
+            .filter(|_| model == reported);
+        Some((model, limit))
     }
 
     /// A Pi the module started on `session_file`, given launch token `token`: its
@@ -1889,6 +1938,10 @@ fn live_held_identity(
 
 #[async_trait]
 impl Host for PiHeadHost {
+    #[allow(private_interfaces)]
+    fn fork_host(&self) -> Option<&dyn crate::runner::fork::ForkHost> {
+        Some(self)
+    }
     fn held_identity(
         &self,
         content: Option<&crate::runner::store::harness_content::ContentLocator>,

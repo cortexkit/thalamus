@@ -289,6 +289,40 @@ fn other_request(tx: &Transaction<'_>, row: &Row) -> rusqlite::Result<Option<Reu
     )
 }
 
+/// How one payer row was paid: its login, account and charge basis.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Billed {
+    pub auth_selection: String,
+    pub account_ref: Option<String>,
+    pub charge_basis: Option<String>,
+}
+
+/// How the newest row of `session` (`harness`) was paid, among its rows on `account`
+/// when one is named.
+pub(crate) fn newest_billed(
+    store: &SqliteStore,
+    harness: &str,
+    session: &str,
+    account: Option<&str>,
+) -> Result<Option<Billed>, crate::Error> {
+    Ok(store.with_read(|conn| {
+        conn.query_row(
+            "SELECT auth_selection, account_ref, charge_basis FROM payer_record
+             WHERE harness=?1 AND session=?2 AND (?3 IS NULL OR account_ref=?3)
+             ORDER BY seq DESC LIMIT 1",
+            params![harness, session, account],
+            |r| {
+                Ok(Billed {
+                    auth_selection: r.get(0)?,
+                    account_ref: r.get(1)?,
+                    charge_basis: r.get(2)?,
+                })
+            },
+        )
+        .optional()
+    })?)
+}
+
 /// Every session the store holds rows or a declaration for.
 pub(crate) fn sessions(store: &SqliteStore) -> Result<Vec<(String, String)>, crate::Error> {
     Ok(store.with_read(|conn| {

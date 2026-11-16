@@ -479,8 +479,18 @@ impl Endpoint {
             // the session's active run, or null for the plugin's own choice, and routing's
             // refusal for a plugin that asked to be told of one.
             shim_v4::PI_ROUTING => {
+                // A question or report for a fork of the session, made on the session's
+                // own route: answered from the fork's admission (`runner::fork::pi`).
+                if let Some(fork_session) = value["fork_session"].as_str() {
+                    return Ok(self
+                        .runner
+                        .pi_fork_routing(reference, fork_session, &value)
+                        .await);
+                }
                 return Ok(self.runner.route_account_reply(reference, &value).await);
             }
+            shim_v4::PI_FORK_TAKE => return Ok(self.runner.pi_fork_take(reference, &value).await),
+            shim_v4::PI_FORK_ANSWER => return Ok(self.runner.pi_fork_answer(reference, &value)),
             shim_v4::PI_SURFACE => {
                 // A pending change reaches its reconcile point at this run's start when the
                 // run goes to another provider or model than the previous request, or when
@@ -1043,6 +1053,9 @@ impl Endpoint {
         // An extension that keeps a report queue says so in its open
         // ([`crate::runner::outbox`]); one that doesn't is served as before.
         let outbox = value["outbox"] == 1;
+        // An extension that answers a fork's question says so too; only its Pi is sent
+        // the fork command ([`crate::runner::fork::pi`]).
+        let forks = value["forks"] == 1;
         let request: OpenRequest = serde_json::from_value(value).map_err(|_| "invalid_request")?;
         if !SUPPORTED_PI_VERSIONS.contains(&request.pi_version.as_str())
             || request.cwd.is_empty()
@@ -1081,6 +1094,7 @@ impl Endpoint {
                 &request.cwd,
             )
             .map_err(|_| "pi_head_not_hosted")?;
+        self.host.set_answers_forks(&record.key, forks);
         self.runner
             .recover_pi_handoffs(&self.host, &reference)
             .await

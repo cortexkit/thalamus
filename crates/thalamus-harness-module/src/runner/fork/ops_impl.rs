@@ -32,6 +32,7 @@ impl Runner {
         let session = self
             .session(&session_ref)?
             .ok_or_else(|| base_unavailable("the session has sent no model request"))?;
+        host.serves(&session)?;
         let head = session
             .host
             .as_ref()
@@ -651,7 +652,7 @@ impl Runner {
 
     /// Whether the head still holds, on its current history line, the message `flight`'s
     /// fork was prepared at. A head or a line that can't be read is one that doesn't.
-    fn fork_base_stands(&self, flight: &Flight) -> bool {
+    pub(super) fn fork_base_stands(&self, flight: &Flight) -> bool {
         let Some(at) = flight.step["at"].as_str().filter(|at| !at.is_empty()) else {
             return false;
         };
@@ -669,7 +670,7 @@ impl Runner {
     /// and `fork_answer.account_pin`): routing must answer the head's frozen account,
     /// credential and standard tier, or the attempt is refused before any model call. A
     /// head whose account routing didn't choose has nothing to pin.
-    async fn fork_admit(&self, flight: &Flight) -> Result<(), Refusal> {
+    pub(super) async fn fork_admit(&self, flight: &Flight) -> Result<(), Refusal> {
         let Some(account) = &flight.account else {
             return Ok(());
         };

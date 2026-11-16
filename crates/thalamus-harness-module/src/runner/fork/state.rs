@@ -44,6 +44,13 @@ pub(crate) struct Flight {
     refusal: Mutex<Option<crate::runner::Refusal>>,
     /// The account routing admitted for the attempt.
     admission: Mutex<Option<crate::routing::ForkAdmitted>>,
+    /// What the attempt's model request came to, when a host hands it in rather than the
+    /// module reading it (a Pi head's extension).
+    reply: Mutex<Option<super::ForkReply>>,
+    /// The checks a Pi head's attempt passes once, when the extension first takes its
+    /// question or asks for its account: its base still stands and routing admitted the
+    /// head's account. Every later call reads the same outcome.
+    pub(crate) gate: tokio::sync::OnceCell<Result<(), crate::runner::Refusal>>,
 }
 
 impl Flight {
@@ -72,7 +79,32 @@ impl Flight {
             steps: AtomicU64::new(0),
             refusal: Mutex::new(None),
             admission: Mutex::new(None),
+            reply: Mutex::new(None),
+            gate: tokio::sync::OnceCell::new(),
         }
+    }
+
+    /// The attempt's model request came to `reply`. Only the first reply counts.
+    pub(crate) fn answer(&self, reply: super::ForkReply) -> bool {
+        let mut held = self.reply.lock().unwrap_or_else(|p| p.into_inner());
+        if held.is_some() {
+            return false;
+        }
+        *held = Some(reply);
+        true
+    }
+
+    /// What the attempt's model request came to, taken out once it is in.
+    pub(crate) fn take_reply(&self) -> Option<super::ForkReply> {
+        self.reply.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
+
+    /// The account routing admitted for the attempt, if it admitted one.
+    pub(crate) fn admitted(&self) -> Option<crate::routing::ForkAdmitted> {
+        self.admission
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// Count a model request the attempt asks to make, answering how many it asked for
@@ -140,6 +172,13 @@ pub(crate) struct Forks {
     children: Mutex<HashMap<String, Arc<Flight>>>,
     /// Per fork: its child session's failed deletes ([`Forks::delete_failed`]).
     delete_retries: Mutex<HashMap<String, DeleteRetry>>,
+    /// The forks whose answers were found to have no payer row to bill them by, so that
+    /// is logged once per fork.
+    unbilled: Mutex<std::collections::HashSet<String>>,
+    /// How long a Pi head's attempt waits for the extension's answer, set by an
+    /// in-process test; [`super::ASK_LIMIT`] otherwise.
+    #[cfg(test)]
+    test_ask_limit: Mutex<Option<std::time::Duration>>,
     /// The forks' clock as an in-process test set it, in Unix milliseconds; 0 when unset.
     #[cfg(test)]
     test_now_ms: AtomicU64,
@@ -187,6 +226,46 @@ impl Forks {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .contains_key(fork_id)
+    }
+
+    /// The question fork `fork_id` is asking now.
+    pub(crate) fn flying(&self, fork_id: &str) -> Option<Arc<Flight>> {
+        self.busy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(fork_id)
+            .cloned()
+            .flatten()
+    }
+
+    /// Whether fork `fork_id`'s answers are found unbilled for the first time.
+    pub(crate) fn first_unbilled(&self, fork_id: &str) -> bool {
+        self.unbilled
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(fork_id.to_owned())
+    }
+
+    /// How long an attempt waits for an answer handed in by its host.
+    pub(crate) fn ask_limit(&self) -> std::time::Duration {
+        #[cfg(test)]
+        if let Some(limit) = *self
+            .test_ask_limit
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+        {
+            return limit;
+        }
+        super::ASK_LIMIT
+    }
+
+    /// Make an attempt wait `limit` for an answer handed in, for an in-process test.
+    #[cfg(test)]
+    pub(crate) fn set_test_ask_limit(&self, limit: std::time::Duration) {
+        *self
+            .test_ask_limit
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(limit);
     }
 
     /// The question the fork served by child session `child` is asking now.

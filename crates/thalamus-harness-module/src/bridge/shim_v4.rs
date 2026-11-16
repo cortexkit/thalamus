@@ -52,6 +52,11 @@ pub const PI_OUTBOX: &str = "/pi/outbox";
 /// Pi wrote entries to the session's journal (a turn ended): the module reads them from
 /// the journal itself. The request carries no entry.
 pub const PI_WROTE: &str = "/pi/wrote";
+/// The extension takes the question of a fork's attempt the module wrote it a
+/// `/thalamus-fork` command for (`runner::fork::pi`).
+pub const PI_FORK_TAKE: &str = "/pi/fork/take";
+/// The extension hands back the model answer of a fork's attempt, or why it made none.
+pub const PI_FORK_ANSWER: &str = "/pi/fork/answer";
 pub fn pi_route(path: &str) -> bool {
     matches!(
         path,
@@ -77,6 +82,8 @@ pub fn pi_route(path: &str) -> bool {
             | PI_ROUTING
             | PI_OUTBOX
             | PI_WROTE
+            | PI_FORK_TAKE
+            | PI_FORK_ANSWER
     )
 }
 pub const BATCH: &str = "/bridge/v4/shim/batch";

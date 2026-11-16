@@ -1,4 +1,7 @@
-//! Fork answers (llm-runner `fork_answer`, contract §9.20) on OpenCode 2 heads.
+//! Fork answers (llm-runner `fork_answer`, contract §9.20) on OpenCode 2 and Pi heads.
+//! The records, admission, claims and rules below are the same on both; what a host does
+//! for a fork is behind [`ForkHost`], and Pi's is described in [`pi`]. What follows is
+//! how OpenCode 2 serves them.
 //!
 //! A fork answers side questions against a head's model request without touching the
 //! head: the newest request the head had sent when the fork was prepared. That request
@@ -454,6 +457,12 @@ pub(crate) trait ForkHost: Send + Sync {
     /// The branch entry that stands for ask `ask_id`'s question.
     fn question_entry(&self, ask_id: &str) -> String;
 
+    /// Whether the host can serve forks on `session` at all: `fork_unsupported` when it
+    /// can't.
+    fn serves(&self, _session: &SessionRecord) -> Result<(), Refusal> {
+        Ok(())
+    }
+
     /// The model the head's newest request went to, as OpenCode names a model
     /// (`{providerID, id, variant?}`); `None` when the host can't say.
     async fn session_model(&self, session: &SessionRecord, head: &str) -> Option<Value>;
@@ -541,6 +550,19 @@ impl Runner {
             ops::SESSION_FORK_END => self.fork_end(binding, params).await,
             _ => Err(Refusal::invalid("method")),
         }
+    }
+
+    /// [`Self::fork_dispatch`] for an in-process test of a host whose harness doesn't
+    /// declare the `fork_answer` capability group yet (Pi), so that the runner's dispatch
+    /// never routes its fork operations here.
+    #[cfg(test)]
+    pub(crate) async fn fork_call_for_test(
+        &self,
+        binding: &Binding,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, Refusal> {
+        self.fork_dispatch(binding, method, &params).await
     }
 }
 

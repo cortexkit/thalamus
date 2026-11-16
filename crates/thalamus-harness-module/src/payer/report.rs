@@ -83,6 +83,9 @@ pub(crate) mod kinds {
     pub const TITLE: &str = "title";
     pub const COMPACTION_HOOK: &str = "compaction_hook";
     pub const GENERATE: &str = "generate";
+    /// A fork's one model request on a Pi head (`runner::fork::pi`): it has no transcript
+    /// row, and the module bills it from the answer the extension hands back.
+    pub const FORK_ANSWER: &str = "fork_answer";
 }
 
 /// The charge bases a payer row may state; anything else is left out (NULL, unknown).
