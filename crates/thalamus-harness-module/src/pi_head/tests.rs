@@ -286,6 +286,37 @@ async fn a_delivery_goes_to_pi_over_rpc_and_lands_when_pi_stores_it() {
     assert_eq!(landed.host_metadata.unwrap().message_id.0, "e1");
 }
 
+/// A surviving old holder cannot supply the new zero-write marker. Its unmarked
+/// answer is not upgraded to proof: losing the pipe still settles the receipt unknown.
+#[tokio::test]
+async fn an_old_holders_unmarked_zero_write_stays_unknown() {
+    let f = fixture().await;
+    f.pi.zero_write_marker
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    f.pi.not_written
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let queued = DeliveryRequest {
+        class: DeliveryClass::Queue,
+        ..request(&f.session, "old-holder")
+    };
+    f.host.deliver(KEY, queued.clone()).await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while f.pi.not_written.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(receipt(&f, "old-holder").state, ReceiptState::HandedToHost);
+    f.pi.rpc.end_calls_for_test();
+    until_handed(&f).await;
+    f.host.release_pi(LAUNCH);
+    assert_eq!(
+        receipt(&f, "old-holder").state,
+        ReceiptState::OutcomeUnknown
+    );
+    assert!(receipt(&f, "old-holder").not_forwarded.is_none());
+    assert!(given(&f).is_empty());
+}
+
 /// Text Pi would run as one of its commands (it starts with `/`), or text that starts with
 /// the mark itself, goes to Pi with one mark in front, and lands as the entry Pi stores
 /// with it. Taking one mark off a stored entry gives back the text sent.

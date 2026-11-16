@@ -1255,7 +1255,7 @@ impl Holder {
             Written::NotSent(why) => self.set_op(
                 &op_id,
                 OpState::Done,
-                Some(serde_json::json!({"error": code::NOT_SENT, "message": why})),
+                Some(serde_json::json!({"error": code::NOT_SENT, "message": why, "not_forwarded": true})),
             ),
             Written::Lost(why) => self.set_op(
                 &op_id,
@@ -1963,6 +1963,14 @@ async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
             };
             answer_and_close(&mut write, answer).await;
         }
+        #[cfg(feature = "test-support")]
+        ToHolder::CloseStdinForTest { .. } => {
+            answer_and_close(
+                &mut write,
+                refused(code::BAD_REQUEST, "this request needs an attachment"),
+            )
+            .await;
+        }
         ToHolder::Subscribe { .. }
         | ToHolder::Op { .. }
         | ToHolder::Resolve { .. }
@@ -2003,6 +2011,23 @@ fn on_attachment(
     replies: &mpsc::UnboundedSender<FromHolder>,
 ) -> Option<FromHolder> {
     match request {
+        #[cfg(feature = "test-support")]
+        ToHolder::CloseStdinForTest { id, generation } => {
+            if let Err((code, message)) = holder.fence(generation) {
+                return Some(refused_id(code, message, id));
+            }
+            let (holder, replies) = (holder.clone(), replies.clone());
+            tokio::spawn(async move {
+                if let Some(rpc) = &holder.rpc {
+                    rpc.close_stdin().await;
+                }
+                let _ = replies.send(FromHolder::Reply {
+                    id,
+                    result: serde_json::json!({"closed": true}),
+                });
+            });
+            None
+        }
         ToHolder::Stop {
             id,
             reason,

@@ -154,6 +154,7 @@ LOCAL_HOST_BINARY = {
     # Pi headless, the head attaches and completes a runner send, a killed Pi is started and
     # attached again, and `pi-head remove` stops it with no Pi left.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_runs_restarts_and_stops",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_with_closed_stdin_retries_once_then_reads_not_delivered",
     # The same setup, with the module controlling the hosted Pi over Pi's RPC mode: a turn's
     # busy and idle come from Pi's own events, Stop ends the turn cancelled and clears a
     # queued steer as not delivered, a module restart mid-turn reads the new Pi's state

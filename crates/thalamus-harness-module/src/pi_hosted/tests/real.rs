@@ -607,6 +607,117 @@ async fn real_hosted_pi_head_runs_restarts_and_stops() {
     hosted.shutdown().await;
 }
 
+/// The real Pi stays idle while its holder closes stdin. Each prompt attempt gets
+/// the holder's zero-byte proof, so the runner retries once and reports `not_delivered`.
+/// Resuming Pi, replacing it and reopening the module never puts the prompt in its journal.
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_with_closed_stdin_retries_once_then_reads_not_delivered() {
+    let mut rig = rig().await;
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    rig.adopt(&runner, false).await;
+    // Warm the selected model and level before pausing Pi: neither prompt attempt
+    // needs a model-preparation answer from the paused process.
+    let send = |id: &str, text: &str| {
+        json!({"send_id": id, "prompt": text,
+        "model": {"provider": "probe", "model": "probe"}})
+    };
+    let warm = open_tests::went_out(&runner, &core, &send("warm", "WARM_STDIN_TEST")).await;
+    assert_eq!(
+        open_tests::run_end(&runner, &core, &warm["run_id"]).await["state"],
+        "completed"
+    );
+    let pid = running_pid(&rig.data).unwrap();
+    let identity = read_identity(pid).unwrap().unwrap();
+    struct Resume(thalamus_harness::process_identity::ProcessIdentity);
+    impl Drop for Resume {
+        fn drop(&mut self) {
+            let _ = signal_process(&self.0, libc::SIGCONT);
+        }
+    }
+    assert!(signal_process(&identity, libc::SIGSTOP).unwrap());
+    let resume = Resume(identity);
+    rig.pipe(&runner).close_held_stdin_for_test().await;
+    const TEXT: &str = "REAL_PI_ZERO_BYTE_PROMPT";
+    open_tests::call_as(&runner, &core, "session.send", send("zero-write", TEXT))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let answer = loop {
+        runner.host_reported(&rig.reference()).await;
+        let answer = open_tests::call_as(
+            &runner,
+            &core,
+            "session.send_status",
+            json!({"send_id": "zero-write"}),
+        )
+        .await
+        .unwrap();
+        if answer["state"] == "not_delivered" {
+            break answer;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{answer}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(answer["reason"], "handover_failed", "{answer}");
+    let result = open_tests::call_as(
+        &runner,
+        &core,
+        "run.result",
+        json!({"run_id": answer["run_id"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["state"], "error", "{result}");
+    assert_eq!(result["error"]["cause"], "nothing_written", "{result}");
+    let receipts = open_tests::host(&rig.f)
+        .ledger()
+        .lock()
+        .unwrap()
+        .session_receipts(&thalamus_harness::contract::SessionId(rig.session.clone()))
+        .unwrap();
+    let zero_writes: Vec<_> = receipts.iter().filter(|r| r.request.text == TEXT).collect();
+    assert_eq!(zero_writes.len(), 2, "{zero_writes:?}");
+    assert!(zero_writes.iter().all(|r| r
+        .not_forwarded
+        .as_ref()
+        .is_some_and(|p| p.cause == "nothing_written")));
+    drop(resume);
+    until("Pi to restart after stdin EOF", 30, &rig.stderr, || {
+        running_pid(&rig.data).is_some_and(|next| next != pid)
+    })
+    .await;
+    for _ in 0..2 {
+        runner.host_reported(&rig.reference()).await;
+    }
+    assert!(!std::fs::read_to_string(&rig.session_file)
+        .unwrap()
+        .contains(TEXT));
+    drop(runner);
+    let hosted = rig.reopen(hosted).await;
+    let runner = open_tests::runner(&rig.f);
+    runner.host_reported(&rig.reference()).await;
+    let after = open_tests::call_as(
+        &runner,
+        &rig.core(),
+        "session.send_status",
+        json!({"send_id": "zero-write"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(after, answer);
+    assert!(!std::fs::read_to_string(&rig.session_file)
+        .unwrap()
+        .contains(TEXT));
+    assert!(open_tests::captures(rig.mock.1)
+        .iter()
+        .all(|c| !c["body"].to_string().contains(TEXT)));
+    hosted.shutdown().await;
+}
+
 /// Whether a hosted head's Pi runs a turn comes from Pi's own RPC events: the module
 /// sees it busy while a turn streams and idle once it settles, with no report from the
 /// extension, and the run ends on that.

@@ -48,6 +48,9 @@ pub(crate) struct FakePi {
     out: tokio::sync::mpsc::UnboundedSender<Value>,
     /// The answers held back while `hold` names their command.
     held: Arc<Mutex<Vec<Value>>>,
+    /// A stand-in holder refuses this many prompt writes before they reach Pi.
+    pub not_written: Arc<AtomicUsize>,
+    pub zero_write_marker: Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub(crate) fn model(provider: &str, id: &str) -> Value {
@@ -110,6 +113,11 @@ impl FakePi {
             settings_level: None,
         }));
         let held = Arc::new(Mutex::new(Vec::new()));
+        let not_written = Arc::new(AtomicUsize::new(0));
+        let zero_write_marker = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let marked = zero_write_marker.clone();
+        let refused = not_written.clone();
+        let outcomes = Arc::downgrade(&rpc);
         let (seen, answers, replies, holding) =
             (commands.clone(), state.clone(), out.clone(), held.clone());
         tokio::spawn(async move {
@@ -119,6 +127,25 @@ impl FakePi {
                 let Ok(command) = serde_json::from_slice::<Value>(&line) else {
                     continue;
                 };
+                if command["type"] == "prompt"
+                    && refused
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                        .is_ok()
+                {
+                    let rpc = outcomes.upgrade().unwrap();
+                    let id = command["id"].as_str().unwrap();
+                    let subject = rpc.calls.lock().unwrap().subjects.get(id).cloned();
+                    rpc.not_written(&crate::holder::protocol::OpRecord {
+                        op_id: id.into(),
+                        fingerprint: "stand-in-zero-write".into(),
+                        conflict: Some("stdin".into()),
+                        once: true,
+                        subject,
+                        state: crate::holder::protocol::OpState::Done,
+                        result: Some(json!({"error": "not_sent", "not_forwarded": marked.load(Ordering::SeqCst)})),
+                    });
+                    continue;
+                }
                 seen.lock().unwrap().push(command.clone());
                 let hold = answers
                     .lock()
@@ -140,6 +167,8 @@ impl FakePi {
             state,
             out,
             held,
+            not_written,
+            zero_write_marker,
         }
     }
 
@@ -190,6 +219,91 @@ impl FakePi {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
+}
+
+impl PiRpc {
+    pub(crate) fn end_calls_for_test(&self) {
+        self.ended();
+    }
+    #[cfg(feature = "test-support")]
+    pub(crate) async fn close_held_stdin_for_test(&self) {
+        self.held
+            .get()
+            .expect("a held Pi")
+            .close_stdin_for_test()
+            .await;
+    }
+    /// Close the calls channel after the host has chosen a delivery but before its
+    /// handoff task builds the line. The stand-in's stdout remains available for state.
+    pub(crate) fn close_calls_for_test(&self) {
+        self.calls.lock().unwrap().closed = true;
+    }
+}
+
+/// A checked closed channel refuses before constructing any line. Closing a pipe
+/// after a line went out is different: that prompt's outcome remains unknown.
+#[tokio::test]
+async fn a_closed_rpc_before_building_a_prompt_proves_nothing_was_written() {
+    let pi = FakePi::start();
+    pi.rpc.close_calls_for_test();
+    assert_eq!(
+        pi.rpc.deliver("delivery", "never reaches Pi", false).await,
+        Err(RpcError::NotWritten)
+    );
+    assert!(pi.commands.lock().unwrap().is_empty());
+    assert_eq!(pi.rpc.calls.lock().unwrap().next, 0);
+}
+
+/// An old holder's unmarked answer, another delivery's answer, a partial write and a
+/// missing answer do not prove non-delivery. Only the matching new holder's proof does.
+#[tokio::test]
+async fn a_zero_write_answer_needs_the_new_holders_marker_and_exact_operation_and_subject() {
+    use crate::holder::protocol::{OpRecord, OpState};
+    let (module, pi) = tokio::io::duplex(1 << 16);
+    let (stdout, stdin) = tokio::io::split(module);
+    let rpc = PiRpc::spawn("test", stdout, stdin);
+    let (pi_in, _pi_out) = tokio::io::split(pi);
+    let pending = tokio::spawn({
+        let rpc = rpc.clone();
+        async move { rpc.deliver("delivery", "prompt", false).await }
+    });
+    let mut line = String::new();
+    tokio::io::BufReader::new(pi_in)
+        .read_line(&mut line)
+        .await
+        .unwrap();
+    let command: Value = serde_json::from_str(&line).unwrap();
+    assert!(
+        command.get(DELIVERY_SUBJECT).is_none(),
+        "a direct Pi sees no private member"
+    );
+    let good = OpRecord {
+        op_id: command["id"].as_str().unwrap().into(),
+        fingerprint: "proof".into(),
+        conflict: Some("stdin".into()),
+        once: true,
+        subject: Some("delivery".into()),
+        state: OpState::Done,
+        result: Some(json!({"error": "not_sent", "not_forwarded": true})),
+    };
+    let mut old = good.clone();
+    old.result = Some(json!({"error": "not_sent"}));
+    let mut wrong_subject = good.clone();
+    wrong_subject.subject = Some("another-delivery".into());
+    let mut wrong_op = good.clone();
+    wrong_op.op_id = "another-operation".into();
+    let mut partial = good.clone();
+    partial.state = OpState::Unknown;
+    let mut written = good.clone();
+    written.result = Some(json!({"written": true}));
+    for inconclusive in [old, wrong_subject, wrong_op, partial, written] {
+        rpc.not_written(&inconclusive);
+        assert!(rpc.calls.lock().unwrap().waiting.contains_key(&good.op_id));
+        assert!(!pending.is_finished());
+    }
+    rpc.not_written(&good);
+    assert_eq!(pending.await.unwrap(), Err(RpcError::NotWritten));
+    assert!(rpc.calls.lock().unwrap().subjects.is_empty());
 }
 
 fn answer(command: &Value, state: &Mutex<FakeState>) -> Vec<Value> {
