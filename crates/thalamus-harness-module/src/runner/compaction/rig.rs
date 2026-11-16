@@ -473,6 +473,18 @@ impl Rig {
 
     /// One model step, with the system text and tools given.
     pub async fn step(&mut self, system: &str, tools: &str) -> crate::neutral::session::StepPlan {
+        self.try_step(system, tools)
+            .await
+            .unwrap()
+            .expect("the session's plan names a compaction provider")
+    }
+
+    /// [`Self::step`], answering the step's refusal rather than failing on it.
+    pub async fn try_step(
+        &mut self,
+        system: &str,
+        tools: &str,
+    ) -> Result<Option<crate::neutral::session::StepPlan>, crate::runner::Refusal> {
         self.at_ms += 1_000;
         let surface =
             crate::runner::store::transcript::digest(&json!({"system": system, "tools": tools}));
@@ -487,8 +499,6 @@ impl Rig {
                 None,
             )
             .await
-            .unwrap()
-            .expect("the session's plan names a compaction provider")
     }
 
     /// Leave the provider's first view of a session moved here from another host where
@@ -645,7 +655,7 @@ impl Rig {
     /// own, as an older build did for a send delivered with a tool result. Every later
     /// entry then takes an index ordinal one above the one the mapping gives it.
     pub fn index_with(&self, extra: &[(usize, &str)]) {
-        self.index_with_digests(extra, false);
+        self.index_with_digests(extra, true);
     }
 
     /// Index with real intake digests, so the held bodies can be released and reads

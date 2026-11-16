@@ -322,9 +322,6 @@ async fn a_no_cut_session_uses_the_window_without_changing_answers(shape: Shape)
             assert_eq!(lines.taken().len(), 0, "a page fell back");
             let expected = whole(&pair.afresh, &params).await;
             same_bytes("no-cut page", &answer, &expected);
-            // The oracle intentionally reads the whole transcript; exclude it from
-            // the count of reads made to serve the provider.
-            assert_eq!(lines.taken().len(), 1);
         }
     }
 }
@@ -344,35 +341,51 @@ async fn claude_code_no_cut_session_uses_the_window_without_changing_answers() {
     a_no_cut_session_uses_the_window_without_changing_answers(Shape::ClaudeCode).await;
 }
 
+/// A moved session left with no view reads after its move's cut, numbered above its
+/// provider's checkpoint, never from its start; one whose move's cut is gone (an undo
+/// reached behind it) is refused rather than read from its start.
 #[tokio::test]
-async fn a_moved_session_without_a_view_keeps_its_whole_read_and_checkpoint() {
+async fn a_moved_session_without_a_view_reads_after_its_move_and_never_from_its_start() {
     use std::sync::Arc;
 
-    use super::number_reads_tests::entries;
     use super::rig::mid;
-    use crate::logging::tests::Lines;
 
     let mut rig = Rig::new(Shape::Opencode2, Shape::Opencode2.turns(0, 2, 1, 1_000)).await;
-    let mut stored = rig.stored();
-    // The move's view and cut were undone, but its checkpoint survives the view.
-    Arc::make_mut(&mut stored.views).moved = Some(crate::neutral::views::Moved {
-        through: mid(100),
-        checkpoint: 500,
-    });
-    rig.compaction()
-        .sessions
-        .store_for_test()
-        .put(&rig.key, &stored)
-        .unwrap();
-    rig.restart();
-    let expected = entries(&rig).await;
-    assert_eq!(expected[0].parts[0].tag, Some(501));
-    let (lines, _guard) = Lines::of(&["whole transcript read"]);
-    assert_eq!(Pair::entries_of(&rig).await, expected);
-    let logged = lines.taken();
-    assert_eq!(logged.len(), 1, "the moved-session fallback disappeared");
-    assert_eq!(logged[0].fields["reason"], "no window base and no cut");
-    assert_eq!(rig.compaction().sessions.mapped().kept().1, 0);
+    rig.index();
+    let through = rig.host.rows.lock().unwrap()[1]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for (cut, gone) in [(through, false), (mid(100), true)] {
+        let mut stored = rig.stored();
+        // The move's view went, but its checkpoint survives the view.
+        Arc::make_mut(&mut stored.views).moved = Some(crate::neutral::views::Moved {
+            through: cut.clone(),
+            checkpoint: 500,
+        });
+        rig.compaction()
+            .sessions
+            .store_for_test()
+            .put(&rig.key, &stored)
+            .unwrap();
+        rig.restart();
+        let session = rig.runner.session(&rig.key).unwrap().unwrap();
+        let before = rig.host.reads().0;
+        let read = rig.runner.compaction_transcript(&rig.key, &session).await;
+        assert_eq!(rig.host.reads().0, before, "a read listed the session from its start");
+        if gone {
+            assert_eq!(read.unwrap_err().code, "compaction_unavailable");
+            continue;
+        }
+        let (_, entries, window) = read.unwrap();
+        let window = window.expect("the window after the move's cut");
+        assert_eq!((window.through.as_str(), window.checkpoint), (cut.as_str(), 500));
+        let first = entries
+            .iter()
+            .flat_map(|entry| entry.parts.iter().filter_map(|part| part.tag))
+            .next();
+        assert_eq!(first, Some(501));
+    }
 }
 
 /// Append to the output text of the newest tool result at or before row `at`: OpenCode 2

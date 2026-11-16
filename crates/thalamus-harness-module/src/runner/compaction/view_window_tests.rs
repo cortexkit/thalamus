@@ -1,7 +1,8 @@
 //! An undo can leave the provider's view starting before the runner's kept window.
 //! The earlier cut reopens only its suffix, keeping whole-read numbering and render
-//! bytes. A provider that retains edits below its own cut still takes the separately
-//! named whole-read path until that view shape has a narrower validation contract.
+//! bytes. A view that keeps an edit of an entry at or before its own cut is dropped and
+//! refused `edit_before_cut`: the runner never reads history before the window to check
+//! it.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -65,8 +66,8 @@ async fn undone(shape: Shape, earlier: bool) -> Rig {
     rig
 }
 
-async fn equal_to_whole(shape: Shape, earlier: bool) {
-    let rig = undone(shape, earlier).await;
+async fn equal_to_whole(shape: Shape) {
+    let rig = undone(shape, true).await;
     let session = rig.runner.session(&rig.key).unwrap().unwrap();
     let all = entries(&rig).await;
     let stored = rig.stored();
@@ -84,31 +85,24 @@ async fn equal_to_whole(shape: Shape, earlier: bool) {
     let selected = params(mids(&[&mid(rig.next() - 1)]), true);
     let expected_answer = whole(&rig, &selected).await;
     let before = rig.host.reads();
-    let (lines, _guard) = Lines::of(&["whole transcript read"]);
     let read = rig
         .runner
         .compaction_read(&rig.key, &session, super::Read::Window(None))
         .await
         .unwrap();
     let cost = rig.host.reads();
-    if earlier {
-        assert_eq!(
-            cost.0 - before.0,
-            0,
-            "a view listed the session from its start"
-        );
-        assert_eq!(
-            cost.1 - before.1,
-            13,
-            "only the suffix after row 4 is listed"
-        );
-        assert_eq!(cost.2 - before.2, 1, "only the earlier cut is read by id");
-        assert_eq!(read.entries, all[5..]);
-    } else {
-        assert_eq!(cost.0 - before.0, 1, "pre-cut edits keep their whole read");
-        assert_eq!(cost.2 - before.2, 0);
-        assert_eq!(read.entries, all);
-    }
+    assert_eq!(
+        cost.0 - before.0,
+        0,
+        "a view listed the session from its start"
+    );
+    assert_eq!(
+        cost.1 - before.1,
+        13,
+        "only the suffix after row 4 is listed"
+    );
+    assert_eq!(cost.2 - before.2, 1, "only the earlier cut is read by id");
+    assert_eq!(read.entries, all[5..]);
     let actual = crate::neutral::plan::host_plan(
         &read.entries,
         Some(view),
@@ -132,45 +126,68 @@ async fn equal_to_whole(shape: Shape, earlier: bool) {
         &answer,
         &expected_answer,
     );
-    let logs = lines.taken();
-    if earlier {
-        assert!(logs.is_empty(), "a whole transcript read was logged");
-    } else {
-        assert_eq!(
-            logs.len(),
-            2,
-            "the view and provider read each retain their fallback"
-        );
-        assert!(logs
-            .iter()
-            .all(|line| line.fields["reason"]
-                == "a view edit names a message at or before its own cut"));
-    }
+    assert_eq!(rig.host.reads().0, before.0, "a read listed the session from its start");
 }
 
 #[tokio::test]
 async fn opencode2_undo_view_reopens_only_its_earlier_cut_window() {
-    equal_to_whole(Shape::Opencode2, true).await;
+    equal_to_whole(Shape::Opencode2).await;
 }
 #[tokio::test]
 async fn pi_undo_view_reopens_only_its_earlier_cut_window() {
-    equal_to_whole(Shape::Pi, true).await;
+    equal_to_whole(Shape::Pi).await;
 }
 #[tokio::test]
 async fn claude_code_undo_view_reopens_only_its_earlier_cut_window() {
-    equal_to_whole(Shape::ClaudeCode, true).await;
+    equal_to_whole(Shape::ClaudeCode).await;
+}
+
+/// An applied view that drops an entry before its own cut is dropped, refused
+/// `edit_before_cut` naming that edit and entry, and the read answers from its window,
+/// which reads keep starting at, without listing the session from its start.
+async fn pre_cut_edit_is_refused(shape: Shape) {
+    let rig = undone(shape, false).await;
+    let session = rig.runner.session(&rig.key).unwrap().unwrap();
+    let base = rig.stored().views.base.clone().unwrap();
+    let before = rig.host.reads();
+    let (lines, _guard) =
+        Lines::of(&["refused a compaction view; the provider's next notice says why"]);
+    let read = rig
+        .runner
+        .compaction_read(&rig.key, &session, super::Read::Window(None))
+        .await
+        .unwrap();
+    assert_eq!(
+        rig.host.reads().0 - before.0,
+        0,
+        "a read listed the session from its start"
+    );
+    assert_eq!(read.window.as_ref(), Some(&base));
+    let stored = rig.stored();
+    assert!(stored.views.applied.is_none());
+    assert_eq!(stored.views.anchor.as_deref(), Some(base.through.as_str()));
+    let logs = lines.taken();
+    assert_eq!(logs.len(), 1, "{logs:?}");
+    assert_eq!(
+        logs[0].fields["refusal"],
+        format!(
+            "{:?}",
+            crate::neutral::views::edit_before_cut_refusal(1, &mid(1))
+        )
+    );
+}
+
+#[tokio::test]
+async fn opencode2_pre_cut_edit_is_refused_without_a_whole_read() {
+    pre_cut_edit_is_refused(Shape::Opencode2).await;
 }
 #[tokio::test]
-async fn opencode2_pre_cut_edit_keeps_its_distinct_whole_read_reason() {
-    equal_to_whole(Shape::Opencode2, false).await;
+async fn pi_pre_cut_edit_is_refused_without_a_whole_read() {
+    pre_cut_edit_is_refused(Shape::Pi).await;
 }
 #[tokio::test]
-async fn pi_pre_cut_edit_keeps_its_distinct_whole_read_reason() {
-    equal_to_whole(Shape::Pi, false).await;
-}
-#[tokio::test]
-async fn claude_code_pre_cut_edit_keeps_its_distinct_whole_read_reason() {
-    equal_to_whole(Shape::ClaudeCode, false).await;
+async fn claude_code_pre_cut_edit_is_refused_without_a_whole_read() {
+    pre_cut_edit_is_refused(Shape::ClaudeCode).await;
 }
 
 #[tokio::test]

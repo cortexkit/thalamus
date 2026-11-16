@@ -31,7 +31,7 @@ impl UndoWitness for Listed {
 
 /// Remove the host's newest `n` rows, as a person's undo does, and cut them from the end
 /// of the runner's history line.
-async fn undo(rig: &Rig, n: usize) {
+pub(super) async fn undo(rig: &Rig, n: usize) {
     let ids: Vec<String> = {
         let mut rows = rig.host.rows.lock().unwrap();
         let keep = rows.len() - n;
@@ -58,14 +58,14 @@ async fn undo(rig: &Rig, n: usize) {
     );
 }
 
-/// The entries the session's compaction reads now, each as its bytes.
+/// The entries the session's next request renders, each as its bytes.
 async fn entries(rig: &Rig) -> Vec<String> {
     let session = rig.runner.session(&rig.key).unwrap().unwrap();
     rig.runner
-        .compaction_transcript(&rig.key, &session)
+        .compaction_entries(&rig.key, &session)
         .await
         .unwrap()
-        .1
+        .0
         .iter()
         .map(|entry| serde_json::to_string(entry).unwrap())
         .collect()

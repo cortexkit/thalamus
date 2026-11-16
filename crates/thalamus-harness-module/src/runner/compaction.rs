@@ -474,8 +474,10 @@ impl Runner {
                         return Ok(Pass::Again);
                     }
                     // The view handed over cuts at a message the host no longer holds on
-                    // the session's path: the window answers, and the view is refused.
+                    // the session's path, or in history whose part numbers can't be
+                    // placed: the window answers, and the view is refused.
                     Ok(None) => {}
+                    Err(before::NotRead::NumbersUnknown { .. }) if !held(&mid) => {}
                     Err(why) => return Err(self.view_read_refused(session_ref, &[mid], why)),
                 }
             }
@@ -493,13 +495,24 @@ impl Runner {
                 }
             }
         } else if let Some(cut) = asked.or(applied_cut.clone()).or(pending_cut.clone()) {
-            match self.derived_window(session_ref, session, &cut, &views).await? {
-                Some((rows, entries, base)) => found = Some(Found::Mapped(rows, entries, base)),
-                None if held(&cut) => {
+            // A session no applied cut has reached yet has its whole history as its
+            // window: a view handed over or waiting that the window after its own cut
+            // can't be read for is checked over that.
+            let never_cut = applied_cut.is_none()
+                && views.anchor.is_none()
+                && views.moved.is_none()
+                && views.marker.is_none();
+            match self.derived_window(session_ref, session, &cut, &views).await {
+                Ok(Some((rows, entries, base))) => {
+                    found = Some(Found::Mapped(rows, entries, base))
+                }
+                Ok(None) if held(&cut) => {
                     self.drop_gone(session_ref, session, &cut, &views).await?;
                     return Ok(Pass::Again);
                 }
-                None => {}
+                Ok(None) => {}
+                Err(_) if never_cut => {}
+                Err(refusal) => return Err(refusal),
             }
         }
         if found.is_none() {
@@ -645,12 +658,7 @@ impl Runner {
         through: &str,
         checkpoint: u64,
     ) -> Result<Option<(Vec<Row>, Vec<Entry>, WindowBase)>, Refusal> {
-        let lineage = session.lineage.clone();
-        let cut = through.to_owned();
-        let ordinal = self
-            .store
-            .read(session_ref, |tx| tx.entry_ordinal(&lineage, &cut))
-            .map_err(|error| unavailable(format!("the runner store is unreadable: {error}")))?;
+        let ordinal = self.indexed_ordinal(session_ref, session, through)?;
         let Some(rows) = self.host_rows(session_ref, session, Some(through)).await? else {
             return Ok(None);
         };
@@ -684,29 +692,24 @@ impl Runner {
     }
 
     /// Whether the runner's index gives the newest of `entries`, a window's, the
-    /// ordinals the window does. A message the index doesn't hold yet isn't compared.
+    /// ordinals the window does, less the entries the runner wrote itself before each
+    /// ([`Self::indexed_ordinal`]). A message the index doesn't hold yet isn't compared.
     fn index_agrees(
         &self,
         session_ref: &str,
         session: &SessionRecord,
         entries: &[Entry],
     ) -> Result<bool, Refusal> {
-        let lineage = session.lineage.clone();
         let newest: Vec<(String, u64)> = entries
             .iter()
             .rev()
             .take(3)
             .map(|entry| (entry.mid.clone(), entry.ordinal))
             .collect();
-        let indexed = self
-            .store
-            .read(session_ref, |tx| {
-                newest
-                    .iter()
-                    .map(|(mid, _)| tx.entry_ordinal(&lineage, mid))
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })
-            .map_err(|error| unavailable(format!("the runner store is unreadable: {error}")))?;
+        let indexed = newest
+            .iter()
+            .map(|(mid, _)| self.indexed_ordinal(session_ref, session, mid))
+            .collect::<Result<Vec<_>, Refusal>>()?;
         Ok(!newest
             .iter()
             .zip(&indexed)
@@ -755,12 +758,7 @@ impl Runner {
         let Some(compaction) = self.compaction() else {
             return Ok(None);
         };
-        let lineage = session.lineage.clone();
-        let cut = through.to_owned();
-        let ordinal = self
-            .store
-            .read(session_ref, |tx| tx.entry_ordinal(&lineage, &cut))
-            .map_err(|error| unavailable(format!("the runner store is unreadable: {error}")))?;
+        let ordinal = self.indexed_ordinal(session_ref, session, through)?;
         let Some(rows) = self.host_rows(session_ref, session, Some(through)).await? else {
             return Ok(None);
         };
@@ -2289,8 +2287,28 @@ impl Runner {
         let Some(view) = view else {
             return Err(unavailable("the window didn't answer the call"));
         };
-        let refusal = match crate::neutral::views::first_outside(&view, &entries, window.as_ref()) {
-            Some((index, mid)) => self.outside_refusal(
+        // A cut before the window into history whose part numbers can't be placed cuts
+        // before the newest such message: the refusal names that message, as it would
+        // over the whole history (`cut_before_numbers`).
+        let before_numbers = |mid: &str| -> Result<Option<String>, Refusal> {
+            let Some(unknown) = facts.unknown_through.as_deref() else {
+                return Ok(None);
+            };
+            let at = self.indexed_ordinal(&session_ref, &session, mid)?;
+            let through = self.indexed_ordinal(&session_ref, &session, unknown)?;
+            Ok(matches!((at, through), (Some(at), Some(through)) if at < through)
+                .then(|| unknown.to_owned()))
+        };
+        let outside = crate::neutral::views::first_outside(&view, &entries, window.as_ref());
+        let unknown = match &outside {
+            Some((_, mid)) if cut.as_deref() == Some(mid.as_str()) => before_numbers(mid)?,
+            _ => None,
+        };
+        let refusal = match (outside, unknown) {
+            (_, Some(unknown_through)) => {
+                cortexkit_role_compaction::view::ViewRefusal::CutBeforeNumbers { unknown_through }
+            }
+            (Some((index, mid)), None) => self.outside_refusal(
                 &session_ref,
                 &session,
                 &view,
@@ -2299,7 +2317,7 @@ impl Runner {
                 &entries,
                 window.as_ref(),
             )?,
-            None => cortexkit_role_compaction::view::ViewRefusal::UnknownMessage {
+            (None, None) => cortexkit_role_compaction::view::ViewRefusal::UnknownMessage {
                 mid: cut.unwrap_or_default(),
             },
         };
