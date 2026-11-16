@@ -4,7 +4,8 @@ These are synthetic `llm-runner/v1` bodies for readers of the `not_delivered` se
 state (llm-runner 0.8.54, section 9). `not_delivered` means the runner proved the
 send's words never ran and can no longer run: its sender may send the same words
 again, as a new send with a new `send_id`. It is final for its `send_id`, carries a
-required open `reason`, and has no `delivered` member. It differs from
+required `reason` (an open string: readers keep a value they don't know rather than
+refuse the reply), and has no `delivered` member. It differs from
 `delivered.as: "unknown"`, whose outcome is unknown and which is never sent again.
 
 A send that starts its own run ends that run too: the run took no model step and
@@ -21,7 +22,8 @@ the files hold the text exactly as answered, without an added newline.
 
 One fixture, the synthetic OpenCode 2 binding with session name `s1`, owned by
 `prefrontal-core`, on an empty store and a fixed clock. Run ids derive from the
-fixed session, lineage and send id. No member is normalized. `SHA256SUMS` covers
+fixed session, the session's history lineage (the id of its current transcript) and
+the send id. No member is normalized. `SHA256SUMS` covers
 the seven JSON bodies and this README, but not itself.
 
 The stand-in refuses every hand-over before its ledger records it, as an adapter
@@ -45,7 +47,8 @@ The status requests contain only `"send_id":"never-handed"`; the run requests on
 the `run_id` of file 02.
 
 File 01 is the first send of the session, so every send reply carries the
-session's `baseline`.
+session's `baseline` (llm-runner's `baseline` member, which every reply to a
+session's first send carries; it is not part of the `not_delivered` change).
 
 ## Re-recording
 
