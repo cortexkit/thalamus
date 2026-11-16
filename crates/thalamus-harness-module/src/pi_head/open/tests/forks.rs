@@ -644,3 +644,322 @@ async fn each_answered_fork_request_is_billed_once_under_the_forks_session() {
         }
     }
 }
+
+/// A real Pi head (Pi 1.5.0, `PI_BIN`) on `probe-think`, a model that thinks, adopted by
+/// core, with `CALLER` among its fork callers. Plan tool `bash` prints `PROBE_TOOL`.
+async fn real_head(f: &Fixture) -> (RealPi, crate::runner::Binding) {
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"PROBE_TOOL"}]}),
+    );
+    let pi = start_real_pi_on(f, &[], None, ("probe", "probe-think")).await;
+    let core = head_binding(&pi.session, CALLER);
+    let plan = head_plan(false, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    store(f)
+        .write(&core.session_ref().unwrap(), |tx| {
+            tx.put_fork_callers(&[CALLER.to_owned()])
+        })
+        .unwrap();
+    (pi, core)
+}
+
+/// Ask `question` on a real Pi head's fork and wait, at most a minute, for the answer.
+async fn real_ask(
+    f: &Fixture,
+    core: &crate::runner::Binding,
+    fork_id: &str,
+    ask_id: &str,
+    question: &str,
+) -> Result<Value, Refusal> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        ask(f, core, fork_id, ask_id, question),
+    )
+    .await
+    .expect("the fork's question was answered within a minute")
+    .unwrap()
+}
+
+/// The newest model request the stand-in model captured whose last message holds
+/// `marker`.
+fn request_ending_with(port: u16, marker: &str) -> Option<Value> {
+    captures(port).into_iter().rfind(|request| {
+        request["body"]["messages"]
+            .as_array()
+            .and_then(|messages| messages.last())
+            .is_some_and(|last| last.to_string().contains(marker))
+    })
+}
+
+/// Where `fork`'s text first differs from `head`'s, if it does: the byte offset and a
+/// stretch of each around it.
+fn byte_difference(label: &str, head: &Value, fork: Option<&Value>) -> Option<String> {
+    let head = head.to_string();
+    let fork = fork.map(Value::to_string).unwrap_or_default();
+    if head == fork {
+        return None;
+    }
+    let at = head
+        .bytes()
+        .zip(fork.bytes())
+        .position(|(a, b)| a != b)
+        .unwrap_or(head.len().min(fork.len()));
+    let around = |text: &str| {
+        let bytes = text.as_bytes();
+        String::from_utf8_lossy(
+            &bytes[at.saturating_sub(40).min(bytes.len())..(at + 80).min(bytes.len())],
+        )
+        .into_owned()
+    };
+    Some(format!(
+        "{label}: first differing byte at {at}: head …{}… fork …{}…",
+        around(&head),
+        around(&fork)
+    ))
+}
+
+/// Every place the fork's request `fork` departs from the head's request as of the
+/// fork's preparation (`base`), then the head's finished answer to it as the head's own
+/// next request (`after`) carries it, then the question: each top-level member but the
+/// messages, each base message, the answer, and the count.
+fn fork_differences(base: &Value, fork: &Value, after: &Value) -> Vec<String> {
+    let (base, fork, after) = (&base["body"], &fork["body"], &after["body"]);
+    let mut found = Vec::new();
+    let members: std::collections::BTreeSet<&String> = base
+        .as_object()
+        .into_iter()
+        .chain(fork.as_object())
+        .flat_map(|object| object.keys())
+        .collect();
+    for member in members.into_iter().filter(|member| *member != "messages") {
+        if let Some(difference) = byte_difference(
+            &format!("member `{member}`"),
+            base.get(member).unwrap_or(&Value::Null),
+            Some(fork.get(member).unwrap_or(&Value::Null)),
+        ) {
+            found.push(difference);
+        }
+    }
+    let empty = Vec::new();
+    let based = base["messages"].as_array().unwrap_or(&empty);
+    let forked = fork["messages"].as_array().unwrap_or(&empty);
+    for (at, message) in based.iter().enumerate() {
+        found.extend(byte_difference(
+            &format!("messages[{at}]"),
+            message,
+            forked.get(at),
+        ));
+    }
+    match after["messages"].get(based.len()) {
+        Some(answer) => found.extend(byte_difference(
+            &format!("messages[{}] (the head's finished answer)", based.len()),
+            answer,
+            forked.get(based.len()),
+        )),
+        None => found.push("the head's next request carries no answer to compare".into()),
+    }
+    if forked.len() != based.len() + 2 {
+        found.push(format!(
+            "the fork's request has {} messages, the base {} (expected the base, the answer and the question)",
+            forked.len(),
+            based.len()
+        ));
+    }
+    found
+}
+
+/// Design proof 1 and 2, on real Pi 1.5.0 against the stand-in model: the head runs a
+/// tool turn and a plain turn; a fork is prepared; the head changes its thinking level and
+/// runs another turn; the fork's question goes out as the head's request as of the
+/// preparation, then the head's finished answer, then the question, member for member and
+/// message for message, and nothing is written to the head's journal. A second question
+/// carries the first question and its answer as the branch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_fork_extends_the_heads_request_as_of_its_preparation() {
+    let f = fixture();
+    let (mut pi, core) = real_head(&f).await;
+    let runner = f.endpoint.runner.clone();
+    let port = pi.port;
+    core_turn(&runner, &core, &mut pi, "tool", "TOOL_TURN first").await;
+    core_turn(&runner, &core, &mut pi, "plain", "PLAIN_TURN").await;
+    let base = request_ending_with(port, "PLAIN_TURN").expect("the plain turn's request");
+    let fork_id = prepare(&f, &core).await.unwrap();
+    pi.rpc.set_thinking_level("high").await.unwrap();
+    core_turn(&runner, &core, &mut pi, "after", "AFTER_TURN").await;
+    let after = request_ending_with(port, "AFTER_TURN").expect("the later turn's request");
+    let journal = session_file(pi.root.path());
+    let written = std::fs::read_to_string(&journal).unwrap();
+
+    let reply = real_ask(&f, &core, &fork_id, "q1", "FORK_QUESTION_ONE")
+        .await
+        .unwrap();
+    assert_eq!(reply["finish"], "end_turn", "{reply}");
+    assert_eq!(reply["answer"], "PROBE_DONE", "{reply}");
+    let fork = request_ending_with(port, "FORK_QUESTION_ONE").expect("the fork's request");
+    let differences = fork_differences(&base, &fork, &after);
+    for difference in &differences {
+        eprintln!("pi fork proof: {difference}");
+    }
+    // Checked last, so the branch below is proven or disproven whatever this finds.
+    assert_eq!(
+        std::fs::read_to_string(&journal).unwrap(),
+        written,
+        "the fork wrote to the head's journal"
+    );
+
+    let reply = real_ask(&f, &core, &fork_id, "q2", "FORK_QUESTION_TWO")
+        .await
+        .unwrap();
+    assert_eq!(reply["finish"], "end_turn", "{reply}");
+    let second =
+        request_ending_with(port, "FORK_QUESTION_TWO").expect("the second question's request");
+    let first = fork["body"]["messages"].as_array().unwrap();
+    let carried = second["body"]["messages"].as_array().unwrap();
+    assert_eq!(carried.len(), first.len() + 2, "{second}");
+    for (at, message) in first.iter().enumerate() {
+        assert_eq!(
+            byte_difference(&format!("messages[{at}]"), message, carried.get(at)),
+            None
+        );
+    }
+    assert_eq!(carried[first.len()]["role"], "assistant", "{second}");
+    assert!(
+        carried[first.len()].to_string().contains("PROBE_DONE"),
+        "{second}"
+    );
+    assert!(
+        differences.is_empty(),
+        "the fork's request departs from the head's: {differences:#?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&journal).unwrap(),
+        written,
+        "the fork wrote to the head's journal"
+    );
+}
+
+/// Design proof 3: a model answer with a tool call ends the fork with the text before
+/// the call (none here), and no tool runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_fork_tool_call_ends_the_fork() {
+    let f = fixture();
+    let (mut pi, core) = real_head(&f).await;
+    let runner = f.endpoint.runner.clone();
+    core_turn(&runner, &core, &mut pi, "plain", "PLAIN_TURN").await;
+    let fork_id = prepare(&f, &core).await.unwrap();
+    let tools = f.provider.requests.lock().unwrap().len();
+    let reply = real_ask(&f, &core, &fork_id, "q1", "TOOL_TURN from the fork")
+        .await
+        .unwrap();
+    assert_eq!(reply["finish"], "tool_call_refused", "{reply}");
+    assert_eq!(reply["answer"], "", "{reply}");
+    assert_eq!(
+        f.provider.requests.lock().unwrap().len(),
+        tools,
+        "no tool ran"
+    );
+    let ended = real_ask(&f, &core, &fork_id, "q2", "Again").await;
+    assert_eq!(ended.unwrap_err().code, errors::FORK_ENDED);
+}
+
+/// Design proof 4: a Pi restarted after the fork's preparation keeps none of the head's
+/// requests, so the question is refused `fork_base_unavailable` and nothing is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_fork_after_a_pi_restart_has_no_base() {
+    let f = fixture();
+    let (mut pi, core) = real_head(&f).await;
+    let runner = f.endpoint.runner.clone();
+    core_turn(&runner, &core, &mut pi, "plain", "PLAIN_TURN").await;
+    let fork_id = prepare(&f, &core).await.unwrap();
+    let original = session_file(pi.root.path());
+    let _ = pi.child.kill().await;
+    let again = start_real_pi_on(
+        &f,
+        &["--session".into(), original.into()],
+        None,
+        ("probe", "probe-think"),
+    )
+    .await;
+    assert_eq!(again.session, pi.session, "the same head attached again");
+    // The module knew the session already, so the rig's wait for an attach passed at once:
+    // wait for the new Pi's own attach to bind its pipe to the head.
+    let key = runner
+        .session(&core.session_ref().unwrap())
+        .unwrap()
+        .unwrap()
+        .key;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !matches!(f.endpoint.host.fork_link(&key),
+        Some((Some(rpc), true)) if Arc::ptr_eq(&rpc, &again.rpc))
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the restarted Pi never attached"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let refused = real_ask(&f, &core, &fork_id, "q1", "FORK_AFTER_RESTART")
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, errors::FORK_BASE_UNAVAILABLE, "{refused:?}");
+    assert!(
+        request_ending_with(again.port, "FORK_AFTER_RESTART").is_none(),
+        "nothing was sent"
+    );
+}
+
+/// Design proof 5: a routing hold on the head's account refuses the question before the
+/// extension makes any request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_fork_held_account_refuses_the_question() {
+    let f = fixture();
+    let (mut pi, core) = real_head(&f).await;
+    let runner = f.endpoint.runner.clone();
+    let reference = core.session_ref().unwrap();
+    core_turn(&runner, &core, &mut pi, "plain", "PLAIN_TURN").await;
+    let fake = crate::routing::tests::Fake::new();
+    *fake.capabilities.lock().unwrap() = Some(["account_head_turn".into()].into());
+    runner.set_routing(crate::routing::Relay::new(fake.clone()));
+    let fork_id = prepare(&f, &core).await.unwrap();
+    // The head's account as routing admitted it for the head's model; this rig's Pi has no
+    // auth plugin to ask routing for it.
+    let store = store(&f);
+    let mut fork: crate::runner::fork::ForkRecord = store
+        .read(&reference, |tx| tx.fork(&fork_id))
+        .unwrap()
+        .unwrap();
+    fork.account = Some(crate::runner::fork::FrozenAccount {
+        account_id: "a".into(),
+        credential_id: "c".into(),
+        provider: "probe".into(),
+        model: "probe-think".into(),
+        head_key: reference.clone(),
+    });
+    store
+        .write(&reference, |tx| {
+            tx.put_fork(&fork.fork_id, &fork.child, &fork)
+        })
+        .unwrap();
+    *fake.answer.lock().unwrap() = Err(json!({"code": "account_hold"}));
+    let sent = captures(pi.port).len();
+    let refused = real_ask(&f, &core, &fork_id, "q1", "FORK_ON_HOLD")
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, errors::FORK_ACCOUNT_HELD, "{refused:?}");
+    // The extension stops once its take is refused; give a request time to show.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(captures(pi.port).len(), sent, "nothing was sent");
+}

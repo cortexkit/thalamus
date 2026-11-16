@@ -84,6 +84,13 @@ LOCAL_HOST_BINARY = {
     # Private pinned hosts expose the effective bootstrap config/runtime; no operator state or quota.
     "thalamus-harness-pi host::tests::real_pi_bootstrap_config",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery",
+    # PI_BIN (Pi 1.5.0) and python3 (loopback model): a fork of a real Pi head goes out as
+    # the head's request as of its preparation, a tool call ends it, a restarted Pi has no
+    # base for it, and a routing hold refuses it before any request.
+    "thalamus-harness-module pi_head::open::tests::forks::real_pi_fork_extends_the_heads_request_as_of_its_preparation",
+    "thalamus-harness-module pi_head::open::tests::forks::real_pi_fork_tool_call_ends_the_fork",
+    "thalamus-harness-module pi_head::open::tests::forks::real_pi_fork_after_a_pi_restart_has_no_base",
+    "thalamus-harness-module pi_head::open::tests::forks::real_pi_fork_held_account_refuses_the_question",
     # PI_BIN (Pi 1.5.0) and python3 (loopback model): a real Pi head takes
     # ordered and template sends from a plan-named sender, stops a running turn on a
     # plan sender's interrupt, applies a plan change at its next run, and passes typed

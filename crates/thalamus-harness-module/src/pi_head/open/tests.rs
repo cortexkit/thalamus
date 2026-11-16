@@ -1492,7 +1492,11 @@ async fn start_real_pi_on(
                 "input": ["text"], "reasoning": false},
                 // A second model, so a test can start a run on another route.
                 {"id": "probe-b", "name": "probe-b", "contextWindow": 32768, "maxTokens": 1024,
-                "input": ["text"], "reasoning": false}],
+                "input": ["text"], "reasoning": false},
+                // A model that thinks, so a test can change the thinking level a head
+                // runs at on the same route.
+                {"id": "probe-think", "name": "probe-think", "contextWindow": 32768,
+                "maxTokens": 1024, "input": ["text"], "reasoning": true}],
         }, "claude": {
             "baseUrl": format!("http://127.0.0.1:{port}"), "api": "anthropic-messages",
             "apiKey": "probe-key",
