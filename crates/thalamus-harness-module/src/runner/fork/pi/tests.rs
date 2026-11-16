@@ -147,6 +147,44 @@ fn an_answer_is_billed_under_the_forks_session() {
     assert_eq!(row.request_kind, "fork_answer");
 }
 
+/// The one-hour part Pi's usage names is billed apart from the five-minute rest; a part
+/// larger than the total is ignored, leaving the total.
+#[test]
+fn an_answer_bills_its_one_hour_cache_writes_apart() {
+    let billed_usage = |hour: u64| {
+        let mut answer = message("stop", json!([{"type": "text", "text": "x"}]));
+        answer["usage"]["cacheWrite1h"] = json!(hour);
+        let row = payer_row(
+            &fork(),
+            "fork_run_4",
+            &answer,
+            "anthropic",
+            "claude-opus-4-5",
+            None,
+            billed(),
+        );
+        serde_json::from_str::<Value>(row.usage_json.as_deref().unwrap()).unwrap()
+    };
+    let split = billed_usage(20);
+    assert_eq!(split["usage_by_model"][0]["cache_write_5m_tokens"], 5);
+    assert_eq!(split["usage_by_model"][0]["cache_write_1h_tokens"], 20);
+    assert_eq!(
+        split["usage_by_model"][0]["usage"]["cache_write_tokens"],
+        25
+    );
+    let too_large = billed_usage(30);
+    assert!(
+        too_large["usage_by_model"][0]
+            .get("cache_write_1h_tokens")
+            .is_none(),
+        "{too_large}"
+    );
+    assert_eq!(
+        too_large["usage_by_model"][0]["usage"]["cache_write_tokens"],
+        25
+    );
+}
+
 /// A request that reported no usage is billed as one whose usage is unknown, as every
 /// row-less request is.
 #[test]

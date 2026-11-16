@@ -268,6 +268,16 @@ fn counts(message: &Value) -> Option<(u64, u64, u64, u64)> {
     (input != 0 || read != 0 || write != 0 || output != 0).then_some((input, read, write, output))
 }
 
+/// The `(five-minute, one-hour)` split of a request's `write` cache-write tokens. Pi's
+/// usage names only the one-hour part, `cacheWrite1h`, a subset of `cacheWrite` (the
+/// sign-in plugin sets it from the provider's reply, as Pi's own Anthropic provider does);
+/// the rest was written for five minutes. Without it, or with one larger than the total,
+/// the total alone is billed.
+fn cache_write_split(message: &Value, write: u64) -> Option<(u64, u64)> {
+    let hour = message["usage"]["cacheWrite1h"].as_u64()?;
+    Some((write.checked_sub(hour)?, hour))
+}
+
 /// What Pi's `AssistantMessage` `message` came to. `stop` ends the turn, `length` is cut
 /// at the output limit, `toolUse` or any tool call asks for a tool (its text is the
 /// text before the first call), and `error`, `aborted` or anything else failed.
@@ -334,6 +344,7 @@ fn payer_row(
         _ => crate::payer::report::names::FAILED,
     };
     let usage_by_model = counts(message).map(|(input, read, write, output)| {
+        let (five, hour) = cache_write_split(message, write).unzip();
         vec![ModelUsage {
             model_used: model.to_owned(),
             usage: Usage {
@@ -341,6 +352,8 @@ fn payer_row(
                 output: Some(output),
                 cache_read: Some(read),
                 cache_write: Some(write),
+                cache_write_5m: five,
+                cache_write_1h: hour,
                 ..Usage::default()
             },
         }]
