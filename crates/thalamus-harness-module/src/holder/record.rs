@@ -70,6 +70,10 @@ pub struct KeeperEntry {
 pub struct HostEntry {
     pub identity: ProcessIdentity,
     pub kind: String,
+    /// Wall-clock milliseconds when the holder recorded the host, before it could run.
+    /// Absent in records written by older holders; process start identities are not clocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launched_at_ms: Option<u64>,
 }
 
 /// The plugin the host loads: its folder, content digest and protocol requirements.
@@ -524,6 +528,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_host_launch_time_is_optional_and_survives_record_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = record_path(dir.path(), "opencode2");
+        let mut old = serde_json::to_value(record()).unwrap();
+        old["host"] = serde_json::json!({"identity": identity(4300), "kind": "opencode2"});
+        std::fs::write(&path, old.to_string()).unwrap();
+        let mut read = read_record(&path).unwrap().unwrap();
+        assert_eq!(read.host.as_ref().unwrap().launched_at_ms, None);
+        read.host.as_mut().unwrap().launched_at_ms = Some(1_700_000_000_123);
+        write_record(&path, &read).unwrap();
+        let writer = RecordWriter::new(path.clone(), read.clone());
+        writer
+            .update(|record| record.highest_generation += 1)
+            .unwrap();
+        let updated = read_record(&path).unwrap().unwrap();
+        assert_eq!(updated.host, read.host);
+        assert_eq!(updated.highest_generation, read.highest_generation + 1);
+    }
+
     /// The holder is the record's only writer, and it serializes its changes: many changes
     /// made at once, each raising the generation or adding a plugin protocol, leave the
     /// highest generation and every protocol in the file.
@@ -590,6 +614,7 @@ mod tests {
         partial.host = Some(HostEntry {
             identity: identity(4300),
             kind: "test".into(),
+            launched_at_ms: None,
         });
         let host_alive = |pid: u32| Ok((pid == 4300).then(|| identity(4300)));
         assert_eq!(

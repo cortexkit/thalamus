@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use subc_protocol::BindIdentity;
 
+mod abandoned_reply;
 mod account_wait;
 mod aft_notices;
 mod agent_streams;

@@ -4,6 +4,85 @@ use super::output_references::{key, opencode2_setup};
 use super::*;
 use crate::opencode2::driver::moved::{take_lines, BATCH};
 
+async fn store_unfinished_reply(
+    launched_at_ms: Option<u64>,
+    created: Option<u64>,
+    abandoned: bool,
+) {
+    let (_f, runner, session) = opencode2_setup().await;
+    let mut reply = json!({"id": "msg_unfinished", "type": "assistant",
+        "content": [{"type": "text", "text": "partial reply"}], "time": {}});
+    if let Some(created) = created {
+        reply["time"]["created"] = json!(created);
+    }
+    let later = json!({"id": "msg_later", "type": "user", "text": "new prompt",
+        "time": {"created": 2000}});
+    let finished = json!({"id": "msg_finished", "type": "assistant", "finish": "stop",
+        "time": {"created": 2001, "completed": 2002},
+        "content": [{"type": "text", "text": "new answer"}]});
+    let stored = crate::opencode2::driver::store_rows(
+        &runner,
+        &key(),
+        &session.lineage,
+        vec![reply, later, finished.clone()],
+        runner.dispatch_mark(),
+        &|_, _| Ok(()),
+        None,
+        false,
+        launched_at_ms,
+    )
+    .await
+    .unwrap();
+    assert_eq!(stored.wrote, abandoned);
+    assert_eq!(
+        stored.stopped_at.as_deref(),
+        (!abandoned).then_some("msg_unfinished")
+    );
+    assert_eq!(
+        stored.replies,
+        if abandoned {
+            vec![finished]
+        } else {
+            Vec::new()
+        }
+    );
+    for mid in ["msg_unfinished", "msg_later", "msg_finished"] {
+        assert_eq!(
+            runner.message_stored(&key(), mid).unwrap(),
+            abandoned,
+            "{mid}"
+        );
+    }
+    if abandoned {
+        let ordinal = |mid: &str| {
+            runner
+                .store
+                .snapshot(&key(), |tx| tx.entry_ordinal(&session.lineage, mid))
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(ordinal("msg_later"), ordinal("msg_unfinished") + 1);
+        assert_eq!(ordinal("msg_finished"), ordinal("msg_later") + 1);
+    }
+}
+
+#[tokio::test]
+async fn store_rows_takes_an_abandoned_reply_and_the_newer_rows() {
+    store_unfinished_reply(Some(1000), Some(999), true).await;
+}
+
+#[tokio::test]
+async fn store_rows_waits_for_a_reply_from_the_current_server() {
+    for created in [Some(1000), Some(1001), None] {
+        store_unfinished_reply(Some(1000), created, false).await;
+    }
+}
+
+#[tokio::test]
+async fn store_rows_waits_without_a_server_launch_time() {
+    store_unfinished_reply(None, Some(999), false).await;
+}
+
 /// `count` small messages of a moved history, oldest first, as the server's API serves
 /// them: prompts and finished replies taking turns.
 fn rows_file(path: &std::path::Path, prefix: &str, count: usize) -> String {
@@ -108,6 +187,7 @@ async fn moved_file_history_publishes_no_lifecycle_but_the_next_ordinary_pass_do
         &session.lineage,
         vec![live],
         runner.dispatch_mark(),
+        None,
         |_, _| Ok(()),
     )
     .await

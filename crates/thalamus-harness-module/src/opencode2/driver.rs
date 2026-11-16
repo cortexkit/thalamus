@@ -71,8 +71,9 @@ pub struct Driver {
     /// runner never stores (an `idle` row, an agent or model switch), and they stay
     /// newer than every stored message, so without this every pass would hand them
     /// over again. A row whose contents changed since (an answer still being written)
-    /// is handed again.
-    handed: Mutex<HashMap<String, HashMap<String, u64>>>,
+    /// is handed again. A new server's launch bound also changes what can be stored:
+    /// an unchanged unfinished reply may now be abandoned.
+    handed: Mutex<HashMap<String, Handed>>,
     /// Per session, the messages OpenCode said it rewrote (`session.message.content.updated`)
     /// since the last pass. A pass reads only messages newer than the newest the runner
     /// stores, so it reads each of these again by id for the host's kept transcript.
@@ -89,6 +90,12 @@ pub struct Driver {
     stream_down: tokio::sync::watch::Sender<bool>,
     #[cfg(test)]
     connections: std::sync::atomic::AtomicU64,
+}
+
+#[derive(PartialEq, Eq)]
+struct Handed {
+    hashes: HashMap<String, u64>,
+    launched_at_ms: Option<u64>,
 }
 
 impl Driver {
@@ -588,7 +595,12 @@ impl Driver {
             .iter()
             .filter_map(|row| Some((row["id"].as_str()?.to_owned(), row_hash(row))))
             .collect();
-        let unchanged = self.handed.lock().unwrap().get(native) == Some(&hashes);
+        let launched_at_ms = self.host.launched_at_ms(&client).await;
+        let handed = Handed {
+            hashes,
+            launched_at_ms,
+        };
+        let unchanged = self.handed.lock().unwrap().get(native) == Some(&handed);
         if quiet && unchanged && !removed && !took_file {
             return Ok((Activity::Unknown, false));
         }
@@ -651,15 +663,21 @@ impl Driver {
             self.note_turn_ends(&runner, native, &reference, survivor.as_deref(), &fresh);
         }
         let host = self.host.clone();
-        ingest(&runner, &reference, &lineage, fresh, read_at, |id, mid| {
-            host.land(id, mid)
-        })
+        ingest(
+            &runner,
+            &reference,
+            &lineage,
+            fresh,
+            read_at,
+            launched_at_ms,
+            |id, mid| host.land(id, mid),
+        )
         .await
         .map_err(|error| handing_failure(error.to_string(), oldest))?;
         self.handed
             .lock()
             .unwrap()
-            .insert(native.to_owned(), hashes);
+            .insert(native.to_owned(), handed);
         if removed {
             // The provider hears of the removal even when nothing new was written.
             runner.compaction_wrote(&reference);
@@ -948,7 +966,8 @@ pub(crate) fn release_run(runner: &Runner, reference: &str) {
 /// to the runner, as the driver does after each read. A message the runner delivered
 /// names its delivery, and `land` settles that receipt before the runner reads the
 /// message, so the run it belongs to knows its prompt arrived. Messages up to the first
-/// unfinished reply are stored; the rest wait for a later pass. `read_at` is where the
+/// unfinished reply from the current server are stored; the rest wait for a later pass.
+/// An unfinished reply older than `launched_at_ms` is stored as abandoned. `read_at` is where the
 /// runner's hand-outs of calls stood when the messages were read
 /// ([`Runner::batch_read_at`]).
 pub(crate) async fn ingest(
@@ -957,10 +976,19 @@ pub(crate) async fn ingest(
     lineage: &str,
     fresh: Vec<Value>,
     read_at: crate::runner::DispatchMark,
+    launched_at_ms: Option<u64>,
     land: impl Fn(&str, &str) -> Result<(), crate::Error>,
 ) -> Result<(), crate::Error> {
     let stored = store_rows(
-        runner, reference, lineage, fresh, read_at, &land, None, false,
+        runner,
+        reference,
+        lineage,
+        fresh,
+        read_at,
+        &land,
+        None,
+        false,
+        launched_at_ms,
     )
     .await?;
     settle_replies(runner, reference, &stored.replies).await;
@@ -988,6 +1016,8 @@ pub(crate) struct Stored {
 /// the finished replies, so nothing settles it.
 /// `historical` suppresses lifecycle events for moved-file batches without changing
 /// their storage or reply settlement. Ordinary server reads still publish as before.
+/// With `launched_at_ms`, a live server read can also store replies created before that
+/// server was launched: only the server that streamed them could have finished them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn store_rows(
     runner: &Arc<Runner>,
@@ -998,6 +1028,7 @@ pub(crate) async fn store_rows(
     land: &impl Fn(&str, &str) -> Result<(), crate::Error>,
     abandoned_before: Option<&str>,
     historical: bool,
+    launched_at_ms: Option<u64>,
 ) -> Result<Stored, crate::Error> {
     for row in &fresh {
         let delivery = &row["metadata"][crate::runner::store::entry_codec::opencode2::DELIVERY_KEY];
@@ -1010,6 +1041,7 @@ pub(crate) async fn store_rows(
     let mut messages = Vec::new();
     let mut replies = Vec::new();
     let mut stopped_at = None;
+    let mut abandoned = std::collections::HashSet::new();
     for row in fresh {
         if model_role(&row).is_none() {
             continue;
@@ -1017,6 +1049,17 @@ pub(crate) async fn store_rows(
         if row["type"] == "assistant" && !row["time"]["completed"].is_number() {
             let id = row["id"].as_str();
             if abandoned_before.is_some_and(|newest| id != Some(newest)) {
+                messages.push(message(row)?);
+                continue;
+            }
+            if launched_at_ms.is_some_and(|launched| {
+                row["time"]["created"]
+                    .as_u64()
+                    .is_some_and(|created| created < launched)
+            }) {
+                if let Some(id) = id {
+                    abandoned.insert(id.to_owned());
+                }
                 messages.push(message(row)?);
                 continue;
             }
@@ -1031,6 +1074,11 @@ pub(crate) async fn store_rows(
     let wrote = !messages.is_empty();
     while !messages.is_empty() {
         let rest = messages.split_off(messages.len().min(BATCH));
+        let abandoned_in_batch: Vec<String> = messages
+            .iter()
+            .filter(|message| abandoned.remove(&message.mid))
+            .map(|message| message.mid.clone())
+            .collect();
         let batch = Batch {
             historical,
             lineage: lineage.to_owned(),
@@ -1040,6 +1088,10 @@ pub(crate) async fn store_rows(
             refusal: None,
         };
         runner.batch_read_at(reference, batch, read_at).await?;
+        for mid in abandoned_in_batch {
+            tracing::warn!(target: "opencode2", session = %reference, message = %mid,
+                launched_at_ms, "stored an unfinished reply as abandoned: it predates the current server launch and its streaming server is gone");
+        }
         messages = rest;
     }
     Ok(Stored {
@@ -2145,11 +2197,13 @@ mod tests {
             native,
             &json!({"type": "session.step.started", "data": {"assistantMessageID": "msg_f"}}),
         );
-        driver
-            .handed
-            .lock()
-            .unwrap()
-            .insert(native.into(), HashMap::from([("msg_idle".into(), 1)]));
+        driver.handed.lock().unwrap().insert(
+            native.into(),
+            Handed {
+                hashes: HashMap::from([("msg_idle".into(), 1)]),
+                launched_at_ms: None,
+            },
+        );
         let schedule = driver.schedules.lock().unwrap()[native].clone();
         let queue = driver.live.lock().unwrap()[native].clone();
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;

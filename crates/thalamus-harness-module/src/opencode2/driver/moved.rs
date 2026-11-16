@@ -148,6 +148,7 @@ pub(crate) async fn take_lines(
             land,
             Some(last),
             true,
+            None,
         )
         .await
         .map_err(|error| handing_failure(error.to_string(), oldest))?;

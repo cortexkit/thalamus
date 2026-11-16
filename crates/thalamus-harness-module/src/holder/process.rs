@@ -585,6 +585,10 @@ fn launch_host(
         record.host = Some(HostEntry {
             identity: host,
             kind: spec.kind.clone(),
+            launched_at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok()),
         })
     })?;
     overrides::pause("holder:after_host_record");

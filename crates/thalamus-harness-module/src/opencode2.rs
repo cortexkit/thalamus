@@ -2620,6 +2620,17 @@ impl Opencode2Host {
             .map(|server| server.held.client.clone())
     }
 
+    /// The launch bound for this client's server, including one adopted from a holder.
+    /// A replaced client has no bound: its rows must not be judged by a newer server's clock.
+    pub(crate) async fn launched_at_ms(&self, client: &Arc<Client>) -> Option<u64> {
+        let server = self.server.lock().await;
+        let held = &server.as_ref()?.held;
+        if !Arc::ptr_eq(client, &held.client) {
+            return None;
+        }
+        held.record.host.as_ref()?.launched_at_ms
+    }
+
     /// Fork answers on this server's sessions.
     pub(crate) fn forks(&self) -> &Arc<crate::runner::fork::Forks> {
         &self.forks

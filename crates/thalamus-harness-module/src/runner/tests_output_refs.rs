@@ -390,9 +390,15 @@ fn the_index_holds_sets_from_before_it_and_after() {
 /// they are stored, and the replies' reference work is done.
 pub(super) async fn ingest(runner: &Arc<Runner>, session: &SessionRecord, rows: Vec<Value>) {
     let read_at = runner.dispatch_mark();
-    crate::opencode2::driver::ingest(runner, &key(), &session.lineage, rows, read_at, |_, _| {
-        Ok(())
-    })
+    crate::opencode2::driver::ingest(
+        runner,
+        &key(),
+        &session.lineage,
+        rows,
+        read_at,
+        None,
+        |_, _| Ok(()),
+    )
     .await
     .unwrap();
 }
