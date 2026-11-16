@@ -3,7 +3,7 @@
 //! would ("Send now"). The send keeps its id, words and receipt; only its delivery moves.
 //!
 //! The runner promotes the queued sends it holds itself: delivery-list sends still
-//! waiting for a boundary (`delivery_order`), including OpenCode 2 and Pi legacy queues,
+//! waiting for a boundary (`delivery_order`), including each host's legacy queues,
 //! which use the same internal queue. Promotion makes the next observation's choice for
 //! a list led by `steer`: the send joins the active run as an ordered steer, in the same write
 //! that records the answer, and each host's ordered-steer handoff then gives it to the
@@ -13,7 +13,8 @@
 //! promotion.
 //!
 //! Older persisted legacy queues keep their original handoff: OpenCode 2 parks them in
-//! its inbox and Pi's adapter holds them until Pi is quiet. They answer `delivered`,
+//! its inbox, Claude Code reads them from stdin, and Pi's adapter waits until Pi is quiet.
+//! They answer `delivered`,
 //! rather than risking a second copy of words that may already be at the host.
 use super::*;
 use cortexkit_role_llm_runner::{
@@ -247,6 +248,12 @@ mod legacy_queue_tests {
     #[tokio::test]
     async fn a_persisted_legacy_opencode2_queue_keeps_its_delivered_promote_answer() {
         persisted_legacy_queue_keeps_its_delivered_promote_answer(crate::opencode2::HARNESS).await;
+    }
+
+    #[tokio::test]
+    async fn a_persisted_legacy_claude_queue_keeps_its_delivered_promote_answer() {
+        persisted_legacy_queue_keeps_its_delivered_promote_answer(crate::claude_code::HARNESS)
+            .await;
     }
 
     async fn persisted_legacy_queue_keeps_its_delivered_promote_answer(harness: &str) {

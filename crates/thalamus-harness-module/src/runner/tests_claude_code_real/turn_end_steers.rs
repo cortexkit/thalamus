@@ -655,6 +655,22 @@ async fn real_claude_code_two_steers_waiting_at_a_turns_end_land_on_their_one_ro
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_promoted_send_joins_after_the_running_tools_result() {
+    queued_send_during_tool(json!(["idle_start"]), true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_legacy_queue_promoted_send_joins_the_turn() {
+    queued_send_during_tool(json!("queue"), true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_legacy_queue_waits_for_its_own_turn() {
+    queued_send_during_tool(Value::Null, false).await;
+}
+
+async fn queued_send_during_tool(delivery: Value, promote_now: bool) {
     const PROMOTED: &str = "PROMOTED_WHILE_THE_TOOL_RAN";
     let rig = Rig::start("cc-promote-during-tool").await;
     let binding = rig.binding("cc-promote-during-tool");
@@ -684,14 +700,58 @@ async fn real_claude_code_promoted_send_joins_after_the_running_tools_result() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    let queued = rig
-        .call(
-            &phone,
-            "session.send",
-            json!({"prompt": PROMOTED, "send_id": "queued", "delivery": ["idle_start"]}),
-        )
-        .await;
+    let prompt = if promote_now {
+        PROMOTED.to_owned()
+    } else {
+        format!("[[script:plain]] {PROMOTED}")
+    };
+    let mut params = json!({"prompt": prompt, "send_id": "queued"});
+    if !delivery.is_null() {
+        params["delivery"] = delivery.clone();
+    }
+    let queued = rig.call(&phone, "session.send", params.clone()).await;
     assert_eq!(queued["state"], "pending", "{queued}");
+    assert!(queued["submission_id"].is_string(), "{queued}");
+    assert!(queued.get("run_id").is_none(), "{queued}");
+    assert_eq!(rig.call(&phone, "session.send", params).await, queued);
+    let pending = rig
+        .call(&phone, "session.send_status", json!({"send_id": "queued"}))
+        .await;
+    assert_eq!(pending, queued);
+    assert!(!rig
+        .requests()
+        .iter()
+        .any(|request| request.to_string().contains(PROMOTED)));
+    if !promote_now {
+        gate.add_permits(1);
+        let first = settle(&rig.runner, &binding, &run, 120).await;
+        assert_eq!(first["state"], "completed", "{first}");
+        let next = next_run(&rig, &phone, "queued", &run).await;
+        let second = settle(&rig.runner, &binding, &next, 120).await;
+        assert_eq!(second["state"], "completed", "{second}");
+        let receipt = rig
+            .call(&phone, "session.send_status", json!({"send_id": "queued"}))
+            .await;
+        assert_eq!(receipt["delivered"]["as"], "turn", "{receipt}");
+        assert_eq!(receipt["run_id"], next);
+        let requests = rig.requests();
+        assert_eq!(requests.len() - before, 3, "{requests:?}");
+        assert!(!requests[before]["messages"].to_string().contains(PROMOTED));
+        assert!(!requests[before + 1]["messages"]
+            .to_string()
+            .contains(PROMOTED));
+        assert_eq!(
+            requests[before + 2]["messages"]
+                .to_string()
+                .matches(PROMOTED)
+                .count(),
+            1
+        );
+        assert_eq!(runs_after_setup(&rig, &binding).len(), 2);
+        let rows = rig.call(&binding, "session.read", json!({})).await;
+        assert_eq!(rows.to_string().matches(PROMOTED).count(), 1, "{rows}");
+        return;
+    }
     let promoted = rig
         .call(
             &phone,
@@ -766,4 +826,23 @@ async fn real_claude_code_promoted_send_joins_after_the_running_tools_result() {
         )
         .await;
     assert_eq!(again, promoted);
+    let delivered = rig
+        .call(
+            &phone,
+            "session.promote",
+            json!({"send_id": "queued", "request_id": "after-landing"}),
+        )
+        .await;
+    assert_eq!(delivered, json!({"outcome": "delivered"}));
+    assert_eq!(second["messages"].to_string().matches(PROMOTED).count(), 1);
+    let rows = rig.call(&binding, "session.read", json!({})).await;
+    assert_eq!(rows.to_string().matches(PROMOTED).count(), 1, "{rows}");
+    println!(
+        "SEND_PROMOTE_SAMPLE_CLAUDE_CODE {}",
+        json!({
+            "delivery": delivery, "session.send": queued,
+            "session.send_status.pending": pending, "session.promote": promoted,
+            "session.send_status.landed": receipt, "session.promote.delivered": delivered,
+        })
+    );
 }

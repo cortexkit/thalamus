@@ -2236,10 +2236,13 @@ impl Runner {
             .ok()
             .and_then(|v| v.first().cloned());
         // An idle legacy queue send already starts a run with its own identity.
-        // Behind an active OpenCode turn, keep it runner-held like [idle_start]
-        // instead: promotion can then join that turn without retiring a public run.
+        // While OpenCode or Claude is busy, hold it until the running turn ends.
+        // Promotion can then join that turn without retiring a public run.
         let ordered = if ordered.is_none()
-            && session.harness == crate::opencode2::HARNESS
+            && matches!(
+                session.harness.as_str(),
+                crate::opencode2::HARNESS | crate::claude_code::HARNESS
+            )
             && delivery == "queue"
             && active.is_some()
         {

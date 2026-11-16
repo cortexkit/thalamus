@@ -610,6 +610,8 @@ LOCAL_HOST_BINARY = {
     # "Send now" (`session.promote`): a queued message promoted while a tool runs joins
     # the turn after the tool's result, never inside it.
     "thalamus-harness-module runner::tests_claude_code_real::turn_end_steers::real_claude_code_promoted_send_joins_after_the_running_tools_result",
+    "thalamus-harness-module runner::tests_claude_code_real::turn_end_steers::real_claude_code_legacy_queue_promoted_send_joins_the_turn",
+    "thalamus-harness-module runner::tests_claude_code_real::turn_end_steers::real_claude_code_legacy_queue_waits_for_its_own_turn",
     # A run stopped before Claude Code took its steer in ends at once and the steer's turn
     # is a run of its own; one stopped after the intake keeps the steer.
     "thalamus-harness-module runner::tests_claude_code_real::turn_end_steers::real_claude_code_stop_before_a_steer_is_taken_in_starts_a_run_for_it",

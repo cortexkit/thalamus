@@ -508,9 +508,7 @@ async fn send_promote_samples_are_pinned() {
     // to the host without changing the published request or reply bytes.
     let mut selected = send("Legacy queued", "legacy-1");
     selected["delivery"] = json!("steer");
-    f.call(&owner(), "session.send", selected)
-        .await
-        .unwrap();
+    f.call(&owner(), "session.send", selected).await.unwrap();
     let delivered = sample(
         &f,
         &owner(),
