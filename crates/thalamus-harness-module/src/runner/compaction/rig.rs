@@ -246,6 +246,11 @@ pub(in crate::runner) struct Rig {
 }
 
 impl Rig {
+    /// Moves the runner's clock on by `ms`.
+    pub fn advance(&self, ms: u64) {
+        self._fixture.clock.fetch_add(ms, Ordering::SeqCst);
+    }
+
     pub async fn new(shape: Shape, rows: Vec<Value>) -> Self {
         Self::with_hosts(shape, rows, &[shape]).await
     }

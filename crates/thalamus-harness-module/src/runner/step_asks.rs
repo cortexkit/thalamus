@@ -98,24 +98,45 @@ impl Runner {
     }
 
     /// Why the first model request of the run a prompt starts must ask the module, when
-    /// the prompt is admitted: `plan` while a plan change is pending or due (a run's
-    /// first request is where it is offered, reconciled and told of in a note), or what
-    /// [`Runner::step_asks`] names except `send`: a send that waits for a tool result
-    /// has none to ride at a run's start. `None` when the run starts with nothing to do
-    /// at its first request, which then appends the prompt to the session's last request
-    /// like any other.
+    /// the prompt is admitted: `plan` when a pending plan change has work at this run's
+    /// start ([`Runner::run_start_owes_plan`]), or what [`Runner::step_asks`] names except
+    /// `send`: a send that waits for a tool result has none to ride at a run's start.
+    /// `None` when the run starts with nothing to do at its first request, which then
+    /// appends the prompt to the session's last request like any other.
     pub(crate) fn run_start_asks(&self, session_ref: &str) -> Option<&'static str> {
         match self.session(session_ref) {
             Ok(Some(session)) => {
-                let change = &session.change;
-                if change.pending.is_some() || change.flush_requested || change.reconcile.is_some()
-                {
+                if self.run_start_owes_plan(session_ref, &session.change) {
                     return Some("plan");
                 }
             }
             Ok(None) | Err(_) => return Some("unknown"),
         }
         self.session_asks(session_ref)
+    }
+
+    /// Whether a pending plan change has work at a run's first request: it applies there
+    /// (`immediately`, a flush, a reconcile point already reached, or six hours pending),
+    /// or a note telling of it is owed (`notes_until_rebuild`, no note for this change in
+    /// place). A change pending without either does nothing at a run's start that the
+    /// request wouldn't ask for by itself: a request to another model asks (`model`),
+    /// and a rewrite of the history's first message comes with a new view or an undo,
+    /// which make the request ask too. So such a run's first request goes out unasked, as
+    /// it would with nothing pending.
+    fn run_start_owes_plan(
+        &self,
+        session_ref: &str,
+        change: &super::session_change::ChangeState,
+    ) -> bool {
+        if change.flush_requested || change.reconcile.is_some() {
+            return true;
+        }
+        let Some(pending) = &change.pending else {
+            return false;
+        };
+        pending.policy == cortexkit_role_llm_runner::rungs::IMMEDIATELY
+            || super::plan_notes::aged(change, self.now())
+            || !self.pending_note_texts(session_ref, change).is_empty()
     }
 
     /// Whether the session's active run already holds a stored reply: a model request of
@@ -227,6 +248,72 @@ mod tests {
             rig.runner.run_start_asks("no-such-session"),
             Some("unknown")
         );
+    }
+
+    /// A pending plan change makes a run's first request ask only when it has work there:
+    /// a note owed, or the change applying. Once its note is in place, and for a change
+    /// that waits for a prefix rebuild, the run starts with nothing to ask for.
+    #[tokio::test]
+    async fn a_pending_plan_change_asks_at_a_run_start_only_for_its_note_or_to_apply() {
+        use cortexkit_role_llm_runner::plan_notes::NOTES_UNTIL_REBUILD;
+        use cortexkit_role_llm_runner::rungs::{IMMEDIATELY, ON_PREFIX_REBUILD};
+        let shape = Shape::Opencode2;
+        let (system, tools) = surface();
+        let mut rig = Rig::new(shape, shape.turns(0, 6, 3, 1_000)).await;
+        rig.index();
+        rig.step(&system, &tools).await;
+        let now = rig.runner.now();
+        let set = |policy: &str, since_ms: u64, noted: bool| {
+            rig.runner
+                .store
+                .write(&rig.key, |tx| {
+                    let mut session: SessionRecord = tx.session()?.unwrap();
+                    session.change.pending = Some(pending(policy));
+                    session.change.pending_since_ms = Some(since_ms);
+                    session.change.notes = if noted {
+                        vec![serde_json::from_value(serde_json::json!({
+                            "generation": 2, "run_id": "earlier-run", "after": "msg_a",
+                            "texts": ["Answer in French from now on."], "form": "system",
+                            "route": "anthropic/claude-opus-5-5", "at_ms": since_ms}))
+                        .unwrap()]
+                    } else {
+                        Vec::new()
+                    };
+                    tx.put_session(&session, 1)?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        // A note is owed: the run's first request places it.
+        set(NOTES_UNTIL_REBUILD, now, false);
+        assert_eq!(rig.runner.run_start_asks(&rig.key), Some("plan"));
+        // Its note is in place from an earlier run: nothing to do at this run's start.
+        set(NOTES_UNTIL_REBUILD, now, true);
+        assert_eq!(rig.runner.run_start_asks(&rig.key), None);
+        // Six hours pending: the change applies at this run's start.
+        rig.advance(super::super::plan_notes::PENDING_CEILING_MS);
+        assert_eq!(rig.runner.run_start_asks(&rig.key), Some("plan"));
+        let now = rig.runner.now();
+        // A change that waits for a prefix rebuild has no note, and applies when the
+        // request asks for its own reason.
+        set(ON_PREFIX_REBUILD, now, false);
+        assert_eq!(rig.runner.run_start_asks(&rig.key), None);
+        set(IMMEDIATELY, now, false);
+        assert_eq!(rig.runner.run_start_asks(&rig.key), Some("plan"));
+    }
+
+    /// A pending change under `policy`, generation 2, changing the system text with a note
+    /// and removing one tool.
+    fn pending(policy: &str) -> super::super::session_change::PendingPlan {
+        serde_json::from_value(serde_json::json!({
+            "generation": 2, "policy": policy, "plan_identity": "p2", "accepted_lineage": "l1",
+            "selections": [], "tools": [], "tools_changed": true,
+            "baseline": {"items": [], "tool_names": [], "accepted_generation": 2,
+                "applied_generation": 0, "rungs": {"tools": [], "system_text": []}},
+            "system_note": "Answer in French from now on.", "system_changed": true,
+            "removed": ["bash"],
+        }))
+        .unwrap()
     }
 
     /// Naming a fork caller gives a session's requests nothing more to ask for.

@@ -771,7 +771,11 @@ impl Runner {
         }))
     }
 
-    fn pending_note_texts(&self, session_ref: &str, change: &ChangeState) -> Vec<String> {
+    pub(super) fn pending_note_texts(
+        &self,
+        session_ref: &str,
+        change: &ChangeState,
+    ) -> Vec<String> {
         let Some(pending) = change.pending.as_ref() else {
             return Vec::new();
         };
