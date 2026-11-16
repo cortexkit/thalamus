@@ -8,6 +8,7 @@ use super::*;
 use crate::claude_code::journal::Journal;
 use thalamus_harness::contract::SessionId;
 
+mod forks;
 mod host_parts;
 mod kit;
 mod limits;

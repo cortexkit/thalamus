@@ -1398,6 +1398,7 @@ async fn start_claude_code(
     })
     .await?;
     host.set_gateway(gateway.base_url());
+    host.set_fork_lane(gateway.forks());
     tracing::info!(target: "lifecycle", gateway = %gateway.base_url(), tools = %tools.url,
         "Claude Code host ready");
     Ok(ClaudeCode {

@@ -22,7 +22,7 @@
 //! `/thalamus-fork-stop <fork_id> <attempt>` and answered `model_error`, as OpenCode 2's
 //! is; whatever the extension sends for it later is dropped.
 use super::*;
-use crate::payer::report::{kinds, ModelUsage, Report, Row, Usage};
+use crate::payer::report::{Row, Usage};
 use crate::pi_head::PiHeadHost;
 use cortexkit_role_llm_runner::usage::StepUsage;
 
@@ -120,7 +120,11 @@ impl ForkHost for PiHeadHost {
             "at": fork.at,
             "model": {"provider": fork.model["providerID"], "id": fork.model["id"]},
             "question": question,
-            "branch": runner.pi_fork_branch(fork),
+            "branch": runner
+                .fork_branch(fork)
+                .into_iter()
+                .map(|(question, answer)| json!({"question": question, "answer": answer}))
+                .collect::<Vec<_>>(),
         });
         // The lower of the head's output cap and the model's own limit, as OpenCode 2's
         // plugin takes it for a fork's request.
@@ -343,43 +347,37 @@ fn payer_row(
         "aborted" => crate::payer::report::names::CUT,
         _ => crate::payer::report::names::FAILED,
     };
-    let usage_by_model = counts(message).map(|(input, read, write, output)| {
+    let usage = counts(message).map(|(input, read, write, output)| {
         let (five, hour) = cache_write_split(message, write).unzip();
-        vec![ModelUsage {
-            model_used: model.to_owned(),
-            usage: Usage {
-                input: Some(input),
-                output: Some(output),
-                cache_read: Some(read),
-                cache_write: Some(write),
-                cache_write_5m: five,
-                cache_write_1h: hour,
-                ..Usage::default()
-            },
-        }]
+        Usage {
+            input: Some(input),
+            output: Some(output),
+            cache_read: Some(read),
+            cache_write: Some(write),
+            cache_write_5m: five,
+            cache_write_1h: hour,
+            ..Usage::default()
+        }
     });
-    let report = Report {
-        attempt_id: run_id.to_owned(),
-        request_kind: kinds::FORK_ANSWER.to_owned(),
-        credential_id: billed.auth_selection,
-        account_id: account.or(billed.account_ref),
-        provider: provider.to_owned(),
-        model: model.to_owned(),
-        provider_request_id: None,
-        provider_response_id: message["responseId"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned),
-        user_message_id: None,
-        status: None,
-        outcome: outcome.to_owned(),
-        usage: None,
-        usage_by_model,
-        attempt: 1,
-        charge_basis: billed.charge_basis,
-        cache: None,
-    };
-    Row::row_less(&report, "pi", &fork.child, kinds::FORK_ANSWER)
+    fork_answer_row(
+        fork,
+        ForkBill {
+            harness: "pi",
+            run_id,
+            provider,
+            model,
+            credential_id: billed.auth_selection,
+            account_id: account.or(billed.account_ref),
+            charge_basis: billed.charge_basis,
+            outcome,
+            provider_request_id: None,
+            provider_response_id: message["responseId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
+            usage,
+        },
+    )
 }
 
 impl Runner {
@@ -387,25 +385,6 @@ impl Runner {
     fn pi_forks(&self) -> Option<&Arc<Forks>> {
         self.fork_host(crate::pi_head::HARNESS)
             .map(|host| host.forks())
-    }
-
-    /// The fork's earlier questions and answers, oldest first, as the extension is told
-    /// them: the asks its branch lists, each with its stored answer.
-    fn pi_fork_branch(&self, fork: &ForkRecord) -> Vec<Value> {
-        let asks: std::collections::HashMap<String, AskRecord> = self
-            .store
-            .read(&fork.session_ref, |tx| tx.fork_asks(&fork.fork_id))
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        fork.branch
-            .iter()
-            .filter_map(|ask_id| {
-                let ask = asks.get(ask_id)?;
-                let answer = ask.answer.as_ref()?;
-                Some(json!({"question": ask.question, "answer": answer.answer}))
-            })
-            .collect()
     }
 
     /// The attempt `value` names (`fork_id`, `attempt`), when a fork of session

@@ -1142,6 +1142,13 @@ pub struct ClaudeCodeHost {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     /// [`CLAUDE_CODE_BARRIER`], which tests shorten.
     barrier_bound: Mutex<Duration>,
+    /// The questions this host's forks are asking now (`runner::fork::claude_code`).
+    forks: Arc<crate::runner::fork::Forks>,
+    /// The gateway's requests kept for forks and its way to the provider, once the
+    /// gateway runs.
+    fork_lane: RwLock<Option<Arc<super::gateway::ForkLane>>>,
+    /// Per fork asking a question now: what stops its request when the fork ends.
+    fork_stops: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     me: Weak<Self>,
 }
 
@@ -1166,6 +1173,9 @@ impl ClaudeCodeHost {
             version_checked: tokio::sync::Mutex::new(false),
             sessions: Mutex::new(HashMap::new()),
             barrier_bound: Mutex::new(CLAUDE_CODE_BARRIER),
+            forks: Arc::default(),
+            fork_lane: RwLock::new(None),
+            fork_stops: Mutex::new(HashMap::new()),
             me: me.clone(),
         })
     }
@@ -1368,6 +1378,36 @@ impl ClaudeCodeHost {
         #[cfg(all(test, feature = "test-support"))]
         self.direct_model_standin.store(false, Ordering::SeqCst);
         *self.gateway.write().unwrap_or_else(|p| p.into_inner()) = Some(url.into());
+    }
+
+    /// The gateway's way for forks of this host's sessions to the requests it keeps and to
+    /// the provider (`Gateway::forks`).
+    pub(crate) fn set_fork_lane(&self, lane: Arc<super::gateway::ForkLane>) {
+        *self.fork_lane.write().unwrap_or_else(|p| p.into_inner()) = Some(lane);
+    }
+
+    pub(crate) fn fork_lane(&self) -> Option<Arc<super::gateway::ForkLane>> {
+        self.fork_lane
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// The questions this host's forks are asking now.
+    pub(crate) fn fork_flights(&self) -> &Arc<crate::runner::fork::Forks> {
+        &self.forks
+    }
+
+    /// Per fork asking a question now, what stops its request.
+    pub(crate) fn fork_stops(&self) -> &Mutex<HashMap<String, Arc<tokio::sync::Notify>>> {
+        &self.fork_stops
+    }
+
+    /// The full model id session `session_ref`'s newest run selected, if it has run here.
+    pub(crate) fn selected_model(&self, session_ref: &str) -> Option<String> {
+        let session = self.by_reference(session_ref)?;
+        let selection = session.selection.lock().unwrap_or_else(|p| p.into_inner());
+        selection.as_ref().map(|selection| selection.model.clone())
     }
 
     /// Some real-CLI fixtures put the model recorder directly at the gateway address.
@@ -4736,6 +4776,12 @@ impl Host for ClaudeCodeHost {
         true
     }
 
+    /// The gateway answers forks of these sessions itself (`runner::fork::claude_code`).
+    #[allow(private_interfaces)]
+    fn fork_host(&self) -> Option<&dyn crate::runner::fork::ForkHost> {
+        Some(self)
+    }
+
     /// Every model request passes the module's gateway, which reads its tools.
     fn observes_offered_tools(&self) -> bool {
         true
@@ -5618,6 +5664,10 @@ impl Host for ClaudeCodeHost {
     async fn delete(&self, key: &str, session: &SessionId) -> bool {
         if let Some(found) = self.detach(key, session) {
             Self::stop_process(&found).await;
+        }
+        // The session is gone for good: so are the requests the gateway kept for its forks.
+        if let (Some(lane), Some(reference)) = (self.fork_lane(), reference_of(key)) {
+            lane.forget(reference);
         }
         if self.recorded_head(key) {
             tracing::warn!(target: "claude_code", session = %session.0, "a head's folder is never deleted");

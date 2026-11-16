@@ -1,8 +1,8 @@
 //! Fork answers (llm-runner `fork_answer`: a side question answered from a head's request
-//! as of the fork's preparation, never written to the head) on OpenCode 2 and Pi heads.
-//! The records, admission, claims and rules below are the same on both; what a host does
-//! for a fork is behind [`ForkHost`], and Pi's is described in [`pi`]. What follows is
-//! how OpenCode 2 serves them.
+//! as of the fork's preparation, never written to the head) on OpenCode 2, Pi and Claude
+//! Code heads. The records, admission, claims and rules below are the same on all three;
+//! what a host does for a fork is behind [`ForkHost`], and Pi's and Claude Code's are
+//! described in [`pi`] and [`claude_code`]. What follows is how OpenCode 2 serves them.
 //!
 //! A fork answers side questions against a head's model request without touching the
 //! head: the newest request the head had sent when the fork was prepared. That request
@@ -531,10 +531,32 @@ impl Runner {
     fn fork_host_of(&self, fork: &ForkRecord) -> Option<&dyn ForkHost> {
         let harness = if pi::is_fork_session(&fork.child) {
             crate::pi_head::HARNESS
+        } else if claude_code::is_fork_session(&fork.child) {
+            crate::claude_code::HARNESS
         } else {
             crate::opencode2::HARNESS
         };
         self.fork_host(harness)
+    }
+
+    /// The fork's earlier questions and their answers, oldest first: the asks its branch
+    /// lists, each with its stored answer. For a host that keeps no messages of its own for
+    /// a fork, which lists its asks by their ids.
+    pub(super) fn fork_branch(&self, fork: &ForkRecord) -> Vec<(String, String)> {
+        let asks: std::collections::HashMap<String, AskRecord> = self
+            .store
+            .read(&fork.session_ref, |tx| tx.fork_asks(&fork.fork_id))
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        fork.branch
+            .iter()
+            .filter_map(|ask_id| {
+                let ask = asks.get(ask_id)?;
+                let answer = ask.answer.as_ref()?;
+                Some((ask.question.clone(), answer.answer.clone()))
+            })
+            .collect()
     }
 
     /// Serve `session.fork_prepare`, `session.fork_ask` or `session.fork_end` on the
@@ -569,6 +591,64 @@ impl Runner {
     }
 }
 
+/// Whether a fork's own session `session` is billed by the payer rows its host writes
+/// alone, with no session on any server for Astrocyte to read: a Pi or Claude Code fork's.
+/// The billing roots file never lists one.
+pub(crate) fn billed_by_rows(session: &str) -> bool {
+    pi::is_fork_session(session) || claude_code::is_fork_session(session)
+}
+
+/// One fork model request its host bills itself, as its `fork_answer` payer row states it.
+pub(crate) struct ForkBill<'a> {
+    /// The head's harness, as the payer store names it.
+    pub harness: &'a str,
+    /// The attempt's run id, which names the row.
+    pub run_id: &'a str,
+    pub provider: &'a str,
+    pub model: &'a str,
+    pub credential_id: String,
+    pub account_id: Option<String>,
+    pub charge_basis: Option<String>,
+    /// `completed`, `cut` or `failed`.
+    pub outcome: &'a str,
+    pub provider_request_id: Option<String>,
+    pub provider_response_id: Option<String>,
+    /// The counts the answer reported; `None` when it reported none.
+    pub usage: Option<crate::payer::report::Usage>,
+}
+
+/// The payer row of a fork's model request under the fork's own session: `fork_answer`,
+/// row-less (no transcript row stands for the request, so the row carries the usage its
+/// answer reported for its model).
+pub(crate) fn fork_answer_row(fork: &ForkRecord, bill: ForkBill<'_>) -> crate::payer::report::Row {
+    use crate::payer::report::{kinds, ModelUsage, Report, Row};
+    let report = Report {
+        attempt_id: bill.run_id.to_owned(),
+        request_kind: kinds::FORK_ANSWER.to_owned(),
+        credential_id: bill.credential_id,
+        account_id: bill.account_id,
+        provider: bill.provider.to_owned(),
+        model: bill.model.to_owned(),
+        provider_request_id: bill.provider_request_id,
+        provider_response_id: bill.provider_response_id,
+        user_message_id: None,
+        status: None,
+        outcome: bill.outcome.to_owned(),
+        usage: None,
+        usage_by_model: bill.usage.map(|usage| {
+            vec![ModelUsage {
+                model_used: bill.model.to_owned(),
+                usage,
+            }]
+        }),
+        attempt: 1,
+        charge_basis: bill.charge_basis,
+        cache: None,
+    };
+    Row::row_less(&report, bill.harness, &fork.child, kinds::FORK_ANSWER)
+}
+
+pub(crate) mod claude_code;
 mod opencode2;
 mod ops_impl;
 pub(crate) mod pi;
