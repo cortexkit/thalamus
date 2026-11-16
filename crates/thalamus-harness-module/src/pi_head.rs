@@ -1546,13 +1546,19 @@ impl PiHeadHost {
     /// those), is left alone, as is everything when Pi stored a message or began a turn
     /// while it was asked.
     async fn settle_unstored_steers(&self, key: &str) {
-        let Some(rpc) = self
+        let Some((rpc, handing)) = self
             .attached
             .lock()
             .unwrap()
             .get(key)
-            .and_then(Attached::rpc)
+            .and_then(|current| Some((current.rpc()?, current.handing.clone())))
         else {
+            return;
+        };
+        // Pi may still be preparing a prompt's input hooks and authentication while
+        // a following steer is already queued. Until Pi answers that prompt, the
+        // queue belongs to its starting turn, not a settled one.
+        let Ok(_handing) = handing.try_lock_owned() else {
             return;
         };
         let Some(stops) = self.stops_of(key, &rpc) else {
