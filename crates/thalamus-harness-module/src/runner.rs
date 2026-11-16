@@ -979,12 +979,28 @@ pub(crate) fn groups_for_harness(harness: &str) -> &'static [&'static str] {
 /// Whether the runner serving `harness` declares `group`.
 pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
     groups_for_harness(harness).contains(&group)
+        && (SEND_PROMOTE_DECLARED || group != groups::SEND_PROMOTE)
 }
 
-/// The host's declared operations or capability groups, owned for describe replies
-/// and clients that check the runner contract. Shipping and test builds declare the same list.
+/// Whether this build declares `send_promote` and serves `session.promote` (llm-runner
+/// §9.24). A shipping build doesn't yet: queued sends now wait in the runner, but the
+/// conformance kit's promotion cases don't all pass (promoting a send whose turn already
+/// ended, and a promoted send whose run ends before its step). The module's own tests
+/// declare it, so the op stays covered until those pass.
+const SEND_PROMOTE_DECLARED: bool = cfg!(test);
+
+/// `list`, a host's ops or capability groups, as this build declares them: without
+/// `send_promote` and `session.promote` unless [`SEND_PROMOTE_DECLARED`]. Anything that
+/// tells a caller what the runner supports (its `role.describe`, a conformance adapter)
+/// reads the lists through this.
 pub fn declared(list: &[&'static str]) -> Vec<&'static str> {
-    list.to_vec()
+    list.iter()
+        .copied()
+        .filter(|item| {
+            SEND_PROMOTE_DECLARED
+                || (*item != groups::SEND_PROMOTE && *item != ops::SESSION_PROMOTE)
+        })
+        .collect()
 }
 
 /// [`declared`] as the owned strings `role.describe` takes.
