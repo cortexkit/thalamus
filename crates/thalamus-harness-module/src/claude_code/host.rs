@@ -334,6 +334,7 @@ mod managed_settings;
 struct State {
     busy: bool,
     alive: bool,
+    start_unavailable: bool,
     /// How many times a process was started for the session.
     generation: u64,
     /// How many turns ended.
@@ -5384,9 +5385,15 @@ impl Host for ClaudeCodeHost {
         let session = self
             .matching(key, &request.session)
             .ok_or(DeliverError::SessionGone)?;
+        #[cfg(test)]
+        crate::runner::host::pause_admission(&request.delivery_id.0).await;
         let generation = match self.ensure_running(&session).await {
-            Ok(generation) => generation,
+            Ok(generation) => {
+                session.mark(|state| state.start_unavailable = false);
+                generation
+            }
             Err(StartError::Held) => {
+                session.mark(|state| state.start_unavailable = true);
                 // Held, not refused: the delivery is accepted and handed nothing, so the
                 // runner offers it again on its next pass while the session is idle, and it
                 // starts the process then, once the earlier one is proven gone.
@@ -5413,6 +5420,7 @@ impl Host for ClaudeCodeHost {
                 if let Some(why) = error.strip_prefix("host_policy_refused: ") {
                     return self.refuse_delivery(&session, &request, why);
                 }
+                session.mark(|state| state.start_unavailable = true);
                 tracing::warn!(target: "claude_code", session = %session.reference, %error, "Claude Code couldn't be started for a delivery; it waits");
                 return self
                     .ledger
@@ -5568,6 +5576,12 @@ impl Host for ClaudeCodeHost {
             },
             None,
         ))
+    }
+
+    fn unavailable_cause(&self, key: &str, session: &SessionId) -> Option<&'static str> {
+        let found = self.matching(key, session)?;
+        let state = found.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.start_unavailable.then_some("host_start_failed")
     }
 
     async fn stop(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {

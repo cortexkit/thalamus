@@ -29,6 +29,7 @@ mod compaction;
 mod compaction_live;
 mod groups;
 mod host_parts;
+mod host_unavailable;
 mod length_refusal;
 mod limits;
 mod live;

@@ -77,6 +77,7 @@ LOCAL_HOST_BINARY = {
     # connection refusals must return the send without a later prompt replay.
     "thalamus-harness-module runner::tests_opencode2_real::not_delivered::real_opencode2_unreachable_server_retries_once_then_never_receives_the_prompt",
     "thalamus-harness-module runner::tests_opencode2_real::promote::real_opencode2_legacy_queue_promoted_send_joins_the_turn",
+    "thalamus-harness-module runner::tests_opencode2_real::host_unavailable::real_opencode2_host_unavailable_retires_before_a_delayed_admission_and_never_posts",
     # A move script's marker must bound the first real OpenCode turn without replacing
     # the provider's moved view or changing its cached request prefix.
     "thalamus-harness-module runner::tests_opencode2_real::moved_script_marker::real_opencode2_a_moved_head_with_a_script_marker",
@@ -195,6 +196,7 @@ LOCAL_HOST_BINARY = {
     # runs no agent, whether its attach is still unanswered or was refused.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_waits_for_its_module_before_its_next_model_request",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_unattached_runs_no_agent",
+    "thalamus-harness-module pi_hosted::tests::real::host_unavailable::real_hosted_pi_host_unavailable_retires_before_reattach_and_never_hands_over",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_refused_at_attach_runs_no_agent_and_is_started_again",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_attaches_after_an_outage_at_its_start_and_offers_the_plans_tools",
     # The same setup: a steer Pi kept queued through an abort the module didn't make is
@@ -589,6 +591,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::queue_controls::real_claude_code_queue_send_now_during_stream",
     "thalamus-harness-module runner::tests_claude_code_real::queue_controls::real_claude_code_queue_cancel_then_resend_steers",
     "thalamus-harness-module runner::tests_claude_code_real::queue_controls::real_claude_code_queue_restart_waiting",
+    "thalamus-harness-module runner::tests_claude_code_real::host_unavailable::real_claude_code_host_unavailable_retires_before_a_delayed_start_and_never_writes",
+    "thalamus-harness-module runner::tests_claude_code_real::host_unavailable::real_claude_code_host_unavailable_start_succeeding_at_minute_four_delivers",
     # The same rig: after a restart, the next --resume waits until the Claude Code launched
     # before it is proven gone, held with health Degraded past the barrier's bound.
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_resume_waits_for_the_earlier_process_and_launches_once",

@@ -42,10 +42,11 @@ pub(super) const HANDOVER_NOTHING_WRITTEN: &str =
 /// End `send` as never delivered, for `reason`: its words provably never reached a host.
 /// Its kept prompt is cleared and it reads `delivered: not_sent` beside the mark, so a
 /// build without the mark answers it as before. Its run, if it hadn't started, ends
-/// `error` of class `handover_failed` with `cause`, having taken no model step. The
-/// caller's write must also retire the send's delivery in the ledger
+/// `error` of class `host_unavailable` for that reason, otherwise `handover_failed`,
+/// with `cause`, having taken no model step. A send joining a run already in progress
+/// never ends that shared run. The caller's write must also retire the send's delivery in the ledger
 /// (`Tx::retire_unhanded`), or write none of this.
-fn not_delivered(
+pub(super) fn not_delivered(
     send: &mut SendRecord,
     runs: &mut [RunRecord],
     reason: &str,
@@ -65,7 +66,11 @@ fn not_delivered(
     }) else {
         return;
     };
-    let class = cortexkit_role_llm_runner::errors::run_error_classes::HANDOVER_FAILED;
+    let class = if reason == cortexkit_role_llm_runner::send::REASON_HOST_UNAVAILABLE {
+        cortexkit_role_llm_runner::errors::run_error_classes::HOST_UNAVAILABLE
+    } else {
+        cortexkit_role_llm_runner::errors::run_error_classes::HANDOVER_FAILED
+    };
     let mut error = cortexkit_role_llm_runner::run::RunError::new(
         class,
         "the prompt was never handed to the host",
@@ -897,6 +902,7 @@ impl Runner {
     /// each host call and checking the records again when it returns.
     async fn recover_session_once(&self, session_ref: &str) -> Result<(), Error> {
         let mut _guard = Some(self.lock(session_ref).await);
+        self.host_waiting(session_ref, None)?;
         let Some(mut session) = self
             .store
             .read(session_ref, |tx| tx.session::<SessionRecord>())?
@@ -958,6 +964,7 @@ impl Runner {
             .await?
         {
             if !failure.permanent {
+                self.host_waiting(session_ref, Some("host_start_failed"))?;
                 return Err(failure.into());
             }
             self.relaunch_failed(
@@ -1023,9 +1030,13 @@ impl Runner {
                     self.publish_billing_change(Some(billing::declared_part(&read)), &written)?;
                 }
             }
-            Err(failure) if !failure.permanent => return Err(failure.into()),
+            Err(failure) if !failure.permanent => {
+                self.host_waiting(session_ref, Some("host_start_failed"))?;
+                return Err(failure.into());
+            }
             Err(failure) => match self.host_for(&session)?.awaiting_reattach(&failure.reason) {
                 Some(waiting) => {
+                    self.host_waiting(session_ref, Some("host_unreachable"))?;
                     tracing::info!(target: "runner", session_ref, code = %failure.reason, "{waiting}");
                 }
                 // Nothing says this session resumes: it stays as it is, and its runs end
@@ -1156,6 +1167,7 @@ impl Runner {
         recovering: bool,
         guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<host::HostState, Error> {
+        self.host_waiting(session_ref, None)?;
         let Some(mut session) = self
             .store
             .read(session_ref, |tx| tx.session::<SessionRecord>())?
@@ -1178,6 +1190,7 @@ impl Runner {
                 .snapshot(session_ref, |tx| tx.content_locator())?
         {
             if crate::opencode2::server_endpoint(&server).is_none() {
+                self.host_waiting(session_ref, Some("host_unreachable"))?;
                 return Ok(host::HostState::Unknown);
             }
         }
@@ -1190,6 +1203,7 @@ impl Runner {
         }
 
         let Some(host) = session.host.clone() else {
+            self.host_waiting(session_ref, Some("host_unreachable"))?;
             return Ok(host::HostState::Unknown);
         };
         // A host its holder keeps outlived any restart: its runs end from its own evidence,
@@ -1238,6 +1252,7 @@ impl Runner {
                 }
                 Err(failure) => {
                     if !failure.permanent {
+                        self.host_waiting(session_ref, Some("host_start_failed"))?;
                         let error: Error = failure.into();
                         if !self
                             .recovery
@@ -1270,6 +1285,14 @@ impl Runner {
             }
             Err(_) => host::HostState::Unknown,
         };
+        if state == host::HostState::Unknown {
+            self.host_waiting(session_ref, Some("host_unreachable"))?;
+        } else if let Some(cause) = self
+            .host_for(&session)?
+            .unavailable_cause(&session.key, &host.id)
+        {
+            self.host_waiting(session_ref, Some(cause))?;
+        }
         // No step runs on an ended host, so no call of it is out. An idle host has none
         // running either, but only as of the read: a call handed out since then belongs
         // to a turn that started after it, and stays.
@@ -3445,6 +3468,9 @@ impl Runner {
             .unwrap_or_else(|p| p.into_inner())
             .remove(session_ref);
         let mut _guard = Some(guard);
+        if self.host_waiting(session_ref, None).is_err() {
+            return (Next::Now, false);
+        }
         let session = match self.session(session_ref) {
             Ok(Some(session)) => session,
             Ok(None) => return (Next::Gone, false),

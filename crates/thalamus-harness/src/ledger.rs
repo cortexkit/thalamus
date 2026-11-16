@@ -614,7 +614,18 @@ impl Ledger {
     }
 
     pub fn accept(&mut self, request: DeliveryRequest, now: Timestamp) -> Result<Admission> {
-        self.fenced(|tx| {
+        self.fenced(|tx| self.accept_in_transaction(tx, request, now))
+    }
+
+    /// Accept alongside a caller-owned fenced write to this ledger's store. This lets
+    /// a runner retire a delivery before a delayed adapter first records it, atomically
+    /// with the send's ending. Acceptance keeps the same identity checks as `accept`.
+    pub fn accept_in_transaction(
+        &self,
+        tx: &Transaction<'_>,
+        request: DeliveryRequest,
+        now: Timestamp,
+    ) -> Result<Admission> {
         crate::agent_data::writable(tx, &request.session)?;
         if let DeliveryCaller::Provider {
             provider, scope, ..
@@ -670,7 +681,6 @@ impl Ledger {
         Ok(Admission {
             receipt,
             created: true,
-        })
         })
     }
 

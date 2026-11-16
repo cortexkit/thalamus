@@ -2333,6 +2333,7 @@ impl Runner {
             first,
             accepted_at: self.now(),
             reconcile_deadline_ms: None,
+            host_wait: None,
             prompt: Some(prompt.clone()),
             client_message_id,
             route_decision_id: route_decision_id.clone(),

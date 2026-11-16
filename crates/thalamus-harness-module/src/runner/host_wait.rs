@@ -1,0 +1,186 @@
+//! A due prompt which has never left the runner cannot wait on a missing host forever.
+use super::*;
+use std::collections::BTreeSet;
+use thalamus_harness::ledger::ReceiptState;
+
+const WAIT_MS: u64 = 300_000;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct HostWait {
+    due_at_ms: u64,
+    cause: String,
+}
+
+impl Runner {
+    #[cfg(test)]
+    pub(crate) fn hold_host_handover_for_test(&self, reference: &str) {
+        assert!(self.begin_intake(reference));
+    }
+
+    /// Advance only an already recorded host wait in real-host tests. The clock-rule
+    /// tests use the injected runner clock; these tests avoid five minutes of wall time.
+    #[cfg(test)]
+    pub(crate) fn age_host_wait_for_test(&self, reference: &str, send_id: &str, elapsed: u64) {
+        self.store
+            .write(reference, |tx| {
+                let mut send: SendRecord = tx.send(send_id)?.expect("accepted send");
+                send.host_wait
+                    .as_mut()
+                    .expect("a proven host wait")
+                    .due_at_ms = self.now().saturating_sub(elapsed);
+                tx.put_send(send_id, &send)
+            })
+            .unwrap();
+    }
+
+    /// Record a host-only wait, or retire waits already recorded past their deadline.
+    /// Callers hold the session lock, including before any relaunch or hand-over. The
+    /// ledger lock fences retirement against an adapter claiming the same delivery.
+    pub(super) fn host_waiting(&self, reference: &str, cause: Option<&str>) -> Result<(), Error> {
+        if self.intake_running(reference) {
+            return Ok(());
+        }
+        let waiting = self.store.snapshot(reference, |tx| {
+            Ok(tx.live_sends::<SendRecord>()?.iter().any(|send| {
+                send.state == SendState::Accepted
+                    && send.delivered.is_none()
+                    && (cause.is_some() || send.host_wait.is_some())
+            }))
+        })?;
+        if !waiting {
+            return Ok(());
+        }
+        let now = self.now();
+        let ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
+        let notices = self.store.write(reference, |tx| {
+            let Some(session) = tx.session::<SessionRecord>()? else {
+                return Ok(Vec::new());
+            };
+            if session.expired_at.is_some()
+                || session.ended_reason.is_some()
+                || session.relaunch_failure.is_some()
+            {
+                return Ok(Vec::new());
+            }
+            let (_, transport) = tx.transport()?;
+            if !transport["refusal"].is_null() {
+                return Ok(Vec::new());
+            }
+            let mut sends: Vec<SendRecord> = tx.live_sends()?;
+            let mut runs: Vec<RunRecord> = tx.runs()?;
+            let busy = runs.iter().any(|run| {
+                run.lineage == session.lineage && matches!(run.state.as_str(), "active" | "paused")
+            });
+            let due_after = runs
+                .iter()
+                .filter(|run| run.lineage == session.lineage)
+                .filter_map(|run| run.ended_at)
+                .max()
+                .unwrap_or(0);
+            let first_start = sends
+                .iter()
+                .find(|send| {
+                    send.lineage == session.lineage
+                        && send.state == SendState::Accepted
+                        && send.delivered.is_none()
+                        && !send.delivery.is_empty()
+                        && runs.iter().any(|run| {
+                            run.run_id == send.run_id
+                                && run.send_id == send.send_id
+                                && run.state == "pending"
+                        })
+                })
+                .map(|send| send.send_id.clone());
+            let describe = self.delivery_describe(&session.harness);
+            let mut notices = Vec::new();
+            for send in &mut sends {
+                if send.lineage != session.lineage
+                    || send.state != SendState::Accepted
+                    || send.delivered.is_some()
+                    || send.not_delivered.is_some()
+                {
+                    continue;
+                }
+                let receipt = tx.delivery_receipt(&send.delivery_id)?;
+                let unhanded = match &receipt {
+                    Some(receipt) => receipt.state == ReceiptState::Accepted,
+                    None => send.prompt.is_some(),
+                };
+                if !unhanded {
+                    continue;
+                }
+                let run = runs.iter().find(|run| run.run_id == send.run_id);
+                let joining = send.delivery == "steer"
+                    && run.is_some_and(|run| run.state == "active" && run.send_id != send.send_id);
+                let own_pending =
+                    run.is_some_and(|run| run.send_id == send.send_id && run.state == "pending");
+                let ordered_due = send.delivery.is_empty()
+                    && send.ordered.as_ref().is_some_and(|order| {
+                        !order.withdraw_requested
+                            && !order.staged
+                            && !order.expires_at_ms.is_some_and(|at| now >= at)
+                            && super::delivery::choose(order, false, false, false, &describe)
+                                == Some(cortexkit_role_llm_runner::delivery_order::Mode::IdleStart)
+                    });
+                let first = first_start.as_ref().is_none_or(|id| id == &send.send_id);
+                if !joining && (busy || !first || (!own_pending && !ordered_due)) {
+                    continue;
+                }
+                if send.host_wait.is_none() {
+                    let Some(cause) = cause else { continue };
+                    send.host_wait = Some(HostWait {
+                        due_at_ms: send.accepted_at.max(if joining { 0 } else { due_after }),
+                        cause: cause.into(),
+                    });
+                    tx.put_send(&send.send_id, send)?;
+                }
+                let wait = send.host_wait.as_ref().expect("the host wait was recorded");
+                if now < wait.due_at_ms.saturating_add(WAIT_MS) {
+                    continue;
+                }
+                let cause = wait.cause.clone();
+                let retired = if receipt.is_none() {
+                    let Some(request) = send
+                        .prompt
+                        .as_deref()
+                        .and_then(|prompt| Self::delivery_request(&session, send, prompt))
+                    else {
+                        continue;
+                    };
+                    tx.retire_unadmitted(&ledger, request, now)?
+                } else {
+                    tx.retire_unhanded(&ledger, &send.delivery_id, now)?
+                };
+                match retired {
+                    store::Retired::Handed => continue,
+                    store::Retired::Now(notice) => notices.push(notice),
+                    store::Retired::Nothing => {}
+                }
+                let mut events = Vec::new();
+                let mut changed = BTreeSet::new();
+                super::events::not_delivered(
+                    send,
+                    &mut runs,
+                    cortexkit_role_llm_runner::send::REASON_HOST_UNAVAILABLE,
+                    Some(&cause),
+                    now,
+                    &mut events,
+                    &mut changed,
+                );
+                tx.put_send(&send.send_id, send)?;
+                for run in runs.iter().filter(|run| changed.contains(&run.run_id)) {
+                    tx.put_run_state(&run.run_id, run)?;
+                }
+                for event in events {
+                    tx.event(event);
+                }
+            }
+            Ok(notices)
+        })?;
+        drop(ledger);
+        for notice in notices {
+            notice.publish();
+        }
+        Ok(())
+    }
+}

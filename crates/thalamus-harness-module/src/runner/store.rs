@@ -897,6 +897,21 @@ impl Tx<'_> {
             _ => Ok(Retired::Handed),
         }
     }
+
+    /// Fence even a delivery whose adapter is still starting its host, before its
+    /// first ledger admission. Its later admission sees this terminal receipt.
+    pub fn retire_unadmitted(
+        &self,
+        ledger: &thalamus_harness::Ledger,
+        request: thalamus_harness::ledger::DeliveryRequest,
+        now: u64,
+    ) -> rusqlite::Result<Retired> {
+        let id = request.delivery_id.0.clone();
+        ledger
+            .accept_in_transaction(self.tx, request, thalamus_harness::ledger::Timestamp(now))
+            .map_err(ledger_error)?;
+        self.retire_unhanded(ledger, &id, now)
+    }
     /// (a send delivered with a tool result also carries its own entry's bytes).
     pub fn send_delivered<T: DeserializeOwned>(
         &self,

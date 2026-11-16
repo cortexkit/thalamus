@@ -1,0 +1,311 @@
+use super::*;
+use std::sync::atomic::Ordering;
+
+async fn unavailable() -> (Fixture, SendRecord, BTreeMap<String, String>) {
+    let mut f = held_fixture();
+    let send = recorded_and_never_handed(&f).await;
+    let keys = std::mem::take(&mut *f.host.keys.lock().unwrap());
+    *f.host.refuse.lock().unwrap() = Some(json!({"error":"resume_unsupported"}));
+    f.restart();
+    f.runner.recover().await.unwrap();
+    (f, send, keys)
+}
+
+async fn send_status(f: &Fixture, id: &str) -> Value {
+    f.call(&owner(), "session.send_status", json!({"send_id":id}))
+        .await
+        .unwrap()
+}
+
+async fn assert_retired(f: &Fixture, send: &SendRecord) {
+    let status = send_status(f, "held").await;
+    assert_eq!(status["state"], "not_delivered", "{status}");
+    assert_eq!(status["reason"], "host_unavailable");
+    assert!(status.get("delivered").is_none());
+    let ended = f
+        .call(&owner(), "run.result", json!({"run_id":send.run_id}))
+        .await
+        .unwrap();
+    assert_eq!(ended["state"], "error");
+    assert_eq!(ended["error"]["class"], "host_unavailable");
+    assert_eq!(ended["error"]["provider_code"], "provider_error");
+    assert_eq!(ended["error"]["cause"], "host_unreachable");
+    assert_eq!(given_to_host(f, "held prompt"), 0);
+}
+
+#[tokio::test]
+async fn host_unavailable_deadline_survives_restart_before_and_after_five_minutes() {
+    for restart_at in [240_000, 420_000] {
+        let (mut f, held, keys) = unavailable().await;
+        let accepted = held.accepted_at;
+        f.clock.store(accepted + restart_at, Ordering::SeqCst);
+        *f.host.refuse.lock().unwrap() = Some(json!({"error":"resume_unsupported"}));
+        f.restart();
+        f.runner.recover().await.unwrap();
+        f.runner.sweep().await;
+        if restart_at < 300_000 {
+            assert_eq!(send_status(&f, "held").await["state"], "pending");
+            f.clock.store(accepted + 299_999, Ordering::SeqCst);
+            f.runner.sweep().await;
+            assert_eq!(send_status(&f, "held").await["state"], "pending");
+            f.clock.store(accepted + 300_000, Ordering::SeqCst);
+            f.runner.sweep().await;
+        }
+        assert_retired(&f, &held).await;
+        let receipt = f
+            .ledger
+            .lock()
+            .unwrap()
+            .record(&DeliveryId(held.delivery_id.clone()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            receipt.state,
+            ReceiptState::NotSent {
+                reason: thalamus_harness::ledger::NotSentReason::NoLongerCurrent,
+            }
+        );
+        assert!(receipt.not_forwarded.is_none());
+        *f.host.keys.lock().unwrap() = keys;
+        f.observe(&owner().session_ref().unwrap()).await;
+        f.runner.sweep().await;
+        assert_retired(&f, &held).await;
+        assert_eq!(
+            send_record(&f, "held").delivery_id,
+            held.delivery_id,
+            "a timeout tombstone must not be retried under a new delivery id"
+        );
+        let events = f
+            .runner
+            .store
+            .events_after(&owner().session_ref().unwrap(), None, 1000)
+            .unwrap();
+        assert_eq!(events.iter().filter(|(_, event)| event["event"] == "run_ended"
+            && event["run_id"] == held.run_id).count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn host_unavailable_deadline_counts_from_due_time_not_an_older_acceptance() {
+    let f = held_fixture();
+    let reference = owner().session_ref().unwrap();
+    f.call(&owner(), "session.send", send("first turn", "first"))
+        .await
+        .unwrap();
+    f.observe(&reference).await;
+    f.host.refuse_deliveries.store(true, Ordering::SeqCst);
+    f.call(&owner(), "session.send", send("held prompt", "held"))
+        .await
+        .unwrap();
+    let held = send_record(&f, "held");
+    f.clock.store(held.accepted_at + 600_000, Ordering::SeqCst);
+    f.observe(&reference).await;
+    assert!(
+        send_record(&f, "held").host_wait.is_none(),
+        "a running turn is not a host wait"
+    );
+    f.host.answer(&f.host.only(), "first answer");
+    f.observe(&reference).await;
+    let due = f.runner.now();
+    f.host.keys.lock().unwrap().clear();
+    f.observe(&reference).await;
+    f.clock.store(due + 299_999, Ordering::SeqCst);
+    f.runner.sweep().await;
+    assert_eq!(send_status(&f, "held").await["state"], "pending");
+    f.clock.store(due + 300_000, Ordering::SeqCst);
+    f.runner.sweep().await;
+    assert_retired(&f, &held).await;
+}
+
+#[tokio::test]
+async fn host_unavailable_send_handed_at_minute_four_never_times_out() {
+    let (f, held, keys) = unavailable().await;
+    f.clock.store(held.accepted_at + 240_000, Ordering::SeqCst);
+    *f.host.keys.lock().unwrap() = keys;
+    f.observe(&owner().session_ref().unwrap()).await;
+    assert_eq!(given_to_host(&f, "held prompt"), 1);
+    f.clock.store(held.accepted_at + 900_000, Ordering::SeqCst);
+    f.runner.sweep().await;
+    assert_ne!(send_status(&f, "held").await["state"], "not_delivered");
+    assert_eq!(given_to_host(&f, "held prompt"), 1);
+}
+
+#[tokio::test]
+async fn host_unavailable_joining_steer_retires_without_ending_the_shared_active_run() {
+    let f = held_fixture();
+    let reference = owner().session_ref().unwrap();
+    let first = f
+        .call(&owner(), "session.send", send("first turn", "first"))
+        .await
+        .unwrap();
+    f.observe(&reference).await;
+    let before = receipt(&f, &first["run_id"]);
+    f.host.refuse_deliveries.store(true, Ordering::SeqCst);
+    let mut steer = send("unhanded steer", "steer");
+    steer["delivery"] = json!("steer");
+    f.call(&owner(), "session.send", steer).await.unwrap();
+    let accepted = send_record(&f, "steer").accepted_at;
+    f.host.keys.lock().unwrap().clear();
+    f.observe(&reference).await;
+    f.clock.store(accepted + 300_000, Ordering::SeqCst);
+    f.runner.sweep().await;
+    let status = send_status(&f, "steer").await;
+    assert_eq!(status["state"], "not_delivered", "{status}");
+    assert_eq!(status["reason"], "host_unavailable");
+    assert_eq!(run_state(&f, &first["run_id"]), "active");
+    assert_eq!(receipt(&f, &first["run_id"]), before);
+    assert_eq!(given_to_host(&f, "unhanded steer"), 0);
+}
+
+#[tokio::test]
+async fn host_unavailable_unrelated_waits_and_unknown_handover_are_not_deadlines() {
+    for blocked in ["paused", "refusal", "unknown_handover"] {
+        let (f, held, _) = unavailable().await;
+        let reference = owner().session_ref().unwrap();
+        match blocked {
+            "paused" => f
+                .runner
+                .store
+                .write(&reference, |tx| {
+                    let mut run: RunRecord = tx.run(&held.run_id)?.unwrap();
+                    run.state = "paused".into();
+                    tx.put_run(&held.run_id, &run)
+                })
+                .unwrap(),
+            "refusal" => f
+                .runner
+                .store
+                .write(&reference, |tx| {
+                    tx.put_transport(&json!({"refusal":{"code":"context_ceiling"}}))?;
+                    Ok(())
+                })
+                .unwrap(),
+            _ => {
+                let session = f.runner.session(&reference).unwrap().unwrap();
+                let request = Runner::delivery_request(&session, &held, "held prompt").unwrap();
+                let mut ledger = f.ledger.lock().unwrap();
+                ledger
+                    .accept(request, thalamus_harness::ledger::Timestamp(f.runner.now()))
+                    .unwrap();
+                ledger
+                    .transition(
+                        &DeliveryId(held.delivery_id.clone()),
+                        ReceiptState::HandedToHost,
+                        thalamus_harness::ledger::Timestamp(f.runner.now()),
+                    )
+                    .unwrap();
+                ledger
+                    .transition(
+                        &DeliveryId(held.delivery_id.clone()),
+                        ReceiptState::OutcomeUnknown,
+                        thalamus_harness::ledger::Timestamp(f.runner.now()),
+                    )
+                    .unwrap();
+            }
+        }
+        f.clock.store(held.accepted_at + 600_000, Ordering::SeqCst);
+        f.runner.sweep().await;
+        assert!(send_record(&f, "held").not_delivered.is_none(), "{blocked}");
+    }
+}
+
+#[tokio::test]
+async fn host_unavailable_only_times_out_an_ordered_send_that_can_start_now() {
+    for mode in ["idle_start", "steer"] {
+        let mut f = held_fixture();
+        let reference = owner().session_ref().unwrap();
+        f.call(&owner(), "session.send", send("first", "first"))
+            .await
+            .unwrap();
+        f.observe(&reference).await;
+        f.host.answer(&f.host.only(), "done");
+        f.observe(&reference).await;
+        assert!(f.runner.begin_intake(&reference));
+        let mut params = send("ordered prompt", "ordered");
+        params["delivery"] = json!([mode]);
+        f.call(&owner(), "session.send", params).await.unwrap();
+        let accepted = send_record(&f, "ordered").accepted_at;
+        f.host.keys.lock().unwrap().clear();
+        *f.host.refuse.lock().unwrap() = Some(json!({"error":"resume_unsupported"}));
+        f.restart();
+        f.runner.recover().await.unwrap();
+        f.clock.store(accepted + 300_000, Ordering::SeqCst);
+        f.runner.sweep().await;
+        let status = send_status(&f, "ordered").await;
+        if mode == "idle_start" {
+            assert_eq!(status["state"], "not_delivered", "{status}");
+            assert_eq!(status["reason"], "host_unavailable");
+        } else {
+            assert_eq!(
+                status["state"], "pending",
+                "a steer-only send waits for a turn: {status}"
+            );
+        }
+        assert_eq!(given_to_host(&f, "ordered prompt"), 0);
+    }
+}
+
+#[tokio::test]
+async fn host_unavailable_reply_bodies_recorded() {
+    use sha2::{Digest, Sha256};
+    let (f, held, keys) = unavailable().await;
+    f.clock.store(held.accepted_at + 300_000, Ordering::SeqCst);
+    f.runner.sweep().await;
+    assert_retired(&f, &held).await;
+    *f.host.keys.lock().unwrap() = keys;
+    let dispatch = |method: &str, params: Value| {
+        let runner = f.runner.clone();
+        let request = json!({"method":method,"params":params}).to_string();
+        async move { runner.dispatch(&owner(), request.as_bytes()).await.unwrap() }
+    };
+    let status = dispatch("session.send_status", json!({"send_id":"held"})).await;
+    let _: cortexkit_role_llm_runner::send::SendReply = serde_json::from_str(&status).unwrap();
+    let run_status = dispatch("run.status", json!({"run_id":held.run_id})).await;
+    let _: cortexkit_role_llm_runner::run::RunStatus = serde_json::from_str(&run_status).unwrap();
+    let result = dispatch("run.result", json!({"run_id":held.run_id})).await;
+    let _: cortexkit_role_llm_runner::run::RunResult = serde_json::from_str(&result).unwrap();
+    let repeat = dispatch("session.send", send("held prompt", "held")).await;
+    assert_eq!(repeat, status);
+    let mut subscription = f
+        .runner
+        .subscribe(
+            &owner(),
+            &json!({"from":cortexkit_role_llm_runner::subscribe::SubscribeFrom::Start}),
+        )
+        .await
+        .unwrap();
+    let mut frames = Vec::new();
+    for _ in 0..4 {
+        frames.extend(f.runner.poll_later(&mut subscription).await.unwrap());
+    }
+    let frame = frames
+        .into_iter()
+        .find(|frame| {
+            frame["event"]["type"] == "run_finished" && frame["event"]["run_id"] == held.run_id
+        })
+        .expect("the session subscriber sees the run end");
+    let event = serde_json::to_string(&frame).unwrap();
+    let _: cortexkit_role_llm_runner::subscribe::SubscribeEvent =
+        serde_json::from_str(&event).unwrap();
+    let Some(directory) = std::env::var_os("THALAMUS_HOST_UNAVAILABLE_SAMPLES") else {
+        return;
+    };
+    let directory = std::path::PathBuf::from(directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let commit = std::env::var("THALAMUS_SAMPLE_COMMIT").expect("sample source commit");
+    let readme = format!("# Host-unavailable reply bodies, version 1\n\nRecorded from commit `{commit}` by `host_unavailable_reply_bodies_recorded`.\nThe test drives real Runner dispatch, its durable sweep, and session subscription,\nwith an in-memory host and synthetic session, send, message and run identifiers.\nNo live store, account, project or person's words were used.\n\nThe send was accepted, never handed over, then retired after its stored five-minute\ndeadline while its host was unreachable. Reattaching does not deliver it.\nThe run ends once, error class `host_unavailable`, provider code `provider_error`,\ncause `host_unreachable`. `session.send_status` and a same-id replay are final\n`not_delivered` with reason `host_unavailable`, without a delivery receipt.\nThe subscriber receives the ordinary `run_finished` event for this ending.\nThese new bodies require reader acceptance before a producer card ships.\n\nFiles are unmodified dispatch bodies (no trailing newline). SHA256SUMS includes\nthis README and every JSON body. Regenerate on Linux from this commit with\n`THALAMUS_HOST_UNAVAILABLE_SAMPLES=<output-dir> THALAMUS_SAMPLE_COMMIT={commit} cargo test --locked -p thalamus-harness-module --features test-support --lib runner::tests::held_hosts::host_unavailable::host_unavailable_reply_bodies_recorded -- --exact`.\n");
+    let bodies = [
+        ("01-session-send-status.json", status),
+        ("02-run-status.json", run_status),
+        ("03-run-result.json", result),
+        ("04-session-run-finished-event.json", event),
+        ("05-same-send-id-replay.json", repeat),
+        ("README.md", readme),
+    ];
+    let mut checksums = String::new();
+    for (name, body) in bodies {
+        std::fs::write(directory.join(name), &body).unwrap();
+        checksums.push_str(&format!("{:x}  {name}\n", Sha256::digest(body.as_bytes())));
+    }
+    std::fs::write(directory.join("SHA256SUMS"), checksums).unwrap();
+}

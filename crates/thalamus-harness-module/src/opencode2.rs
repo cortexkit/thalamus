@@ -3374,6 +3374,8 @@ impl Host for Opencode2Host {
             .session(key)
             .filter(|session| *session == request.session)
             .ok_or(DeliverError::SessionGone)?;
+        #[cfg(test)]
+        crate::runner::host::pause_admission(&request.delivery_id.0).await;
         let client = self
             .client()
             .await

@@ -40,6 +40,7 @@ mod hook_times;
 pub mod host;
 pub(crate) mod host_journal;
 mod host_parts;
+mod host_wait;
 mod io_phase;
 mod lifecycle;
 mod lineage;
@@ -1586,6 +1587,10 @@ pub(crate) struct SendRecord {
     pub accepted_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconcile_deadline_ms: Option<u64>,
+    /// The due time and failure of a never-handed send waiting only on its host.
+    /// Kept across restarts so recovering a host cannot restart the five-minute wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_wait: Option<host_wait::HostWait>,
     /// The prompt, kept only until the host ledger holds it in a receipt, so a crash
     /// between this record and the handoff can still hand it over.
     #[serde(default, skip_serializing_if = "Option::is_none")]

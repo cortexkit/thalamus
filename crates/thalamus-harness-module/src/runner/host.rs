@@ -12,6 +12,29 @@ use thalamus_harness::{
     read_surface::{ReadError, Usage},
 };
 
+/// Hold an adapter before it starts or reaches its host, before ledger admission.
+/// Tests use this to race a durable timeout against a delayed host connection.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct AdmissionPause {
+    pub reached: tokio::sync::Notify,
+    pub go: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+pub(crate) static ADMISSION_PAUSES: std::sync::Mutex<
+    std::collections::BTreeMap<String, std::sync::Arc<AdmissionPause>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+pub(crate) async fn pause_admission(id: &str) {
+    let pause = ADMISSION_PAUSES.lock().unwrap().remove(id);
+    if let Some(pause) = pause {
+        pause.reached.notify_one();
+        pause.go.notified().await;
+    }
+}
+
 /// Everything one host launch needs. It is stored with the session so a module restart
 /// can relaunch the same native session with the same frozen settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -588,6 +611,12 @@ pub trait Host: Send + Sync {
         stamp: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Result<Launched, Value>;
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError>;
+    /// In-memory evidence that only a transient host failure holds a due send. The
+    /// runner stores the deadline, so losing this evidence on restart does not reset
+    /// the wait; the first failed start attempt records the evidence again.
+    fn unavailable_cause(&self, _key: &str, _session: &SessionId) -> Option<&'static str> {
+        None
+    }
     async fn prepare_ids(
         &self,
         key: &str,

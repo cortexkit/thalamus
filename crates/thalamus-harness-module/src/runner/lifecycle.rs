@@ -479,6 +479,7 @@ impl Runner {
         reference: &str,
         guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<Option<SessionRecord>, Refusal> {
+        self.host_waiting(reference, None)?;
         let Some(mut session) = self.session(reference)? else {
             return Ok(None);
         };
@@ -500,6 +501,7 @@ impl Runner {
                     self.relaunch_failed(reference, &mut session, &failure.reason, None)?;
                     return Ok(Some(session));
                 }
+                self.host_waiting(reference, Some("host_start_failed"))?;
                 return Err(Refusal::transient("parked host could not be resumed"));
             }
             session.relaunch_failure = None;

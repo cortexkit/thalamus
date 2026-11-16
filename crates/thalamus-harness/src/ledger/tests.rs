@@ -371,6 +371,71 @@ fn caller_transaction_rollback_discards_receipt_and_notification() {
         })
         .unwrap();
 }
+
+#[test]
+fn caller_transaction_acceptance_retires_before_a_delayed_adapter_and_rolls_back_atomically() {
+    let store = scratch_store();
+    let mut ledger = Ledger::open(store.store.clone(), HoldLimit(100)).unwrap();
+    let retired = request("retired-before-admission");
+    let changes = record_changes(&mut ledger);
+    let notification = store
+        .with_conn_fenced(|tx| {
+            assert!(
+                ledger
+                    .accept_in_transaction(tx, retired.clone(), Timestamp(10))
+                    .unwrap()
+                    .created
+            );
+            Ok(ledger
+                .transition_in_transaction(
+                    tx,
+                    &retired.delivery_id,
+                    ReceiptState::NotSent {
+                        reason: NotSentReason::NoLongerCurrent,
+                    },
+                    Timestamp(10),
+                )
+                .unwrap())
+        })
+        .unwrap();
+    assert!(changes.lock().unwrap().is_empty());
+    notification.publish();
+    let delayed = ledger.accept(retired.clone(), Timestamp(20)).unwrap();
+    assert!(!delayed.created);
+    assert_eq!(
+        delayed.receipt.state,
+        ReceiptState::NotSent {
+            reason: NotSentReason::NoLongerCurrent
+        }
+    );
+    assert!(delayed.receipt.not_forwarded.is_none());
+    let mut changed = retired.clone();
+    changed.text.push_str("different");
+    assert!(matches!(
+        ledger.accept(changed, Timestamp(20)),
+        Err(LedgerError::Refused(LedgerRefusal::DeliveryIdTextMismatch))
+    ));
+    let rolled_back = request("rolled-back-admission");
+    let result = store.with_conn_fenced::<()>(|tx| {
+        ledger
+            .accept_in_transaction(tx, rolled_back.clone(), Timestamp(10))
+            .unwrap();
+        let _notification = ledger
+            .transition_in_transaction(
+                tx,
+                &rolled_back.delivery_id,
+                ReceiptState::NotSent {
+                    reason: NotSentReason::NoLongerCurrent,
+                },
+                Timestamp(10),
+            )
+            .unwrap();
+        Err(rusqlite::Error::InvalidQuery)
+    });
+    assert!(result.is_err());
+    assert!(ledger.record(&rolled_back.delivery_id).unwrap().is_none());
+    assert_eq!(changes.lock().unwrap().len(), 1);
+}
 fn outbox_rows(store: &SqliteStore) -> i64 {
     store
         .with_conn(|c| c.query_row("SELECT count(*) FROM harness_outbox", [], |r| r.get(0)))

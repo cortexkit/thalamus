@@ -11,6 +11,8 @@ use thalamus_harness::ledger::{Receipt, ReceiptState};
 
 #[path = "tests_held_hosts/admission.rs"]
 mod admission;
+#[path = "tests_held_hosts/host_unavailable.rs"]
+mod host_unavailable;
 
 /// A persisted legacy queue from a build that posted busy sends to the host's inbox.
 /// New sends stay runner-held, but an existing handed receipt must still survive a
