@@ -197,6 +197,8 @@ async fn an_undo_behind_the_cut(shape: Shape, kind: Kind) -> Value {
     for entry in notice["entries"].as_array().into_iter().flatten() {
         assert!(entry["ordinal"].as_u64().unwrap() >= from, "{entry}");
     }
+    // The session's newest message as the undo left it, not an emptied session.
+    assert_eq!(notice["newest"]["ordinal"], from, "{notice}");
     let stored = rig.stored();
     assert!(stored.views.applied.is_none());
     assert!(stored.views.base.is_none());

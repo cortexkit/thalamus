@@ -2,9 +2,9 @@
 //! from the host (an undo reached behind it), or an edit of it names a message outside
 //! the window the runner reads. The runner never reads the session from its start to
 //! settle either. It drops the view, tells the provider why in its next notice
-//! (`view_refused`), and reads go on from the newest message its index holds before the
-//! change ([`crate::neutral::views::Views::anchor`]), so the notice and the provider's
-//! reads page through the index as they do below any window.
+//! (`view_refused`), and reads go on from just before the newest message its index holds
+//! from before the change ([`crate::neutral::views::Views::anchor`]), so the notice and
+//! the provider's reads page through the index as they do below any window.
 
 use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_compaction::view::{EditOp, View, ViewRefusal};
@@ -37,11 +37,11 @@ impl Runner {
 
     /// Message `gone`, a cut the session's views or reads start at, is no longer on the
     /// session's path in its host. Drop the views it belongs to, telling the provider
-    /// (`view_refused`, `unknown_message` naming it), and report the history from the
-    /// change on as changed (`transcript_changed`). Reads then start after the newest host
-    /// message the index holds before the change: the change is where the session's newest
-    /// history rewrite (an undo) says it starts, and never later than the window that
-    /// started at `gone`. The provider's notice is sent at once.
+    /// (`view_refused`, `unknown_message` naming it), and report the history as changed
+    /// (`transcript_changed`) from the newest host message the index holds before the
+    /// change on. Reads then start just before that message. The change is where the
+    /// session's newest history rewrite (an undo) says it starts, and never later than
+    /// the window that started at `gone`. The provider's notice is sent at once.
     pub(super) async fn drop_gone(
         &self,
         session_ref: &str,
@@ -82,15 +82,24 @@ impl Runner {
                 "a view's cut left the session's history, and no record says where the history changed",
             ));
         };
-        let anchor = self
+        // Reads start one message before the newest the change kept, so the window holds
+        // that message: the provider's notice names it as the session's newest entry, as
+        // the change left it, rather than reporting an empty session.
+        let (kept, anchor) = self
             .store
             .read(session_ref, |tx| {
-                Ok(tx
-                    .host_entries_between(&lineage, 0, bound, 1)?
-                    .pop()
-                    .map(|entry| entry.mid))
+                let mut newest = tx
+                    .host_entries_between(&lineage, 0, bound, 2)?
+                    .into_iter()
+                    .map(|entry| entry.mid);
+                Ok((newest.next(), newest.next()))
             })
             .map_err(|error| unavailable(format!("the runner store is unreadable: {error}")))?;
+        if kept.as_deref() == Some(gone) || anchor.as_deref() == Some(gone) {
+            return Err(unavailable(
+                "a cut left the session's history, but the runner's index still holds it",
+            ));
+        }
         let anchored = match &anchor {
             Some(mid) => self.indexed_ordinal(session_ref, session, mid)?,
             None => Some(0),
@@ -106,9 +115,12 @@ impl Runner {
                 ));
             }
         }
-        let from = anchored.map(|at| at + 1);
+        let from = match &kept {
+            Some(mid) => self.indexed_ordinal(session_ref, session, mid)?,
+            None => Some(1),
+        };
         tracing::warn!(target: "compaction", session = session_ref, gone, anchor = anchor.as_deref(),
-            from_ordinal = from, applied = applied.as_ref().map(|(version, _)| *version),
+            kept = kept.as_deref(), from_ordinal = from, applied = applied.as_ref().map(|(version, _)| *version),
             pending = pending.as_ref().map(|(version, _)| *version),
             "a cut left the session's history; its views are dropped and reads start after the newest message before the change");
         compaction

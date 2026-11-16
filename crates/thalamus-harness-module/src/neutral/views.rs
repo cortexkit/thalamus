@@ -80,7 +80,8 @@ pub struct Views {
     /// The message reads of the session start after while it has no window
     /// ([`Self::base`]): set when the applied view went with its window, to that window's
     /// cut when it is still on the session's path, or, when an undo removed the cut, to
-    /// the newest message the runner's index holds before the change. A notice and the
+    /// the message before the newest one the runner's index holds from before the change,
+    /// so the window holds that newest message. A notice and the
     /// provider's reads then page from here through the index instead of from the
     /// session's start. Cleared once a view's cut gives the session a window again. A
     /// build that doesn't know the field ignores it.
