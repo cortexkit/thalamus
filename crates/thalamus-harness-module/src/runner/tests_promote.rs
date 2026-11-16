@@ -368,3 +368,203 @@ async fn promote_refuses_bad_requests_strangers_and_undeclared_harnesses() {
     assert_eq!(stored_send(&f, "queued").delivery, "");
     assert_eq!(user_rows_saying(&f, "Guarded words"), 0);
 }
+
+const SAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/test-vectors/send-promote-v1");
+
+/// `method` with `params` dispatched as `binding`, as the sample records it: the request,
+/// and the reply body or the refusal's `{code, message, detail}`.
+async fn sample(f: &Fixture, binding: &crate::runner::Binding, method: &str, params: Value) -> Value {
+    let body = json!({"method": method, "params": params}).to_string();
+    match f.runner.dispatch(binding, body.as_bytes()).await {
+        Ok(text) => json!({"request": params, "reply": serde_json::from_str::<Value>(&text).unwrap()}),
+        Err(refusal) => json!({"request": params, "refusal": refusal}),
+    }
+}
+
+/// Check `samples` against the published set, byte for byte, with its `SHA256SUMS`. With
+/// `THALAMUS_RECORD_DIR` set (relative to the repository root) they are written there
+/// instead, with the published README and the sums: only to publish a new set, never to
+/// change this one, which Occipital pins.
+fn pin_samples(samples: &[(&str, String)]) {
+    use sha2::{Digest, Sha256};
+    let published = std::path::Path::new(SAMPLES);
+    let record_dir = std::env::var_os("THALAMUS_RECORD_DIR").map(|dir| {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(dir)
+    });
+    if let Some(dir) = &record_dir {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let mut sums = String::new();
+    for (name, text) in samples {
+        match &record_dir {
+            Some(dir) => std::fs::write(dir.join(name), text).unwrap(),
+            None => assert_eq!(
+                std::fs::read_to_string(published.join(name)).unwrap(),
+                *text,
+                "{name} differs from what the runner answers; publish a new sample version"
+            ),
+        }
+        sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(text.as_bytes())));
+    }
+    let readme = std::fs::read(published.join("README.md")).unwrap();
+    sums.push_str(&format!("{:x}  README.md\n", Sha256::digest(&readme)));
+    match record_dir {
+        Some(dir) => {
+            std::fs::write(dir.join("README.md"), readme).unwrap();
+            std::fs::write(dir.join("SHA256SUMS"), sums).unwrap();
+        }
+        None => assert_eq!(
+            std::fs::read_to_string(published.join("SHA256SUMS")).unwrap(),
+            sums
+        ),
+    }
+}
+
+/// The published `send-promote-v1` samples: `session.promote` request and reply bodies
+/// for every outcome and refusal this runner gives, and each host's `role.describe`
+/// declaring `send_promote`. Each reply decodes under the contract's own types, and each
+/// accepted request passes its check.
+#[tokio::test]
+async fn send_promote_samples_are_pinned() {
+    use cortexkit_role_llm_runner::{describe::check_describe, promote};
+    let pretty = |value: &Value| serde_json::to_string_pretty(value).unwrap() + "\n";
+    let mut samples: Vec<(&str, String)> = Vec::new();
+
+    let f = fixture();
+    f.host.delivered_steers.store(true, Ordering::SeqCst);
+    running(&f).await;
+    queued(&f, "queued-1", "Send this now", json!({})).await;
+    let promoted = sample(
+        &f,
+        &owner(),
+        "session.promote",
+        json!({"send_id": "queued-1", "request_id": "promote-1"}),
+    )
+    .await;
+    assert_eq!(promoted["reply"], json!({"outcome": "promoted"}));
+    let repeated = sample(
+        &f,
+        &owner(),
+        "session.promote",
+        json!({"send_id": "queued-1", "request_id": "promote-1"}),
+    )
+    .await;
+    assert_eq!(repeated["reply"], promoted["reply"]);
+    f.call(&owner(), "session.send", send("Legacy queued", "legacy-1"))
+        .await
+        .unwrap();
+    let delivered = sample(
+        &f,
+        &owner(),
+        "session.promote",
+        json!({"send_id": "legacy-1", "request_id": "promote-2"}),
+    )
+    .await;
+    assert_eq!(delivered["reply"], json!({"outcome": "delivered"}));
+    let not_queued = sample(
+        &f,
+        &owner(),
+        "session.promote",
+        json!({"send_id": "never-sent", "request_id": "promote-3"}),
+    )
+    .await;
+    assert_eq!(not_queued["reply"], json!({"outcome": "not_queued"}));
+    let reused = sample(
+        &f,
+        &owner(),
+        "session.promote",
+        json!({"send_id": "legacy-1", "request_id": "promote-1"}),
+    )
+    .await;
+    assert_eq!(reused["refusal"]["code"], "request_id_reuse");
+    let invalid = sample(
+        &f,
+        &owner(),
+        "session.promote",
+        json!({"send_id": "queued-1", "request_id": "promote-4", "session": "s2"}),
+    )
+    .await;
+    assert_eq!(invalid["refusal"]["code"], "invalid_params");
+    let stranger = sample(
+        &f,
+        &binding_as("stranger"),
+        "session.promote",
+        json!({"send_id": "queued-1", "request_id": "promote-5"}),
+    )
+    .await;
+    assert_eq!(stranger["refusal"]["code"], "scope_owner_mismatch");
+    let mut elsewhere = owner();
+    elsewhere.identity = subc_protocol::BindIdentity::new("opencode", "s1");
+    let unsupported = sample(
+        &f,
+        &elsewhere,
+        "session.promote",
+        json!({"send_id": "queued-1", "request_id": "promote-6"}),
+    )
+    .await;
+    assert_eq!(unsupported["refusal"]["code"], "unsupported");
+
+    // No run active: the run's end is recorded while the host still works.
+    let idle = fixture();
+    let idle_run = running(&idle).await;
+    queued(&idle, "queued-2", "Later words", json!({})).await;
+    let mut run: RunRecord = idle
+        .runner
+        .store
+        .read(&reference(), |tx| tx.run(idle_run.as_str().unwrap()))
+        .unwrap()
+        .unwrap();
+    run.state = "completed".into();
+    idle.runner
+        .store
+        .write(&reference(), |tx| tx.put_run_state(&run.run_id, &run))
+        .unwrap();
+    let no_active_run = sample(
+        &idle,
+        &owner(),
+        "session.promote",
+        json!({"send_id": "queued-2", "request_id": "promote-7"}),
+    )
+    .await;
+    assert_eq!(
+        no_active_run["reply"],
+        json!({"outcome": "not_promoted", "reason": "no_active_run"})
+    );
+
+    for case in [
+        &promoted,
+        &repeated,
+        &delivered,
+        &not_queued,
+        &no_active_run,
+    ] {
+        let request = case["request"].as_object().unwrap();
+        assert!(promote::check_request(request).is_ok(), "{case}");
+        let _: promote::PromoteReply = serde_json::from_value(case["reply"].clone()).unwrap();
+    }
+    samples.extend([
+        ("01-promoted.json", pretty(&promoted)),
+        ("02-repeated-request.json", pretty(&repeated)),
+        ("03-delivered.json", pretty(&delivered)),
+        ("04-not-queued.json", pretty(&not_queued)),
+        ("05-not-promoted-no-active-run.json", pretty(&no_active_run)),
+        ("06-refused-request-id-reuse.json", pretty(&reused)),
+        ("07-refused-invalid-params.json", pretty(&invalid)),
+        ("08-refused-scope-owner-mismatch.json", pretty(&stranger)),
+        ("09-refused-unsupported.json", pretty(&unsupported)),
+    ]);
+    for (name, describe) in [
+        ("10-role-describe-opencode2.json", crate::runner::describe_opencode2()),
+        ("11-role-describe-pi.json", crate::runner::describe_pi()),
+        ("12-role-describe-claude-code.json", crate::runner::describe_claude_code()),
+    ] {
+        let checked = check_describe(&describe).unwrap_or_else(|problems| panic!("{problems:?}"));
+        assert!(checked.declares(cortexkit_role_llm_runner::capabilities::SEND_PROMOTE));
+        let mut describe = describe;
+        describe["implementation_version"] = json!("<v>");
+        samples.push((name, pretty(&describe)));
+    }
+    pin_samples(&samples);
+}
