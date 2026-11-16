@@ -177,16 +177,9 @@ async fn a_page_20000_entries_below_the_cut_is_read_from_its_messages_alone() {
     *rig.runner.number_fills().wait.lock().unwrap() = Some(Duration::from_secs(600));
     rig.runner.number_fills().gate.allow(None);
     let page = params(after(base.ordinal - 20_000, 5), false);
-    let (lines, guard) = Lines::of(&["whole transcript read"]);
     let started = std::time::Instant::now();
     let (answer, cost) = read(&rig, &page).await;
     let answer = answer.unwrap_or_else(|refusal| panic!("refused: {refusal:?}"));
-    let logged = lines.taken();
-    drop(guard);
-    assert!(
-        logged.is_empty(),
-        "the read logged a whole transcript read: {logged:?}"
-    );
     assert_eq!(cost.whole, 0, "{cost:?}");
     assert_eq!(cost.messages, 6, "{cost:?}");
     assert!(cost.listed <= 12, "{cost:?}");

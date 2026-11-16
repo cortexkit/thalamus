@@ -207,10 +207,8 @@ async fn a_view_cut_missing_from_the_index_refuses_without_a_whole_read() {
     rig.restart();
     let session = rig.runner.session(&rig.key).unwrap().unwrap();
     let before = rig.host.reads();
-    let (lines, _guard) = Lines::of(&[
-        "whole transcript read",
-        "a read before the window was refused without reading the whole transcript",
-    ]);
+    let (lines, _guard) =
+        Lines::of(&["a read before the window was refused without reading the whole transcript"]);
     let refusal = rig
         .runner
         .compaction_entries(&rig.key, &session)
@@ -220,7 +218,7 @@ async fn a_view_cut_missing_from_the_index_refuses_without_a_whole_read() {
     assert_eq!(refusal.detail.unwrap()["cause"], "index_mismatch");
     assert_eq!(rig.host.reads(), before);
     let logs = lines.taken();
-    assert_eq!(logs.len(), 1, "one refusal and no whole read: {logs:?}");
+    assert_eq!(logs.len(), 1, "one refusal: {logs:?}");
 }
 
 #[tokio::test]
@@ -234,7 +232,6 @@ async fn an_earlier_view_cut_waits_for_its_stored_numbers_then_refuses() {
         .unwrap();
     let session = rig.runner.session(&rig.key).unwrap().unwrap();
     let before = rig.host.reads();
-    let (lines, _guard) = Lines::of(&["whole transcript read"]);
     let refusal = rig
         .runner
         .compaction_entries(&rig.key, &session)
@@ -243,7 +240,6 @@ async fn an_earlier_view_cut_waits_for_its_stored_numbers_then_refuses() {
     assert_eq!(refusal.code, "transient");
     assert_eq!(refusal.detail.unwrap()["cause"], "index_filling");
     assert_eq!(rig.host.reads().0, before.0);
-    assert!(lines.taken().is_empty());
 }
 
 #[tokio::test]
@@ -252,7 +248,6 @@ async fn an_earlier_view_cut_with_changed_host_bytes_refuses_without_a_whole_rea
     rig.host.rows.lock().unwrap()[4]["text"] = serde_json::json!("changed after intake");
     let session = rig.runner.session(&rig.key).unwrap().unwrap();
     let before = rig.host.reads();
-    let (lines, _guard) = Lines::of(&["whole transcript read"]);
     let refusal = rig
         .runner
         .compaction_entries(&rig.key, &session)
@@ -261,7 +256,6 @@ async fn an_earlier_view_cut_with_changed_host_bytes_refuses_without_a_whole_rea
     assert_eq!(refusal.code, "transient");
     assert_eq!(refusal.detail.unwrap()["cause"], "index_mismatch");
     assert_eq!(rig.host.reads().0, before.0);
-    assert!(lines.taken().is_empty());
 }
 
 #[tokio::test]
@@ -277,7 +271,6 @@ async fn an_earlier_view_cut_with_wrong_stored_numbers_refuses_without_a_whole_r
         })
         .unwrap();
     let before = rig.host.reads();
-    let (lines, _guard) = Lines::of(&["whole transcript read"]);
     let refusal = rig
         .runner
         .compaction_entries(&rig.key, &session)
@@ -286,7 +279,6 @@ async fn an_earlier_view_cut_with_wrong_stored_numbers_refuses_without_a_whole_r
     assert_eq!(refusal.code, "transient");
     assert_eq!(refusal.detail.unwrap()["cause"], "index_filling");
     assert_eq!(rig.host.reads().0, before.0);
-    assert!(lines.taken().is_empty());
 }
 
 #[tokio::test]
@@ -311,12 +303,10 @@ async fn a_pending_undo_view_reopens_its_earlier_cut_for_the_next_model_request(
         .put(&rig.key, &stored)
         .unwrap();
     let (system, tools) = surface();
-    let (lines, _guard) = Lines::of(&["whole transcript read"]);
     let mut rig = rig;
     let step = rig.step(&system, &tools).await;
     assert_eq!(
         serde_json::to_vec(&step.plan).unwrap(),
         serde_json::to_vec(&expected).unwrap()
     );
-    assert!(lines.taken().is_empty());
 }

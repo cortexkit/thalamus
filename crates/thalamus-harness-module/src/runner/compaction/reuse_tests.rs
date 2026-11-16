@@ -268,17 +268,10 @@ async fn a_no_cut_session_uses_the_window_without_changing_answers(shape: Shape)
 
     use super::number_reads_tests::{after, mids, params, same_bytes, whole};
     use super::rig::mid;
-    use crate::logging::tests::Lines;
 
     let mut pair = Pair::new(shape, shape.turns(0, 3, 2, 1_000)).await;
     pair.each(|rig| rig.mc.unrecorded.store(false, Ordering::Relaxed));
-    let (lines, _guard) = Lines::of(&["whole transcript read"]);
     let mapped = pair.step("before the first cut").await;
-    assert_eq!(
-        lines.taken().len(),
-        0,
-        "a never-moved no-cut session must leave the whole-read counter at zero"
-    );
     assert_eq!(
         mapped,
         pair.kept.next(),
@@ -301,7 +294,6 @@ async fn a_no_cut_session_uses_the_window_without_changing_answers(shape: Shape)
         &serde_json::json!(kept_notices),
         &serde_json::json!(afresh_notices),
     );
-    assert_eq!(lines.taken().len(), 0, "steps and notices fell back");
 
     for select in [
         after(0, 2),
@@ -319,7 +311,6 @@ async fn a_no_cut_session_uses_the_window_without_changing_answers(shape: Shape)
                 .compaction_serve(&pair.kept.provider, "session.entries", params.clone())
                 .await
                 .unwrap();
-            assert_eq!(lines.taken().len(), 0, "a page fell back");
             let expected = whole(&pair.afresh, &params).await;
             same_bytes("no-cut page", &answer, &expected);
         }

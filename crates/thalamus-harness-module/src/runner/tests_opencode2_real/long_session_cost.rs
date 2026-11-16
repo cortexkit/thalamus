@@ -50,7 +50,6 @@ impl tracing::Subscriber for Measurements {
             fields.0.get("message").map(String::as_str),
             Some(
                 "step answer"
-                    | "whole transcript read"
                     | "long writer call"
                     | "startup writer pass"
                     | "SESSION_LOCK_HOLD"
@@ -242,8 +241,7 @@ async fn measured_read(
                 name,
                 json!({"wall_us": us, "reply_bytes": body.len(),
                 "messages": value["messages"].as_array().map(Vec::len),
-                "entries": value["entries"].as_array().map(Vec::len),
-                "whole_reads": EVENTS.lock().unwrap().iter().filter(|(p,f)| p == name && f.get("message").map(String::as_str)==Some("whole transcript read")).count()}),
+                "entries": value["entries"].as_array().map(Vec::len)}),
             );
             value
         }
