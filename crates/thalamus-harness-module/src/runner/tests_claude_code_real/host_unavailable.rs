@@ -34,12 +34,22 @@ async fn failed_start(label: &str) -> (Rig, Binding, String, crate::runner::Send
         .await;
     assert_eq!(pending["state"], "pending", "{pending}");
     let id = json!(["prefrontal-core", "unavailable"]).to_string();
-    let send: crate::runner::SendRecord = rig
-        .runner
-        .store
-        .read(&reference, |tx| tx.send(&id))
-        .unwrap()
-        .unwrap();
+    // The send is answered before its hand-over, which runs, and fails to start the host,
+    // in the background.
+    let mut send: crate::runner::SendRecord;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        send = rig
+            .runner
+            .store
+            .read(&reference, |tx| tx.send(&id))
+            .unwrap()
+            .unwrap();
+        if send.host_wait.is_some() || std::time::Instant::now() > deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     assert!(
         send.host_wait.is_some(),
         "the failed start records a durable wait"

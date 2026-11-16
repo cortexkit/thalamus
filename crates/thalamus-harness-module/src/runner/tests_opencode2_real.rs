@@ -10656,6 +10656,23 @@ async fn real_opencode2_foreign_agent_is_refused_then_replaced() {
         )
         .await;
     assert!(!again["run_id"].is_null(), "{again}");
+    // The send is answered before its hand-over. Restart once the host has the prompt
+    // (`active`, or already `finished` when the runner saw the refusal first): a restart
+    // before the hand-over would rightly deliver the send to the relaunched session.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let status = rig
+            .call(&binding, "session.send_status", json!({"send_id": "again"}))
+            .await;
+        if status["state"] != "pending" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the prompt was never handed over: {status}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
     rig.restart().await;
     let status = rig
         .turn(
