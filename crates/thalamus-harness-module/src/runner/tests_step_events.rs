@@ -1258,11 +1258,12 @@ async fn cause_unasked_opencode2_steps_keep_the_last_asked_view_and_floor() {
         Some("signed-newer".into()),
     );
     // A late hint for the earlier request must not take the newest request's facts.
-    let earlier =
-        f.runner
-            .store
-            .step_causes
-            .of(&key, &run, &session.lineage, asked_ordinal.unwrap());
+    let earlier = f
+        .runner
+        .store
+        .step_causes
+        .of(&key, &run, &session.lineage, asked_ordinal.unwrap())
+        .unwrap();
     assert_eq!(earlier.view_version, Some(7));
     assert_eq!(earlier.signed_floor.as_deref(), Some("signed-older"));
 }
@@ -1395,7 +1396,8 @@ async fn cause_request_capture_is_host_specific_and_missing_after_restart() {
             .runner
             .store
             .step_causes
-            .of(&key, &run, &session.lineage, u64::MAX);
+            .of(&key, &run, &session.lineage, u64::MAX)
+            .unwrap_or_default();
         let captured = harness != "claude-code";
         assert_eq!(causes.view_version, captured.then_some(4), "{harness}");
         assert_eq!(
@@ -1432,9 +1434,8 @@ async fn cause_request_capture_is_host_specific_and_missing_after_restart() {
             .step_causes
             .of(&key, &run, &session.lineage, u64::MAX);
         assert_eq!(
-            missing,
-            super::causes::Facts::default(),
-            "{harness}: no current-state fallback"
+            missing, None,
+            "{harness}: no request snapshot after restart"
         );
     }
 }

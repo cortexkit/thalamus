@@ -1,4 +1,4 @@
-//! Request-time rewrite facts. Completion must not substitute a newer session surface.
+//! Recorded request-time rewrite facts take precedence over the unasked-step fallback.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -35,7 +35,7 @@ struct Request {
 }
 
 /// As with compaction's rendered steps, keep only the latest eight requests per session.
-/// An unasked request inherits the last asked request; another run or history line cannot.
+/// A snapshot can explain later steps in the same run and history line, never another run.
 #[derive(Default)]
 pub(crate) struct Requests(Mutex<HashMap<String, VecDeque<Request>>>);
 
@@ -67,7 +67,13 @@ impl Requests {
         }
     }
 
-    pub(crate) fn of(&self, session: &str, run: &str, lineage: &str, ordinal: u64) -> Facts {
+    pub(crate) fn of(
+        &self,
+        session: &str,
+        run: &str,
+        lineage: &str,
+        ordinal: u64,
+    ) -> Option<Facts> {
         self.0
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -80,7 +86,6 @@ impl Requests {
                 })
             })
             .map(|request| request.facts.clone())
-            .unwrap_or_default()
     }
 
     pub(crate) fn forget(&self, session: &str) {
@@ -212,15 +217,15 @@ mod tests {
         requests.record("s", "r", "l", None, facts(0));
         requests.record("s", "r", "l", Some(4), facts(5));
         requests.record("s", "r", "l", Some(5), facts(6));
-        assert_eq!(requests.of("s", "r", "l", 0), facts(0));
-        assert_eq!(requests.of("s", "r", "l", 5), facts(5));
-        assert_eq!(requests.of("s", "r", "l", 6), facts(6));
-        assert_eq!(requests.of("s", "other", "l", 6), Facts::default());
-        assert_eq!(requests.of("s", "r", "other", 6), Facts::default());
+        assert_eq!(requests.of("s", "r", "l", 0), Some(facts(0)));
+        assert_eq!(requests.of("s", "r", "l", 5), Some(facts(5)));
+        assert_eq!(requests.of("s", "r", "l", 6), Some(facts(6)));
+        assert_eq!(requests.of("s", "other", "l", 6), None);
+        assert_eq!(requests.of("s", "r", "other", 6), None);
         requests.record("s", "r", "l", Some(5), facts(7));
         assert_eq!(
             requests.of("s", "r", "l", 6),
-            facts(7),
+            Some(facts(7)),
             "a replanned request replaces its first render"
         );
         for after in 6..14 {
@@ -228,14 +233,14 @@ mod tests {
         }
         assert_eq!(
             requests.of("s", "r", "l", 6),
-            Facts::default(),
+            None,
             "rolled-out requests are unknown"
         );
         requests.forget("s");
-        assert_eq!(requests.of("s", "r", "l", 20), Facts::default());
+        assert_eq!(requests.of("s", "r", "l", 20), None);
         assert_eq!(
             Requests::default().of("s", "r", "l", 20),
-            Facts::default(),
+            None,
             "restart retains no snapshots"
         );
     }
