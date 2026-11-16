@@ -363,7 +363,7 @@ async fn retiring_a_delivery_happens_in_the_sends_own_write() {
             .write(&key(), |tx| {
                 assert!(matches!(
                     tx.retire_unhanded(&ledger, "llmr:held-then-retired", now)?,
-                    Retired::Retired(_)
+                    Retired::Now(_)
                 ));
                 assert!(matches!(
                     tx.retire_unhanded(&ledger, &landed.delivery_id, now)?,

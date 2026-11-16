@@ -2933,7 +2933,7 @@ impl Runner {
                 }
                 if let Some(ledger) = &ledger {
                     for id in &retire {
-                        if let store::Retired::Retired(notice) =
+                        if let store::Retired::Now(notice) =
                             tx.retire_unhanded(ledger, id, now)?
                         {
                             retired.push(notice);

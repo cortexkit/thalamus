@@ -462,7 +462,7 @@ pub(crate) enum Retired {
     Nothing,
     /// A held delivery was recorded not sent. The ledger's readers hear of it once the
     /// transaction commits: publish it then, or drop it if the write rolls back.
-    Retired(thalamus_harness::ledger::ReceiptNotification),
+    Now(Box<thalamus_harness::ledger::ReceiptNotification>),
     /// The delivery was handed to a host, or its outcome is known otherwise.
     Handed,
 }
@@ -876,7 +876,7 @@ impl Tx<'_> {
                     },
                     Timestamp(now),
                 )
-                .map(Retired::Retired)
+                .map(|notice| Retired::Now(Box::new(notice)))
                 .map_err(ledger_error),
             _ => Ok(Retired::Handed),
         }
