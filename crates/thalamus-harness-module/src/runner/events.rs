@@ -3248,6 +3248,17 @@ impl Runner {
         (next, backfill == Next::Now)
     }
 
+    /// Have the next sweep visit `session_ref` whatever its due time, for tests on the
+    /// real clock that check what a visit does without waiting out a minute's retry.
+    #[cfg(test)]
+    pub(crate) fn sweep_visits_next(&self, session_ref: &str) {
+        self.sweep_sets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .due
+            .insert(session_ref.to_owned(), 0);
+    }
+
     /// When the reseal pass ([`Self::reseal_replies`]) of `session_ref` runs its next
     /// batch: on the next tick while it is under way, after a failed batch's wait, and
     /// never once it has finished.

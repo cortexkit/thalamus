@@ -12181,9 +12181,12 @@ async fn real_opencode2_worker_rows_wait_for_astrocyte_then_go() {
         "deleted before Astrocyte read it: {held}"
     );
 
-    // A watermark short of the grace period still keeps the rows.
+    // A watermark short of the grace period still keeps the rows. A cleanup waiting on
+    // Astrocyte is tried again a minute after its last try; the test has the next sweep
+    // try it at once instead of waiting that minute out.
     *astrocyte.response.lock().unwrap() = Ok(json!({"watermark_ms": done + 59_999}));
     rig.runner.billing_watermark_forget().await;
+    rig.runner.sweep_visits_next(&reference);
     rig.runner.sweep().await;
     let held = server_api(&rig, "GET", &format!("/api/session/{native}"), None);
     assert_eq!(
@@ -12194,6 +12197,7 @@ async fn real_opencode2_worker_rows_wait_for_astrocyte_then_go() {
 
     *astrocyte.response.lock().unwrap() = Ok(json!({"watermark_ms": done + 60_000}));
     rig.runner.billing_watermark_forget().await;
+    rig.runner.sweep_visits_next(&reference);
     rig.runner.sweep().await;
     let gone = server_api(&rig, "GET", &format!("/api/session/{native}"), None);
     assert!(
