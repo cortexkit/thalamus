@@ -1185,10 +1185,14 @@ impl LlmRunnerSubject for Subject {
             .user_commands(session, calls, requests, host_commands)
     }
     fn capabilities(&self) -> BTreeSet<Capability> {
-        let mut declared = advertised(match self.host {
-            Host::OpenCode2 => thalamus_harness_module::runner::GROUPS_OPENCODE2,
-            Host::ClaudeCode => thalamus_harness_module::runner::GROUPS_CLAUDE_CODE,
-        });
+        // The groups the module's `role.describe` declares, not its full lists: a group
+        // built but not declared yet is left out of both.
+        let mut declared = advertised(&thalamus_harness_module::runner::declared(
+            match self.host {
+                Host::OpenCode2 => thalamus_harness_module::runner::GROUPS_OPENCODE2,
+                Host::ClaudeCode => thalamus_harness_module::runner::GROUPS_CLAUDE_CODE,
+            },
+        ));
         // The one fixture capability the rig implements: the provider holds a call
         // with `hold: true` until the case releases it.
         declared.insert(Capability::HoldToolCalls);

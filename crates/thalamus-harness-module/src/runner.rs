@@ -986,15 +986,22 @@ pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
 const SEND_PROMOTE_DECLARED: bool = cfg!(test);
 
 /// `list`, a host's ops or capability groups, as this build declares them: without
-/// `send_promote` and `session.promote` unless [`SEND_PROMOTE_DECLARED`].
-fn as_declared(list: &[&str]) -> Vec<String> {
+/// `send_promote` and `session.promote` unless [`SEND_PROMOTE_DECLARED`]. Anything that
+/// tells a caller what the runner supports (its `role.describe`, a conformance adapter)
+/// reads the lists through this.
+pub fn declared(list: &[&'static str]) -> Vec<&'static str> {
     list.iter()
+        .copied()
         .filter(|item| {
             SEND_PROMOTE_DECLARED
-                || (**item != groups::SEND_PROMOTE && **item != ops::SESSION_PROMOTE)
+                || (*item != groups::SEND_PROMOTE && *item != ops::SESSION_PROMOTE)
         })
-        .map(|item| (*item).to_owned())
         .collect()
+}
+
+/// [`declared`] as the owned strings `role.describe` takes.
+fn as_declared(list: &[&'static str]) -> Vec<String> {
+    declared(list).into_iter().map(str::to_owned).collect()
 }
 
 /// The `role.describe` of the module serving OpenCode 2 sessions.
