@@ -142,29 +142,18 @@ pub(crate) fn route(
     )
 }
 
+/// A header the stream copy may carry: Anthropic's rate-limit readings, the only headers
+/// routing reads from a fact (its quota fences read `anthropic-ratelimit-unified-*` as
+/// decimals). A fact with any other header stays on the direct call only.
 fn header_name(name: &str) -> bool {
-    name == "retry-after"
-        || name == "retry-after-ms"
-        || name.starts_with("anthropic-ratelimit-")
-        || name.starts_with("x-ratelimit-")
+    name.starts_with("anthropic-ratelimit-")
 }
 
+/// A decimal number: digits with at most one point.
 fn header_value(value: &str) -> bool {
-    (value.bytes().any(|b| b.is_ascii_digit())
+    value.bytes().any(|b| b.is_ascii_digit())
         && value.bytes().filter(|b| *b == b'.').count() <= 1
-        && value.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
-        || ((1..=64).contains(&value.len())
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b)))
-        || (value
-            .as_bytes()
-            .get(10)
-            .is_some_and(|b| matches!(b, b'T' | b't'))
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_digit() || b"-+.:TtZz".contains(&b))
-            && value.parse::<jiff::Timestamp>().is_ok())
+        && value.bytes().all(|b| b.is_ascii_digit() || b == b'.')
 }
 
 pub(crate) struct Publisher {

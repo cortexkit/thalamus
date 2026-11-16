@@ -167,8 +167,12 @@ async fn fact_rollback_publishes_nothing_and_bad_headers_or_large_bodies_stay_ca
     for (id, headers) in [
         ("shape", json!([])),
         ("name", json!({"authorization":"secret"})),
-        ("value", json!({"retry-after":"secret with spaces"})),
-        ("type", json!({"retry-after":5})),
+        ("retry", json!({"retry-after":"1.5"})),
+        (
+            "value",
+            json!({"anthropic-ratelimit-unified-reset":"2026-05-01T12:00:00Z"}),
+        ),
+        ("type", json!({"anthropic-ratelimit-unified-reset":5})),
     ] {
         let mut params = observation(id, "attempt");
         params["headers"] = headers;
@@ -186,9 +190,9 @@ async fn fact_rollback_publishes_nothing_and_bad_headers_or_large_bodies_stay_ca
     assert!(bus.sent.lock().unwrap().is_empty());
     assert_eq!(
         publisher.snapshot()["call_only"],
-        json!({"header_shape":1,"header_name":1,"header_value":2,"body_too_large":1})
+        json!({"header_shape":1,"header_name":2,"header_value":2,"body_too_large":1})
     );
-    let safe = json!({"event_id":"safe", "headers":{"retry-after":"1.5","anthropic-ratelimit-unified-reset":"2026-05-01T12:00:00Z","x-ratelimit-remaining-requests":"10"}});
+    let safe = json!({"event_id":"safe", "headers":{"anthropic-ratelimit-unified-5h-utilization":"0.42","anthropic-ratelimit-unified-5h-reset":"1794801910"}});
     store
         .with_conn_fenced(|tx| route(tx, "safe", "route.account_observe", &safe))
         .unwrap();
