@@ -25,6 +25,8 @@ use cortexkit_role_llm_runner::step_events::{StepEvents, StepFinished, StepRef};
 use serde_json::Value;
 use std::sync::Arc;
 
+pub(crate) mod causes;
+
 /// Whether a step event names the reply it is about (`message_id`, llm-runner 0.8.37).
 /// Set this to `false` to roll back while a step-event reader still runs an earlier
 /// contract: such a reader refuses a body with a member it doesn't know, and would drop
@@ -40,6 +42,8 @@ pub(super) struct HintQueue {
     pub message_id: bool,
     /// [`crate::claude_code::billing::STEP_KEY_AND_OWNER_SESSION`].
     pub claude_code_step_key: bool,
+    pub causes: Arc<causes::Requests>,
+    pub routing: Option<Arc<crate::routing::Relay>>,
 }
 
 impl Runner {
@@ -121,6 +125,7 @@ pub(super) fn notice(
         cache,
         MESSAGE_ID,
         crate::claude_code::billing::STEP_KEY_AND_OWNER_SESSION,
+        causes::Facts::default(),
     )
 }
 
@@ -131,6 +136,7 @@ pub(super) fn notice_with_switches(
     cache: Option<cortexkit_role_llm_runner::cache::Report>,
     message_id: bool,
     claude_code_step_key: bool,
+    causes: causes::Facts,
 ) -> Option<Notice> {
     if !step.facts.step || !publishes(&session.harness) {
         return None;
@@ -205,6 +211,7 @@ pub(super) fn notice_with_switches(
         hint.cache = cache;
     }
     let events_ref = hint.session_ref.clone();
+    causes.apply(&mut hint);
     match Notice::step_finished(
         &hint,
         events_ref,

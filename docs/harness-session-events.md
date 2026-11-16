@@ -257,10 +257,10 @@ move.
 ## Step hints (`step.finished.v1`)
 
 Beside the four session events, the module publishes a content-free hint for each finished
-model step of an OpenCode 2 session or a Pi head, as llm-runner's `step_events` group defines
+model step of an OpenCode 2, Pi or Claude Code session, as llm-runner's `step_events` group defines
 it (llm-runner contract §14.3; the body is `cortexkit_role_llm_runner::step_events::StepFinished`).
-Both runners declare `step_events: {granularity: "per_completed_step", history_key: "harness"}`
-in `role.describe`. Claude Code sessions publish none yet and don't declare the group.
+All three runners declare `step_events: {granularity: "per_completed_step", history_key: "harness"}`
+in `role.describe`.
 
 ```
 ck.{acct}.live.thalamus-harness.step.finished.v1
@@ -297,10 +297,23 @@ ck.{acct}.live.thalamus-harness.step.finished.v1
 | `reasoning_included_in_output` | `true` when `reasoning_tokens` is present |
 | `finish_reason` | the step's finish reason, normalized as `run.result`'s is |
 | `cache` | the step's cache lifetime and warming, from the billing report matched to the row before the hint was built: `ttl_ms` or `implicit`, and `warming` when the plugin sent them. Left out when no report was matched yet, or the report gave no usable `cache`. Absent means unknown. |
+| `account_ref` | the llm-runner `step_events::account_ref` hash of the account and credential ids routing admitted for this run and route. No admission means no field; raw ids are never sent. |
+| `view_version` | OpenCode 2 and Pi: the applied view the request rendered with (`last_prompt_view`), zero when no view applied. An OpenCode 2 request that did not ask the module inherits the last asked request's view. Claude Code omits this until its gateway records request facts. |
+| `tools_digest`, `system_digest` | OpenCode 2 and Pi: SHA-256 of the ordered frozen tool definitions (`name`, `description`, `input_schema` as compact JSON), and of the frozen system text's UTF-8 bytes. Cache markers and registration metadata are excluded; generation is not hashed. Compare only within one session. These identify the surface the host renders from, not downstream provider serialization or additions. Claude Code omits both: its gateway adds system blocks and renames schemas. |
+| `signed_floor` | OpenCode 2 and Pi: the newest signed floor's stable entry id at request time, repeated on subsequent steps once it exists. Claude Code omits this until its gateway records request facts. |
 | `started_at_ms`, `finished_at_ms` | OpenCode 2: the message's `time.created` and `time.completed`. Pi: the reply's `timestamp`, stamped as its model call starts, and its journal entry's `timestamp`, written as the reply ends. |
 
+Request-time view, digests and floor are kept in memory for the latest eight asked
+requests per session, correlated by run, history line and the transcript position before
+the request. A late reply never takes a newer request's facts. A reply whose request
+predates a module restart or rolled out of this bounded history omits those fields;
+there is no fallback to the session's current surface. A routing admission lost on
+restart likewise leaves `account_ref` absent. The next asked request records facts again.
+Synthetic exact bodies for each host are in
+`crates/thalamus-harness-module/test-vectors/step-cause-v1/` with their checksums.
+
 `route_decision_id` is the routing decision the step's run started under, when the run
-records one. Every other member of the hint is left out, because the runner doesn't know
+records one. Other unknown members of the hint are left out, because the runner doesn't know
 it: a provider request id, an attempt id, the kind of work the step did (`work_class`),
 the cache-write split by lifetime, the request size, the context limit, and content
 timings.

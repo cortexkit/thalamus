@@ -397,6 +397,7 @@ pub(crate) struct Store {
     pub(crate) payer: Arc<std::sync::RwLock<Option<Arc<crate::payer::Payer>>>>,
     pub(super) step_publisher:
         Arc<std::sync::RwLock<Option<Arc<crate::session_events::Publisher>>>>,
+    pub(super) step_causes: Arc<super::step_events::causes::Requests>,
     pub(super) step_message_id: Arc<std::sync::atomic::AtomicBool>,
     pub(super) claude_code_step_key: Arc<std::sync::atomic::AtomicBool>,
     high_water: Option<Arc<thalamus_high_water::HighWater>>,
@@ -1309,6 +1310,7 @@ impl Store {
             routing: Arc::default(),
             payer: Arc::default(),
             step_publisher: Arc::default(),
+            step_causes: Arc::default(),
             step_message_id: Arc::new(std::sync::atomic::AtomicBool::new(
                 super::step_events::MESSAGE_ID,
             )),
@@ -1452,6 +1454,12 @@ impl Store {
                         pending: Default::default(),
                         message_id: self.step_message_id.load(Ordering::Relaxed),
                         claude_code_step_key: self.claude_code_step_key.load(Ordering::Relaxed),
+                        causes: self.step_causes.clone(),
+                        routing: self
+                            .routing
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone(),
                     }),
                     finished_runs: Default::default(),
                     new_endings: Default::default(),

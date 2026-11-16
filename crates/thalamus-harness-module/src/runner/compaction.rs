@@ -1710,6 +1710,27 @@ impl Runner {
             self.compaction_facts(&session).await?
         };
         let Some(mut facts) = facts else {
+            if session.harness == crate::claude_code::HARNESS {
+                return Ok(None);
+            }
+            // No compaction provider means a known zero view, not an unknown view.
+            // Only read the existing floor here: telemetry must not add request writes.
+            if let Ok(floor) = self.store.snapshot(session_ref, |tx| {
+                let moves_floor = session.change.pending.as_ref().is_some_and(|pending| {
+                    Some(pending.generation) == offered
+                        && super::signed_floor::change_moves(&session, pending)
+                });
+                if moves_floor {
+                    if let Some((mid, _)) = tx.newest_assistant_entry(&session.lineage, None)? {
+                        return Ok(Some(mid));
+                    }
+                }
+                Ok(tx.signed_floor()?.map(|floor| floor.through_mid))
+            }) {
+                self.remember_step_causes(session_ref, &session, surface_text, None, floor);
+            } else {
+                self.store.step_causes.forget(session_ref);
+            }
             return Ok(None);
         };
         // A run's first request offered a change that moves the floor renders under the
@@ -1958,6 +1979,16 @@ impl Runner {
             counts,
             counted,
         });
+        self.remember_step_causes(
+            session_ref,
+            &session,
+            surface_text,
+            step.view_version,
+            facts
+                .signed_floor
+                .as_ref()
+                .map(|floor| floor.through_mid.clone()),
+        );
         Ok(Some(step))
     }
 

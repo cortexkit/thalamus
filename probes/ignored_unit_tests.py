@@ -311,6 +311,7 @@ LOCAL_HOST_BINARY = {
     # starts after the whole history and completes.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_adopt_answers_while_a_long_history_is_taken_in",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_plan_change_applies_at_the_next_run",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_step_cause_digests_follow_plan_content",
     # A session started without a compaction provider gains one by a plan change: the
     # next run sends Setup to it for the history already there, and its view renders after.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_refresh_adds_a_compaction_provider",

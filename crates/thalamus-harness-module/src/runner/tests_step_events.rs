@@ -1219,8 +1219,292 @@ fn fixed_notice(
         None,
         message_id,
         false,
+        super::causes::Facts::default(),
     )
     .unwrap()
+}
+
+/// The host may render more requests without another module call. Their hints keep
+/// the last asked request's view, even if the provider has since accepted another view.
+#[tokio::test]
+async fn cause_unasked_opencode2_steps_keep_the_last_asked_view_and_floor() {
+    let f = fixture();
+    let publisher = publisher(&f);
+    let (key, run) = active_run(&f).await;
+    let session = f.runner.session(&key).unwrap().unwrap();
+    f.runner.remember_step_causes(
+        &key,
+        &session,
+        Some(("system", &json!([]))),
+        Some(7),
+        Some("signed-older".into()),
+    );
+    let mut asked_ordinal = None;
+    for mid in ["asked", "unasked"] {
+        let row = opencode2_step(mid, 10, 20, "tool-calls", json!({"input": 11, "output": 7}));
+        let queued = store_row(&f, &publisher, &key, "opencode2", (&run, mid, &row), None).await;
+        let hints = steps(&queued);
+        assert_eq!(hints.len(), 1);
+        asked_ordinal.get_or_insert(hints[0].seq);
+        assert_eq!(hints[0].view_version, Some(7));
+        assert_eq!(hints[0].signed_floor.as_deref(), Some("signed-older"));
+        assert_eq!(hints[0].account_ref, None, "routing did not admit this run");
+    }
+    f.runner.remember_step_causes(
+        &key,
+        &session,
+        Some(("new system", &json!([]))),
+        Some(8),
+        Some("signed-newer".into()),
+    );
+    // A late hint for the earlier request must not take the newest request's facts.
+    let earlier =
+        f.runner
+            .store
+            .step_causes
+            .of(&key, &run, &session.lineage, asked_ordinal.unwrap());
+    assert_eq!(earlier.view_version, Some(7));
+    assert_eq!(earlier.signed_floor.as_deref(), Some("signed-older"));
+}
+
+#[tokio::test]
+async fn cause_noncompacting_requests_capture_zero_view_and_the_existing_floor() {
+    let f = fixture();
+    let publisher = publisher(&f);
+    let (key, run) = active_run(&f).await;
+    f.runner
+        .store
+        .write(&key, |tx| {
+            tx.put_signed_floor(&super::super::signed_floor::Floor {
+                through_mid: "floor-entry".into(),
+                through_ordinal: 0,
+                tools_digest: "stored-tools".into(),
+            })
+        })
+        .unwrap();
+    let tools =
+        json!([{"name": "tool", "description": "first", "input_schema": {"type": "object"}}]);
+    f.runner
+        .compaction_step(&key, "surface", Some(("system", &tools)), None, None)
+        .await
+        .unwrap();
+    let row = opencode2_step("no-view", 10, 20, "stop", json!({"input": 11, "output": 7}));
+    let queued = store_row(
+        &f,
+        &publisher,
+        &key,
+        "opencode2",
+        (&run, "no-view", &row),
+        None,
+    )
+    .await;
+    let hints = steps(&queued);
+    assert_eq!(hints.len(), 1);
+    assert_eq!(hints[0].view_version, Some(0));
+    assert_eq!(hints[0].signed_floor.as_deref(), Some("floor-entry"));
+    let (tools_digest, system_digest) = super::causes::digests("system", &tools);
+    assert_eq!(
+        hints[0].tools_digest.as_deref(),
+        Some(tools_digest.as_str())
+    );
+    assert_eq!(
+        hints[0].system_digest.as_deref(),
+        Some(system_digest.as_str())
+    );
+}
+
+#[tokio::test]
+async fn cause_account_ref_uses_only_the_matching_runs_routing_admission() {
+    let f = fixture();
+    let publisher = publisher(&f);
+    let fake = crate::routing::tests::Fake::new();
+    *fake.answer.lock().unwrap() = Ok(json!({"account": {"provider": "anthropic",
+        "account_id": "synthetic-account", "credential_id": "synthetic-credential"}}));
+    f.runner.set_routing(crate::routing::Relay::new(fake));
+    let (key, run) = active_run(&f).await;
+    assert!(matches!(
+        f.runner
+            .admit_account(&key, "anthropic", "claude-opus-4-5", None, None, false)
+            .await,
+        crate::routing::Admission::Chosen(_)
+    ));
+    let row = opencode2_step(
+        "admitted",
+        10,
+        20,
+        "stop",
+        json!({"input": 11, "output": 7}),
+    );
+    let queued = store_row(
+        &f,
+        &publisher,
+        &key,
+        "opencode2",
+        (&run, "admitted", &row),
+        None,
+    )
+    .await;
+    let hint = &steps(&queued)[0];
+    assert_eq!(
+        hint.account_ref.as_deref(),
+        Some(
+            cortexkit_role_llm_runner::step_events::account_ref(
+                "synthetic-account",
+                "synthetic-credential"
+            )
+            .as_str()
+        )
+    );
+    assert!(!queued[0].body.contains("synthetic-account"));
+    assert!(!queued[0].body.contains("synthetic-credential"));
+    let mut other_route = opencode2_step(
+        "unadmitted-route",
+        10,
+        20,
+        "stop",
+        json!({"input": 11, "output": 7}),
+    );
+    other_route["model"]["id"] = json!("unadmitted-model");
+    let queued = store_row(
+        &f,
+        &publisher,
+        &key,
+        "opencode2",
+        (&run, "unadmitted-route", &other_route),
+        None,
+    )
+    .await;
+    assert_eq!(steps(&queued)[0].account_ref, None);
+}
+
+#[tokio::test]
+async fn cause_request_capture_is_host_specific_and_missing_after_restart() {
+    for harness in ["opencode2", "pi", "claude-code"] {
+        let (f, mut session, row, facts) = fixed_step(harness).await;
+        let key = owner().session_ref().unwrap();
+        let run = f.runner.active_run_id(&key).unwrap();
+        session.lineage = f.runner.session(&key).unwrap().unwrap().lineage;
+        f.runner.remember_step_causes(
+            &key,
+            &session,
+            Some(("system", &json!([]))),
+            Some(4),
+            Some("floor".into()),
+        );
+        let causes = f
+            .runner
+            .store
+            .step_causes
+            .of(&key, &run, &session.lineage, u64::MAX);
+        let captured = harness != "claude-code";
+        assert_eq!(causes.view_version, captured.then_some(4), "{harness}");
+        assert_eq!(
+            causes.signed_floor.as_deref(),
+            captured.then_some("floor"),
+            "{harness}"
+        );
+        assert_eq!(causes.tools_digest.is_some(), harness != "claude-code");
+        assert_eq!(causes.system_digest.is_some(), harness != "claude-code");
+        let notice = super::notice_with_switches(
+            &session,
+            None,
+            &super::RecordedStep {
+                lineage: &session.lineage,
+                ordinal: 1,
+                mid: "reply",
+                run_id: &run,
+                row: &row,
+                facts: &facts,
+            },
+            None,
+            true,
+            false,
+            causes,
+        )
+        .unwrap();
+        let hint = decoded(&notice);
+        assert_eq!(hint.view_version, captured.then_some(4));
+        assert_eq!(hint.signed_floor.as_deref(), captured.then_some("floor"));
+        f.runner.store.step_causes.forget(&key);
+        let missing = f
+            .runner
+            .store
+            .step_causes
+            .of(&key, &run, &session.lineage, u64::MAX);
+        assert_eq!(
+            missing,
+            super::causes::Facts::default(),
+            "{harness}: no current-state fallback"
+        );
+    }
+}
+
+/// Synthetic reader samples are serialized by the same builder as live hints. The
+/// OpenCode sample is the first step after a tools-only plan change.
+#[tokio::test]
+async fn cause_reader_vectors_match_each_hosts_exact_body() {
+    let before = json!([{"name": "read", "description": "Read a synthetic entry", "input_schema": {"type": "object"}}]);
+    let after = json!([]);
+    let original = super::causes::digests("Synthetic system", &before);
+    let changed = super::causes::digests("Synthetic system", &after);
+    assert_ne!(original.0, changed.0);
+    assert_eq!(original.1, changed.1);
+    for harness in ["opencode2", "pi", "claude-code"] {
+        let (_f, session, row, mut facts) = fixed_step(harness).await;
+        if harness == "claude-code" {
+            facts.host_message_id = Some("reply".into());
+        }
+        let cause = super::causes::Facts {
+            account_ref: Some(cortexkit_role_llm_runner::step_events::account_ref(
+                "synthetic-account",
+                "synthetic-credential",
+            )),
+            view_version: (harness != "claude-code").then_some(7),
+            tools_digest: (harness != "claude-code").then(|| changed.0.clone()),
+            system_digest: (harness != "claude-code").then(|| changed.1.clone()),
+            signed_floor: (harness != "claude-code").then(|| "previous-reply".into()),
+        };
+        let notice = super::notice_with_switches(
+            &session,
+            None,
+            &super::RecordedStep {
+                lineage: "lineage",
+                ordinal: 1,
+                mid: "reply",
+                run_id: "run-1",
+                row: &row,
+                facts: &facts,
+            },
+            None,
+            true,
+            true,
+            cause,
+        )
+        .unwrap();
+        assert_eq!(
+            decoded(&notice).view_version,
+            (harness != "claude-code").then_some(7)
+        );
+        let vector = match harness {
+            "opencode2" => include_str!("../../test-vectors/step-cause-v1/opencode2.json"),
+            "pi" => include_str!("../../test-vectors/step-cause-v1/pi.json"),
+            "claude-code" => include_str!("../../test-vectors/step-cause-v1/claude-code.json"),
+            _ => unreachable!(),
+        };
+        assert_eq!(format!("{}\n", notice.body), vector, "{harness}");
+        let sums = include_str!("../../test-vectors/step-cause-v1/SHA256SUMS");
+        let expected = sums
+            .lines()
+            .find_map(|line| {
+                let (digest, file) = line.split_once("  ")?;
+                (file == format!("{harness}.json")).then_some(digest)
+            })
+            .expect("a checksum for each host");
+        assert_eq!(
+            cortexkit_role_llm_runner::content_digest::sha256_hex(vector.as_bytes()),
+            expected
+        );
+    }
 }
 
 #[tokio::test]
@@ -1337,6 +1621,7 @@ fn claude_key_notice(
         None,
         false,
         key_on,
+        super::causes::Facts::default(),
     )
 }
 
@@ -1451,6 +1736,7 @@ async fn step_event_switches_are_independent_on_every_host() {
                     None,
                     message_id,
                     key_on,
+                    super::causes::Facts::default(),
                 )
                 .unwrap();
                 let hint = decoded(&notice);

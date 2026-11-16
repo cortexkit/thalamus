@@ -6040,6 +6040,11 @@ async fn real_pi_head_a_two_step_turn_publishes_a_step_hint_per_step() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     for hint in &hints {
+        assert_eq!(hint.view_version, Some(0), "{hint:?}");
+        assert!(
+            hint.tools_digest.is_some() && hint.system_digest.is_some(),
+            "{hint:?}"
+        );
         let reply = read["messages"]
             .as_array()
             .unwrap()

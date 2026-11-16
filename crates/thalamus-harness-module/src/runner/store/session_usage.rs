@@ -140,6 +140,26 @@ impl Tx<'_> {
             .run_state::<crate::runner::RunRecord>(step.run_id)
             .ok()
             .flatten();
+        let mut causes = hints
+            .causes
+            .of(self.session_ref, step.run_id, step.lineage, step.ordinal);
+        causes.account_ref = hints
+            .routing
+            .as_ref()
+            .and_then(|relay| {
+                relay.run_choice(
+                    self.session_ref,
+                    step.run_id,
+                    &step.facts.provider,
+                    &step.facts.model,
+                )
+            })
+            .map(|choice| {
+                cortexkit_role_llm_runner::step_events::account_ref(
+                    &choice.account_id,
+                    &choice.credential_id,
+                )
+            });
         if let Some(notice) = crate::runner::step_events::notice_with_switches(
             &session,
             run.as_ref(),
@@ -147,6 +167,7 @@ impl Tx<'_> {
             cache.facts(),
             hints.message_id,
             hints.claude_code_step_key,
+            causes,
         ) {
             hints
                 .pending

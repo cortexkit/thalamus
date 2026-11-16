@@ -70,6 +70,7 @@ pub mod signed_floor;
 mod steer_rows;
 pub(crate) mod step_asks;
 mod step_events;
+pub(crate) use step_events::causes::Facts as StepCauseFacts;
 mod step_transform;
 pub(crate) mod steps;
 mod stop_all;

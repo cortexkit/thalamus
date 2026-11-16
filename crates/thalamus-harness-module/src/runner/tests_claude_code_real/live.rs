@@ -94,6 +94,16 @@ async fn real_claude_code_a_two_step_turn_publishes_a_step_hint_per_step() {
     assert_eq!(routed.upstream.received.lock().unwrap().len(), 2);
     let transcript = session_rows(&rig, &binding);
     for (hint, mid) in hints.iter().zip(["msg_hint_call", "msg_hint_final"]) {
+        assert_eq!(hint.view_version, None, "{hint:?}");
+        assert_eq!(hint.signed_floor, None, "{hint:?}");
+        assert!(
+            hint.account_ref.is_some(),
+            "routing admitted the request: {hint:?}"
+        );
+        assert_eq!(
+            (hint.tools_digest.as_ref(), hint.system_digest.as_ref()),
+            (None, None)
+        );
         assert_eq!(hint.runner, crate::MODULE_ID);
         assert_eq!(hint.session_ref, binding.session_ref().unwrap());
         assert_eq!(hint.session, "cc-step-hints");

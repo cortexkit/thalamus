@@ -2530,6 +2530,115 @@ async fn real_opencode2_plan_change_applies_at_the_next_run() {
     rig.running.shutdown().await;
 }
 
+/// Published hints distinguish a tools-only refresh from a system-only refresh.
+/// A new generation carrying identical content must not invent either rewrite cause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_step_cause_digests_follow_plan_content() {
+    use cortexkit_role_llm_runner::step_events::decode_step_finished;
+    let rig = Rig::start("real-opencode2-step-causes").await;
+    let publisher = crate::session_events::Publisher::open(
+        rig.store.clone(),
+        &crate::health::Health::default(),
+    )
+    .unwrap();
+    rig.runner.set_step_publisher(publisher.clone());
+    rig.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "Frozen cause system".into());
+    let binding = rig.binding("ses_causes");
+    let full = plan(&["aft", "prefrontal-core"]);
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Cause before.", "send_id": "before", "model": model(), "plan": full}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let changed_tools = without_tool(full, "bash");
+    for generation in 1..=3 {
+        if generation == 2 {
+            rig.provider
+                .texts
+                .lock()
+                .unwrap()
+                .insert("prefrontal-core".into(), "Changed cause system".into());
+        }
+        let refresh =
+            json!({"plan": changed_tools, "policy": "immediately", "generation": generation});
+        let reply = rig.call(&binding, "session.refresh", refresh).await;
+        assert_eq!(reply["accepted_generation"], generation, "{reply}");
+        let status = rig.turn(&binding, json!({"prompt": format!("Cause generation {generation}."), "send_id": format!("after-{generation}")})).await;
+        assert_eq!(status["state"], "completed", "{status}");
+    }
+    let queued = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        publisher.pending_for_test(12),
+    )
+    .await
+    .expect("four turns' published notices");
+    let hints: Vec<_> = queued
+        .iter()
+        .filter(|notice| notice.event_name == crate::session_events::STEP_FINISHED)
+        .map(|notice| {
+            let subject = notice.subject_for("synthetic", crate::MODULE_ID).unwrap();
+            decode_step_finished(&subject, notice.body.as_bytes()).unwrap()
+        })
+        .collect();
+    assert_eq!(hints.len(), 4, "{hints:?}");
+    assert!(
+        hints.iter().all(|hint| hint.tools_digest.is_some()
+            && hint.system_digest.is_some()
+            && hint.view_version == Some(0)),
+        "{hints:?}"
+    );
+    assert_ne!(
+        hints[0].tools_digest, hints[1].tools_digest,
+        "tools-only change"
+    );
+    assert_eq!(
+        hints[0].system_digest, hints[1].system_digest,
+        "tools-only change"
+    );
+    assert_eq!(
+        hints[1].tools_digest, hints[2].tools_digest,
+        "system-only change"
+    );
+    assert_ne!(
+        hints[1].system_digest, hints[2].system_digest,
+        "system-only change"
+    );
+    assert_eq!(
+        hints[2].tools_digest, hints[3].tools_digest,
+        "identical content in a new generation"
+    );
+    assert_eq!(
+        hints[2].system_digest, hints[3].system_digest,
+        "identical content in a new generation"
+    );
+    let requests = rig.captures();
+    let last_with = |marker: &str| {
+        requests
+            .iter()
+            .rev()
+            .find(|request| request["body"]["messages"].to_string().contains(marker))
+            .unwrap()
+    };
+    assert!(offered(&requests[0]).iter().any(|name| name == "bash"));
+    assert!(!offered(last_with("Cause generation 1."))
+        .iter()
+        .any(|name| name == "bash"));
+    assert!(requests[0]["body"]
+        .to_string()
+        .contains("Frozen cause system"));
+    assert!(last_with("Cause generation 3.")["body"]
+        .to_string()
+        .contains("Changed cause system"));
+    rig.running.shutdown().await;
+}
+
 /// A session admitted without a compaction provider gains one by `session.refresh`
 /// (compaction contract W2.5). The provider may not call the runner while the change
 /// waits. The change applies at the next run's start, whose first model request sends
