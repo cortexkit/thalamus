@@ -213,13 +213,20 @@ async fn real_opencode2_an_undo_behind_the_cut_refuses_the_view_and_the_next_vie
         .await;
     assert_eq!(status["state"], "completed", "{status}");
     let compaction = rig.runner.compaction().unwrap();
-    let stored = compaction.sessions.store_for_test().load(&reference).unwrap();
+    let stored = compaction
+        .sessions
+        .store_for_test()
+        .load(&reference)
+        .unwrap();
     assert_eq!(
         stored.views.base.as_ref().map(|base| base.through.as_str()),
         Some(cut.mid.as_str()),
         "the view's window"
     );
-    let from_start = rig.runner.transcript_reads_from_start.load(Ordering::Relaxed);
+    let from_start = rig
+        .runner
+        .transcript_reads_from_start
+        .load(Ordering::Relaxed);
     // The person undoes from the message before the cut on: the cut's message goes too.
     server_api(
         &rig,
@@ -288,7 +295,9 @@ async fn real_opencode2_an_undo_behind_the_cut_refuses_the_view_and_the_next_vie
     let applied = call("session.applied_view", json!({})).await;
     assert_eq!(applied["view"]["version"], 2, "{applied}");
     assert_eq!(
-        rig.runner.transcript_reads_from_start.load(Ordering::Relaxed),
+        rig.runner
+            .transcript_reads_from_start
+            .load(Ordering::Relaxed),
         from_start,
         "a read listed the session from its start after its first cut"
     );

@@ -1,8 +1,8 @@
 # Compaction after an undo behind a view's cut, version 1
 
 Provider-facing bodies the runner sends once a view stops fitting the session's
-history, recorded for Magic Context to drive through ck-mc before the runner stops
-reading whole sessions. From this version on, the runner never reads a session from
+history, recorded for Magic Context to drive through its own provider module (ck-mc)
+before the runner stops reading whole sessions. From this version on, the runner never reads a session from
 its start once a cut exists. A view that no longer fits is dropped and refused by
 name. Reads then page through the runner's index from just before the newest message
 the change kept.
@@ -40,7 +40,8 @@ no longer has. It doesn't read the session. Instead it:
   (`from_ordinal: 16`, at or before the cut's 17). The notice carries that message
   as its only entry and as `newest`.
 
-A session past its host marker, or moved in, ends its steps `compaction_unavailable`
+A session past its host marker, or moved here from another host, ends its steps
+`compaction_unavailable`
 until a view applies. A session that never had either renders unreduced. The same
 notice carries both events, so a provider rebuilds and offers a new view on it.
 
@@ -64,7 +65,8 @@ reading history before its window:
 {"answer": "refused", "refusal": {"code": "edit_before_cut", "index": 2, "mid": "msg_00000017"}}
 ```
 
-`edit_before_cut` is the code compaction 0.4.7 gives this case (W6.5). `index` is
+`edit_before_cut` is the code `cortexkit-role-compaction` 0.4.7 gives this case, in the
+refusal table of its CONTRACT.md (W6.5). `index` is
 the zero-based position in `edits` of the first such edit, and `mid` the entry it
 names. The rule refuses a drop or replace of an entry at or before the cut's
 `through`, and an insert at `Before(mid)` with `mid` at or before `through`. It never
@@ -74,5 +76,5 @@ hides every entry it names, and checking such an edit would mean reading history
 before the window.
 
 The runner pins compaction 0.4.5, whose `ViewRefusal` has no such code, so the body
-is built as 0.4.7's W6.5 row gives it. A 0.4.5 decoder keeps it as an unrecognised
+is built as that 0.4.7 table row gives it. A 0.4.5 decoder keeps it as an unrecognised
 code. Magic Context never builds this shape.
