@@ -393,13 +393,19 @@ async fn host_refused_ends_a_proven_unsent_send_and_survives_restarts() {
         *f.host.not_sent_error.lock().unwrap() = Some(cause.into());
         let params = send("Synthetic prompt refused before forwarding", cause);
         let reply = call(&f, "session.send", params.clone()).await;
-        assert_eq!(reply["state"], "not_delivered", "{cause}: {reply}");
-        assert_eq!(reply["reason"], "host_refused", "{cause}: {reply}");
+        assert_eq!(reply["state"], "pending", "{cause}: {reply}");
+        assert!(reply["run_id"].is_string(), "{reply}");
         assert!(reply.get("delivered").is_none(), "{reply}");
+        // Acceptance is durable before the host answers; read the refusal after hand-over.
+        f.handover_finished(&key()).await;
         let answer = status(&f, cause).await;
-        assert_eq!(answer, reply);
-        assert_eq!(call(&f, "session.send", params).await, reply);
+        assert_eq!(answer["state"], "not_delivered", "{cause}: {answer}");
+        assert_eq!(answer["reason"], "host_refused", "{cause}: {answer}");
+        assert_eq!(answer["run_id"], reply["run_id"]);
+        assert!(answer.get("delivered").is_none(), "{answer}");
+        assert_eq!(call(&f, "session.send", params).await, answer);
         let stored = stored_send(&f, cause);
+        assert_eq!(reply["run_id"], stored.run_id);
         assert_eq!(stored.prompt, None);
         assert!(!stored.redelivered);
         assert!(matches!(
@@ -432,6 +438,8 @@ async fn host_refused_ends_a_proven_unsent_send_and_survives_restarts() {
         assert_eq!(run.start_message, None);
         let _: cortexkit_role_llm_runner::send::SendReply =
             serde_json::from_value(reply.clone()).unwrap();
+        let _: cortexkit_role_llm_runner::send::SendReply =
+            serde_json::from_value(answer.clone()).unwrap();
         let _: cortexkit_role_llm_runner::run::RunStatus =
             serde_json::from_value(run_status.clone()).unwrap();
         let _: cortexkit_role_llm_runner::run::RunResult =
@@ -474,13 +482,18 @@ async fn host_refused_disabled_keeps_all_existing_permanent_receipts() {
         assert!(!f.runner.host_refused_enabled());
         *f.host.not_sent_error.lock().unwrap() = Some(cause.into());
         let reply = call(&f, "session.send", send("refused", cause)).await;
-        assert_eq!(reply["delivered"]["as"], "unknown", "{reply}");
-        assert_ne!(reply["state"], "not_delivered", "{reply}");
+        assert_eq!(reply["state"], "pending", "{reply}");
+        assert!(reply["run_id"].is_string(), "{reply}");
+        f.handover_finished(&key()).await;
+        let answer = status(&f, cause).await;
+        assert_eq!(answer["run_id"], reply["run_id"]);
+        assert_eq!(answer["delivered"]["as"], "unknown", "{answer}");
+        assert_ne!(answer["state"], "not_delivered", "{answer}");
         let stored = stored_send(&f, cause);
         let result = call(&f, "run.result", json!({"run_id": stored.run_id})).await;
         assert_eq!(result["error"]["class"], class, "{result}");
         *f.host.not_sent_error.lock().unwrap() = None;
-        holds_through_restarts(&mut f, cause, "refused", 0, &reply).await;
+        holds_through_restarts(&mut f, cause, "refused", 0, &answer).await;
     }
 }
 
@@ -490,8 +503,13 @@ async fn host_refused_enabled_keeps_unknown_permanent_refusals_on_their_receipt(
     f.runner.host_refused_enabled.store(true, Ordering::SeqCst);
     *f.host.not_sent_error.lock().unwrap() = Some("future-permanent".into());
     let reply = call(&f, "session.send", send("unknown refusal", "unknown")).await;
-    assert_eq!(reply["delivered"]["as"], "unknown", "{reply}");
-    assert_ne!(reply["state"], "not_delivered", "{reply}");
+    assert_eq!(reply["state"], "pending", "{reply}");
+    assert!(reply["run_id"].is_string(), "{reply}");
+    f.handover_finished(&key()).await;
+    let answer = status(&f, "unknown").await;
+    assert_eq!(answer["run_id"], reply["run_id"]);
+    assert_eq!(answer["delivered"]["as"], "unknown", "{answer}");
+    assert_ne!(answer["state"], "not_delivered", "{answer}");
 }
 
 #[tokio::test]
@@ -543,10 +561,18 @@ async fn host_refused_steer_does_not_end_the_shared_active_run() {
     let f = fixture();
     f.runner.host_refused_enabled.store(true, Ordering::SeqCst);
     let first = call(&f, "session.send", send("first", "first")).await;
+    assert_eq!(first["state"], "pending", "{first}");
+    assert!(first["run_id"].is_string(), "{first}");
+    // Refuse only the joining steer, not the first send's deferred hand-over.
+    f.handover_finished(&key()).await;
     *f.host.not_sent_error.lock().unwrap() = Some("attachment_unreadable".into());
     let mut params = send("bad attachment", "steer-refused");
     params["delivery"] = json!("steer");
-    let answer = call(&f, "session.send", params).await;
+    let reply = call(&f, "session.send", params).await;
+    f.handover_finished(&key()).await;
+    let answer = status(&f, "steer-refused").await;
+    assert_eq!(answer, reply);
+    assert_eq!(answer["state"], "not_delivered", "{answer}");
     assert_eq!(answer["reason"], "host_refused", "{answer}");
     assert_eq!(answer["run_id"], first["run_id"]);
     let run = call(&f, "run.status", json!({"run_id": first["run_id"]})).await;

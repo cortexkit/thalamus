@@ -18,7 +18,14 @@ async fn started() -> (Fixture, Arc<Publisher>, String, String) {
     params["plan"] = worker_plan();
     let sent = f.call(&owner(), "session.send", params).await.unwrap();
     let key = owner().session_ref().unwrap();
+    assert_eq!(sent["state"], "pending", "{sent}");
+    // Request facts are recorded only for active runs, after the accepted send is handed over.
+    f.handover_finished(&key).await;
     f.observe(&key).await;
+    assert_eq!(
+        f.runner.active_run_id(&key).as_deref(),
+        sent["run_id"].as_str()
+    );
     (f, publisher, key, sent["run_id"].as_str().unwrap().into())
 }
 
