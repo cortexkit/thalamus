@@ -950,6 +950,8 @@ LOCAL_BENCHMARKS = {
     # when it is made and one delete once routing has it, each in its own transaction on
     # a file-backed store, over 5,000 observations, in release mode with --nocapture.
     "thalamus-harness-module routing::tests::outbox_write_cost_per_observation",
+    # Records bus bodies for synthetic successful account observations to a supplied directory.
+    "thalamus-harness-module routing::tests::record_route_fact_success_samples",
     # Writer occupancy for one billing publication over 900 synthetic 14 KB session
     # records; run alone on Linux with --ignored --nocapture, with no timing assertion.
     "thalamus-harness-module runner::billing::tests::writer_hold_for_900_sessions",

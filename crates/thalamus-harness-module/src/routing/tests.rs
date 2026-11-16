@@ -1409,6 +1409,96 @@ impl crate::session_events::Bus for CapturedRouteFacts {
     }
 }
 
+// Writes exact published bus bodies, not reserialized JSON, to the requested directory.
+#[tokio::test(start_paused = true)]
+#[ignore = "records synthetic route fact samples"]
+async fn record_route_fact_success_samples() {
+    let output = std::path::PathBuf::from(
+        std::env::var_os("THALAMUS_ROUTE_FACT_SAMPLE_DIR").expect("sample directory is required"),
+    );
+    for (sample, headers, expected_headers) in [
+        (
+            "mixed-headers",
+            json!({
+                "anthropic-ratelimit-unified-5h-utilization": "0.42",
+                "anthropic-ratelimit-unified-5h-reset": "1794801910",
+                "anthropic-ratelimit-unified-7d-utilization": "0.18",
+                "anthropic-ratelimit-unified-7d-reset": "1794888310",
+                "anthropic-ratelimit-unified-status": "allowed",
+                "retry-after": "1.5"
+            }),
+            json!({
+                "anthropic-ratelimit-unified-5h-utilization": "0.42",
+                "anthropic-ratelimit-unified-5h-reset": "1794801910",
+                "anthropic-ratelimit-unified-7d-utilization": "0.18",
+                "anthropic-ratelimit-unified-7d-reset": "1794888310"
+            }),
+        ),
+        (
+            "all-headers-dropped",
+            json!({"anthropic-ratelimit-unified-status": "allowed", "retry-after": "1.5"}),
+            json!({}),
+        ),
+    ] {
+        let fake = Fake::new();
+        success_capability(&fake);
+        *fake.answer.lock().unwrap() = Ok(json!({"account": {
+            "account_id": "account-synthetic-001", "credential_id": "credential-synthetic-001"
+        }}));
+        let store = scratch_store(sample);
+        let relay = Relay::open(fake, store.clone(), None).unwrap();
+        let publisher =
+            crate::fact_events::Publisher::open(store, crate::session_events::ROUTE_FACT).unwrap();
+        publisher.set_running_for_test(true);
+        relay.attach_events(&publisher);
+        let admission_id = format!("admission-synthetic-{sample}");
+        let selection = relay
+            .select_with_hint(
+                "session-synthetic-001",
+                "run-synthetic-001",
+                "anthropic",
+                "opus",
+                None,
+                None,
+                None,
+                Some(admission_id.clone()),
+                || 100,
+            )
+            .await;
+        assert_eq!(
+            selection.admission.choice()["account_id"],
+            "account-synthetic-001"
+        );
+        relay.report(
+            "session-synthetic-001", 7,
+            &json!({"account_id": "account-synthetic-001", "credential_id": "credential-synthetic-001",
+                "outcome": "served", "headers": headers}),
+        );
+        let bus = CapturedRouteFacts::default();
+        assert!(publisher.flush_batch(&bus).await);
+        let sent = bus.0.lock().unwrap();
+        let attempts: Vec<_> = sent
+            .iter()
+            .filter(|notice| notice.event_key == format!("{admission_id}:7:attempt"))
+            .collect();
+        assert_eq!(attempts.len(), 1);
+        let body = &attempts[0].body;
+        let decoded: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(decoded["op"], "route.account_observe");
+        assert_eq!(decoded["params"]["headers"], expected_headers);
+        assert_eq!(decoded["params"]["upstream_origin"], "upstream");
+        assert_eq!(decoded["params"]["attempt_outcome"]["status"], "served");
+        assert!(decoded["params"].get("provider").is_none());
+        cortexkit_role_routing::observe::parse_account_observe_request_serving(
+            &decoded["params"],
+            &["account_observe_success"],
+        )
+        .expect("routing's serving parser accepts the published success");
+        std::fs::write(output.join(format!("{sample}.json")), body.as_bytes()).unwrap();
+        println!("BUS_ROUTE_FACT_SAMPLE {sample} {body}");
+    }
+}
+
 async fn assert_filtered_route_fact(sample: &str, headers: Value, expected_headers: Value) {
     let fake = Fake::new();
     route_stream(&fake, false);
