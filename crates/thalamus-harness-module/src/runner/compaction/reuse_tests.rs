@@ -372,14 +372,21 @@ async fn a_moved_session_without_a_view_reads_after_its_move_and_never_from_its_
         let session = rig.runner.session(&rig.key).unwrap().unwrap();
         let before = rig.host.reads().0;
         let read = rig.runner.compaction_transcript(&rig.key, &session).await;
-        assert_eq!(rig.host.reads().0, before, "a read listed the session from its start");
+        assert_eq!(
+            rig.host.reads().0,
+            before,
+            "a read listed the session from its start"
+        );
         if gone {
             assert_eq!(read.unwrap_err().code, "compaction_unavailable");
             continue;
         }
         let (_, entries, window) = read.unwrap();
         let window = window.expect("the window after the move's cut");
-        assert_eq!((window.through.as_str(), window.checkpoint), (cut.as_str(), 500));
+        assert_eq!(
+            (window.through.as_str(), window.checkpoint),
+            (cut.as_str(), 500)
+        );
         let first = entries
             .iter()
             .flat_map(|entry| entry.parts.iter().filter_map(|part| part.tag))

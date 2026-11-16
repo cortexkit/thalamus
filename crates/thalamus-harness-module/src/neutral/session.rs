@@ -2219,7 +2219,11 @@ impl Compaction {
     /// marker already cut. `None` when a step may go out, or must still read to find
     /// out. `set_up` asks this only of a session its provider manages now: a step
     /// of one that isn't reads its window first, so that its Setup names it.
-    pub fn withheld_now(&self, session_ref: &str, set_up: bool) -> Result<Option<&'static str>, String> {
+    pub fn withheld_now(
+        &self,
+        session_ref: &str,
+        set_up: bool,
+    ) -> Result<Option<&'static str>, String> {
         let stored = self.read(session_ref)?;
         // As [`Self::load`] counts it: a Setup an earlier process had answered doesn't.
         let ready = stored.setup.ready
@@ -2249,7 +2253,11 @@ impl Compaction {
         let mut refused = Vec::new();
         let views = Arc::make_mut(&mut stored.views);
         if let Some((version, refusal)) = drop.applied {
-            if views.applied.as_ref().is_some_and(|view| view.version == version) {
+            if views
+                .applied
+                .as_ref()
+                .is_some_and(|view| view.version == version)
+            {
                 views.take_applied();
                 views.base = None;
                 self.count_dropped_applied_view();
@@ -2258,7 +2266,11 @@ impl Compaction {
             }
         }
         if let Some((version, refusal)) = drop.pending {
-            if views.pending.as_ref().is_some_and(|view| view.version == version) {
+            if views
+                .pending
+                .as_ref()
+                .is_some_and(|view| view.version == version)
+            {
                 views.pending = None;
                 views.pending_by = None;
                 log_refused(session_ref, version, &refusal, "pending view");

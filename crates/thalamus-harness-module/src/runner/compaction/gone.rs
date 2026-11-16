@@ -167,7 +167,15 @@ impl Runner {
             let Some((index, mid)) = views::first_outside(view, entries, Some(window)) else {
                 return Ok(None);
             };
-            let refusal = self.outside_refusal(session_ref, session, view, index, &mid, entries, Some(window))?;
+            let refusal = self.outside_refusal(
+                session_ref,
+                session,
+                view,
+                index,
+                &mid,
+                entries,
+                Some(window),
+            )?;
             Ok(Some((view.version, refusal)))
         };
         let applied = refused(views.applied.as_ref())?;
@@ -213,7 +221,9 @@ impl Runner {
     ) -> Result<ViewRefusal, Refusal> {
         let is_cut = matches!(&view.edits[index].op, EditOp::Cut { .. });
         if !is_cut {
-            if let Some((index, mid)) = self.edit_before_cut(session_ref, session, view, entries, window)? {
+            if let Some((index, mid)) =
+                self.edit_before_cut(session_ref, session, view, entries, window)?
+            {
                 return Ok(views::edit_before_cut_refusal(index, &mid));
             }
         }

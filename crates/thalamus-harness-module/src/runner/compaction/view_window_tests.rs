@@ -126,7 +126,11 @@ async fn equal_to_whole(shape: Shape) {
         &answer,
         &expected_answer,
     );
-    assert_eq!(rig.host.reads().0, before.0, "a read listed the session from its start");
+    assert_eq!(
+        rig.host.reads().0,
+        before.0,
+        "a read listed the session from its start"
+    );
 }
 
 #[tokio::test]

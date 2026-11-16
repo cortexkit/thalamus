@@ -33,8 +33,8 @@ enum Kind {
 /// Compare `body` with the sample `name` of `compaction-undo-v1`, or write it there when
 /// `THALAMUS_WRITE_COMPACTION_UNDO_V1` is set.
 fn pin(name: &str, body: &Value) {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("test-vectors/compaction-undo-v1");
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/compaction-undo-v1");
     let mut bytes = serde_json::to_vec_pretty(body).unwrap();
     bytes.push(b'\n');
     if std::env::var_os("THALAMUS_WRITE_COMPACTION_UNDO_V1").is_some() {
@@ -152,7 +152,11 @@ async fn an_undo_behind_the_cut(shape: Shape, kind: Kind) -> Value {
     let (system, tools) = surface();
     let mut rig = cut_session(shape, kind).await;
     let stored = rig.stored();
-    let base = stored.views.base.clone().expect("the applied view's window");
+    let base = stored
+        .views
+        .base
+        .clone()
+        .expect("the applied view's window");
     let version = stored.views.applied.as_ref().unwrap().version;
     let at = row_of(&rig, &base.through);
     let rows = rig.host.rows.lock().unwrap().len();
@@ -184,7 +188,11 @@ async fn an_undo_behind_the_cut(shape: Shape, kind: Kind) -> Value {
         .find(|event| event["event"] == "transcript_changed")
         .unwrap_or_else(|| panic!("no transcript_changed: {notice}"));
     let from = changed["from_ordinal"].as_u64().unwrap();
-    assert!(from <= base.ordinal, "{from} is after the cut's {}", base.ordinal);
+    assert!(
+        from <= base.ordinal,
+        "{from} is after the cut's {}",
+        base.ordinal
+    );
     let refused = events
         .iter()
         .find(|event| event["event"] == "view_refused")
@@ -288,7 +296,9 @@ async fn a_stale_window(shape: Shape) -> Value {
     let notice = notices[0].clone();
     let events = notice["events"].as_array().unwrap();
     assert!(
-        events.iter().all(|event| event["event"] != "transcript_changed"),
+        events
+            .iter()
+            .all(|event| event["event"] != "transcript_changed"),
         "{notice}"
     );
     let refused = events
@@ -460,11 +470,46 @@ async fn a_view_without_recorded_numbers_is_numbered_from_the_index() {
         0,
         "a read listed the session from its start"
     );
-    let whole = rig.runner.whole_transcript(&rig.key, &session).await.unwrap().1;
+    let whole = rig
+        .runner
+        .whole_transcript(&rig.key, &session)
+        .await
+        .unwrap()
+        .1;
     let window = window.expect("the pending view's window");
     let at = whole
         .iter()
         .position(|entry| entry.mid == window.through)
         .unwrap();
     assert_eq!(entries, whole[at + 1..]);
+}
+
+/// The published samples are the bytes `SHA256SUMS` names, README included.
+#[test]
+fn the_samples_match_their_checksums() {
+    use sha2::Digest;
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/compaction-undo-v1");
+    let sums = std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
+    let mut named = Vec::new();
+    for line in sums.lines() {
+        let (sum, name) = line.split_once("  ").unwrap();
+        let bytes = std::fs::read(dir.join(name)).unwrap();
+        let actual: String = sha2::Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(actual, sum, "{name}");
+        named.push(name.to_owned());
+    }
+    named.sort();
+    assert_eq!(
+        named,
+        [
+            "README.md",
+            "a-undo-notice.json",
+            "b-stale-window-notice.json",
+            "c-apply-view-edit-before-cut.json"
+        ]
+    );
 }

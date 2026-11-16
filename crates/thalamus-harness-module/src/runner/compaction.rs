@@ -423,9 +423,8 @@ impl Runner {
             cut_of(views.applied.as_ref()),
             cut_of(views.pending.as_ref()),
         );
-        let held = |mid: &str| {
-            applied_cut.as_deref() == Some(mid) || pending_cut.as_deref() == Some(mid)
-        };
+        let held =
+            |mid: &str| applied_cut.as_deref() == Some(mid) || pending_cut.as_deref() == Some(mid);
         let mut unindexed = Vec::new();
         let mut found = None;
         if let Some(base) = &views.base {
@@ -468,7 +467,9 @@ impl Runner {
             }
             if let Some((_, mid)) = earliest {
                 match self.earlier_view_window(session_ref, session, &mid).await {
-                    Ok(Some((rows, entries, base))) => found = Some(Found::Mapped(rows, entries, base)),
+                    Ok(Some((rows, entries, base))) => {
+                        found = Some(Found::Mapped(rows, entries, base))
+                    }
                     Ok(None) if held(&mid) => {
                         self.drop_gone(session_ref, session, &mid, &views).await?;
                         return Ok(Pass::Again);
@@ -482,7 +483,10 @@ impl Runner {
                 }
             }
             if found.is_none() {
-                match self.host_rows(session_ref, session, Some(&base.through)).await? {
+                match self
+                    .host_rows(session_ref, session, Some(&base.through))
+                    .await?
+                {
                     Some(rows) => found = Some(Found::Rows(rows, Some(base.clone()))),
                     None if !unindexed.is_empty() => {
                         return Err(self.unindexed_refused(session_ref, &unindexed))
@@ -502,10 +506,11 @@ impl Runner {
                 && views.anchor.is_none()
                 && views.moved.is_none()
                 && views.marker.is_none();
-            match self.derived_window(session_ref, session, &cut, &views).await {
-                Ok(Some((rows, entries, base))) => {
-                    found = Some(Found::Mapped(rows, entries, base))
-                }
+            match self
+                .derived_window(session_ref, session, &cut, &views)
+                .await
+            {
+                Ok(Some((rows, entries, base))) => found = Some(Found::Mapped(rows, entries, base)),
                 Ok(None) if held(&cut) => {
                     self.drop_gone(session_ref, session, &cut, &views).await?;
                     return Ok(Pass::Again);
@@ -516,8 +521,8 @@ impl Runner {
             }
         }
         if found.is_none() {
-            let cut_history = views.moved.is_some()
-                || views.marker.as_ref().is_some_and(|marker| marker.written);
+            let cut_history =
+                views.moved.is_some() || views.marker.as_ref().is_some_and(|marker| marker.written);
             let anchor = views.anchor.clone().filter(|_| cut_history || !render);
             found = Some(if let Some(anchor) = anchor {
                 let read = match views.moved.as_ref().filter(|moved| moved.through == anchor) {
@@ -528,10 +533,13 @@ impl Runner {
                     None => self
                         .earlier_view_window(session_ref, session, &anchor)
                         .await
-                        .map_err(|why| self.view_read_refused(session_ref, &[anchor.clone()], why))?,
+                        .map_err(|why| {
+                            self.view_read_refused(session_ref, &[anchor.clone()], why)
+                        })?,
                 };
                 let Some((rows, entries, base)) = read else {
-                    self.drop_gone(session_ref, session, &anchor, &views).await?;
+                    self.drop_gone(session_ref, session, &anchor, &views)
+                        .await?;
                     return Ok(Pass::Again);
                 };
                 Found::Mapped(rows, entries, base)
@@ -560,7 +568,13 @@ impl Runner {
         let (rows, entries, window, sizes) = match found.expect("every branch finds a window") {
             Found::Rows(rows, base) => {
                 let (entries, sizes) = self
-                    .map_window(session_ref, session, &rows, base.as_ref(), views.applied_name())
+                    .map_window(
+                        session_ref,
+                        session,
+                        &rows,
+                        base.as_ref(),
+                        views.applied_name(),
+                    )
                     .await?;
                 (rows, entries, base, sizes)
             }
@@ -597,7 +611,9 @@ impl Runner {
         self.view_read_refused(
             session_ref,
             mids,
-            before::NotRead::Failed("the read names a message the index holds nowhere before the cut"),
+            before::NotRead::Failed(
+                "the read names a message the index holds nowhere before the cut",
+            ),
         )
     }
 
@@ -750,7 +766,11 @@ impl Runner {
         through: &str,
         views: &crate::neutral::views::Views,
     ) -> Result<Option<(Vec<Row>, Vec<Entry>, WindowBase)>, Refusal> {
-        if let Some(moved) = views.moved.as_ref().filter(|moved| moved.through == through) {
+        if let Some(moved) = views
+            .moved
+            .as_ref()
+            .filter(|moved| moved.through == through)
+        {
             return self
                 .moved_cut_window(session_ref, session, through, moved.checkpoint)
                 .await;
@@ -1926,11 +1946,14 @@ impl Runner {
                 )),
                 (None, None) => Err(crate::neutral::views::InstallRefusal::NoCut),
             };
-            if let (Err(crate::neutral::views::InstallRefusal::Outside(mid)), Some((entries, base))) =
-                (&installed, &window)
+            if let (
+                Err(crate::neutral::views::InstallRefusal::Outside(mid)),
+                Some((entries, base)),
+            ) = (&installed, &window)
             {
-                let index = crate::neutral::views::first_outside(&waiting.view, entries, Some(base))
-                    .map_or(0, |(index, _)| index);
+                let index =
+                    crate::neutral::views::first_outside(&waiting.view, entries, Some(base))
+                        .map_or(0, |(index, _)| index);
                 let refusal = self.outside_refusal(
                     session_ref,
                     session,
@@ -2296,8 +2319,10 @@ impl Runner {
             };
             let at = self.indexed_ordinal(&session_ref, &session, mid)?;
             let through = self.indexed_ordinal(&session_ref, &session, unknown)?;
-            Ok(matches!((at, through), (Some(at), Some(through)) if at < through)
-                .then(|| unknown.to_owned()))
+            Ok(
+                matches!((at, through), (Some(at), Some(through)) if at < through)
+                    .then(|| unknown.to_owned()),
+            )
         };
         let outside = crate::neutral::views::first_outside(&view, &entries, window.as_ref());
         let unknown = match &outside {
