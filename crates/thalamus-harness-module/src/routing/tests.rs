@@ -1,6 +1,8 @@
 use super::*;
 use std::collections::VecDeque;
 
+mod fork_of;
+
 /// A store of its own for a test's routing outbox, in a fresh scratch folder.
 pub(crate) fn scratch_store(label: &str) -> Arc<cortexkit_store::SqliteStore> {
     use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
@@ -3107,6 +3109,8 @@ async fn a_fork_admission_asks_for_the_heads_account_and_is_released_on_its_own(
     };
     let admitted = relay
         .fork_account_for(ForkAccountRequest {
+            fork_id: "fork",
+            head_session: "head",
             provider: "anthropic",
             model: "opus",
             conversation_key: "fork:k",
@@ -3158,6 +3162,8 @@ async fn a_fork_admission_asks_for_the_heads_account_and_is_released_on_its_own(
     assert_eq!(
         relay
             .fork_account_for(ForkAccountRequest {
+                fork_id: "fork",
+                head_session: "head",
                 provider: "anthropic",
                 model: "opus",
                 conversation_key: "fork:k",
@@ -3171,6 +3177,8 @@ async fn a_fork_admission_asks_for_the_heads_account_and_is_released_on_its_own(
         Ok(json!({"account":{"account_id":"a","credential_id":"c"},"service_tier_chosen":"fast"}));
     let ForkAdmission::Admitted(fast) = relay
         .fork_account_for(ForkAccountRequest {
+            fork_id: "fork",
+            head_session: "head",
             provider: "anthropic",
             model: "opus",
             conversation_key: "fork:k",

@@ -693,6 +693,8 @@ impl Runner {
         };
         let answer = relay
             .fork_account_for(crate::routing::ForkAccountRequest {
+                fork_id: &flight.fork_id,
+                head_session: &flight.session_ref,
                 provider: &account.provider,
                 model: &account.model,
                 conversation_key: &conversation_key,
@@ -752,6 +754,15 @@ impl Runner {
                 tracing::warn!(target: "runner", fork = %flight.fork_id, routing_code = %code,
                     account = %account.account_id, "routing refused the head's account to a fork");
                 Err(blocked(&code))
+            }
+            crate::routing::ForkAdmission::ParentRefused(error) => {
+                let mut detail = error["detail"].as_object().cloned().unwrap_or_default();
+                detail.insert("routing_code".into(), error["code"].clone());
+                Err(Refusal::new(
+                    errors::FORK_ACCOUNT_HELD,
+                    "routing can't supply the head's account for the fork now",
+                    Some(Value::Object(detail)),
+                ))
             }
             crate::routing::ForkAdmission::Unavailable(reason) => {
                 tracing::warn!(target: "runner", fork = %flight.fork_id, %reason,

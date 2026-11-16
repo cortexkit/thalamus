@@ -420,6 +420,8 @@ fn rate_limited(error: &cortexkit_role_llm_runner::run::RunError) -> bool {
 #[derive(Clone)]
 struct Admitted {
     id: String,
+    /// Whether the admitted request was marked as the head's own turn.
+    head_turn: bool,
     account: Choice,
     run: String,
     /// The provider asked about, not necessarily the provider id in the answer's
@@ -1200,12 +1202,13 @@ impl Relay {
             if let Some(decision) = decision_id {
                 params["decision_id"] = json!(decision);
             }
+            let head_turn = params["head_turn"] == true;
             let answer = self
                 .provider
                 .call(&module, "route.account_for", params)
                 .await
                 .map_err(CallFailure::into_account_error)?;
-            Ok::<_, AccountForError>((module, answer))
+            Ok::<_, AccountForError>((module, answer, head_turn))
         })
         .await;
         let refused = match &result {
@@ -1237,7 +1240,7 @@ impl Relay {
         let (outcome, counter, admission) = match result {
             // Routing answered an admission id it committed earlier and that expired
             // unstarted: the caller asks again under a new one.
-            Ok(Ok((_, answer))) if answer["admission"]["state"] == "expired" => {
+            Ok(Ok((_, answer, _))) if answer["admission"]["state"] == "expired" => {
                 expired = true;
                 (
                     "expired",
@@ -1245,7 +1248,7 @@ impl Relay {
                     Admission::Unavailable("expired"),
                 )
             }
-            Ok(Ok((module, answer))) => {
+            Ok(Ok((module, answer, head_turn))) => {
                 let account = &answer["account"];
                 match (
                     account["account_id"].as_str(),
@@ -1260,6 +1263,7 @@ impl Relay {
                         };
                         let admitted = Admitted {
                             id: id.clone(),
+                            head_turn,
                             account: choice.clone(),
                             run: run.into(),
                             provider: provider.into(),
@@ -2266,6 +2270,8 @@ pub(crate) enum ForkAdmission {
     Admitted(ForkAdmitted),
     /// Routing refused, with its refusal code.
     Refused(String),
+    /// A parent-linked request was refused; retain routing's reason and recheck time.
+    ParentRefused(Value),
     /// Routing was asked but gave no usable answer: why.
     Unavailable(&'static str),
     /// No routing module chooses accounts here.
@@ -2275,6 +2281,8 @@ pub(crate) enum ForkAdmission {
 /// A fork's own account request: the head's frozen route and account, under the fork's
 /// own conversation key and admission id (llm-runner `fork_answer.routing_keys`).
 pub(crate) struct ForkAccountRequest<'a> {
+    pub fork_id: &'a str,
+    pub head_session: &'a str,
     pub provider: &'a str,
     pub model: &'a str,
     pub conversation_key: &'a str,
@@ -2301,17 +2309,59 @@ impl Relay {
 
     /// Ask routing for one fork attempt's account (llm-runner `fork_answer.routing_admission`).
     /// The request names the head's frozen provider and model and asks for the head's
-    /// account (`requested_account`), but routing may answer another: the caller compares
-    /// before any model call. `hold_wait_max_s` is 0, since a fork never waits out a held
+    /// account using `fork_of` when routing supports it and the parent's admission is
+    /// known in memory. Otherwise the unchanged `requested_account` hint is sent, and
+    /// routing may answer another account: the caller compares before any model call.
+    /// `hold_wait_max_s` is 0, since a fork never waits out a held
     /// account, and no decision or parent conversation is named. Nothing is kept here: a
     /// fork's admission is released with [`Relay::fork_release`], never by a head's run.
     pub(crate) async fn fork_account_for(&self, request: ForkAccountRequest<'_>) -> ForkAdmission {
+        let mut fork_of = false;
         let result = tokio::time::timeout(TIMEOUT, async {
-            let module = self.provider.discover().await.map_err(|why| match why {
-                Undiscovered::NoRouter => AccountForError::NoRouter,
-                Undiscovered::Unavailable => AccountForError::Unavailable,
-            })?;
-            let params = fork_account_params(&request);
+            let (module, mut capabilities) =
+                self.provider.target().await.map_err(|why| match why {
+                    Undiscovered::NoRouter => AccountForError::NoRouter,
+                    Undiscovered::Unavailable => AccountForError::Unavailable,
+                })?;
+            if capabilities.is_none() {
+                capabilities =
+                    tokio::time::timeout(WARM_HINT_WAIT, self.provider.wait_capabilities(&module))
+                        .await
+                        .ok()
+                        .flatten();
+            }
+            let parent = capabilities.as_ref().and_then(|names| {
+                if !names.contains(cortexkit_role_routing::capabilities::ACCOUNT_FORK_OF) {
+                    return None;
+                }
+                self.latest
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(request.head_session)
+                    .filter(|parent| {
+                        parent.module == module
+                            && parent.provider == request.provider
+                            && parent.model == request.model
+                    })
+                    .map(|parent| {
+                        (
+                            parent.id.clone(),
+                            parent.head_turn
+                                && names.contains(
+                                    cortexkit_role_routing::capabilities::ACCOUNT_HEAD_TURN,
+                                ),
+                        )
+                    })
+            });
+            let mut params = fork_account_params(&request);
+            if let Some((admission_id, head_turn)) = parent {
+                params.as_object_mut().unwrap().remove("requested_account");
+                params["fork_of"] = json!({"admission_id": admission_id});
+                if head_turn {
+                    params["head_turn"] = json!(true);
+                }
+                fork_of = true;
+            }
             let answer = self
                 .provider
                 .call(&module, "route.account_for", params)
@@ -2320,7 +2370,7 @@ impl Relay {
             Ok::<_, AccountForError>((module, answer))
         })
         .await;
-        match result {
+        let answer = match result {
             Ok(Ok((module, answer))) => {
                 let account = &answer["account"];
                 match (
@@ -2344,9 +2394,12 @@ impl Relay {
                 }
             }
             Ok(Err(AccountForError::Refused(error)))
-                if error["code"] == "account_selection_disabled" =>
+                if !fork_of && error["code"] == "account_selection_disabled" =>
             {
                 ForkAdmission::NoRouter
+            }
+            Ok(Err(AccountForError::Refused(error))) if fork_of => {
+                ForkAdmission::ParentRefused(error)
             }
             Ok(Err(AccountForError::Refused(error))) => match error["code"].as_str() {
                 Some(code) => ForkAdmission::Refused(code.to_owned()),
@@ -2356,7 +2409,26 @@ impl Relay {
             Ok(Err(AccountForError::Unavailable)) => ForkAdmission::Unavailable("unreachable"),
             Ok(Err(AccountForError::Away(_))) => ForkAdmission::Unavailable("routing_away"),
             Err(_) => ForkAdmission::Unavailable("timeout"),
+        };
+        let kind = match &answer {
+            ForkAdmission::Admitted(_) => "admitted",
+            ForkAdmission::Refused(code) => code.as_str(),
+            ForkAdmission::ParentRefused(error) => error["code"].as_str().unwrap_or("refused"),
+            ForkAdmission::Unavailable(reason) => reason,
+            ForkAdmission::NoRouter => "no_router",
+        };
+        if matches!(&answer, ForkAdmission::ParentRefused(error)
+            if error["code"] == "invalid_request" && error["detail"]["field"] == "fork_of")
+        {
+            tracing::warn!(target: "routing", fork = request.fork_id,
+                admission_id = request.admission_id, fork_of, routing_answer = kind,
+                "routing refused the fork's parent admission");
+        } else {
+            tracing::info!(target: "routing", fork = request.fork_id,
+                admission_id = request.admission_id, fork_of, routing_answer = kind,
+                "routing answered a fork admission");
         }
+        answer
     }
 
     /// Release a fork attempt's admission `admission_id`, which routing module `module`
@@ -2366,6 +2438,7 @@ impl Relay {
         let _order = self.order.lock().unwrap_or_else(|p| p.into_inner());
         let admitted = Admitted {
             id: admission_id.to_owned(),
+            head_turn: false,
             account: Choice {
                 account_id: String::new(),
                 credential_id: String::new(),

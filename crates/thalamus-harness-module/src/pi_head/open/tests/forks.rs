@@ -451,6 +451,132 @@ async fn routing_for_a_forks_session_answers_its_admission() {
     assert_eq!(refused.code, errors::FORK_ACCOUNT_HELD);
 }
 
+async fn fork_with_routed_parent(
+    f: &Fixture,
+) -> (
+    crate::runner::Binding,
+    String,
+    std::sync::Arc<crate::routing::tests::Fake>,
+) {
+    let (reference, core) = head(f, true).await;
+    let fork_id = prepare(f, &core).await.unwrap();
+    let fake = crate::routing::tests::Fake::new();
+    *fake.capabilities.lock().unwrap() =
+        Some(["account_fork_of".into(), "account_head_turn".into()].into());
+    let relay = crate::routing::Relay::new(fake.clone());
+    for id in ["head-admission-old", "head-admission-newest"] {
+        relay
+            .select_with_hint_until(
+                &reference,
+                "head-run",
+                "test",
+                "pi-model",
+                None,
+                None,
+                None,
+                Some(id.into()),
+                true,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+                || 100,
+            )
+            .await;
+    }
+    f.endpoint.runner.set_routing(relay);
+    let store = store(f);
+    let mut fork: crate::runner::fork::ForkRecord = store
+        .read(&reference, |tx| tx.fork(&fork_id))
+        .unwrap()
+        .unwrap();
+    fork.account = Some(crate::runner::fork::FrozenAccount {
+        account_id: "a".into(),
+        credential_id: "c".into(),
+        provider: "test".into(),
+        model: "pi-model".into(),
+        head_key: reference,
+    });
+    store
+        .write(&fork.session_ref, |tx| {
+            tx.put_fork(&fork_id, &fork.child, &fork)
+        })
+        .unwrap();
+    (core, fork_id, fake)
+}
+
+#[tokio::test]
+async fn declared_fork_of_asks_under_the_heads_newest_admission() {
+    let f = fixture();
+    let (core, fork_id, fake) = fork_with_routed_parent(&f).await;
+    let asked = ask(&f, &core, &fork_id, "ask-1", "Q");
+    until_commands(&f, 1).await;
+    let taken = take(&f, &fork_id, 1).await;
+    assert!(taken.get("refused").is_none(), "{taken}");
+    let params = fake
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(_, method, _)| method == "route.account_for")
+        .unwrap()
+        .2
+        .clone();
+    assert_eq!(
+        params["fork_of"],
+        json!({"admission_id": "head-admission-newest"})
+    );
+    assert_eq!(params["head_turn"], true);
+    assert_eq!(params["provider"], "test");
+    assert_eq!(params["model"], "pi-model");
+    assert_ne!(params["admission_id"], "head-admission-newest");
+    assert_ne!(
+        params["conversation_key"],
+        params["fork_of"]["admission_id"]
+    );
+    for field in [
+        "requested_account",
+        "warm_credential",
+        "parent_conversation_key",
+        "candidates",
+    ] {
+        assert!(params.get(field).is_none(), "{field}");
+    }
+    answer(
+        &f,
+        &fork_id,
+        1,
+        message("stop", json!([{"type": "text", "text": "ok"}])),
+    )
+    .await;
+    assert_eq!(asked.await.unwrap().unwrap()["answer"], "ok");
+}
+
+#[tokio::test]
+async fn fork_of_holds_and_refusals_keep_routings_detail_in_fork_account_held() {
+    for error in [
+        json!({"code": "account_hold", "detail": {
+            "reason": "fork_parent_account_unavailable", "until_ms": 900100
+        }}),
+        json!({"code": "account_hold", "detail": {"reason": "other_hold", "until_ms": 700100}}),
+        json!({"code": "invalid_request", "detail": {"field": "fork_of"}}),
+        json!({"code": "account_selection_disabled"}),
+    ] {
+        let f = fixture();
+        let (core, fork_id, fake) = fork_with_routed_parent(&f).await;
+        *fake.answer.lock().unwrap() = Err(error.clone());
+        let asked = ask(&f, &core, &fork_id, "ask-1", "Q");
+        until_commands(&f, 1).await;
+        let taken = take(&f, &fork_id, 1).await;
+        assert!(taken.get("refused").is_some(), "{taken}");
+        let refused = asked.await.unwrap().unwrap_err();
+        assert_eq!(refused.code, errors::FORK_ACCOUNT_HELD, "{refused:?}");
+        let detail = refused.detail.unwrap();
+        assert_eq!(detail["routing_code"], error["code"]);
+        for (key, value) in error["detail"].as_object().into_iter().flatten() {
+            assert_eq!(&detail[key], value, "{key}");
+        }
+    }
+}
+
 /// The payer store's rows, as Astrocyte reads them, without the store's own sequence.
 fn payer_rows(payer: &crate::payer::Payer) -> Vec<Value> {
     payer
