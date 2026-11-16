@@ -252,7 +252,11 @@ impl PiRpc {
         let (id, answer) = {
             let mut calls = self.calls.lock().unwrap();
             if calls.closed {
-                return Err(RpcError::NotWritten);
+                return Err(if subject.is_some() {
+                    RpcError::NotWritten
+                } else {
+                    RpcError::Closed
+                });
             }
             calls.next += 1;
             let id = format!("{}-{}", self.ids, calls.next);
