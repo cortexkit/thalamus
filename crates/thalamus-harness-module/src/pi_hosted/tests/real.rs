@@ -1696,10 +1696,10 @@ async fn real_hosted_pi_head_runs_a_kept_steer_once_after_a_restart() {
     })
     .await;
     host.close_steer_replays();
+    replay_gate.close();
     let pi = running_pid(&rig.data).unwrap();
     drop((runner, host));
     let hosted = rig.reopen(hosted).await;
-    replay_gate.close();
     until(
         "the extension to attach to the restarted module",
         60,

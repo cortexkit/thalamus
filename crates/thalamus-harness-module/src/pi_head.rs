@@ -1806,7 +1806,7 @@ impl PiHeadHost {
 }
 
 impl PiHeadHost {
-    /// Abort this fixed pipe's turn without discarding its queued steers. Once idle,
+    /// Abort Pi's current turn without discarding its queued steers. Once idle,
     /// Pi's state identifies the messages that need successor runs.
     async fn interrupt_bound(
         &self,
