@@ -3993,6 +3993,16 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         request: &super::gateway::MainRequest<'_>,
     ) -> super::gateway::RenderPlan {
         use super::gateway::{Note, RenderPlan, Rendering};
+        // Where a rendered request's planning time goes, logged as one `gateway plan` line
+        // beside the gateway's own `gateway step` line, whose `plan_us` is the whole of it.
+        let begun = std::time::Instant::now();
+        let mut mark = begun;
+        let mut lap = || {
+            let now = std::time::Instant::now();
+            let spent = now.duration_since(mark).as_micros();
+            mark = now;
+            spent
+        };
         if let Some(session) = self.by_reference(session_ref) {
             session.mark(|state| state.gateway_seen = true);
         }
@@ -4061,6 +4071,8 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         else {
             return unavailable("no launch of the session's process is known");
         };
+        let checks_us = lap();
+        let run_start = super::gateway::turn_prompt(request.sent).is_some();
         if let Some(prompt) = super::gateway::turn_prompt(request.sent) {
             if !plan_tools(&launched.tools).is_empty()
                 && !offered_tools(request.sent)
@@ -4081,19 +4093,24 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
                 Err(refusal) => return unavailable(&refusal.message),
             }
         }
+        let run_start_us = lap();
         let sends = match self.request_sends(&runner, &session, request).await {
             Ok(sends) => sends,
             Err(why) => return unavailable(&why),
         };
+        let sends_us = lap();
         let answers = Self::answers(&session, request.sent, &sends).await;
+        let answers_us = lap();
         let surface = match runner.surface_in_effect(session_ref).await {
             Ok(surface) => surface,
             Err(refusal) => return unavailable(&refusal.message),
         };
+        let surface_us = lap();
         let notes = match runner.listed_plan_notes(session_ref) {
             Ok(notes) => notes,
             Err(refusal) => return unavailable(&refusal.message),
         };
+        let notes_us = lap();
         // The text Claude Code sends for the plan: its own record of it, the session
         // file's prompt snapshot, once it wrote one, and before that what this launch
         // was given.
@@ -4116,6 +4133,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
                 }
             }
         };
+        let journal_us = lap();
         #[cfg(test)]
         let plan_text = PLAN_TEXTS
             .lock()
@@ -4139,6 +4157,10 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         if let Err(refusal) = runner.observe_offered_tools(session_ref, &forwarded) {
             return unavailable(&refusal.message);
         }
+        let tools_us = lap();
+        tracing::info!(target: "claude_code", session = %session_ref, run_start,
+            whole_us = begun.elapsed().as_micros(), checks_us, run_start_us, sends_us,
+            answers_us, surface_us, notes_us, journal_us, tools_us, "gateway plan");
         RenderPlan::Render(Rendering {
             plan_text,
             plan_text_from,
