@@ -867,6 +867,8 @@ impl Runner {
                     None
                 };
                 if let Some(mismatch) = mismatch {
+                    tracing::warn!(target: "runner", fork = %flight.fork_id, %mismatch,
+                        "routing admitted a fork on another account, credential or tier than its head's; the fork is held");
                     relay.fork_release(&admitted.module, &admitted.admission_id, &flight.run_id);
                     return Err(held(None, Some(mismatch)));
                 }
@@ -891,10 +893,20 @@ impl Runner {
                 Ok(())
             }
             crate::routing::ForkAdmission::Refused(code) if HELD_CODES.contains(&code.as_str()) => {
+                tracing::warn!(target: "runner", fork = %flight.fork_id, routing_code = %code,
+                    account = %account.account_id, "routing held the head's account from a fork");
                 Err(held(Some(&code), None))
             }
-            crate::routing::ForkAdmission::Refused(code) => Err(blocked(&code)),
-            crate::routing::ForkAdmission::Unavailable(_) => Err(held(None, None)),
+            crate::routing::ForkAdmission::Refused(code) => {
+                tracing::warn!(target: "runner", fork = %flight.fork_id, routing_code = %code,
+                    account = %account.account_id, "routing refused the head's account to a fork");
+                Err(blocked(&code))
+            }
+            crate::routing::ForkAdmission::Unavailable(reason) => {
+                tracing::warn!(target: "runner", fork = %flight.fork_id, %reason,
+                    "routing didn't answer a fork's account question; the fork is held");
+                Err(held(None, None))
+            }
             crate::routing::ForkAdmission::NoRouter => Ok(()),
         }
     }
