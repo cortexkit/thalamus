@@ -120,6 +120,7 @@ fn version_and_migration_chains_are_offline() {
                 ("harness_delivery_handed", 1_u32),
                 ("harness_delivery_message", 1_u32),
                 ("harness_events", 1_u32),
+                ("harness_fact_events", 1_u32),
                 ("harness_late_results", 1_u32),
                 ("harness_ledger", 5_u32),
                 ("harness_runner", 8_u32),
