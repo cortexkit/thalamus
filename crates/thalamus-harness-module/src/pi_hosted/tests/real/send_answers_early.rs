@@ -55,6 +55,16 @@ async fn real_hosted_pi_first_send_answers_pending_then_runs_the_turn() {
     }
     let status = open_tests::run_end(&runner, &core, &reply["run_id"]).await;
     assert_eq!(status["state"], "completed", "{status}");
+    let delivered = open_tests::call_as(
+        &runner,
+        &core,
+        "session.send_status",
+        json!({"send_id": "send-early"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(delivered["run_id"], reply["run_id"]);
+    assert_eq!(delivered["delivered"]["as"], "turn", "{delivered}");
     assert!(open_tests::captures(rig.mock.1)
         .iter()
         .any(|capture| capture["body"].to_string().contains("HOSTED_SEND_EARLY")));

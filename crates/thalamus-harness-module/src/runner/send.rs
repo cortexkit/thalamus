@@ -848,10 +848,18 @@ impl Runner {
         prompt: &str,
     ) -> Option<DeliveryRequest> {
         let host = session.host.as_ref()?;
+        // Pi's native steer only joins a running turn. A legacy steer accepted as
+        // its own run must use prompt instead, including after recovery. The stored
+        // delivery identity distinguishes starts from joins. Ordered steers are not
+        // reclassified as legacy run starts.
+        let pi_run_start = session.harness == crate::pi_head::HARNESS
+            && send.ordered.is_none()
+            && send.delivery_id.ends_with(":start");
+        let steer = send.delivery == "steer" && !pi_run_start;
         Some(DeliveryRequest {
             delivery_id: DeliveryId(send.delivery_id.clone()),
             session: host.id.clone(),
-            class: if send.delivery == "steer" {
+            class: if steer {
                 DeliveryClass::Steer
             } else {
                 DeliveryClass::Queue
@@ -872,9 +880,7 @@ impl Runner {
             hold_limit: Some(HoldLimit(QUEUE_HOLD_MS)),
             // Only a delivery that starts a run switches the host's model; a steer joins
             // the run in progress under the model it started with.
-            model: (send.delivery != "steer")
-                .then(|| send.model.clone())
-                .flatten(),
+            model: (!steer).then(|| send.model.clone()).flatten(),
         })
     }
 

@@ -168,3 +168,67 @@ async fn a_task_cut_before_deliver_is_recovered_and_handed_over_once() {
     assert_eq!(status["run_id"], reply["run_id"]);
     assert_eq!(status["delivered"]["as"], "turn");
 }
+
+#[tokio::test]
+async fn a_recorded_pi_own_run_steer_builds_a_prompt_on_recovery_but_joins_stay_steers() {
+    use crate::runner::{Runner, SendRecord};
+    use thalamus_harness::{contract::DeliveryClass, ledger::DeliveryRequest};
+    let mut f = fixture();
+    let key = owner().session_ref().unwrap();
+    let mut first = send("idle steer", "idle-steer");
+    first["delivery"] = json!("steer");
+    let reply = f.runner.send(&owner(), first).await.unwrap();
+    f.restart();
+    let stored = |id: &str| -> SendRecord {
+        let id = json!(["prefrontal-core", id]).to_string();
+        f.runner
+            .store
+            .read(&key, |tx| tx.send(&id))
+            .unwrap()
+            .unwrap()
+    };
+    let request = |send: &SendRecord| -> DeliveryRequest {
+        let mut session = f.runner.session(&key).unwrap().unwrap();
+        // The stand-in stores real send/run rows; only the adapter selection differs.
+        session.harness = crate::pi_head::HARNESS.into();
+        Runner::delivery_request(&session, send, "stored words").unwrap()
+    };
+    let own = stored("idle-steer");
+    let run: RunRecord = f
+        .runner
+        .store
+        .read(&key, |tx| tx.run(&own.run_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.send_id, own.send_id);
+    assert_eq!(json!(run.run_id), reply["run_id"]);
+    let recovered = request(&own);
+    assert_eq!(
+        recovered.class,
+        DeliveryClass::Queue,
+        "an idle Pi steer must start a prompt, not wait for a running turn"
+    );
+    assert!(own.model.is_some());
+    assert_eq!(
+        recovered.model, own.model,
+        "the new run keeps its selected model"
+    );
+
+    f.runner.recover().await.unwrap();
+    f.observe(&key).await;
+    let mut join = send("join", "join");
+    join["delivery"] = json!("steer");
+    f.runner.send(&owner(), join).await.unwrap();
+    let joined = stored("join");
+    assert_eq!(joined.run_id, own.run_id);
+    assert_eq!(request(&joined).class, DeliveryClass::Steer);
+    assert!(request(&joined).model.is_none());
+
+    let mut ordered = send("ordered steer", "ordered");
+    ordered["delivery"] = json!(["steer", "idle_start"]);
+    f.runner.send(&owner(), ordered).await.unwrap();
+    let ordered = stored("ordered");
+    assert!(ordered.ordered.is_some());
+    assert_eq!(ordered.delivery, "steer");
+    assert_eq!(request(&ordered).class, DeliveryClass::Steer);
+}
