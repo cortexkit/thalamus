@@ -107,6 +107,10 @@ LOCAL_HOST_BINARY = {
     # (`pi.short_answers`): every request the model receives is the same bytes, and on
     # the second each request after the first goes out joined from the one before.
     "thalamus-harness-module pi_head::open::tests::real_pi_head_a_short_answers_request_is_the_full_answers_request",
+    # The same Pi, asked every time and with unasked steps on (`pi.unasked_steps`): every
+    # request is the same bytes, only the first asks on the second, and the compaction
+    # provider still hears of every entry.
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_a_request_that_doesnt_ask_is_the_asked_request",
     # The same Pi: a head adopted without a compaction provider gains one by a plan
     # change; the next run's first request asks the module again, Setup reaches the new
     # provider for the history already there, and the provider's view renders after.

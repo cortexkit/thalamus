@@ -103,4 +103,32 @@ for (const [where, dir] of [["committed", committed], ["local", local]] as const
     assert.ok(short > 0, "no request went out joined from a short answer");
     console.log(`${where}, short answers on: ${total} requests the same, ${short} of them joined from a short answer`);
   });
+  // With the module's answers saying to act on it, a request that has nothing to ask the
+  // module for goes out without asking, joined from the one before it with the new
+  // entries numbered by counting on: it must be the recorded request, byte for byte, and
+  // the module must not have been asked about it.
+  test(`${where} step records: a request that doesn't ask the module is the recorded request`, async () => {
+    let without = 0;
+    let short = 0;
+    let total = 0;
+    let asked = 0;
+    const different: string[] = [];
+    for (const session of sessions) {
+      const found = await replaySession(session.records, helpers, undefined, "on", true);
+      asked += found.asked;
+      found.outputs.forEach((output, index) => {
+        total += 1;
+        if (found.unasked[index]) without += 1;
+        const joined = found.joined[index];
+        if (!found.unasked[index] && joined !== undefined && "short" in joined) short += 1;
+        if (output !== found.records[index]!.output) {
+          different.push(`${session.name} #${found.records[index]!.n}${found.unasked[index] ? " (unasked)" : ""}`);
+        }
+      });
+    }
+    assert.deepEqual(different.slice(0, 5), [], `${different.length} of ${total} requests differ`);
+    assert.ok(without > 0, "no request went out without asking");
+    assert.equal(asked, total - without, "a request that went out without asking asked the module");
+    console.log(`${where}, unasked: ${total} requests the same, ${without} of them without asking the module, ${short} asked and joined from a short answer`);
+  });
 }

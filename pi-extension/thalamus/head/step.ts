@@ -27,7 +27,7 @@ export type PiHelpers = { toMessages: ToMessages };
 // then the extension's own work: `rows` (walking Pi's entries the plan names), `plan`
 // (rendering them) and `rides` (placing messages delivered with a tool's result).
 export type Timing = { wait_ms?: number; view_version?: number | null; parts_us?: Record<string, number>;
-  asked?: { must?: string; bytes: number; missed?: string } };
+  asked?: { must?: string; bytes: number; missed?: string; unasked_at_ms?: number; generation?: number } };
 // The parts of a session manager the renderer reads.
 export type EntryReader = Pick<SessionManager, "getLeafId" | "getEntry">;
 
@@ -46,11 +46,13 @@ export type EntryReader = Pick<SessionManager, "getLeafId" | "getEntry">;
 // call's result, on this request and every later one, so a request's bytes never
 // change. Pi's stored result is never changed.
 //
-// Every model request asks, even in a run whose first answer said it needn't
-// (`per_request: false`: no compaction provider, no such sends and no senders who could
-// make one). That answer still renders the request as Pi built it, so asking changes no
+// A model request asks the module, unless the module's last answer said that a request
+// with nothing to ask for goes out without asking (head/asks.ts). `per_request: false`
+// (no compaction provider, no such sends and no senders who could make one) is no reason
+// not to ask: that answer still renders the request as Pi built it, so asking changes no
 // byte of it, but the request waits for the module: a run whose module went away mid-run
-// sends nothing to its model until the module is back (design "Plugins wait").
+// sends nothing to its model until the module is back (design "Plugins wait"). A request
+// that doesn't ask doesn't wait.
 
 // How long a request waits for the module's answer. The module reads the session's
 // journal, may then wait on its compaction provider's Setup answer (10 s) and on a ride's
@@ -429,7 +431,8 @@ export function contextOwners(messages: readonly AgentMessage[], items: readonly
 // With a `recorder` and the Pi `session` id, a render the recorder's switch asks for is
 // written to disk as a step record (head/record.ts). With `asks` and the `session` id,
 // each request works out whether it had anything to ask the module for (head/asks.ts);
-// it asks all the same, and the report says what it would have done.
+// one with nothing goes out without asking when the module's last answer said to act on
+// that, and otherwise asks all the same, the report saying what it would have done.
 export type StepOptions = {
   connection: Pick<HeadConnection, "step" | "stepRefused" | "stepRendered" | "available" | "inOutage" | "outageRecovery">;
   helpers: PiHelpers;
@@ -476,13 +479,6 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
   async function step(event: StepEvent, manager: EntryReader, timing: Timing, model: string | undefined,
     gathered?: { answer?: unknown }) {
     try {
-      // Checked before anything else waits: while the module is away the request waits
-      // for it here, and fails `thalamus_unavailable` at the outage's deadline.
-      await connection.available();
-      const asked = now();
-      const limit = { at: asked + deadlineMs, until: asked + OUTAGE_MS + deadlineMs, recovery: connection.outageRecovery().count };
-      const request: { at_ms: number; model?: string; held?: StepHeld } = { at_ms: now() };
-      if (typeof model === "string" && model) request.model = model;
       // What the session holds from its last request: a walk back from Pi's leaf to that
       // request's last entry, so it follows only the entries Pi appended since. A walk
       // that fails names nothing, and the request is answered in full.
@@ -492,13 +488,35 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       } catch {
         prepared = { not: "not_held" };
       }
-      if (!("not" in prepared)) request.held = prepared.held;
       // Whether this request has anything to ask the module for, from what the module said
-      // ahead. It asks either way; what it would have missed by not asking is reported.
+      // ahead.
       const tail = "not" in prepared ? [] : prepared.fresh.map((row) => row.entry.type === "message" ? row.entry.message : row.entry);
       const route = typeof model === "string" ? model : "";
       const decided = asks && session !== undefined ? asks.decide(session, tail, !("not" in prepared), route) : undefined;
       if (decided) timing.asked = decided.must === undefined ? { bytes: decided.bytes } : { must: decided.must, bytes: decided.bytes };
+      // Nothing to ask, and the module said to act on that: the request is the one the
+      // session holds plus the entries Pi appended since, numbered by counting on, with no
+      // call to the module, even while it is away. The report afterwards says when it was
+      // rendered and under which plan generation, and the module reads the new entries
+      // then.
+      if (decided && decided.must === undefined && !("not" in prepared) && asks!.acts(session!)) {
+        const { kept } = prepared;
+        const cleaner = await clean();
+        const joined = joiner.join(prepared, undefined, cleaner, { generation: kept.generation, version: kept.version, epoch: kept.epoch });
+        timing.view_version = kept.version;
+        timing.asked = { bytes: decided.bytes, unasked_at_ms: now(), ...(kept.generation !== null ? { generation: kept.generation } : {}) };
+        asks!.sent(session!, decided, undefined, route, {});
+        comparison = () => ({ short: true, tail: joined.appended });
+        return joined.messages;
+      }
+      // Checked before anything else waits: while the module is away the request waits
+      // for it here, and fails `thalamus_unavailable` at the outage's deadline.
+      await connection.available();
+      const asked = now();
+      const limit = { at: asked + deadlineMs, until: asked + OUTAGE_MS + deadlineMs, recovery: connection.outageRecovery().count };
+      const request: { at_ms: number; model?: string; held?: StepHeld } = { at_ms: now() };
+      if (typeof model === "string" && model) request.model = model;
+      if (!("not" in prepared)) request.held = prepared.held;
       const answer = await bounded(connection.step(request, Math.max(1, limit.at - now())), limit);
       if (gathered) gathered.answer = answer;
       timing.wait_ms = now() - asked;

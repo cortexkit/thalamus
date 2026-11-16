@@ -16,7 +16,7 @@
 // form is only built and compared with it after it has gone out; the module logs the
 // outcome (`step joined`).
 import { numberAfter } from "./numbered.ts";
-import { renderWithPlan } from "./plan.ts";
+import { renderWithPlan, stale } from "./plan.ts";
 import type { Row, ToMessages } from "./plan.ts";
 import type { AgentMessage, ContentBlock } from "../host.ts";
 import type { HostPlan, PlanItem, StepHeld } from "../wire.ts";
@@ -54,8 +54,11 @@ export type FullRender = {
 };
 
 // What the joiner keeps of the session's last request: the messages it went out with
-// and what they were rendered under, and `end`, the last entry it read.
-type Kept = Omit<FullRender, "rows"> & { end: string };
+// and what they were rendered under, and `end`, the last entry it read. `unlisted` holds
+// the numbers of the entries after `through` that went out in requests that didn't ask
+// the module, counted on by the extension: the next request that asks names them in its
+// `held`, so the module can still answer it short.
+type Kept = Omit<FullRender, "rows"> & { end: string; unlisted: StepHeld["tail"] };
 
 // What a request holds before it asks: `held`, for the module, and the new entries
 // (`fresh`) it would render after the kept messages.
@@ -90,13 +93,27 @@ function resultForSentCall(fresh: readonly Row[]): boolean {
 
 // The request `prepared` names, joined: the kept messages, then the new entries rendered
 // from `tail`, the module's plan items for them (their numbers and rides), numbered on
-// from the kept request's last number.
-function joinedFrom(prepared: Prepared, tail: readonly PlanItem[], clean: (text: string) => string,
+// from the kept request's last number. Without `tail` (a request that didn't ask the
+// module), the new entries are rendered as entries newer than a plan are: numbered by
+// counting on from the kept request's last number, each number shown, nothing riding.
+function joinedFrom(prepared: Prepared, tail: readonly PlanItem[] | undefined, clean: (text: string) => string,
   toMessages: ToMessages, withRides: WithRides): { messages: AgentMessage[]; last: number; appended: number } {
   const { kept, fresh, held } = prepared;
-  const plan: HostPlan = { items: [...tail], through: fresh.at(-1)?.id ?? null, last_tag: held.next - 1 };
+  // The items for entries a request that didn't ask already sent (`unlisted`) are in the
+  // kept messages as they went out; only the entries after them are rendered here. A
+  // send riding one of those, or an item for an entry neither sent nor new, can't be
+  // placed without changing a sent message.
+  const sent = new Set(kept.unlisted.map((entry) => entry.mid));
+  const items = tail?.filter((item) => {
+    if (item.item !== "entry" || !sent.has(item.mid)) return true;
+    if (item.parts.some((part) => (part.rides ?? []).length > 0)) throw stale();
+    return false;
+  });
+  const plan: HostPlan = items
+    ? { items, through: fresh.at(-1)?.id ?? null, last_tag: held.next - 1 }
+    : { items: [], through: null, last_tag: kept.last };
   const rendered = renderWithPlan(fresh, plan, { clean, toMessages, epoch: kept.epoch });
-  const appended = withRides(rendered.messages, tail, rendered.owners);
+  const appended = items ? withRides(rendered.messages, items, rendered.owners) : rendered.messages;
   return { messages: [...kept.messages, ...appended], last: rendered.last, appended: appended.length };
 }
 
@@ -115,7 +132,7 @@ export type RowsAfter = (end: string) => { rows: Row[] } | { not: string };
 //   answers a function that says how this request, joined from what `prepared` held,
 //   compares with `full`; the caller runs it once the request has gone out.
 // - `join(prepared, tail, clean, answer)` builds the request from what is held and keeps
-//   it, for an answer without a plan.
+//   it, for an answer without a plan, or with no `tail` for a request that didn't ask.
 // - `forget()` drops what is kept, after a request that was not rendered from a plan.
 export function createJoiner(toMessages: ToMessages, withRides: WithRides) {
   let kept: Kept | undefined;
@@ -127,10 +144,10 @@ export function createJoiner(toMessages: ToMessages, withRides: WithRides) {
       if ("not" in after) return after;
       if (resultForSentCall(after.rows)) return { not: "not_held" };
       const numbers = numberAfter(kept.last, after.rows.map((row) => row.entry));
-      const tail = after.rows.flatMap((row) => {
+      const tail = [...kept.unlisted, ...after.rows.flatMap((row) => {
         const tags = numbers.get(row.id);
         return tags ? [{ mid: row.id, tags: [...tags.values()] }] : [];
-      });
+      })];
       let next = kept.last + 1;
       for (const tags of numbers.values()) next += tags.size;
       return {
@@ -146,7 +163,7 @@ export function createJoiner(toMessages: ToMessages, withRides: WithRides) {
       answer: { same: true; tail: PlanItem[] } | { same: false; why: string } | undefined): () => Joined {
       const end = full.rows.at(-1)?.id;
       kept = end === undefined ? undefined
-        : { generation: full.generation, version: full.version, epoch: full.epoch, through: full.through, messages: full.messages, last: full.last, end };
+        : { generation: full.generation, version: full.version, epoch: full.epoch, through: full.through, messages: full.messages, last: full.last, end, unlisted: [] };
       return () => {
         try {
           if (!prepared) return { not: "nothing_kept" };
@@ -168,13 +185,17 @@ export function createJoiner(toMessages: ToMessages, withRides: WithRides) {
         }
       };
     },
-    join(prepared: Prepared, tail: readonly PlanItem[], clean: (text: string) => string,
+    join(prepared: Prepared, tail: readonly PlanItem[] | undefined, clean: (text: string) => string,
       answer: { generation: number | null; version: number | null; epoch: number }): { messages: AgentMessage[]; appended: number } {
       const joined = joinedFrom(prepared, tail, clean, toMessages, withRides);
+      // An answer's plan items list the entries after `through`; a request that didn't
+      // ask lists none, and its entries' numbers are kept to be named next time.
+      const listed = tail ? lastListed({ items: [...tail] }) : null;
       kept = {
         generation: answer.generation, version: answer.version, epoch: answer.epoch,
-        through: lastListed({ items: [...tail] }) ?? prepared.kept.through,
+        through: listed ?? prepared.kept.through,
         messages: joined.messages, last: joined.last, end: prepared.fresh.at(-1)?.id ?? prepared.kept.end,
+        unlisted: listed ? [] : prepared.held.tail,
       };
       return { messages: joined.messages, appended: joined.appended };
     },

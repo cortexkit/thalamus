@@ -10,10 +10,13 @@
 // has anything to ask for (`SurfaceAnswer.run_start`).
 //
 // This keeps, per session, what the module said, and decides for a request whether it
-// has to ask. The extension still asks every time: it reports for each request what it
-// would have done and what the answer held that it would have missed, and the module logs
-// that (`step asked`). It is the same rule as the OpenCode 2 plugin's (asks.ts there),
-// with Pi's message roles.
+// has to ask. While the module's answers say to act on it (`act`, the host's
+// `unasked_steps` setting), a request with nothing to ask for goes out without asking,
+// joined from the last one (head/step.ts), and is reported afterwards. Otherwise the
+// extension still asks every time: it reports for each request what it would have done
+// and what the answer held that it would have missed, and the module logs that (`step
+// asked`). It is the same rule as the OpenCode 2 plugin's (asks.ts there), with Pi's
+// message roles.
 import type { StepAsks } from "../wire.ts";
 
 // Why a request must ask, or undefined when it has nothing to ask for.
@@ -64,6 +67,8 @@ type Session = {
   // Whether the run's start said its first request has nothing to ask for. Used up by
   // the next request.
   runStart: boolean;
+  // Whether the last answer said to act on the decision (`act`).
+  act: boolean;
 };
 
 export function createAsks() {
@@ -118,7 +123,13 @@ export function createAsks() {
         grown: 0,
         waits: undefined,
         runStart: false,
+        act: answer.act === true,
       });
+    },
+    // Whether a request of the session with nothing to ask for goes out without asking:
+    // the last answer said so.
+    acts(session: string) {
+      return sessions.get(session)?.act === true;
     },
     // A tool call of the session settled, and its answer said what waits, if anything.
     // A call whose answer never came says nothing, which is taken as something waiting.

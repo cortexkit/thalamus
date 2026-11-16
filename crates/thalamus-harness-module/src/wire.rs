@@ -614,6 +614,7 @@ async fn start_pi(
         Arc::new(crate::pi_head::open::HealthLiveness(health.clone())),
     );
     endpoint.set_short_answers(config.short_answers);
+    endpoint.set_unasked_steps(config.unasked_steps);
     let discovery = crate::pi_head::open::discovery_path(root);
     // Every head an earlier instance left running under its holder: its attach waits
     // (`503 recovering`) until this instance's supervisor adopts it, rather than being

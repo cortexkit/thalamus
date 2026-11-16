@@ -201,8 +201,10 @@ export type StepRenderedBody = {
   joined?: { not: string; error?: string } | { tail: number; differ?: { at: number; in: "sent" | "appended" } } | { short: true; tail: number };
   // Whether the request had anything to ask the module for (head/asks.ts): `must` names
   // why it had to, and is absent when it had nothing; `bytes` is what it appended; `missed`
-  // names what the answer held that the request would have gone without.
-  asked?: { must?: string; bytes: number; missed?: string };
+  // names what the answer held that the request would have gone without. A request that
+  // went out without asking says when it was rendered (`unasked_at_ms`) and the plan
+  // generation it went out under (`generation`).
+  asked?: { must?: string; bytes: number; missed?: string; unasked_at_ms?: number; generation?: number };
 };
 
 // POST /pi/surface (`Runner::run_surface`): the tools and system text a run must use.

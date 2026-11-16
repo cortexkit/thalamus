@@ -111,6 +111,9 @@ pub struct Endpoint {
     /// Whether a model request whose extension still holds the session's last request is
     /// answered without the plan (`pi.short_answers`; [`Self::set_short_answers`]).
     short_answers: std::sync::atomic::AtomicBool,
+    /// Whether a request with nothing to ask for goes out without asking
+    /// (`pi.unasked_steps`; [`Self::set_unasked_steps`]).
+    unasked_steps: std::sync::atomic::AtomicBool,
     /// The sessions this module instance has answered a model request for. A tool call's
     /// answer says `fresh` for any other: the next request is the first this instance
     /// sees of the session (`runner::step_asks`).
@@ -174,6 +177,7 @@ impl Endpoint {
                 closed: std::sync::atomic::AtomicBool::new(false),
                 intake: intake::Intake::default(),
                 short_answers: std::sync::atomic::AtomicBool::new(false),
+                unasked_steps: std::sync::atomic::AtomicBool::new(false),
                 answered: Mutex::new(std::collections::BTreeSet::new()),
                 this: this.clone(),
             }
@@ -188,6 +192,24 @@ impl Endpoint {
     pub fn set_short_answers(&self, on: bool) {
         self.short_answers
             .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Let a model request with nothing to ask the module for go out without asking
+    /// (`pi.unasked_steps`), while short answers are on too: each answered step tells the
+    /// extension to act on what it works out (`runner::step_asks`, `act`). Off, every
+    /// request asks and the extension only reports what it would have done.
+    pub fn set_unasked_steps(&self, on: bool) {
+        self.unasked_steps
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the extension acts on what it works out about asking: both switches on.
+    fn acts(&self) -> bool {
+        self.unasked_steps
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && self
+                .short_answers
+                .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Refuse every later request, at a stop, before the runner seals its runs. A head
@@ -216,6 +238,20 @@ impl Endpoint {
             // A failure is logged where it happens; the next read tries again.
             let _ = this.take_in(&reference, false).await;
             this.stored_by_pi(&reference, false).await;
+        });
+    }
+
+    /// Read the session's journal on a task of its own, off whatever route asked for it,
+    /// so the compaction provider hears of what Pi wrote while no model request reads it
+    /// ([`Self::take_in`]). A failure is logged where it happens; the next read tries
+    /// again.
+    fn read_later(&self, reference: &str) {
+        let Some(this) = self.this.upgrade() else {
+            return;
+        };
+        let reference = reference.to_owned();
+        tokio::spawn(async move {
+            let _ = this.take_in(&reference, false).await;
         });
     }
 
@@ -509,6 +545,14 @@ impl Endpoint {
                 return Ok(json!({"accepted": true}));
             }
             shim_v4::PI_TOOLS_EXECUTE | shim_v4::PI_TOOLS_WAIT | shim_v4::PI_TOOLS_CANCEL => {
+                // Pi stored the reply that holds this call before it ran the call, with
+                // the reply's usage. A request that goes out without asking reads nothing,
+                // so the journal is read here, beside the call: the compaction provider
+                // hears of the reply while the call runs, and a view it hands over is in
+                // place for the request after the call.
+                if path == shim_v4::PI_TOOLS_EXECUTE && self.acts() {
+                    self.read_later(reference);
+                }
                 let record = self
                     .runner
                     .session(reference)
@@ -549,7 +593,16 @@ impl Endpoint {
                 }
                 return Ok(answer);
             }
-            shim_v4::PI_STEP => return self.step(reference, session, &value).await,
+            shim_v4::PI_STEP => {
+                // Each model request the module was asked about, for the tests that count
+                // the requests that went out without asking.
+                #[cfg(test)]
+                crate::opencode2::retry_observation::record(
+                    session,
+                    || json!({"kind": "step_asked"}),
+                );
+                return self.step(reference, session, &value).await;
+            }
             // The extension's queued reports, sent before anything else once it attaches:
             // each is applied as its route applies it, once.
             shim_v4::PI_OUTBOX => {
@@ -614,6 +667,18 @@ impl Endpoint {
                     session,
                     || json!({"kind": "step_report", "joined": value["joined"], "asked": value["asked"]}),
                 );
+                // A request that went out without asking says when it was rendered, and
+                // under which plan generation, kept as an asked step keeps its own (as on
+                // OpenCode 2). The module read nothing for it, so the entries Pi wrote
+                // before it are read now, off the request: the compaction provider hears
+                // of them as it would have at the step.
+                if let Some(at_ms) = value["asked"]["unasked_at_ms"].as_u64() {
+                    self.runner.request_unasked(reference, at_ms);
+                    if let Some(generation) = value["asked"]["generation"].as_u64() {
+                        self.runner.request_handed(reference, generation);
+                    }
+                    self.read_later(reference);
+                }
                 return Ok(json!({}));
             }
             // Pi is writing a compaction marker: its text and checkpoint, when the runner
@@ -805,10 +870,11 @@ impl Endpoint {
         }
         // What the extension can check by itself until the next answered step, as OpenCode
         // 2's plugin is told (`runner::step_asks`). Pi has no run limits, so no request has
-        // to ask for its counters. The extension still asks every time; it only reports
-        // what it would have done.
-        let asks =
-            crate::runner::step_asks::Asks::of(rode.unwrap_or_default(), false).set_up(set_up);
+        // to ask for its counters. With `act`, a request that has nothing to ask for goes
+        // out without asking; otherwise the extension only reports what it would have done.
+        let asks = crate::runner::step_asks::Asks::of(rode.unwrap_or_default(), false)
+            .set_up(set_up)
+            .act(self.acts());
         answer["asks"] = serde_json::to_value(asks).map_err(|_| "shim_unavailable")?;
         Ok(answer)
     }

@@ -5768,6 +5768,142 @@ async fn real_pi_head_a_short_answers_request_is_the_full_answers_request() {
     }
 }
 
+/// With short answers and unasked steps on (`pi.unasked_steps`), a model request that has
+/// nothing to ask the module for goes out without asking: the extension joins it from
+/// the session's last request and the entries Pi appended since, numbered by counting on.
+/// The same three turns as above (the first with a tool call) run on a module that is
+/// asked every time and on one that lets requests go out unasked. Every request the model
+/// received must be the same bytes on both; on the second, only the session's first
+/// request asks the module, the others report that they went out without asking, and the
+/// compaction provider still hears of every entry Pi wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_a_request_that_doesnt_ask_is_the_asked_request() {
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+    let recording = crate::opencode2::retry_observation::start().await;
+    let mut received: Vec<Vec<Value>> = Vec::new();
+    for unasked in [false, true] {
+        let f = fixture();
+        f.endpoint.set_short_answers(true);
+        f.endpoint.set_unasked_steps(unasked);
+        f.source.compaction.store(true, Ordering::SeqCst);
+        let mc = Arc::new(Mc::default());
+        attach_to_runner(&f.endpoint.runner, &f.store, &mc);
+        f.provider.tool_replies.lock().unwrap().insert(
+            ("aft".into(), "bash".into()),
+            json!({"content":[{"type":"text","text":"UNASKED_OUTPUT"}]}),
+        );
+        let mut pi = start_real_pi(&f).await;
+        let session = pi.session.clone();
+        let core = head_binding(&session, "prefrontal-core");
+        let runner = f.endpoint.runner.clone();
+        let plan = head_plan(true, false, false);
+        let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+        let body = serde_json::to_vec(&json!({"method": "session.adopt",
+            "params": {"send_id": format!("adopt:{identity}"), "plan": plan}}))
+        .unwrap();
+        runner
+            .dispatch(&core, &body)
+            .await
+            .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+        for (n, prompt) in [
+            "TOOL_TURN, then answer.",
+            "A second turn, with no tool.",
+            "A third turn, with no tool.",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            core_turn(&runner, &core, &mut pi, &format!("unasked-{n}"), prompt).await;
+        }
+        let requests: Vec<Value> = captures(pi.port)
+            .into_iter()
+            .map(|request| {
+                let messages = request["body"]["messages"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                Value::Array(
+                    messages
+                        .into_iter()
+                        .filter(|message| message["role"] != "system")
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            requests.len(),
+            4,
+            "a tool call and its answer, then one request a turn: {requests:?}"
+        );
+        // A render's report is sent after its request has gone out.
+        let rows = |kind: &str| -> Vec<Value> {
+            recording
+                .rows(&session)
+                .into_iter()
+                .filter(|row| row["kind"] == kind)
+                .collect()
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while rows("step_report").len() < requests.len() {
+            assert!(
+                Instant::now() < deadline,
+                "a render went unreported: {:?}",
+                rows("step_report")
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let asked: Vec<Value> = rows("step_report")
+            .into_iter()
+            .map(|row| row["asked"].clone())
+            .collect();
+        let went_unasked = asked
+            .iter()
+            .filter(|report| report["unasked_at_ms"].is_u64())
+            .count();
+        if unasked {
+            assert_eq!(asked[0]["must"], "no_facts", "{asked:?}");
+            assert_eq!(went_unasked, 3, "{asked:?}");
+            assert_eq!(rows("step_asked").len(), 1, "{asked:?}");
+        } else {
+            assert_eq!(went_unasked, 0, "{asked:?}");
+            assert_eq!(rows("step_asked").len(), 4, "{asked:?}");
+        }
+        // The module read what Pi wrote without being asked at a request: the newest
+        // entry is stored, and the compaction provider was told of it.
+        let reference = core.session_ref().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let newest = loop {
+            let newest = runner.newest_stored_mid(&reference).unwrap();
+            let told = newest.as_ref().is_some_and(|mid| {
+                mc.calls.lock().unwrap().iter().any(|call| {
+                    call["method"] == "compaction.notice"
+                        && call["params"]["entries"].to_string().contains(mid.as_str())
+                })
+            });
+            if told {
+                break newest;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the provider wasn't told of the newest entry {newest:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert!(newest.is_some());
+        received.push(requests);
+    }
+    assert_eq!(
+        received[0], received[1],
+        "a request that went out without asking differs from the asked one"
+    );
+    assert!(
+        received[1][1].to_string().contains("UNASKED_OUTPUT"),
+        "{}",
+        received[1][1]
+    );
+}
+
 /// Core sends `prompt` and the test waits for Pi to settle the turn it starts, with no
 /// extension error on the way.
 async fn core_turn(
