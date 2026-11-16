@@ -847,6 +847,12 @@ impl Ledger {
         })
     }
 
+    /// The receipt of delivery `id` as the caller's open transaction `tx` sees it, so a
+    /// write that ends a send can check, in that same write, what the ledger holds for it.
+    pub fn record_in_transaction(tx: &Transaction<'_>, id: &DeliveryId) -> Result<Option<Receipt>> {
+        load_receipt(tx, id)
+    }
+
     /// Record a landing on a host that names the stored message only after writing it,
     /// such as a person-started Pi head: the message id is bound and the receipt moves
     /// from handed-to-host to landed in one transaction. Hosts that choose the id before

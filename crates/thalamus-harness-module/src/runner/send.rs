@@ -346,6 +346,29 @@ pub(super) fn redeliver_aborted(
     earlier
 }
 
+/// Give `send`, a send starting its own run whose last delivery provably never reached its
+/// host, a new delivery id for its next hand-over, with `prompt`, its text, kept on the
+/// send until the ledger holds it again. Its run stays as it is, still pending. Answers
+/// the delivery id it had, whose uploads go with it. Each hand-over gets an id of its own,
+/// so the ledger's record of every earlier one stays as it was.
+pub(super) fn hand_over_again(send: &mut SendRecord, prompt: String) -> String {
+    let earlier = send.delivery_id.clone();
+    let stem = earlier.strip_suffix(":start").unwrap_or(&earlier);
+    let stem = match stem.rsplit_once(":again") {
+        Some((base, "")) => format!("{base}:again2"),
+        Some((base, number)) => match number.parse::<u64>() {
+            Ok(number) => format!("{base}:again{}", number + 1),
+            Err(_) => format!("{stem}:again"),
+        },
+        None => format!("{stem}:again"),
+    };
+    send.delivery_id = format!("{stem}:start");
+    send.delivered = None;
+    send.reconcile_deadline_ms = None;
+    send.prompt = Some(prompt);
+    earlier
+}
+
 /// Make `send`, a steer its host was handed for a run that was stopped before the host
 /// took it in, and which the host now runs as a turn of its own, the start of a new run:
 /// it gets a new run id and starts that run as an ordinary prompt does. Its delivery stays
@@ -643,6 +666,17 @@ impl Runner {
     ) -> Value {
         if matches!(send.state, SendState::Superseded | SendState::Expired) {
             return json!({"state": if send.state == SendState::Superseded {"superseded"} else {"expired"}});
+        }
+        // A send its runner proved never reached a host, whose words can no longer reach
+        // one: final, the same on every read, with no `delivered` receipt.
+        if let Some(not_delivered) = &send.not_delivered {
+            let mut reply = SendReply::new(cortexkit_role_llm_runner::send::states::NOT_DELIVERED)
+                .with_reason(&not_delivered.reason)
+                .with_run_id(&send.run_id);
+            if send.first {
+                reply = reply.with_baseline(session.baseline.clone());
+            }
+            return serde_json::to_value(reply).expect("send reply is JSON");
         }
         // An ordered steer can be handed to the host while a tool is still running,
         // before the next step delivers it (§9.7). Selection is not confirmation:
@@ -2288,6 +2322,7 @@ impl Runner {
             notice_maps: marks.notice,
             marks,
             redelivered: false,
+            not_delivered: None,
         };
         let interrupting = delivery == "interrupt" && active.is_some();
         // No prompt reaches the host, and the run ends `error`, when a required plan

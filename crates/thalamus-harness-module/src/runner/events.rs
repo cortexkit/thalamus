@@ -32,6 +32,55 @@ fn interrupted_reason(recovering: bool, state: host::HostState, fallback: &str) 
     }
 }
 
+/// The run-error `cause` of a run whose prompt the runner proved never left the module on
+/// either of its hand-overs: no adapter recorded it, so nothing was written toward the
+/// host. One of the causes llm-runner names for `handover_failed` (an open string the
+/// crate has no constant for).
+pub(super) const HANDOVER_NOTHING_WRITTEN: &str = "nothing_written";
+
+/// End `send` as never delivered, for `reason`: its words provably never reached a host.
+/// Its kept prompt is cleared and it reads `delivered: not_sent` beside the mark, so a
+/// build without the mark answers it as before. Its run, if it hadn't started, ends
+/// `error` of class `handover_failed` with `cause`, having taken no model step. The
+/// caller's write must also retire the send's delivery in the ledger
+/// (`Tx::retire_unhanded`), or write none of this.
+fn not_delivered(
+    send: &mut SendRecord,
+    runs: &mut [RunRecord],
+    reason: &str,
+    cause: Option<&str>,
+    now: u64,
+    events: &mut Vec<Value>,
+    changed_runs: &mut BTreeSet<String>,
+) {
+    send.prompt = None;
+    send.reconcile_deadline_ms = None;
+    send.delivered = Some(Delivered::new("not_sent"));
+    send.not_delivered = Some(NotDelivered {
+        reason: reason.to_owned(),
+    });
+    let Some(run) = runs.iter_mut().find(|run| {
+        run.run_id == send.run_id && run.send_id == send.send_id && run.state == "pending"
+    }) else {
+        return;
+    };
+    let class = cortexkit_role_llm_runner::errors::run_error_classes::HANDOVER_FAILED;
+    let mut error = cortexkit_role_llm_runner::run::RunError::new(
+        class,
+        "the prompt was never handed to the host",
+        cortexkit_role_llm_runner::errors::provider_codes::PROVIDER_ERROR,
+    );
+    if let Some(cause) = cause {
+        error = error.with_cause(cause);
+    }
+    run.state = "error".into();
+    run.reason = None;
+    run.error = Some(serde_json::to_value(error).expect("run error is JSON"));
+    run.ended_at = Some(now);
+    changed_runs.insert(run.run_id.clone());
+    events.push(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state}));
+}
+
 /// The error code of a run whose prompt the host's own turn took and ended without asking
 /// the model ([`unsent_ending`]).
 pub(super) const PROMPT_NOT_SENT: &str = "prompt_not_sent";
@@ -1270,6 +1319,12 @@ impl Runner {
         let mut events = Vec::new();
         let mut changed_sends = Vec::new();
         let mut changed_runs = BTreeSet::new();
+        // Sends given a new delivery id this pass, from the id they had: their uploads move
+        // to the new one in the pass's write.
+        let mut moved_uploads = Vec::new();
+        // Deliveries of sends this pass ends as never delivered. The pass's write retires
+        // each in the ledger, so none can reach a host after it, or writes nothing.
+        let mut retire = Vec::new();
         let now = self.now();
         let ceiling = self
             .session_io(
@@ -1666,12 +1721,33 @@ impl Runner {
                     {
                         continue;
                     }
+                    // The send starts a run of its own that hasn't started: what follows
+                    // may hand it over again, or end it as never delivered.
+                    let starts_pending = runs.iter().any(|run| {
+                        run.run_id == send.run_id
+                            && run.send_id == send.send_id
+                            && run.state == "pending"
+                    });
+                    // Such a send whose host is not there now (a relaunched host that
+                    // doesn't know the session yet, which the next pass relaunches again)
+                    // waits as it is, never handed over: handing it to a host that can't
+                    // take it would only fail. A session that has ended takes nothing more,
+                    // and is settled below as before.
+                    if starts_pending
+                        && !holder_managed
+                        && session.ended_reason.is_none()
+                        && state == host::HostState::Ended
+                    {
+                        continue;
+                    }
+                    let mut tried = false;
                     if let Some(request) = send
                         .prompt
                         .as_deref()
                         .filter(|_| session.ended_reason.is_none())
                         .and_then(|p| Self::delivery_request(&session, send, p))
                     {
+                        tried = true;
                         let _ = self
                             .session_io(
                                 session_ref,
@@ -1693,6 +1769,40 @@ impl Runner {
                         // instance yet), and its runs end only from its own evidence.
                         // The send waits as it is, and a later observation hands it over.
                         None if holder_managed && state != host::HostState::Ended => continue,
+                        // Every adapter records a delivery in the ledger before its first
+                        // write toward the host, so a hand-over refused with no receipt
+                        // provably left nothing outside the module. The send is handed
+                        // over once more, under a new delivery id, by the next pass; when
+                        // that is refused the same way, its run ends `error` and the send
+                        // reads `not_delivered`, so its sender can send the words again.
+                        // A send already handed over a second time for another reason
+                        // (`redeliver_aborted`) gets no further hand-over: the bound is one.
+                        None if tried && starts_pending && !holder_managed => {
+                            if !send.redelivered {
+                                let prompt = send.prompt.clone().expect("a send handed over keeps its prompt");
+                                let earlier = super::send::hand_over_again(send, prompt);
+                                send.redelivered = true;
+                                moved_uploads.push((earlier, send.delivery_id.clone()));
+                                changed_sends.push(index);
+                                tracing::info!(target: "runner", session = session_ref, send = %send.send_id,
+                                    "a hand-over refused before it left the module is tried once more");
+                                continue;
+                            }
+                            not_delivered(
+                                send,
+                                &mut runs,
+                                cortexkit_role_llm_runner::send::REASON_HANDOVER_FAILED,
+                                Some(HANDOVER_NOTHING_WRITTEN),
+                                now,
+                                &mut events,
+                                &mut changed_runs,
+                            );
+                            retire.push(send.delivery_id.clone());
+                            changed_sends.push(index);
+                            tracing::warn!(target: "runner", session = session_ref, send = %send.send_id,
+                                "a send's second hand-over was refused before it left the module too; it reads not_delivered");
+                            continue;
+                        }
                         None => {
                             send.delivered = Some(Delivered::new("unknown"));
                             changed_sends.push(index);
@@ -1884,6 +1994,37 @@ impl Runner {
                     }
                     continue;
                 }
+            }
+            // A delivery its host provably never took, recorded so when its host was found
+            // gone (the ledger still held it, never handed over; or the host stored nothing
+            // of it and withdrew the prompt it held, so it can't run later), of a send that
+            // starts its own run, not yet started, on a session that can run again: the send
+            // stays queued for its first actual delivery, under a new delivery id, and its run
+            // stays pending. The host that next takes the session gets it. The receipt's
+            // reason is the proof, so a pass that reads it later, with the host back, decides
+            // the same way.
+            if matches!(
+                receipt.state,
+                ReceiptState::NotSent {
+                    reason: NotSentReason::RecheckUnavailable
+                        | NotSentReason::HostExitedBeforeLanding
+                }
+            ) && session.ended_reason.is_none()
+                && send.delivered.is_none()
+                && runs.iter().any(|run| {
+                    run.run_id == send.run_id
+                        && run.send_id == send.send_id
+                        && run.state == "pending"
+                })
+            {
+                let earlier = super::send::hand_over_again(send, receipt.request.text.clone());
+                moved_uploads.push((earlier, send.delivery_id.clone()));
+                if !changed_sends.contains(&index) {
+                    changed_sends.push(index);
+                }
+                tracing::info!(target: "runner", session = session_ref, send = %send.send_id,
+                    "a prompt its gone host never took stays queued for the next host");
+                continue;
             }
             if send.reconcile_deadline_ms.take().is_some() {
                 changed_sends.push(index);
@@ -2652,7 +2793,6 @@ impl Runner {
         // host again as a new run, which the host starts on a process that offers them.
         // The stopped run's rows stay as stored. A send goes again only once: a run it
         // started that way and that is stopped the same way ends there.
-        let mut moved_uploads = Vec::new();
         for (aborted, send_id) in redeliver {
             let index = match sends.iter().position(|send| send.send_id == send_id) {
                 Some(index) => index,
@@ -2754,6 +2894,15 @@ impl Runner {
         };
         if changed {
             let mut declared_before = Some(billing::declared_part(&original));
+            // Held while the write below retires deliveries in the ledger, which keeps its
+            // receipts in the same store: taken first, as every ledger change takes it before
+            // the store's writer.
+            let ledger = if retire.is_empty() {
+                None
+            } else {
+                Some(self.ledger.lock().map_err(|_| "ledger mutex poisoned")?)
+            };
+            let mut retired = Vec::new();
             let written = self.store.write(session_ref, |tx| {
                 // A run changed under this pass: everything it concluded, the endings and
                 // events below included, comes from runs that are no longer the stored
@@ -2762,6 +2911,31 @@ impl Runner {
                 // next pass reads the runs as they are.
                 if tx.live_run_rows()? != stored_runs {
                     return Ok(false);
+                }
+                // A send ends as never delivered only in the write that makes its delivery
+                // unable to reach a host. One the ledger meanwhile shows handed to a host
+                // (another pass handed it while this one waited on the host) is not ended:
+                // nothing is written, and the next pass reads the delivery as it is.
+                for id in &retire {
+                    if tx.delivery_receipt(id)?.is_some_and(|receipt| {
+                        !matches!(
+                            receipt.state,
+                            ReceiptState::Accepted | ReceiptState::NotSent { .. }
+                        )
+                    }) {
+                        tracing::info!(target: "runner", session = session_ref, delivery = %id,
+                            "a delivery this pass found never handed over was handed meanwhile; its send is read again");
+                        return Ok(false);
+                    }
+                }
+                if let Some(ledger) = &ledger {
+                    for id in &retire {
+                        if let store::Retired::Retired(notice) =
+                            tx.retire_unhanded(ledger, id, now)?
+                        {
+                            retired.push(notice);
+                        }
+                    }
                 }
                 if let Some(stored) = tx.session::<SessionRecord>()? {
                     declared_before = Some(billing::declared_part(&stored));
@@ -2807,8 +2981,12 @@ impl Runner {
                 }
                 Ok(true)
             })?;
+            drop(ledger);
             if !written {
                 return Err(runs_changed(session_ref));
+            }
+            for notice in retired {
+                notice.publish();
             }
             self.publish_billing_change(declared_before, &session)?;
         }

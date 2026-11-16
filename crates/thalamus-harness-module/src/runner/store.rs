@@ -455,6 +455,25 @@ pub(crate) struct Tx<'a> {
     payer: Option<&'a crate::payer::Payer>,
 }
 
+/// What [`Tx::retire_unhanded`] found for a delivery.
+pub(crate) enum Retired {
+    /// Nothing the ledger holds could still reach a host: no receipt, or one already
+    /// recorded not sent.
+    Nothing,
+    /// A held delivery was recorded not sent. The ledger's readers hear of it once the
+    /// transaction commits: publish it then, or drop it if the write rolls back.
+    Retired(thalamus_harness::ledger::ReceiptNotification),
+    /// The delivery was handed to a host, or its outcome is known otherwise.
+    Handed,
+}
+
+fn ledger_error(error: thalamus_harness::LedgerError) -> rusqlite::Error {
+    match error {
+        thalamus_harness::LedgerError::Sqlite(error) => error,
+        other => rusqlite::Error::ToSqlConversionFailure(Box::new(other)),
+    }
+}
+
 pub(crate) struct Admission {
     pub scope: Option<crate::management::SessionScope>,
     pub owner: super::Owner,
@@ -820,7 +839,48 @@ impl Tx<'_> {
         records::written(records::Kind::Send);
         Ok(())
     }
-    /// Only the `delivered` member of one send record, without decoding the rest of it
+    /// What the delivery ledger, which keeps its receipts in this same store, holds for
+    /// delivery `id`, read in this transaction.
+    pub fn delivery_receipt(
+        &self,
+        id: &str,
+    ) -> rusqlite::Result<Option<thalamus_harness::ledger::Receipt>> {
+        thalamus_harness::Ledger::record_in_transaction(
+            self.tx,
+            &thalamus_harness::contract::DeliveryId(id.to_owned()),
+        )
+        .map_err(ledger_error)
+    }
+    /// Make sure delivery `id` can never reach a host, in this transaction, for a write
+    /// that ends its send as never delivered: an `accepted` receipt (held, never handed
+    /// over) becomes `not_sent`. A delivery already handed to a host can't be taken back
+    /// here, and is answered [`Retired::Handed`] so the caller writes nothing.
+    pub fn retire_unhanded(
+        &self,
+        ledger: &thalamus_harness::Ledger,
+        id: &str,
+        now: u64,
+    ) -> rusqlite::Result<Retired> {
+        use thalamus_harness::ledger::{NotSentReason, ReceiptState, Timestamp};
+        let Some(receipt) = self.delivery_receipt(id)? else {
+            return Ok(Retired::Nothing);
+        };
+        match receipt.state {
+            ReceiptState::NotSent { .. } => Ok(Retired::Nothing),
+            ReceiptState::Accepted => ledger
+                .transition_in_transaction(
+                    self.tx,
+                    &thalamus_harness::contract::DeliveryId(id.to_owned()),
+                    ReceiptState::NotSent {
+                        reason: NotSentReason::NoLongerCurrent,
+                    },
+                    Timestamp(now),
+                )
+                .map(Retired::Retired)
+                .map_err(ledger_error),
+            _ => Ok(Retired::Handed),
+        }
+    }
     /// (a send delivered with a tool result also carries its own entry's bytes).
     pub fn send_delivered<T: DeserializeOwned>(
         &self,

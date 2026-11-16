@@ -525,7 +525,9 @@ impl Runner {
     /// When the relaunch followed a runner restart or the host's own exit, a run that cut
     /// off can't go on without a host: it ends `interrupted` with `cut_off` as its
     /// reason (`runner_crash` or `host_exited`), and its prompt is never handed over
-    /// later. A parked session woken for a send or a read has no run open.
+    /// later. A send the lost host never took, whose run hasn't started, stays queued
+    /// for the session's next host instead. A parked session woken for a send or a read
+    /// has no run open.
     pub(super) fn relaunch_failed(
         &self,
         reference: &str,
@@ -551,16 +553,45 @@ impl Runner {
         let now = self.now();
         let written = self.write_patch(reference, &RecordPatch::between(&read, session), |tx, _| {
             if let Some(cut_off) = cut_off {
+                // A send whose words provably never reached a host (no ledger receipt, or
+                // one the ledger still holds, never handed over) and whose own run, if it
+                // has one, hasn't started stays queued with its prompt and run: llm-runner
+                // keeps such a send while its session is parked and runs it once the
+                // session can run again. Only what the lost host had taken is cut off.
+                let sends: Vec<SendRecord> = tx.sends()?;
                 let runs: Vec<RunRecord> = tx.runs()?;
+                let mut queued = std::collections::BTreeSet::new();
+                for send in &sends {
+                    let unhanded = match tx.delivery_receipt(&send.delivery_id)? {
+                        None => send.prompt.is_some(),
+                        Some(receipt) => {
+                            receipt.state == thalamus_harness::ledger::ReceiptState::Accepted
+                        }
+                    };
+                    let not_started = runs
+                        .iter()
+                        .find(|run| run.run_id == send.run_id)
+                        .map_or(send.ordered.is_some(), |run| {
+                            run.send_id == send.send_id && run.state == "pending"
+                        });
+                    if unhanded && not_started && send.delivered.is_none() {
+                        queued.insert(send.send_id.clone());
+                    }
+                }
                 for mut run in runs.into_iter().filter(|run| !run.terminal()) {
+                    if run.state == "pending" && queued.contains(&run.send_id) {
+                        continue;
+                    }
                     run.state = "interrupted".into();
                     run.reason = Some(cut_off.into());
                     run.ended_at = Some(now);
                     tx.event(json!({"event":"run_ended", "run_id":run.run_id, "state":run.state, "reason":run.reason}));
                     tx.put_run(&run.run_id.clone(), &run)?;
                 }
-                let sends: Vec<SendRecord> = tx.sends()?;
                 for mut send in sends {
+                    if queued.contains(&send.send_id) {
+                        continue;
+                    }
                     if send.prompt.take().is_some() {
                         send.delivered.get_or_insert_with(|| Delivered::new("not_sent"));
                         tx.put_send(&send.send_id.clone(), &send)?;

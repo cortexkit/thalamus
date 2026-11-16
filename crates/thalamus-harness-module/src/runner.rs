@@ -1584,6 +1584,14 @@ pub(crate) struct SendRecord {
     /// again only once: a run it starts that is stopped the same way ends there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub redelivered: bool,
+    /// The send's words provably never reached a host and can no longer reach one: it is
+    /// answered `not_delivered` with this reason, so its sender may send the words again as
+    /// a new send. Written in the same store write that ends the send, which also clears
+    /// its kept prompt and retires its ledger request, and always beside `delivered:
+    /// not_sent`. A build without this member ignores it and answers from `delivered` as
+    /// it always did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_delivered: Option<NotDelivered>,
     /// Whether the send's `notice` mark makes the message it wrote a notice in compaction
     /// entries even when the session's owner sent it (`notice_origins`). Set for a
     /// notice-marked send when it is accepted. A record written before this field
@@ -1591,6 +1599,13 @@ pub(crate) struct SendRecord {
     /// served under: the owner's plain sends map as turns there, marked or not.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub notice_maps: bool,
+}
+
+/// Why a send was answered `not_delivered` ([`SendRecord::not_delivered`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct NotDelivered {
+    /// One of llm-runner's `not_delivered` reasons (`send::REASON_*`).
+    pub reason: String,
 }
 
 fn unmarked(marks: &cortexkit_role_llm_runner::message_marks::MessageMarks) -> bool {
