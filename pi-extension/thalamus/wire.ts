@@ -103,6 +103,10 @@ export type OpenBody = {
   launch: string;
   // Set when the extension keeps a report queue for the session (head/outbox.ts).
   outbox?: 1;
+  // Set by an extension that answers a fork's question (head/forks.ts): the module sends
+  // a Pi the `/thalamus-fork` command only then, since in a Pi without the command the
+  // line would reach the model as a message.
+  forks?: 1;
 };
 
 // The window state the module answers an open with and on each watch: the window's
@@ -261,9 +265,36 @@ export type MarkerAnswer = {
 // POST /pi/routing (`Runner::route_account`): an auth plugin's account question or
 // report, relayed under the head's session scope. `refused` is routing's refusal, answered
 // only to a question that set `refusals`.
+// `fork_session` names a fork of the head (head/forks.ts) the question or report is for:
+// the module then answers from the fork's own admission, the head's account frozen when
+// the fork was prepared.
 export type RoutingBody =
-  | { op: "account_for"; provider: unknown; model: unknown; warm_credential?: string; refusals?: true }
-  | { op: "report"; sequence: number; report: unknown };
+  | { op: "account_for"; provider: unknown; model: unknown; warm_credential?: string; refusals?: true; fork_session?: string }
+  | { op: "report"; sequence: number; report: unknown; fork_session?: string };
+
+// POST /pi/fork/take: what the module asks of one attempt of a fork's question
+// (head/forks.ts). `based_at_ms` is when the fork was prepared, by the module's clock;
+// `at`, the head's newest stored entry then. `branch` is the fork's earlier questions and
+// answers, oldest first. `session` is the fork's own session, which the model call names.
+export type ForkTakeBody = { fork_id: string; attempt: number };
+export type ForkTake = {
+  fork_id: string;
+  attempt: number;
+  session: string;
+  head: string;
+  based_at_ms: number;
+  at: string;
+  model: { provider: string; id: string };
+  question: string;
+  branch: { question: string; answer: string }[];
+  max_tokens?: number;
+};
+export type ForkTakeAnswer = ForkTake | { refused: { code: string; message?: string } };
+// POST /pi/fork/answer: the attempt's model answer, Pi's own `AssistantMessage`, or why
+// none could be asked for.
+export type ForkAnswerBody =
+  | { fork_id: string; attempt: number; message: unknown }
+  | { fork_id: string; attempt: number; refused: { code: string; message?: string } };
 export type RoutingChoice = {
   account_id: string;
   credential_id?: string;

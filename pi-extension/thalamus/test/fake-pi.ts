@@ -72,11 +72,20 @@ export function message(id: string, parentId: string | null = null, role: AgentM
 type Handler = (event: Observed, ctx: Observed) => unknown;
 // The extension API the code registers with (only `on` is real), and `emit`, which runs a
 // hook's handlers in order and answers what each returned.
-export type FakePi = ExtensionAPI & { emit(name: string, event: unknown, ctx: unknown): Promise<Observed[]> };
+// `commands` holds the commands it registered, by name.
+export type FakePi = ExtensionAPI & {
+  emit(name: string, event: unknown, ctx: unknown): Promise<Observed[]>;
+  commands: Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>;
+};
 
 export function fakePi(): FakePi {
   const handlers = new Map<string, Handler[]>();
+  const commands: FakePi["commands"] = new Map();
   return fake<FakePi>({
+    commands,
+    registerCommand(name: string, command: { handler: (args: string, ctx: unknown) => Promise<void> }) {
+      commands.set(name, command);
+    },
     on(name: string, handler: Handler) {
       const list = handlers.get(name) ?? [];
       list.push(handler);

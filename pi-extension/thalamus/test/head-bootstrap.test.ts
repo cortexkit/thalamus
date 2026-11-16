@@ -122,7 +122,7 @@ test("supported_versions_attach_with_project_metadata_and_the_launch_token_witho
     await Promise.all([f.start(), f.start()]);
     assert.deepEqual(f.opens, [{ session_id: "head-session", session_file: "/project/head-session.jsonl", cwd: "/project",
       pi_version: version, model: { provider: "test", id: "test-model", api: "test-api", context_window: 100_000, max_output_tokens: 16_000 },
-      launch: LAUNCH }]);
+      launch: LAUNCH, forks: 1 }]);
     assert.equal(f.head.session("head-session")!.initial, f.initial);
     assert.equal(f.connections(), 1);
     assert.equal(f.notices.length, 0);

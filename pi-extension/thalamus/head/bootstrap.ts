@@ -193,7 +193,7 @@ export function registerHead(pi: ExtensionAPI, { readVersion = readPiVersion, co
         connection = connect(holder?.link ? { link: holder.link, ...(queues ? { outboxDir: queues } : {}) } : {});
         const initial = await connection.open({
           session_id: id, session_file: file, cwd: ctx.cwd, pi_version: version,
-          model: reportedModel(ctx.model), launch,
+          model: reportedModel(ctx.model), launch, forks: 1,
         });
         if (sessions.get(id) !== session) { connection.close(); return; }
         if (initial?.run_control !== RUN_CONTROL) {

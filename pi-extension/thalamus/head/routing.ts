@@ -8,6 +8,11 @@
 // lists the session's turn notes (`turn_notes()`), which the Anthropic auth plugin places
 // in the request it writes, and takes its reports about them.
 //
+// A fork's model call (head/forks.ts) names the fork's own session. Its handle relays on
+// the head's connection, naming the fork, and the module answers from the fork's own
+// admission: the head's account, or a refusal. Its turn notes are the ones the fork's
+// base request was sent with, so a head that moved on doesn't change the fork's request.
+//
 // A caller may pass a shorter deadline, `{ deadlineMs }`. No call waits longer than
 // MAX_DEADLINE_MS, because an account choice sits in front of the provider request.
 import type { HeadSession } from "./bootstrap.ts";
@@ -78,21 +83,29 @@ export function validTurnNotes(notes: unknown): TurnNote[] {
     : [];
 }
 
+// What a fork's session is relayed under: its head's session and connection, and the
+// turn notes its base request was sent with.
+export type ForkRoute = { head: string; connection: HeadConnection; turnNotes: TurnNote[] };
+
 // `session(id)` answers the attached head for a Pi session id, or nothing. `turnNotes(id)`
 // answers the session's live turn notes as the module listed them in its answer to the
-// session's newest model request.
-export function installRouting({ session, turnNotes = () => [] }: {
+// session's newest model request. `fork(id)` answers a fork's session while its question
+// is being asked.
+export function installRouting({ session, turnNotes = () => [], fork = () => undefined }: {
   session: (id: string) => Pick<HeadSession, "connection"> | undefined;
   turnNotes?: (id: string) => unknown;
+  fork?: (id: string) => ForkRoute | undefined;
 }) {
   const sequences = new WeakMap<HeadConnection, number>();
   shared[ACCESSOR] = (sessionId) => {
-    const connection = session(sessionId)?.connection;
+    const forked = session(sessionId) ? undefined : fork(sessionId);
+    const connection = forked ? forked.connection : session(sessionId)?.connection;
     if (!connection?.routing) return null;
+    const named = forked ? { fork_session: sessionId } : {};
     // The head may detach or re-attach while a plugin holds this handle; a handle for
     // a connection no longer serving the session answers nothing, as if the accessor
-    // were absent.
-    const served = () => session(sessionId)?.connection === connection;
+    // were absent. A fork's handle lasts while its question is asked on that connection.
+    const served = () => (forked ? fork(sessionId)?.connection === connection : session(sessionId)?.connection === connection);
     return {
       async accountFor(request, options) {
         try {
@@ -101,7 +114,8 @@ export function installRouting({ session, turnNotes = () => [] }: {
           const asks = request?.refusals === true;
           const reply = await connection.routing(
             { op: "account_for", provider: request?.provider, model: request?.modelId, ...(asks ? { refusals: true as const } : {}),
-              ...(typeof request?.warmCredentialId === "string" && request.warmCredentialId ? { warm_credential: request.warmCredentialId } : {}) },
+              ...(typeof request?.warmCredentialId === "string" && request.warmCredentialId ? { warm_credential: request.warmCredentialId } : {}),
+              ...named },
             wait,
           );
           if (!served()) return null;
@@ -117,7 +131,7 @@ export function installRouting({ session, turnNotes = () => [] }: {
           if (!served()) return;
           const sequence = (sequences.get(connection) ?? 0) + 1;
           sequences.set(connection, sequence);
-          void connection.routing({ op: "report", sequence, report }).catch(() => {});
+          void connection.routing({ op: "report", sequence, report, ...named }).catch(() => {});
         } catch {}
       },
       // Every live turn note the module placed in this session, in landing order, as
@@ -127,7 +141,7 @@ export function installRouting({ session, turnNotes = () => [] }: {
       turn_notes() {
         try {
           if (!served()) return [];
-          const notes = turnNotes(sessionId);
+          const notes = forked ? fork(sessionId)?.turnNotes : turnNotes(sessionId);
           return Array.isArray(notes) ? notes.map((note: TurnNote) => ({ ...note })) : [];
         } catch {
           return [];

@@ -9,6 +9,7 @@ import { createMarker, refuseOwnCompaction } from "./marker.ts";
 import type { BoundaryEvent } from "./marker.ts";
 import { createRecorder } from "./record.ts";
 import type { Recorder } from "./record.ts";
+import { createKeptRequests, registerForks } from "./forks.ts";
 import { installRouting, validTurnNotes } from "./routing.ts";
 import { createStep, loadPiHelpers } from "./step.ts";
 import type { Clean, PiHelpers } from "./step.ts";
@@ -257,10 +258,23 @@ export function registerManagedHead(pi: ExtensionAPI, {
   // The plan's tools install for a session once it is fully attached (`attached` above).
   const tools = registerPlanTools(pi, { session: (id) => managed.session(id), onError, asks });
   setUp = { tools: tools.attached, window: windowHooks.attached };
+  // Registered after the plan tools, whose request check runs first (head/forks.ts).
+  const kept = createKeptRequests();
+  const forks = registerForks(pi, {
+    connection: (id) => managed.session(id)?.connection,
+    turnNotes: (id) => turnNotes.get(id) ?? [],
+    kept,
+    convertToLlm: async () => {
+      const convert = [...helpers.values()].find((loaded) => loaded.convertToLlm)?.convertToLlm;
+      if (!convert) throw Object.assign(new Error("pi_helper_missing"), { code: "pi_helper_missing" });
+      return convert;
+    },
+    onError,
+  });
   registerPreUser(pi, { session: (id) => managed.session(id), onError });
   // Auth plugins in Pi ask routing for an account through the same accessor our
   // OpenCode bridge plugin exposes, and read the session's turn notes there.
-  installRouting({ session: (id) => managed.session(id), turnNotes: (id) => turnNotes.get(id) ?? [] });
+  installRouting({ session: (id) => managed.session(id), turnNotes: (id) => turnNotes.get(id) ?? [], fork: forks.route });
 
   pi.on("session_shutdown", (_event, ctx) => {
     const id = ctx.sessionManager.getSessionId();
@@ -269,6 +283,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
     markers.delete(id);
     turnNotes.delete(id);
     asks.forget(id);
+    kept.forget(id);
   });
   return managed;
 }

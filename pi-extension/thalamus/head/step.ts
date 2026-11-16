@@ -19,7 +19,9 @@ import type { HostPlan, PlanItem, Ride, StepAnswer, StepHeld, TurnNote } from ".
 // wrote into it itself.
 export type Clean = (text: string) => string;
 // Pi's own helpers the renderer uses, from the running Pi.
-export type PiHelpers = { toMessages: ToMessages };
+// `convertToLlm` is Pi's own conversion of a session's messages into what a provider
+// receives, which a fork's request (head/forks.ts) goes through as the head's do.
+export type PiHelpers = { toMessages: ToMessages; convertToLlm?: (messages: AgentMessage[]) => unknown[] };
 // How long a request's render waited on the module, and the view it rendered from.
 // `parts_us` says where the time went, in microseconds by part, when the module's answer
 // came over a real connection: `headers`, `body` and `parse` of that exchange,
@@ -71,7 +73,10 @@ export async function loadPiHelpers({ entry }: { entry?: string } = {}): Promise
     const pi = await import(pathToFileURL(host.entry).href);
     if (pi.VERSION !== host.version || !SUPPORTED_VERSIONS.has(host.version)) throw new Error("pi_version_mismatch");
     if (typeof pi.sessionEntryToContextMessages !== "function") throw new Error("pi_helper_missing");
-    return { toMessages: pi.sessionEntryToContextMessages };
+    return {
+      toMessages: pi.sessionEntryToContextMessages,
+      ...(typeof pi.convertToLlm === "function" ? { convertToLlm: pi.convertToLlm } : {}),
+    };
   } catch {
     throw failure("pi_host_package_unresolved");
   }

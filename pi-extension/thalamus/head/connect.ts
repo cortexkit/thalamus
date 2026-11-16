@@ -11,7 +11,7 @@ import type { CodedError } from "../transport.ts";
 import { fileQueue } from "./outbox.ts";
 import type { QueuedReport, ReportKey, ReportQueue } from "./outbox.ts";
 import type {
-  ConfirmAnswer, ConfirmBody, DivergedBody, EventsBody, MarkerAnswer, OpenAnswer, OpenBody,
+  ConfirmAnswer, ConfirmBody, DivergedBody, EventsBody, ForkAnswerBody, ForkTakeAnswer, ForkTakeBody, MarkerAnswer, OpenAnswer, OpenBody,
   OpenState, PreUserAnswer, PreUserBody, Reply, RoutingAnswer, RoutingBody, StepAnswer, StepBody, StepRefusedBody,
   StepRenderedBody, SurfaceAnswer, SurfaceBody, ToolCallKey, ToolExecuteBody, ToolReply, WatchBody, WindowState,
 } from "../wire.ts";
@@ -320,6 +320,8 @@ export type HeadConnection = {
   waitTool(payload: ToolCallKey, deadline?: number): Promise<ToolReply>;
   cancelTool(payload: ToolCallKey): Promise<ToolReply>;
   routing(payload: RoutingBody, deadline?: number): Promise<RoutingAnswer>;
+  forkTake(payload: ForkTakeBody): Promise<ForkTakeAnswer>;
+  forkAnswer(payload: ForkAnswerBody): Promise<unknown>;
   step(payload: StepBody, deadline?: number): Promise<StepAnswer>;
   stepRefused(payload: StepRefusedBody): Promise<unknown>;
   stepRendered(payload: StepRenderedBody): Promise<unknown>;
@@ -589,6 +591,11 @@ export function createHeadConnector({
     // An auth plugin's account request or outcome report, relayed to routing under the
     // head's session scope. The caller passes its own deadline.
     routing: (payload, deadline) => routePath("/pi/routing", payload, deadline),
+    // A fork's question, taken when the module asks for it through Pi (head/forks.ts),
+    // and its answer. Neither is sent again after an outage: the module stops waiting for
+    // an attempt whose answer doesn't come, and a new attempt is a new question.
+    forkTake: (payload) => routePath("/pi/fork/take", payload, deadlineMs, "once"),
+    forkAnswer: (payload) => routePath("/pi/fork/answer", payload, deadlineMs, "once"),
     // Before a model request: the session's compaction runs and the module answers the
     // request's render plan, or a refusal, or nothing for a session that doesn't compact.
     // The module may wait on its provider first, so the caller passes the deadline.

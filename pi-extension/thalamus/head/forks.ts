@@ -1,0 +1,237 @@
+// Forks of a head: a side question answered from the head's request as of the moment the
+// fork was prepared (llm-runner `fork_answer`).
+//
+// The module prepares a fork and, for each question, writes `/thalamus-fork <fork> <attempt>`
+// to this Pi as a prompt. Pi runs an extension command at once, even while the head
+// streams, and writes nothing of it to the session (Pi 1.5.0 `AgentSession.prompt`). The
+// command takes the question from the module, makes ONE model request itself, outside
+// Pi's agent loop, and hands the answer back. Nothing is written to the head.
+//
+// The request reuses the head's prompt cache: it is the head's request as of the fork's
+// preparation, as it went out (its system message, tool declarations and messages, kept
+// here as the objects Pi sent), then the head's finished answer to it, the fork's earlier
+// questions and answers, and the question. It goes to the head's model at the head's
+// thinking level, and names the fork's own session with the head beside it
+// (`cortexkitFork`), so the auth plugin asks for the head's account through the routing
+// accessor (head/routing.ts) and shapes the request like the head's. A base this
+// extension no longer keeps is refused, never replaced by a newer request.
+import type { ForkRoute } from "./routing.ts";
+import type { HeadConnection } from "./connect.ts";
+import type { AgentMessage, ExtensionAPI, ExtensionContext, PiModel } from "../host.ts";
+import type { ForkTake, TurnNote } from "../wire.ts";
+
+// How many of each session's requests are kept. A fork asks soon after it is prepared,
+// so a base older than this many requests is refused.
+export const KEPT_REQUESTS = 8;
+
+// One request as it went out: when, the messages Pi sent (the leading system message
+// with the prompt and the tool declarations included), the newest stored entry then, the
+// model and thinking level it went to, and the turn notes the auth plugin placed in it.
+type ThinkingLevel = ReturnType<ExtensionAPI["getThinkingLevel"]>;
+
+export type KeptRequest = {
+  at: number;
+  messages: readonly AgentMessage[];
+  leaf: string | undefined;
+  model: PiModel;
+  thinking: ThinkingLevel | undefined;
+  turnNotes: TurnNote[];
+};
+
+export function createKeptRequests(limit = KEPT_REQUESTS) {
+  const sessions = new Map<string, KeptRequest[]>();
+  return {
+    keep(session: string, request: KeptRequest) {
+      const kept = sessions.get(session) ?? [];
+      kept.push(request);
+      if (kept.length > limit) kept.splice(0, kept.length - limit);
+      sessions.set(session, kept);
+    },
+    // The newest request that went out at or before `at`, or nothing when none is kept.
+    // A request that went out later is never taken: the fork's base doesn't move.
+    sentBy(session: string, at: number): KeptRequest | undefined {
+      const kept = sessions.get(session) ?? [];
+      for (let index = kept.length - 1; index >= 0; index -= 1) {
+        if (kept[index]!.at <= at) return kept[index];
+      }
+      return undefined;
+    },
+    forget(session: string) { sessions.delete(session); },
+  };
+}
+export type KeptRequests = ReturnType<typeof createKeptRequests>;
+
+// The parts of a session manager the base is checked against.
+type Entries = {
+  getLeafEntry(): { id: string; parentId?: string | null; type: string; timestamp?: string; message?: AgentMessage } | undefined;
+  getEntry(id: string): { id: string; parentId?: string | null; type: string; timestamp?: string; message?: AgentMessage } | undefined;
+};
+
+// How far up the head's path a base's newest entry is looked for. A kept request is
+// among the head's last few, so its entry is near the leaf.
+const PATH_DEPTH = 10_000;
+
+// The head's finished answer to the base request, when it belongs in the fork's request:
+// the entry right after the base's newest entry on the head's path, an assistant message
+// stored by `preparedAt` that made no tool call and didn't fail. `undefined` with
+// `ok: true` when there is none; `ok: false` when the base's entry is no longer on the
+// head's path.
+export function answerAfter(entries: Entries, leaf: string | undefined, preparedAt: number):
+  { ok: false } | { ok: true; answer?: AgentMessage } {
+  let below: ReturnType<Entries["getLeafEntry"]>;
+  let entry = entries.getLeafEntry();
+  if (leaf === undefined) return { ok: entry === undefined };
+  for (let depth = 0; entry && depth < PATH_DEPTH; depth += 1) {
+    if (entry.id === leaf) {
+      const message = below?.type === "message" ? below.message as (AgentMessage & { stopReason?: string; content?: unknown }) | undefined : undefined;
+      const stored = Date.parse(below?.timestamp ?? "");
+      const finished = message?.role === "assistant" && Number.isFinite(stored) && stored <= preparedAt
+        && message.stopReason !== "error" && message.stopReason !== "aborted" && message.stopReason !== "toolUse"
+        && !(Array.isArray(message.content) && message.content.some((block: { type?: string }) => block?.type === "toolCall"));
+      return { ok: true, ...(finished ? { answer: message } : {}) };
+    }
+    below = entry;
+    entry = entry.parentId ? entries.getEntry(entry.parentId) : undefined;
+  }
+  return { ok: false };
+}
+
+// What answering a fork needs from the rest of the extension.
+export type ForkDeps = {
+  // The connection of an attached head, or nothing.
+  connection: (session: string) => HeadConnection | undefined;
+  // The turn notes the module listed for the session's newest request.
+  turnNotes: (session: string) => TurnNote[];
+  kept: KeptRequests;
+  // Pi's own conversion of a session's messages to what a provider receives.
+  convertToLlm: () => Promise<(messages: AgentMessage[]) => unknown[] | Promise<unknown[]>>;
+  onError?: (error: unknown) => void;
+  now?: () => number;
+};
+
+const refused = (code: string, message: string) => ({ refused: { code, message } });
+
+export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
+  const { connection, turnNotes, kept, convertToLlm, onError = () => {}, now = Date.now } = deps;
+  // The fork's questions and answers as they went out, by fork, so the next question
+  // repeats them byte for byte. Rebuilt from the module's text after a restart.
+  const branches = new Map<string, AgentMessage[]>();
+  // The attempt being asked, by fork: its stop, and what the routing accessor relays.
+  const flights = new Map<string, { attempt: number; stop: AbortController; session: string; route: ForkRoute }>();
+
+  // A fork's session while its question is asked, for the routing accessor.
+  function route(session: string): ForkRoute | undefined {
+    for (const flight of flights.values()) if (flight.session === session) return flight.route;
+    return undefined;
+  }
+
+  async function ask(head: string, ctx: ExtensionContext, forkId: string, attempt: number) {
+    const link = connection(head);
+    if (!link) return;
+    const take = await link.forkTake({ fork_id: forkId, attempt });
+    if ("refused" in take) return;
+    const answer = (body: { message: unknown } | ReturnType<typeof refused>) =>
+      link.forkAnswer({ fork_id: forkId, attempt, ...body });
+    const base = kept.sentBy(head, take.based_at_ms);
+    const model = base?.model;
+    if (!base || !model || model.provider !== take.model.provider || model.id !== take.model.id) {
+      return answer(refused("fork_base_unavailable", "the head's request as of the fork's preparation isn't kept"));
+    }
+    const after = answerAfter(ctx.sessionManager as unknown as Entries, base.leaf, take.based_at_ms);
+    if (!after.ok) return answer(refused("fork_base_unavailable", "the head's history changed since the fork's preparation"));
+    const stop = new AbortController();
+    flights.get(forkId)?.stop.abort();
+    flights.set(forkId, { attempt, stop, session: take.session, route: { head, connection: link, turnNotes: base.turnNotes } });
+    try {
+      const question = userMessage(take.question, now());
+      const branch = branchOf(forkId, take, model);
+      const messages = [...base.messages, ...(after.answer ? [after.answer] : []), ...branch, question];
+      const llm = await (await convertToLlm())(messages as AgentMessage[]);
+      const settings = pi.getSettings();
+      // `cortexkitFork` is ours, not Pi's: Pi passes unknown options through to the
+      // provider, where the auth plugin reads it.
+      const options: Record<string, unknown> = {
+        sessionId: take.session,
+        cortexkitFork: { headSessionId: head },
+        ...(base.thinking && base.thinking !== "off" ? { reasoning: base.thinking } : {}),
+        ...(settings?.thinkingBudgets ? { thinkingBudgets: settings.thinkingBudgets } : {}),
+        ...(settings?.transport ? { transport: settings.transport } : {}),
+        ...(Number.isSafeInteger(take.max_tokens) ? { maxTokens: take.max_tokens } : {}),
+        signal: stop.signal,
+      };
+      const message = await ctx.modelRegistry.streamSimple(base.model, { messages: llm } as never, options as never).result();
+      branches.set(forkId, [...branch, question, message as AgentMessage]);
+      await answer({ message });
+    } catch (error) {
+      // A request that couldn't be made is answered as a failed one, so the module stops
+      // waiting at once rather than at its limit.
+      const text = error instanceof Error ? error.message : String(error);
+      await answer({ message: { role: "assistant", content: [], stopReason: "error", errorMessage: text.slice(0, 300) } });
+    } finally {
+      if (flights.get(forkId)?.stop === stop) flights.delete(forkId);
+    }
+  }
+
+  // The fork's earlier questions and answers: the objects that went out, while this Pi
+  // still holds them and they are the ones the module lists; otherwise rebuilt from the
+  // module's text.
+  function branchOf(forkId: string, take: ForkTake, model: { provider?: string; id?: string; api?: string }): AgentMessage[] {
+    const held = branches.get(forkId);
+    if (held && held.length === take.branch.length * 2) return held;
+    return take.branch.flatMap(({ question, answer }) => [userMessage(question, 0), assistantMessage(answer, model)]);
+  }
+
+  // Every request of an attached head is kept as it goes out. Pi runs these handlers after
+  // every `context` handler and puts their output in the request as returned; this one is
+  // registered after the plan tools' check (head/tools.ts), so it keeps only a request
+  // that check let through, and changes nothing.
+  pi.on("context_with_system", (event, ctx) => {
+    try {
+      const id = ctx?.sessionManager?.getSessionId?.();
+      if (!id || !connection(id) || !Array.isArray(event?.messages) || !ctx.model) return undefined;
+      const thinking = pi.getThinkingLevel();
+      kept.keep(id, {
+        at: now(), messages: event.messages, leaf: ctx.sessionManager.getLeafEntry?.()?.id,
+        model: ctx.model, thinking, turnNotes: turnNotes(id).map((note) => ({ ...note })),
+      });
+    } catch (error) {
+      onError(error);
+    }
+    return undefined;
+  });
+
+  pi.registerCommand("thalamus-fork", {
+    description: "Answers a fork's question for Thalamus; sent by the module, not typed.",
+    handler: async (args: string, ctx: ExtensionContext) => {
+      const [forkId, attemptText] = args.trim().split(/\s+/);
+      const attempt = Number(attemptText);
+      const head = ctx.sessionManager.getSessionId();
+      if (!forkId || !Number.isSafeInteger(attempt) || !connection(head)) return;
+      // The work runs on its own: Pi's prompt for this command answers at once, and the
+      // head's own turn is never held by a fork.
+      void ask(head, ctx, forkId, attempt).catch(onError);
+    },
+  });
+  pi.registerCommand("thalamus-fork-stop", {
+    description: "Stops a fork's question for Thalamus; sent by the module, not typed.",
+    handler: async (args: string) => {
+      const [forkId, attemptText] = args.trim().split(/\s+/);
+      const flight = forkId ? flights.get(forkId) : undefined;
+      if (flight && flight.attempt === Number(attemptText)) flight.stop.abort();
+    },
+  });
+
+  return { route, forget: (forkId: string) => branches.delete(forkId) };
+}
+
+function userMessage(text: string, timestamp: number): AgentMessage {
+  return { role: "user", content: [{ type: "text", text }], timestamp } as unknown as AgentMessage;
+}
+
+function assistantMessage(text: string, model: { provider?: string; id?: string; api?: string }): AgentMessage {
+  return {
+    role: "assistant", content: [{ type: "text", text }], api: model.api, provider: model.provider, model: model.id,
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    stopReason: "stop", timestamp: 0,
+  } as unknown as AgentMessage;
+}

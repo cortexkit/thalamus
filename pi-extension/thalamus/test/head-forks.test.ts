@@ -1,0 +1,118 @@
+// Forks of a head (head/forks.ts): the head's requests kept as they went out, and a
+// fork's question answered from the one as of its preparation.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { answerAfter, createKeptRequests, registerForks } from "../head/forks.ts";
+import type { HeadConnection } from "../head/connect.ts";
+import type { AgentMessage } from "../host.ts";
+import type { ForkAnswerBody, ForkTake } from "../wire.ts";
+import { fake } from "./fakes.ts";
+import { FakeSessionManager, fakePi, message } from "./fake-pi.ts";
+
+const MODEL = { provider: "anthropic", id: "claude-x", api: "anthropic-messages" };
+const at = (ms: number) => new Date(ms).toISOString();
+const msg = (role: string, text: string) => ({ role, content: [{ type: "text", text }] }) as unknown as AgentMessage;
+
+test("the base is the newest kept request sent by the fork's preparation", () => {
+  const kept = createKeptRequests(3);
+  for (const time of [10, 20, 30, 40]) {
+    kept.keep("ses", { at: time, messages: [], leaf: `e${time}`, model: MODEL as never, thinking: undefined, turnNotes: [] });
+  }
+  assert.equal(kept.sentBy("ses", 35)?.leaf, "e30");
+  assert.equal(kept.sentBy("ses", 40)?.leaf, "e40");
+  // The oldest fell out: nothing is kept that old, so the base can't be named.
+  assert.equal(kept.sentBy("ses", 15), undefined);
+  assert.equal(kept.sentBy("other", 99), undefined);
+});
+
+test("the head's finished answer joins the base only when it is stored by preparation and made no call", () => {
+  const manager = new FakeSessionManager([
+    message("u1"),
+    { ...message("a1", "u1", "assistant", [{ type: "text", text: "done" }]), timestamp: at(100) },
+    message("u2", "a1"),
+  ]);
+  (manager.byId.get("a1") as { message: { stopReason?: string } }).message.stopReason = "stop";
+  assert.deepEqual(Object.keys(answerAfter(manager, "u1", 150)), ["ok", "answer"]);
+  assert.deepEqual(answerAfter(manager, "u1", 50), { ok: true }, "stored after the preparation: not part of the base");
+  assert.deepEqual(answerAfter(manager, "gone", 150), { ok: false }, "a base entry off the head's path");
+  const calling = new FakeSessionManager([
+    message("u1"),
+    { ...message("a1", "u1", "assistant", [{ type: "toolCall", id: "c1", name: "bash", arguments: {} }]), timestamp: at(100) },
+  ]);
+  assert.deepEqual(answerAfter(calling, "u1", 150), { ok: true });
+});
+
+// A head with one kept request, a module that hands out one question, and a model that
+// answers it; what each was given.
+async function forked({ take, keptAt = 100 }: { take?: Partial<ForkTake>; keptAt?: number } = {}) {
+  const pi = fakePi();
+  const commands = pi.commands;
+  Object.assign(pi, { getThinkingLevel: () => "high", getSettings: () => ({}) });
+  const answers: ForkAnswerBody[] = [];
+  let answered!: () => void;
+  const done = new Promise<void>((resolve) => { answered = resolve; });
+  const fullTake: ForkTake = {
+    fork_id: "fork_1", attempt: 1, session: "pi-fork-1", head: "ses", based_at_ms: 150, at: "u1",
+    model: { provider: MODEL.provider, id: MODEL.id }, question: "what now?", branch: [], ...take,
+  };
+  const connection = fake<HeadConnection>({
+    forkTake: async () => fullTake,
+    forkAnswer: async (body: ForkAnswerBody) => { answers.push(body); answered(); return {}; },
+  });
+  let now = keptAt;
+  const forks = registerForks(pi, {
+    connection: (id) => (id === "ses" ? connection : undefined),
+    turnNotes: () => [{ after_tool_use_id: "c0", text: "note" }],
+    kept: createKeptRequests(),
+    convertToLlm: async () => (messages) => messages,
+    now: () => now,
+  });
+  const manager = new FakeSessionManager([message("u1")], "ses");
+  const calls: { model: unknown; context: { messages: AgentMessage[] }; options: Record<string, unknown> }[] = [];
+  let route: unknown;
+  const ctx = {
+    sessionManager: manager, model: MODEL,
+    modelRegistry: {
+      streamSimple(model: unknown, context: { messages: AgentMessage[] }, options: Record<string, unknown>) {
+        calls.push({ model, context, options });
+        route = forks.route("pi-fork-1");
+        return { result: async () => ({ role: "assistant", content: [{ type: "text", text: "answer" }], stopReason: "stop" }) };
+      },
+    },
+  };
+  const sent = [msg("system", "prompt"), msg("user", "u1")];
+  await pi.emit("context_with_system", { type: "context_with_system", messages: sent }, ctx);
+  now = 1_000;
+  await commands.get("thalamus-fork")!.handler("fork_1 1", ctx);
+  await Promise.race([done, new Promise((resolve) => setTimeout(resolve, 1000))]);
+  return { answers, calls, sent, route, connection, forks };
+}
+
+test("a fork asks the model once with the kept request and the question, naming the fork", async () => {
+  const { answers, calls, sent, route, connection } = await forked();
+  assert.equal(calls.length, 1);
+  const [call] = calls;
+  assert.equal(call!.model, MODEL);
+  assert.equal(call!.context.messages[0], sent[0], "the kept messages go out as the same objects");
+  assert.equal(call!.context.messages[1], sent[1]);
+  assert.deepEqual(call!.context.messages.slice(2).map((m) => (m as { content: { text: string }[] }).content[0]!.text), ["what now?"]);
+  assert.equal(call!.options.sessionId, "pi-fork-1");
+  assert.deepEqual(call!.options.cortexkitFork, { headSessionId: "ses" });
+  assert.equal(call!.options.reasoning, "high");
+  assert.deepEqual(route, { head: "ses", connection, turnNotes: [{ after_tool_use_id: "c0", text: "note" }] },
+    "while the question is asked, the routing accessor relays the fork on the head's connection with the base's notes");
+  assert.equal(answers.length, 1);
+  assert.deepEqual((answers[0] as { message: { content: unknown } }).message.content, [{ type: "text", text: "answer" }]);
+});
+
+test("a fork whose base was sent after its preparation is refused, and no model request is made", async () => {
+  const { answers, calls } = await forked({ keptAt: 200 });
+  assert.equal(calls.length, 0);
+  assert.equal((answers[0] as { refused: { code: string } }).refused.code, "fork_base_unavailable");
+});
+
+test("a fork on another model than its base's is refused", async () => {
+  const { answers, calls } = await forked({ take: { model: { provider: "anthropic", id: "claude-y" } } });
+  assert.equal(calls.length, 0);
+  assert.equal((answers[0] as { refused: { code: string } }).refused.code, "fork_base_unavailable");
+});
