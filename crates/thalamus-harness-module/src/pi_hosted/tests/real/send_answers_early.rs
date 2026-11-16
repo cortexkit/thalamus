@@ -8,6 +8,32 @@ async fn real_hosted_pi_first_send_answers_pending_then_runs_the_turn() {
     let runner = open_tests::runner(&rig.f);
     let core = rig.core();
     rig.adopt(&runner, false).await;
+    let reference = core.session_ref().unwrap();
+    let host = open_tests::host(&rig.f);
+    let key = runner.session(&reference).unwrap().unwrap().key;
+    let native = thalamus_harness::contract::SessionId(rig.session.clone());
+    let ready_by = Instant::now() + Duration::from_secs(10);
+    // Attaching and adopting do not wait for the initial history intake. Only an
+    // idle session with no inherited run exercises a send that starts its own run.
+    loop {
+        let head = open_tests::call_as(&runner, &core, "session.head", json!({}))
+            .await
+            .unwrap();
+        let state = host.state(&key, &native).await.unwrap().0;
+        if state == crate::runner::host::HostState::Idle
+            && !runner.intake_running(&reference)
+            && !runner.has_live_run(&reference)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < ready_by,
+            "the hosted Pi fixture never became idle: state={state:?} intake={} live_run={} head={head}",
+            runner.intake_running(&reference),
+            runner.has_live_run(&reference)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let request = serde_json::to_vec(&json!({"method": "session.send", "params": {
         "send_id": "send-early", "prompt": "HOSTED_SEND_EARLY",
         "model": {"provider": "probe", "model": "probe"}

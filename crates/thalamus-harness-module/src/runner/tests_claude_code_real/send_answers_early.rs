@@ -77,6 +77,8 @@ async fn real_claude_code_first_send_answers_pending_before_cold_start_then_runs
     assert_eq!(rig.host.process_starts(&reference), 1);
     PAUSED_PASSES.lock().unwrap().remove(&reference);
     before_write.go.add_permits(1);
+    rig.wait_started(&binding, "send-early").await;
+    let cold_to_first_model_ms = cold.elapsed().as_millis();
     let status = settle(&rig.runner, &binding, &reply["run_id"], 120).await;
     assert_eq!(status["state"], "completed", "{status}");
     let delivered = rig
@@ -88,6 +90,6 @@ async fn real_claude_code_first_send_answers_pending_before_cold_start_then_runs
         .await;
     assert_eq!(delivered["run_id"], reply["run_id"]);
     assert_eq!(delivered["delivered"]["as"], "turn", "{delivered}");
-    eprintln!("CLAUDE_CODE_SEND_EARLY reply_ms={reply_ms} cold_handover_ready_ms={cold_handover_ready_ms} total_ms={} first_reply={text}", started.elapsed().as_millis());
+    eprintln!("CLAUDE_CODE_SEND_EARLY reply_ms={reply_ms} cold_handover_ready_ms={cold_handover_ready_ms} cold_to_first_model_ms={cold_to_first_model_ms} total_ms={} first_reply={text}", started.elapsed().as_millis());
     rig.host.shutdown().await;
 }
