@@ -259,8 +259,11 @@ each such session the runner:
   a statement from an earlier epoch, such as one built before a restart or a store
   restore, and among the rest takes the runner's state from the highest stamp;
 - asks the provider for a new view before a model request that would rewrite the
-  prompt cache anyway or would not fit the model's window (a **ride**), and waits up to
-  a deadline for it;
+  prompt cache anyway (a **ride**), and waits up to a deadline for it. The runner's own
+  size estimate never rides and never refuses a request: only the model provider's
+  length refusal says a request is too long. That refusal ends the run `error`
+  (`context_overflow`) and rides with the provider's count, and the next run rides again
+  if that ride brought no view;
 - checks each **view** the provider hands over (`session.apply_view`) with the same view
   library the provider uses (`cortexkit-compaction-view`, its view-aware `plan_view`),
   and applies it at the next step boundary. A new view that no longer fits by then is
@@ -298,10 +301,7 @@ manages: such a turn ends `compaction_unavailable` before any model call when
 - no view is applied and the session moved here from another host, or its host wrote a
   compaction marker: the moved history is the old host's whole session, and a host
   past its marker loads only the messages after it. The provider is told why its view
-  was dropped, and the next step that brings a view goes out;
-- the request is over the model's usable window and the ride before it brought no view.
-  A view the ride brings is the provider's judgment of what fits, so that request goes
-  out.
+  was dropped, and the next step that brings a view goes out.
 
 Otherwise, once Setup answers `ready`, a session with no view yet renders its history
 unreduced until the provider's first view applies.

@@ -305,13 +305,13 @@ async fn real_opencode2_a_moved_head_whose_view_was_dropped_sends_the_model_noth
     rig.running.shutdown().await;
 }
 
-/// A request over the model's usable window that the provider's ride brought no view for
-/// is never sent: the turn ends `compaction_unavailable`, and the stand-in model receives
-/// no request. The same session's first turn, which fits, goes out with no view, as every
-/// session's turns do before the provider's first view.
+/// A request the runner estimates over the model's usable window still goes out: only the
+/// model provider's own length refusal says a request is too long (compaction RD4), so no
+/// estimate refuses the turn or rides to the provider. The stand-in model takes the
+/// request, and the provider is never asked for a view on the estimate's account.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
-async fn real_opencode2_a_request_over_the_window_a_ride_brought_no_view_for_sends_nothing() {
+async fn real_opencode2_a_request_estimated_over_the_window_goes_out() {
     // The provider answers every ride `nothing`.
     let mc = Arc::new(super::super::test_providers::Mc::default());
     let rig = Rig::start_with("real-opencode2-over-no-view", Some(mc.clone())).await;
@@ -334,20 +334,16 @@ async fn real_opencode2_a_request_over_the_window_a_ride_brought_no_view_for_sen
         .turn(&binding, json!({"prompt": prompt, "send_id": "over-2"}))
         .await;
     assert!(
-        !reached_the_model(&rig, "OVER_WINDOW_TURN"),
-        "a request over the window reached the model"
+        reached_the_model(&rig, "OVER_WINDOW_TURN"),
+        "an estimate kept the request from the model"
     );
-    assert_eq!(status["state"], "error", "{status}");
-    assert_eq!(
-        status["error"]["provider_code"], "compaction_unavailable",
-        "{status}"
-    );
+    assert_eq!(status["state"], "completed", "{status}");
     let rides = mc.calls_to("compaction.ride");
     assert!(
         rides
             .iter()
-            .any(|ride| ride["params"]["causes"].to_string().contains("over_limit")),
-        "no ride asked for a view first: {rides:?}"
+            .all(|ride| !ride["params"]["causes"].to_string().contains("over_limit")),
+        "an estimate rode to the provider: {rides:?}"
     );
     rig.running.shutdown().await;
 }

@@ -668,11 +668,15 @@ impl Runner {
             return json!({"state": if send.state == SendState::Superseded {"superseded"} else {"expired"}});
         }
         // A send its runner proved never reached a host, whose words can no longer reach
-        // one: final, the same on every read, with no `delivered` receipt.
+        // one: final, the same on every read, with no `delivered` receipt. Its run id is
+        // named only when that run was recorded: an ordered send that never started a turn
+        // has a provisional id no `run.status` or `run.result` knows.
         if let Some(not_delivered) = &send.not_delivered {
             let mut reply = SendReply::new(cortexkit_role_llm_runner::send::states::NOT_DELIVERED)
-                .with_reason(&not_delivered.reason)
-                .with_run_id(&send.run_id);
+                .with_reason(&not_delivered.reason);
+            if run.is_some() {
+                reply = reply.with_run_id(&send.run_id);
+            }
             if send.first {
                 reply = reply.with_baseline(session.baseline.clone());
             }

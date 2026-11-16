@@ -371,7 +371,7 @@ LOCAL_HOST_BINARY = {
     # A moved head whose applied view was dropped, and a request over the model's window
     # whose ride brought no view, end `compaction_unavailable` with no model request.
     "thalamus-harness-module runner::tests_opencode2_real::compaction_moved::real_opencode2_a_moved_head_whose_view_was_dropped_sends_the_model_nothing",
-    "thalamus-harness-module runner::tests_opencode2_real::compaction_moved::real_opencode2_a_request_over_the_window_a_ride_brought_no_view_for_sends_nothing",
+    "thalamus-harness-module runner::tests_opencode2_real::compaction_moved::real_opencode2_a_request_estimated_over_the_window_goes_out",
     # A moved head refuses views that cut before its move's cut, and OpenCode writes no
     # marker at the cut of a view dropped after the marker was asked for.
     "thalamus-harness-module runner::tests_opencode2_real::compaction_moved::real_opencode2_a_moved_head_refuses_views_that_cut_before_its_move",
