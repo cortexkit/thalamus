@@ -157,6 +157,9 @@ async fn real_claude_code_keeps_an_expired_sessions_file_until_astrocyte_has_rea
             tokio::time::Instant::now() < deadline,
             "the acknowledged session's folder was never deleted"
         );
+        // A cleanup that waits is tried again a minute after its last try; this test
+        // runs on the real clock, so it has the sweep try at once.
+        rig.runner.sweep_visits_next(&reference);
         rig.runner.sweep().await;
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
