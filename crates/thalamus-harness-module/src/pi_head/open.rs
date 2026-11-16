@@ -108,6 +108,9 @@ pub struct Endpoint {
     closed: std::sync::atomic::AtomicBool,
     /// Each attached session's place in its Pi's journal ([`intake`]).
     intake: intake::Intake,
+    /// Whether a model request whose extension still holds the session's last request is
+    /// answered without the plan (`pi.short_answers`; [`Self::set_short_answers`]).
+    short_answers: std::sync::atomic::AtomicBool,
     /// This endpoint, for the reads of a journal that run on their own task.
     this: std::sync::Weak<Self>,
 }
@@ -166,9 +169,20 @@ impl Endpoint {
                 liveness,
                 closed: std::sync::atomic::AtomicBool::new(false),
                 intake: intake::Intake::default(),
+                short_answers: std::sync::atomic::AtomicBool::new(false),
                 this: this.clone(),
             }
         })
+    }
+
+    /// Answer a model request whose extension still holds the session's last request, and
+    /// needs nothing new for it, without the plan (`pi.short_answers`). Off, such an
+    /// answer carries the plan as before: the extension sends the full render, and only
+    /// compares it with the request it would have joined from what it holds, reporting
+    /// the outcome (`step joined`).
+    pub fn set_short_answers(&self, on: bool) {
+        self.short_answers
+            .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Refuse every later request, at a stop, before the runner seals its runs. A head
@@ -561,6 +575,11 @@ impl Endpoint {
                 self.runner.note_hook_time(crate::pi_head::HARNESS, &value);
                 crate::logging::step_render_parts(session, &value);
                 crate::logging::step_joined(session, &value);
+                #[cfg(test)]
+                crate::opencode2::retry_observation::record(
+                    session,
+                    || json!({"kind": "step_report", "joined": value["joined"]}),
+                );
                 return Ok(json!({}));
             }
             // Pi is writing a compaction marker: its text and checkpoint, when the runner
@@ -658,7 +677,7 @@ impl Endpoint {
         phases.mark("rides");
         let planned = self.compaction_step(reference, value).await;
         phases.provider(self.runner.take_step_waits(reference));
-        let mut answer = match planned? {
+        let (mut answer, plan) = match planned? {
             Ok(answer) => answer,
             Err(refused) => return Ok(refused),
         };
@@ -706,6 +725,30 @@ impl Endpoint {
             .is_some_and(|session| !session.senders.is_empty());
         answer["per_request"] =
             json!(answer.get("plan").is_some() || answer.get("ride_plan").is_some() || senders);
+        // The plan generation the request goes out under, which the extension names back
+        // when it keeps this request (`held`).
+        if let Some(session) = &session_record {
+            answer["generation"] = json!(session.baseline.applied_generation);
+        }
+        // An extension that still holds the session's last request names it (`held`). When
+        // that request still stands, the answer says so with the plan items of the entries
+        // appended since, and with short answers on it leaves the plan out: the extension
+        // sends what it holds and renders only those entries. The rule is OpenCode 2's
+        // (`opencode2::short_answer`): the same view, render epoch and generation; the last
+        // entry the held request's plan listed is still listed, and the plan reaches the
+        // newest entry the extension read; the entries appended since are not edited by
+        // the plan; and their numbers are the ones the extension counted.
+        if value["held"].is_object() {
+            let short = self
+                .short_answers
+                .load(std::sync::atomic::Ordering::Relaxed);
+            crate::opencode2::short_answer::answer(
+                &value["held"],
+                &mut answer,
+                plan.as_ref(),
+                short,
+            );
+        }
         // What the extension keys a report about this request with, should it have to
         // queue one: the run the request belongs to and the store it was answered from.
         answer["store_epoch"] = json!(self.runner.store_epoch_token());
@@ -721,13 +764,14 @@ impl Endpoint {
         Ok(answer)
     }
 
-    /// The session's compaction for one model request: `Ok(answer)` holding the request's
-    /// render plan, or nothing to render; `Err(refusal answer)` when the step is refused.
+    /// The session's compaction for one model request: `Ok((answer, plan))`, the answer
+    /// holding the request's render plan (also given as `plan`), or nothing to render;
+    /// `Err(refusal answer)` when the step is refused.
     async fn compaction_step(
         &self,
         reference: &str,
         value: &Value,
-    ) -> Result<Result<Value, Value>, &'static str> {
+    ) -> Result<Result<(Value, Option<crate::neutral::plan::HostPlan>), Value>, &'static str> {
         let surface = self
             .runner
             .surface_in_effect(reference)
@@ -765,11 +809,14 @@ impl Endpoint {
                     tracing::warn!(target: "pi_head", session = %reference, code = %refusal.code,
                         "a request's first history item could not be kept");
                 }
-                Ok(Ok(json!({
-                    "plan": serde_json::to_value(&step.plan).map_err(|_| "shim_unavailable")?,
-                    "view_version": step.view_version,
-                    "render_epoch": step.render_epoch,
-                })))
+                Ok(Ok((
+                    json!({
+                        "plan": serde_json::to_value(&step.plan).map_err(|_| "shim_unavailable")?,
+                        "view_version": step.view_version,
+                        "render_epoch": step.render_epoch,
+                    }),
+                    Some(step.plan),
+                )))
             }
             Ok(None) => {
                 // A session without a compaction provider sends its history from its first
@@ -777,7 +824,7 @@ impl Endpoint {
                 if let Ok(first) = self.runner.transcript_first(reference) {
                     let _ = self.runner.record_request_first(reference, first).await;
                 }
-                Ok(Ok(json!({})))
+                Ok(Ok((json!({}), None)))
             }
             Err(refusal) if refusal.code == crate::runner::steps::RECOVERING => {
                 Err(crate::pi_head::RECOVERING)

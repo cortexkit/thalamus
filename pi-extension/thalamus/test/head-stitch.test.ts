@@ -1,14 +1,17 @@
-// Joining a request from the one before it (head/stitch.ts): what the renderer reports
-// about each request once it has gone out. The full render is what goes out in every
-// case; these tests read only the comparison.
+// Joining a request from the one before it (head/stitch.ts). Before it asks, the renderer
+// names what it holds; a stand-in module answers that with the module's own rule
+// (test/replay.ts `heldAnswer`). With short answers off or beside, the full render goes
+// out and these tests read the comparison; with them on, the joined request goes out.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createStep } from "../head/step.ts";
 import type { EntryReader, StepOptions } from "../head/step.ts";
 import type { ToMessages } from "../head/plan.ts";
-import type { StepRenderedBody } from "../wire.ts";
+import type { StepHeld, StepRenderedBody } from "../wire.ts";
 import type { TestEntry } from "./fake-pi.ts";
 import { fake } from "./fakes.ts";
+import { answering } from "./replay.ts";
+import type { ShortAnswers } from "./replay.ts";
 
 const message = (id: string, parentId: string | null, role: string, text: string): TestEntry =>
   ({ type: "message", id, parentId, message: { role, content: [{ type: "text", text }] } });
@@ -25,86 +28,137 @@ const clean = async () => (text: string) => text;
 // A plan part numbered `tag`, as the module plans a text part or a tool call.
 const part = (id: string, tag: number, more: object = {}) => ({ id, tag, prefix: true, ...more });
 const entry = (mid: string, ...parts: object[]) => ({ item: "entry", mid, parts });
+// A step answer rendered from `plan`, under plan generation 1 and view 3 unless `more`
+// says otherwise.
+const answerOf = (plan: object, more: object = {}) => ({ generation: 1, view_version: 3, render_epoch: 1, plan, ...more });
 
-// A session's renderer over a stand-in module. `request(entries, answer)` renders one
-// request and answers what the renderer reported about joining it.
-function session() {
+// A session's renderer over a stand-in module that answers `held` under `short`.
+// `request(entries, answer)` renders one request and answers its messages, what the
+// renderer reported about joining it, and the `held` the request named.
+function session(short: ShortAnswers = "beside") {
   let answer: unknown;
+  let held: StepHeld | undefined;
   let reported: (report: StepRenderedBody) => void = () => {};
   const step = createStep(fake<StepOptions>({ helpers: { toMessages }, clean, connection: {
-    step: async () => answer, stepRefused: async () => ({}),
+    step: async (body: { held?: StepHeld }) => { held = body.held; return answering(answer, body, short); },
+    stepRefused: async () => ({}),
     stepRendered: async (report: StepRenderedBody) => { reported(report); return {}; },
     available: async () => {}, inOutage: () => false, outageRecovery: () => ({ count: 0, elapsedMs: 0 }),
   } }));
   return async (entries: readonly TestEntry[], next: unknown) => {
     answer = next;
+    held = undefined;
     const messages = await step.render(fake({}), manager(entries));
     const report = new Promise<StepRenderedBody>((resolve) => { reported = resolve; });
     step.rendered({ elapsed_ms: 0, wait_ms: 0, entries: 0, view_version: null, cached: false });
-    return { messages, joined: (await report).joined };
+    return { messages, joined: (await report).joined, held };
   };
 }
 
 const first = [message("a", null, "user", "one"), message("b", "a", "assistant", "two")];
 const planOf = (through: string, last: number, ...items: object[]) => ({ items, through, last_tag: last });
 const firstPlan = planOf("b", 2, entry("a", part("0", 1)), entry("b", part("0", 2)));
+const second = [...first, message("c", "b", "user", "three"), message("d", "c", "assistant", "four")];
+const secondPlan = planOf("d", 4, ...firstPlan.items, entry("c", part("0", 3)), entry("d", part("0", 4)));
+const third = [...second, call("e", "d", "call-1"), result("f", "e", "call-1", "read it")];
+const thirdPlan = planOf("f", 5, ...secondPlan.items, entry("e", part("call-1", 5)));
 
-test("a request is the last one plus the new entries, numbered by counting on", async () => {
+test("a request names what it holds: the new entries, numbered by counting on", async () => {
   const request = session();
-  assert.deepEqual((await request(first, { view_version: 3, plan: firstPlan })).joined, { not: "nothing_kept" });
-  // Two more entries, which the module numbers 3 and 4, as counting on from 2 does.
-  const second = [...first, message("c", "b", "user", "three"), message("d", "c", "assistant", "four")];
-  const plan = planOf("d", 4, ...firstPlan.items, entry("c", part("0", 3)), entry("d", part("0", 4)));
-  const { messages, joined } = await request(second, { view_version: 3, plan });
+  const opened = await request(first, answerOf(firstPlan));
+  assert.equal(opened.held, undefined, "the first request holds nothing");
+  assert.deepEqual(opened.joined, { not: "nothing_kept" });
+  const { messages, joined, held } = await request(second, answerOf(secondPlan));
+  assert.deepEqual(held, { generation: 1, view: 3, epoch: 1, through: "b", leaf: "d",
+    tail: [{ mid: "c", tags: [3] }, { mid: "d", tags: [4] }], next: 5 });
   assert.deepEqual(joined, { tail: 2 });
   assert.equal(JSON.stringify(messages).includes("\u00a74\u00a7 four"), true, "the full render is what went out");
   // A tool call and its result arrive together and follow the kept messages.
-  const third = [...second, call("e", "d", "call-1"), result("f", "e", "call-1", "read it")];
-  const withCall = planOf("f", 5, ...plan.items, entry("e", part("call-1", 5)));
-  assert.deepEqual((await request(third, { view_version: 3, plan: withCall })).joined, { tail: 2 });
+  assert.deepEqual((await request(third, answerOf(thirdPlan))).joined, { tail: 2 });
 });
 
-test("another view, or rendering rules, are named and nothing is compared", async () => {
-  const request = session();
-  await request(first, { view_version: 3, plan: firstPlan });
-  assert.deepEqual((await request(first, { view_version: 4, plan: firstPlan })).joined, { not: "view" });
-  assert.deepEqual((await request(first, { view_version: 4, plan: firstPlan, render_epoch: 3 })).joined, { not: "epoch" });
-  assert.deepEqual((await request(first, { view_version: 4, plan: firstPlan, render_epoch: 3 })).joined, { tail: 0 });
+test("with short answers on, the joined request goes out and is the full render's bytes", async () => {
+  const full = session("off");
+  const short = session("on");
+  for (const [entries, plan] of [[first, firstPlan], [second, secondPlan], [third, thirdPlan]] as const) {
+    const expected = await full(entries, answerOf(plan));
+    const sent = await short(entries, answerOf(plan));
+    assert.equal(JSON.stringify(sent.messages), JSON.stringify(expected.messages));
+    if (entries !== first) assert.deepEqual(sent.joined, { short: true, tail: 2 });
+  }
+});
+
+test("a message delivered with a new tool result is among the appended messages", async () => {
+  const ride = { sender: "core", text: "a notice", text_bytes: 8 };
+  const withRide = planOf("f", 5, ...secondPlan.items, entry("e", part("call-1", 5, { rides: [ride] })));
+  const full = session("off");
+  const short = session("on");
+  for (const [entries, plan] of [[first, firstPlan], [second, secondPlan], [third, withRide]] as const) {
+    const expected = await full(entries, answerOf(plan));
+    const sent = await short(entries, answerOf(plan));
+    assert.equal(JSON.stringify(sent.messages), JSON.stringify(expected.messages));
+  }
+  assert.equal(JSON.stringify((await full(third, answerOf(withRide))).messages).includes("a notice"), true);
+});
+
+test("another plan generation, view or rendering rules is answered in full", async () => {
+  for (const [more, why] of [[{ generation: 2 }, "plan_changed"], [{ view_version: 4 }, "view_changed"], [{ render_epoch: 3 }, "epoch_changed"]] as const) {
+    const request = session("on");
+    await request(first, answerOf(firstPlan));
+    const { joined, messages } = await request(second, answerOf(secondPlan, more));
+    assert.deepEqual(joined, { not: why });
+    assert.equal(JSON.stringify(messages).includes("\u00a74\u00a7 four"), true, "the full render goes out");
+  }
 });
 
 test("a request with no plan forgets what was kept", async () => {
   const request = session();
-  await request(first, { view_version: 3, plan: firstPlan });
+  await request(first, answerOf(firstPlan));
   assert.equal((await request(first, { view_version: null })).joined, undefined, "nothing to compare without a plan");
-  assert.deepEqual((await request(first, { view_version: 3, plan: firstPlan })).joined, { not: "nothing_kept" });
+  const after = await request(first, answerOf(firstPlan));
+  assert.equal(after.held, undefined);
+  assert.deepEqual(after.joined, { not: "nothing_kept" });
 });
 
-test("a difference is placed in the part already sent or in the appended part", async () => {
+test("numbers the module gives differently, or an entry it hasn't read, are answered in full", async () => {
   const more = [...first, message("c", "b", "user", "three")];
   // The module gives the new entry a number counting on would not.
-  let request = session();
-  await request(first, { view_version: 3, plan: firstPlan });
+  let request = session("on");
+  await request(first, answerOf(firstPlan));
   const odd = planOf("c", 9, ...firstPlan.items, entry("c", part("0", 9)));
-  assert.deepEqual((await request(more, { view_version: 3, plan: odd })).joined, { tail: 1, differ: { at: 2, in: "appended" } });
-  // The same view now renders an entry already sent another way.
-  request = session();
-  await request(first, { view_version: 3, plan: firstPlan });
-  const changed = planOf("c", 3, entry("a", part("0", 1, { replace: [{ field: "text", value: "changed" }] })), entry("b", part("0", 2)), entry("c", part("0", 3)));
-  assert.deepEqual((await request(more, { view_version: 3, plan: changed })).joined, { tail: 1, differ: { at: 0, in: "sent" } });
+  let answered = await request(more, answerOf(odd));
+  assert.deepEqual(answered.joined, { not: "numbers_differ" });
+  assert.equal(JSON.stringify(answered.messages).includes("\u00a79\u00a7 three"), true, "the module's numbers go out");
+  // Pi stored an entry the module's plan doesn't reach yet.
+  request = session("on");
+  await request(first, answerOf(firstPlan));
+  const unread = planOf("b", 2, ...firstPlan.items);
+  answered = await request(more, answerOf(unread));
+  assert.deepEqual(answered.joined, { not: "leaf_unread" });
 });
 
-test("what can't follow the kept messages is named", async () => {
+test("what can't follow the kept messages is named, and nothing is held", async () => {
   // A result stored after the request that sent its call goes right after that call.
-  let request = session();
+  let request = session("on");
   const called = [...first, call("c", "b", "call-1")];
-  await request(called, { view_version: 3, plan: planOf("c", 3, ...firstPlan.items, entry("c", part("call-1", 3))) });
+  await request(called, answerOf(planOf("c", 3, ...firstPlan.items, entry("c", part("call-1", 3)))));
   const answered = [...called, result("d", "c", "call-1", "late")];
-  const plan = planOf("d", 3, ...firstPlan.items, entry("c", part("call-1", 3)));
-  assert.deepEqual((await request(answered, { view_version: 3, plan })).joined, { not: "result_for_sent_call" });
+  let found = await request(answered, answerOf(planOf("d", 3, ...firstPlan.items, entry("c", part("call-1", 3)))));
+  assert.equal(found.held, undefined);
+  assert.deepEqual(found.joined, { not: "not_held" });
   // Pi's path moved to a branch that doesn't hold the last entry sent.
-  request = session();
-  await request(first, { view_version: 3, plan: firstPlan });
+  request = session("on");
+  await request(first, answerOf(firstPlan));
   const branch = [first[0]!, message("x", "a", "assistant", "another way")];
-  const branched = planOf("x", 2, entry("a", part("0", 1)), entry("x", part("0", 2)));
-  assert.deepEqual((await request(branch, { view_version: 3, plan: branched })).joined, { not: "end_gone" });
+  found = await request(branch, answerOf(planOf("x", 2, entry("a", part("0", 1)), entry("x", part("0", 2)))));
+  assert.equal(found.held, undefined);
+  assert.deepEqual(found.joined, { not: "not_held" });
+  // An edit of an entry already sent.
+  request = session("on");
+  await request(first, answerOf(firstPlan));
+  const edited = [...first, { type: "context_edit", id: "e1", parentId: "b", targetId: "a", replacement: null } as unknown as TestEntry,
+    message("c", "e1", "user", "three")];
+  found = await request(edited, answerOf(planOf("c", 3, entry("b", part("0", 2)), entry("c", part("0", 3)))));
+  assert.equal(found.held, undefined);
+  assert.deepEqual(found.joined, { not: "not_held" });
 });

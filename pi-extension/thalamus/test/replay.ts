@@ -51,6 +51,47 @@ function recordedModule(record: StepRecord) {
   return module;
 }
 
+// How the stand-in module answers a request that says what its extension holds (`held`):
+// not at all (as a module built before short answers), with what the short answer would
+// be beside the full one, or with the short answer itself.
+export type ShortAnswers = "off" | "beside" | "on";
+
+// The module's answer to a request's `held`, from the full answer it recorded: the
+// module's own rule (`opencode2::short_answer` in the module), written again here for
+// the stand-in. The plan items after the entry the extension's kept request's plan
+// listed last, when the request renders under the same plan generation, view and epoch,
+// the plan reaches the newest entry the extension read, none of those items is edited,
+// and the extension's counted numbers are the plan's.
+export function heldAnswer(held: Record<string, unknown>, answer: Record<string, any>) {
+  const differs = (why: string) => ({ same: false as const, why });
+  const plan = answer.plan;
+  if (!plan) return differs("no_plan");
+  if (held.generation == null || held.generation !== answer.generation) return differs("plan_changed");
+  if (held.view === undefined || held.view !== (answer.view_version ?? null)) return differs("view_changed");
+  if (held.epoch == null || held.epoch !== answer.render_epoch) return differs("epoch_changed");
+  const at = plan.items.findIndex((item: any) => item.item === "entry" && item.mid === held.through);
+  if (typeof held.through !== "string" || at < 0) return differs("through_not_planned");
+  if ("leaf" in held && held.leaf !== plan.through) return differs("leaf_unread");
+  const tail: any[] = plan.items.slice(at + 1);
+  const untouched = tail.every((item) => item.item === "entry" && !(item.mid in (plan.drop ?? {}))
+    && item.parts.every((part: any) => (part.replace ?? []).length === 0));
+  if (!untouched) return differs("tail_edited");
+  const planned = tail.map((item) => ({ mid: item.mid, tags: item.parts.flatMap((part: any) => (part.tag == null ? [] : [part.tag])) }))
+    .filter((message) => message.tags.length > 0);
+  if (JSON.stringify(planned) !== JSON.stringify(held.tail) || held.next !== plan.last_tag + 1) return differs("numbers_differ");
+  return { same: true as const, tail };
+}
+
+// The recorded `answer` as the stand-in module answers `body` under `short`.
+export function answering(answer: unknown, body: { held?: unknown } | undefined, short: ShortAnswers) {
+  if (short === "off" || body?.held == null || answer === null || typeof answer !== "object") return answer;
+  const recorded = answer as Record<string, any>;
+  const held = heldAnswer(body.held as Record<string, unknown>, recorded);
+  if (!held.same || short === "beside") return { ...recorded, held };
+  const { plan: _plan, ...rest } = recorded;
+  return { ...rest, held };
+}
+
 // `record`'s request rendered again: the messages the renderer answers, as JSON text, or
 // null when the request goes out as Pi built it. `clean` left out means the view
 // library's own reply cleaning, as a running head uses.
@@ -63,16 +104,19 @@ export async function replay(record: StepRecord, helpers: PiHelpers, clean?: () 
 
 // A session's records rendered again in the order they were written, by one renderer, as
 // a running head renders them: each request after the first can then be joined from the
-// one before it (head/stitch.ts). Answers each request's messages as JSON text (null for
-// one that goes out as Pi built it) and what the renderer reported about joining it
-// (undefined for a request not rendered from a plan).
-export async function replaySession(records: readonly StepRecord[], helpers: PiHelpers, clean?: () => Promise<Clean>) {
+// one before it (head/stitch.ts). `short` says how the stand-in module answers what the
+// extension holds. Answers each request's messages as JSON text (null for one that goes
+// out as Pi built it), what the renderer reported about joining it (undefined for a
+// request not rendered from a plan), and which requests went out joined from an answer
+// without a plan (`short`).
+export async function replaySession(records: readonly StepRecord[], helpers: PiHelpers, clean?: () => Promise<Clean>,
+  short: ShortAnswers = "beside") {
   const ordered = [...records].sort((a, b) => a.at_ms - b.at_ms || a.n - b.n);
   let current = ordered[0]!;
   let reported: (report: StepRenderedBody) => void = () => {};
   const module = {
     ...recordedModule(current),
-    step: async () => current.answer,
+    step: async (body?: { held?: unknown }) => answering(current.answer, body, short),
     stepRendered: async (report: StepRenderedBody) => { reported(report); return {}; },
   };
   const step = createStep(fake<StepOptions>({ connection: module, helpers, ...(clean ? { clean } : {}) }));

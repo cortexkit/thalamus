@@ -36,6 +36,9 @@ pub(crate) enum Differs {
     EpochChanged,
     /// The plan no longer holds the message the plugin's kept request ends with.
     ThroughNotPlanned,
+    /// The plan doesn't reach the newest entry the plugin read: the host stored one the
+    /// module hadn't read when it planned.
+    LeafUnread,
     /// The plan inserts a message after it, or edits or leaves out a part of an appended
     /// message.
     TailEdited,
@@ -56,6 +59,7 @@ impl Differs {
             Differs::ViewChanged => "view_changed",
             Differs::EpochChanged => "epoch_changed",
             Differs::ThroughNotPlanned => "through_not_planned",
+            Differs::LeafUnread => "leaf_unread",
             Differs::TailEdited => "tail_edited",
             Differs::NumbersDiffer => "numbers_differ",
             Differs::PlanNotAnswered => "plan_not_answered",
@@ -95,6 +99,15 @@ pub(crate) fn tail<'a>(
         .iter()
         .position(|item| matches!(item, PlanItem::Entry { mid, .. } if mid == through))
         .ok_or(Differs::ThroughNotPlanned)?;
+    // A plugin that names the newest entry it read (`leaf`; Pi's extension does) needs a
+    // plan that reaches it. An entry the host stored after the module read would be left
+    // out of the joined request, and when it has no numbered part the numbers below
+    // can't show that.
+    if let Some(leaf) = held.get("leaf") {
+        if leaf.as_str() != plan.through.as_deref() {
+            return Err(Differs::LeafUnread);
+        }
+    }
     let tail = &plan.items[at + 1..];
     let untouched = tail.iter().all(|item| match item {
         PlanItem::Entry { mid, parts, .. } => {
@@ -414,6 +427,29 @@ mod tests {
 
     /// A view that edits, leaves out or inserts something after the kept request's last
     /// message is rendered in full: the plugin numbers appended messages but edits none.
+    #[test]
+    fn a_plugin_whose_newest_entry_the_plan_does_not_reach_is_answered_in_full() {
+        let plan = three();
+        // `plan()` plans through msg_c.
+        let mut held = held();
+        held["leaf"] = json!("msg_c");
+        let mut surface = answering(&plan);
+        answer(&held, &mut surface, Some(&plan), true);
+        assert_eq!(surface["held"]["same"], true, "{}", surface["held"]);
+        // An entry with no numbered part the host stored after the module read.
+        held["leaf"] = json!("msg_d");
+        let mut surface = answering(&plan);
+        answer(&held, &mut surface, Some(&plan), true);
+        assert_eq!(
+            surface["held"],
+            json!({"same": false, "why": "leaf_unread"})
+        );
+        assert!(
+            surface.get("plan").is_some(),
+            "an answer in full keeps its plan"
+        );
+    }
+
     #[test]
     fn an_edited_tail_is_answered_in_full() {
         let mut replaced = three();

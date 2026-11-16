@@ -12,14 +12,20 @@ pub(crate) fn config_path(root: &Path) -> PathBuf {
 /// The `pi` section of the module's configuration file. With it, the module hosts Pi
 /// heads: it registers the Pi host, listens on the Pi attach endpoint and runs the
 /// hosted-head supervisor. Without it, none of those start. `{}` hosts Pi heads that
-/// attach by themselves and starts no listed head; any field but `hosted_heads` is
-/// refused by name.
+/// attach by themselves and starts no listed head; any field but `hosted_heads` and
+/// `short_answers` is refused by name.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PiConfig {
     /// How listed heads are started. Without it no hosted head starts.
     #[serde(default)]
     pub hosted_heads: Option<HostedHeadsConfig>,
+    /// Whether a model request whose extension still holds the session's last request,
+    /// and needs nothing new for it, is answered without the plan: the extension then
+    /// sends what it holds plus the appended entries (`pi_head::open`, `held`). Off, the
+    /// answer carries the plan as before and the extension only compares.
+    #[serde(default)]
+    pub short_answers: bool,
 }
 
 /// What the module needs to start the Pi heads listed with

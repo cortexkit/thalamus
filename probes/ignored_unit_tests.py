@@ -84,6 +84,10 @@ LOCAL_HOST_BINARY = {
     # rendered with, and still names the older view while a request rendered under a
     # newer one is held in flight (`Conditions.last_prompt_view`).
     "thalamus-harness-module pi_head::open::tests::real_pi_head_a_reading_names_the_view_its_request_rendered_with",
+    # The same Pi, on a module answering in full and on one answering short
+    # (`pi.short_answers`): every request the model receives is the same bytes, and on
+    # the second each request after the first goes out joined from the one before.
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_a_short_answers_request_is_the_full_answers_request",
     # The same Pi: a head adopted without a compaction provider gains one by a plan
     # change; the next run's first request asks the module again, Setup reaches the new
     # provider for the history already there, and the provider's view renders after.

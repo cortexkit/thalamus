@@ -136,13 +136,35 @@ export type WatchBody = { after_seq: number };
 
 // POST /pi/step (`pi_head::step`): the session's compaction runs and the module answers
 // the request's render plan, a refusal, or nothing for a session that doesn't compact.
-export type StepBody = { at_ms: number; model?: string };
+// `held` names the request the extension still holds from the session's last rendered
+// one (head/stitch.ts): the plan generation, view version and render epoch it was
+// rendered under, the last entry its plan listed (`through`), the newest entry on Pi's
+// path now (`leaf`), the numbers the extension counts for the parts of the entries Pi
+// appended since (`tail`, by entry, in order), and the first number free after them
+// (`next`). The module's rule is OpenCode 2's (`opencode2::short_answer`).
+export type StepHeld = {
+  generation: number;
+  view: number | null;
+  epoch: number;
+  through: string;
+  leaf: string;
+  tail: { mid: string; tags: number[] }[];
+  next: number;
+};
+export type StepBody = { at_ms: number; model?: string; held?: StepHeld };
 export type StepAnswer = {
   // The host lowering rules recorded when this view first applied; absent means 1.
   render_epoch?: number;
   // The step's refusal code, such as `compaction_unavailable`.
   refused?: string;
   view_version?: number;
+  // The plan generation the request goes out under, which a later request's `held`
+  // names.
+  generation?: number;
+  // The answer to `held`: `same` with the plan items of the appended entries, which the
+  // extension renders after what it holds, or why the held request no longer stands.
+  // With short answers on, a `same` answer carries no `plan`.
+  held?: { same: true; tail: PlanItem[] } | { same: false; why: string };
   // Whether later requests must ask too; false once the session needs no answer.
   per_request?: boolean;
   plan?: HostPlan;
@@ -167,8 +189,9 @@ export type StepRenderedBody = {
   parts_us?: Record<string, number>;
   // How the request, joined from the session's last one plus the new entries, compares
   // with the full render that went out (head/stitch.ts `Joined`). Absent for a request
-  // not rendered from a plan.
-  joined?: { not: string; error?: string } | { tail: number; differ?: { at: number; in: "sent" | "appended" } };
+  // not rendered from a plan. `short` is set when the request itself went out joined,
+  // from an answer without a plan.
+  joined?: { not: string; error?: string } | { tail: number; differ?: { at: number; in: "sent" | "appended" } } | { short: true; tail: number };
 };
 
 // POST /pi/surface (`Runner::run_surface`): the tools and system text a run must use.

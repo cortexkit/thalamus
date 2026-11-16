@@ -5555,6 +5555,145 @@ async fn real_pi_head_refresh_adds_a_compaction_provider() {
     assert!(fourth.contains("SECOND_TURN"), "{fourth}");
 }
 
+/// With short answers on (`pi.short_answers`), a model request whose extension still
+/// holds the session's last request goes out joined from it: the module answers the
+/// plan items of the entries Pi appended since and no plan, and the extension sends what
+/// it sent before plus those entries, rendered from those items. The same three turns
+/// (the first with a tool call) run on a module that answers in full and on one that
+/// answers short. Every request the model received must be the same bytes on both. On
+/// the first, each request from the second on is joined beside the full render to the
+/// same bytes; on the second, each one goes out joined.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_a_short_answers_request_is_the_full_answers_request() {
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+    let recording = crate::opencode2::retry_observation::start().await;
+    // What the stand-in model received, without the system message, and what each
+    // request's render reported about joining it.
+    let mut received: Vec<Vec<Value>> = Vec::new();
+    let mut joined: Vec<Vec<Value>> = Vec::new();
+    for short in [false, true] {
+        let f = fixture();
+        f.endpoint.set_short_answers(short);
+        f.source.compaction.store(true, Ordering::SeqCst);
+        let mc = Arc::new(Mc::default());
+        attach_to_runner(&f.endpoint.runner, &f.store, &mc);
+        f.provider.tool_replies.lock().unwrap().insert(
+            ("aft".into(), "bash".into()),
+            json!({"content":[{"type":"text","text":"SHORT_ANSWER_OUTPUT"}]}),
+        );
+        let mut pi = start_real_pi(&f).await;
+        // A request built from a short answer can't be replayed on its own: its record
+        // holds no plan, only the entries appended since the request before it. So only
+        // the rig that answers in full records its steps (`record_steps`).
+        if short {
+            let _ = std::fs::remove_file(pi.root.path().join("thalamus-step-records.json"));
+        }
+        let session = pi.session.clone();
+        let core = head_binding(&session, "prefrontal-core");
+        let runner = f.endpoint.runner.clone();
+        let plan = head_plan(true, false, false);
+        let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+        let body = serde_json::to_vec(&json!({"method": "session.adopt",
+            "params": {"send_id": format!("adopt:{identity}"), "plan": plan}}))
+        .unwrap();
+        runner
+            .dispatch(&core, &body)
+            .await
+            .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+        for (n, prompt) in [
+            "TOOL_TURN, then answer.",
+            "A second turn, with no tool.",
+            "A third turn, with no tool.",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            core_turn(&runner, &core, &mut pi, &format!("short-{n}"), prompt).await;
+        }
+        let requests: Vec<Value> = captures(pi.port)
+            .into_iter()
+            .map(|request| {
+                let messages = request["body"]["messages"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                Value::Array(
+                    messages
+                        .into_iter()
+                        .filter(|message| message["role"] != "system")
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            requests.len(),
+            4,
+            "a tool call and its answer, then one request a turn: {requests:?}"
+        );
+        // A render's report is sent after its request has gone out.
+        let reports = || -> Vec<Value> {
+            recording
+                .rows(&session)
+                .into_iter()
+                .filter(|row| row["kind"] == "step_report")
+                .map(|row| row["joined"].clone())
+                .collect()
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while reports().len() < requests.len() {
+            assert!(
+                Instant::now() < deadline,
+                "a render went unreported: {:?}",
+                reports()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        received.push(requests);
+        joined.push(reports());
+    }
+    assert_eq!(
+        received[0], received[1],
+        "a request built from a short answer differs from the fully rendered one"
+    );
+    assert!(
+        received[1][1].to_string().contains("SHORT_ANSWER_OUTPUT"),
+        "{}",
+        received[1][1]
+    );
+    // Answered in full, no request goes out joined, and each one from the second on is
+    // joined beside the full render to the same bytes.
+    assert!(
+        joined[0].iter().all(|report| report["short"] != true),
+        "{:?}",
+        joined[0]
+    );
+    for (n, report) in joined[0].iter().enumerate().skip(1) {
+        assert!(
+            report["tail"].is_u64() && report.get("differ").is_none(),
+            "request {} wasn't joined to the same bytes: {report}",
+            n + 1
+        );
+    }
+    // Answered short, the first request has nothing to join from, and each later one goes
+    // out joined: the call and its result, then each turn's answer and prompt.
+    assert_eq!(
+        joined[1][0],
+        json!({"not": "nothing_kept"}),
+        "{:?}",
+        joined[1]
+    );
+    for n in 1..4 {
+        assert_eq!(
+            joined[1][n],
+            json!({"short": true, "tail": 2}),
+            "request {} didn't go out joined: {:?}",
+            n + 1,
+            joined[1]
+        );
+    }
+}
+
 /// Core sends `prompt` and the test waits for Pi to settle the turn it starts, with no
 /// extension error on the way.
 async fn core_turn(

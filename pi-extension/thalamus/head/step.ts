@@ -8,10 +8,10 @@ import { exchangeOf, OUTAGE_MS } from "./connect.ts";
 import type { HeadConnection } from "./connect.ts";
 import { watched } from "./record.ts";
 import type { Recorder } from "./record.ts";
-import { createJoiner } from "./stitch.ts";
-import type { Joined } from "./stitch.ts";
+import { createJoiner, lastListed } from "./stitch.ts";
+import type { Joined, Prepared } from "./stitch.ts";
 import type { AgentMessage, ContentBlock, EntryOf, SessionEntry, SessionManager, TextBlock, ToolResultMessage } from "../host.ts";
-import type { HostPlan, PlanItem, Ride, TurnNote } from "../wire.ts";
+import type { HostPlan, PlanItem, Ride, StepHeld, TurnNote } from "../wire.ts";
 
 // The view library's `clean_reply`, which removes from a reply the numbers the model
 // wrote into it itself.
@@ -170,6 +170,36 @@ export function activeRows(manager: EntryReader, plan?: HostPlan): Row[] {
     older = manager.getEntry(older)?.parentId ?? null;
   }
   return path.reverse().filter(counted).map((entry) => ({ id: entry.id, entry: servedEntry(entry, edits.get(entry.id)) }));
+}
+
+// How far back from Pi's leaf the entries after a kept request's last one are looked
+// for. Pi appends a few entries between two requests of a run; a walk that goes further
+// without meeting that entry names nothing, and the request asks in full.
+const WALK_AFTER_KEPT = 2_000;
+
+// The entries after `end` on Pi's path, in path order, as the renderer reads them, for a
+// request joined from the one before it (head/stitch.ts). The walk from the leaf stops at
+// `end`, so it follows only what Pi appended since. Names none when `end` is off the path
+// or out of reach, or when one of those entries edits an entry the kept request already
+// sent: the kept messages would no longer be what Pi serves.
+export function rowsAfter(manager: EntryReader, end: string): { rows: Row[] } | { not: string } {
+  const path: SessionEntry[] = [];
+  const edits = new Map<string, EntryOf<"context_edit">>();
+  const visited = new Set<string>();
+  let id = manager.getLeafId();
+  while (id !== end) {
+    if (id === null || id === undefined || visited.has(id) || visited.size >= WALK_AFTER_KEPT) return { not: "not_held" };
+    visited.add(id);
+    const entry = manager.getEntry(id);
+    if (!entry) return { not: "not_held" };
+    // Walking back from the leaf, the first edit of a target met is the path's last.
+    if (entry.type === "context_edit" && !edits.has(entry.targetId)) edits.set(entry.targetId, entry);
+    path.push(entry);
+    id = entry.parentId;
+  }
+  // An edit whose target isn't among the new entries changes one already sent.
+  for (const target of edits.keys()) if (!visited.has(target)) return { not: "not_held" };
+  return { rows: path.reverse().filter(counted).map((entry) => ({ id: entry.id, entry: servedEntry(entry, edits.get(entry.id)) })) };
 }
 
 // How many entries a plan's walk takes from Pi's leaf before it also walks the entries
@@ -399,10 +429,10 @@ export type StepEvent = { messages?: AgentMessage[] } | undefined;
 
 export function createStep({ connection, helpers, clean = libraryClean, now = Date.now,
   deadlineMs = STEP_DEADLINE_MS, onTurnNotes = () => {}, recorder, session }: StepOptions) {
-  // The session's last request rendered from a plan, kept to compare the next one with
+  // The session's last request rendered from a plan, kept to join the next one from
   // (head/stitch.ts), and the comparison the request now going out is owed. A session's
   // requests come one at a time, so one of each is enough.
-  const joiner = createJoiner(helpers.toMessages);
+  const joiner = createJoiner(helpers.toMessages, withRides);
   let comparison: (() => Joined) | undefined;
   // Each ended outage restarts the module's answer window, while an ongoing outage keeps
   // its own deadline. The total wait is capped at one outage budget plus one answer window
@@ -434,8 +464,18 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       await connection.available();
       const asked = now();
       const limit = { at: asked + deadlineMs, until: asked + OUTAGE_MS + deadlineMs, recovery: connection.outageRecovery().count };
-      const request: { at_ms: number; model?: string } = { at_ms: now() };
+      const request: { at_ms: number; model?: string; held?: StepHeld } = { at_ms: now() };
       if (typeof model === "string" && model) request.model = model;
+      // What the session holds from its last request: a walk back from Pi's leaf to that
+      // request's last entry, so it follows only the entries Pi appended since. A walk
+      // that fails names nothing, and the request is answered in full.
+      let prepared: Prepared | { not: string };
+      try {
+        prepared = joiner.prepare((end) => rowsAfter(manager, end));
+      } catch {
+        prepared = { not: "not_held" };
+      }
+      if (!("not" in prepared)) request.held = prepared.held;
       const answer = await bounded(connection.step(request, Math.max(1, limit.at - now())), limit);
       if (gathered) gathered.answer = answer;
       timing.wait_ms = now() - asked;
@@ -460,6 +500,18 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       // The module has already taken the notes out of the plan's rides, so none is
       // appended to its tool result here; the auth plugin places them.
       onTurnNotes(answer?.turn_notes);
+      const generation = Number.isSafeInteger(answer?.generation) ? answer!.generation! : null;
+      if (!answer?.plan && answer?.held?.same === true && !("not" in prepared)) {
+        // The request the session holds still stands, and the answer leaves out the plan:
+        // what goes out is the kept messages, then the new entries rendered from the
+        // module's items for them.
+        const cleaner = await clean();
+        mark = performance.now();
+        const joined = joiner.join(prepared, answer.held.tail, cleaner, { generation, version: timing.view_version ?? null, epoch });
+        part("plan");
+        comparison = () => ({ short: true, tail: joined.appended });
+        return joined.messages;
+      }
       if (!answer?.plan) {
         joiner.forget();
         const items = answer?.ride_plan?.items;
@@ -480,7 +532,10 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       part("plan");
       const messages = withRides(rendered.messages, answer.plan.items, rendered.owners);
       part("rides");
-      comparison = joiner.take({ version: timing.view_version ?? null, epoch, rows, messages, last: rendered.last }, cleaner);
+      comparison = joiner.take({
+        generation, version: timing.view_version ?? null, epoch, through: lastListed(answer.plan),
+        rows, messages, last: rendered.last,
+      }, cleaner, prepared, answer.held);
       return messages;
     } catch (error) {
       const thrown = error as { fromModule?: boolean; code?: unknown; message?: unknown } | null | undefined;

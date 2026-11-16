@@ -17,14 +17,21 @@ requires the recorded bytes.
 
 Record when a change to the module or the extension is meant to change what a request
 holds. Run the real-host tests with `THALAMUS_STEP_RECORDS_DIR` naming an empty folder,
-then pack it with the packer the OpenCode 2 plugin's records use:
+then pack it with `opencode2-plugin/thalamus/test/step-records/pack.py`, the packer the
+OpenCode 2 plugin's records use (run as below from this folder). The filter leaves out
+the step-cost measurement (it runs longer than a test may) and the moved-session test,
+which needs a moved Pi session in `PI_MOVE_IN`:
 
 ```sh
 THALAMUS_STEP_RECORDS_DIR=<folder> PI_BIN=<pi> \
   cargo nextest run --locked -p thalamus-harness-module --features test-support --lib \
-  --run-ignored only -E 'test(/pi_head::open::tests/)'
+  --run-ignored only \
+  -E 'test(/pi_head::open::tests/) & !test(/pi_step_cost/) & !test(/real_pi_head_moved_from_thalamus_pi/)'
 python3 ../../../../opencode2-plugin/thalamus/test/step-records/pack.py <folder> .
 ```
+
+A build-server job can't write into the checkout: pack into a folder of the job's own
+and bring that back.
 
 The packer leaves out a test whose records are larger than 6 MB together and names it.
 
