@@ -420,26 +420,7 @@ pub(super) async fn choose(
             .await;
         match admission {
             Admission::Chosen(choice) => {
-                if choice.method.as_deref() == Some(crate::routing::GATEWAY_METHOD) {
-                    let account = vault.gateway_account(&choice).await?;
-                    return Ok(Chosen {
-                        lease: vault.lease(&account, false).await?,
-                        by: ChosenBy::Routing,
-                    });
-                }
-                let roster = vault.roster().await?;
-                let mut account = roster
-                    .iter()
-                    .find(|account| {
-                        account.account_id == choice.account_id
-                            && account.credential_id == choice.credential_id
-                    })
-                    .ok_or_else(|| {
-                        Refusal::credential(
-                            "routing chose an account that isn't a Claude subscription the module can read",
-                        )
-                    })?.clone();
-                account.routing = Some(choice);
+                let account = routed_account(vault, choice).await?;
                 return Ok(Chosen {
                     lease: vault.lease(&account, false).await?,
                     by: ChosenBy::Routing,
@@ -468,6 +449,28 @@ pub(super) async fn choose(
             }
         }
     }
+}
+
+/// The vault's account for `choice`, an account routing admitted: a company gateway's
+/// credential it names, or a Claude subscription the module can read.
+pub(super) async fn routed_account(vault: &Vault, choice: Choice) -> Result<Account, Refusal> {
+    if choice.method.as_deref() == Some(crate::routing::GATEWAY_METHOD) {
+        return vault.gateway_account(&choice).await;
+    }
+    let roster = vault.roster().await?;
+    let mut account = roster
+        .iter()
+        .find(|account| {
+            account.account_id == choice.account_id && account.credential_id == choice.credential_id
+        })
+        .ok_or_else(|| {
+            Refusal::credential(
+                "routing chose an account that isn't a Claude subscription the module can read",
+            )
+        })?
+        .clone();
+    account.routing = Some(choice);
+    Ok(account)
 }
 
 /// The account the session used last when routing had no say, or the first subscription

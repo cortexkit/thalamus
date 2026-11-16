@@ -1853,6 +1853,7 @@ fn the_pass_through_mode_is_built_only_with_test_support() {
     );
 }
 
+mod fork;
 #[cfg(feature = "test-support")]
 mod pass_through;
 /// What one part of a measured compaction step cost: the process's CPU time over it and the

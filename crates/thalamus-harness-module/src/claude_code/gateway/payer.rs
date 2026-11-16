@@ -68,13 +68,8 @@ pub(super) fn answered(
     if let Some(request_id) = request_id {
         report[names::PROVIDER_REQUEST_ID] = request_id.into();
     }
-    // A plan on the chosen vault record states a subscription basis. OAuth or the
-    // credential's category alone cannot: an OAuth login may be a metered Console one.
-    if chosen.lease.account.plan_tier.is_some() {
-        report[names::CHARGE_BASIS] = "subscription_included".into();
-    } else if chosen.lease.upstream.gateway() {
-        // The chosen credential_id becomes the payer row's auth_selection.
-        report[names::CHARGE_BASIS] = "metered_api".into();
+    if let Some(basis) = charge_basis(&chosen.lease) {
+        report[names::CHARGE_BASIS] = basis.into();
     }
     Arc::new(Attempt {
         sessions: sessions.clone(),
@@ -83,6 +78,20 @@ pub(super) fn answered(
         message: Mutex::default(),
         sent: Default::default(),
     })
+}
+
+/// How a request sent on `lease` is paid for, when the vault record says. A plan on the
+/// chosen vault record states a subscription basis. OAuth or the credential's category
+/// alone cannot: an OAuth login may be a metered Console one. A company gateway's
+/// credential is metered.
+pub(super) fn charge_basis(lease: &super::credential::Lease) -> Option<&'static str> {
+    if lease.account.plan_tier.is_some() {
+        Some("subscription_included")
+    } else if lease.upstream.gateway() {
+        Some("metered_api")
+    } else {
+        None
+    }
 }
 
 impl Attempt {

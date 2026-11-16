@@ -39,8 +39,9 @@ impl Gateway {
     ) -> std::io::Result<Self> {
         Self::listen(State {
             sessions,
-            vault: Vault::new(Arc::new(NoVault)),
-            sender: forward::Sender::new(upstream)?,
+            vault: Arc::new(Vault::new(Arc::new(NoVault))),
+            sender: Arc::new(forward::Sender::new(upstream)?),
+            kept: Arc::default(),
             sequence: AtomicU64::new(0),
             pass_through: true,
         })

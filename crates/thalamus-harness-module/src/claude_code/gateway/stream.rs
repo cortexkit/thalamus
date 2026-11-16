@@ -15,6 +15,7 @@
 //! answer while the model writes it.
 
 use super::{
+    kept::{Assembler, KeptReply, KeptRequest},
     request::encoded,
     scan::{self, Edits},
     BoxError,
@@ -155,6 +156,9 @@ pub(super) struct Tee<B> {
     message_id: Option<String>,
     /// How many content blocks the stream has started so far.
     blocks: usize,
+    /// The kept request this is the response to, and its reply as it is put together:
+    /// the reply is kept beside the request once the response ends (`kept.rs`).
+    kept: Option<(Arc<KeptRequest>, Assembler)>,
 }
 
 impl<B> Tee<B> {
@@ -192,7 +196,14 @@ impl<B> Tee<B> {
             live: None,
             message_id: None,
             blocks: 0,
+            kept: None,
         }
+    }
+
+    /// Keep the reply, assembled, beside `request` once the response ends.
+    pub(super) fn with_kept(mut self, request: Arc<KeptRequest>) -> Self {
+        self.kept = Some((request, Assembler::default()));
+        self
     }
 
     /// Tell `live` of what a streamed response shows as it passes ([`LiveFrame`]).
@@ -320,6 +331,12 @@ impl<B> Tee<B> {
 
     /// Read one event's data; the data renamed, when it names a plan tool.
     fn event(&mut self, data: &[u8]) -> Option<Vec<u8>> {
+        // A reply that is kept is put together from every event it streams.
+        if let Some((_, assembler)) = &mut self.kept {
+            if let Ok(value) = serde_json::from_slice::<Value>(data) {
+                assembler.event(&value);
+            }
+        }
         // Only the few event types read here are parsed; input deltas, and text deltas
         // when nothing follows the response live, pass without it.
         let wanted = [
@@ -412,6 +429,9 @@ impl<B> Tee<B> {
     /// A whole message: its tool calls renamed, and its usage read.
     fn message(&mut self, body: &[u8]) -> Option<Vec<u8>> {
         let value: Value = serde_json::from_slice(body).ok()?;
+        if let Some((_, assembler)) = &mut self.kept {
+            assembler.message(&value);
+        }
         if let Some(usage) = value.get("usage") {
             self.outcome.usage.update(usage);
         }
@@ -444,6 +464,14 @@ impl<B> Tee<B> {
     }
 
     fn finish(&mut self) {
+        if let Some((request, assembler)) = self.kept.take() {
+            request.finished(KeptReply {
+                blocks: assembler.blocks(),
+                stop_reason: self.outcome.stop_reason.clone(),
+                complete: self.outcome.complete,
+                ended_at_ms: super::step_now_ms(),
+            });
+        }
         if let Some(finish) = self.finish.take() {
             self.outcome.message_id.clone_from(&self.message_id);
             if let Some(message) = self.message_id.clone() {

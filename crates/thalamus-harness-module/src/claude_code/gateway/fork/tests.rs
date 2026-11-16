@@ -1,0 +1,143 @@
+use super::*;
+
+const BASE: &str = r#"{"model":"claude-haiku-5-5","max_tokens":32000,"messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}],"system":[{"type":"text","text":"sys"}],"tools":[],"stream":true}"#;
+
+/// The end of the base's last message, where a fork's messages go.
+fn last_message_end(body: &[u8]) -> usize {
+    let root = scan::root(body).unwrap();
+    let members = scan::object(body, &root).unwrap();
+    let messages = scan::member(&members, "messages").unwrap();
+    scan::array(body, &messages.value)
+        .unwrap()
+        .last()
+        .unwrap()
+        .end
+}
+
+/// A fork's request is the base byte for byte up to the end of its last message, then the
+/// head's answer, the branch and the question, then the rest of the base byte for byte. An
+/// earlier question whose answer has no text is left out.
+#[test]
+fn a_forks_body_extends_the_bases_messages_and_keeps_every_other_byte() {
+    let answer = [json!({"type": "text", "text": "Hello."})];
+    let branch = [
+        ("First?".to_owned(), "One.".to_owned()),
+        ("Empty?".to_owned(), String::new()),
+    ];
+    let body = fork_body(BASE.as_bytes(), Some(&answer), &branch, "Now?", None).unwrap();
+    let end = last_message_end(BASE.as_bytes());
+    assert_eq!(&body[..end], &BASE.as_bytes()[..end]);
+    let tail = &BASE.as_bytes()[end..];
+    assert!(body.ends_with(tail), "{}", String::from_utf8_lossy(&body));
+    let middle = &body[end..body.len() - tail.len()];
+    let appended: Value = serde_json::from_slice(&[b"[", &middle[1..], b"]"].concat()).unwrap();
+    assert_eq!(middle[0], b',');
+    assert_eq!(
+        appended,
+        json!([
+            {"role": "assistant", "content": [{"type": "text", "text": "Hello."}]},
+            {"role": "user", "content": [{"type": "text", "text": "First?"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "One."}]},
+            {"role": "user", "content": [{"type": "text", "text": "Now?"}]},
+        ])
+    );
+    // No cache marker is added after the base's own.
+    assert_eq!(
+        String::from_utf8_lossy(&body)
+            .matches("cache_control")
+            .count(),
+        1
+    );
+}
+
+/// Without the head's answer, the question follows the base's messages at once.
+#[test]
+fn without_the_answer_the_question_follows_the_base() {
+    let body = fork_body(BASE.as_bytes(), None, &[], "Now?", None).unwrap();
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    let messages = value["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(
+        messages[1],
+        json!({"role": "user", "content": [{"type": "text", "text": "Now?"}]})
+    );
+}
+
+/// `max_tokens` is the lower of the fork's limit and the base's; nothing else changes.
+#[test]
+fn max_tokens_is_the_lower_of_the_forks_and_the_bases() {
+    let lowered = fork_body(BASE.as_bytes(), None, &[], "Q", Some(1000)).unwrap();
+    let kept = fork_body(BASE.as_bytes(), None, &[], "Q", Some(64000)).unwrap();
+    let unset = fork_body(BASE.as_bytes(), None, &[], "Q", None).unwrap();
+    assert_eq!(
+        String::from_utf8(lowered.clone()).unwrap().replacen(
+            "\"max_tokens\":1000",
+            "\"max_tokens\":32000",
+            1
+        ),
+        String::from_utf8(unset.clone()).unwrap()
+    );
+    assert_eq!(kept, unset);
+}
+
+/// A base without messages is no base.
+#[test]
+fn a_body_without_messages_is_refused() {
+    assert!(fork_body(br#"{"model":"m"}"#, None, &[], "Q", None).is_err());
+}
+
+fn assembled(stream: &str) -> Assembler {
+    let mut assembler = Assembler::default();
+    assembler.feed(stream.as_bytes());
+    assembler.end();
+    assembler
+}
+
+fn events(blocks: &[Value], stop: &str) -> String {
+    let mut stream = String::from(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_x\",\"usage\":{\"input_tokens\":1}}}\n\n",
+    );
+    for (index, block) in blocks.iter().enumerate() {
+        stream.push_str(&format!(
+            "data: {}\n\n",
+            json!({"type": "content_block_start", "index": index, "content_block": block})
+        ));
+    }
+    stream.push_str(&format!(
+        "data: {}\n\ndata: {{\"type\":\"message_stop\"}}\n\n",
+        json!({"type": "message_delta", "delta": {"stop_reason": stop}})
+    ));
+    stream
+}
+
+/// A reply's stop decides how the fork's answer finished, and a tool call answers the text
+/// before it.
+#[test]
+fn a_replys_stop_decides_its_finish_and_a_tool_call_keeps_the_text_before_it() {
+    let text = json!({"type": "text", "text": "Plain."});
+    for (stop, finish) in [
+        ("end_turn", ReplyFinish::EndTurn),
+        ("stop_sequence", ReplyFinish::EndTurn),
+        ("max_tokens", ReplyFinish::MaxTokens),
+        ("refusal", ReplyFinish::ModelError),
+    ] {
+        let (answered, finished) = answer(&assembled(&events(std::slice::from_ref(&text), stop)));
+        assert_eq!(finished, finish, "{stop}");
+        if finish != ReplyFinish::ModelError {
+            assert_eq!(answered, "Plain.");
+        }
+    }
+    let called = events(
+        &[
+            json!({"type": "thinking", "thinking": "hm", "signature": "s"}),
+            json!({"type": "text", "text": "Before."}),
+            json!({"type": "tool_use", "id": "t", "name": "echo", "input": {}}),
+            json!({"type": "text", "text": "After."}),
+        ],
+        "tool_use",
+    );
+    assert_eq!(
+        answer(&assembled(&called)),
+        ("Before.".to_owned(), ReplyFinish::ToolCall)
+    );
+}

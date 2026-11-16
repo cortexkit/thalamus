@@ -1,0 +1,405 @@
+//! A fork's model request, which the gateway sends itself (the design note
+//! `claude-code-forks.md`).
+//!
+//! A fork answers a side question from its head's newest request as of the fork's
+//! preparation, kept here exactly as it went out (`kept.rs`), without ever writing to the
+//! head: no Claude Code process sees the fork, and its session file never holds it. The
+//! request is that kept body with its `messages` extended by the head's finished answer
+//! (when it joins), the fork's earlier questions and answers, and the question. Every
+//! other top-level member is copied byte for byte (`system`, `tools`, `thinking`, effort,
+//! `metadata`, `stream`), so the provider's prompt cache reads the head's prefix up to the
+//! base's last cache marker. Only `max_tokens` may change, lowered to the fork's own limit:
+//! the cache doesn't key on it. No cache marker is added, since the appended messages are
+//! small and a marker would pay a cache write for nothing.
+//!
+//! The request goes out with the headers the head's request went with and the fork's
+//! credential, and its streamed reply is read here: the text before the first tool call,
+//! and how it ended.
+use super::{
+    credential,
+    forward::{self, Sender},
+    kept::{Assembler, Kept, KeptRequest, ReplyUsage},
+    payer, scan, State,
+};
+use crate::payer::report::names;
+use crate::runner::fork::ReplyFinish;
+use bytes::Bytes;
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use std::{sync::Arc, time::Duration};
+
+/// The largest whole (non-streamed) reply read. Claude Code asks for a stream, which a
+/// fork's request keeps, so a whole one is only a provider's fallback.
+const MESSAGE_CAP: usize = 64 * 1024 * 1024;
+
+/// How the module reaches what the gateway keeps for forks, and sends a fork's request.
+pub(crate) struct ForkLane {
+    kept: Arc<Kept>,
+    sender: Arc<Sender>,
+    vault: Arc<credential::Vault>,
+    /// The module's sessions, which a test's kept requests are kept against.
+    #[cfg(test)]
+    sessions: Arc<dyn super::GatewaySessions>,
+}
+
+/// The request a fork is based on, and the head's answer to it when that joins.
+pub(crate) struct ForkBase {
+    request: Arc<KeptRequest>,
+    answer: Option<Vec<Value>>,
+}
+
+impl ForkBase {
+    /// The model the head's request went to, which the fork's goes to.
+    pub(crate) fn model(&self) -> &str {
+        &self.request.model
+    }
+
+    /// Whether the head's answer to the request joins the fork's request.
+    pub(crate) fn answer_joins(&self) -> bool {
+        self.answer.is_some()
+    }
+
+    /// The kept request's body, for a test.
+    #[cfg(test)]
+    pub(super) fn body(&self) -> &[u8] {
+        &self.request.body
+    }
+}
+
+/// What one fork question is asked with.
+pub(crate) struct ForkAsk<'a> {
+    /// The fork's earlier questions and their answers, oldest first.
+    pub branch: &'a [(String, String)],
+    pub question: &'a str,
+    /// The fork's own output limit; the request's `max_tokens` is the lower of it and the
+    /// base's.
+    pub max_tokens: Option<u64>,
+    /// The account routing admitted for the question; the base's own account when routing
+    /// admitted none.
+    pub account: Option<crate::routing::Choice>,
+    /// How long the request may take before it is dropped.
+    pub limit: Duration,
+    /// Stops the request when notified (the fork ended).
+    pub stop: &'a tokio::sync::Notify,
+}
+
+/// What a fork's request came to.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ForkSent {
+    /// The provider's HTTP status, or `None` when no answer came (unreachable, or the
+    /// request was dropped before its response began).
+    pub status: Option<u16>,
+    /// The answer's text before its first tool call.
+    pub text: String,
+    pub finish: ReplyFinish,
+    pub usage: ReplyUsage,
+    pub model: String,
+    /// The login the request went out with, and how it is paid for.
+    pub credential_id: String,
+    pub account_id: String,
+    pub charge_basis: Option<&'static str>,
+    /// The provider's `request-id` header and the reply's message id.
+    pub request_id: Option<String>,
+    pub message_id: Option<String>,
+    /// How the provider's answer ended, in payer row terms: `completed`, `cut` or `failed`.
+    pub outcome: &'static str,
+}
+
+impl ForkLane {
+    pub(super) fn new(state: &State) -> Self {
+        Self {
+            kept: state.kept.clone(),
+            sender: state.sender.clone(),
+            vault: state.vault.clone(),
+            #[cfg(test)]
+            sessions: state.sessions.clone(),
+        }
+    }
+
+    /// The base of a fork of session `session_ref` prepared at `at_ms`: the newest request
+    /// the session sent at or before then, still kept, with the head's answer to it when
+    /// that answer was whole by then, finished its turn and asks for no tool. `None` when
+    /// none of that moment is kept.
+    pub(crate) fn base(&self, session_ref: &str, at_ms: u64) -> Option<ForkBase> {
+        let request = self.kept.base(session_ref, at_ms)?;
+        let answer = request.answer_by(at_ms);
+        Some(ForkBase { request, answer })
+    }
+
+    /// The model session `session_ref`'s newest kept request went to.
+    pub(crate) fn newest_model(&self, session_ref: &str) -> Option<String> {
+        self.kept.newest_model(session_ref)
+    }
+
+    /// Drop what is kept for session `session_ref`, which the module no longer hosts.
+    pub(crate) fn forget(&self, session_ref: &str) {
+        self.kept.forget(session_ref);
+    }
+
+    /// The send times of session `session_ref`'s kept requests, oldest first, for a test.
+    #[cfg(test)]
+    pub(super) fn kept_sent_at(&self, session_ref: &str) -> Vec<u64> {
+        self.kept.sent_at(session_ref)
+    }
+
+    /// Send a fork's question on `base` and read its reply. `Err` says why nothing was
+    /// sent: the request couldn't be built, or no token could be read for its account.
+    pub(crate) async fn ask(&self, base: &ForkBase, ask: ForkAsk<'_>) -> Result<ForkSent, String> {
+        let body = fork_body(
+            &base.request.body,
+            base.answer.as_deref(),
+            ask.branch,
+            ask.question,
+            ask.max_tokens,
+        )?;
+        let account = match ask.account {
+            Some(choice) => credential::routed_account(&self.vault, choice)
+                .await
+                .map_err(|refusal| refusal.message)?,
+            None => base.request.account.clone(),
+        };
+        let lease = self
+            .vault
+            .lease(&account, false)
+            .await
+            .map_err(|refusal| refusal.message)?;
+        let headers =
+            forward::upstream_headers(&base.request.headers, &lease.token, &lease.upstream)
+                .map_err(|refusal| refusal.message)?;
+        let mut sent = ForkSent {
+            status: None,
+            text: String::new(),
+            finish: ReplyFinish::ModelError,
+            usage: ReplyUsage::default(),
+            model: base.request.model.clone(),
+            credential_id: account.credential_id.clone(),
+            account_id: account.account_id.clone(),
+            charge_basis: payer::charge_basis(&lease),
+            request_id: None,
+            message_id: None,
+            outcome: names::FAILED,
+        };
+        let deadline = tokio::time::Instant::now() + ask.limit;
+        let response = tokio::select! {
+            response = self.sender.send(&lease.upstream, &base.request.path, headers, Bytes::from(body)) => response,
+            () = tokio::time::sleep_until(deadline) => {
+                tracing::warn!(target: "claude_code", "a fork's request had no answer within its limit; it is dropped");
+                return Ok(sent);
+            }
+            () = ask.stop.notified() => return Ok(sent),
+        };
+        let response = match response {
+            Ok(response) => response,
+            Err(refusal) => {
+                tracing::warn!(target: "claude_code", reason = %refusal.message,
+                    "a fork's request didn't reach the provider");
+                return Ok(sent);
+            }
+        };
+        let status = response.status().as_u16();
+        sent.status = Some(status);
+        sent.request_id = response
+            .headers()
+            .get("request-id")
+            .and_then(|value| value.to_str().ok())
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        // A refused token is reported so the vault stops serving it; the fork's request is
+        // not sent again, and the question fails.
+        if matches!(status, 401 | 403) && !lease.upstream.gateway() {
+            self.vault.report_auth_failure(&lease, status).await;
+        }
+        if status != 200 {
+            tracing::warn!(target: "claude_code", status, "the provider refused a fork's request");
+            return Ok(sent);
+        }
+        let streamed = response
+            .headers()
+            .get(hyper::header::CONTENT_TYPE)
+            .and_then(|kind| kind.to_str().ok())
+            .is_some_and(|kind| kind.starts_with("text/event-stream"));
+        let mut assembler = Assembler::default();
+        let mut whole = Vec::new();
+        let mut body = response.into_body();
+        // Dropping the body closes the connection, which cancels the request.
+        let cut = loop {
+            let frame = tokio::select! {
+                frame = body.frame() => frame,
+                () = tokio::time::sleep_until(deadline) => {
+                    tracing::warn!(target: "claude_code", "a fork's answer didn't end within its limit; it is dropped");
+                    break true;
+                }
+                () = ask.stop.notified() => break true,
+            };
+            match frame {
+                None => break false,
+                Some(Err(_)) => break true,
+                Some(Ok(frame)) => {
+                    let Ok(data) = frame.into_data() else {
+                        continue;
+                    };
+                    if streamed {
+                        assembler.feed(&data);
+                    } else if whole.len() + data.len() > MESSAGE_CAP {
+                        break true;
+                    } else {
+                        whole.extend_from_slice(&data);
+                    }
+                }
+            }
+        };
+        drop(body);
+        if streamed {
+            assembler.end();
+        } else if !cut {
+            if let Ok(message) = serde_json::from_slice::<Value>(&whole) {
+                assembler.message(&message);
+            }
+        }
+        let complete = assembler.complete && !cut;
+        sent.usage = assembler.usage;
+        sent.message_id = assembler.message_id.clone();
+        sent.outcome = if complete {
+            names::COMPLETED
+        } else {
+            names::CUT
+        };
+        if complete && !assembler.errored {
+            (sent.text, sent.finish) = answer(&assembler);
+        }
+        Ok(sent)
+    }
+
+    /// Keep a request as if session `session_ref` had sent it through the gateway at
+    /// `sent_at_ms` on the subscription `(credential_id, account_id)`, with `reply` (its
+    /// content blocks, stop reason, whether it came whole, and when it ended), for a test.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn keep_for_test(
+        &self,
+        session_ref: &str,
+        body: &[u8],
+        model: &str,
+        sent_at_ms: u64,
+        login: (&str, &str),
+        reply: Option<(Vec<Value>, &str, bool, u64)>,
+    ) {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(
+            "anthropic-version",
+            hyper::header::HeaderValue::from_static(cortexkit_anthropic_policy::ANTHROPIC_VERSION),
+        );
+        headers.insert(
+            "content-type",
+            hyper::header::HeaderValue::from_static("application/json"),
+        );
+        let request = self.kept.keep(
+            &*self.sessions,
+            session_ref,
+            KeptRequest::new(
+                Bytes::copy_from_slice(body),
+                &headers,
+                "/v1/messages?beta=true",
+                model,
+                sent_at_ms,
+                credential::Account {
+                    credential_id: login.0.to_owned(),
+                    account_id: login.1.to_owned(),
+                    plan_tier: Some("max".to_owned()),
+                    routing: None,
+                },
+            ),
+        );
+        if let Some((blocks, stop, complete, ended_at_ms)) = reply {
+            request.finished(super::kept::KeptReply {
+                blocks,
+                stop_reason: Some(stop.to_owned()),
+                complete,
+                ended_at_ms,
+            });
+        }
+    }
+}
+
+/// The text of `assembler`'s whole reply before its first tool call, and how it finished:
+/// `end_turn` and `stop_sequence` end the turn, `max_tokens` is cut at the output limit, a
+/// tool call (or `tool_use`) asks for a tool, and any other stop failed.
+fn answer(assembler: &Assembler) -> (String, ReplyFinish) {
+    let blocks = assembler.blocks();
+    let tool = blocks.iter().position(|block| block["type"] == "tool_use");
+    let text: String = blocks
+        .iter()
+        .take(tool.unwrap_or(usize::MAX))
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str())
+        .collect();
+    let stop = assembler.stop_reason.as_deref().unwrap_or_default();
+    let finish = if tool.is_some() || stop == "tool_use" {
+        ReplyFinish::ToolCall
+    } else {
+        match stop {
+            "end_turn" | "stop_sequence" => ReplyFinish::EndTurn,
+            "max_tokens" => ReplyFinish::MaxTokens,
+            _ => return (String::new(), ReplyFinish::ModelError),
+        }
+    };
+    (text, finish)
+}
+
+/// A user message holding `text` as one text block.
+fn user(text: &str) -> Value {
+    json!({"role": "user", "content": [{"type": "text", "text": text}]})
+}
+
+/// The fork's request body: `base` (a kept request's body) with its `messages` extended by
+/// the head's `answer` blocks when given, each earlier question and its answer in `branch`,
+/// and `question`. Every other byte of `base` is kept, but for `max_tokens`, which is
+/// lowered to `max_tokens` when that is lower. An earlier question whose answer has no text
+/// is left out with it: an assistant message needs content.
+pub(super) fn fork_body(
+    base: &[u8],
+    answer: Option<&[Value]>,
+    branch: &[(String, String)],
+    question: &str,
+    max_tokens: Option<u64>,
+) -> Result<Vec<u8>, String> {
+    let malformed = |_| "the kept request can't be read".to_owned();
+    let root = scan::root(base).map_err(malformed)?;
+    let members = scan::object(base, &root).map_err(malformed)?;
+    let messages = scan::member(&members, "messages")
+        .filter(|member| scan::is_array(base, &member.value))
+        .ok_or("the kept request has no messages")?;
+    let items = scan::array(base, &messages.value).map_err(malformed)?;
+    let mut appended = Vec::new();
+    if let Some(blocks) = answer {
+        appended.push(json!({"role": "assistant", "content": blocks}));
+    }
+    for (asked, answered) in branch.iter().filter(|(_, answered)| !answered.is_empty()) {
+        appended.push(user(asked));
+        appended
+            .push(json!({"role": "assistant", "content": [{"type": "text", "text": answered}]}));
+    }
+    appended.push(user(question));
+    let mut text = Vec::new();
+    for (at, message) in appended.iter().enumerate() {
+        if at > 0 || !items.is_empty() {
+            text.push(b',');
+        }
+        serde_json::to_writer(&mut text, message).map_err(|error| error.to_string())?;
+    }
+    let at = items
+        .last()
+        .map_or(messages.value.start + 1, |last| last.end);
+    let mut edits = scan::Edits::default();
+    edits.replace(at..at, text);
+    if let (Some(limit), Some(member)) = (max_tokens, scan::member(&members, "max_tokens")) {
+        let written = serde_json::from_slice::<u64>(&base[member.value.clone()]).ok();
+        if written.is_some_and(|written| limit < written) {
+            edits.replace(member.value.clone(), limit.to_string().into_bytes());
+        }
+    }
+    edits.apply(base).map_err(malformed)
+}
+
+#[cfg(test)]
+mod tests;

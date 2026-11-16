@@ -22,6 +22,10 @@
 //! 5. streams the response back with tool calls renamed to Claude Code's names, reading
 //!    the usage it reports (`stream.rs`).
 //!
+//! Each main-thread request it forwarded is also kept for a while, with its reply, so a
+//! fork of the session can be based on it (`kept.rs`); the gateway sends a fork's request
+//! itself (`fork.rs`).
+//!
 //! The module tells the gateway about its sessions through [`GatewaySessions`].
 //!
 //! A build with the `test-support` feature also has a pass-through mode for live tests
@@ -32,7 +36,9 @@
 mod anthropic;
 mod compaction;
 mod credential;
+mod fork;
 mod forward;
+mod kept;
 mod outbound;
 #[cfg(feature = "test-support")]
 mod pass_through;
@@ -54,6 +60,9 @@ pub(crate) mod tests;
 #[cfg(feature = "test-support")]
 pub use credential::TestUpstreams;
 pub use credential::{UpstreamSource, Vault};
+pub(crate) use fork::{ForkAsk, ForkLane, ForkSent};
+#[cfg(test)]
+pub(crate) use kept::ReplyUsage;
 mod vault_upstream;
 pub use forward::{AuthScheme, GatewayAuth, GatewayUpstream, Upstream};
 #[cfg(all(test, feature = "test-support"))]
@@ -524,6 +533,7 @@ pub struct GatewayConfig {
 pub struct Gateway {
     address: SocketAddr,
     accept: tokio::task::JoinHandle<()>,
+    forks: Arc<ForkLane>,
 }
 
 impl Gateway {
@@ -531,8 +541,9 @@ impl Gateway {
     pub async fn start(config: GatewayConfig) -> std::io::Result<Self> {
         Self::listen(State {
             sessions: config.sessions,
-            vault: config.vault,
-            sender: forward::Sender::new(config.upstream)?,
+            vault: Arc::new(config.vault),
+            sender: Arc::new(forward::Sender::new(config.upstream)?),
+            kept: Arc::default(),
             sequence: AtomicU64::new(0),
             #[cfg(feature = "test-support")]
             pass_through: false,
@@ -544,13 +555,24 @@ impl Gateway {
     async fn listen(state: State) -> std::io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
+        let forks = Arc::new(ForkLane::new(&state));
         let accept = tokio::spawn(accept(listener, Arc::new(state)));
-        Ok(Self { address, accept })
+        Ok(Self {
+            address,
+            accept,
+            forks,
+        })
     }
 
     /// The address to give Claude Code as `ANTHROPIC_BASE_URL`.
     pub fn base_url(&self) -> String {
         format!("http://{}", self.address)
+    }
+
+    /// What the module asks forks of its sessions through: the requests kept for each
+    /// session, and the gateway's own way to the provider.
+    pub(crate) fn forks(&self) -> Arc<ForkLane> {
+        self.forks.clone()
     }
 }
 
@@ -562,8 +584,10 @@ impl Drop for Gateway {
 
 struct State {
     sessions: Arc<dyn GatewaySessions>,
-    vault: Vault,
-    sender: forward::Sender,
+    vault: Arc<Vault>,
+    sender: Arc<forward::Sender>,
+    /// The main-thread requests forwarded for each session, kept for forks.
+    kept: Arc<kept::Kept>,
     /// Numbers routing reports, which routing tells apart by it.
     sequence: AtomicU64,
     /// Whether requests go out with Claude Code's own credential instead of one from the
@@ -998,6 +1022,7 @@ async fn serve(
             response,
             request.offered,
             None,
+            None,
             model,
             started_at_ms,
         );
@@ -1013,6 +1038,7 @@ async fn serve(
         micros(begun.elapsed()),
         Some(account),
     );
+    let sent_at_ms = step_now_ms();
     let mut renewed = false;
     let response = loop {
         let headers =
@@ -1049,6 +1075,20 @@ async fn serve(
         }
         break response;
     };
+    // Kept once the provider has answered it, as sent: a fork of the session may be based
+    // on it, with the reply that comes back for it.
+    let kept = state.kept.keep(
+        &*state.sessions,
+        &hosted.session_ref,
+        kept::KeptRequest::new(
+            outbound.clone(),
+            &parts.headers,
+            path,
+            model,
+            sent_at_ms,
+            chosen.lease.account.clone(),
+        ),
+    );
 
     let status = response.status();
     let attempt = payer::answered(
@@ -1142,6 +1182,7 @@ async fn serve(
         response,
         request.offered,
         Some(attempt),
+        Some(kept),
         model,
         started_at_ms,
     )
@@ -1175,13 +1216,16 @@ fn gateway_auth_refusal(
 
 /// The provider's `response` as Claude Code gets it: streamed through with the tool calls
 /// renamed to Claude Code's names (`offered` holds the plan's), and the session told of
-/// each call, each finished answer and each live frame as it passes.
+/// each call, each finished answer and each live frame as it passes. The reply to a kept
+/// request (`kept`) is kept beside it once it ends.
+#[allow(clippy::too_many_arguments)]
 fn respond<B>(
     state: &State,
     hosted: &HostedSession,
     response: Response<B>,
     offered: std::collections::BTreeSet<String>,
     attempt: Option<Arc<payer::Attempt>>,
+    kept: Option<Arc<kept::KeptRequest>>,
     model: &str,
     started_at_ms: u64,
 ) -> Result<Response<GatewayBody>, Refusal>
@@ -1265,6 +1309,10 @@ where
         attempt,
         Box::new(move |frame| live_to.live(&live_of, frame)),
     ));
+    let tee = match kept {
+        Some(kept) => tee.with_kept(kept),
+        None => tee,
+    };
     let mut answer = Response::new(UnsyncBoxBody::new(tee));
     *answer.status_mut() = status;
     *answer.headers_mut() = headers;
