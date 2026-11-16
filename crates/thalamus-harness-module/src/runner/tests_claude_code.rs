@@ -94,6 +94,7 @@ impl Rig {
         )
         .await
         .unwrap();
+        f.handover_finished(&owner.session_ref().unwrap()).await;
         let mut session = f
             .runner
             .session(&owner.session_ref().unwrap())
@@ -257,6 +258,10 @@ impl Rig {
             .await
             .unwrap_or_else(|refusal| panic!("{method}: {refusal:?}"));
         serde_json::from_str(&reply).unwrap()
+    }
+
+    async fn handover_finished(&self) {
+        drop(self.runner.send_gate(&self.reference()).await);
     }
 
     /// The entries a reader of the session file whole gives, with the newest request's
@@ -1504,6 +1509,7 @@ async fn a_run_ends_as_the_host_reports_its_turn_ended() {
     .await;
     let reference = binding.session_ref().unwrap();
     let send = call("session.send_status", json!({"send_id": "s-1"})).await;
+    drop(runner.send_gate(&reference).await);
     let run = send["run_id"].as_str().unwrap().to_owned();
     // The host stores the prompt and a model step carries it: it lands.
     let handed = reporting.handed.lock().unwrap().clone();
@@ -1640,6 +1646,7 @@ async fn a_run_whose_prompt_the_hosts_turn_ended_unsent_ends() {
             .to_owned()
     };
     send("/clear", "s-1").await;
+    drop(runner.send_gate(&reference).await);
     let first = run_of("s-1").await;
     assert_eq!(reporting.handed.lock().unwrap().len(), 1, "handed over");
     for _ in 0..3 {
@@ -1697,6 +1704,7 @@ async fn start_reported_turn(
     run: &str,
 ) {
     use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
+    drop(runner.send_gate(reference).await);
     let handed = reporting.handed.lock().unwrap()[index].clone();
     reporting
         .ledger
@@ -2149,6 +2157,7 @@ async fn a_runs_first_request_is_admitted_for_it_before_its_prompt_lands() {
     )
     .await;
     let run = status["run_id"].as_str().unwrap().to_owned();
+    drop(runner.send_gate(&reference).await);
     assert_eq!(reporting.handed.lock().unwrap().len(), 1);
     assert_eq!(
         reported_run_state(&runner, &reference, &run).as_deref(),

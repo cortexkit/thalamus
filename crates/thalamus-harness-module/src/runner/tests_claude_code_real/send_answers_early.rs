@@ -1,5 +1,5 @@
 use super::*;
-use crate::claude_code::host::{DeliverPause, DELIVER_PAUSES};
+use crate::claude_code::host::{DeliverPause, DELIVER_PAUSES, PAUSED_PASSES};
 use crate::runner::host::{AdmissionPause, ADMISSION_PAUSES};
 use std::time::{Duration, Instant};
 
@@ -10,6 +10,9 @@ async fn real_claude_code_first_send_answers_pending_before_cold_start_then_runs
     rig.watcher.abort();
     let binding = rig.binding("send-early");
     let reference = binding.session_ref().unwrap();
+    // Isolate the first hand-over from the journal follower's independent passes
+    // while measuring the process start that happens after acceptance.
+    PAUSED_PASSES.lock().unwrap().insert(reference.clone());
     let send_id = json!(["prefrontal-core", "send-early"]).to_string();
     let delivery_id = format!(
         "{}{}:1:{}:start",
@@ -72,6 +75,7 @@ async fn real_claude_code_first_send_answers_pending_before_cold_start_then_runs
         .forget();
     let cold_handover_ready_ms = cold.elapsed().as_millis();
     assert_eq!(rig.host.process_starts(&reference), 1);
+    PAUSED_PASSES.lock().unwrap().remove(&reference);
     before_write.go.add_permits(1);
     let status = settle(&rig.runner, &binding, &reply["run_id"], 120).await;
     assert_eq!(status["state"], "completed", "{status}");

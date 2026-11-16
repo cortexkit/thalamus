@@ -96,6 +96,7 @@ async fn claude_c01_a_transient_start_failure_keeps_its_send_queued_until_it_lan
         )
         .await;
     assert_eq!(answer["state"], "pending", "{answer}");
+    rig.handover_finished().await;
     assert_eq!(receipt(&rig, "queued").state, ReceiptState::Accepted);
     assert!(!stored(&rig, "queued").redelivered);
     rig.runner.observe(&rig.reference()).await;
@@ -123,6 +124,7 @@ async fn claude_c05_no_stdin_twice_is_not_delivered_and_never_lands_later() {
         )
         .await;
     assert_eq!(answer["state"], "pending", "{answer}");
+    rig.handover_finished().await;
     assert!(
         stored(&rig, "absent").redelivered,
         "no_stdin must retire the first hand-over"
@@ -147,21 +149,42 @@ async fn claude_c05_no_stdin_twice_is_not_delivered_and_never_lands_later() {
 
 #[tokio::test]
 async fn claude_c05_no_stdin_once_is_handed_over_once_more_and_lands_once() {
+    use crate::runner::host::AdmissionPause;
+    use crate::runner::send::ACCEPTED_OBSERVATION_PAUSES;
     let mut rig = Rig::named("", Some("claude-c05-once")).await;
     let record = rig._dir.path().join("received.jsonl");
     rig.host.counting_process(&rig.key, &record).await;
     rig.host.close_stdin(&rig.key).await;
-    rig.call(
-        "session.send",
-        json!({"send_id":"once", "prompt":"new pipe"}),
-    )
-    .await;
+    let pause = Arc::new(AdmissionPause::default());
+    ACCEPTED_OBSERVATION_PAUSES
+        .lock()
+        .unwrap()
+        .insert(rig.reference(), pause.clone());
+    let accepted = rig
+        .call(
+            "session.send",
+            json!({"send_id":"once", "prompt":"new pipe"}),
+        )
+        .await;
+    assert_eq!(accepted["state"], "pending", "{accepted}");
+    tokio::time::timeout(std::time::Duration::from_secs(5), pause.reached.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        receipt(&rig, "once").not_forwarded.unwrap().cause,
+        "no_stdin"
+    );
+    assert_eq!(received(&record, "new pipe"), 0);
+    // The follower also observes a failed write. Replace stdin while the first
+    // hand-over task still holds the lock, before that task's observation or the
+    // follower's observation can schedule the retry.
+    rig.host.counting_process(&rig.key, &record).await;
+    pause.go.notify_one();
+    rig.handover_finished().await;
     assert!(
         stored(&rig, "once").redelivered,
         "no_stdin must retire the first hand-over"
     );
-    assert_eq!(received(&record, "new pipe"), 0);
-    rig.host.counting_process(&rig.key, &record).await;
     rig.runner.observe(&rig.reference()).await;
     landed_once(&rig, &record, "once", "new pipe").await;
     holds_after_restarts(&mut rig, &record, "once", "new pipe", 1).await;
@@ -204,6 +227,7 @@ async fn claude_c05_a_process_gone_at_the_checked_write_is_handed_over_once_more
     rig.host.stop_input_process(&rig.key).await;
     pause.go.add_permits(1);
     sending.await.unwrap();
+    rig.handover_finished().await;
     assert!(
         stored(&rig, "gone").redelivered,
         "the checked missing process proves no write"
@@ -226,6 +250,7 @@ async fn claude_c01_a_permanent_start_failure_keeps_its_receipt_and_ends_host_re
             json!({"send_id":"bad-version", "prompt":"wrong host"}),
         )
         .await;
+    rig.handover_finished().await;
     let send = stored(&rig, "bad-version");
     assert!(
         matches!(
@@ -259,6 +284,7 @@ async fn claude_c03_a_launch_policy_refusal_is_not_sent_and_ends_with_its_own_er
             json!({"send_id":"policy", "prompt":"forbidden launch"}),
         )
         .await;
+    rig.handover_finished().await;
     let send = stored(&rig, "policy");
     assert!(
         matches!(receipt(&rig, "policy").state, ReceiptState::NotSent { .. }),
@@ -355,6 +381,7 @@ async fn claude_c06_a_pipe_error_and_c08_a_module_restart_are_not_no_write_proof
         json!({"send_id":"uncertain", "prompt":"possibly written"}),
     )
     .await;
+    rig.handover_finished().await;
     let first = receipt(&rig, "uncertain");
     assert_eq!(first.state, ReceiptState::HandedToHost);
     assert!(serde_json::to_value(&first)

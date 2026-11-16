@@ -97,6 +97,13 @@ const QUEUE_HOLD_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// row to be written to the host before it answers.
 const STEER_ROW_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Let a test replace a failed host before observation schedules the retry. Sessions
+/// have separate pauses so tests running alongside cannot release each other's work.
+#[cfg(test)]
+pub(super) static ACCEPTED_OBSERVATION_PAUSES: std::sync::Mutex<
+    BTreeMap<String, Arc<super::host::AdmissionPause>>,
+> = std::sync::Mutex::new(BTreeMap::new());
+
 #[cfg(test)]
 thread_local! {
     // Each current-thread test observes only its own send reaching the steer-row wait.
@@ -1209,6 +1216,8 @@ impl Runner {
 
     /// An accepted prompt can be waiting in the hand-over task while that task owns
     /// the send gate. Repeating its key reads the receipt, never queues another hand-over.
+    /// A replay can also report acceptance while the original call checks routing:
+    /// reading the receipt never hands over a prompt, so it cannot bypass that check.
     async fn replay_recorded_send(
         &self,
         binding: &Binding,
@@ -2780,6 +2789,17 @@ impl Runner {
                 super::crash_hook::wait_after_handoff(&run.run_id, send_id).await;
             }
         }
+        #[cfg(test)]
+        {
+            let pause = ACCEPTED_OBSERVATION_PAUSES
+                .lock()
+                .unwrap()
+                .remove(session_ref);
+            if let Some(pause) = pause {
+                pause.reached.notify_one();
+                pause.go.notified().await;
+            }
+        }
         self.observe_locked(session_ref, &mut guard).await;
         Ok(())
     }
@@ -3375,6 +3395,7 @@ mod unkeyed_tests {
         )
         .await
         .unwrap();
+        f.handover_finished(&reference).await;
         f.host.answer(&f.host.only(), "done");
         f.runner
             .store

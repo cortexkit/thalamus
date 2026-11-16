@@ -95,6 +95,7 @@ async fn a_modules_own_notice_is_served_marked_and_a_false_notice_is_no_mark() {
     )
     .await
     .unwrap();
+    f.handover_finished(&owner().session_ref().unwrap()).await;
     f.host.answer(&f.host.only(), "done");
     let (facts, _, history, row) = served(&f, "automatic").await;
     for surface in [&facts, &history, &row] {
@@ -109,6 +110,7 @@ async fn a_modules_own_notice_is_served_marked_and_a_false_notice_is_no_mark() {
     )
     .await
     .unwrap();
+    f.handover_finished(&owner().session_ref().unwrap()).await;
     f.host.answer(&f.host.only(), "done");
     let (facts, _, history, row) = served(&f, "ordinary").await;
     for surface in [&facts, &history, &row] {
@@ -154,6 +156,7 @@ async fn speaks_for_is_the_scope_owners_and_needs_a_valid_agent_id() {
     f.call(&owner(), "session.send", marked("first", "a", json!({})))
         .await
         .unwrap();
+    f.handover_finished(&owner().session_ref().unwrap()).await;
     f.host.answer(&f.host.only(), "done");
     let reference = owner().session_ref().unwrap();
     f.runner
@@ -254,6 +257,7 @@ async fn an_owners_notice_maps_with_an_origin_and_an_older_record_keeps_its_dige
         f.call(&owner(), "session.send", marked(prompt, send_id, marks))
             .await
             .unwrap();
+        f.handover_finished(&owner().session_ref().unwrap()).await;
         f.host.answer(&f.host.only(), "done");
     }
     // Only a notice-marked send's record carries the field.
@@ -391,6 +395,7 @@ async fn a_relayed_agent_notice_is_served_with_the_agents_name() {
         f.call(&owner(), "session.send", marked(prompt, "a", marks.clone()))
             .await
             .unwrap_or_else(|refusal| panic!("{marks} refused: {refusal:?}"));
+        f.handover_finished(&owner().session_ref().unwrap()).await;
         f.host.answer(&f.host.only(), "done");
         let (facts, plain, history, row) = served(&f, prompt).await;
         for surface in [&facts, &history, &row] {
@@ -440,6 +445,7 @@ async fn a_resend_whose_agent_name_differs_is_another_send() {
             .await
             .unwrap();
         // The turn ends first, so only the resend could change what is written.
+        f.handover_finished(&owner().session_ref().unwrap()).await;
         f.host.answer(&f.host.only(), "done");
         f.observe(&owner().session_ref().unwrap()).await;
         f.call(&owner(), "session.head", json!({})).await.unwrap();

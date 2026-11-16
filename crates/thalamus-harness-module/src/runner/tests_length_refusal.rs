@@ -38,6 +38,8 @@ async fn session() -> (Fixture, Arc<Mc>, String) {
     let owner = stand_in::owner();
     let key = owner.session_ref().unwrap();
     send(&f, "first").await;
+    f.handover_finished(&key).await;
+    f.observe(&key).await;
     let mut session = f.runner.session(&key).unwrap().unwrap();
     session.compaction = Some(crate::neutral::session::Item {
         provider: "magic-context".into(),

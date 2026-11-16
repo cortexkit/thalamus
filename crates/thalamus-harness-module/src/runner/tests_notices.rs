@@ -47,6 +47,7 @@ async fn idle_session(f: &Fixture, senders: Value) -> String {
     )
     .await
     .unwrap();
+    f.handover_finished(&owner().session_ref().unwrap()).await;
     f.host.answer(&f.host.only(), "done");
     let reference = owner().session_ref().unwrap();
     f.runner

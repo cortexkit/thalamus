@@ -330,7 +330,6 @@ async fn observation_waits_for_host_startup_then_delivers_on_the_first_ready_pas
     dispatch(&f, "session.send", send("running", "running")).await;
     f.handover_finished(&key()).await;
     f.observe(&key()).await;
-    f.observe(&key()).await;
     let server = endpoint_key(&f);
     let Some(crate::opencode2::Reach::Direct(endpoint)) =
         crate::opencode2::server_endpoint(&server)
@@ -401,6 +400,7 @@ async fn recovery_retries_in_place_when_intake_advances_during_a_body_read() {
     let mut f = fixture();
     hosted(&f, 1).await;
     dispatch(&f, "session.send", send("running", "running")).await;
+    f.handover_finished(&key()).await;
     f.host.push(
         json!({"id":"msg_step", "type":"assistant", "time":{"created":2000,"completed":2001},
         "finish":"tool-calls", "content":[{"type":"text","text":"still working"}]}),

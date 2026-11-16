@@ -2096,6 +2096,7 @@ mod display_state_tests {
         )
         .await
         .unwrap();
+        f.handover_finished(&owner.session_ref().unwrap()).await;
         let mut opted = f.runner.subscribe(&owner, &json!({})).await.unwrap();
         opted.live_ids = true;
         let mut plain = f.runner.subscribe(&owner, &json!({})).await.unwrap();
@@ -2174,6 +2175,7 @@ mod display_state_tests {
             .unwrap();
             let reference = owner.session_ref().unwrap();
             // The prompt lands and its run starts.
+            f.handover_finished(&reference).await;
             f.observe(&reference).await;
             let mut follow = f
                 .runner
@@ -2293,6 +2295,7 @@ mod display_state_tests {
         .unwrap();
         let reference = owner.session_ref().unwrap();
         // The prompt lands and its run starts; no reply is being written yet.
+        f.handover_finished(&reference).await;
         f.observe(&reference).await;
         let frames = |subscription: &mut Subscription| -> Vec<Value> {
             f.runner

@@ -53,6 +53,7 @@ async fn send(f: &super::super::stand_in::Fixture, binding: &Binding, session: &
     )
     .await
     .unwrap();
+    f.handover_finished(session).await;
     f.observe(session).await;
 }
 

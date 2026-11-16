@@ -30,6 +30,7 @@ async fn answered(f: &Fixture, binding: &Binding) -> (String, String) {
         .await
         .unwrap();
     let key = binding.session_ref().unwrap();
+    f.handover_finished(&key).await;
     let native = f.runner.session(&key).unwrap().unwrap().host.unwrap().id.0;
     f.host.answer(&native, "done");
     f.observe(&key).await;
@@ -393,6 +394,7 @@ async fn a_call_in_a_message_the_restored_store_lacked_is_never_sent_after_anoth
     .await
     .unwrap();
     let key = owner().session_ref().unwrap();
+    f.handover_finished(&key).await;
     let native = f.runner.session(&key).unwrap().unwrap().host.unwrap().id.0;
     f.host.answer(&native, "done");
     f.observe(&key).await;
@@ -438,6 +440,7 @@ async fn the_guard_ends_once_a_later_reply_is_stored() {
             f.call(&owner(), "session.send", send("second turn", "second"))
                 .await
                 .unwrap();
+            f.handover_finished(&key).await;
             f.host.answer(&native, "done again");
             f.observe(&key).await;
             f.host
@@ -504,6 +507,7 @@ async fn calling(f: &Fixture, calls: &[&str]) -> (String, String, String) {
     .await
     .unwrap();
     let key = owner().session_ref().unwrap();
+    f.handover_finished(&key).await;
     let native = f.runner.session(&key).unwrap().unwrap().host.unwrap().id.0;
     f.provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),

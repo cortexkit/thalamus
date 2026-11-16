@@ -12,6 +12,7 @@ async fn refused(f: &Fixture, binding: &Binding, id: &str, reason: &str) -> Stri
         .call(binding, "session.send", send("try a step", id))
         .await
         .unwrap();
+    f.handover_finished(&reference).await;
     f.observe(&reference).await;
     f.runner.refuse_step(&reference, reason);
     let session = f.runner.session(&reference).unwrap().unwrap();
@@ -73,6 +74,7 @@ async fn three_refused_runs_degrade_health_and_a_completed_run_clears_it() {
         .unwrap();
     // Starting a run is not evidence of recovery: only its ending clears the count.
     assert_eq!(f.runner.refusing_steps_health().0, 1);
+    f.handover_finished(&reference).await;
     f.host.answer(&f.host.only(), "done");
     f.observe(&reference).await;
     let status = f
@@ -261,6 +263,7 @@ async fn an_older_run_completing_after_three_newer_refusals_clears_the_streak() 
         )
         .await
         .unwrap();
+    f.handover_finished(&reference).await;
     f.observe(&reference).await;
     let older_id = sent["run_id"].as_str().unwrap();
     f.runner

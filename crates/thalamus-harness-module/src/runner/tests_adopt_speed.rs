@@ -858,10 +858,10 @@ async fn reads_and_sends_answer_while_the_history_is_still_being_taken_in() {
     )
     .await
     .unwrap();
-    // Accepted, its run not started: the answer a send waiting behind another run gets.
+    // Acceptance names the stored run without starting it before intake ends.
     assert_eq!(sent["state"], "pending", "{sent}");
     assert!(sent["submission_id"].is_string(), "{sent}");
-    assert!(sent.get("run_id").is_none(), "{sent}");
+    assert!(sent["run_id"].is_string(), "{sent}");
     let status = within(
         "send.status",
         rig.call("send.status", json!({"send_id": "first"})),

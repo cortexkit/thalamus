@@ -12371,6 +12371,8 @@ async fn a_stuck_session_ends_its_turn_as_a_runner_error() {
         .await
         .unwrap();
     let run_id = reply["run_id"].as_str().unwrap().to_owned();
+    f.handover_finished(&key).await;
+    f.observe(&key).await;
     hold_up_run(&f.runner, &key);
     let refusal = f.runner.step_refusal(&key).unwrap();
     assert_eq!(

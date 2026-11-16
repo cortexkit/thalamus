@@ -247,6 +247,7 @@ async fn an_idle_declared_plugins_session_is_recovered_at_once() {
         .await
         .unwrap();
     let reference = owner().session_ref().unwrap();
+    f.handover_finished(&reference).await;
     f.host.answer(&f.host.only(), "answer");
     f.observe(&reference).await;
     assert!(!f.runner.has_live_run(&reference), "the run didn't end");
@@ -269,6 +270,7 @@ async fn a_queued_refusal_is_recorded_against_the_run_it_names_only() {
         .await
         .unwrap();
     let reference = owner.session_ref().unwrap();
+    f.handover_finished(&reference).await;
     f.observe(&reference).await;
     let first = f.runner.active_run_id(&reference).expect("the first run");
     let queued_at = f.runner.now();
@@ -278,6 +280,7 @@ async fn a_queued_refusal_is_recorded_against_the_run_it_names_only() {
     f.call(&owner, "session.send", send("again", "second"))
         .await
         .unwrap();
+    f.handover_finished(&reference).await;
     f.observe(&reference).await;
     let second = f.runner.active_run_id(&reference).expect("the next run");
     assert_ne!(first, second);
@@ -333,6 +336,7 @@ async fn a_step_refusal_survives_a_runner_restart() {
     f.call(&binding, "session.send", send("hello", "refused"))
         .await
         .unwrap();
+    f.handover_finished(&reference).await;
     f.observe(&reference).await;
     let run_id = f.runner.active_run_id(&reference).unwrap();
     f.runner.refuse_step(&reference, "plan_stale");
@@ -363,6 +367,7 @@ async fn a_queued_step_refusal_survives_a_restart_and_a_lost_ack() {
     f.call(&binding, "session.send", send("hello", "queued-refusal"))
         .await
         .unwrap();
+    f.handover_finished(&reference).await;
     f.observe(&reference).await;
     let run_id = f.runner.active_run_id(&reference).unwrap();
     let entry = json!({"kind":"refused", "key":{"run_id":run_id,"step":1,"attempt":0},
@@ -400,6 +405,7 @@ async fn a_failed_refusal_ack_write_accepts_neither_the_refusal_nor_its_ack() {
     f.call(&owner(), "session.send", send("hello", "failed-ack"))
         .await
         .unwrap();
+    f.handover_finished(&reference).await;
     f.observe(&reference).await;
     let run_id = f.runner.active_run_id(&reference).unwrap();
     let entry = json!({"kind":"refused", "key":{"run_id":run_id,"step":1,"attempt":0}, "reason":"plan_stale"});
@@ -437,6 +443,7 @@ async fn a_refusals_deletion_and_its_run_end_commit_together() {
     f.call(&owner(), "session.send", send("hello", "atomic-end"))
         .await
         .unwrap();
+    f.handover_finished(&reference).await;
     f.observe(&reference).await;
     let run_id = f.runner.active_run_id(&reference).unwrap();
     f.runner.refuse_step(&reference, "plan_stale");

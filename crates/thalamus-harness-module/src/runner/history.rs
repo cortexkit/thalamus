@@ -889,6 +889,7 @@ mod tests {
         )
         .await
         .unwrap();
+        f.handover_finished(&owner().session_ref().unwrap()).await;
         f.host.answer(&f.host.only(), "answer");
         f.observe(&owner().session_ref().unwrap()).await;
         seed(&f, count);

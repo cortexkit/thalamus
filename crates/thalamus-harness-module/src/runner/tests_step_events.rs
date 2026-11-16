@@ -69,6 +69,7 @@ async fn active_run(f: &Fixture) -> (String, String) {
         .call(&owner(), "session.send", send("hello", "a"))
         .await
         .unwrap();
+    f.handover_finished(&key).await;
     f.observe(&key).await;
     let run = sent["run_id"].as_str().expect("a send names its run");
     (key, run.to_owned())

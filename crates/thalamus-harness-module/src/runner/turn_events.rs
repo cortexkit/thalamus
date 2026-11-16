@@ -229,6 +229,7 @@ mod tests {
         .await
         .unwrap();
         // The run starts once the host reports the prompt stored.
+        f.handover_finished(&owner().session_ref().unwrap()).await;
         f.observe(&owner().session_ref().unwrap()).await;
         let queued = tokio::time::timeout(
             std::time::Duration::from_secs(5),

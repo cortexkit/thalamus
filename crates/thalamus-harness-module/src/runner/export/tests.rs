@@ -287,6 +287,7 @@ pub(super) async fn idle_session(f: &Fixture, binding: &Binding) {
     )
     .await
     .unwrap();
+    f.handover_finished(&binding.session_ref().unwrap()).await;
     f.host.answer(&f.host.only(), "hi");
     f.observe(&binding.session_ref().unwrap()).await;
 }
@@ -336,6 +337,8 @@ async fn a_running_turn_refuses_the_export_busy() {
         )
         .await
         .unwrap();
+    f.handover_finished(&binding.session_ref().unwrap()).await;
+    f.observe(&binding.session_ref().unwrap()).await;
     let refusal = export(&f, &binding).await.unwrap_err();
     assert_eq!(
         (refusal.code.as_str(), condition(&refusal)),
@@ -389,6 +392,7 @@ async fn a_pending_run_is_busy_once_its_prompt_is_with_the_host() {
         )
         .await
         .unwrap();
+    f.handover_finished(&binding.session_ref().unwrap()).await;
     f.host.answer(&f.host.only(), "hi");
     f.observe(&key).await;
     let run_id = reply["run_id"].as_str().unwrap().to_owned();
@@ -410,6 +414,8 @@ async fn a_pending_run_is_busy_once_its_prompt_is_with_the_host() {
             .unwrap();
     };
     rewind(None);
+    f.handover_finished(&binding.session_ref().unwrap()).await;
+    f.observe(&binding.session_ref().unwrap()).await;
     let refusal = export(&f, &binding).await.unwrap_err();
     assert_eq!(
         (refusal.code.as_str(), condition(&refusal)),

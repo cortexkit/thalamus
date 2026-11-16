@@ -1039,6 +1039,7 @@ mod tests {
             )
             .await
             .unwrap();
+        f.handover_finished(&key).await;
         f.host.reply(
             &f.host.only(),
             json!([
@@ -1087,6 +1088,7 @@ mod tests {
             )
             .await
             .unwrap();
+        f.handover_finished(&key).await;
         f.observe(&key).await;
         // The host names its messages `m<n>` in the order it makes them: the reply is next.
         let reply = f.host.session(|session| {

@@ -46,10 +46,9 @@ async fn start(f: &Fixture, id: &str, plan: Option<Value>) -> String {
     if let Some(plan) = plan {
         params["plan"] = plan;
     }
-    f.call(&owner(), "session.send", params).await.unwrap()["run_id"]
-        .as_str()
-        .unwrap()
-        .into()
+    let reply = f.call(&owner(), "session.send", params).await.unwrap();
+    f.handover_finished(&owner().session_ref().unwrap()).await;
+    reply["run_id"].as_str().unwrap().into()
 }
 
 async fn admitted() -> (Fixture, String) {

@@ -511,6 +511,7 @@ async fn with_no_run_the_owners_urgent_steer_is_an_ordinary_steer() {
         )
         .await
         .unwrap();
+    f.handover_finished(&reference).await;
     f.host.answer(&f.host.only(), "done");
     f.observe(&reference).await;
     f.provider
@@ -527,7 +528,19 @@ async fn with_no_run_the_owners_urgent_steer_is_an_ordinary_steer() {
         )
         .await
         .unwrap();
-    assert_eq!(reply["state"], "active", "{reply}");
+    assert_eq!(reply["state"], "pending", "{reply}");
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    let status = f
+        .call(
+            &owner(),
+            "session.send_status",
+            json!({"send_id": "urgent"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "active", "{status}");
+    assert_eq!(status["run_id"], reply["run_id"]);
     assert!(
         !reply["run_id"].is_null() && reply["run_id"] != first["run_id"],
         "{reply}"
@@ -589,6 +602,8 @@ async fn started(f: &Fixture) -> Value {
         .await
         .unwrap();
     assert!(!reply["run_id"].is_null(), "{reply}");
+    f.handover_finished(&owner().session_ref().unwrap()).await;
+    f.observe(&owner().session_ref().unwrap()).await;
     reply["run_id"].clone()
 }
 
@@ -922,6 +937,7 @@ async fn a_handed_back_calls_result_reaches_the_session_after_a_restart() {
     )
     .await
     .unwrap();
+    f.handover_finished(&reference).await;
     f.host.answer(&f.host.only(), "handed back, carrying on");
     f.observe(&reference).await;
     let session = f.runner.session(&reference).unwrap().unwrap();
@@ -1003,6 +1019,8 @@ async fn a_handed_back_calls_result_reaches_the_session_after_a_restart() {
         f.runner.waiting_notices().unwrap().is_empty().then_some(())
     })
     .await;
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
     let sends: Vec<Value> = f.runner.store.read(&reference, |tx| tx.sends()).unwrap();
     let notice = sends
         .iter()

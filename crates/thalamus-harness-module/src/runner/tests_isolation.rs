@@ -267,6 +267,7 @@ async fn periodic_sweep_skips_a_busy_session_and_expires_the_next_one() {
     rig.call(&owner, "session.send", tests::send("hello", "first"))
         .await
         .unwrap();
+    rig.handover_finished(&owner.session_ref().unwrap()).await;
     rig.runner.recover().await.unwrap();
     let a = owner.session_ref().unwrap();
     let b = format!("{a}-later");
@@ -317,6 +318,7 @@ async fn shutdown_sealing_still_waits_for_busy_session_locks() {
         .await
         .unwrap();
     let key = owner.session_ref().unwrap();
+    rig.handover_finished(&key).await;
     rig.observe(&key).await;
     let before: RunRecord = rig
         .runner
@@ -380,6 +382,7 @@ async fn a_step_refused_while_a_pass_waits_on_the_host_ends_its_run_by_the_refus
     rig.call(&owner, "session.send", tests::send("hello", "first"))
         .await
         .unwrap();
+    rig.handover_finished(&reference).await;
     rig.observe(&reference).await;
     rig.host.answer(&rig.host.only(), "done");
     rig.observe(&reference).await;
@@ -408,6 +411,7 @@ async fn a_step_refused_while_a_pass_waits_on_the_host_ends_its_run_by_the_refus
     .expect("a send is taken while a pass waits on the host")
     .unwrap();
     let run_id = sent["run_id"].as_str().unwrap().to_owned();
+    rig.handover_finished(&reference).await;
     rig.runner.refuse_step(&reference, "a_test_refusal");
     assert_eq!(
         rig.runner.step_refusal(&reference).map(|r| r.run_id),

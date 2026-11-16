@@ -38,6 +38,7 @@ impl Rig {
                 Err(refusal) => panic!("session.send: {refusal:?}"),
             }
         };
+        self.handover_finished().await;
         let receipts = self
             ._f
             .ledger

@@ -122,6 +122,7 @@ async fn seeded() -> Seeded {
     )
     .await
     .unwrap();
+    f.handover_finished(&owner().session_ref().unwrap()).await;
     f.host.answer(&f.host.only(), "noted");
     let person = facts(&f)
         .await
