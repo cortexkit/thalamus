@@ -63,10 +63,10 @@ impl Notice {
     ///
     /// The body names the session by the runner's own reference, as every llm-runner
     /// reader does. `session_ref` is the reference this module's session events give the
-    /// session instead, the one its `turn_started` and `turn_ended` carry: the publisher
-    /// matches a hint to its run's `turn_ended` by it, so the hint goes out ahead of its
-    /// run's end (`runner::event_publish`). The key names the step's durable position, so
-    /// one step queued twice is stored once.
+    /// session, the one its `turn_started` and `turn_ended` carry, which is the same
+    /// reference: the publisher matches a hint to its run's `turn_ended` by it, so the hint
+    /// goes out ahead of its run's end (`runner::event_publish`). The key names the step's
+    /// durable position, so one step queued twice is stored once.
     pub(crate) fn step_finished(
         hint: &cortexkit_role_llm_runner::step_events::StepFinished,
         session_ref: String,

@@ -24,7 +24,6 @@ use crate::session_events::{Notice, Publisher};
 use cortexkit_role_llm_runner::step_events::{StepEvents, StepFinished, StepRef};
 use serde_json::Value;
 use std::sync::Arc;
-use thalamus_harness::session_events::SessionBinding;
 
 /// Whether a step event names the reply it is about (`message_id`, llm-runner 0.8.37).
 /// Set this to `false` to roll back while a step-event reader still runs an earlier
@@ -205,7 +204,7 @@ pub(super) fn notice_with_switches(
     if session.harness != crate::claude_code::HARNESS {
         hint.cache = cache;
     }
-    let events_ref = events_session_ref(session).unwrap_or_else(|| hint.session_ref.clone());
+    let events_ref = hint.session_ref.clone();
     match Notice::step_finished(
         &hint,
         events_ref,
@@ -451,19 +450,6 @@ fn finish_reason(harness: &str, facts: &EntryFacts) -> Option<String> {
         .ok()
         .flatten()
         .map(|finish| finish.as_str().to_owned())
-}
-
-/// The reference this module's session events give `session`, the one its turn events
-/// carry (`turn_events`): over the host's native session id rather than the caller's.
-fn events_session_ref(session: &SessionRecord) -> Option<String> {
-    let host = session.host.as_ref()?;
-    SessionBinding::new(
-        crate::runner_module(&session.harness),
-        host.host.harness,
-        &host.native_id.0,
-        None,
-    )
-    .map(|binding| binding.session_ref.as_str().to_owned())
 }
 
 #[cfg(test)]

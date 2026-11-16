@@ -22,10 +22,14 @@ pub(super) fn notices(
     let Some(host) = &session.host else {
         return Vec::new();
     };
+    // The session as the runner is bound to it, the session id the caller named, as every
+    // llm-runner op and step hint names it: a reader computes it from what it already
+    // holds. A worker session the runner created from a send has a host id of its own
+    // that no reader is ever told, so a reference over that id couldn't be matched.
     let Some(binding) = SessionBinding::new(
         crate::runner_module(&session.harness),
         host.host.harness,
-        &host.native_id.0,
+        &session.session,
         scope(session),
     ) else {
         return Vec::new();
@@ -176,15 +180,37 @@ mod tests {
         pi.harness = "pi".into();
         let events = [json!({"event": "run_started", "run_id": "run_a"})];
         let notices = super::notices(&pi, &events, 7, 1_000);
-        let native = &pi.host.as_ref().unwrap().native_id.0;
         assert_eq!(
             notices[0].session_ref,
             cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
                 runner: "thalamus-harness",
                 harness: "pi",
-                session: native,
+                session: &pi.session,
             })
         );
+    }
+
+    /// A session the runner created from a send runs on a host session of its own id, which
+    /// no reader is told. Its turn events name it by the reference its caller holds, the
+    /// runner's, so the caller can match its runs' ends.
+    #[tokio::test]
+    async fn a_created_sessions_turn_events_carry_the_reference_its_caller_holds() {
+        let session = session(HarnessIdentity::Opencode2).await;
+        let native = &session.host.as_ref().unwrap().native_id.0;
+        assert_ne!(
+            native, &session.session,
+            "the host's id must differ for this case"
+        );
+        let events = [
+            json!({"event": "run_started", "run_id": "run_a"}),
+            json!({"event": "run_ended", "run_id": "run_a", "state": "completed"}),
+        ];
+        let notices = super::notices(&session, &events, 7, 1_000);
+        assert_eq!(notices.len(), 2);
+        for notice in &notices {
+            assert_eq!(notice.session_ref, owner().session_ref().unwrap());
+            assert_eq!(body(notice)["session_ref"], owner().session_ref().unwrap());
+        }
     }
 
     /// The runner's own writes queue the turn's start on the publisher once the run is

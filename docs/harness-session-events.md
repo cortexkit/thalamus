@@ -212,7 +212,15 @@ definite report or a reconciled value, never a guess.
 - `runner`: always `thalamus-harness`, exactly as the daemon records it (never the
   `reserved:thalamus-harness` display form);
 - `harness`: the harness wire name, `opencode`, `opencode2`, `pi`, `claude-code` or `codex`;
-- `session`: the host's native session id (for OpenCode, its `ses_…` id).
+- `session`: the session id the runner is bound to, the one the session's caller named.
+  It is the same reference every llm-runner op and step hint uses. For a head that is the
+  host's own session id (OpenCode's `ses_…` id, Pi's session id). For a session the runner
+  created from a send, the caller's own name for it: the runner gives such a session a
+  host session of a different id, and tells no reader that id.
+
+Until 16 November 2026, turn events were computed over the host's own session id instead.
+For heads and Pi that is the same value. For sessions created from a send it differed, and
+no reader could match it.
 
 The project root is not an input, so every spelling of one folder names the same session.
 Every module that computes it from the same three inputs gets the same value, without asking
@@ -279,7 +287,7 @@ ck.{acct}.live.thalamus-harness.step.finished.v1
 | Member | Value |
 |---|---|
 | `runner` | `thalamus-harness` |
-| `session_ref`, `harness`, `session` | the session as the runner was bound to it: the llm-runner session reference over `thalamus-harness`, the harness (`opencode2` or `pi`) and the session id the caller named. This is the reference every llm-runner op uses, not the session events' `session_ref` above, which is over the host's native session id. |
+| `session_ref`, `harness`, `session` | the session as the runner was bound to it: the llm-runner session reference over `thalamus-harness`, the harness (`opencode2` or `pi`) and the session id the caller named. This is the reference every llm-runner op uses, and the same one the session events' `session_ref` above carries. |
 | `log_incarnation`, `seq` | the session's history line and the step's message's position in it |
 | `run_id` | the run the step belongs to |
 | `step_id`, `harness_step_ref` | the host's id for the step's message (OpenCode 2's `msg_…`, Pi's journal entry id) |

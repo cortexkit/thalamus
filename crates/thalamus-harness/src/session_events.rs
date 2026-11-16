@@ -212,8 +212,9 @@ impl SessionRef {
     /// The llm-runner session reference (llm-runner contract §14.1) over `runner`, the
     /// module id of the runner that hosts the session (the same one every other module
     /// uses to name that session, `thalamus-harness`), `harness`'s wire
-    /// name and `session`, the host's native session id. The project folder is not an
-    /// input, so every spelling of one folder names the same session.
+    /// name and `session`, the session id the runner is bound to (the one its caller named,
+    /// which every llm-runner op uses). The project folder is not an input, so every
+    /// spelling of one folder names the same session.
     pub fn of(runner: &str, harness: Harness, session: &str) -> Self {
         Self(cortexkit_role_llm_runner::session_ref(
             &cortexkit_role_llm_runner::SessionIdentity {
@@ -632,7 +633,8 @@ pub struct SessionBinding {
 }
 impl SessionBinding {
     /// `runner` is the module id of the runner hosting the session ([`SessionRef::of`]);
-    /// `session` is the host's native session id, and only its hash leaves this function.
+    /// `session` is the session id the runner is bound to, the one its caller named; only
+    /// its hash leaves this function.
     /// Identities without a v1 wire value cannot bind and return `None`.
     pub fn new(
         runner: &str,
