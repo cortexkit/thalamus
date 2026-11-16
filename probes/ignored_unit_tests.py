@@ -66,6 +66,9 @@ LOCAL_HOST_BINARY = {
     # "Send now" (`session.promote`) on real OpenCode 2: a queued message joins the
     # running turn after the tool's result, never inside it.
     "thalamus-harness-module runner::tests_opencode2_real::promote::real_opencode2_promoted_send_joins_the_turn_after_its_tools_result",
+    # A real OpenCode server exits while its holder stays available: two typed
+    # connection refusals must return the send without a later prompt replay.
+    "thalamus-harness-module runner::tests_opencode2_real::not_delivered::real_opencode2_unreachable_server_retries_once_then_never_receives_the_prompt",
     # A move script's marker must bound the first real OpenCode turn without replacing
     # the provider's moved view or changing its cached request prefix.
     "thalamus-harness-module runner::tests_opencode2_real::moved_script_marker::real_opencode2_a_moved_head_with_a_script_marker",

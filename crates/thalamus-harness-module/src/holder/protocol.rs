@@ -292,6 +292,11 @@ pub enum ToHolder {
         op_id: String,
         outcome: serde_json::Value,
     },
+    #[cfg(all(feature = "test-support", debug_assertions))]
+    RefusePromptsForTest {
+        id: u64,
+        generation: u64,
+    },
     /// The answer to plugin request `id`.
     PluginResponse {
         #[serde(default)]
@@ -307,6 +312,16 @@ pub enum ToHolder {
         #[serde(default)]
         body: String,
     },
+}
+
+#[cfg(all(test, not(feature = "test-support")))]
+#[test]
+fn the_prompt_connection_refusal_seam_is_absent_from_default_builds() {
+    let error = serde_json::from_str::<ToHolder>(
+        r#"{"type":"refuse_prompts_for_test","id":1,"generation":1}"#,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("unknown variant"), "{error}");
 }
 
 impl ToHolder {

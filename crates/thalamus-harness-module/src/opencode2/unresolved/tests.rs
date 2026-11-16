@@ -17,6 +17,9 @@ const STANDIN: &str = "THALAMUS_TEST_OPENCODE2_STANDIN";
 const PASSWORD: &str = "THALAMUS_TEST_OPENCODE2_PASSWORD";
 const SESSION: &str = "ses_unresolved";
 
+#[path = "tests/not_forwarded.rs"]
+mod not_forwarded_tests;
+
 /// A stand-in for the shared OpenCode 2 server, when this test binary runs with
 /// [`STANDIN`] naming its markers folder; run in the test runner itself it does nothing.
 /// It announces its listener on stdout as OpenCode does, and serves:
@@ -42,6 +45,12 @@ fn standin_opencode2_server() {
         )
         .unwrap();
         out.flush().unwrap();
+    }
+    if markers.join("unreachable").exists() {
+        drop(listener);
+        loop {
+            std::thread::park();
+        }
     }
     let stored = Arc::new(Mutex::new(BTreeMap::<String, Value>::new()));
     for stream in listener.incoming() {
@@ -174,10 +183,17 @@ struct Rig {
 
 impl Rig {
     async fn new() -> Self {
+        Self::with_unreachable_server(false).await
+    }
+
+    async fn with_unreachable_server(unreachable: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let markers = root.join("markers");
         std::fs::create_dir_all(&markers).unwrap();
+        if unreachable {
+            std::fs::write(markers.join("unreachable"), "").unwrap();
+        }
         let (_, ledger) = crate::tests::open(&root.join("store.db"));
         let host = Arc::new(Opencode2Host::new(
             ledger.clone(),
@@ -304,6 +320,27 @@ impl Rig {
     /// Move the clock the wait is measured by ahead by `by`.
     fn advance(&self, by: Duration) {
         *self.host.unresolved.clock_ahead.lock().unwrap() += by;
+    }
+
+    async fn reattach(&self, generation: u64) {
+        {
+            let mut server = self.host.server.lock().await;
+            self.host.stop_server(&mut server);
+        }
+        let (events, _events) = tokio::sync::mpsc::unbounded_channel();
+        let attached = held::Held::attach(
+            &self.host.holders_dir,
+            &self.record,
+            generation,
+            Duration::from_secs(10),
+            events,
+            None,
+            &crate::holder::compat::Compat::this_build(),
+        )
+        .await
+        .unwrap();
+        let mut server = self.host.server.lock().await;
+        self.host.attached(&mut server, attached);
     }
 }
 

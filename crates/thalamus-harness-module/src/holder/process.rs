@@ -1973,6 +1973,14 @@ async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
             )
             .await;
         }
+        #[cfg(all(feature = "test-support", debug_assertions))]
+        ToHolder::RefusePromptsForTest { .. } => {
+            answer_and_close(
+                &mut write,
+                refused(code::BAD_REQUEST, "this request needs an attachment"),
+            )
+            .await;
+        }
     }
 }
 
@@ -2065,6 +2073,24 @@ fn on_attachment(
                 .fence(generation)
                 .and_then(|()| holder.resolve(&op_id, outcome)),
         )),
+        #[cfg(all(feature = "test-support", debug_assertions))]
+        ToHolder::RefusePromptsForTest { id, generation } => {
+            if let Err((code, message)) = holder.fence(generation) {
+                Some(refused_id(code, message, id))
+            } else if let Some(control) = &holder.control {
+                control.refuse_prompts_for_test();
+                Some(FromHolder::Reply {
+                    id,
+                    result: serde_json::json!({"refusing_prompts":true}),
+                })
+            } else {
+                Some(refused_id(
+                    code::BAD_REQUEST,
+                    "the host has no control listener",
+                    id,
+                ))
+            }
+        }
         ToHolder::PluginResponse {
             id,
             generation,

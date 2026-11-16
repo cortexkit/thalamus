@@ -325,6 +325,8 @@ pub struct HostControl {
     address: tokio::sync::watch::Receiver<Option<String>>,
     authorization: String,
     pool: std::sync::Arc<Pool>,
+    #[cfg(all(feature = "test-support", debug_assertions))]
+    refuse_prompts: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl HostControl {
@@ -354,6 +356,8 @@ impl HostControl {
                 base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"))
             ),
             pool: std::sync::Arc::default(),
+            #[cfg(all(feature = "test-support", debug_assertions))]
+            refuse_prompts: std::sync::Arc::default(),
         };
         Ok((control, copy))
     }
@@ -367,6 +371,8 @@ impl HostControl {
             address,
             authorization: "Basic c3RhbmQtaW46aG9zdA==".into(),
             pool: std::sync::Arc::default(),
+            #[cfg(all(feature = "test-support", debug_assertions))]
+            refuse_prompts: std::sync::Arc::default(),
         }
     }
 
@@ -377,6 +383,12 @@ impl HostControl {
             .as_deref()
             .and_then(|address| address.rsplit_once(':'))
             .and_then(|(_, port)| port.parse().ok())
+    }
+
+    #[cfg(all(feature = "test-support", debug_assertions))]
+    pub(super) fn refuse_prompts_for_test(&self) {
+        self.refuse_prompts
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The announced port, waiting for it up to [`ANNOUNCE_WITHIN`].
@@ -464,6 +476,20 @@ impl HostControl {
     {
         let usage = Usage::of(method, &body);
         let address = self.address().await?;
+        #[cfg(all(feature = "test-support", debug_assertions))]
+        let address = if method == "POST"
+            && path.starts_with("/api/session/")
+            && path.ends_with("/prompt")
+            && self
+                .refuse_prompts
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            // Port zero cannot be a listening service. Still use the real connection
+            // code: its checked NotSent return, not this switch, is the delivery proof.
+            "127.0.0.1:0".to_owned()
+        } else {
+            address
+        };
         self.exchange(&address, method, path, headers, boxed(body), usage)
             .await
     }

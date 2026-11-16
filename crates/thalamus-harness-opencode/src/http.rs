@@ -104,6 +104,8 @@ pub enum ClientError {
 /// How a holder proved a request never reached the server ([`ClientError::NotSent`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotSent {
+    /// The holder's typed pre-forward refusal, independent of its diagnostic text.
+    pub cause: &'static str,
     /// The earlier op whose unknown outcome kept this input from being sent, for an input
     /// the holder refused behind it. Its outcome can be read from the server by its
     /// subject, and then resolved, after which inputs to the session are sent again.
@@ -121,11 +123,12 @@ pub struct BlockingOp {
 impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if let Self::NotSent(NotSent {
+            cause,
             message: Some(message),
             ..
         }) = self
         {
-            return write!(f, "OpenCode client: not sent: host_unreachable: {message}");
+            return write!(f, "OpenCode client: not sent: {cause}: {message}");
         }
         write!(f, "OpenCode client: {self:?}")
     }
@@ -482,15 +485,21 @@ impl Http {
     /// reached the server: an input refused behind an earlier op whose outcome is unknown
     /// (`409 blocked_by_unknown_op`, naming that op), a server the holder couldn't reach
     /// (`502 host_unreachable`), and an op id answered from a record that says it was not
-    /// sent. Each is [`ClientError::NotSent`]; any other failure proves nothing and is
-    /// [`ClientError::InvalidResponse`].
+    /// sent. A newer holder also marks every pre-forward refusal in a reserved header,
+    /// so a refusal code this decoder doesn't know can carry the same proof. An unmarked
+    /// unknown refusal proves nothing and remains [`ClientError::InvalidResponse`].
     async fn refused(&self, response: Response<Incoming>) -> ClientError {
+        use thalamus_harness::ledger::not_forwarded_causes as causes;
         /// A refusal's body is a short JSON object; a longer one is no refusal of the holder.
         const REFUSAL_BYTES: usize = 64 * 1024;
         if self.holder.is_none() {
             return ClientError::InvalidResponse;
         }
         let status = response.status().as_u16();
+        let not_forwarded = response
+            .headers()
+            .get("x-thalamus-not-forwarded")
+            .is_some_and(|value| value.as_bytes() == b"true");
         let replayed = response
             .headers()
             .get(holder_headers::REPLAYED)
@@ -508,6 +517,7 @@ impl Http {
         match (status, code) {
             (409, Some("blocked_by_unknown_op")) => match body["op_id"].as_str() {
                 Some(op_id) => ClientError::NotSent(NotSent {
+                    cause: causes::BLOCKED,
                     blocking: Some(BlockingOp {
                         op_id: op_id.to_owned(),
                         subject: body["subject"].as_str().map(str::to_owned),
@@ -515,17 +525,25 @@ impl Http {
                     message: None,
                 }),
                 None => ClientError::NotSent(NotSent {
+                    cause: causes::BLOCKED,
                     blocking: None,
                     message: None,
                 }),
             },
             (502, Some("host_unreachable")) => ClientError::NotSent(NotSent {
+                cause: causes::HOST_UNREACHABLE,
                 blocking: None,
                 message: body["message"].as_str().map(str::to_owned),
             }),
             (_, Some("not_sent")) if replayed => ClientError::NotSent(NotSent {
+                cause: causes::HOST_UNREACHABLE,
                 blocking: None,
                 message: None,
+            }),
+            _ if not_forwarded => ClientError::NotSent(NotSent {
+                cause: causes::NOT_FORWARDED,
+                blocking: None,
+                message: body["message"].as_str().map(str::to_owned),
             }),
             _ => ClientError::InvalidResponse,
         }
@@ -725,6 +743,60 @@ mod keyed_interrupt_tests {
         server.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn an_unknown_refusal_is_not_sent_only_with_the_holders_pre_forward_marker() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let answer = serde_json::json!({"error":"future_refusal", "message":"not admitted"});
+        let server = tokio::spawn(answer_each(
+            listener,
+            vec![
+                (409, "x-thalamus-not-forwarded: true\r\n", answer.clone()),
+                (409, "", answer.clone()),
+                (409, "x-thalamus-not-forwarded: true\r\n", answer),
+            ],
+        ));
+        let held = crate::v2::Client::through_holder(HolderEndpoint {
+            base_url: format!("http://{address}"),
+            token: "fixture".into(),
+            generation: Some(1),
+        })
+        .unwrap();
+        let error = held
+            .prompt("ses_1", serde_json::json!({"id":"msg_1"}))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ClientError::NotSent(NotSent {
+                    cause: thalamus_harness::ledger::not_forwarded_causes::NOT_FORWARDED,
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+        let old = held
+            .prompt("ses_1", serde_json::json!({"id":"msg_2"}))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(old, ClientError::InvalidResponse),
+            "old holders carry no proof: {old:?}"
+        );
+        let direct = crate::v2::Client::new(ServerEndpoint {
+            base_url: format!("http://{address}"),
+            password: "fixture".into(),
+        })
+        .unwrap();
+        let untrusted = direct
+            .prompt("ses_1", serde_json::json!({"id":"msg_3"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(untrusted, ClientError::InvalidResponse));
+        server.await.unwrap();
+    }
+
     /// The holder's three refusals that prove a request never reached the server read as
     /// not sent, the one behind an unknown op naming that op; every other failure proves
     /// nothing and stays an invalid response. Without a holder, no answer reads as not sent.
@@ -792,8 +864,15 @@ mod keyed_interrupt_tests {
                 .unwrap_err(),
         );
         server.await.unwrap();
-        let not_sent = |blocking, message| {
-            format!("{:?}", ClientError::NotSent(NotSent { blocking, message }))
+        let not_sent = |cause, blocking, message| {
+            format!(
+                "{:?}",
+                ClientError::NotSent(NotSent {
+                    cause,
+                    blocking,
+                    message
+                })
+            )
         };
         let invalid = format!("{:?}", ClientError::InvalidResponse);
         assert_eq!(
@@ -802,14 +881,23 @@ mod keyed_interrupt_tests {
                 .collect::<Vec<_>>(),
             [
                 not_sent(
+                    thalamus_harness::ledger::not_forwarded_causes::BLOCKED,
                     Some(BlockingOp {
                         op_id: "input-msg_1".into(),
                         subject: Some("msg_1".into()),
                     }),
                     None
                 ),
-                not_sent(None, Some("refused".into())),
-                not_sent(None, None),
+                not_sent(
+                    thalamus_harness::ledger::not_forwarded_causes::HOST_UNREACHABLE,
+                    None,
+                    Some("refused".into())
+                ),
+                not_sent(
+                    thalamus_harness::ledger::not_forwarded_causes::HOST_UNREACHABLE,
+                    None,
+                    None
+                ),
                 invalid.clone(),
                 invalid.clone(),
                 invalid.clone(),
