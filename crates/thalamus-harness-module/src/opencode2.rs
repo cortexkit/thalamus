@@ -3487,6 +3487,7 @@ impl Host for Opencode2Host {
                         &id,
                         DeliverError::NotAdmitted,
                         thalamus_harness::ledger::ATTACHMENT_UNREADABLE,
+                        None,
                         crate::now(),
                     )
                     .map_err(|_| DeliverError::TransportUnavailable);

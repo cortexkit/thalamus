@@ -605,7 +605,7 @@ impl host::Host for StandInHost {
                 .ledger
                 .lock()
                 .unwrap()
-                .refuse_for_good(&id, DeliverError::NotAdmitted, &code, now)
+                .refuse_for_good(&id, DeliverError::NotAdmitted, &code, None, now)
                 .map_err(|_| DeliverError::TransportUnavailable);
         }
         if let Some(proof) = self.not_forwarded.lock().unwrap().clone() {

@@ -84,7 +84,13 @@ fn not_delivered(
 
 /// Keep the error class each permanent refusal already used. An unreadable attachment
 /// is a hand-over failure; retain its code as the cause rather than blaming the provider.
-pub(super) fn permanent_handover_error(code: &str) -> cortexkit_role_llm_runner::run::RunError {
+/// `detail` is the host's own words for the refusal, when it gave any: a managed-policy
+/// refusal's message names the setting that refused, as it did before the refusal was
+/// recorded on the delivery.
+pub(super) fn permanent_handover_error(
+    code: &str,
+    detail: Option<&str>,
+) -> cortexkit_role_llm_runner::run::RunError {
     use cortexkit_role_llm_runner::{
         errors::{provider_codes, run_error_classes},
         run::RunError,
@@ -102,9 +108,12 @@ pub(super) fn permanent_handover_error(code: &str) -> cortexkit_role_llm_runner:
             provider_codes::PROVIDER_ERROR,
         )
         .with_cause(code),
-        "host_policy_refused" => {
-            RunError::new("runner", "the host's policy refused the prompt", code).with_reason(code)
-        }
+        "host_policy_refused" => RunError::new(
+            "runner",
+            detail.unwrap_or("the host's policy refused the prompt"),
+            code,
+        )
+        .with_reason(code),
         _ => RunError::new("provider", "the prompt could not be handed over", code),
     }
 }
@@ -2043,7 +2052,7 @@ impl Runner {
                         }
                     )
                 })
-                .map(|code| permanent_handover_error(code));
+                .map(|code| permanent_handover_error(code, receipt.run_error_detail.as_deref()));
             // Only a typed, understood no-forward proof permits another hand-over.
             // Receipts without this proof, and proofs with unknown causes, keep the
             // ordinary receipt outcome.

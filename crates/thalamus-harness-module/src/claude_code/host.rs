@@ -1963,16 +1963,20 @@ impl ClaudeCodeHost {
             request,
             DeliverError::NotAdmitted,
             super::gateway::HOST_POLICY_REFUSED,
+            Some(why),
         )
     }
 
     /// Nothing reached the child. Keep both that receipt and the permanent cause in
     /// one ledger write, so a module restart cannot turn the error into a retry.
+    /// `detail` is the refusal in the host's own words, which the run's error message
+    /// carries.
     fn refuse_before_write(
         &self,
         request: &DeliveryRequest,
         refusal: DeliverError,
         code: &str,
+        detail: Option<&str>,
     ) -> Result<Receipt, DeliverError> {
         let mut ledger = self
             .ledger
@@ -1986,7 +1990,7 @@ impl ClaudeCodeHost {
             return Ok(receipt);
         }
         ledger
-            .refuse_for_good(&request.delivery_id, refusal, code, crate::now())
+            .refuse_for_good(&request.delivery_id, refusal, code, detail, crate::now())
             .map_err(|_| DeliverError::TransportUnavailable)
     }
 
@@ -5402,6 +5406,7 @@ impl Host for ClaudeCodeHost {
                     &request,
                     DeliverError::NotAdmitted,
                     prerequisite.code(),
+                    None,
                 );
             }
             Err(StartError::Failed(error)) => {
@@ -5425,7 +5430,7 @@ impl Host for ClaudeCodeHost {
         let media = match self.media_blocks(&session, &id) {
             Ok(media) => media,
             Err(refusal) => {
-                return self.refuse_before_write(&request, refusal, ATTACHMENT_UNREADABLE)
+                return self.refuse_before_write(&request, refusal, ATTACHMENT_UNREADABLE, None)
             }
         };
         let receipt = {

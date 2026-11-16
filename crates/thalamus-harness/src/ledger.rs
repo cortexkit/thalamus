@@ -239,6 +239,11 @@ pub struct Receipt {
     /// A permanent refusal's run error code, instead of a retryable no-forward proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_error: Option<String>,
+    /// The host's own words for that refusal, which the run's error message carries
+    /// (for example which managed setting refused the launch). Absent when the code says
+    /// all there is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_error_detail: Option<String>,
     /// The process handing prompts to the host acknowledged that the earlier input
     /// named by `blocked_by` is resolved. Its delivery may still have an unknown outcome.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -658,6 +663,7 @@ impl Ledger {
             host_metadata: None,
             not_forwarded: None,
             run_error: None,
+            run_error_detail: None,
             blocker_resolved: false,
         };
         tx.execute("INSERT INTO harness_delivery (id, session, state, receipt, caller_namespace, caller_id) VALUES (?1, ?2, 'accepted', ?3, ?4, ?5)", params![receipt.request.delivery_id.0, receipt.request.session.0, serde_json::to_string(&receipt)?, namespace, caller_id])?;
@@ -888,13 +894,22 @@ impl Ledger {
         id: &DeliveryId,
         refusal: DeliverError,
         code: &str,
+        detail: Option<&str>,
         now: Timestamp,
     ) -> Result<Receipt> {
         let to = ReceiptState::NotSent {
             reason: NotSentReason::AdapterRefused { refusal },
         };
-        let change = self
-            .fenced(|tx| transition_with_proof_in(tx, id, to, now, None, Some(code.to_owned())))?;
+        let change = self.fenced(|tx| {
+            transition_with_proof_in(
+                tx,
+                id,
+                to,
+                now,
+                None,
+                Some((code.to_owned(), detail.map(str::to_owned))),
+            )
+        })?;
         self.report(std::slice::from_ref(&change));
         Ok(change.receipt)
     }
@@ -1245,7 +1260,7 @@ fn transition_with_proof_in(
     to: ReceiptState,
     now: Timestamp,
     proof: Option<NotForwarded>,
-    run_error: Option<String>,
+    run_error: Option<(String, Option<String>)>,
 ) -> Result<ReceiptChange> {
     let mut receipt = load_receipt(tx, id)?.ok_or(LedgerRefusal::NotFound)?;
     crate::agent_data::writable(tx, &receipt.request.session)?;
@@ -1292,7 +1307,9 @@ fn transition_with_proof_in(
     }
     let from = std::mem::replace(&mut receipt.state, to);
     receipt.not_forwarded = proof;
+    let (run_error, run_error_detail) = run_error.unzip();
     receipt.run_error = run_error;
+    receipt.run_error_detail = run_error_detail.flatten();
     receipt.updated_at = now;
     tx.execute(
         "UPDATE harness_delivery SET state = ?2, receipt = ?3 WHERE id = ?1",

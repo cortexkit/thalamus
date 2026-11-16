@@ -40,6 +40,7 @@ fn absent_host_metadata_preserves_legacy_receipt_bytes() {
         host_metadata: None,
         not_forwarded: None,
         run_error: None,
+        run_error_detail: None,
         blocker_resolved: false,
     };
     let expected = br#"{"request":{"delivery_id":"effect","session":"s","class":"steer","origin":"system_notice","text":"exact\u0000text\n","caller":{"caller":"core"},"hold_limit":null},"state":{"state":"outcome_unknown"},"accepted_at":0,"hold_deadline":100,"updated_at":1}"#;
@@ -194,6 +195,7 @@ fn permanent_refusal_is_atomic_and_cannot_replace_a_later_outcome() {
                 &req.delivery_id,
                 DeliverError::NotAdmitted,
                 "attachment_unreadable",
+                None,
                 Timestamp(3),
             )
             .unwrap();
@@ -233,6 +235,7 @@ fn permanent_refusal_is_atomic_and_cannot_replace_a_later_outcome() {
                 &req.delivery_id,
                 DeliverError::NotAdmitted,
                 "attachment_unreadable",
+                None,
                 Timestamp(4)
             )
             .is_err());
@@ -810,6 +813,7 @@ fn insert_raw(connection: &Connection, id: &str, state: &ReceiptState) {
         host_metadata: None,
         not_forwarded: None,
         run_error: None,
+        run_error_detail: None,
         blocker_resolved: false,
     };
     connection

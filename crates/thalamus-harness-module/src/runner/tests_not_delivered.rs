@@ -358,6 +358,7 @@ async fn a_permanent_refusal_committed_before_a_module_crash_keeps_its_error_cod
                 &DeliveryId(refused.delivery_id.clone()),
                 thalamus_harness::contract::DeliverError::NotAdmitted,
                 "attachment_unreadable",
+                None,
                 Timestamp(2),
             )
             .unwrap();
@@ -415,7 +416,7 @@ fn permanent_handover_errors_keep_their_code_specific_classes() {
             None,
         ),
     ] {
-        let error = permanent_handover_error(code);
+        let error = permanent_handover_error(code, None);
         assert_eq!(error.class, class, "{code}");
         assert_eq!(error.provider_code, provider_code, "{code}");
         assert_eq!(error.cause.as_deref(), cause, "{code}");
