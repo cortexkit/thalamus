@@ -40,6 +40,7 @@ fn absent_host_metadata_preserves_legacy_receipt_bytes() {
         host_metadata: None,
         not_forwarded: None,
         run_error: None,
+        blocker_resolved: false,
     };
     let expected = br#"{"request":{"delivery_id":"effect","session":"s","class":"steer","origin":"system_notice","text":"exact\u0000text\n","caller":{"caller":"core"},"hold_limit":null},"state":{"state":"outcome_unknown"},"accepted_at":0,"hold_deadline":100,"updated_at":1}"#;
     assert_eq!(serde_json::to_vec(&receipt).unwrap(), expected);
@@ -144,6 +145,7 @@ fn a_receipt_with_additive_not_forwarded_proof_is_readable_by_the_rollback_build
         .unwrap();
     let mut value = serde_json::to_value(&before).unwrap();
     value["not_forwarded"] = serde_json::json!({"cause":"blocked", "blocked_by":"earlier"});
+    value["blocker_resolved"] = serde_json::json!(true);
     store
         .with_conn_fenced(|tx| {
             tx.execute(
@@ -157,6 +159,7 @@ fn a_receipt_with_additive_not_forwarded_proof_is_readable_by_the_rollback_build
     assert_eq!(read.state, before.state);
     assert_eq!(read.request, before.request);
     value.as_object_mut().unwrap().remove("not_forwarded");
+    value.as_object_mut().unwrap().remove("blocker_resolved");
     value["run_error"] = serde_json::json!("attachment_unreadable");
     store
         .with_conn_fenced(|tx| {
@@ -236,6 +239,64 @@ fn permanent_refusal_is_atomic_and_cannot_replace_a_later_outcome() {
         assert_eq!(ledger.record(&req.delivery_id).unwrap(), Some(before));
         assert!(changes.lock().unwrap().is_empty());
     }
+}
+
+#[test]
+fn checked_blocker_resolution_releases_only_its_blocked_receipts() {
+    let store = scratch_store();
+    let mut ledger = Ledger::open(store.store.clone(), HoldLimit(100)).unwrap();
+    let blocker = request("earlier");
+    ledger.accept(blocker.clone(), Timestamp(1)).unwrap();
+    ledger
+        .transition(
+            &blocker.delivery_id,
+            ReceiptState::HandedToHost,
+            Timestamp(2),
+        )
+        .unwrap();
+    let unknown = ledger
+        .transition(
+            &blocker.delivery_id,
+            ReceiptState::OutcomeUnknown,
+            Timestamp(3),
+        )
+        .unwrap();
+    for (id, earlier) in [("blocked", "earlier"), ("other-blocked", "other-earlier")] {
+        let req = request(id);
+        ledger.accept(req.clone(), Timestamp(1)).unwrap();
+        ledger
+            .refuse_not_forwarded(
+                &req.delivery_id,
+                DeliverError::TransportUnavailable,
+                NotForwarded {
+                    cause: not_forwarded_causes::BLOCKED.into(),
+                    blocked_by: Some(DeliveryId(earlier.into())),
+                },
+                Timestamp(4),
+            )
+            .unwrap();
+    }
+    let changes = record_changes(&mut ledger);
+    let released = ledger
+        .resolve_blocked_by(&blocker.delivery_id, Timestamp(5))
+        .unwrap();
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].request.delivery_id.0, "blocked");
+    assert!(released[0].blocker_resolved);
+    assert_eq!(changes.lock().unwrap().len(), 1);
+    assert_eq!(ledger.record(&blocker.delivery_id).unwrap(), Some(unknown));
+    assert!(
+        !ledger
+            .record(&DeliveryId("other-blocked".into()))
+            .unwrap()
+            .unwrap()
+            .blocker_resolved
+    );
+    assert!(ledger
+        .resolve_blocked_by(&blocker.delivery_id, Timestamp(6))
+        .unwrap()
+        .is_empty());
+    assert_eq!(changes.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -749,6 +810,7 @@ fn insert_raw(connection: &Connection, id: &str, state: &ReceiptState) {
         host_metadata: None,
         not_forwarded: None,
         run_error: None,
+        blocker_resolved: false,
     };
     connection
         .execute(

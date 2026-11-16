@@ -82,6 +82,33 @@ fn not_delivered(
     events.push(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state}));
 }
 
+/// Keep the error class each permanent refusal already used. An unreadable attachment
+/// is a hand-over failure; retain its code as the cause rather than blaming the provider.
+pub(super) fn permanent_handover_error(code: &str) -> cortexkit_role_llm_runner::run::RunError {
+    use cortexkit_role_llm_runner::{
+        errors::{provider_codes, run_error_classes},
+        run::RunError,
+    };
+    match code {
+        "host_configuration_invalid" | "host_version_unsupported" => RunError::new(
+            run_error_classes::HOST_RELAUNCH_FAILED,
+            "the session host could not be started",
+            provider_codes::PROVIDER_ERROR,
+        )
+        .with_cause(code),
+        thalamus_harness::ledger::ATTACHMENT_UNREADABLE => RunError::new(
+            run_error_classes::HANDOVER_FAILED,
+            "a stored attachment could not be read",
+            provider_codes::PROVIDER_ERROR,
+        )
+        .with_cause(code),
+        "host_policy_refused" => {
+            RunError::new("runner", "the host's policy refused the prompt", code).with_reason(code)
+        }
+        _ => RunError::new("provider", "the prompt could not be handed over", code),
+    }
+}
+
 /// The error code of a run whose prompt the host's own turn took and ended without asking
 /// the model ([`unsent_ending`]).
 pub(super) const PROMPT_NOT_SENT: &str = "prompt_not_sent";
@@ -2010,13 +2037,7 @@ impl Runner {
                         }
                     )
                 })
-                .map(|code| {
-                    cortexkit_role_llm_runner::run::RunError::new(
-                        "provider",
-                        "the prompt could not be handed over",
-                        code,
-                    )
-                });
+                .map(|code| permanent_handover_error(code));
             // Only a typed, understood no-forward proof permits another hand-over.
             // Receipts without this proof, and proofs with unknown causes, keep the
             // ordinary receipt outcome.
@@ -2034,7 +2055,7 @@ impl Runner {
                         | causes::BLOCKED
                         | causes::NOTHING_WRITTEN
                         | causes::NO_STDIN
-                ) && (proof.cause != causes::BLOCKED || proof.blocked_by.is_some())
+                )
             }) {
                 if permanent_refusal.is_none()
                     && session.ended_reason.is_none()
@@ -2045,13 +2066,19 @@ impl Runner {
                             && run.state == "pending"
                     })
                 {
+                    if proof.cause == thalamus_harness::ledger::not_forwarded_causes::BLOCKED
+                        && proof.blocked_by.is_none()
+                    {
+                        continue;
+                    }
                     if let Some(blocker) = &proof.blocked_by {
-                        let resolved = self.receipts.record(blocker)?.is_some_and(|receipt| {
-                            matches!(
-                                receipt.state,
-                                ReceiptState::Landed { .. } | ReceiptState::NotSent { .. }
-                            )
-                        });
+                        let resolved = receipt.blocker_resolved
+                            || self.receipts.record(blocker)?.is_some_and(|receipt| {
+                                matches!(
+                                    receipt.state,
+                                    ReceiptState::Landed { .. } | ReceiptState::NotSent { .. }
+                                )
+                            });
                         if !resolved {
                             continue;
                         }

@@ -195,10 +195,7 @@ async fn a_typed_not_forwarded_proof_can_land_once_on_the_second_hand_over() {
 
 #[tokio::test]
 async fn a_blocked_not_forwarded_proof_waits_for_the_earlier_unknown_delivery() {
-    use thalamus_harness::{
-        contract::MessageId,
-        ledger::{not_forwarded_causes as causes, LandedEvidence, NotForwarded},
-    };
+    use thalamus_harness::ledger::{not_forwarded_causes as causes, NotForwarded};
     let mut f = fixture();
     f.host.held.store(true, Ordering::SeqCst);
     *f.host.park_next_delivery.lock().unwrap() = true;
@@ -224,17 +221,15 @@ async fn a_blocked_not_forwarded_proof_waits_for_the_earlier_unknown_delivery() 
     f.ledger
         .lock()
         .unwrap()
-        .transition(
-            &DeliveryId(earlier.delivery_id),
-            ReceiptState::Landed {
-                via: thalamus_harness::contract::LandedVia::Native,
-                evidence: LandedEvidence::HostHistory {
-                    message_id: MessageId("resolved-earlier".into()),
-                },
-            },
-            Timestamp(1),
-        )
+        .resolve_blocked_by(&DeliveryId(earlier.delivery_id.clone()), Timestamp(1))
         .unwrap();
+    assert_eq!(
+        receipt_of(&f, &earlier.delivery_id).unwrap().state,
+        ReceiptState::OutcomeUnknown
+    );
+    *f.host.not_forwarded.lock().unwrap() = None;
+    f.restart();
+    f.runner.recover().await.unwrap();
     *f.host.not_forwarded.lock().unwrap() = None;
     f.observe(&key()).await;
     f.observe(&key()).await;
@@ -261,6 +256,25 @@ async fn an_unknown_not_forwarded_cause_keeps_the_ordinary_unknown_receipt() {
 }
 
 #[tokio::test]
+async fn a_blocked_not_forwarded_proof_without_an_exact_blocker_keeps_waiting() {
+    use thalamus_harness::ledger::{not_forwarded_causes as causes, NotForwarded};
+    let mut f = fixture();
+    f.host.held.store(true, Ordering::SeqCst);
+    *f.host.not_forwarded.lock().unwrap() = Some(NotForwarded {
+        cause: causes::BLOCKED.into(),
+        blocked_by: None,
+    });
+    call(&f, "session.send", send("unmapped blocker", "unmapped")).await;
+    f.observe(&key()).await;
+    f.restart();
+    f.runner.recover().await.unwrap();
+    f.observe(&key()).await;
+    assert_eq!(status(&f, "unmapped").await["state"], "pending");
+    assert!(!stored_send(&f, "unmapped").redelivered);
+    assert_eq!(received(&f, "unmapped blocker"), 0);
+}
+
+#[tokio::test]
 async fn a_permanent_not_sent_refusal_ends_error_with_its_own_code_and_receipt() {
     use thalamus_harness::ledger::NotForwarded;
     let mut f = fixture();
@@ -275,7 +289,7 @@ async fn a_permanent_not_sent_refusal_ends_error_with_its_own_code_and_receipt()
     let result = call(&f, "run.result", json!({"run_id": send.run_id})).await;
     assert_eq!(result["state"], "error", "{result}");
     assert_eq!(
-        result["error"]["provider_code"], "attachment_unreadable",
+        result["error"]["cause"], "attachment_unreadable",
         "{result}"
     );
     let answer = status(&f, "permanent").await;
@@ -315,11 +329,59 @@ async fn a_permanent_refusal_committed_before_a_module_crash_keeps_its_error_cod
     let result = call(&f, "run.result", json!({"run_id": refused.run_id})).await;
     assert_eq!(result["state"], "error", "{result}");
     assert_eq!(
-        result["error"]["provider_code"], "attachment_unreadable",
+        result["error"]["cause"], "attachment_unreadable",
         "{result}"
     );
     let answer = status(&f, "crash-refusal").await;
     holds_through_restarts(&mut f, "crash-refusal", "unreadable", 0, &answer).await;
+}
+
+#[test]
+fn permanent_handover_errors_keep_their_code_specific_classes() {
+    use crate::runner::events::permanent_handover_error;
+    for (code, class, provider_code, cause, reason) in [
+        (
+            "host_configuration_invalid",
+            "host_relaunch_failed",
+            "provider_error",
+            Some("host_configuration_invalid"),
+            None,
+        ),
+        (
+            "host_version_unsupported",
+            "host_relaunch_failed",
+            "provider_error",
+            Some("host_version_unsupported"),
+            None,
+        ),
+        (
+            "host_policy_refused",
+            "runner",
+            "host_policy_refused",
+            None,
+            Some("host_policy_refused"),
+        ),
+        (
+            "attachment_unreadable",
+            "handover_failed",
+            "provider_error",
+            Some("attachment_unreadable"),
+            None,
+        ),
+        (
+            "future-permanent",
+            "provider",
+            "future-permanent",
+            None,
+            None,
+        ),
+    ] {
+        let error = permanent_handover_error(code);
+        assert_eq!(error.class, class, "{code}");
+        assert_eq!(error.provider_code, provider_code, "{code}");
+        assert_eq!(error.cause.as_deref(), cause, "{code}");
+        assert_eq!(error.reason.as_deref(), reason, "{code}");
+    }
 }
 
 /// A send whose second hand-over is refused the same way reads `not_delivered`

@@ -239,6 +239,10 @@ pub struct Receipt {
     /// A permanent refusal's run error code, instead of a retryable no-forward proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_error: Option<String>,
+    /// The process handing prompts to the host acknowledged that the earlier input
+    /// named by `blocked_by` is resolved. Its delivery may still have an unknown outcome.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blocker_resolved: bool,
 }
 /// Store the message/part IDs and their encoding version before a host write. Recovery
 /// must look up those same IDs even if a later adapter uses a different encoding.
@@ -654,6 +658,7 @@ impl Ledger {
             host_metadata: None,
             not_forwarded: None,
             run_error: None,
+            blocker_resolved: false,
         };
         tx.execute("INSERT INTO harness_delivery (id, session, state, receipt, caller_namespace, caller_id) VALUES (?1, ?2, 'accepted', ?3, ?4, ?5)", params![receipt.request.delivery_id.0, receipt.request.session.0, serde_json::to_string(&receipt)?, namespace, caller_id])?;
         Ok(Admission {
@@ -892,6 +897,35 @@ impl Ledger {
             .fenced(|tx| transition_with_proof_in(tx, id, to, now, None, Some(code.to_owned())))?;
         self.report(std::slice::from_ref(&change));
         Ok(change.receipt)
+    }
+
+    /// Release deliveries refused behind `blocker` only after the process handing prompts
+    /// to the host acknowledged that the earlier input operation is resolved. Store that
+    /// fact on every blocked receipt so a module restart need not guess its outcome.
+    pub fn resolve_blocked_by(
+        &mut self,
+        blocker: &DeliveryId,
+        now: Timestamp,
+    ) -> Result<Vec<Receipt>> {
+        let changes = self.fenced(|tx| {
+            let mut statement = tx.prepare("SELECT receipt FROM harness_delivery WHERE state = 'not_sent' AND json_extract(receipt, '$.not_forwarded.blocked_by') = ?1")?;
+            let rows = statement.query_map([&blocker.0], |row| row.get::<_, String>(0))?;
+            let mut changes = Vec::new();
+            for row in rows {
+                let mut receipt: Receipt = serde_json::from_str(&row?)?;
+                if receipt.blocker_resolved || !matches!(receipt.state, ReceiptState::NotSent { reason: NotSentReason::AdapterRefused { .. } }) || receipt.not_forwarded.as_ref().is_none_or(|proof| proof.cause != not_forwarded_causes::BLOCKED) {
+                    continue;
+                }
+                crate::agent_data::writable(tx, &receipt.request.session)?;
+                receipt.blocker_resolved = true;
+                receipt.updated_at = now;
+                tx.execute("UPDATE harness_delivery SET receipt = ?2 WHERE id = ?1", params![receipt.request.delivery_id.0, serde_json::to_string(&receipt)?])?;
+                changes.push(ReceiptChange { from: receipt.state.clone(), receipt });
+            }
+            Ok(changes)
+        })?;
+        self.report(&changes);
+        Ok(changes.into_iter().map(|change| change.receipt).collect())
     }
 
     /// Transition a receipt alongside another write. Open the transaction with
