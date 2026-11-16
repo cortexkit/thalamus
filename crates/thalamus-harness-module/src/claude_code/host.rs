@@ -1624,8 +1624,13 @@ impl ClaudeCodeHost {
     ) -> Result<Option<String>, crate::runner::Refusal> {
         use crate::runner::plan_notes::{note_form, First, Protocol, RunStart};
         let reference = &session.reference;
-        if !self.await_run_start(runner, session, prompt).await {
-            tracing::warn!(target: "claude_code", session = %reference,
+        // `run_start_us` in the `gateway plan` line, in two parts: the wait for the run's
+        // prompt to land in the session file, and the plan work after it.
+        let begun = std::time::Instant::now();
+        let landed = self.await_run_start(runner, session, prompt).await;
+        let landed_us = begun.elapsed().as_micros();
+        if !landed {
+            tracing::warn!(target: "claude_code", session = %reference, landed_us,
                 "a run's prompt didn't land in time; its first request waits on no plan change");
             return Ok(None);
         }
@@ -1686,6 +1691,8 @@ impl ClaudeCodeHost {
                 .await?;
         }
         runner.record_request_first(reference, first).await?;
+        tracing::info!(target: "claude_code", session = %reference, landed_us,
+            plan_us = begun.elapsed().as_micros() - landed_us, "gateway run start");
         Ok(None)
     }
 
