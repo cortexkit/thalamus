@@ -137,6 +137,191 @@ async fn refused_twice(f: &Fixture, text: &str, wire_send_id: &str) -> SendRecor
     stored_send(f, wire_send_id)
 }
 
+#[tokio::test]
+async fn a_typed_not_forwarded_proof_retries_once_then_never_reaches_the_host() {
+    use thalamus_harness::ledger::{not_forwarded_causes as causes, NotForwarded};
+    for cause in [
+        causes::HOST_UNREACHABLE,
+        causes::NOT_FORWARDED,
+        causes::NOTHING_WRITTEN,
+        causes::NO_STDIN,
+    ] {
+        let mut f = fixture();
+        *f.host.not_forwarded.lock().unwrap() = Some(NotForwarded {
+            cause: cause.into(),
+            blocked_by: None,
+        });
+        let reply = call(&f, "session.send", send("never forwarded", cause)).await;
+        assert_eq!(reply["state"], "pending", "{cause}: {reply}");
+        let retry = stored_send(&f, cause);
+        assert!(retry.redelivered, "{cause}: no second hand-over");
+        assert!(matches!(
+            receipt_of(&f, &retry.delivery_id.replace(":again:start", ":start"))
+                .unwrap()
+                .state,
+            ReceiptState::NotSent { .. }
+        ));
+        f.observe(&key()).await;
+        let answer = status(&f, cause).await;
+        assert_eq!(answer["state"], "not_delivered", "{cause}: {answer}");
+        let result = call(&f, "run.result", json!({"run_id": retry.run_id})).await;
+        assert_eq!(result["state"], "error", "{result}");
+        assert_eq!(result["error"]["cause"], cause, "{result}");
+        *f.host.not_forwarded.lock().unwrap() = None;
+        holds_through_restarts(&mut f, cause, "never forwarded", 0, &answer).await;
+    }
+}
+
+#[tokio::test]
+async fn a_typed_not_forwarded_proof_can_land_once_on_the_second_hand_over() {
+    use thalamus_harness::ledger::{not_forwarded_causes as causes, NotForwarded};
+    let mut f = fixture();
+    *f.host.not_forwarded.lock().unwrap() = Some(NotForwarded {
+        cause: causes::HOST_UNREACHABLE.into(),
+        blocked_by: None,
+    });
+    call(&f, "session.send", send("lands once", "proof-once")).await;
+    assert!(stored_send(&f, "proof-once").redelivered);
+    *f.host.not_forwarded.lock().unwrap() = None;
+    f.observe(&key()).await;
+    f.observe(&key()).await;
+    assert_eq!(received(&f, "lands once"), 1);
+    assert_eq!(status(&f, "proof-once").await["delivered"]["as"], "turn");
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&key()).await;
+    let answer = status(&f, "proof-once").await;
+    holds_through_restarts(&mut f, "proof-once", "lands once", 1, &answer).await;
+}
+
+#[tokio::test]
+async fn a_blocked_not_forwarded_proof_waits_for_the_earlier_unknown_delivery() {
+    use thalamus_harness::{
+        contract::MessageId,
+        ledger::{not_forwarded_causes as causes, LandedEvidence, NotForwarded},
+    };
+    let mut f = fixture();
+    f.host.held.store(true, Ordering::SeqCst);
+    *f.host.park_next_delivery.lock().unwrap() = true;
+    call(&f, "session.send", send("earlier input", "earlier-input")).await;
+    let earlier = stored_send(&f, "earlier-input");
+    *f.host.not_forwarded.lock().unwrap() = Some(NotForwarded {
+        cause: causes::BLOCKED.into(),
+        blocked_by: Some(DeliveryId(earlier.delivery_id.clone())),
+    });
+    call(&f, "session.send", send("blocked input", "blocked-input")).await;
+    f.observe(&key()).await;
+    let blocked = stored_send(&f, "blocked-input");
+    assert!(!blocked.redelivered);
+    assert_eq!(status(&f, "blocked-input").await["state"], "pending");
+    assert_eq!(
+        receipt_of(&f, &earlier.delivery_id).unwrap().state,
+        ReceiptState::OutcomeUnknown
+    );
+    f.restart();
+    f.runner.recover().await.unwrap();
+    f.observe(&key()).await;
+    assert!(!stored_send(&f, "blocked-input").redelivered);
+    f.ledger
+        .lock()
+        .unwrap()
+        .transition(
+            &DeliveryId(earlier.delivery_id),
+            ReceiptState::Landed {
+                via: thalamus_harness::contract::LandedVia::Native,
+                evidence: LandedEvidence::HostHistory {
+                    message_id: MessageId("resolved-earlier".into()),
+                },
+            },
+            Timestamp(1),
+        )
+        .unwrap();
+    *f.host.not_forwarded.lock().unwrap() = None;
+    f.observe(&key()).await;
+    f.observe(&key()).await;
+    f.observe(&key()).await;
+    assert_eq!(received(&f, "blocked input"), 1);
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&key()).await;
+    let answer = status(&f, "blocked-input").await;
+    holds_through_restarts(&mut f, "blocked-input", "blocked input", 1, &answer).await;
+}
+
+#[tokio::test]
+async fn an_unknown_not_forwarded_cause_keeps_the_ordinary_unknown_receipt() {
+    use thalamus_harness::ledger::NotForwarded;
+    let f = fixture();
+    *f.host.not_forwarded.lock().unwrap() = Some(NotForwarded {
+        cause: "future-cause".into(),
+        blocked_by: None,
+    });
+    call(&f, "session.send", send("future proof", "future")).await;
+    let answer = status(&f, "future").await;
+    assert_eq!(answer["delivered"]["as"], "unknown", "{answer}");
+    assert!(!stored_send(&f, "future").redelivered);
+}
+
+#[tokio::test]
+async fn a_permanent_not_sent_refusal_ends_error_with_its_own_code_and_receipt() {
+    use thalamus_harness::ledger::NotForwarded;
+    let mut f = fixture();
+    *f.host.not_forwarded.lock().unwrap() = Some(NotForwarded {
+        cause: "permanent".into(),
+        blocked_by: None,
+    });
+    *f.host.not_sent_error.lock().unwrap() = Some("attachment_unreadable".into());
+    call(&f, "session.send", send("bad attachment", "permanent")).await;
+    let send = stored_send(&f, "permanent");
+    assert!(!send.redelivered);
+    let result = call(&f, "run.result", json!({"run_id": send.run_id})).await;
+    assert_eq!(result["state"], "error", "{result}");
+    assert_eq!(
+        result["error"]["provider_code"], "attachment_unreadable",
+        "{result}"
+    );
+    let answer = status(&f, "permanent").await;
+    assert_eq!(answer["delivered"]["as"], "unknown", "{answer}");
+    assert_ne!(answer["state"], "not_delivered");
+    *f.host.not_forwarded.lock().unwrap() = None;
+    *f.host.not_sent_error.lock().unwrap() = None;
+    holds_through_restarts(&mut f, "permanent", "bad attachment", 0, &answer).await;
+}
+
+#[tokio::test]
+async fn a_permanent_refusal_committed_before_a_module_crash_keeps_its_error_code() {
+    let mut f = fixture();
+    call(&f, "session.send", send("first", "first")).await;
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&key()).await;
+    assert!(f.runner.begin_intake(&key()));
+    call(&f, "session.send", send("unreadable", "crash-refusal")).await;
+    let refused = stored_send(&f, "crash-refusal");
+    let session = f.runner.session(&key()).unwrap().unwrap();
+    let request = super::super::Runner::delivery_request(&session, &refused, "unreadable").unwrap();
+    {
+        let mut ledger = f.ledger.lock().unwrap();
+        ledger.accept(request, Timestamp(1)).unwrap();
+        ledger
+            .refuse_for_good(
+                &DeliveryId(refused.delivery_id.clone()),
+                thalamus_harness::contract::DeliverError::NotAdmitted,
+                "attachment_unreadable",
+                Timestamp(2),
+            )
+            .unwrap();
+    }
+    f.restart();
+    f.runner.recover().await.unwrap();
+    f.observe(&key()).await;
+    let result = call(&f, "run.result", json!({"run_id": refused.run_id})).await;
+    assert_eq!(result["state"], "error", "{result}");
+    assert_eq!(
+        result["error"]["provider_code"], "attachment_unreadable",
+        "{result}"
+    );
+    let answer = status(&f, "crash-refusal").await;
+    holds_through_restarts(&mut f, "crash-refusal", "unreadable", 0, &answer).await;
+}
+
 /// A send whose second hand-over is refused the same way reads `not_delivered`
 /// (`handover_failed`) on every read, its run ends `error` of class `handover_failed`, its
 /// prompt and every delivery it had are retired, and the host never gets it: not on a

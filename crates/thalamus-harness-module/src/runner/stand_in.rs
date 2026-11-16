@@ -72,6 +72,9 @@ pub(crate) struct StandInHost {
     /// that can't take one for the session yet (a held Pi whose extension hasn't opened
     /// the session again).
     pub refuse_deliveries: std::sync::atomic::AtomicBool,
+    /// Refuse before forwarding, after recording the delivery, with a durable proof.
+    pub not_forwarded: Mutex<Option<thalamus_harness::ledger::NotForwarded>>,
+    pub not_sent_error: Mutex<Option<String>>,
     /// Pause one point read so a test can act while the runner waits on the host.
     pub pause_next_message: Mutex<
         Option<(
@@ -177,6 +180,8 @@ impl StandInHost {
             hold_next_handoff: Mutex::new(false),
             park_next_delivery: Mutex::new(false),
             refuse_deliveries: std::sync::atomic::AtomicBool::new(false),
+            not_forwarded: Mutex::new(None),
+            not_sent_error: Mutex::new(None),
             pause_next_message: Mutex::new(None),
             pause_next_refused_prompt: Mutex::new(None),
             failed_turn: Mutex::new(None),
@@ -594,6 +599,22 @@ impl host::Host for StandInHost {
             .receipt;
         if receipt.state != ReceiptState::Accepted {
             return Ok(receipt);
+        }
+        if let Some(code) = self.not_sent_error.lock().unwrap().clone() {
+            return self
+                .ledger
+                .lock()
+                .unwrap()
+                .refuse_for_good(&id, DeliverError::NotAdmitted, &code, now)
+                .map_err(|_| DeliverError::TransportUnavailable);
+        }
+        if let Some(proof) = self.not_forwarded.lock().unwrap().clone() {
+            return self
+                .ledger
+                .lock()
+                .unwrap()
+                .refuse_not_forwarded(&id, DeliverError::TransportUnavailable, proof, now)
+                .map_err(|_| DeliverError::TransportUnavailable);
         }
         let n = self.tick();
         let mut sessions = self.sessions.lock().unwrap();

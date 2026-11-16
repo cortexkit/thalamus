@@ -38,6 +38,8 @@ fn absent_host_metadata_preserves_legacy_receipt_bytes() {
         hold_deadline: Timestamp(100),
         updated_at: Timestamp(1),
         host_metadata: None,
+        not_forwarded: None,
+        run_error: None,
     };
     let expected = br#"{"request":{"delivery_id":"effect","session":"s","class":"steer","origin":"system_notice","text":"exact\u0000text\n","caller":{"caller":"core"},"hold_limit":null},"state":{"state":"outcome_unknown"},"accepted_at":0,"hold_deadline":100,"updated_at":1}"#;
     assert_eq!(serde_json::to_vec(&receipt).unwrap(), expected);
@@ -50,6 +52,190 @@ fn record_changes(ledger: &mut Ledger) -> Arc<std::sync::Mutex<Vec<ReceiptChange
         sink.lock().unwrap().push(change.clone())
     }));
     changes
+}
+
+#[test]
+fn not_forwarded_refusal_is_atomic_and_cannot_replace_a_later_outcome() {
+    let store = scratch_store();
+    let mut ledger = Ledger::open(store.store.clone(), HoldLimit(100)).unwrap();
+    let changes = record_changes(&mut ledger);
+    let proof = NotForwarded {
+        cause: not_forwarded_causes::HOST_UNREACHABLE.into(),
+        blocked_by: None,
+    };
+    for (id, handed) in [("accepted-proof", false), ("handed-proof", true)] {
+        let req = request(id);
+        ledger.accept(req.clone(), Timestamp(1)).unwrap();
+        if handed {
+            ledger
+                .transition(&req.delivery_id, ReceiptState::HandedToHost, Timestamp(2))
+                .unwrap();
+        }
+        changes.lock().unwrap().clear();
+        let refused = ledger
+            .refuse_not_forwarded(
+                &req.delivery_id,
+                DeliverError::TransportUnavailable,
+                proof.clone(),
+                Timestamp(3),
+            )
+            .unwrap();
+        assert_eq!(refused.not_forwarded, Some(proof.clone()));
+        assert!(refused.run_error.is_none());
+        assert_eq!(
+            refused.state,
+            ReceiptState::NotSent {
+                reason: NotSentReason::AdapterRefused {
+                    refusal: DeliverError::TransportUnavailable,
+                }
+            }
+        );
+        assert_eq!(
+            ledger.record(&req.delivery_id).unwrap(),
+            Some(refused.clone())
+        );
+        assert_eq!(changes.lock().unwrap().len(), 1);
+        assert_eq!(changes.lock().unwrap()[0].receipt, refused);
+    }
+    for (id, state) in [
+        ("unknown-proof", ReceiptState::OutcomeUnknown),
+        ("landed-proof", landed()),
+        ("ended-proof", not_sent()),
+    ] {
+        let req = request(id);
+        ledger.accept(req.clone(), Timestamp(1)).unwrap();
+        ledger
+            .transition(&req.delivery_id, ReceiptState::HandedToHost, Timestamp(2))
+            .unwrap();
+        let before = ledger
+            .transition(&req.delivery_id, state, Timestamp(3))
+            .unwrap();
+        changes.lock().unwrap().clear();
+        assert!(ledger
+            .refuse_not_forwarded(
+                &req.delivery_id,
+                DeliverError::TransportUnavailable,
+                proof.clone(),
+                Timestamp(4)
+            )
+            .is_err());
+        assert_eq!(ledger.record(&req.delivery_id).unwrap(), Some(before));
+        assert!(changes.lock().unwrap().is_empty());
+    }
+}
+
+/// Uses only the receipt API available before no-forward proofs were introduced.
+#[test]
+fn a_receipt_with_additive_not_forwarded_proof_is_readable_by_the_rollback_build() {
+    let store = scratch_store();
+    let mut ledger = Ledger::open(store.store.clone(), HoldLimit(100)).unwrap();
+    let req = request("rollback-proof");
+    ledger.accept(req.clone(), Timestamp(1)).unwrap();
+    let before = ledger
+        .transition(
+            &req.delivery_id,
+            ReceiptState::NotSent {
+                reason: NotSentReason::AdapterRefused {
+                    refusal: DeliverError::TransportUnavailable,
+                },
+            },
+            Timestamp(2),
+        )
+        .unwrap();
+    let mut value = serde_json::to_value(&before).unwrap();
+    value["not_forwarded"] = serde_json::json!({"cause":"blocked", "blocked_by":"earlier"});
+    store
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "UPDATE harness_delivery SET receipt = ?1 WHERE id = ?2",
+                params![value.to_string(), req.delivery_id.0],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let read = ledger.record(&req.delivery_id).unwrap().unwrap();
+    assert_eq!(read.state, before.state);
+    assert_eq!(read.request, before.request);
+    value.as_object_mut().unwrap().remove("not_forwarded");
+    value["run_error"] = serde_json::json!("attachment_unreadable");
+    store
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "UPDATE harness_delivery SET receipt = ?1 WHERE id = ?2",
+                params![value.to_string(), req.delivery_id.0],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let read = ledger.record(&req.delivery_id).unwrap().unwrap();
+    assert_eq!(read.state, before.state);
+    assert_eq!(read.request, before.request);
+}
+
+#[test]
+fn permanent_refusal_is_atomic_and_cannot_replace_a_later_outcome() {
+    let store = scratch_store();
+    let mut ledger = Ledger::open(store.store.clone(), HoldLimit(100)).unwrap();
+    let changes = record_changes(&mut ledger);
+    for (id, handed) in [("accepted-permanent", false), ("handed-permanent", true)] {
+        let req = request(id);
+        ledger.accept(req.clone(), Timestamp(1)).unwrap();
+        if handed {
+            ledger
+                .transition(&req.delivery_id, ReceiptState::HandedToHost, Timestamp(2))
+                .unwrap();
+        }
+        changes.lock().unwrap().clear();
+        let refused = ledger
+            .refuse_for_good(
+                &req.delivery_id,
+                DeliverError::NotAdmitted,
+                "attachment_unreadable",
+                Timestamp(3),
+            )
+            .unwrap();
+        assert!(refused.not_forwarded.is_none());
+        assert_eq!(refused.run_error.as_deref(), Some("attachment_unreadable"));
+        assert_eq!(
+            refused.state,
+            ReceiptState::NotSent {
+                reason: NotSentReason::AdapterRefused {
+                    refusal: DeliverError::NotAdmitted
+                }
+            }
+        );
+        assert_eq!(
+            ledger.record(&req.delivery_id).unwrap(),
+            Some(refused.clone())
+        );
+        assert_eq!(changes.lock().unwrap().len(), 1);
+        assert_eq!(changes.lock().unwrap()[0].receipt, refused);
+    }
+    for (id, state) in [
+        ("unknown-permanent", ReceiptState::OutcomeUnknown),
+        ("landed-permanent", landed()),
+        ("ended-permanent", not_sent()),
+    ] {
+        let req = request(id);
+        ledger.accept(req.clone(), Timestamp(1)).unwrap();
+        ledger
+            .transition(&req.delivery_id, ReceiptState::HandedToHost, Timestamp(2))
+            .unwrap();
+        let before = ledger
+            .transition(&req.delivery_id, state, Timestamp(3))
+            .unwrap();
+        changes.lock().unwrap().clear();
+        assert!(ledger
+            .refuse_for_good(
+                &req.delivery_id,
+                DeliverError::NotAdmitted,
+                "attachment_unreadable",
+                Timestamp(4)
+            )
+            .is_err());
+        assert_eq!(ledger.record(&req.delivery_id).unwrap(), Some(before));
+        assert!(changes.lock().unwrap().is_empty());
+    }
 }
 
 #[test]
@@ -561,6 +747,8 @@ fn insert_raw(connection: &Connection, id: &str, state: &ReceiptState) {
         hold_deadline: Timestamp(100),
         updated_at: Timestamp(0),
         host_metadata: None,
+        not_forwarded: None,
+        run_error: None,
     };
     connection
         .execute(
