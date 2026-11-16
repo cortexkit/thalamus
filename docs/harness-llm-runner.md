@@ -41,11 +41,10 @@ in the runner as `["idle_start"]`, answering `pending` with a `submission_id` an
 run yet, and starts its own turn once the active turn ends. On OpenCode 2 and Claude Code,
 idle and first legacy sends keep their immediate start and run identity; Pi also uses the
 internal ordered queue for idle legacy sends. `send_promote` (`session.promote`, "Send
-now") is built on this queue but not declared yet: the op refuses `unsupported` until it
-passes every promotion case of the conformance kit. Once declared, it moves a queued send
-into the active turn at its next step; if that turn ends before the step, the send starts
-the next turn instead, and a send already delivered is answered `delivered` without
-advancing its run or transcript.
+now") is built on this queue and declared on all three hosts. It moves a queued send into
+the active turn at its next step; if that turn ends before the step, the send starts the
+next turn instead, and a send already delivered is answered `delivered` without advancing
+its run or transcript.
 
 Legacy queue records persisted by older builds keep their original host handoff;
 promoting one still answers `delivered`, never resending words that may already have

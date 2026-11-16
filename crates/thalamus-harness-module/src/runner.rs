@@ -985,11 +985,8 @@ pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
 }
 
 /// Whether this build declares `send_promote` and serves `session.promote` (llm-runner
-/// §9.24). A shipping build doesn't yet: the runner passes the conformance kit's promotion
-/// cases except one, whose kit check races the queued send's own turn (it compares the
-/// run before that turn has ended); the kit is being fixed. The module's own tests
-/// declare it, so the op stays covered until the fixed kit passes.
-const SEND_PROMOTE_DECLARED: bool = cfg!(test);
+/// §9.24): every build does, now that the conformance kit's promotion cases pass.
+const SEND_PROMOTE_DECLARED: bool = true;
 
 /// Older send readers retry unknown refusal reasons. Keep permanent host refusals on
 /// their ordinary receipts until every reader understands that `host_refused` must
