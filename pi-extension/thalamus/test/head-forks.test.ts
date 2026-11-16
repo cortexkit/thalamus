@@ -16,7 +16,7 @@ const msg = (role: string, text: string) => ({ role, content: [{ type: "text", t
 test("the base is the newest kept request sent by the fork's preparation", () => {
   const kept = createKeptRequests(3);
   for (const time of [10, 20, 30, 40]) {
-    kept.keep("ses", { at: time, messages: [], leaf: `e${time}`, model: MODEL as never, thinking: undefined, turnNotes: [] });
+    kept.keep("ses", { at: time, systemText: undefined, messages: [], leaf: `e${time}`, model: MODEL as never, thinking: undefined, turnNotes: [] });
   }
   assert.equal(kept.sentBy("ses", 35)?.leaf, "e30");
   assert.equal(kept.sentBy("ses", 40)?.leaf, "e40");
@@ -44,7 +44,7 @@ test("the head's finished answer joins the base only when it is stored by prepar
 
 // A head with one kept request, a module that hands out one question, and a model that
 // answers it; what each was given.
-async function forked({ take, keptAt = 100 }: { take?: Partial<ForkTake>; keptAt?: number } = {}) {
+async function forked({ take, keptAt = 100, systemText }: { take?: Partial<ForkTake>; keptAt?: number; systemText?: string } = {}) {
   const pi = fakePi();
   const commands = pi.commands;
   Object.assign(pi, { getThinkingLevel: () => "high", getSettings: () => ({}) });
@@ -62,6 +62,12 @@ async function forked({ take, keptAt = 100 }: { take?: Partial<ForkTake>; keptAt
   let now = keptAt;
   const forks = registerForks(pi, {
     connection: (id) => (id === "ses" ? connection : undefined),
+    systemText: () => systemText,
+    // pi-ai's replay, as far as these messages need it: one system message's tools.
+    currentSystemMessage: async () => (messages) => {
+      const system = messages.find((message) => message.role === "system") as unknown as { toolsAdded?: unknown; timestamp?: number } | undefined;
+      return system ? ({ role: "system", content: "", toolsAdded: system.toolsAdded, timestamp: system.timestamp } as unknown as AgentMessage) : undefined;
+    },
     turnNotes: () => [{ after_tool_use_id: "c0", text: "note" }],
     kept: createKeptRequests(),
     convertToLlm: async () => (messages) => messages,
@@ -80,7 +86,7 @@ async function forked({ take, keptAt = 100 }: { take?: Partial<ForkTake>; keptAt
       },
     },
   };
-  const sent = [msg("system", "prompt"), msg("user", "u1")];
+  const sent = [{ ...msg("system", "prompt"), toolsAdded: [{ name: "t" }], timestamp: 5 } as unknown as AgentMessage, msg("user", "u1")];
   await pi.emit("context_with_system", { type: "context_with_system", messages: sent }, ctx);
   now = 1_000;
   await commands.get("thalamus-fork")!.handler("fork_1 1", ctx);
@@ -115,4 +121,12 @@ test("a fork on another model than its base's is refused", async () => {
   const { answers, calls } = await forked({ take: { model: { provider: "anthropic", id: "claude-y" } } });
   assert.equal(calls.length, 0);
   assert.equal((answers[0] as { refused: { code: string } }).refused.code, "fork_base_unavailable");
+});
+
+test("a run's own system text leads the fork's request, as Pi puts it in front of the head's", async () => {
+  const { calls, sent } = await forked({ systemText: "Frozen plan text" });
+  const [head, ...rest] = calls[0]!.context.messages;
+  assert.deepEqual(head, { role: "system", content: "Frozen plan text", toolsAdded: [{ name: "t" }], timestamp: 5 });
+  assert.equal(rest[0], sent[1], "the conversation follows as the same objects");
+  assert.ok(!rest.some((message) => message.role === "system"), "no other system message goes out");
 });

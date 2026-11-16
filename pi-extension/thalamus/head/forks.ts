@@ -31,6 +31,9 @@ type ThinkingLevel = ReturnType<ExtensionAPI["getThinkingLevel"]>;
 
 export type KeptRequest = {
   at: number;
+  // The run's system text, which Pi puts in the request's leading system message after
+  // every extension handler (below), or nothing when the run kept Pi's own prompt.
+  systemText: string | undefined;
   messages: readonly AgentMessage[];
   leaf: string | undefined;
   model: PiModel;
@@ -100,6 +103,10 @@ export function answerAfter(entries: Entries, leaf: string | undefined, prepared
 export type ForkDeps = {
   // The connection of an attached head, or nothing.
   connection: (session: string) => HeadConnection | undefined;
+  // The system text of the session's current run (head/tools.ts).
+  systemText: (session: string) => string | undefined;
+  // pi-ai's replay of a transcript's system messages into one (head/step.ts).
+  currentSystemMessage: () => Promise<(messages: AgentMessage[]) => AgentMessage | undefined>;
   // The turn notes the module listed for the session's newest request.
   turnNotes: (session: string) => TurnNote[];
   kept: KeptRequests;
@@ -112,7 +119,7 @@ export type ForkDeps = {
 const refused = (code: string, message: string) => ({ refused: { code, message } });
 
 export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
-  const { connection, turnNotes, kept, convertToLlm, onError = () => {}, now = Date.now } = deps;
+  const { connection, systemText, currentSystemMessage, turnNotes, kept, convertToLlm, onError = () => {}, now = Date.now } = deps;
   // The fork's questions and answers as they went out, by fork, so the next question
   // repeats them byte for byte. Rebuilt from the module's text after a restart.
   const branches = new Map<string, AgentMessage[]>();
@@ -145,7 +152,8 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
     try {
       const question = userMessage(take.question, now());
       const branch = branchOf(forkId, take, model);
-      const messages = [...base.messages, ...(after.answer ? [after.answer] : []), ...branch, question];
+      const sent = await asSent(base);
+      const messages = [...sent, ...(after.answer ? [after.answer] : []), ...branch, question];
       const llm = await (await convertToLlm())(messages as AgentMessage[]);
       const settings = pi.getSettings();
       // `cortexkitFork` is ours, not Pi's: Pi passes unknown options through to the
@@ -172,6 +180,23 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
     }
   }
 
+  // The request's messages as Pi sent them. The extensions' handlers see the transcript
+  // before Pi applies a run's own system text (`before_agent_start`); Pi then sends one
+  // leading system message holding that text and the current tool declarations, followed
+  // by every message that isn't a system message (Pi 1.5.0
+  // `_installAgentForcedPromptProjection`). The same is done here.
+  async function asSent(base: KeptRequest): Promise<readonly AgentMessage[]> {
+    if (base.systemText === undefined) return base.messages;
+    const current = (await currentSystemMessage())(base.messages as AgentMessage[]) as
+      (AgentMessage & { toolsAdded?: unknown; timestamp?: number }) | undefined;
+    const head = {
+      role: "system", content: base.systemText,
+      ...(current?.toolsAdded ? { toolsAdded: current.toolsAdded } : {}),
+      timestamp: current?.timestamp ?? base.at,
+    } as unknown as AgentMessage;
+    return [head, ...base.messages.filter((message) => message.role !== "system")];
+  }
+
   // The fork's earlier questions and answers: the objects that went out, while this Pi
   // still holds them and they are the ones the module lists; otherwise rebuilt from the
   // module's text.
@@ -191,7 +216,7 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
       if (!id || !connection(id) || !Array.isArray(event?.messages) || !ctx.model) return undefined;
       const thinking = pi.getThinkingLevel();
       kept.keep(id, {
-        at: now(), messages: event.messages, leaf: ctx.sessionManager.getLeafEntry?.()?.id,
+        at: now(), messages: event.messages, systemText: systemText(id), leaf: ctx.sessionManager.getLeafEntry?.()?.id,
         model: ctx.model, thinking, turnNotes: turnNotes(id).map((note) => ({ ...note })),
       });
     } catch (error) {

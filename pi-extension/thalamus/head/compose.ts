@@ -260,15 +260,18 @@ export function registerManagedHead(pi: ExtensionAPI, {
   setUp = { tools: tools.attached, window: windowHooks.attached };
   // Registered after the plan tools, whose request check runs first (head/forks.ts).
   const kept = createKeptRequests();
+  const loaded = <Name extends "convertToLlm" | "currentSystemMessage">(name: Name) => async () => {
+    const helper = [...helpers.values()].find((pieces) => pieces[name])?.[name];
+    if (!helper) throw Object.assign(new Error("pi_helper_missing"), { code: "pi_helper_missing" });
+    return helper as NonNullable<PiHelpers[Name]>;
+  };
   const forks = registerForks(pi, {
     connection: (id) => managed.session(id)?.connection,
+    systemText: tools.systemText,
+    currentSystemMessage: loaded("currentSystemMessage"),
     turnNotes: (id) => turnNotes.get(id) ?? [],
     kept,
-    convertToLlm: async () => {
-      const convert = [...helpers.values()].find((loaded) => loaded.convertToLlm)?.convertToLlm;
-      if (!convert) throw Object.assign(new Error("pi_helper_missing"), { code: "pi_helper_missing" });
-      return convert;
-    },
+    convertToLlm: loaded("convertToLlm"),
     onError,
   });
   registerPreUser(pi, { session: (id) => managed.session(id), onError });

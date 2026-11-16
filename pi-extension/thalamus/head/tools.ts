@@ -402,5 +402,11 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
       surfaces.set(id, effective);
     }
   });
-  return { attached };
+  // The system text the session's current run went out with (`before_agent_start`
+  // above), for a fork's copy of one of its requests (head/forks.ts).
+  const systemText = (id: string) => {
+    const text = surfaces.get(id)?.system_text;
+    return typeof text === "string" ? text : undefined;
+  };
+  return { attached, systemText };
 }
