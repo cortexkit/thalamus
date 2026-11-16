@@ -663,6 +663,7 @@ impl Runner {
         send.send_id.clone()
     }
 
+
     /// The reply to a send, from the records as they stand now: the state of its run,
     /// and its delivery receipt, which only moves forward.
     pub(super) fn reply_for(
@@ -705,7 +706,10 @@ impl Runner {
                     .is_none_or(|d| d.r#as == delivered_as::PENDING))
                 || awaiting_ordered_steer)
         {
-            let mut reply = json!({"state": "pending", "submission_id": Self::submission_id(send)});
+            let mut reply = json!({"state": "pending"});
+            if names_submission(session) {
+                reply["submission_id"] = json!(Self::submission_id(send));
+            }
             if send.first {
                 reply["baseline"] = json!(session.baseline);
             }
@@ -723,9 +727,13 @@ impl Runner {
                     .with_run_id(&run.run_id)
             }
             Some(run) if run.state == "pending" => {
-                SendReply::new(cortexkit_role_llm_runner::send::states::PENDING)
-                    .with_submission_id(Self::submission_id(send))
-                    .with_run_id(&run.run_id)
+                let reply = SendReply::new(cortexkit_role_llm_runner::send::states::PENDING)
+                    .with_run_id(&run.run_id);
+                if names_submission(session) {
+                    reply.with_submission_id(Self::submission_id(send))
+                } else {
+                    reply
+                }
             }
             Some(run) if run.terminal() => {
                 SendReply::new(cortexkit_role_llm_runner::send::states::FINISHED)
@@ -3652,4 +3660,11 @@ mod launch_refusal_tests {
             );
         }
     }
+}
+
+/// Whether a `pending` reply in `session` names the send's `submission_id`: exactly when
+/// its harness declares `retract`, the one use of the id (llm-runner §9). Later answers
+/// report the delivery and its run, never the submission.
+fn names_submission(session: &SessionRecord) -> bool {
+    crate::runner::declares_group(&session.harness, groups::RETRACT)
 }

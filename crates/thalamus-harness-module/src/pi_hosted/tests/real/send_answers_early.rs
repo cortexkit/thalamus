@@ -49,6 +49,8 @@ async fn real_hosted_pi_first_send_answers_pending_then_runs_the_turn() {
     assert_eq!(reply["state"], "pending", "{text}");
     assert!(reply["run_id"].is_string(), "{text}");
     assert!(reply.get("delivered").is_none(), "{text}");
+    // Pi doesn't declare `retract`, so its pending replies name no submission (llm-runner §9).
+    assert!(reply.get("submission_id").is_none(), "{text}");
     if let Some(dir) = std::env::var_os("THALAMUS_SEND_EARLY_RECORD_DIR") {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(Path::new(&dir).join("02-pi-send-reply.json"), &text).unwrap();
