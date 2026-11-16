@@ -186,10 +186,12 @@ impl Runner {
         // upload attachments for its sends. In llm-runner 0.6.4 the head's `sender`
         // member is the calling sender's own grant, and its `input` tells a sender what
         // a send can carry before it uploads. None of these reveal history; every
-        // history read stays refused below.
+        // history read stays refused below. It may also promote its own queued send,
+        // which checks its steer grant itself (`runner::promote`).
         if matches!(
             method,
             ops::SESSION_SEND
+                | ops::SESSION_PROMOTE
                 | ops::SEND_STATUS
                 | ops::SESSION_SEND_STATUS
                 | ops::SESSION_HEAD

@@ -50,6 +50,7 @@ mod output_refs;
 pub mod plan;
 pub(crate) mod plan_notes;
 mod plan_view;
+mod promote;
 pub(crate) mod read;
 mod record_patch;
 mod recovery;
@@ -345,6 +346,9 @@ pub const GROUPS_PI: &[&str] = &[
     // A steer joins the running turn: Pi takes it as a delivery its extension claims
     // and hands to Pi's model loop as a steer.
     groups::STEER,
+    // A person's message queued behind the running turn joins that turn on
+    // `session.promote`, as Pi's RPC `steer` (`runner::promote`).
+    groups::SEND_PROMOTE,
     // A run is cancelled by stopping Pi's turn over Pi's RPC pipe (`clear_queue`, then
     // `abort`), by its owner or by a sender the plan names with `interrupt` (an app's
     // Stop).
@@ -543,6 +547,7 @@ pub const OPS_PI: &[&str] = &[
     // A Thalamus extension, not an llm-runner op: core moves a held head to Broca with it.
     export::SESSION_EXPORT,
     ops::SESSION_STOP_ALL,
+    ops::SESSION_PROMOTE,
 ];
 
 /// OpenCode 2's groups: what its host, its plugin and the shared runner serve end to end
@@ -692,6 +697,9 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // `session.stop_all` ends the turn as an immediate Stop does, then asks every tool
     // provider of the plan to stop what it runs for the session (`runner::stop_all`).
     groups::STOP_ALL,
+    // A person's message queued behind the running turn joins that turn at its next step
+    // on `session.promote`, as OpenCode 2's own `steer` delivery (`runner::promote`).
+    groups::SEND_PROMOTE,
     // A fork answers side questions against the head's last served request in an empty
     // child session of the head, which shares the head's prompt cache: the plugin
     // rebuilds the head's request, checks it against the digest recorded when it was
@@ -737,6 +745,7 @@ pub const OPS_OPENCODE2: &[&str] = &[
     // A Thalamus extension, not an llm-runner op: core moves a held head to Broca with it.
     export::SESSION_EXPORT,
     ops::SESSION_STOP_ALL,
+    ops::SESSION_PROMOTE,
     ops::SESSION_FORK_PREPARE,
     ops::SESSION_FORK_ASK,
     ops::SESSION_FORK_END,
@@ -872,6 +881,10 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // stored, every tool provider of the plan is asked to stop what it runs for this
     // session (`runner::stop_all`). Other sessions of the module, of any harness, go on.
     groups::STOP_ALL,
+    // A person's message queued behind the running turn joins that turn on
+    // `session.promote`, as a stdin line Claude Code takes in after the current tool
+    // result (`runner::promote`).
+    groups::SEND_PROMOTE,
     // A send's uploads go into its stdin prompt after its text, each as an image or
     // document block holding the upload's bytes (`claude_code::stream::media_block`); a
     // type outside those blocks is refused by name when the send is accepted. A send may
@@ -923,6 +936,7 @@ pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::SESSION_REFRESH_POLICY,
     ops::SESSION_FLUSH_PREFIX,
     ops::SESSION_STOP_ALL,
+    ops::SESSION_PROMOTE,
     ops::SESSION_UPLOAD_BEGIN,
     ops::SESSION_UPLOAD_APPEND,
     ops::SESSION_UPLOAD_STATUS,
@@ -2632,6 +2646,12 @@ impl Runner {
         if !self.serves_method(binding.harness(), method) {
             return Err(Refusal::invalid("method"));
         }
+        // A harness without `send_promote` refuses the op as the contract names, before
+        // anything is read or written (llm-runner §9.24).
+        if method == ops::SESSION_PROMOTE && !declares_group(binding.harness(), groups::SEND_PROMOTE)
+        {
+            return Err(promote::unsupported());
+        }
         // Fork operations admit their own callers, the principals a plan lists in
         // `fork_callers`, and never write the head's session (`runner::fork`).
         if fork::OPS.contains(&method) && declares_group(binding.harness(), groups::FORK_ANSWER) {
@@ -2937,6 +2957,9 @@ impl Runner {
             }
             ops::SESSION_STOP_ALL => {
                 Box::pin(async move { text(Box::pin(self.stop_all(binding, &params)).await?) })
+            }
+            ops::SESSION_PROMOTE => {
+                Box::pin(async move { text(Box::pin(self.promote(binding, &params)).await?) })
             }
             // Subscriptions stream; the wire serves them through `subscribe`.
             ops::SESSION_SUBSCRIBE => Box::pin(async { Err(Refusal::invalid("method")) }),

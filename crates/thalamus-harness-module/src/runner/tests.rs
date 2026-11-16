@@ -32,6 +32,8 @@ mod plan_notes_tests;
 mod plan_view_tests;
 #[path = "tests_projections.rs"]
 mod projections;
+#[path = "tests_promote.rs"]
+mod promote_tests;
 #[path = "tests_recovery.rs"]
 mod recovery;
 #[path = "tests_retention.rs"]

@@ -568,7 +568,7 @@ pub(crate) fn refuse_after_launch(session_ref: &str) {
 }
 
 impl Runner {
-    fn existing_send(
+    pub(super) fn existing_send(
         &self,
         binding: &Binding,
         session: Option<&SessionRecord>,

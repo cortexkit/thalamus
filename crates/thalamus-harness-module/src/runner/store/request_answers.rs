@@ -7,6 +7,11 @@
 //! earlier plan, is never replayed, and the request is computed again. Payloads are never
 //! compared. Its own namespace, so a build without it still opens the store and never
 //! reads it.
+//!
+//! The same table keeps each `session.promote` answer (llm-runner §9.24) under a route
+//! naming its caller, with no epoch or plan, and never prunes it
+//! ([`Tx::keep_promote_answer`]): a build that doesn't serve the op never asks for those
+//! rows, so they need no schema change.
 use super::*;
 
 pub(crate) const NAMESPACE: &str = "runner_request_answers";
@@ -25,6 +30,12 @@ pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
         return Err("runner request-answers schema ahead".into());
     }
     Ok(())
+}
+
+/// The route `caller`'s `session.promote` answers are kept under. Plugin routes are plain
+/// names, so a JSON array never collides with one.
+fn promote_route(caller: &str) -> String {
+    serde_json::json!(["session.promote", caller]).to_string()
 }
 
 impl Tx<'_> {
@@ -96,6 +107,56 @@ impl Tx<'_> {
             params![self.session_ref, route, request_id],
         )?;
         Ok(())
+    }
+
+    /// The first answer kept for `caller`'s `session.promote` request `request_id` in this
+    /// session ([`Self::keep_promote_answer`]), if one was.
+    pub(crate) fn promote_answer(
+        &self,
+        caller: &str,
+        request_id: &str,
+    ) -> rusqlite::Result<Option<Value>> {
+        let stored: Option<String> = self
+            .tx
+            .query_row(
+                "SELECT answer FROM harness_runner_request_answers WHERE session_ref=?1 AND route=?2 AND request_id=?3",
+                params![self.session_ref, promote_route(caller), request_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        stored
+            .map(|answer| {
+                serde_json::from_str(&answer).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })
+            })
+            .transpose()
+    }
+
+    /// Keep `answer` as `caller`'s first answer to `session.promote` request `request_id`,
+    /// unless one is kept already: then that first one stays, and is returned. A promotion
+    /// answer must be replayed unchanged for as long as the session lives (llm-runner
+    /// §9.24), so unlike a plugin's request answer it is kept under no restore epoch or
+    /// plan, and never pruned; it goes with the session's other rows. Its route names the
+    /// caller, so two senders' request ids never meet.
+    pub(crate) fn keep_promote_answer(
+        &self,
+        caller: &str,
+        request_id: &str,
+        answer: &Value,
+        now: u64,
+    ) -> rusqlite::Result<Value> {
+        self.tx.execute(
+            "INSERT OR IGNORE INTO harness_runner_request_answers(session_ref,route,request_id,answer,restore_epoch,plan_identity,stored_at) VALUES (?1,?2,?3,?4,NULL,NULL,?5)",
+            params![self.session_ref, promote_route(caller), request_id, answer.to_string(), now as i64],
+        )?;
+        Ok(self
+            .promote_answer(caller, request_id)?
+            .unwrap_or_else(|| answer.clone()))
     }
 
     /// Keep `answer`, under plan generation `plan`, as the answer to the request of this

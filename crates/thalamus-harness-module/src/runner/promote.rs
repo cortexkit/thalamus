@@ -1,0 +1,238 @@
+//! `session.promote` (llm-runner `send_promote`, §9.24): a person's message queued behind
+//! the running turn goes into that turn at its next step boundary instead, as a steer
+//! would ("Send now"). The send keeps its id, words and receipt; only its delivery moves.
+//!
+//! The runner promotes the queued sends it holds itself: delivery-list sends still
+//! waiting for a boundary (`delivery_order`), which is how the apps send a person's
+//! message. Promoting one makes the choice the next observation would make for a list
+//! led by `steer`: the send joins the active run as an ordered steer, in the same write
+//! that records the answer, and each host's ordered-steer handoff then gives it to the
+//! model as a user message of its own. Its list itself is left as sent, so a run that
+//! stops before the steer reaches the host returns it to the queue under that list
+//! (`requeue_unlanded_steer`), and it starts the next turn as it would have without the
+//! promotion.
+//!
+//! A send given the legacy string `queue`, `steer` or `interrupt` was handed to its host
+//! when it was accepted (OpenCode 2 parks it in the session's inbox, Claude Code reads it
+//! from stdin, Pi's delivery waits until Pi is quiet), so the runner holds nothing it
+//! could move: it answers `delivered`, which tells the caller not to send those words
+//! again.
+use super::*;
+use cortexkit_role_llm_runner::{
+    delivery_order::{self as order, Mode},
+    promote::{self as contract, PromoteReason, PromoteReply},
+    send::{delivered_as, Delivery},
+};
+
+/// What a promotion found the send to be, before anything is written.
+enum Found {
+    /// A runner-held queued send and the active run it joins.
+    Promote(Box<SendRecord>, String),
+    /// Every other answer, which changes nothing.
+    Answer(PromoteReply),
+}
+
+impl Runner {
+    pub(super) async fn promote(
+        &self,
+        binding: &Binding,
+        params: &Value,
+    ) -> Result<Value, Refusal> {
+        let answer = self.promote_send(binding, params).await;
+        // One line per request, refused ones included: who asked, for which send, and
+        // what it was answered.
+        let session = binding.session_ref().unwrap_or_else(|_| "-".to_owned());
+        let outcome = match &answer {
+            Ok(reply) => reply.to_string(),
+            Err(refusal) => format!("refused {}", refusal.code),
+        };
+        tracing::info!(target: "runner", session = %session, caller = ?binding.attested(),
+            send_id = ?params.get("send_id"), outcome = %outcome, "session.promote");
+        answer
+    }
+
+    async fn promote_send(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {
+        // Dispatch refuses the op on a harness that doesn't declare the group; checked
+        // again here so no other path can reach the work below without it.
+        if !declares_group(binding.harness(), groups::SEND_PROMOTE) {
+            return Err(unsupported());
+        }
+        let request = contract::check_request(params.as_object().unwrap_or(&Map::new()))
+            .map_err(Refusal::invalid)?;
+        let session_ref = binding.session_ref()?;
+        let caller = delivery::sender(binding)?;
+        // Promotions and sends of one session are decided one at a time, so a send that
+        // would supersede this one by its dedupe key is either before it or after it.
+        let _gate = self.send_gate(&session_ref).await;
+        let mut guard = Some(self.lock(&session_ref).await);
+        let session = self
+            .session(&session_ref)?
+            .ok_or_else(|| Refusal::not_owner(None))?;
+        // Admitted as a steer is by `session.send`: the owner, or a sender the current
+        // plan grants a steer. Checked on every request, a repeated one included, so a
+        // sender whose grant was taken away gets no stored answer.
+        if !session.owner.admits(binding)
+            && order::admit_delivery(&caller, Some(""), &session.senders, Delivery::Steer).is_err()
+        {
+            return Err(Refusal::not_owner(Some(&session.owner)));
+        }
+        if let Some(first) = self.store.read(&session_ref, |tx| {
+            tx.promote_answer(&caller, &request.request_id)
+        })? {
+            if first["send_id"] != request.send_id.as_str() {
+                return Err(Refusal::new(
+                    errors::REQUEST_ID_REUSE,
+                    "request_id was used to promote another send",
+                    Some(json!({"field": "send_id"})),
+                ));
+            }
+            return Ok(first["reply"].clone());
+        }
+        // The runs and receipts as the host has them now: a turn that already ended is
+        // not one to join.
+        self.observe_locked(&session_ref, &mut guard).await;
+        let session = self
+            .session(&session_ref)?
+            .ok_or_else(|| Refusal::transient("session record missing"))?;
+        let found = match self.existing_send(binding, Some(&session), &request.send_id)? {
+            None => Found::Answer(PromoteReply::NotQueued),
+            Some(send) => self.promotion_of(&session_ref, &session, send)?,
+        };
+        let now = self.now();
+        let kept = |reply: &PromoteReply| {
+            json!({"send_id": request.send_id,
+                "reply": serde_json::to_value(reply).expect("a promote reply is JSON")})
+        };
+        let stored = match found {
+            Found::Answer(reply) => self.store.write(&session_ref, |tx| {
+                tx.keep_promote_answer(&caller, &request.request_id, &kept(&reply), now)
+            })?,
+            Found::Promote(mut send, run_id) => {
+                let chosen_from = send.delivery_id.clone();
+                join_as_steer(&mut send, &run_id);
+                let stored = self.store.write(&session_ref, |tx| {
+                    // Decided under the session's lock against what the store holds, so
+                    // the move and its answer are written together or not at all.
+                    let still_queued = tx
+                        .send::<SendRecord>(&send.send_id)?
+                        .is_some_and(|stored| runner_held(&stored, &session));
+                    let run_active = tx
+                        .run::<RunRecord>(&run_id)?
+                        .is_some_and(|run| run.state == "active");
+                    if !still_queued || !run_active {
+                        return Ok(None);
+                    }
+                    tx.put_send(&send.send_id, &*send)?;
+                    if send.delivery_id != chosen_from {
+                        tx.copy_send_uploads(&chosen_from, &send.delivery_id)?;
+                    }
+                    tx.join_run(&run_id, &send.send_id)?;
+                    tx.event(json!({"event": "send_promoted", "send_id": send.send_id,
+                        "run_id": run_id}));
+                    tx.keep_promote_answer(
+                        &caller,
+                        &request.request_id,
+                        &kept(&PromoteReply::Promoted),
+                        now,
+                    )
+                    .map(Some)
+                })?;
+                let Some(stored) = stored else {
+                    // The lock is held from the read to this write, so only a store that
+                    // changed under it gets here.
+                    return Err(Refusal::transient(
+                        "the send or its run changed while the promotion was decided",
+                    ));
+                };
+                // Hand the steer to the host now, as the next observation would, so it
+                // reaches the running turn's next step.
+                self.observe_locked(&session_ref, &mut guard).await;
+                stored
+            }
+        };
+        Ok(stored["reply"].clone())
+    }
+
+    /// The answer for `send` as it stands, or the run a runner-held queued send joins.
+    fn promotion_of(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        send: SendRecord,
+    ) -> Result<Found, Refusal> {
+        if send.state != SendState::Accepted {
+            // Withdrawn, superseded by a newer send under its dedupe key, or expired: it
+            // ended without being delivered.
+            return Ok(Found::Answer(PromoteReply::NotQueued));
+        }
+        match send.delivered.as_ref().map(|d| d.r#as.as_str()) {
+            Some(delivered_as::STEP | delivered_as::TURN) => {
+                return Ok(Found::Answer(PromoteReply::Delivered));
+            }
+            // `pending` is still deliverable; every other receipt (`unknown`, `not_sent`)
+            // confirms nothing, and the send is no longer waiting to be sent.
+            None | Some(delivered_as::PENDING) => {}
+            Some(_) => return Ok(Found::Answer(PromoteReply::NotQueued)),
+        }
+        if !runner_held(&send, session) {
+            // Chosen for a boundary already (it joined the running turn, or started one
+            // of its own), or handed to the host when it was accepted.
+            return Ok(Found::Answer(PromoteReply::Delivered));
+        }
+        let active = self.store.read(session_ref, |tx| {
+            Ok(tx
+                .live_runs::<super::read::RunMeta>()?
+                .into_iter()
+                .rev()
+                .find(|run| run.lineage == session.lineage && run.state == "active")
+                .map(|run| run.run_id))
+        })?;
+        Ok(match active {
+            Some(run_id) => Found::Promote(Box::new(send), run_id),
+            None => Found::Answer(PromoteReply::NotPromoted {
+                reason: PromoteReason::NoActiveRun,
+            }),
+        })
+    }
+}
+
+/// Whether `send` is a queued send the runner itself still holds: a delivery-list send of
+/// the session's current history line, accepted, not yet chosen for any boundary, and not
+/// being withdrawn.
+fn runner_held(send: &SendRecord, session: &SessionRecord) -> bool {
+    send.state == SendState::Accepted
+        && send.lineage == session.lineage
+        && send.delivery.is_empty()
+        && send
+            .ordered
+            .as_ref()
+            .is_some_and(|order| !order.withdraw_requested)
+        && send
+            .delivered
+            .as_ref()
+            .is_none_or(|d| d.r#as == delivered_as::PENDING)
+}
+
+/// Make `send`, a runner-held queued send, an ordered steer joining run `run_id`: the
+/// choice an observation makes for a delivery list whose first mode is `steer` while a
+/// run is active (`observe_inner`), under the `:join` delivery a joining send is handed
+/// over with.
+fn join_as_steer(send: &mut SendRecord, run_id: &str) {
+    if let Some(order) = send.ordered.as_mut() {
+        order.landed_as = Some(Mode::Steer);
+    }
+    send.delivery = "steer".into();
+    send.run_id = run_id.to_owned();
+    if let Some(base) = send.delivery_id.strip_suffix(":start") {
+        send.delivery_id = format!("{base}:join");
+    }
+}
+
+/// The refusal for a session whose harness doesn't declare `send_promote` (§9.24).
+pub(super) fn unsupported() -> Refusal {
+    Refusal::new(
+        errors::UNSUPPORTED,
+        "this session's harness does not declare send_promote",
+        None,
+    )
+}
