@@ -71,6 +71,8 @@ pub mod signed_floor;
 mod steer_rows;
 pub(crate) mod step_asks;
 mod step_events;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_queue;
 pub(crate) use step_events::causes::Facts as StepCauseFacts;
 mod step_transform;
 pub(crate) mod steps;
@@ -983,11 +985,8 @@ pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
 }
 
 /// Whether this build declares `send_promote` and serves `session.promote` (llm-runner
-/// §9.24). A shipping build doesn't yet: queued sends now wait in the runner, but the
-/// conformance kit's promotion cases don't all pass (promoting a send whose turn already
-/// ended, and a promoted send whose run ends before its step). The module's own tests
-/// declare it, so the op stays covered until those pass.
-const SEND_PROMOTE_DECLARED: bool = cfg!(test);
+/// §9.24), in both shipping builds and tests.
+const SEND_PROMOTE_DECLARED: bool = true;
 
 /// `list`, a host's ops or capability groups, as this build declares them: without
 /// `send_promote` and `session.promote` unless [`SEND_PROMOTE_DECLARED`]. Anything that
@@ -2804,6 +2803,10 @@ impl Runner {
             }
         }
         send_clock::mark("admit");
+        // Promotion of a delivered send is a stored answer, not a request to advance
+        // its run or transcript. Unresolved sends still need the current host boundary.
+        let delivered_promotion =
+            method == ops::SESSION_PROMOTE && self.promotion_delivered(binding, &params)?;
         if method == ops::SESSION_ADOPT {
             // Adopt reads nothing of the history but where it stands, and a head moved in
             // with a long history is still being taken in when its owner adopts it: that
@@ -2814,6 +2817,7 @@ impl Runner {
             let wait = deadline.min(tokio::time::Instant::now() + ADOPT_CATCH_UP_WAIT);
             self.adopt_catch_up(&binding.session_ref()?, wait).await;
         } else if method != ops::ROLE_DESCRIBE
+            && !delivered_promotion
             && !(held_recovering && matches!(method, ops::RUN_CANCEL | ops::SESSION_STOP_ALL))
         {
             let reference = binding.session_ref()?;

@@ -32,6 +32,20 @@ enum Found {
 }
 
 impl Runner {
+    pub(super) fn promotion_delivered(
+        &self,
+        binding: &Binding,
+        params: &Value,
+    ) -> Result<bool, Refusal> {
+        let Some(send_id) = params.get("send_id").and_then(Value::as_str) else {
+            return Ok(false);
+        };
+        let session = self.session(&binding.session_ref()?)?;
+        Ok(self
+            .existing_send(binding, session.as_ref(), send_id)?
+            .is_some_and(|send| send.delivered.as_ref().is_some_and(Delivered::is_delivered)))
+    }
+
     pub(super) async fn promote(
         &self,
         binding: &Binding,
@@ -87,9 +101,15 @@ impl Runner {
             }
             return Ok(first["reply"].clone());
         }
-        // The runs and receipts as the host has them now: a turn that already ended is
-        // not one to join.
-        self.observe_locked(&session_ref, &mut guard).await;
+        // A final delivery already decides this request. Observing the host here could
+        // advance the send's run and transcript even though `delivered` must change
+        // nothing. Only an unresolved send needs a fresh view of the turn boundary.
+        let delivered = self
+            .existing_send(binding, Some(&session), &request.send_id)?
+            .is_some_and(|send| send.delivered.as_ref().is_some_and(Delivered::is_delivered));
+        if !delivered {
+            self.observe_locked(&session_ref, &mut guard).await;
+        }
         let session = self
             .session(&session_ref)?
             .ok_or_else(|| Refusal::transient("session record missing"))?;

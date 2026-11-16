@@ -68,6 +68,10 @@ pub(crate) struct StandInHost {
     /// Take the next delivery without storing its message or confirming it landed, as a
     /// host that parks a prompt until it runs it does.
     pub park_next_delivery: Mutex<bool>,
+    /// Keep the next steer in the inbox until a later turn, without writing its row.
+    pub inbox_next_steer: Mutex<bool>,
+    /// Model OpenCode 2's row write at the step boundary, rather than at handoff.
+    pub step_proven_landings: std::sync::atomic::AtomicBool,
     /// While set, every delivery is refused before the ledger records it, as by a host
     /// that can't take one for the session yet (a held Pi whose extension hasn't opened
     /// the session again).
@@ -179,6 +183,8 @@ impl StandInHost {
             fail_withdraw: Mutex::new(false),
             hold_next_handoff: Mutex::new(false),
             park_next_delivery: Mutex::new(false),
+            inbox_next_steer: Mutex::new(false),
+            step_proven_landings: std::sync::atomic::AtomicBool::new(false),
             refuse_deliveries: std::sync::atomic::AtomicBool::new(false),
             not_forwarded: Mutex::new(None),
             not_sent_error: Mutex::new(None),
@@ -421,6 +427,9 @@ impl host::Host for StandInHost {
             host::SteerHandoff::Staged
         }
     }
+    fn landing_proves_step(&self) -> bool {
+        self.step_proven_landings.load(Ordering::SeqCst)
+    }
 
     /// Hand the runner every finished message it doesn't hold, oldest first, up to the
     /// first unfinished one.
@@ -639,7 +648,10 @@ impl host::Host for StandInHost {
         let handed = ledger
             .transition(&id, ReceiptState::HandedToHost, now)
             .unwrap();
-        if queued {
+        if queued
+            || (request.class == DeliveryClass::Steer
+                && std::mem::take(&mut *self.inbox_next_steer.lock().unwrap()))
+        {
             s.inbox
                 .push_back((id.clone(), message.0.clone(), request.text.clone()));
             return Ok(handed);
@@ -719,13 +731,16 @@ impl host::Host for StandInHost {
     async fn withdraw_unstored(
         &self,
         _key: &str,
-        _session: &SessionId,
+        session: &SessionId,
         message: &str,
     ) -> Result<(), crate::Error> {
         if *self.fail_withdraw.lock().unwrap() {
             return Err("the host could not be asked".into());
         }
         self.parked.lock().unwrap().remove(message);
+        if let Some(session) = self.sessions.lock().unwrap().get_mut(&session.0) {
+            session.inbox.retain(|(_, id, _)| id != message);
+        }
         Ok(())
     }
     async fn newest(

@@ -1542,6 +1542,12 @@ impl Runner {
                 if intake && mode != cortexkit_role_llm_runner::delivery_order::Mode::Steer {
                     continue;
                 }
+                #[cfg(any(test, feature = "test-support"))]
+                if mode == cortexkit_role_llm_runner::delivery_order::Mode::IdleStart
+                    && super::test_queue::held(session_ref)
+                {
+                    continue;
+                }
                 let active = runs.iter_mut().rev().find(|r| {
                     r.lineage == session.lineage
                         && (r.state == "active"
@@ -1638,6 +1644,73 @@ impl Runner {
                 let receipt = self
                     .receipts
                     .record(&DeliveryId(send.delivery_id.clone()))?;
+                // A delivered-handoff host can still hold the steer in its inbox when
+                // cancellation stops the run before a step takes it. Withdraw that
+                // inbox entry, then prove its row is absent before reusing the words
+                // for a new turn. A failed read or withdrawal leaves it unresolved.
+                let reserved = starting
+                    .as_ref()
+                    .is_some_and(|(_, run)| *run == send.run_id);
+                let stopped =
+                    matches!(state, host::HostState::Idle | host::HostState::Ended) && !reserved;
+                if stopped
+                    && self.host_for(&session)?.landing_proves_step()
+                    && receipt.as_ref().is_some_and(|receipt| {
+                        matches!(
+                            receipt.state,
+                            ReceiptState::HandedToHost | ReceiptState::OutcomeUnknown
+                        )
+                    })
+                {
+                    if let Some(ids) = receipt.as_ref().and_then(|r| r.host_metadata.as_ref()) {
+                        let host_adapter = self.host_for(&session)?.clone();
+                        let withdrawn = self
+                            .session_io_host(
+                                session_ref,
+                                guard,
+                                host_adapter.withdraw_unstored(
+                                    &session.key,
+                                    &host.id,
+                                    &ids.message_id.0,
+                                ),
+                            )
+                            .await?
+                            .is_ok();
+                        if withdrawn
+                            && matches!(
+                                self.session_io(
+                                    session_ref,
+                                    guard,
+                                    host_adapter.message(&session.key, &host.id, &ids.message_id.0),
+                                )
+                                .await?,
+                                Ok(None)
+                            )
+                        {
+                            let current = self
+                                .receipts
+                                .record(&DeliveryId(send.delivery_id.clone()))?;
+                            if current.as_ref().is_some_and(|r| {
+                                matches!(
+                                    r.state,
+                                    ReceiptState::HandedToHost | ReceiptState::OutcomeUnknown
+                                )
+                            }) {
+                                self.requeue_unlanded_steer(
+                                    session_ref,
+                                    send,
+                                    current.as_ref(),
+                                    &mut runs,
+                                    &mut changed_runs,
+                                    &mut events,
+                                    now,
+                                )?;
+                                changed_sends.push(index);
+                                continue;
+                            }
+                        }
+                    }
+                }
                 if receipt
                     .as_ref()
                     .is_none_or(|receipt| receipt.state == ReceiptState::Accepted)

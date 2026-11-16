@@ -337,6 +337,187 @@ async fn a_promotion_after_the_turn_ended_answers_delivered() {
     assert_eq!(user_rows_saying(&f, "Racing words"), 1);
 }
 
+#[tokio::test]
+async fn send_promote_turn_ended_first_preserves_receipt_and_transcript() {
+    let f = fixture();
+    running(&f).await;
+    let request = send("Queued after a held tool", "ended-first");
+    let pending = f
+        .call(&owner(), "session.send", request.clone())
+        .await
+        .unwrap();
+    assert_eq!(pending["state"], "pending");
+    assert!(pending["submission_id"].is_string());
+
+    f.host
+        .answer_calling(&f.host.only(), "After the held tool", "held-tool");
+    f.observe(&reference()).await;
+    f.observe(&reference()).await;
+    let before = f
+        .call(&owner(), "session.send", request.clone())
+        .await
+        .unwrap();
+    assert_eq!(before["delivered"]["as"], "turn", "{before}");
+    let messages = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    // Keep the host still so ordinary reads cannot advance the turn independently.
+    // Promotion itself must not ask for progress after delivery is already known.
+    let handoffs = *f.host.next.lock().unwrap();
+    let observations = f.host.observations.load(Ordering::SeqCst);
+    assert_eq!(
+        promote(&f, "ended-first", "promote-ended-first").await,
+        json!({"outcome": "delivered"})
+    );
+    assert_eq!(f.host.observations.load(Ordering::SeqCst), observations);
+    assert_eq!(
+        f.call(&owner(), "session.send", request).await.unwrap(),
+        before
+    );
+    assert_eq!(
+        f.call(&owner(), "session.read", json!({})).await.unwrap(),
+        messages
+    );
+    assert_eq!(*f.host.next.lock().unwrap(), handoffs);
+    assert_eq!(user_rows_saying(&f, "Queued after a held tool"), 1);
+}
+
+#[tokio::test]
+async fn send_promote_run_ends_before_step_starts_a_new_turn() {
+    let f = fixture();
+    f.host.delivered_steers.store(true, Ordering::SeqCst);
+    f.host.step_proven_landings.store(true, Ordering::SeqCst);
+    let original = running(&f).await;
+    let request = send("Promoted before cancellation", "canceled-promotion");
+    let pending = f
+        .call(&owner(), "session.send", request.clone())
+        .await
+        .unwrap();
+    assert_eq!(pending["state"], "pending");
+    assert!(pending["submission_id"].is_string());
+    // OpenCode 2 accepts an inbox steer while a tool is held, but has not written
+    // its message or begun the next model step when cancellation arrives.
+    *f.host.inbox_next_steer.lock().unwrap() = true;
+    assert_eq!(
+        promote(&f, "canceled-promotion", "promote-cancel").await,
+        json!({"outcome": "promoted"})
+    );
+    assert_eq!(user_rows_saying(&f, "Promoted before cancellation"), 0);
+    f.call(
+        &owner(),
+        "run.cancel",
+        json!({"run_id": original, "at": "now"}),
+    )
+    .await
+    .unwrap();
+    let mut after = Value::Null;
+    for _ in 0..8 {
+        f.observe(&reference()).await;
+        after = f
+            .call(&owner(), "session.send", request.clone())
+            .await
+            .unwrap();
+        if after["delivered"]["as"] == "turn" {
+            break;
+        }
+    }
+    assert_eq!(after["delivered"]["as"], "turn", "{after}");
+    assert_eq!(after["delivered"]["ref"], after["run_id"]);
+    assert_ne!(after["run_id"], original);
+    assert_eq!(status(&f, "canceled-promotion").await, after);
+    f.host.answer(&f.host.only(), "After the next turn");
+    f.observe(&reference()).await;
+    assert_eq!(status(&f, "canceled-promotion").await["state"], "finished");
+    assert_eq!(user_rows_saying(&f, "Promoted before cancellation"), 1);
+}
+
+#[test]
+fn a_parked_queue_promote_answer_survives_release_and_restart() {
+    use crate::runner::test_queue::{marker, HOLD_DIRECTORY_ENV};
+    // Run the environment-variable-controlled queue hold in its own process so
+    // parallel fixtures never inherit another session's hold directory.
+    if std::env::var_os("THALAMUS_QUEUE_HOLD_CHILD").is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runner::tests::promote_tests::a_parked_queue_promote_answer_survives_release_and_restart",
+                "--nocapture",
+            ])
+            .env("THALAMUS_QUEUE_HOLD_CHILD", "1")
+            .env(HOLD_DIRECTORY_ENV, directory.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut f = fixture();
+            running(&f).await;
+            f.host.answer(&f.host.only(), "Opening ended");
+            f.observe(&reference()).await;
+            let marker = marker(
+                std::path::Path::new(&std::env::var_os(HOLD_DIRECTORY_ENV).unwrap()),
+                &reference(),
+            );
+            std::fs::write(&marker, b"").unwrap();
+            let request = send("Parked words", "parked-promotion");
+            let pending = f
+                .call(&owner(), "session.send", request.clone())
+                .await
+                .unwrap();
+            assert_eq!(pending["state"], "pending");
+            assert!(pending["submission_id"].is_string());
+            assert_eq!(stored_send(&f, "parked-promotion").delivery, "");
+            let answer = json!({"outcome": "not_promoted", "reason": "no_active_run"});
+            assert_eq!(
+                promote(&f, "parked-promotion", "parked-request").await,
+                answer
+            );
+            assert_eq!(status(&f, "parked-promotion").await, pending);
+            assert_eq!(user_rows_saying(&f, "Parked words"), 0);
+            std::fs::remove_file(marker).unwrap();
+            f.observe(&reference()).await;
+            f.observe(&reference()).await;
+            let delivered = status(&f, "parked-promotion").await;
+            assert_eq!(delivered["delivered"]["as"], "turn", "{delivered}");
+            assert_eq!(delivered["delivered"]["ref"], delivered["run_id"]);
+            assert_eq!(
+                promote(&f, "parked-promotion", "parked-request").await,
+                answer
+            );
+            assert_eq!(
+                promote(&f, "parked-promotion", "fresh-request").await,
+                json!({"outcome": "delivered"})
+            );
+            f.host.answer(&f.host.only(), "Queued turn ended");
+            f.observe(&reference()).await;
+            f.restart();
+            assert_eq!(
+                promote(&f, "parked-promotion", "parked-request").await,
+                answer
+            );
+            let reused = f
+                .call(
+                    &owner(),
+                    "session.promote",
+                    json!({"send_id": "other", "request_id": "parked-request"}),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(reused.code, "request_id_reuse");
+            assert_eq!(reused.detail, Some(json!({"field": "send_id"})));
+            assert_eq!(user_rows_saying(&f, "Parked words"), 1);
+        });
+}
+
 /// A promoted send whose run ends before the steer reaches the host goes back to the
 /// queue and starts the next turn, delivered `as: "turn"`: never dropped, never sent
 /// twice. The stand-in stages steers for the model request here, as Pi does.

@@ -818,6 +818,8 @@ impl Subject {
         json_file(&harness_config, &configuration)?;
         let owner_env = |id: &str| json!({"CONFORMANCE_IDENTITY":root.join(format!("{id}.json")),"CONFORMANCE_WORKDIR":root.join("project")});
         let mut harness_env = json!({"THALAMUS_HARNESS_CONFIG":harness_config,"THALAMUS_RUNNER_CRASH_DIR":root.join("crash"),"THALAMUS_TEST_FORK_CLOCK_FILE":root.join(FORK_CLOCK_FILE)});
+        harness_env[thalamus_harness_module::runner::test_queue::HOLD_DIRECTORY_ENV] =
+            json!(root.join("idle-queue-holds"));
         if self.host == Host::OpenCode2 {
             let (arming, witness, audit) = evidence::arm(root)?;
             harness_env["THALAMUS_TEST_HOLDER_OVERRIDE"] = json!(json!({
@@ -2603,6 +2605,15 @@ impl LlmRunnerSubject for Subject {
         method: &str,
     ) -> Result<Option<Vec<Value>>, HarnessError> {
         Err(error(format!("unclassified content op {method}")))
+    }
+    async fn hold_retention_queue(&self, session: &str) -> Result<bool, HarnessError> {
+        let root = self.captures.lock().unwrap().root_for(session)?;
+        native::hold_retention_queue(&root, session, true)?;
+        Ok(true)
+    }
+    async fn release_retention_queue(&self, session: &str) -> Result<(), HarnessError> {
+        let root = self.captures.lock().unwrap().root_for(session)?;
+        native::hold_retention_queue(&root, session, false)
     }
     async fn pause(&self) {
         tokio::time::sleep(Duration::from_millis(100)).await;

@@ -2242,13 +2242,16 @@ impl Runner {
         // An idle legacy queue send already starts a run with its own identity.
         // While OpenCode or Claude is busy, hold it until the running turn ends.
         // Promotion can then join that turn without retiring a public run.
+        let queue_waits = active.is_some();
+        #[cfg(any(test, feature = "test-support"))]
+        let queue_waits = queue_waits || super::test_queue::held(session_ref);
         let ordered = if ordered.is_none()
             && matches!(
                 session.harness.as_str(),
                 crate::opencode2::HARNESS | crate::claude_code::HARNESS
             )
             && delivery == "queue"
-            && active.is_some()
+            && queue_waits
         {
             Some(delivery::idle_start(sender.clone().ok_or_else(|| {
                 Refusal::transient("accepted send has no sender identity")

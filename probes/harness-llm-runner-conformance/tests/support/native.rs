@@ -741,6 +741,42 @@ pub(super) fn session_reference(name: &str) -> Result<String, HarnessError> {
     binding.session_ref().map_err(|r| error(r.message))
 }
 
+/// Borrow the test-support idle-start selection gate to model §9.24's parked
+/// session: real accepted sends stay in the store without an active run. Releasing
+/// the marker lets normal observation start them; no receipt or run is fabricated.
+pub fn hold_retention_queue(root: &Path, name: &str, hold: bool) -> Result<(), HarnessError> {
+    let directory = root.join("idle-queue-holds");
+    let marker =
+        thalamus_harness_module::runner::test_queue::marker(&directory, &session_reference(name)?);
+    if hold {
+        std::fs::create_dir_all(directory).map_err(error)?;
+        std::fs::write(marker, b"").map_err(error)?;
+    } else {
+        std::fs::remove_file(marker).map_err(error)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn retention_queue_hold_is_session_local_and_released_without_store_writes() {
+    let root = tempfile::tempdir().unwrap();
+    hold_retention_queue(root.path(), "cf-send_promote_parked-1", true).unwrap();
+    let directory = root.path().join("idle-queue-holds");
+    let marker = thalamus_harness_module::runner::test_queue::marker(
+        &directory,
+        &session_reference("cf-send_promote_parked-1").unwrap(),
+    );
+    assert!(marker.is_file());
+    assert!(!thalamus_harness_module::runner::test_queue::marker(
+        &directory,
+        &session_reference("cf-send_promote_parked-2").unwrap(),
+    )
+    .exists());
+    hold_retention_queue(root.path(), "cf-send_promote_parked-1", false).unwrap();
+    assert!(!marker.exists());
+    assert!(!root.path().join("data").exists());
+}
+
 /// Every send the module's store holds for kit session `name`, in the order the module
 /// numbered them: the send's id and its record as stored. A send is there once the module
 /// accepted it, before anything reaches the host. A store not yet created holds none.
