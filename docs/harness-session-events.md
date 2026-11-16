@@ -365,7 +365,11 @@ session events are disabled, retrieval always refuses.
 
 Request: `{"method":"events_get","params":{"event_key":"<key>","event_name":"idle","version":1}}`.
 `version` may be omitted. An unserved integer version receives `event_not_visible`.
-Reply: `{"body":"<exact canonical JSON bytes>","digest":"<bare lowercase sha256>","event_key":"<key>","event_name":"idle","published_at":null}`.
+Reply: `{"body":"<the event's exact published bytes>","digest":"<bare lowercase sha256>","event_key":"<key>","event_name":"idle","published_at":null}`.
+The body is the bytes `SessionEvent::to_bytes()` produced at publication: compact JSON with
+fields in wire order, not JCS (RFC 8785) key order. A reader checks the digest over those
+bytes as they are and never re-serializes the body first; a JCS re-encoding gives a different
+digest.
 `published_at` is Unix milliseconds when the local acknowledgement was recorded, or null
 while that acknowledgement is pending. The returned digest is identical to the published
 header. The retained original body is never re-serialized on retrieval.
