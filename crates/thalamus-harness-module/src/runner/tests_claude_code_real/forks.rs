@@ -24,7 +24,7 @@ impl Rig {
             .unwrap();
     }
 
-    async fn fork_prepare(&self, caller: &super::Binding) -> String {
+    async fn fork_prepare(&self, caller: &crate::runner::Binding) -> String {
         let prepared = self
             .runner
             .fork_call_for_test(caller, ops::SESSION_FORK_PREPARE, json!({}))
@@ -35,7 +35,7 @@ impl Rig {
 
     async fn fork_ask(
         &self,
-        caller: &super::Binding,
+        caller: &crate::runner::Binding,
         fork_id: &str,
         ask_id: &str,
         question: &str,
