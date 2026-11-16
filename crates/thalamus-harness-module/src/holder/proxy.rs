@@ -54,6 +54,8 @@ pub const FINGERPRINT_HEADER: &str = "x-thalamus-fingerprint";
 pub const CONFLICT_HEADER: &str = "x-thalamus-conflict";
 /// Set on an answer taken from an op record rather than from the host just now.
 pub const REPLAYED_HEADER: &str = "x-thalamus-op-replayed";
+/// The holder refused before admitting or forwarding this request, for any reason.
+pub const NOT_FORWARDED_HEADER: &str = "x-thalamus-not-forwarded";
 /// `1` on a mutation whose op id the sender never sends again
 /// ([`super::protocol::OpRecord::once`]). Absent, the op is keyed.
 pub const ONCE_HEADER: &str = "x-thalamus-op-once";
@@ -389,11 +391,19 @@ impl Refusal {
     }
 
     fn answer(self) -> Response<ProxyBody> {
-        json_answer(
+        not_forwarded_answer(json_answer(
             self.status,
             &serde_json::json!({"error": self.code, "message": self.message}),
-        )
+        ))
     }
+}
+
+fn not_forwarded_answer(mut response: Response<ProxyBody>) -> Response<ProxyBody> {
+    response.headers_mut().insert(
+        NOT_FORWARDED_HEADER,
+        header::HeaderValue::from_static("true"),
+    );
+    response
 }
 
 fn json_answer(status: StatusCode, body: &serde_json::Value) -> Response<ProxyBody> {
@@ -461,7 +471,7 @@ fn admission_refused(refusal: super::ops::OpRefusal) -> Response<ProxyBody> {
         body["op_id"] = serde_json::Value::String(op_id);
         body["subject"] = subject.map_or(serde_json::Value::Null, serde_json::Value::String);
     }
-    json_answer(StatusCode::CONFLICT, &body)
+    not_forwarded_answer(json_answer(StatusCode::CONFLICT, &body))
 }
 
 /// Headers that belong to one connection, or to the holder, and are never passed on.

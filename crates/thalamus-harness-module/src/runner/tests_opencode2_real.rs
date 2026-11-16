@@ -17,6 +17,7 @@ mod length_refusal;
 mod long_session_cost;
 mod moved_rows;
 mod moved_script_marker;
+mod not_delivered;
 mod number_fill;
 pub(super) mod plan_view_record;
 mod promote;
@@ -10884,6 +10885,31 @@ async fn real_opencode2_foreign_agent_is_refused_then_replaced() {
     assert!(
         status.to_string().contains("Agent not found"),
         "the run carries OpenCode's error: {status}"
+    );
+    let refused_send = rig
+        .call(
+            &binding,
+            "session.send_status",
+            json!({"send_id":"refused"}),
+        )
+        .await;
+    assert_eq!(refused_send["state"], "finished", "{refused_send}");
+    assert!(
+        refused_send.get("reason").is_none(),
+        "a permanent host refusal is not not_delivered: {refused_send}"
+    );
+    assert_ne!(
+        status["error"]["class"], "handover_failed",
+        "the host's own error is preserved: {status}"
+    );
+    assert_eq!(
+        rig.call(
+            &binding,
+            "session.send",
+            json!({"prompt":"Refused.", "send_id":"refused"})
+        )
+        .await["state"],
+        "finished"
     );
     let inbox = server_api(&rig, "GET", &format!("/api/session/{id}/inbox"), None);
     assert_eq!(inbox["data"], json!([]), "the refused prompt was withdrawn");

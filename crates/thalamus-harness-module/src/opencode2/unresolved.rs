@@ -22,6 +22,7 @@ use super::Opencode2Host;
 use crate::holder::protocol::{OpRecord, OpState};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Mutex;
 use thalamus_harness_opencode::http::{input_op_id, input_session, ClientError, NotSent};
@@ -50,6 +51,9 @@ pub(super) struct Unresolved {
 #[derive(Default)]
 pub(super) struct Unresolveds {
     ops: Mutex<BTreeMap<String, Unresolved>>,
+    /// Deliveries whose holder acknowledged resolving their input operation, so a
+    /// concurrently arriving blocked receipt can retain the same acknowledgement.
+    pub(super) resolved: Mutex<BTreeSet<String>>,
     /// A pass runs.
     settling: AtomicBool,
     /// Another pass was asked for while one ran.
@@ -71,6 +75,26 @@ impl Unresolveds {
 }
 
 impl Opencode2Host {
+    /// Map the holder's message subject only when exactly one receipt in this session
+    /// names it. A missing or ambiguous match cannot release a blocked delivery.
+    pub(super) fn delivery_for_subject(
+        &self,
+        session: &str,
+        subject: &str,
+    ) -> Option<thalamus_harness::contract::DeliveryId> {
+        let ledger = self.ledger.lock().ok()?;
+        let receipts = ledger
+            .session_receipts(&thalamus_harness::contract::SessionId(session.into()))
+            .ok()?;
+        let mut matching = receipts.into_iter().filter(|receipt| {
+            receipt
+                .host_metadata
+                .as_ref()
+                .is_some_and(|ids| ids.message_id.0 == subject)
+        });
+        let id = matching.next()?.request.delivery_id;
+        matching.next().is_none().then_some(id)
+    }
     /// Note input op `op_id`, sent to `session` as message `subject`, as one to read from
     /// the server and resolve. An op noted already keeps what was read of it: each input
     /// refused behind it names it again, which must not restart its wait.
@@ -242,6 +266,29 @@ impl Opencode2Host {
             match attachment.resolve(&op_id, outcome).await {
                 Ok(Some(op)) if op.state != OpState::Done => continue,
                 Ok(found) => {
+                    if found.as_ref().is_some_and(|op| {
+                        op.state == OpState::Done
+                            && op.op_id == op_id
+                            && op.subject.as_deref() == Some(input.subject.as_str())
+                    }) {
+                        if let Some(delivery) =
+                            self.delivery_for_subject(&input.session, &input.subject)
+                        {
+                            self.unresolved
+                                .resolved
+                                .lock()
+                                .unwrap()
+                                .insert(delivery.0.clone());
+                            if let Err(error) = self
+                                .ledger
+                                .lock()
+                                .unwrap()
+                                .resolve_blocked_by(&delivery, crate::now())
+                            {
+                                tracing::warn!(target: "opencode2", %error, delivery = %delivery.0, "a checked input resolution could not release its blocked deliveries");
+                            }
+                        }
+                    }
                     if found.is_some() {
                         match absent_for {
                             Some(absent) => {

@@ -36,9 +36,7 @@ use thalamus_harness::{
         DeliverError, DeliveryClass, DeliveryId, HarnessIdentity, HostHandle, HostId,
         InterruptError, LandedVia, MessageId, NativeSessionId, SessionHandle, SessionId,
     },
-    ledger::{
-        DeliveryRequest, HostDeliveryMetadata, LandedEvidence, NotSentReason, Receipt, ReceiptState,
-    },
+    ledger::{DeliveryRequest, HostDeliveryMetadata, LandedEvidence, Receipt, ReceiptState},
     read_surface::{ReadError, Usage},
 };
 use thalamus_harness_opencode::{
@@ -62,6 +60,19 @@ pub(crate) mod stored_media;
 #[cfg(test)]
 mod unknown_tests;
 mod unresolved;
+
+#[cfg(all(test, feature = "test-support", debug_assertions))]
+impl Opencode2Host {
+    pub(crate) async fn holder_for_test(&self) -> Arc<crate::holder::attached::Attached> {
+        self.server
+            .lock()
+            .await
+            .as_ref()
+            .expect("the server is attached")
+            .held
+            .attachment()
+    }
+}
 
 /// The harness name OpenCode 2 sessions carry on the wire and in the store.
 pub const HARNESS: &str = "opencode2";
@@ -3458,14 +3469,29 @@ impl Host for Opencode2Host {
         // The files the send attached (its uploads), in order, as OpenCode 2's prompt
         // files: a base64 data URL each, which OpenCode stores inline. The send recorded
         // them before this delivery was handed over.
-        let files = self
+        let files = match self
             .runner
             .get()
             .and_then(std::sync::Weak::upgrade)
             .map(|runner| runner.delivery_uploads(&id.0))
             .transpose()
-            .map_err(|_| DeliverError::TransportUnavailable)?
-            .unwrap_or_default();
+        {
+            Ok(files) => files.unwrap_or_default(),
+            Err(error) => {
+                tracing::warn!(target: "opencode2", delivery = %id.0, %error, "an attachment could not be read before forwarding the prompt");
+                return self
+                    .ledger
+                    .lock()
+                    .unwrap()
+                    .refuse_for_good(
+                        &id,
+                        DeliverError::NotAdmitted,
+                        thalamus_harness::ledger::ATTACHMENT_UNREADABLE,
+                        crate::now(),
+                    )
+                    .map_err(|_| DeliverError::TransportUnavailable);
+            }
+        };
         if !files.is_empty() {
             use base64::Engine;
             body["files"] = Value::Array(
@@ -3487,6 +3513,42 @@ impl Host for Opencode2Host {
             Ok(_) => Ok(receipt),
             // Its holder proved the prompt never reached the server: it can never land.
             Err(thalamus_harness_opencode::http::ClientError::NotSent(not_sent)) => {
+                let blocked_by = not_sent
+                    .blocking
+                    .as_ref()
+                    .and_then(|blocking| blocking.subject.as_deref())
+                    .and_then(|subject| self.delivery_for_subject(&session.0, subject));
+                let receipt = self
+                    .ledger
+                    .lock()
+                    .unwrap()
+                    .refuse_not_forwarded(
+                        &id,
+                        DeliverError::TransportUnavailable,
+                        thalamus_harness::ledger::NotForwarded {
+                            cause: not_sent.cause.into(),
+                            blocked_by: blocked_by.clone(),
+                        },
+                        crate::now(),
+                    )
+                    .map_err(|_| DeliverError::TransportUnavailable)?;
+                // Resolution can race the refusal's ledger write. Replay a checked
+                // acknowledgement seen by this instance onto the newly stored receipt.
+                if let Some(blocker) = &blocked_by {
+                    if self
+                        .unresolved
+                        .resolved
+                        .lock()
+                        .unwrap()
+                        .contains(&blocker.0)
+                    {
+                        self.ledger
+                            .lock()
+                            .unwrap()
+                            .resolve_blocked_by(blocker, crate::now())
+                            .map_err(|_| DeliverError::TransportUnavailable)?;
+                    }
+                }
                 self.input_failed(
                     &session.0,
                     &message,
@@ -3494,19 +3556,13 @@ impl Host for Opencode2Host {
                 );
                 tracing::warn!(target: "opencode2", delivery = %id.0, blocking = ?not_sent.blocking,
                     "a delivery's post never reached the server; it is recorded as not sent");
-                self.ledger
+                Ok(self
+                    .ledger
                     .lock()
                     .unwrap()
-                    .transition(
-                        &id,
-                        ReceiptState::NotSent {
-                            reason: NotSentReason::AdapterRefused {
-                                refusal: DeliverError::TransportUnavailable,
-                            },
-                        },
-                        crate::now(),
-                    )
-                    .map_err(|_| DeliverError::TransportUnavailable)
+                    .record(&id)
+                    .map_err(|_| DeliverError::TransportUnavailable)?
+                    .unwrap_or(receipt))
             }
             Err(error) => {
                 self.input_failed(&session.0, &message, &error);

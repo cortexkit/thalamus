@@ -43,7 +43,10 @@ use thalamus_harness::{
         DeliverError, DeliveryClass, DeliveryId, HarnessIdentity, HostHandle, HostId,
         InterruptError, MessageId, NativeSessionId, SessionHandle, SessionId,
     },
-    ledger::{DeliveryRequest, HostDeliveryMetadata, Receipt, ReceiptState},
+    ledger::{
+        not_forwarded_causes, DeliveryRequest, HostDeliveryMetadata, NotForwarded, Receipt,
+        ReceiptState, ATTACHMENT_UNREADABLE,
+    },
     read_surface::{ReadError, Usage},
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -176,6 +179,9 @@ pub fn session_uuid(native: &str) -> uuid::Uuid {
 /// One prompt handed to a session's process, as far as its stdout told.
 struct Prompt {
     progress: Progress,
+    /// The stdin attempt has not returned yet. A process exit cannot settle the
+    /// prompt before that return records any checked no-write proof in the ledger.
+    writing: bool,
     /// The process the prompt was written to, by start count.
     generation: u64,
     /// How the turn that took the prompt ended, and that turn's number.
@@ -203,6 +209,7 @@ impl Prompt {
     fn queued(generation: u64) -> Self {
         Self {
             progress: Progress::Queued,
+            writing: false,
             generation,
             ending: None,
             ended_at: None,
@@ -270,6 +277,32 @@ enum StartError {
     /// started, and the delivery is held until it is.
     Held,
     Failed(String),
+    Permanent(LaunchPrerequisite, String),
+}
+
+/// Admission and a later process start check the same prerequisites. Keep their
+/// refusal codes together so a relaunch cannot turn a permanent failure into an outage.
+#[derive(Debug, Clone, Copy)]
+enum LaunchPrerequisite {
+    Configuration,
+    Version,
+}
+
+impl LaunchPrerequisite {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Configuration => "host_configuration_invalid",
+            Self::Version => "host_version_unsupported",
+        }
+    }
+
+    fn start_error(self, why: String) -> StartError {
+        StartError::Permanent(self, why)
+    }
+
+    fn refusal(self, why: impl std::fmt::Display) -> Value {
+        refusal(self.code(), why)
+    }
 }
 
 impl From<String> for StartError {
@@ -289,6 +322,7 @@ impl std::fmt::Display for StartError {
         match self {
             Self::Held => f.write_str("the session's earlier Claude Code isn't proven gone yet"),
             Self::Failed(error) => f.write_str(error),
+            Self::Permanent(_, error) => f.write_str(error),
         }
     }
 }
@@ -1717,10 +1751,14 @@ impl ClaudeCodeHost {
             .clone()
             .ok_or("the MCP server isn't running")?;
         if let Some(problem) = self.config.plugin_problem() {
-            return Err(problem.into());
+            return Err(LaunchPrerequisite::Configuration.start_error(problem));
         }
         let host: Arc<dyn Host> = self.me.upgrade().ok_or("the host is shutting down")?;
-        self.checked_version().await?;
+        self.checked_version()
+            .await
+            .map_err(|why| LaunchPrerequisite::Version.start_error(why))?;
+        process::prepare_folder(&session.folder)
+            .map_err(|why| LaunchPrerequisite::Configuration.start_error(why.to_string()))?;
         let runner = self.runner().ok_or("the runner isn't attached")?;
         // The plan's system text and tools, as the runner froze them for the session.
         let surface = runner
@@ -1894,6 +1932,13 @@ impl ClaudeCodeHost {
         session.mark(|state| {
             state.policy_refusal.get_or_insert_with(|| why.to_owned());
         });
+        self.policy_diagnostic(session, why);
+        if let Some(runner) = self.runner() {
+            runner.refuse_step(&session.reference, super::gateway::HOST_POLICY_REFUSED);
+        }
+    }
+
+    fn policy_diagnostic(&self, session: &Session, why: &str) {
         tracing::warn!(target: "claude_code", session = %session.reference, why,
             "host_policy_refused");
         if let Some(health) = self.health.get() {
@@ -1901,9 +1946,6 @@ impl ClaudeCodeHost {
                 "claude-code-managed-policy",
                 Some(format!("host_policy_refused: {why}")),
             );
-        }
-        if let Some(runner) = self.runner() {
-            runner.refuse_step(&session.reference, super::gateway::HOST_POLICY_REFUSED);
         }
     }
 
@@ -1916,34 +1958,36 @@ impl ClaudeCodeHost {
         request: &DeliveryRequest,
         why: &str,
     ) -> Result<Receipt, DeliverError> {
-        let receipt = {
-            let mut ledger = self
-                .ledger
-                .lock()
-                .map_err(|_| DeliverError::TransportUnavailable)?;
-            let receipt = ledger
-                .accept(request.clone(), crate::now())
-                .map_err(|_| DeliverError::TransportUnavailable)?
-                .receipt;
-            if receipt.state != ReceiptState::Accepted {
-                return Ok(receipt);
-            }
-            ledger
-                .transition(
-                    &request.delivery_id,
-                    ReceiptState::HandedToHost,
-                    crate::now(),
-                )
-                .map_err(|_| DeliverError::TransportUnavailable)?
-        };
-        session.mark(|state| state.policy_refusal = Some(why.to_owned()));
-        self.policy_refused(session, why);
-        session.mark(|state| {
-            let generation = state.generation;
-            state.exited(generation);
-            state.register(delivery_uuid(&request.delivery_id), generation);
-        });
-        Ok(receipt)
+        self.policy_diagnostic(session, why);
+        self.refuse_before_write(
+            request,
+            DeliverError::NotAdmitted,
+            super::gateway::HOST_POLICY_REFUSED,
+        )
+    }
+
+    /// Nothing reached the child. Keep both that receipt and the permanent cause in
+    /// one ledger write, so a module restart cannot turn the error into a retry.
+    fn refuse_before_write(
+        &self,
+        request: &DeliveryRequest,
+        refusal: DeliverError,
+        code: &str,
+    ) -> Result<Receipt, DeliverError> {
+        let mut ledger = self
+            .ledger
+            .lock()
+            .map_err(|_| DeliverError::TransportUnavailable)?;
+        let receipt = ledger
+            .accept(request.clone(), crate::now())
+            .map_err(|_| DeliverError::TransportUnavailable)?
+            .receipt;
+        if receipt.state != ReceiptState::Accepted {
+            return Ok(receipt);
+        }
+        ledger
+            .refuse_for_good(&request.delivery_id, refusal, code, crate::now())
+            .map_err(|_| DeliverError::TransportUnavailable)
     }
 
     /// A request ending with a turn's prompt, entry id `prompt`, may be its run's first:
@@ -2940,7 +2984,7 @@ impl ClaudeCodeHost {
             return Ok(Vec::new());
         };
         let files = runner.delivery_uploads(&id.0).map_err(|error| {
-            tracing::warn!(target: "claude_code", session = %session.reference, delivery = %id.0, %error, "a delivery's files couldn't be read; it waits");
+            tracing::warn!(target: "claude_code", session = %session.reference, delivery = %id.0, %error, "a delivery's files couldn't be read; no prompt was written");
             DeliverError::TransportUnavailable
         })?;
         Ok(files
@@ -3156,6 +3200,16 @@ impl ClaudeCodeHost {
     /// would garble the next one, and its exit ends the turn it ran and every prompt it
     /// held.
     async fn write(&self, session: &Arc<Session>, line: &str) -> Result<(), WriteError> {
+        #[cfg(test)]
+        if PLAYED_PROCESSES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&session.reference)
+        {
+            // Played processes have no pipe: their test supplies the host's input and
+            // output instead of running a child. Missing stdin is not their outcome.
+            return Ok(());
+        }
         let live = session.running().ok_or(WriteError::NotRunning)?;
         let written = tokio::time::timeout(WRITE_GRACE, async {
             let mut stdin = live.stdin.lock().await;
@@ -5176,6 +5230,9 @@ impl Host for ClaudeCodeHost {
                 return None;
             }
             let prompt = state.prompts.get(&uuid)?;
+            if prompt.writing {
+                return None;
+            }
             // A prompt taken in with others is carried by their one row, which its own
             // text needn't be found in; its landing is the group's (`group_landing`).
             if prompt.taken_with.is_some() {
@@ -5209,7 +5266,7 @@ impl Host for ClaudeCodeHost {
         self.check_managed_settings()
             .map_err(|why| refusal("host_policy_refused", why))?;
         if let Some(problem) = self.config.plugin_problem() {
-            return Err(refusal("host_configuration_invalid", problem));
+            return Err(LaunchPrerequisite::Configuration.refusal(problem));
         }
         let id = match &launch.native_id {
             Some(native) => session_uuid(&native.0),
@@ -5227,10 +5284,10 @@ impl Host for ClaudeCodeHost {
         if created {
             self.checked_version()
                 .await
-                .map_err(|error| refusal("host_version_unsupported", error))?;
+                .map_err(|error| LaunchPrerequisite::Version.refusal(error))?;
         }
         process::prepare_folder(&folder)
-            .map_err(|error| refusal("host_configuration_invalid", error))?;
+            .map_err(|error| LaunchPrerequisite::Configuration.refusal(error))?;
         let file = process::session_file(&folder, &project, id);
         // The host-text rules the runner recorded the session with when it was created,
         // so a deploy never changes what an existing session's requests and reads hold.
@@ -5315,8 +5372,8 @@ impl Host for ClaudeCodeHost {
     }
 
     /// Start the process if none runs, accept the delivery, record it as handed over,
-    /// then write it to stdin. Policy refusal ends the delivery immediately; other
-    /// launch failures hand nothing over, so the runner offers the delivery again.
+    /// then write it to stdin. A transient launch failure stays accepted for a later
+    /// launch; policy and permanent prerequisite failures end with their own errors.
     /// A prompt whose process exits before taking it
     /// ends with that process ([`State::exited`]), so its run ends then.
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
@@ -5338,19 +5395,39 @@ impl Host for ClaudeCodeHost {
                     .map(|admission| admission.receipt)
                     .map_err(|_| DeliverError::TransportUnavailable);
             }
+            Err(StartError::Permanent(prerequisite, error)) => {
+                tracing::warn!(target: "claude_code", session = %session.reference, %error,
+                    code = prerequisite.code(), "Claude Code cannot be started for this delivery");
+                return self.refuse_before_write(
+                    &request,
+                    DeliverError::NotAdmitted,
+                    prerequisite.code(),
+                );
+            }
             Err(StartError::Failed(error)) => {
                 if let Some(why) = error.strip_prefix("host_policy_refused: ") {
                     return self.refuse_delivery(&session, &request, why);
                 }
                 tracing::warn!(target: "claude_code", session = %session.reference, %error, "Claude Code couldn't be started for a delivery; it waits");
-                return Err(DeliverError::TransportUnavailable);
+                return self
+                    .ledger
+                    .lock()
+                    .map_err(|_| DeliverError::TransportUnavailable)?
+                    .accept(request, crate::now())
+                    .map(|admission| admission.receipt)
+                    .map_err(|_| DeliverError::TransportUnavailable);
             }
         };
         let id = request.delivery_id.clone();
         // The files the send attached go after its text as image and document blocks,
-        // read before the delivery is handed over, so a read that fails hands nothing
-        // over and the runner offers the delivery again.
-        let media = self.media_blocks(&session, &id)?;
+        // read before the delivery is handed over. A broken attachment fails the same
+        // way on another attempt, so its own error ends the run rather than a retry.
+        let media = match self.media_blocks(&session, &id) {
+            Ok(media) => media,
+            Err(refusal) => {
+                return self.refuse_before_write(&request, refusal, ATTACHMENT_UNREADABLE)
+            }
+        };
         let receipt = {
             let mut ledger = self
                 .ledger
@@ -5375,6 +5452,11 @@ impl Host for ClaudeCodeHost {
             } else {
                 state.register(uuid.clone(), generation);
             }
+            state
+                .prompts
+                .get_mut(&uuid)
+                .expect("registered prompt")
+                .writing = true;
         });
         #[cfg(test)]
         {
@@ -5392,8 +5474,36 @@ impl Host for ClaudeCodeHost {
             .write(&session, &stream::prompt_line(&uuid, &request.text, &media))
             .await
         {
+            if matches!(error, WriteError::NotRunning) {
+                // The checked return precedes write_all: neither a missing process nor
+                // an absent pipe can hold any bytes of this prompt. Other write errors
+                // may follow a partial or complete write and remain uncertain.
+                let receipt = self
+                    .ledger
+                    .lock()
+                    .map_err(|_| DeliverError::TransportUnavailable)?
+                    .refuse_not_forwarded(
+                        &id,
+                        DeliverError::TransportUnavailable,
+                        NotForwarded {
+                            cause: not_forwarded_causes::NO_STDIN.into(),
+                            blocked_by: None,
+                        },
+                        crate::now(),
+                    )
+                    .map_err(|_| DeliverError::TransportUnavailable)?;
+                session.mark(|state| {
+                    state.prompts.remove(&uuid);
+                });
+                return Ok(receipt);
+            }
             tracing::warn!(target: "claude_code", session = %session.reference, delivery = %id.0, %error, "a delivery's write failed; it ends with the process");
         }
+        session.mark(|state| {
+            if let Some(prompt) = state.prompts.get_mut(&uuid) {
+                prompt.writing = false;
+            }
+        });
         Ok(receipt)
     }
 

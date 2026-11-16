@@ -172,6 +172,26 @@ pub enum NotSentReason {
     /// settle `outcome_unknown`.
     HostExitedBeforeLanding,
 }
+
+/// Proof that a particular hand-over never forwarded the prompt to its host. Kept beside
+/// an ordinary adapter refusal so older readers still understand the receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotForwarded {
+    pub cause: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<DeliveryId>,
+}
+
+pub mod not_forwarded_causes {
+    pub const HOST_UNREACHABLE: &str = "host_unreachable";
+    pub const NOT_FORWARDED: &str = "not_forwarded";
+    pub const BLOCKED: &str = "blocked";
+    pub const NOTHING_WRITTEN: &str = "nothing_written";
+    pub const NO_STDIN: &str = "no_stdin";
+}
+
+/// A stored attachment could not be read before the prompt was handed over.
+pub const ATTACHMENT_UNREADABLE: &str = "attachment_unreadable";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ReceiptState {
@@ -213,6 +233,16 @@ pub struct Receipt {
     pub updated_at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_metadata: Option<HostDeliveryMetadata>,
+    /// A retryable hand-over refusal, written only beside `NotSent(AdapterRefused)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_forwarded: Option<NotForwarded>,
+    /// A permanent refusal's run error code, instead of a retryable no-forward proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_error: Option<String>,
+    /// The process handing prompts to the host acknowledged that the earlier input
+    /// named by `blocked_by` is resolved. Its delivery may still have an unknown outcome.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blocker_resolved: bool,
 }
 /// Store the message/part IDs and their encoding version before a host write. Recovery
 /// must look up those same IDs even if a later adapter uses a different encoding.
@@ -626,6 +656,9 @@ impl Ledger {
             updated_at: now,
             hold_deadline: Timestamp(deadline),
             host_metadata: None,
+            not_forwarded: None,
+            run_error: None,
+            blocker_resolved: false,
         };
         tx.execute("INSERT INTO harness_delivery (id, session, state, receipt, caller_namespace, caller_id) VALUES (?1, ?2, 'accepted', ?3, ?4, ?5)", params![receipt.request.delivery_id.0, receipt.request.session.0, serde_json::to_string(&receipt)?, namespace, caller_id])?;
         Ok(Admission {
@@ -828,6 +861,71 @@ impl Ledger {
         let change = self.fenced(|tx| transition_in(tx, id, to, now))?;
         self.report(std::slice::from_ref(&change));
         Ok(change.receipt)
+    }
+
+    /// Record the adapter's refusal and its no-forward proof in the same write. A late
+    /// answer cannot replace uncertainty or a landing already recorded for this delivery.
+    pub fn refuse_not_forwarded(
+        &mut self,
+        id: &DeliveryId,
+        refusal: DeliverError,
+        proof: NotForwarded,
+        now: Timestamp,
+    ) -> Result<Receipt> {
+        let to = ReceiptState::NotSent {
+            reason: NotSentReason::AdapterRefused { refusal },
+        };
+        let change =
+            self.fenced(|tx| transition_with_proof_in(tx, id, to, now, Some(proof), None))?;
+        self.report(std::slice::from_ref(&change));
+        Ok(change.receipt)
+    }
+
+    /// Record a permanent refusal and the run's error code together, so recovery ends
+    /// the run with the same error even when the adapter's original answer was lost.
+    pub fn refuse_for_good(
+        &mut self,
+        id: &DeliveryId,
+        refusal: DeliverError,
+        code: &str,
+        now: Timestamp,
+    ) -> Result<Receipt> {
+        let to = ReceiptState::NotSent {
+            reason: NotSentReason::AdapterRefused { refusal },
+        };
+        let change = self
+            .fenced(|tx| transition_with_proof_in(tx, id, to, now, None, Some(code.to_owned())))?;
+        self.report(std::slice::from_ref(&change));
+        Ok(change.receipt)
+    }
+
+    /// Release deliveries refused behind `blocker` only after the process handing prompts
+    /// to the host acknowledged that the earlier input operation is resolved. Store that
+    /// fact on every blocked receipt so a module restart need not guess its outcome.
+    pub fn resolve_blocked_by(
+        &mut self,
+        blocker: &DeliveryId,
+        now: Timestamp,
+    ) -> Result<Vec<Receipt>> {
+        let changes = self.fenced(|tx| {
+            let mut statement = tx.prepare("SELECT receipt FROM harness_delivery WHERE state = 'not_sent' AND json_extract(receipt, '$.not_forwarded.blocked_by') = ?1")?;
+            let rows = statement.query_map([&blocker.0], |row| row.get::<_, String>(0))?;
+            let mut changes = Vec::new();
+            for row in rows {
+                let mut receipt: Receipt = serde_json::from_str(&row?)?;
+                if receipt.blocker_resolved || !matches!(receipt.state, ReceiptState::NotSent { reason: NotSentReason::AdapterRefused { .. } }) || receipt.not_forwarded.as_ref().is_none_or(|proof| proof.cause != not_forwarded_causes::BLOCKED) {
+                    continue;
+                }
+                crate::agent_data::writable(tx, &receipt.request.session)?;
+                receipt.blocker_resolved = true;
+                receipt.updated_at = now;
+                tx.execute("UPDATE harness_delivery SET receipt = ?2 WHERE id = ?1", params![receipt.request.delivery_id.0, serde_json::to_string(&receipt)?])?;
+                changes.push(ReceiptChange { from: receipt.state.clone(), receipt });
+            }
+            Ok(changes)
+        })?;
+        self.report(&changes);
+        Ok(changes.into_iter().map(|change| change.receipt).collect())
     }
 
     /// Transition a receipt alongside another write. Open the transaction with
@@ -1138,6 +1236,17 @@ fn transition_in(
     to: ReceiptState,
     now: Timestamp,
 ) -> Result<ReceiptChange> {
+    transition_with_proof_in(tx, id, to, now, None, None)
+}
+
+fn transition_with_proof_in(
+    tx: &Transaction<'_>,
+    id: &DeliveryId,
+    to: ReceiptState,
+    now: Timestamp,
+    proof: Option<NotForwarded>,
+    run_error: Option<String>,
+) -> Result<ReceiptChange> {
     let mut receipt = load_receipt(tx, id)?.ok_or(LedgerRefusal::NotFound)?;
     crate::agent_data::writable(tx, &receipt.request.session)?;
     // Uncertainty is settled only by host evidence: a landing found in history, or a dead
@@ -1182,6 +1291,8 @@ fn transition_in(
         }
     }
     let from = std::mem::replace(&mut receipt.state, to);
+    receipt.not_forwarded = proof;
+    receipt.run_error = run_error;
     receipt.updated_at = now;
     tx.execute(
         "UPDATE harness_delivery SET state = ?2, receipt = ?3 WHERE id = ?1",

@@ -733,6 +733,35 @@ pub struct AttachmentWriter {
 }
 
 impl AttachmentWriter {
+    #[cfg(all(test, feature = "test-support", debug_assertions))]
+    pub(crate) async fn refuse_prompts_for_test(&mut self) -> Result<u64, ClientError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        protocol::send(
+            &mut self.writer,
+            &ToHolder::RefusePromptsForTest {
+                id,
+                generation: self.generation,
+            },
+        )
+        .await?;
+        Ok(id)
+    }
+
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) async fn close_stdin_for_test(&mut self) -> Result<u64, ClientError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        protocol::send(
+            &mut self.writer,
+            &ToHolder::CloseStdinForTest {
+                id,
+                generation: self.generation,
+            },
+        )
+        .await?;
+        Ok(id)
+    }
     /// Ask the holder to stop its host, fenced at this attachment's generation; answers
     /// the request's id.
     pub async fn stop(&mut self, reason: &str) -> Result<u64, ClientError> {

@@ -36,6 +36,9 @@ pub const ABORT_DEADLINE: Duration = Duration::from_secs(60);
 /// have run, which may ask a module first.
 pub const HANDOFF_DEADLINE: Duration = Duration::from_secs(30);
 
+/// The module removes this subject before writing the command to Pi.
+pub(super) const DELIVERY_SUBJECT: &str = "_thalamus_delivery";
+
 /// Pi's thinking levels (`set_thinking_level`, Pi 1.5.0 `docs/rpc-commands.md`). A run's
 /// model variant names one of them.
 pub const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -59,6 +62,9 @@ pub enum Level {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RpcError {
+    /// The call was refused before a line was built, or its holder proved that none
+    /// of the matching delivery's line reached Pi.
+    NotWritten,
     /// Pi's stdin or stdout is closed: Pi is stopping or gone. The command may or may
     /// not have reached it.
     Closed,
@@ -73,6 +79,7 @@ pub enum RpcError {
 impl std::fmt::Display for RpcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::NotWritten => f.write_str("nothing of the command was written to Pi"),
             Self::Closed => f.write_str("Pi's RPC pipe is closed"),
             Self::Timeout => f.write_str("Pi didn't answer in time"),
             Self::Refused(error) => write!(f, "Pi refused the command: {error}"),
@@ -89,6 +96,7 @@ type Answer = oneshot::Sender<Result<Value, RpcError>>;
 struct Calls {
     next: u64,
     waiting: HashMap<String, Answer>,
+    subjects: HashMap<String, String>,
     /// Pi's stdout ended: no answer will come.
     closed: bool,
 }
@@ -231,24 +239,47 @@ impl PiRpc {
 
     /// Send `command` (an object with its `type`) and wait for Pi's answer: its `data`
     /// on success, or [`RpcError::Refused`] with Pi's error.
-    pub async fn call(&self, mut command: Value, deadline: Duration) -> Result<Value, RpcError> {
+    pub async fn call(&self, command: Value, deadline: Duration) -> Result<Value, RpcError> {
+        self.call_with_subject(command, deadline, None).await
+    }
+
+    async fn call_with_subject(
+        &self,
+        mut command: Value,
+        deadline: Duration,
+        subject: Option<&str>,
+    ) -> Result<Value, RpcError> {
         let (id, answer) = {
             let mut calls = self.calls.lock().unwrap();
             if calls.closed {
-                return Err(RpcError::Closed);
+                return Err(if subject.is_some() {
+                    RpcError::NotWritten
+                } else {
+                    RpcError::Closed
+                });
             }
             calls.next += 1;
             let id = format!("{}-{}", self.ids, calls.next);
             let (sender, answer) = oneshot::channel();
             calls.waiting.insert(id.clone(), sender);
+            if let Some(subject) = subject {
+                calls.subjects.insert(id.clone(), subject.to_owned());
+            }
             (id, answer)
         };
         command["id"] = json!(id);
+        if self.held.get().is_some() {
+            if let Some(subject) = subject {
+                command[DELIVERY_SUBJECT] = json!(subject);
+            }
+        }
         // serde_json escapes LF inside strings, so the only raw LF ends the record.
         let mut line = serde_json::to_vec(&command).expect("a command is JSON");
         line.push(b'\n');
         let forget = || {
-            self.calls.lock().unwrap().waiting.remove(&id);
+            let mut calls = self.calls.lock().unwrap();
+            calls.waiting.remove(&id);
+            calls.subjects.remove(&id);
         };
         match tokio::time::timeout(deadline, self.write(&line)).await {
             Ok(Ok(())) => {}
@@ -352,24 +383,47 @@ impl PiRpc {
     /// handling accepted the message, so messages given one after another are stored in
     /// that order. Should Pi be running a turn after all, it keeps the message for when
     /// that turn ends (`followUp`), so the message still starts a turn of its own.
-    pub async fn prompt(&self, message: &str) -> Result<(), RpcError> {
-        self.call(
-            json!({"type": "prompt", "message": message, "streamingBehavior": "followUp"}),
-            HANDOFF_DEADLINE,
-        )
-        .await
-        .map(drop)
+    /// A steer joins the current turn instead. The private subject travels only as far as
+    /// the holder, which can prove a zero-byte write for this delivery, not another.
+    pub async fn deliver(
+        &self,
+        delivery: &str,
+        message: &str,
+        steer: bool,
+    ) -> Result<(), RpcError> {
+        let command = if steer {
+            json!({"type": "steer", "message": message})
+        } else {
+            json!({"type": "prompt", "message": message, "streamingBehavior": "followUp"})
+        };
+        self.call_with_subject(command, HANDOFF_DEADLINE, Some(delivery))
+            .await
+            .map(drop)
     }
 
-    /// Give Pi a user message for the turn it is running (`steer`): Pi queues it and
-    /// takes it into that turn at its next step.
-    pub async fn steer(&self, message: &str) -> Result<(), RpcError> {
-        self.call(
-            json!({"type": "steer", "message": message}),
-            HANDOFF_DEADLINE,
-        )
-        .await
-        .map(drop)
+    /// Only a new holder's zero-write marker, for the exact pending operation and
+    /// delivery, proves non-delivery. Old holders and lost/partial writes prove nothing.
+    pub(crate) fn not_written(&self, op: &crate::holder::protocol::OpRecord) {
+        use crate::holder::protocol::{code, OpState};
+        if op.state != OpState::Done
+            || !op.result.as_ref().is_some_and(|result| {
+                result["error"] == code::NOT_SENT && result["not_forwarded"] == true
+            })
+        {
+            return;
+        }
+        let mut calls = self.calls.lock().unwrap();
+        if !op
+            .subject
+            .as_ref()
+            .is_some_and(|subject| calls.subjects.get(&op.op_id) == Some(subject))
+        {
+            return;
+        }
+        calls.subjects.remove(&op.op_id);
+        if let Some(answer) = calls.waiting.remove(&op.op_id) {
+            let _ = answer.send(Err(RpcError::NotWritten));
+        }
     }
 
     /// Stop Pi's turn: queued messages are removed first, so Pi doesn't run them once
@@ -510,7 +564,7 @@ impl PiRpc {
         let Some(id) = record["id"].as_str() else {
             return;
         };
-        let Some(answer) = self.calls.lock().unwrap().waiting.remove(id) else {
+        let Some(answer) = self.take_answer(id) else {
             // A call that gave up at its deadline, or one this module didn't make.
             return;
         };
@@ -532,6 +586,12 @@ impl PiRpc {
             }
         }
         let _ = answer.send(Ok(data));
+    }
+
+    fn take_answer(&self, id: &str) -> Option<Answer> {
+        let mut calls = self.calls.lock().unwrap();
+        calls.subjects.remove(id);
+        calls.waiting.remove(id)
     }
 
     /// An extension asked Pi's user something (a choice, confirmation, text or editor).
@@ -625,7 +685,7 @@ impl PiRpc {
                 let Some(id) = record.id.as_ref().and_then(Value::as_str) else {
                     return;
                 };
-                let Some(answer) = self.calls.lock().unwrap().waiting.remove(id) else {
+                let Some(answer) = self.take_answer(id) else {
                     return;
                 };
                 let result = match record.success {
@@ -649,6 +709,7 @@ impl PiRpc {
         let waiting = {
             let mut calls = self.calls.lock().unwrap();
             calls.closed = true;
+            calls.subjects.clear();
             std::mem::take(&mut calls.waiting)
         };
         for (_, answer) in waiting {

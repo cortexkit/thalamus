@@ -84,6 +84,41 @@ impl Drop for Attached {
 }
 
 impl Attached {
+    #[cfg(all(test, feature = "test-support", debug_assertions))]
+    pub(crate) async fn refuse_prompts_for_test(&self) -> Result<(), String> {
+        let id = self
+            .writer
+            .lock()
+            .await
+            .refuse_prompts_for_test()
+            .await
+            .map_err(|error| error.to_string())?;
+        let reply = self
+            .answer_or_refusal(id, std::time::Duration::from_secs(10))
+            .await?
+            .map_err(|error| error.to_string())?;
+        if reply["refusing_prompts"] == true {
+            Ok(())
+        } else {
+            Err(format!("unexpected prompt refusal seam answer: {reply}"))
+        }
+    }
+
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) async fn close_stdin_for_test(&self) {
+        let id = self
+            .writer
+            .lock()
+            .await
+            .close_stdin_for_test()
+            .await
+            .unwrap();
+        let answer = self
+            .answer(id, std::time::Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(answer["closed"], true);
+    }
     /// Attach to the holder `record` names (its secret is in `dir`) as this module
     /// instance at `generation`, waiting at most `wait` ([`crate::holder::hello_wait`]), and
     /// subscribe to the host's events from a full catch-up. Events go to `events`, and

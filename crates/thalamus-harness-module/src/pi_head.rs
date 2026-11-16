@@ -1045,10 +1045,7 @@ impl PiHeadHost {
                 // A closed gate lets every message through.
                 let _ = gate.acquire().await;
             }
-            let sent = match steer {
-                true => rpc.steer(&text).await,
-                false => rpc.prompt(&text).await,
-            };
+            let sent = rpc.deliver(&id, &text, steer).await;
             let given = |attached: &Mutex<BTreeMap<String, Attached>>| {
                 if let Some(handed) = attached
                     .lock()
@@ -1061,6 +1058,30 @@ impl PiHeadHost {
             };
             match sent {
                 Ok(()) => given(&attached),
+                Err(RpcError::NotWritten) => {
+                    let refused = ledger.lock().unwrap().refuse_not_forwarded(
+                        &delivery,
+                        DeliverError::TransportUnavailable,
+                        thalamus_harness::ledger::NotForwarded {
+                            cause: thalamus_harness::ledger::not_forwarded_causes::NOTHING_WRITTEN
+                                .into(),
+                            blocked_by: None,
+                        },
+                        crate::now(),
+                    );
+                    match refused {
+                        Ok(_) => {
+                            if let Some(current) = attached.lock().unwrap().get_mut(&key) {
+                                current.handed.remove(&id);
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(target: "pi_head", session = %reference, delivery = %id, %error,
+                                "a proven zero-byte prompt write could not be recorded");
+                            given(&attached);
+                        }
+                    }
+                }
                 Err(RpcError::Refused(error)) => {
                     // Pi didn't take the message, so it never lands.
                     tracing::warn!(target: "pi_head", session = %reference, delivery = %id, %error,

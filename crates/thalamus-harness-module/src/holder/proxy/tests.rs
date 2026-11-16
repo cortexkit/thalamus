@@ -9,6 +9,45 @@ use crate::holder::host_calls::HostControl;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[test]
+fn only_holder_pre_forward_refusals_carry_the_no_forward_marker() {
+    let refused = Refusal {
+        status: StatusCode::BAD_REQUEST,
+        code: code::BAD_REQUEST,
+        message: "bad input".into(),
+    }
+    .answer();
+    assert_eq!(
+        refused.headers().get("x-thalamus-not-forwarded").unwrap(),
+        "true"
+    );
+    let admission = admission_refused(crate::holder::ops::OpRefusal {
+        code: code::OP_CONFLICT,
+        message: "already held".into(),
+        blocking: None,
+    });
+    assert_eq!(
+        admission.headers().get("x-thalamus-not-forwarded").unwrap(),
+        "true"
+    );
+    let mut headers = header::HeaderMap::new();
+    headers.insert(
+        "x-thalamus-not-forwarded",
+        header::HeaderValue::from_static("true"),
+    );
+    assert!(
+        passed_on(&headers).is_empty(),
+        "the server must not forge a holder proof"
+    );
+    assert!(json_answer(
+        StatusCode::BAD_GATEWAY,
+        &serde_json::json!({"error":"lost"})
+    )
+    .headers()
+    .get("x-thalamus-not-forwarded")
+    .is_none());
+}
+
 /// What the stand-in host saw.
 #[derive(Default)]
 struct Seen {

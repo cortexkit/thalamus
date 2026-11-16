@@ -36,7 +36,8 @@ fn interrupted_reason(recovering: bool, state: host::HostState, fallback: &str) 
 /// either of its hand-overs: no adapter recorded it, so nothing was written toward the
 /// host. One of the causes llm-runner names for `handover_failed` (an open string the
 /// crate has no constant for).
-pub(super) const HANDOVER_NOTHING_WRITTEN: &str = "nothing_written";
+pub(super) const HANDOVER_NOTHING_WRITTEN: &str =
+    thalamus_harness::ledger::not_forwarded_causes::NOTHING_WRITTEN;
 
 /// End `send` as never delivered, for `reason`: its words provably never reached a host.
 /// Its kept prompt is cleared and it reads `delivered: not_sent` beside the mark, so a
@@ -79,6 +80,33 @@ fn not_delivered(
     run.ended_at = Some(now);
     changed_runs.insert(run.run_id.clone());
     events.push(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state}));
+}
+
+/// Keep the error class each permanent refusal already used. An unreadable attachment
+/// is a hand-over failure; retain its code as the cause rather than blaming the provider.
+pub(super) fn permanent_handover_error(code: &str) -> cortexkit_role_llm_runner::run::RunError {
+    use cortexkit_role_llm_runner::{
+        errors::{provider_codes, run_error_classes},
+        run::RunError,
+    };
+    match code {
+        "host_configuration_invalid" | "host_version_unsupported" => RunError::new(
+            run_error_classes::HOST_RELAUNCH_FAILED,
+            "the session host could not be started",
+            provider_codes::PROVIDER_ERROR,
+        )
+        .with_cause(code),
+        thalamus_harness::ledger::ATTACHMENT_UNREADABLE => RunError::new(
+            run_error_classes::HANDOVER_FAILED,
+            "a stored attachment could not be read",
+            provider_codes::PROVIDER_ERROR,
+        )
+        .with_cause(code),
+        "host_policy_refused" => {
+            RunError::new("runner", "the host's policy refused the prompt", code).with_reason(code)
+        }
+        _ => RunError::new("provider", "the prompt could not be handed over", code),
+    }
 }
 
 /// The error code of a run whose prompt the host's own turn took and ended without asking
@@ -2004,6 +2032,72 @@ impl Runner {
                     continue;
                 }
             }
+            let permanent_refusal = receipt
+                .run_error
+                .as_ref()
+                .filter(|_| {
+                    matches!(
+                        receipt.state,
+                        ReceiptState::NotSent {
+                            reason: NotSentReason::AdapterRefused { .. }
+                        }
+                    )
+                })
+                .map(|code| permanent_handover_error(code));
+            // Only a typed, understood no-forward proof permits another hand-over.
+            // Receipts without this proof, and proofs with unknown causes, keep the
+            // ordinary receipt outcome.
+            if let Some(proof) = receipt.not_forwarded.as_ref().filter(|proof| {
+                use thalamus_harness::ledger::not_forwarded_causes as causes;
+                matches!(
+                    receipt.state,
+                    ReceiptState::NotSent {
+                        reason: NotSentReason::AdapterRefused { .. }
+                    }
+                ) && matches!(
+                    proof.cause.as_str(),
+                    causes::HOST_UNREACHABLE
+                        | causes::NOT_FORWARDED
+                        | causes::BLOCKED
+                        | causes::NOTHING_WRITTEN
+                        | causes::NO_STDIN
+                )
+            }) {
+                if permanent_refusal.is_none()
+                    && session.ended_reason.is_none()
+                    && send.delivered.is_none()
+                    && runs.iter().any(|run| {
+                        run.run_id == send.run_id
+                            && run.send_id == send.send_id
+                            && run.state == "pending"
+                    })
+                {
+                    if proof.cause == thalamus_harness::ledger::not_forwarded_causes::BLOCKED
+                        && (proof.blocked_by.is_none() || !receipt.blocker_resolved)
+                    {
+                        continue;
+                    }
+                    if !send.redelivered {
+                        let earlier =
+                            super::send::hand_over_again(send, receipt.request.text.clone());
+                        send.redelivered = true;
+                        moved_uploads.push((earlier, send.delivery_id.clone()));
+                    } else {
+                        not_delivered(
+                            send,
+                            &mut runs,
+                            cortexkit_role_llm_runner::send::REASON_HANDOVER_FAILED,
+                            Some(&proof.cause),
+                            now,
+                            &mut events,
+                            &mut changed_runs,
+                        );
+                        retire.push(send.delivery_id.clone());
+                    }
+                    changed_sends.push(index);
+                    continue;
+                }
+            }
             // A delivery its host provably never took, recorded so when its host was found
             // gone (the ledger still held it, never handed over; or the host stored nothing
             // of it and withdrew the prompt it held, so it can't run later), of a send that
@@ -2130,12 +2224,19 @@ impl Runner {
                             ));
                         }
                         _ if not_sent => {
-                            run.state = "interrupted".into();
-                            run.reason = Some(interrupted_reason(
-                                recovering,
-                                state,
-                                session.ended_reason.as_deref().unwrap_or("not_sent"),
-                            ));
+                            if let Some(error) = permanent_refusal {
+                                run.state = "error".into();
+                                run.error =
+                                    Some(serde_json::to_value(error).expect("run error is JSON"));
+                                run.reason = None;
+                            } else {
+                                run.state = "interrupted".into();
+                                run.reason = Some(interrupted_reason(
+                                    recovering,
+                                    state,
+                                    session.ended_reason.as_deref().unwrap_or("not_sent"),
+                                ));
+                            }
                             run.ended_at = Some(now);
                             changed_runs.insert(run.run_id.clone());
                             events.push(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state, "reason": run.reason}));

@@ -73,6 +73,9 @@ LOCAL_HOST_BINARY = {
     # "Send now" (`session.promote`) on real OpenCode 2: a queued message joins the
     # running turn after the tool's result, never inside it.
     "thalamus-harness-module runner::tests_opencode2_real::promote::real_opencode2_promoted_send_joins_the_turn_after_its_tools_result",
+    # A real OpenCode server exits while its holder stays available: two typed
+    # connection refusals must return the send without a later prompt replay.
+    "thalamus-harness-module runner::tests_opencode2_real::not_delivered::real_opencode2_unreachable_server_retries_once_then_never_receives_the_prompt",
     # A move script's marker must bound the first real OpenCode turn without replacing
     # the provider's moved view or changing its cached request prefix.
     "thalamus-harness-module runner::tests_opencode2_real::moved_script_marker::real_opencode2_a_moved_head_with_a_script_marker",
@@ -162,6 +165,7 @@ LOCAL_HOST_BINARY = {
     # Pi headless, the head attaches and completes a runner send, a killed Pi is started and
     # attached again, and `pi-head remove` stops it with no Pi left.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_runs_restarts_and_stops",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_with_closed_stdin_retries_once_then_reads_not_delivered",
     # The same setup, with the module controlling the hosted Pi over Pi's RPC mode: a turn's
     # busy and idle come from Pi's own events, Stop ends the turn cancelled and preserves
     # an untaken steer for its own run, a module restart mid-turn reads the new Pi's state
@@ -574,6 +578,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_takes_a_steer_into_the_running_turn",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_stops_a_running_turn",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_resumes_after_a_module_restart",
+    "thalamus-harness-module runner::tests_claude_code_real::not_delivered::real_claude_code_no_stdin_twice_reads_not_delivered_and_never_writes_the_prompt",
     # The same rig: after a restart, the next --resume waits until the Claude Code launched
     # before it is proven gone, held with health Degraded past the barrier's bound.
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_resume_waits_for_the_earlier_process_and_launches_once",

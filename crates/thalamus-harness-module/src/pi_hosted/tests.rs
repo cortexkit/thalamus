@@ -1809,6 +1809,19 @@ fn held_command_lines_are_sent_once_under_ids_no_other_pipe_takes() {
     assert!(line_mutation(3, 0, 2, "not json").is_none());
 }
 
+/// The delivery subject belongs to the holder operation, never to Pi's command.
+#[test]
+fn a_prompt_lines_delivery_subject_is_private_to_its_holder_operation() {
+    let command = line_mutation(3, 0, 1,
+        r#"{"id":"thalamus-g3-p0-7","type":"prompt","message":"words","_thalamus_delivery":"delivery"}"#
+    ).unwrap();
+    assert_eq!(command.subject.as_deref(), Some("delivery"));
+    assert_eq!(
+        command.body.unwrap(),
+        json!({"id":"thalamus-g3-p0-7", "type":"prompt", "message":"words"})
+    );
+}
+
 /// A command line whose op is `unknown`, or one the holder refused behind such a line,
 /// breaks a held Pi's stdin; a written line, a line not sent, and any other refusal or
 /// failure don't. An `unknown` stdin op handed over at an attach breaks it too.

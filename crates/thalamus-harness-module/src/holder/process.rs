@@ -1259,7 +1259,7 @@ impl Holder {
             Written::NotSent(why) => self.set_op(
                 &op_id,
                 OpState::Done,
-                Some(serde_json::json!({"error": code::NOT_SENT, "message": why})),
+                Some(serde_json::json!({"error": code::NOT_SENT, "message": why, "not_forwarded": true})),
             ),
             Written::Lost(why) => self.set_op(
                 &op_id,
@@ -1967,10 +1967,26 @@ async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
             };
             answer_and_close(&mut write, answer).await;
         }
+        #[cfg(feature = "test-support")]
+        ToHolder::CloseStdinForTest { .. } => {
+            answer_and_close(
+                &mut write,
+                refused(code::BAD_REQUEST, "this request needs an attachment"),
+            )
+            .await;
+        }
         ToHolder::Subscribe { .. }
         | ToHolder::Op { .. }
         | ToHolder::Resolve { .. }
         | ToHolder::Confirm => {
+            answer_and_close(
+                &mut write,
+                refused(code::BAD_REQUEST, "this request needs an attachment"),
+            )
+            .await;
+        }
+        #[cfg(all(feature = "test-support", debug_assertions))]
+        ToHolder::RefusePromptsForTest { .. } => {
             answer_and_close(
                 &mut write,
                 refused(code::BAD_REQUEST, "this request needs an attachment"),
@@ -1999,6 +2015,23 @@ fn on_attachment(
     replies: &mpsc::UnboundedSender<FromHolder>,
 ) -> Option<FromHolder> {
     match request {
+        #[cfg(feature = "test-support")]
+        ToHolder::CloseStdinForTest { id, generation } => {
+            if let Err((code, message)) = holder.fence(generation) {
+                return Some(refused_id(code, message, id));
+            }
+            let (holder, replies) = (holder.clone(), replies.clone());
+            tokio::spawn(async move {
+                if let Some(rpc) = &holder.rpc {
+                    rpc.close_stdin().await;
+                }
+                let _ = replies.send(FromHolder::Reply {
+                    id,
+                    result: serde_json::json!({"closed": true}),
+                });
+            });
+            None
+        }
         ToHolder::Stop {
             id,
             reason,
@@ -2069,6 +2102,24 @@ fn on_attachment(
                 .fence(generation)
                 .and_then(|()| holder.resolve(&op_id, outcome)),
         )),
+        #[cfg(all(feature = "test-support", debug_assertions))]
+        ToHolder::RefusePromptsForTest { id, generation } => {
+            if let Err((code, message)) = holder.fence(generation) {
+                Some(refused_id(code, message, id))
+            } else if let Some(control) = &holder.control {
+                control.refuse_prompts_for_test();
+                Some(FromHolder::Reply {
+                    id,
+                    result: serde_json::json!({"refusing_prompts":true}),
+                })
+            } else {
+                Some(refused_id(
+                    code::BAD_REQUEST,
+                    "the host has no control listener",
+                    id,
+                ))
+            }
+        }
         ToHolder::PluginResponse {
             id,
             generation,

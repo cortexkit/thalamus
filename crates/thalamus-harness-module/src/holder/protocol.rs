@@ -215,6 +215,12 @@ pub struct OpRecord {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToHolder {
+    /// Fault injection for real-host tests, absent from shipping holders.
+    #[cfg(feature = "test-support")]
+    CloseStdinForTest {
+        id: u64,
+        generation: u64,
+    },
     Describe {
         protocol: String,
         proof: String,
@@ -292,6 +298,11 @@ pub enum ToHolder {
         op_id: String,
         outcome: serde_json::Value,
     },
+    #[cfg(all(feature = "test-support", debug_assertions))]
+    RefusePromptsForTest {
+        id: u64,
+        generation: u64,
+    },
     /// The answer to plugin request `id`.
     PluginResponse {
         #[serde(default)]
@@ -307,6 +318,16 @@ pub enum ToHolder {
         #[serde(default)]
         body: String,
     },
+}
+
+#[cfg(all(test, not(feature = "test-support")))]
+#[test]
+fn the_prompt_connection_refusal_seam_is_absent_from_default_builds() {
+    let error = serde_json::from_str::<ToHolder>(
+        r#"{"type":"refuse_prompts_for_test","id":1,"generation":1}"#,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("unknown variant"), "{error}");
 }
 
 impl ToHolder {
@@ -421,6 +442,20 @@ pub async fn receive_limited<R: tokio::io::AsyncBufRead + Unpin, M: serde::de::D
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(feature = "test-support"))]
+    #[test]
+    fn closing_stdin_for_a_test_is_unknown_without_test_support() {
+        let error = serde_json::from_value::<super::ToHolder>(serde_json::json!({
+            "type": "close_stdin_for_test", "id": 1, "generation": 1
+        }))
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unknown variant `close_stdin_for_test`"),
+            "{error}"
+        );
+    }
     use super::*;
 
     /// The wire names other builds read: a message's `type` and each field's name.

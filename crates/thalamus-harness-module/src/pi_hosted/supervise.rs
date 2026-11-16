@@ -950,6 +950,7 @@ fn held_rpc(
         // The attachment ended: Pi's stdout, as this instance sees it, ends with it.
     });
     let head = name.to_owned();
+    let outcomes = Arc::downgrade(&rpc);
     tokio::spawn(async move {
         let mut lines = tokio::io::BufReader::new(drain).lines();
         let mut written = 0u64;
@@ -961,6 +962,9 @@ fn held_rpc(
             let written = attached
                 .mutate(mutation, super::rpc::COMMAND_DEADLINE)
                 .await;
+            if let (Ok(op), Some(rpc)) = (&written, outcomes.upgrade()) {
+                rpc.not_written(op);
+            }
             if let Some(why) = stdin_broken(&written) {
                 tracing::warn!(target: "pi_hosted", head = %head, %why,
                     "the held Pi head's stdin can carry no more commands");
@@ -995,7 +999,11 @@ pub(super) fn line_mutation(
     written: u64,
     line: &str,
 ) -> Option<Mutation> {
-    let body = serde_json::from_str::<Value>(line).ok()?;
+    let mut body = serde_json::from_str::<Value>(line).ok()?;
+    let subject = body
+        .as_object_mut()?
+        .remove(super::rpc::DELIVERY_SUBJECT)
+        .and_then(|subject| subject.as_str().map(str::to_owned));
     let op_id = body["id"]
         .as_str()
         .filter(|id| id.starts_with("thalamus-"))
@@ -1012,7 +1020,7 @@ pub(super) fn line_mutation(
         path: String::new(),
         body: Some(body),
         once: true,
-        subject: None,
+        subject,
     })
 }
 

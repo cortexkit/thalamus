@@ -124,6 +124,8 @@ pub(crate) struct Fixture {
 /// The launch token [`payload`] names, and the session file it was given for.
 const TEST_LAUNCH: &str = "test-launch-token";
 const TEST_SESSION_FILE: &str = "/must-not-be-opened/pi.jsonl";
+
+mod not_delivered;
 pub(crate) fn fixture() -> Fixture {
     fixture_with(|handle| Arc::new(handle))
 }
