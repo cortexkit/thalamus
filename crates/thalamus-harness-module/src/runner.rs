@@ -975,6 +975,26 @@ pub(crate) fn groups_for_harness(harness: &str) -> &'static [&'static str] {
 /// Whether the runner serving `harness` declares `group`.
 pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
     groups_for_harness(harness).contains(&group)
+        && (SEND_PROMOTE_DECLARED || group != groups::SEND_PROMOTE)
+}
+
+/// Whether this build declares `send_promote` and serves `session.promote` (llm-runner
+/// §9.24). A shipping build doesn't yet: §9.24 promotes every queued send, and a send given
+/// the string `queue` is still handed to its host when it is accepted, so the runner holds
+/// nothing it could move. The module's own tests declare it, so the op stays covered until
+/// `queue` sends take the runner-held path delivery lists already take.
+const SEND_PROMOTE_DECLARED: bool = cfg!(test);
+
+/// `list`, a host's ops or capability groups, as this build declares them: without
+/// `send_promote` and `session.promote` unless [`SEND_PROMOTE_DECLARED`].
+fn as_declared(list: &[&str]) -> Vec<String> {
+    list.iter()
+        .filter(|item| {
+            SEND_PROMOTE_DECLARED
+                || (**item != groups::SEND_PROMOTE && **item != ops::SESSION_PROMOTE)
+        })
+        .map(|item| (*item).to_owned())
+        .collect()
 }
 
 /// The `role.describe` of the module serving OpenCode 2 sessions.
@@ -991,12 +1011,12 @@ fn describe_opencode2_contract(cleared: bool) -> cortexkit_role_llm_runner::desc
     cortexkit_role_llm_runner::describe::RoleDescribe::new(
         vec![Major::new(
             cortexkit_role_llm_runner::PROVIDES,
-            OPS_OPENCODE2.iter().map(|op| (*op).to_owned()).collect(),
+            as_declared(OPS_OPENCODE2),
             "alpha",
         )],
         env!("CARGO_PKG_VERSION"),
     )
-    .with_capabilities(GROUPS_OPENCODE2.iter().map(|g| (*g).to_owned()).collect())
+    .with_capabilities(as_declared(GROUPS_OPENCODE2))
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_delivery_order_modes(note_taking_delivery_modes(cleared))
@@ -1020,12 +1040,12 @@ fn describe_pi_contract(cleared: bool) -> cortexkit_role_llm_runner::describe::R
     cortexkit_role_llm_runner::describe::RoleDescribe::new(
         vec![Major::new(
             cortexkit_role_llm_runner::PROVIDES,
-            OPS_PI.iter().map(|op| (*op).to_owned()).collect(),
+            as_declared(OPS_PI),
             "alpha",
         )],
         env!("CARGO_PKG_VERSION"),
     )
-    .with_capabilities(GROUPS_PI.iter().map(|g| (*g).to_owned()).collect())
+    .with_capabilities(as_declared(GROUPS_PI))
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_delivery_order_modes(note_taking_delivery_modes(cleared))
@@ -1046,12 +1066,12 @@ fn describe_claude_code_contract() -> cortexkit_role_llm_runner::describe::RoleD
     cortexkit_role_llm_runner::describe::RoleDescribe::new(
         vec![Major::new(
             cortexkit_role_llm_runner::PROVIDES,
-            OPS_CLAUDE_CODE.iter().map(|op| (*op).to_owned()).collect(),
+            as_declared(OPS_CLAUDE_CODE),
             "alpha",
         )],
         env!("CARGO_PKG_VERSION"),
     )
-    .with_capabilities(GROUPS_CLAUDE_CODE.iter().map(|g| (*g).to_owned()).collect())
+    .with_capabilities(as_declared(GROUPS_CLAUDE_CODE))
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_delivery_order_modes(
