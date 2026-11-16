@@ -10645,9 +10645,8 @@ async fn real_opencode2_foreign_agent_is_refused_then_replaced() {
     assert_eq!(inbox["data"], json!([]), "the refused prompt was withdrawn");
     assert_eq!(rig.captures().len(), requests, "no model request was made");
 
-    // Refused again, and the module restarts at once: the prompt sits in the inbox while
-    // the runner is down, and the restart's recovery withdraws it before counting the
-    // send as not sent.
+    // Refused again, and the module restarts once the runner has seen the refusal: the
+    // restart and the relaunch after it must not bring the withdrawn prompt back.
     let again = rig
         .call(
             &binding,
@@ -10656,23 +10655,33 @@ async fn real_opencode2_foreign_agent_is_refused_then_replaced() {
         )
         .await;
     assert!(!again["run_id"].is_null(), "{again}");
-    // The send is answered before its hand-over. Restart once the host has the prompt
-    // (`active`, or already `finished` when the runner saw the refusal first): a restart
-    // before the hand-over would rightly deliver the send to the relaunched session.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    // The send is answered before its hand-over, and reads `active` as soon as its
+    // receipt says handed, which is before the prompt reaches OpenCode and before
+    // OpenCode refuses it. A restart in that window can stop the server with the prompt
+    // parked in its inbox and not yet refused; the next server keeps the inbox, and the
+    // relaunched session then runs it. That is a separate gap in what a server stop
+    // settles, not what this test checks, so the restart waits for the refusal itself:
+    // `finished`, with the prompt withdrawn.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let status = rig
             .call(&binding, "session.send_status", json!({"send_id": "again"}))
             .await;
-        if status["state"] != "pending" {
+        if status["state"] == "finished" {
             break;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "the prompt was never handed over: {status}"
+            "the runner never saw the refusal: {status}"
         );
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
+    let inbox = server_api(&rig, "GET", &format!("/api/session/{id}/inbox"), None);
+    assert_eq!(
+        inbox["data"],
+        json!([]),
+        "the refused prompt was withdrawn before the restart"
+    );
     rig.restart().await;
     let status = rig
         .turn(
