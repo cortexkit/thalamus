@@ -168,6 +168,7 @@ pub fn migration_chains() -> String {
 pub fn chain_versions() -> Vec<(&'static str, u32)> {
     use thalamus_harness::ledger::llm_runner;
     vec![
+        (crate::fact_events::NAMESPACE, crate::fact_events::VERSION),
         (HARNESS_LEDGER_NAMESPACE, MIGRATION_VERSION),
         (
             crate::bridge::shim::NAMESPACE,

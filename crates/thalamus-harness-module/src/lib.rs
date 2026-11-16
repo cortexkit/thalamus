@@ -41,6 +41,7 @@ pub mod compaction;
 pub mod config;
 pub(crate) mod drain;
 pub mod engram_catalog;
+pub(crate) mod fact_events;
 pub mod gateway_client;
 pub(crate) mod head_tools;
 pub mod health;

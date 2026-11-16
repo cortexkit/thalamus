@@ -452,7 +452,11 @@ pub(crate) fn open_runner(
         crate::MODULE_ID,
     ));
     let events = crate::session_events::Publisher::open(store.clone(), health)?;
-    events.start_with_bus(bus);
+    events.start_with_bus(bus.clone());
+    let route_events =
+        crate::fact_events::Publisher::open(store.clone(), crate::session_events::ROUTE_FACT)?;
+    route_events.start(bus.clone());
+    health.fact_events(route_events);
     // The shared OpenCode 2 server, when the module's configuration names one. It
     // starts when its first session needs it.
     let opencode2 = crate::opencode2::configured(root)?.map(|config| {
@@ -538,6 +542,9 @@ pub(crate) fn open_runner(
     // recorded without their payer.
     match crate::payer::Payer::open(root, Some(routes.management_transport("astrocyte"))) {
         Ok(payer) => {
+            if payer.start_bus(bus, health).is_err() {
+                tracing::warn!(target: "fact_events", reason="payer_publisher_start", "payer event publisher did not start");
+            }
             if let Err(error) = runner.enable_payer(payer) {
                 tracing::error!(target: "payer", %error, "the payer store didn't start; requests go without payer rows");
             }

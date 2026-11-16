@@ -327,10 +327,10 @@ impl Connection for NatsConnection {
     }
 }
 
-/// Content-free step hints carry their JSON body on the live subject. A lifecycle
-/// event goes on the bus as a notice: headers and an empty payload. The body
+/// Content-free step hints and durable routing/payer facts carry their JSON bodies.
+/// A lifecycle event goes on the bus as a notice: headers and an empty payload. Its body
 /// stays behind `events_get`'s access check, since every subscriber in the account can
-/// read the bus, and consumers refuse a notice that carries one. The headers name the
+/// read the bus, and consumers refuse a lifecycle notice that carries one. Its headers name the
 /// event key (`Nats-Msg-Id`), the digest of the body `events_get` serves
 /// (`Ck-Content-Digest`), and the labels flows filter on.
 fn wire(notice: &Notice) -> (async_nats::HeaderMap, bytes::Bytes) {
@@ -341,11 +341,31 @@ fn wire(notice: &Notice) -> (async_nats::HeaderMap, bytes::Bytes) {
     for (key, value) in notice.headers() {
         headers.insert(key.as_str(), value.as_str());
     }
-    (headers, bytes::Bytes::new())
+    let payload = if notice.is_fact() {
+        notice.body.clone().into()
+    } else {
+        bytes::Bytes::new()
+    };
+    (headers, payload)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn durable_fact_wire_carries_exact_body_and_only_id_digest_headers() {
+        use sha2::{Digest, Sha256};
+        for name in [super::super::ROUTE_FACT, super::super::PAYER_ROW] {
+            let notice = super::Notice::fact(name, "event-1".into(), r#"{"count":1}"#.into());
+            let (headers, body) = super::wire(&notice);
+            assert_eq!(body.as_ref(), br#"{"count":1}"#);
+            assert_eq!(headers.len(), 2);
+            assert_eq!(headers.get("Nats-Msg-Id").unwrap().as_str(), "event-1");
+            assert_eq!(
+                headers.get("Ck-Content-Digest").unwrap().as_str(),
+                format!("{:x}", Sha256::digest(body))
+            );
+        }
+    }
     use super::*;
     use std::sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},

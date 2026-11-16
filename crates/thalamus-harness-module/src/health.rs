@@ -53,6 +53,7 @@ struct Readiness {
     native_sessions: std::collections::BTreeMap<String, Value>,
     sessions: std::collections::BTreeMap<String, Value>,
     session_events: Option<Weak<crate::session_events::Publisher>>,
+    fact_events: Vec<Arc<crate::fact_events::Publisher>>,
 }
 
 pub struct Health {
@@ -91,6 +92,7 @@ impl Default for Health {
                 native_sessions: Default::default(),
                 sessions: Default::default(),
                 session_events: None,
+                fact_events: Vec::new(),
             }),
             lease_store: RwLock::new(Weak::new()),
             runner: RwLock::new(Weak::new()),
@@ -118,6 +120,13 @@ impl Health {
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .session_events = Some(std::sync::Arc::downgrade(publisher));
+    }
+    pub(crate) fn fact_events(&self, publisher: Arc<crate::fact_events::Publisher>) {
+        self.readiness
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .fact_events
+            .push(publisher);
     }
     pub fn session_for(&self, caller: &str, facts: Value) {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
@@ -423,6 +432,9 @@ impl Health {
         }
         if let Some(publisher) = r.session_events.as_ref().and_then(Weak::upgrade) {
             metrics["components"]["session_events"] = publisher.snapshot();
+        }
+        for publisher in &r.fact_events {
+            metrics["components"][publisher.kind()] = publisher.snapshot();
         }
         (status, detail, metrics)
     }

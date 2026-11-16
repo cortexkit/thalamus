@@ -209,6 +209,19 @@ impl MissingCache {
 }
 
 impl Payer {
+    pub(crate) fn start_bus(
+        &self,
+        bus: Arc<crate::session_events::live::LiveBus>,
+        health: &crate::health::Health,
+    ) -> Result<(), crate::Error> {
+        let publisher = crate::fact_events::Publisher::open(
+            self.store.clone(),
+            crate::session_events::PAYER_ROW,
+        )?;
+        publisher.start(bus);
+        health.fact_events(publisher);
+        Ok(())
+    }
     /// Open the payer store under `module_root`, declaring the hosts the module's
     /// configuration names ([`Settings`]). `astrocyte` serves `watermark.get`; without it
     /// nothing is ever deleted.

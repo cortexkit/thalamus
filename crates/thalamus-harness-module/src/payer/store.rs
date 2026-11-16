@@ -92,6 +92,7 @@ pub(crate) fn open(path: &Path) -> Result<(Arc<SqliteStore>, Arc<HighWater>), cr
     if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
         return Err("payer store schema ahead".into());
     }
+    crate::fact_events::enable(&store)?;
     let handle = thalamus_high_water::check(
         &store,
         &thalamus_high_water::Config::new(crate::MODULE_ID, path, FAMILIES),
@@ -229,6 +230,21 @@ pub(crate) fn insert(
                 ],
             )?;
             written += new;
+            if new == 1 {
+                let seq = tx.last_insert_rowid();
+                let incarnation: String = tx.query_row("SELECT value FROM payer_meta WHERE key='incarnation'", [], |r| r.get(0))?;
+                let body = serde_json::json!({
+                    "incarnation": incarnation, "seq": seq, "attempt_id":row.attempt_id,
+                    "harness":row.harness,"session":row.session,"request_kind":row.request_kind,
+                    "step_ref":row.step_ref,"recorded_at_ms":now_ms as i64,"provider":row.provider,
+                    "model":row.model,"charge_basis":row.charge_basis,"auth_selection":row.auth_selection,
+                    "account_ref":row.account_ref,"outcome":row.outcome,
+                    "provider_request_id":row.provider_request_id,"provider_response_id":row.provider_response_id,
+                    "usage_json":row.usage_json
+                }).to_string();
+                crate::fact_events::queue(tx, &crate::session_events::Notice::fact(
+                    crate::session_events::PAYER_ROW, row.attempt_id.clone(), body))?;
+            }
             if new == 0 {
                 reused.extend(other_request(tx, row)?);
             }

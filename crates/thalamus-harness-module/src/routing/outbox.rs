@@ -127,6 +127,7 @@ impl Outbox {
         store: Arc<SqliteStore>,
         parked_sink: Option<ParkedSink>,
     ) -> Result<Self, Error> {
+        crate::fact_events::enable(&store)?;
         if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
             return Err("routing observation outbox schema ahead".into());
         }
@@ -181,7 +182,11 @@ impl Outbox {
                     now_ms as i64
                 ],
             )?;
-            Ok((inserted == 1).then(|| tx.last_insert_rowid()))
+            let seq = tx.last_insert_rowid();
+            if inserted == 1 {
+                crate::fact_events::route(tx, &observation.event_id, "route.account_observe", &observation.params)?;
+            }
+            Ok((inserted == 1).then_some(seq))
         })?;
         let Some(seq) = seq else {
             return Ok(Pushed::Repeat);
@@ -401,6 +406,54 @@ fn text(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routing_fact_and_direct_outbox_commit_together_without_duplicate_events() {
+        let store = crate::routing::tests::scratch_store("route-bus-commit");
+        let outbox = Outbox::open(store.clone(), None).unwrap();
+        let observation = Queued {
+            module: "routing".into(),
+            event_id: "admission:1:attempt".into(),
+            kind: "attempt".into(),
+            params: serde_json::json!({"event_id":"admission:1:attempt","kind":"attempt","admission_id":"admission"}),
+        };
+        assert_eq!(outbox.push(&observation, 100).unwrap(), Pushed::Stored);
+        assert_eq!(outbox.push(&observation, 101).unwrap(), Pushed::Repeat);
+        let body: String = store
+            .with_read(|conn| {
+                conn.query_row("SELECT body FROM harness_fact_outbox", [], |r| r.get(0))
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"op":"route.account_observe","params":observation.params})
+        );
+        store.with_conn_fenced(|tx| {
+            tx.execute_batch("CREATE TRIGGER reject_route BEFORE INSERT ON harness_runner_routing_outbox WHEN NEW.event_id='reject' BEGIN SELECT RAISE(ABORT,'rejected'); END;")
+        }).unwrap();
+        let rejected = Queued {
+            event_id: "reject".into(),
+            ..observation.clone()
+        };
+        assert!(outbox.push(&rejected, 102).is_err());
+        let counts: (u64,u64) = store.with_read(|conn| conn.query_row("SELECT (SELECT count(*) FROM harness_runner_routing_outbox),(SELECT count(*) FROM harness_fact_outbox)", [], |r| Ok((r.get(0)?,r.get(1)?)))).unwrap();
+        assert_eq!(counts, (1, 1));
+        let mut large = observation.clone();
+        large.event_id = "large".into();
+        large.params["run_id"] = serde_json::json!("x".repeat(4096));
+        assert_eq!(outbox.push(&large, 103).unwrap(), Pushed::Stored);
+        assert_eq!(outbox.held(), 2);
+        assert_eq!(
+            store
+                .with_read(|conn| conn.query_row(
+                    "SELECT count(*) FROM harness_fact_outbox",
+                    [],
+                    |r| r.get::<_, u64>(0)
+                ))
+                .unwrap(),
+            1
+        );
+    }
 
     #[test]
     fn parked_counts_follow_only_committed_changes_and_survive_reopen() {

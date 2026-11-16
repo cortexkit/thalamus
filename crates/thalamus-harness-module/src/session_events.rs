@@ -35,6 +35,8 @@ pub struct Viewer<'a> {
 const BUFFER_CAPACITY: usize = 256;
 const BUS_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) const STEP_FINISHED: &str = "step.finished";
+pub(crate) const ROUTE_FACT: &str = "route_fact";
+pub(crate) const PAYER_ROW: &str = "payer_row";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
@@ -47,6 +49,23 @@ pub struct Notice {
     pub scope: Option<crate::management::SessionScope>,
 }
 impl Notice {
+    pub(crate) fn fact(event_name: &str, event_key: String, body: String) -> Self {
+        debug_assert!(matches!(event_name, ROUTE_FACT | PAYER_ROW));
+        Self {
+            event_key,
+            event_name: event_name.into(),
+            digest: digest(body.as_bytes()),
+            body,
+            session_ref: String::new(),
+            agent: None,
+            scope: None,
+        }
+    }
+
+    pub(crate) fn is_fact(&self) -> bool {
+        matches!(self.event_name.as_str(), ROUTE_FACT | PAYER_ROW)
+    }
+
     pub(crate) fn step_position(&self) -> Option<cortexkit_role_llm_runner::step_events::StepRef> {
         (self.event_name == STEP_FINISHED)
             .then(|| {
@@ -136,8 +155,10 @@ impl Notice {
         let mut headers = BTreeMap::from([
             ("Nats-Msg-Id".into(), self.event_key.clone()),
             (DIGEST_HEADER.into(), self.digest.clone()),
-            ("session_ref".into(), self.session_ref.clone()),
         ]);
+        if !self.is_fact() {
+            headers.insert("session_ref".into(), self.session_ref.clone());
+        }
         if let Some(agent) = &self.agent {
             headers.insert("agent".into(), agent.clone());
         }
