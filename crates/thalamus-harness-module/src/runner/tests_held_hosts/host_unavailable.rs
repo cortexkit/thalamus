@@ -346,6 +346,42 @@ async fn host_unavailable_unrelated_waits_and_unknown_handover_are_not_deadlines
 }
 
 #[tokio::test]
+async fn host_unavailable_durable_context_ceiling_neither_starts_nor_expires_a_wait() {
+    for already_waiting in [false, true] {
+        let (f, held, _) = unavailable().await;
+        let reference = owner().session_ref().unwrap();
+        f.runner
+            .store
+            .write(&reference, |tx| {
+                let mut previous: RunRecord = tx
+                    .runs::<RunRecord>()?
+                    .into_iter()
+                    .find(|run| run.run_id != held.run_id)
+                    .unwrap();
+                previous.state = "context_ceiling".into();
+                previous.ended_at = Some(f.runner.now());
+                tx.put_run(&previous.run_id, &previous)?;
+                if !already_waiting {
+                    let mut send: SendRecord = tx.send(&held.send_id)?.unwrap();
+                    send.host_wait = None;
+                    tx.put_send(&send.send_id, &send)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        f.clock.store(held.accepted_at + 600_000, Ordering::SeqCst);
+        f.runner.sweep().await;
+        let after = send_record(&f, "held");
+        assert!(
+            after.not_delivered.is_none(),
+            "a context-ceiling wait stays pending"
+        );
+        assert_eq!(after.host_wait.is_some(), already_waiting);
+        assert_eq!(run_state(&f, &json!(held.run_id)), "pending");
+    }
+}
+
+#[tokio::test]
 async fn host_unavailable_only_times_out_an_ordered_send_that_can_start_now() {
     for mode in ["idle_start", "steer"] {
         let mut f = held_fixture();

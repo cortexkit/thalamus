@@ -136,6 +136,19 @@ impl Runner {
                 .filter_map(|run| run.ended_at)
                 .max()
                 .unwrap_or(0);
+            // The contract leaves a context-ceiling wait unbounded. An unreachable
+            // host does not prove that ceiling cleared; a later observed run does.
+            let ceiling_wait = runs.iter().any(|run| {
+                run.lineage == session.lineage
+                    && run.ended_at == Some(due_after)
+                    && (run.state == "context_ceiling" || run.context_ceiling.is_some())
+            });
+            let later_run = runs.iter().any(|run| {
+                run.lineage == session.lineage && run.started_at.is_some_and(|at| at > due_after)
+            });
+            if ceiling_wait && !later_run {
+                return Ok(Vec::new());
+            }
             let first_start = sends
                 .iter()
                 .find(|send| {
