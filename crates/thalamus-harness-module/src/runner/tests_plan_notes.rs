@@ -106,6 +106,52 @@ async fn a_change_pending_six_hours_applies_and_a_replacement_keeps_its_age() {
     assert_eq!(session.change.pending_since_ms, None);
 }
 
+#[tokio::test]
+async fn a_six_hour_plan_change_logs_pending_age_without_changing_the_stored_event() {
+    struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (f, reference) = idle_session().await;
+    deferred(&f, 1).await;
+    f.clock.fetch_add(PENDING_CEILING_MS, Ordering::SeqCst);
+    let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = bytes.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || Logs(writer.clone()))
+        .with_ansi(false)
+        .finish();
+    {
+        let _logging = tracing::subscriber::set_default(subscriber);
+        assert!(boundary(&f, &reference).await);
+    }
+    assert_eq!(applied_generation(&f).await, 1);
+    let logged = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+    assert!(
+        logged
+            .lines()
+            .any(|line| line.contains("applied a mid-session plan change")
+                && line.contains("reason=pending_age")),
+        "{logged}"
+    );
+    let events = f.runner.event_log(&reference);
+    let applied = events
+        .iter()
+        .find(|event| event["event"] == "plan_applied")
+        .unwrap();
+    assert_eq!(
+        applied["reason"], "relaunch",
+        "the stored event is unchanged"
+    );
+}
+
 /// A run whose first request already differs from the last one at its first history
 /// message applies the change there; one that keeps it doesn't.
 #[tokio::test]

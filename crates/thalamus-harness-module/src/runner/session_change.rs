@@ -1091,9 +1091,12 @@ impl Runner {
         if pending.tools_digest.is_some() {
             session.change.tools_digest = pending.tools_digest.clone();
         }
+        // The pending change must still be present when checking whether its six-hour
+        // wait elapsed. Keep the stored event's existing reason unchanged for readers.
+        let log_reason = super::plan_notes::apply_reason(&session.change, pending, self.now());
         session.change.pending = None;
-        // Why it applied now, for the log and the session's event: the reconcile point
-        // reached, or the policy that needed none.
+        // Preserve the stored event's historical reason calculation; only the log uses
+        // the intact pending state captured above.
         let reason = super::plan_notes::apply_reason(&session.change, pending, self.now());
         session.change.flush_requested = false;
         // The notes stood in for the change until now; the new surface carries it.
@@ -1148,7 +1151,7 @@ impl Runner {
         // request.
         self.store.window_changed(session_ref);
         tracing::info!(target: "runner", session = %session_ref, generation = pending.generation,
-            restarted, %reason, run_id = ?run_id, "applied a mid-session plan change");
+            restarted, reason = %log_reason, run_id = ?run_id, "applied a mid-session plan change");
         Ok(())
     }
 
