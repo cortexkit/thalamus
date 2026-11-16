@@ -1,4 +1,5 @@
-//! Fork answers (llm-runner `fork_answer`, contract §9.20) on OpenCode 2 and Pi heads.
+//! Fork answers (llm-runner `fork_answer`: a side question answered from a head's request
+//! as of the fork's preparation, never written to the head) on OpenCode 2 and Pi heads.
 //! The records, admission, claims and rules below are the same on both; what a host does
 //! for a fork is behind [`ForkHost`], and Pi's is described in [`pi`]. What follows is
 //! how OpenCode 2 serves them.
@@ -294,7 +295,9 @@ pub(crate) struct Decided {
     pub kept: Vec<String>,
     pub ends: bool,
     /// The payer row the fork's model request is billed with, written in the same store
-    /// write as the answer. Only a host whose fork requests no other reader bills sets it.
+    /// write as the answer. Only Pi sets it: its forks send no billing report, so the
+    /// answer's own usage is the bill. An OpenCode 2 fork child is billed from its stored
+    /// replies instead.
     pub payer: Option<crate::payer::report::Row>,
 }
 

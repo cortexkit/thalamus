@@ -959,7 +959,8 @@ async fn real_pi_fork_held_account_refuses_the_question() {
         .await
         .unwrap_err();
     assert_eq!(refused.code, errors::FORK_ACCOUNT_HELD, "{refused:?}");
-    // The extension stops once its take is refused; give a request time to show.
+    // The extension stops once the module refuses to hand it the question; wait briefly
+    // so a model request, had one been sent, would show.
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     assert_eq!(captures(pi.port).len(), sent, "nothing was sent");
 }

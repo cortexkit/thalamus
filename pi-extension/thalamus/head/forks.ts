@@ -250,7 +250,7 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
 // system message's time: the parts of pi-ai's `getCurrentSystemMessage` (Pi 1.5.0) that
 // Pi's leading system message takes. Each later message's removals go before its
 // additions, and a tool declared again keeps its first place unless it was removed in
-// between, as there. Nothing when the transcript has no system message.
+// between, as in pi-ai. Nothing when the transcript has no system message.
 export function declarations(messages: readonly AgentMessage[]): { toolsAdded?: unknown[]; timestamp: number } | undefined {
   const tools = new Map<string, unknown>();
   let timestamp: number | undefined;
