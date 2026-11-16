@@ -210,6 +210,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 probes/ignored_unit_tests.py
 
+      - name: Hand-written source files stay below the line limit
+        if: ${{ !cancelled() }}
+        run: python3 probes/file_sizes.py
+
       # Keep integration tests from launching production-named binaries beside the live module.
       - name: Test binaries use development names
         if: ${{ !cancelled() }}
@@ -243,7 +247,7 @@ jobs:
       # what it exists to refuse fails before a landing relies on it.
       - name: Repository scan tests
         if: ${{ !cancelled() }}
-        run: python3 -m unittest probes/test_scan_controls.py probes/test_ckdev_test_names.py
+        run: python3 -m unittest probes/test_scan_controls.py probes/test_ckdev_test_names.py probes/test_file_sizes.py
 
       # The sharded conformance-kit launcher decides whether a commit may be placed.
       # Its splitting, report parsing and verdict run here on planted results; the kit

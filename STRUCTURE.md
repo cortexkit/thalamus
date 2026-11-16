@@ -142,8 +142,8 @@ subconscious checkout must hold the daemon commit pinned in `Cargo.toml`'s
    pinned daemon tree;
 7. `npm ci` and `npm run typecheck` in `pi-extension/thalamus` and
    `opencode2-plugin/thalamus`, then every `node --test` line in `ci.yml`;
-8. `python3 probes/ckdev_test_names.py`, `python3 probes/ignored_unit_tests.py`
-   and `python3 probes/no_duplicate_subc.py`;
+8. `python3 probes/ckdev_test_names.py`, `python3 probes/ignored_unit_tests.py`,
+   `python3 probes/file_sizes.py` and `python3 probes/no_duplicate_subc.py`;
 9. every `python3 -m unittest` line in `ci.yml` except the pin-reachability one.
 
 Its last line, `LINUX_GATE_OK <sha>`, is printed only when every step passed.
@@ -192,11 +192,12 @@ python3 probes/pin_reachability.py
 python3 -m unittest probes/test_pin_reachability.py
 python3 probes/no_external_path_deps.py
 python3 probes/ignored_unit_tests.py
+python3 probes/file_sizes.py
 python3 probes/ckdev_test_names.py
 python3 -m unittest probes/test_rollback_floor_check.py
 python3 -m unittest probes/test_process_signal_refusals.py
 python3 -m unittest discover -s probes/opencode -p 'test_*.py'
-python3 -m unittest probes/test_scan_controls.py probes/test_ckdev_test_names.py
+python3 -m unittest probes/test_scan_controls.py probes/test_ckdev_test_names.py probes/test_file_sizes.py
 python3 -m unittest discover -s probes/harness-llm-runner-conformance -p 'test_kit_shards.py'
 ```
 
@@ -246,6 +247,7 @@ THALAMUS_TEST_HOLDER_IMAGE=$PWD/target/debug/ck-thalamus-harness cargo test ...
 | `probes/pin_reachability.py` | A pinned git revision a fresh clone would not receive, a CI daemon checkout that disagrees with `[workspace.metadata.subc-test-daemon]`, or a test daemon older than a linked subc crate. |
 | `probes/no_external_path_deps.py` | A Cargo path dependency outside this repository. |
 | `probes/ignored_unit_tests.py` | An `#[ignore]`d unit test that is not in its register: neither `cargo test` nor the nextest slice would run it. |
+| `probes/file_sizes.py` | A tracked hand-written Rust, TypeScript, MJS or Python source file at 5,000 lines or more, or a baselined oversized file that grows; tests, generated files and vendor code are exempt. |
 | `probes/ckdev_test_names.py` | An integration test that launches a production-named binary instead of a `ckdev-` copy. |
 | `probes/rollback_floor_check.py` | A build whose migration chains the rollback build could not follow (run at deploy; its tests run in CI). |
 

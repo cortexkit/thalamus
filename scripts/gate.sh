@@ -124,7 +124,7 @@ echo "node suites: $(wc -l < $T/nodesuites | tr -d ' ') passed"
 repository_probes() {
 # pin_reachability fetches from GitHub, which offline build-server jobs can't reach;
 # land.sh runs it on the Mac.
-for check in ckdev_test_names ignored_unit_tests no_duplicate_subc; do
+for check in ckdev_test_names ignored_unit_tests file_sizes no_duplicate_subc; do
   python3 probes/$check.py >$T/$check 2>&1 || fail $check $T/$check
 done
 }
