@@ -1,6 +1,7 @@
 # send-promote-v1
 
-Samples of `session.promote` ("Send now", llm-runner `send_promote`, §9.24) as Thalamus's
+Samples of `session.promote` ("Send now"; the `send_promote` group, §9.24 of the
+llm-runner contract, `CONTRACT.md` in the `cortexkit-role-llm-runner` crate) as Thalamus's
 OpenCode 2, Pi and Claude Code sessions answer it, for apps that offer to send a queued
 message into the running turn. Each `NN-*.json` holding a `request` is one call on the
 session's own bound route: the request's params, then either the `reply` body or the

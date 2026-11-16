@@ -13,7 +13,11 @@ fn reference() -> String {
 /// A turn running on the host, as the owner's first send starts it. Answers its run id.
 async fn running(f: &Fixture) -> Value {
     let started = f
-        .call(&owner(), "session.send", send("The running turn", "running"))
+        .call(
+            &owner(),
+            "session.send",
+            send("The running turn", "running"),
+        )
         .await
         .unwrap();
     f.observe(&reference()).await;
@@ -110,7 +114,10 @@ async fn a_promoted_send_joins_the_running_turn_once() {
     assert_eq!(landed["run_id"], run_id, "{landed}");
     assert_eq!(ordinary["run_id"], run_id, "{ordinary}");
     assert_eq!(landed["state"], ordinary["state"], "{landed} {ordinary}");
-    assert_eq!(landed["delivered"]["as"], ordinary["delivered"]["as"], "{landed} {ordinary}");
+    assert_eq!(
+        landed["delivered"]["as"], ordinary["delivered"]["as"],
+        "{landed} {ordinary}"
+    );
     let run: RunRecord = f
         .runner
         .store
@@ -118,7 +125,8 @@ async fn a_promoted_send_joins_the_running_turn_once() {
         .unwrap()
         .unwrap();
     assert!(
-        run.steers.contains(&json!(["prefrontal-core", "queued"]).to_string()),
+        run.steers
+            .contains(&json!(["prefrontal-core", "queued"]).to_string()),
         "{:?}",
         run.steers
     );
@@ -207,7 +215,11 @@ async fn a_legacy_queued_send_the_host_holds_answers_delivered() {
         promote(&f, "legacy", "p-legacy").await,
         json!({"outcome": "delivered"})
     );
-    assert_eq!(f.host.session(|s| s.inbox.len()), 1, "the parked prompt moved");
+    assert_eq!(
+        f.host.session(|s| s.inbox.len()),
+        1,
+        "the parked prompt moved"
+    );
     assert_eq!(stored_send(&f, "legacy").delivery, "queue");
     assert_eq!(user_rows_saying(&f, "Legacy queued"), 0);
 }
@@ -373,10 +385,17 @@ const SAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/test-vectors/send-pr
 
 /// `method` with `params` dispatched as `binding`, as the sample records it: the request,
 /// and the reply body or the refusal's `{code, message, detail}`.
-async fn sample(f: &Fixture, binding: &crate::runner::Binding, method: &str, params: Value) -> Value {
+async fn sample(
+    f: &Fixture,
+    binding: &crate::runner::Binding,
+    method: &str,
+    params: Value,
+) -> Value {
     let body = json!({"method": method, "params": params}).to_string();
     match f.runner.dispatch(binding, body.as_bytes()).await {
-        Ok(text) => json!({"request": params, "reply": serde_json::from_str::<Value>(&text).unwrap()}),
+        Ok(text) => {
+            json!({"request": params, "reply": serde_json::from_str::<Value>(&text).unwrap()})
+        }
         Err(refusal) => json!({"request": params, "refusal": refusal}),
     }
 }
@@ -384,7 +403,7 @@ async fn sample(f: &Fixture, binding: &crate::runner::Binding, method: &str, par
 /// Check `samples` against the published set, byte for byte, with its `SHA256SUMS`. With
 /// `THALAMUS_RECORD_DIR` set (relative to the repository root) they are written there
 /// instead, with the published README and the sums: only to publish a new set, never to
-/// change this one, which Occipital pins.
+/// change this one, which the apps' bridge (Occipital) pins.
 fn pin_samples(samples: &[(&str, String)]) {
     use sha2::{Digest, Sha256};
     let published = std::path::Path::new(SAMPLES);
@@ -556,9 +575,15 @@ async fn send_promote_samples_are_pinned() {
         ("09-refused-unsupported.json", pretty(&unsupported)),
     ]);
     for (name, describe) in [
-        ("10-role-describe-opencode2.json", crate::runner::describe_opencode2()),
+        (
+            "10-role-describe-opencode2.json",
+            crate::runner::describe_opencode2(),
+        ),
         ("11-role-describe-pi.json", crate::runner::describe_pi()),
-        ("12-role-describe-claude-code.json", crate::runner::describe_claude_code()),
+        (
+            "12-role-describe-claude-code.json",
+            crate::runner::describe_claude_code(),
+        ),
     ] {
         let checked = check_describe(&describe).unwrap_or_else(|problems| panic!("{problems:?}"));
         assert!(checked.declares(cortexkit_role_llm_runner::capabilities::SEND_PROMOTE));

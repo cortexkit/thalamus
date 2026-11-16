@@ -2648,7 +2648,8 @@ impl Runner {
         }
         // A harness without `send_promote` refuses the op as the contract names, before
         // anything is read or written (llm-runner §9.24).
-        if method == ops::SESSION_PROMOTE && !declares_group(binding.harness(), groups::SEND_PROMOTE)
+        if method == ops::SESSION_PROMOTE
+            && !declares_group(binding.harness(), groups::SEND_PROMOTE)
         {
             return Err(promote::unsupported());
         }

@@ -736,10 +736,18 @@ async fn real_claude_code_promoted_send_joins_after_the_running_tools_result() {
     let promoted_at = messages
         .iter()
         .position(|message| message.to_string().contains(PROMOTED))
-        .unwrap_or_else(|| panic!("the promoted message never reached the model: {}", bodies[1]));
+        .unwrap_or_else(|| {
+            panic!(
+                "the promoted message never reached the model: {}",
+                bodies[1]
+            )
+        });
     assert!(promoted_at > result_at, "{}", bodies[1]);
     assert!(
-        matches!(messages[promoted_at]["role"].as_str(), Some("user" | "system")),
+        matches!(
+            messages[promoted_at]["role"].as_str(),
+            Some("user" | "system")
+        ),
         "{}",
         messages[promoted_at]
     );
