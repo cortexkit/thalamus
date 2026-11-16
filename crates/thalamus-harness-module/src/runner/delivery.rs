@@ -191,8 +191,16 @@ pub(super) fn prepare(
         None => binding.stamp.as_ref().map(|stamp| &stamp.owner),
     };
     let urgent = notice_yield(binding, request, &plan_senders, scope_owner)?;
-    let list = DeliveryOrder::decode(request.delivery_order.as_deref(), &request.runner_params)
-        .map_err(Refusal::invalid)?;
+    // Pi's adapter holds queue deliveries until Pi is quiet. Keep legacy queues in
+    // the same runner queue as delivery-list sends so Send now can move them before
+    // the adapter hands their words to Pi. The original request still keys retries.
+    let pi_queue = [Mode::IdleStart];
+    let modes = request.delivery_order.as_deref().or_else(|| {
+        (binding.harness() == crate::pi_head::HARNESS
+            && request.delivery.unwrap_or(Delivery::Queue) == Delivery::Queue)
+            .then_some(pi_queue.as_slice())
+    });
+    let list = DeliveryOrder::decode(modes, &request.runner_params).map_err(Refusal::invalid)?;
     if let Some(session) = session.filter(|s| !s.owner.admits(binding)) {
         // Interrupt is a string with its own grant, not an empty delivery list.
         let admission = match &list {
@@ -511,4 +519,33 @@ pub(super) fn person_steer(
             .get("speaks_for")
             .is_some_and(|marks| !marks.is_null()),
     )
+}
+
+#[cfg(test)]
+mod legacy_queue_tests {
+    use super::*;
+
+    #[test]
+    fn pi_legacy_queue_uses_the_idle_start_queue() {
+        let mut binding = super::super::stand_in::binding_as("prefrontal-core");
+        binding.identity = BindIdentity::new(crate::pi_head::HARNESS, "s1");
+        for delivery in [None, Some(json!("queue"))] {
+            let mut body = json!({"send_id": "queued", "prompt": "same words"});
+            if let Some(delivery) = delivery {
+                body["delivery"] = delivery;
+            }
+            let request = request(body.as_object().unwrap(), false).unwrap();
+            let (text, legacy, ordered, _) = prepare(
+                &binding,
+                None,
+                &request,
+                &super::super::describe_pi_contract(false),
+                || Ok(None),
+            )
+            .unwrap();
+            assert_eq!(text, "same words");
+            assert_eq!(legacy, "queue");
+            assert_eq!(ordered.unwrap().modes, [Mode::IdleStart]);
+        }
+    }
 }

@@ -2335,6 +2335,16 @@ fn message_blocks(messages: &Value) -> Vec<(usize, usize, String, Value)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
 async fn real_hosted_pi_head_promoted_send_joins_the_turn_after_its_tools_result() {
+    promoted_send_joins_the_turn(json!(["idle_start"])).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_legacy_queue_promoted_send_joins_the_turn() {
+    promoted_send_joins_the_turn(json!("queue")).await;
+}
+
+async fn promoted_send_joins_the_turn(delivery: Value) {
     const TURN: &str = "TOOL_TURN before send now";
     const PROMOTED: &str = "PROMOTED_WHILE_THE_TOOL_RAN";
     let rig = rig().await;
@@ -2371,11 +2381,21 @@ async fn real_hosted_pi_head_promoted_send_joins_the_turn_after_its_tools_result
         &runner,
         &phone,
         "session.send",
-        json!({"send_id": "queued", "prompt": PROMOTED, "delivery": ["idle_start"]}),
+        json!({"send_id": "queued", "prompt": PROMOTED, "delivery": delivery}),
     )
     .await
     .unwrap_or_else(|refusal| panic!("the queued send was refused: {refusal:?}"));
     assert_eq!(queued["state"], "pending", "{queued}");
+    assert!(queued["submission_id"].is_string(), "{queued}");
+    let pending = open_tests::call_as(
+        &runner,
+        &phone,
+        "session.send_status",
+        json!({"send_id": "queued"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pending, queued);
     let request = json!({"send_id": "queued", "request_id": "send-now-1"});
     let promoted = open_tests::call_as(&runner, &phone, "session.promote", request.clone())
         .await
@@ -2431,5 +2451,26 @@ async fn real_hosted_pi_head_promoted_send_joins_the_turn_after_its_tools_result
         .await
         .unwrap();
     assert_eq!(again, promoted);
+    let delivered = open_tests::call_as(
+        &runner,
+        &phone,
+        "session.promote",
+        json!({"send_id": "queued", "request_id": "after-landing"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(delivered, json!({"outcome": "delivered"}));
+    let rows = open_tests::call_as(&runner, &core, "session.read", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(rows.to_string().matches(PROMOTED).count(), 1, "{rows}");
+    println!(
+        "SEND_PROMOTE_SAMPLE_PI {}",
+        json!({
+            "delivery": delivery, "session.send": queued,
+            "session.send_status.pending": pending, "session.promote": promoted,
+            "session.send_status.landed": receipt, "session.promote.delivered": delivered,
+        })
+    );
     hosted.shutdown().await;
 }

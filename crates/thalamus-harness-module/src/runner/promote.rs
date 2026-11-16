@@ -3,20 +3,18 @@
 //! would ("Send now"). The send keeps its id, words and receipt; only its delivery moves.
 //!
 //! The runner promotes the queued sends it holds itself: delivery-list sends still
-//! waiting for a boundary (`delivery_order`), which is how the apps send a person's
-//! message. Promoting one makes the choice the next observation would make for a list
-//! led by `steer`: the send joins the active run as an ordered steer, in the same write
+//! waiting for a boundary (`delivery_order`), including Pi's legacy queue sends,
+//! which use the same internal queue. Promotion makes the next observation's choice for
+//! a list led by `steer`: the send joins the active run as an ordered steer, in the same write
 //! that records the answer, and each host's ordered-steer handoff then gives it to the
 //! model as a user message of its own. Its list itself is left as sent, so a run that
 //! stops before the steer reaches the host returns it to the queue under that list
 //! (`requeue_unlanded_steer`), and it starts the next turn as it would have without the
 //! promotion.
 //!
-//! A send given the legacy string `queue`, `steer` or `interrupt` was handed to its host
-//! when it was accepted (OpenCode 2 parks it in the session's inbox, Claude Code reads it
-//! from stdin, Pi's delivery waits until Pi is quiet), so the runner holds nothing it
-//! could move: it answers `delivered`, which tells the caller not to send those words
-//! again.
+//! Older persisted legacy queues keep their original handoff: OpenCode 2 parks them in
+//! its inbox and Pi's adapter holds them until Pi is quiet. They answer `delivered`,
+//! rather than risking a second copy of words that may already be at the host.
 use super::*;
 use cortexkit_role_llm_runner::{
     delivery_order::{self as order, Mode},
@@ -235,4 +233,43 @@ pub(super) fn unsupported() -> Refusal {
         "this session's harness does not declare send_promote",
         None,
     )
+}
+
+#[cfg(test)]
+mod legacy_queue_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_persisted_legacy_pi_queue_keeps_its_delivered_promote_answer() {
+        let f = super::super::stand_in::fixture();
+        let binding = super::super::stand_in::owner();
+        f.call(
+            &binding,
+            "session.send",
+            super::super::tests::send("running", "running"),
+        )
+        .await
+        .unwrap();
+        let reference = binding.session_ref().unwrap();
+        let mut session = f.runner.session(&reference).unwrap().unwrap();
+        session.harness = crate::pi_head::HARNESS.into();
+        let mut old: SendRecord = f
+            .runner
+            .store
+            .read(&reference, |tx| {
+                tx.send(&json!(["prefrontal-core", "running"]).to_string())
+            })
+            .unwrap()
+            .unwrap();
+        // A persisted Pi queue from before legacy queues used OrderedSend has no
+        // ordered metadata. Its adapter may already have it, so promotion must
+        // preserve the old no-resend answer.
+        old.delivery = "queue".into();
+        old.ordered = None;
+        old.delivered = None;
+        assert!(matches!(
+            f.runner.promotion_of(&reference, &session, old).unwrap(),
+            Found::Answer(PromoteReply::Delivered)
+        ));
+    }
 }
