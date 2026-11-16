@@ -782,11 +782,14 @@ impl Runner {
     }
 
     /// The highest part number the session's model requests were shown, which Broca
-    /// numbers the imported parts above: the highest the runner recorded showing, on any
-    /// request, messages since undone included, and for a head moved here, at least the
-    /// checkpoint its provider numbered its old host's history up to. `None` for a session
-    /// whose requests show no numbers: its plan names no compaction provider, or no
-    /// request has been numbered yet.
+    /// numbers the imported parts above: the highest the runner recorded showing on a
+    /// request that asked it (messages since undone included), the highest its index gives
+    /// a message of the current line (a request that went out without asking records
+    /// nothing, and shows numbers up to its newest message), and for a head moved here, at
+    /// least the checkpoint its provider numbered its old host's history up to. A number
+    /// shown only by such a request on a message an undo has since removed is not counted.
+    /// `None` for a session whose requests show no numbers: its plan names no compaction
+    /// provider, or no request has been numbered yet.
     fn tag_floor(&self, reference: &str, session: &SessionRecord) -> Result<Option<u64>, Refusal> {
         if session.compaction.is_none() {
             return Ok(None);
@@ -798,12 +801,16 @@ impl Runner {
             .sessions
             .highest_shown_number(reference)
             .map_err(unavailable)?;
+        let given = self
+            .store
+            .read(reference, |tx| tx.highest_given())
+            .map_err(unavailable)?;
         let checkpoint = compaction
             .sessions
             .moved(reference)
             .map_err(unavailable)?
             .map(|moved| moved.checkpoint);
-        Ok(shown.max(checkpoint))
+        Ok(shown.max(given).max(checkpoint))
     }
 
     /// Refused unless the host reports the session idle. A host that can't say is taken

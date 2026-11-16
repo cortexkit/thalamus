@@ -442,7 +442,7 @@ async fn a_host_without_an_export_refuses_unsupported_and_leaves_nothing() {
 /// The tag floor comes from the numbers the runner recorded showing, not from the
 /// history as it stands, and a moved head's floor is at least its checkpoint.
 #[tokio::test]
-async fn the_tag_floor_is_the_highest_number_shown_or_the_moved_checkpoint() {
+async fn the_tag_floor_is_the_highest_number_shown_or_given_or_the_moved_checkpoint() {
     let f = fixture();
     let binding = bound("export-floor");
     idle_session(&f, &binding).await;
@@ -456,7 +456,12 @@ async fn the_tag_floor_is_the_highest_number_shown_or_the_moved_checkpoint() {
         params: Default::default(),
         composition: Default::default(),
     });
-    assert_eq!(f.runner.tag_floor(&key, &session).unwrap(), None);
+    // Before any request recorded a number, the floor is the highest number the index
+    // gives the session's messages: a request that went out without asking the module
+    // records nothing, and shows numbers up to its newest message.
+    let given = f.runner.store.read(&key, |tx| tx.highest_given()).unwrap();
+    assert!(given.is_some_and(|given| given < 498), "{given:?}");
+    assert_eq!(f.runner.tag_floor(&key, &session).unwrap(), given);
 
     let compaction = f.runner.compaction().unwrap();
     let numbers = compaction.sessions.store_for_test();

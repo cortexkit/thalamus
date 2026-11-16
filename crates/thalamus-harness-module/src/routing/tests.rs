@@ -1413,9 +1413,12 @@ impl crate::session_events::Bus for CapturedRouteFacts {
 #[tokio::test(start_paused = true)]
 #[ignore = "records synthetic route fact samples"]
 async fn record_route_fact_success_samples() {
-    let output = std::path::PathBuf::from(
-        std::env::var_os("THALAMUS_ROUTE_FACT_SAMPLE_DIR").expect("sample directory is required"),
-    );
+    // A run of the whole ignored suite doesn't name a folder, and records nothing.
+    let Some(output) = std::env::var_os("THALAMUS_ROUTE_FACT_SAMPLE_DIR") else {
+        eprintln!("THALAMUS_ROUTE_FACT_SAMPLE_DIR is not set; no samples recorded");
+        return;
+    };
+    let output = std::path::PathBuf::from(output);
     for (sample, headers, expected_headers) in [
         (
             "mixed-headers",

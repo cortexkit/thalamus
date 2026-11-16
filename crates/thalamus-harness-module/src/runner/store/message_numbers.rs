@@ -151,6 +151,18 @@ impl Tx<'_> {
         Ok(NumberLookup::Absent)
     }
 
+    /// The highest number this table gives any message of the session's current line, or
+    /// `None` when no row has one: the highest number a request of the line can have
+    /// shown, whether or not that request asked the module.
+    pub(crate) fn highest_given(&self) -> rusqlite::Result<Option<u64>> {
+        let high: Option<i64> = self.tx.query_row(
+            "SELECT max(high) FROM harness_runner_message_numbers WHERE session_ref=?1",
+            params![self.session_ref],
+            |r| r.get(0),
+        )?;
+        Ok(high.map(|high| u64::try_from(high).unwrap_or(0)))
+    }
+
     /// The highest part number given through the message at `ordinal` on the session's
     /// line, as the table says, or `None` when the table can't say. `mid` is that
     /// message's id when the caller knows it (the line's newest entry); without it, the
