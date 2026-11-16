@@ -91,6 +91,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_head::open::tests::forks::real_pi_fork_tool_call_ends_the_fork",
     "thalamus-harness-module pi_head::open::tests::forks::real_pi_fork_after_a_pi_restart_has_no_base",
     "thalamus-harness-module pi_head::open::tests::forks::real_pi_fork_held_account_refuses_the_question",
+    "thalamus-harness-module runner::tests_claude_code_real::forks::real_claude_code_fork_extends_the_heads_request_as_of_its_preparation",
+    "thalamus-harness-module runner::tests_claude_code_real::forks::real_claude_code_fork_on_a_tool_call_leaves_the_answer_out",
+    "thalamus-harness-module runner::tests_claude_code_real::forks::real_claude_code_fork_held_account_refuses_the_ask",
+    "thalamus-harness-module runner::tests_claude_code_real::forks::real_claude_code_fork_after_a_module_restart_has_no_base",
     # PI_BIN (Pi 1.5.0) and python3 (loopback model): a real Pi head takes
     # ordered and template sends from a plan-named sender, stops a running turn on a
     # plan sender's interrupt, applies a plan change at its next run, and passes typed

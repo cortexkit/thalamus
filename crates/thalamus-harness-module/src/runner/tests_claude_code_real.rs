@@ -27,6 +27,7 @@ mod agent_streams;
 mod child;
 mod compaction;
 mod compaction_live;
+mod forks;
 mod groups;
 mod host_parts;
 mod host_unavailable;
