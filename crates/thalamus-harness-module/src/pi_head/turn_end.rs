@@ -1,7 +1,9 @@
 //! A steer Pi still holds after its turn settles starts a turn of its own.
 use super::*;
-use crate::holder::protocol::OpState;
 use crate::runner::{host::UntakenSteers, SendRecord};
+
+mod retry;
+use retry::{Next, ReplayLink};
 
 /// The run assignment is written before clearing Pi. A verified clear is recorded
 /// before prompting, so a restart can tell whether the clear was verified.
@@ -10,15 +12,22 @@ pub(crate) struct Replay {
     pub run: String,
     pub members: Vec<String>,
     pub cleared: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub retries: std::collections::BTreeSet<String>,
 }
 
 impl Replay {
     fn key(&self, member: &str) -> String {
-        format!(
+        let key = format!(
             "thalamus-replay-{}-{}",
             launch_hash(&self.run),
             launch_hash(member)
-        )
+        );
+        if self.retries.contains(member) {
+            format!("{key}-retry")
+        } else {
+            key
+        }
     }
 }
 
@@ -140,13 +149,23 @@ impl PiHeadHost {
         if !replay.cleared {
             // A completed clear without the durable confirmation below lost its reply.
             // The write alone cannot prove which messages Pi removed, so never replay it.
-            match rpc.replay_op(&replay.key("clear")).await {
-                Ok(None) => {}
-                Ok(Some(_)) => {
+            match retry::next(
+                &mut replay,
+                "clear",
+                &ReplayIo {
+                    host: self,
+                    reference: &reference,
+                    rpc: &rpc,
+                },
+            )
+            .await
+            {
+                Ok(Next::Write) => {}
+                Ok(Next::Handed | Next::Unknown) => {
                     self.abandon_replay(key, &reference, &replay);
                     return;
                 }
-                Err(_) => return,
+                Err(()) => return,
             }
             let cleared = match rpc
                 .replay_call(&replay.key("clear"), json!({"type":"clear_queue"}))
@@ -159,7 +178,10 @@ impl PiHeadHost {
                     .filter_map(Value::as_str)
                     .map(str::to_owned)
                     .collect::<Vec<_>>(),
-                Err(_) => return,
+                Err(_) => {
+                    self.state_changed(&reference);
+                    return;
+                }
             };
             let expected: Vec<_> = requests
                 .iter()
@@ -191,19 +213,24 @@ impl PiHeadHost {
             replay.cleared = true;
         }
         let mut pending = Vec::new();
-        for (index, id) in replay.members.iter().enumerate() {
-            match rpc.replay_op(&replay.key(id)).await {
-                Ok(Some(op))
-                    if op.state == OpState::Done
-                        && op
-                            .result
-                            .as_ref()
-                            .is_some_and(|result| result["written"] == true) => {}
-                Ok(Some(_)) => {
+        for (index, id) in replay.members.clone().iter().enumerate() {
+            match retry::next(
+                &mut replay,
+                id,
+                &ReplayIo {
+                    host: self,
+                    reference: &reference,
+                    rpc: &rpc,
+                },
+            )
+            .await
+            {
+                Ok(Next::Handed) => {}
+                Ok(Next::Unknown) => {
                     self.abandon_replay(key, &reference, &replay);
                     return;
                 }
-                Ok(None) => {
+                Ok(Next::Write) => {
                     let given = self
                         .attached
                         .lock()
@@ -318,5 +345,42 @@ impl PiHeadHost {
             }
         }
         self.record_unknown(reference, &replay.members, 0);
+    }
+}
+
+struct ReplayIo<'a> {
+    host: &'a PiHeadHost,
+    reference: &'a str,
+    rpc: &'a PiRpc,
+}
+
+#[async_trait]
+impl ReplayLink for ReplayIo<'_> {
+    async fn lookup(&self, key: &str) -> Result<Option<crate::holder::protocol::OpRecord>, ()> {
+        self.rpc.replay_op(key).await.map_err(|_| ())
+    }
+
+    fn persist(&self, replay: &Replay) -> Result<(), ()> {
+        self.host
+            .store
+            .write(self.reference, |tx| {
+                let sends: Vec<SendRecord> = tx.live_sends()?;
+                let mut written = false;
+                for mut send in sends {
+                    if send
+                        .pi_replay
+                        .as_ref()
+                        .is_some_and(|intent| intent.run == replay.run)
+                    {
+                        send.pi_replay = Some(replay.clone());
+                        tx.put_send(&send.send_id, &send)?;
+                        written = true;
+                    }
+                }
+                Ok(written)
+            })
+            .map_err(|_| ())?
+            .then_some(())
+            .ok_or(())
     }
 }

@@ -4111,6 +4111,7 @@ impl Runner {
                         .map(|&index| sends[index].delivery_id.clone())
                         .collect(),
                     cleared: false,
+                    retries: Default::default(),
                 };
                 for &index in &members {
                     sends[index].pi_replay = Some(replay.clone());
