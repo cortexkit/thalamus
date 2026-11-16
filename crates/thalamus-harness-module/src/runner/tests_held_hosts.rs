@@ -933,19 +933,33 @@ async fn a_refused_hand_over_on_a_held_host_leaves_the_send_waiting() {
     assert_eq!(given_to_host(&f, "held prompt"), 1);
 }
 
-/// The same refused hand-over on a host no holder keeps records the send as lost
-/// (`unknown`) and ends its run `handoff_failed`: only a held host's own evidence ends a
-/// held run, and this host is not held.
+/// The same refused hand-over on a host no holder keeps is handed over once more by the
+/// runner; refused again, the send reads `not_delivered` (`handover_failed`) and its run
+/// ends `error` with class `handover_failed`: no adapter recorded either hand-over, so
+/// nothing left the module, and the sender may send the words again.
 #[tokio::test]
-async fn a_refused_hand_over_on_a_host_no_holder_keeps_is_recorded_lost() {
+async fn a_refused_hand_over_on_a_host_no_holder_keeps_is_handed_over_once_more_then_not_delivered()
+{
     let f = fixture();
     let held = hand_over_refused(&f).await;
+    let again = send_record(&f, "held");
+    assert!(again.redelivered && again.prompt.is_some(), "{again:?}");
+    assert_eq!(run_state(&f, &json!(held.run_id)), "pending");
+    f.observe(&owner().session_ref().unwrap()).await;
     assert_eq!(
         delivered(&f, &json!(held.run_id)).as_deref(),
-        Some("unknown")
+        Some("not_sent")
     );
-    let ended = status(&f, &json!(held.run_id)).await;
-    assert_eq!(ended["state"], "interrupted", "{ended}");
-    assert_eq!(ended["reason"], "handoff_failed", "{ended}");
+    let answer = f
+        .call(&owner(), "session.send_status", json!({"send_id": "held"}))
+        .await
+        .unwrap();
+    assert_eq!(answer["state"], "not_delivered", "{answer}");
+    let ended = f
+        .call(&owner(), "run.result", json!({"run_id": held.run_id}))
+        .await
+        .unwrap();
+    assert_eq!(ended["state"], "error", "{ended}");
+    assert_eq!(ended["error"]["class"], "handover_failed", "{ended}");
     assert_eq!(given_to_host(&f, "held prompt"), 0);
 }

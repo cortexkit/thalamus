@@ -99,6 +99,30 @@ fn serve(mut stream: std::net::TcpStream, markers: &Path, stored: &Mutex<BTreeMa
                 .open(markers.join("prompts"))
                 .unwrap();
             writeln!(prompts, "{text}").unwrap();
+            // The state the ledger held for this prompt's delivery as the server took it,
+            // read from the module's store, for a test of the order of the two.
+            if text == "check the ledger" {
+                let delivery = request["metadata"]
+                    [crate::runner::store::entry_codec::opencode2::DELIVERY_KEY]["delivery_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let state: Option<String> =
+                    rusqlite::Connection::open(markers.join("..").join("store.db"))
+                        .and_then(|store| {
+                            store.query_row(
+                                "SELECT state FROM harness_delivery WHERE id = ?1",
+                                [&delivery],
+                                |row| row.get(0),
+                            )
+                        })
+                        .ok();
+                std::fs::write(
+                    markers.join("ledger-at-prompt"),
+                    state.unwrap_or_else(|| "none".into()),
+                )
+                .unwrap();
+            }
             let id = request["id"].as_str().unwrap_or_default().to_owned();
             let message = json!({"id": id, "type": "user", "metadata": request["metadata"]});
             stored.lock().unwrap().insert(id, message);
@@ -281,6 +305,39 @@ impl Rig {
     fn advance(&self, by: Duration) {
         *self.host.unresolved.clock_ahead.lock().unwrap() += by;
     }
+}
+
+/// The ledger records a delivery as handed over before its prompt is posted to the
+/// server: the server, reading the module's store as it takes the prompt, finds the
+/// delivery's receipt already `handed_to_host`; and a delivery refused before it is
+/// recorded (for a session the host doesn't hold) leaves no receipt and posts nothing.
+/// The runner relies on this order: a hand-over refused with no receipt provably left
+/// nothing outside the module, so it may hand the prompt over again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_ledger_records_a_delivery_before_its_prompt_is_posted() {
+    let rig = Rig::new().await;
+    let refused = rig
+        .host
+        .deliver("no-such-key", delivery("refused", "refused prompt"))
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(rig
+        .ledger
+        .lock()
+        .unwrap()
+        .record(&DeliveryId("refused".into()))
+        .unwrap()
+        .is_none());
+    assert!(rig.prompts().is_empty(), "{:?}", rig.prompts());
+    rig.host
+        .deliver("head", delivery("checked", "check the ledger"))
+        .await
+        .unwrap();
+    assert_eq!(rig.prompts(), ["check the ledger"]);
+    assert_eq!(
+        std::fs::read_to_string(rig.markers.join("ledger-at-prompt")).unwrap(),
+        "handed_to_host"
+    );
 }
 
 /// A prompt whose answer is lost in the holder leaves its op `unknown`, and the holder

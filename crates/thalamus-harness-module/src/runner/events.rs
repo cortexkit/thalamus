@@ -1779,7 +1779,10 @@ impl Runner {
                         // (`redeliver_aborted`) gets no further hand-over: the bound is one.
                         None if tried && starts_pending && !holder_managed => {
                             if !send.redelivered {
-                                let prompt = send.prompt.clone().expect("a send handed over keeps its prompt");
+                                let prompt = send
+                                    .prompt
+                                    .clone()
+                                    .expect("a send handed over keeps its prompt");
                                 let earlier = super::send::hand_over_again(send, prompt);
                                 send.redelivered = true;
                                 moved_uploads.push((earlier, send.delivery_id.clone()));

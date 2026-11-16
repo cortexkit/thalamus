@@ -825,6 +825,88 @@ async fn a_prompt_the_process_never_took_ends_when_it_exits() {
     assert_eq!(ending(vec![late]).await, Some(TurnEnding::Interrupted));
 }
 
+/// The ledger records a delivery as handed over before anything of its prompt is written
+/// to Claude Code's input: held just before the write, the receipt already reads
+/// `handed_to_host` while the process has read nothing; and a delivery refused before it
+/// is recorded (for a session the host doesn't hold) leaves no receipt. The runner relies
+/// on this order: a hand-over refused with no receipt provably left nothing outside the
+/// module, so it may hand the prompt over again.
+#[tokio::test]
+async fn the_ledger_records_a_delivery_before_its_prompt_is_written_to_claude_code() {
+    use crate::claude_code::process::tests::{script, script_spec, start_script};
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let refused = host
+        .deliver(
+            "another-key",
+            starting_delivery(&session.handle(), "llmr:refused"),
+        )
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    let record = |id: &str| {
+        host.ledger
+            .lock()
+            .unwrap()
+            .record(&DeliveryId(id.into()))
+            .unwrap()
+    };
+    assert!(record("llmr:refused").is_none());
+    // A process that copies what it reads to a file.
+    let read = dir.path().join("read");
+    let executable = script(
+        dir.path(),
+        "claude",
+        &format!("exec cat >{}", read.display()),
+    );
+    let started = start_script(&script_spec(dir.path(), executable)).await;
+    let server = crate::claude_code::mcp::Server::new();
+    let registration = registered(&session, &server);
+    install(&session, started, server, registration, Weak::new());
+    let pause = Arc::new(DeliverPause {
+        reached: tokio::sync::Semaphore::new(0),
+        go: tokio::sync::Semaphore::new(0),
+    });
+    DELIVER_PAUSES
+        .lock()
+        .unwrap()
+        .insert(session.reference.clone(), pause.clone());
+    let delivering = {
+        let host = host.clone();
+        let handle = session.handle();
+        tokio::spawn(async move {
+            host.deliver("key", starting_delivery(&handle, "llmr:written"))
+                .await
+        })
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(10), pause.reached.acquire())
+        .await
+        .expect("the delivery reached its write");
+    assert_eq!(
+        record("llmr:written")
+            .expect("recorded before the write")
+            .state,
+        ReceiptState::HandedToHost
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(std::fs::read_to_string(&read).unwrap_or_default(), "");
+    pause.go.add_permits(1);
+    let handed = tokio::time::timeout(Duration::from_secs(10), delivering)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(handed.state, ReceiptState::HandedToHost);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::read_to_string(&read)
+        .unwrap_or_default()
+        .is_empty()
+    {
+        assert!(Instant::now() < deadline, "the prompt was never written");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    ClaudeCodeHost::stop_process(&session).await;
+}
+
 /// A prompt is remembered while the runner may still ask how it ended, and forgotten
 /// once it ended longer ago than that; one still running is kept however old.
 #[test]

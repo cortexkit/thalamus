@@ -88,8 +88,10 @@ async fn a_pi_heads_module_serves_the_compaction_provider_route_over_the_wire() 
 
 /// A prompt handed over before a restart and never stored may still be held by the host
 /// to run later, as OpenCode 2 parks prompts in a session's inbox. Recovery asks the host
-/// to withdraw it before counting the send as not sent, so it never runs after all; while
-/// the host can't be asked, the send stays unresolved.
+/// to withdraw it before counting it as not sent, so it never runs after all; while the
+/// host can't be asked, the send stays unresolved. Once withdrawn, the prompt provably
+/// never ran and can't run any more, so its send, whose run hasn't started, stays queued
+/// and goes to the relaunched host: the host ends up with it exactly once.
 #[tokio::test]
 async fn recovery_withdraws_an_unstored_prompt_the_host_still_holds() {
     let mut f = fixture();
@@ -98,14 +100,13 @@ async fn recovery_withdraws_an_unstored_prompt_the_host_still_holds() {
         .await
         .unwrap();
     let key = owner().session_ref().unwrap();
+    let sends: Vec<SendRecord> = f.runner.store.read(&key, |tx| tx.sends()).unwrap();
+    let handed = sends[0].delivery_id.clone();
     let receipt = |f: &Fixture| {
-        let sends: Vec<SendRecord> = f.runner.store.read(&key, |tx| tx.sends()).unwrap();
         f.ledger
             .lock()
             .unwrap()
-            .record(&thalamus_harness::contract::DeliveryId(
-                sends[0].delivery_id.clone(),
-            ))
+            .record(&thalamus_harness::contract::DeliveryId(handed.clone()))
             .unwrap()
             .unwrap()
     };
@@ -130,12 +131,33 @@ async fn recovery_withdraws_an_unstored_prompt_the_host_still_holds() {
         f.host.parked.lock().unwrap().is_empty(),
         "the held prompt was withdrawn"
     );
-    assert!(matches!(
+    assert_eq!(
         receipt(&f).state,
-        thalamus_harness::ledger::ReceiptState::NotSent { .. }
-    ));
+        thalamus_harness::ledger::ReceiptState::NotSent {
+            reason: thalamus_harness::ledger::NotSentReason::HostExitedBeforeLanding
+        }
+    );
     let runs: Vec<RunRecord> = f.runner.store.read(&key, |tx| tx.runs()).unwrap();
-    assert_eq!(runs[0].state, "interrupted");
+    assert_ne!(runs[0].state, "interrupted");
+    f.observe(&key).await;
+    f.observe(&key).await;
+    let sends: Vec<SendRecord> = f.runner.store.read(&key, |tx| tx.sends()).unwrap();
+    assert_ne!(sends[0].delivery_id, handed);
+    assert_eq!(
+        sends[0].delivered.as_ref().map(|d| d.r#as.as_str()),
+        Some("turn")
+    );
+    let stored: std::collections::BTreeSet<String> = f
+        .host
+        .sessions
+        .lock()
+        .unwrap()
+        .values()
+        .flat_map(|session| session.rows.iter())
+        .filter(|row| row["type"] == "user" && row["text"] == "parked")
+        .map(|row| row["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(stored.len(), 1, "the host got the prompt once");
 }
 
 /// A route that closes ends the `session.subscribe` streams opened on it. A stream on a

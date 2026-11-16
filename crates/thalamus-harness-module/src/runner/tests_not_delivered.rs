@@ -1,0 +1,395 @@
+//! A prompt the runner proves never reached its host is handed over again by the runner
+//! itself, or, after a second proven failure, answered `not_delivered`. The stand-in host
+//! counts the prompts it received: after the failure, later passes, a host restart and a
+//! module restart, it has received each prompt exactly once, or never with its send
+//! reading `not_delivered`. Never twice. What the runner can't prove stays `unknown`.
+use super::{fixture, owner, send, Fixture};
+use crate::runner::{store::Retired, SendRecord, DELIVERY_RECONCILE_WAIT_MS};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::sync::atomic::Ordering;
+use thalamus_harness::{
+    contract::DeliveryId,
+    ledger::{NotSentReason, Receipt, ReceiptState, Timestamp},
+};
+
+fn key() -> String {
+    owner().session_ref().unwrap()
+}
+
+/// The owner's send `wire_send_id`, as its record stands.
+fn stored_send(f: &Fixture, wire_send_id: &str) -> SendRecord {
+    let id = json!(["prefrontal-core", wire_send_id]).to_string();
+    f.runner
+        .store
+        .read(&key(), |tx| tx.send(&id))
+        .unwrap()
+        .expect("the send's record")
+}
+
+fn receipt_of(f: &Fixture, delivery_id: &str) -> Option<Receipt> {
+    f.ledger
+        .lock()
+        .unwrap()
+        .record(&DeliveryId(delivery_id.to_owned()))
+        .unwrap()
+}
+
+/// How many prompts saying `text` the host received: messages it stored, each counted once
+/// by its id (a relaunched host session starts from a copy of the rows before it), and
+/// prompts waiting in a session's inbox.
+fn received(f: &Fixture, text: &str) -> usize {
+    let sessions = f.host.sessions.lock().unwrap();
+    let mut stored = BTreeSet::new();
+    let mut waiting = 0;
+    for session in sessions.values() {
+        for row in &session.rows {
+            if row["type"] == "user" && row["text"] == text {
+                stored.insert(row["id"].as_str().unwrap_or_default().to_owned());
+            }
+        }
+        waiting += session
+            .inbox
+            .iter()
+            .filter(|(_, _, given)| given == text)
+            .count();
+    }
+    stored.len() + waiting
+}
+
+async fn call(f: &Fixture, method: &str, params: Value) -> Value {
+    f.call(&owner(), method, params).await.unwrap()
+}
+
+async fn status(f: &Fixture, wire_send_id: &str) -> Value {
+    call(f, "session.send_status", json!({"send_id": wire_send_id})).await
+}
+
+/// After every later pass, a module restart and a host restart, `wire_send_id`'s prompt
+/// `text` has reached the host `times` times, and the send still answers `answer`.
+async fn holds_through_restarts(
+    f: &mut Fixture,
+    wire_send_id: &str,
+    text: &str,
+    times: usize,
+    answer: &Value,
+) {
+    f.observe(&key()).await;
+    f.observe(&key()).await;
+    assert_eq!(received(f, text), times, "after a later pass");
+    f.restart();
+    f.runner.recover().await.unwrap();
+    f.observe(&key()).await;
+    assert_eq!(received(f, text), times, "after a module restart");
+    f.host.forget();
+    f.observe(&key()).await;
+    f.observe(&key()).await;
+    assert_eq!(received(f, text), times, "after a host restart");
+    assert_eq!(&status(f, wire_send_id).await, answer);
+}
+
+/// A hand-over refused before any adapter recorded it (so nothing left the module) is
+/// handed over once more by the runner itself, under a new delivery id, with its run kept
+/// pending; that second hand-over lands, and the host has the prompt exactly once.
+#[tokio::test]
+async fn a_hand_over_refused_before_any_receipt_is_handed_over_once_more_and_lands_once() {
+    let mut f = fixture();
+    f.host.refuse_deliveries.store(true, Ordering::SeqCst);
+    let reply = call(&f, "session.send", send("only once", "once")).await;
+    assert_eq!(reply["state"], "pending", "{reply}");
+    let first = stored_send(&f, "once");
+    assert!(first.redelivered, "the second hand-over is the send's one");
+    assert!(
+        first.delivery_id.ends_with(":again:start"),
+        "{}",
+        first.delivery_id
+    );
+    assert_eq!(first.prompt.as_deref(), Some("only once"));
+    assert!(first.delivered.is_none() && first.not_delivered.is_none());
+    assert_eq!(received(&f, "only once"), 0);
+
+    // The next pass hands it over.
+    f.host.refuse_deliveries.store(false, Ordering::SeqCst);
+    f.observe(&key()).await;
+    f.observe(&key()).await;
+    let landed = status(&f, "once").await;
+    assert_eq!(landed["state"], "active", "{landed}");
+    assert_eq!(landed["delivered"]["as"], "turn", "{landed}");
+    assert_eq!(landed["run_id"], json!(first.run_id));
+    assert!(matches!(
+        receipt_of(&f, &first.delivery_id).unwrap().state,
+        ReceiptState::Landed { .. }
+    ));
+    assert_eq!(received(&f, "only once"), 1);
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&key()).await;
+    let answer = status(&f, "once").await;
+    holds_through_restarts(&mut f, "once", "only once", 1, &answer).await;
+}
+
+/// A send `wire_send_id` saying `text` whose two hand-overs are both refused before any
+/// adapter records them. Answers the send as it stands after the second.
+async fn refused_twice(f: &Fixture, text: &str, wire_send_id: &str) -> SendRecord {
+    f.host.refuse_deliveries.store(true, Ordering::SeqCst);
+    let original = call(f, "session.send", send(text, wire_send_id)).await;
+    assert_eq!(original["state"], "pending", "{original}");
+    f.observe(&key()).await;
+    stored_send(f, wire_send_id)
+}
+
+/// A send whose second hand-over is refused the same way reads `not_delivered`
+/// (`handover_failed`) on every read, its run ends `error` of class `handover_failed`, its
+/// prompt and every delivery it had are retired, and the host never gets it: not on a
+/// later pass, nor after a module or a host restart.
+#[tokio::test]
+async fn a_hand_over_refused_twice_reads_not_delivered_and_is_never_offered_again() {
+    let mut f = fixture();
+    let ended = refused_twice(&f, "never sent", "twice").await;
+    assert_eq!(ended.prompt, None);
+    assert_eq!(
+        ended.delivered.as_ref().map(|d| d.r#as.as_str()),
+        Some("not_sent")
+    );
+    assert_eq!(
+        ended.not_delivered.as_ref().map(|n| n.reason.as_str()),
+        Some(cortexkit_role_llm_runner::send::REASON_HANDOVER_FAILED)
+    );
+    let answer = status(&f, "twice").await;
+    let typed: cortexkit_role_llm_runner::send::SendReply =
+        serde_json::from_value(answer.clone()).unwrap();
+    assert_eq!(
+        typed.state,
+        cortexkit_role_llm_runner::send::states::NOT_DELIVERED
+    );
+    assert_eq!(typed.reason.as_deref(), Some("handover_failed"));
+    assert_eq!(typed.run_id.as_deref(), Some(ended.run_id.as_str()));
+    assert!(answer.get("delivered").is_none(), "{answer}");
+    // A re-send of the same id answers the same, and hands nothing over.
+    assert_eq!(
+        call(&f, "session.send", send("never sent", "twice")).await,
+        answer
+    );
+    let result = call(&f, "run.result", json!({"run_id": ended.run_id})).await;
+    assert_eq!(result["state"], "error", "{result}");
+    assert_eq!(result["error"]["class"], "handover_failed", "{result}");
+    assert_eq!(result["error"]["cause"], "nothing_written", "{result}");
+    assert_eq!(
+        result["error"]["provider_code"], "provider_error",
+        "{result}"
+    );
+    // Neither delivery the send had left anything in the ledger to hand over later.
+    let first = ended
+        .delivery_id
+        .trim_end_matches(":again:start")
+        .to_owned()
+        + ":start";
+    assert!(receipt_of(&f, &first).is_none());
+    assert!(receipt_of(&f, &ended.delivery_id).is_none());
+
+    f.host.refuse_deliveries.store(false, Ordering::SeqCst);
+    holds_through_restarts(&mut f, "twice", "never sent", 0, &answer).await;
+    assert!(receipt_of(&f, &ended.delivery_id).is_none());
+}
+
+/// A prompt the ledger still held, never handed over, when its host was found ended stays
+/// queued with its run pending: it isn't handed to the ended host, survives a module
+/// restart, and lands once on the host that next takes the session.
+#[tokio::test]
+async fn a_prompt_held_when_its_host_was_found_ended_lands_once_on_the_next_host() {
+    let mut f = fixture();
+    call(&f, "session.send", send("first turn", "first")).await;
+    f.observe(&key()).await;
+    f.host.answer(&f.host.only(), "first answer");
+    f.observe(&key()).await;
+    // The host ends without the runner having asked: the next delivery is accepted into
+    // the ledger and then refused, so the ledger holds it, never handed over.
+    let native = f.host.only();
+    f.host
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&native)
+        .unwrap()
+        .ended = true;
+    let reply = call(&f, "session.send", send("held prompt", "held")).await;
+    assert_ne!(reply["state"], "not_delivered", "{reply}");
+    let held = stored_send(&f, "held");
+    let earlier = held.delivery_id.replace(":again:start", ":start");
+    assert_eq!(
+        receipt_of(&f, &earlier).unwrap().state,
+        ReceiptState::NotSent {
+            reason: NotSentReason::RecheckUnavailable
+        }
+    );
+    assert_ne!(held.delivery_id, earlier);
+    assert_eq!(held.prompt.as_deref(), Some("held prompt"));
+    assert!(held.delivered.is_none() && !held.redelivered);
+    assert_eq!(status(&f, "held").await["state"], "pending");
+    f.observe(&key()).await;
+    assert_eq!(received(&f, "held prompt"), 0, "handed to the ended host");
+    assert!(receipt_of(&f, &held.delivery_id).is_none());
+
+    f.restart();
+    f.runner.recover().await.unwrap();
+    f.observe(&key()).await;
+    // The host restarts: the session's next host takes the prompt.
+    f.host.forget();
+    f.observe(&key()).await;
+    f.observe(&key()).await;
+    let landed = status(&f, "held").await;
+    assert_eq!(landed["delivered"]["as"], "turn", "{landed}");
+    assert_eq!(received(&f, "held prompt"), 1);
+    f.host.answer(&f.host.only(), "held answer");
+    f.observe(&key()).await;
+    let answer = status(&f, "held").await;
+    holds_through_restarts(&mut f, "held", "held prompt", 1, &answer).await;
+}
+
+/// A send recorded and never handed over (here held while the session's first history
+/// intake ran), whose host can't be relaunched after a module restart, keeps its prompt
+/// and its pending run while its session is parked, and lands once when the host is back.
+#[tokio::test]
+async fn a_send_queued_behind_a_failed_relaunch_keeps_its_prompt_and_run_and_lands_once() {
+    let mut f = fixture();
+    call(&f, "session.send", send("first turn", "first")).await;
+    f.observe(&key()).await;
+    f.host.answer(&f.host.only(), "first answer");
+    f.observe(&key()).await;
+    assert!(f.runner.begin_intake(&key()));
+    call(&f, "session.send", send("queued prompt", "queued")).await;
+    let queued = stored_send(&f, "queued");
+    assert!(receipt_of(&f, &queued.delivery_id).is_none());
+
+    // The module restarts, and the host can't be relaunched, for good.
+    f.host.forget();
+    *f.host.refuse.lock().unwrap() = Some(json!({"ok": false, "error": "host_executable_missing"}));
+    f.restart();
+    let _ = f.runner.recover().await;
+    let session = f.runner.session(&key()).unwrap().unwrap();
+    assert!(session.parked, "the failed relaunch parks the session");
+    let kept = stored_send(&f, "queued");
+    assert_eq!(kept.prompt.as_deref(), Some("queued prompt"));
+    assert!(kept.delivered.is_none() && kept.not_delivered.is_none());
+    let run = call(&f, "run.status", json!({"run_id": queued.run_id})).await;
+    assert_ne!(run["state"], "interrupted", "{run}");
+    assert_ne!(status(&f, "queued").await["state"], "not_delivered");
+    assert_eq!(received(&f, "queued prompt"), 0);
+
+    // The host can be launched again: the next send wakes the session, and the queued
+    // prompt goes over, once.
+    call(&f, "session.send", send("next prompt", "next")).await;
+    f.observe(&key()).await;
+    f.observe(&key()).await;
+    assert_eq!(received(&f, "queued prompt"), 1);
+    let landed = status(&f, "queued").await;
+    assert_eq!(landed["delivered"]["as"], "turn", "{landed}");
+}
+
+/// A prompt written to the host with no answer read stays `unknown` at the reconcile
+/// deadline and is never handed over again, also after a module and a host restart.
+#[tokio::test]
+async fn a_written_but_unanswered_hand_over_stays_unknown() {
+    let mut f = fixture();
+    *f.host.park_next_delivery.lock().unwrap() = true;
+    call(&f, "session.send", send("in doubt", "doubt")).await;
+    f.observe(&key()).await;
+    f.clock
+        .fetch_add(DELIVERY_RECONCILE_WAIT_MS + 1, Ordering::SeqCst);
+    f.observe(&key()).await;
+    let answer = status(&f, "doubt").await;
+    assert_eq!(answer["delivered"]["as"], "unknown", "{answer}");
+    let doubt = stored_send(&f, "doubt");
+    assert!(doubt.not_delivered.is_none());
+    assert_eq!(f.host.parked.lock().unwrap().len(), 1);
+    holds_through_restarts(&mut f, "doubt", "in doubt", 0, &answer).await;
+    assert_eq!(stored_send(&f, "doubt").delivery_id, doubt.delivery_id);
+    // The relaunch's recovery may later prove the prompt gone (the host withdrew it), but
+    // an answer of `unknown` stays final: the send is not handed over again.
+    assert!(!matches!(
+        receipt_of(&f, &doubt.delivery_id).unwrap().state,
+        ReceiptState::Landed { .. }
+    ));
+}
+
+/// A prompt handed to the host before a module restart, whose landing the restarted module
+/// can't confirm, stays `unknown`: the restart is no proof that it wasn't taken.
+#[tokio::test]
+async fn a_module_restart_after_a_hand_over_leaves_it_unknown() {
+    let mut f = fixture();
+    *f.host.hold_next_handoff.lock().unwrap() = true;
+    call(&f, "session.send", send("handed before", "handed")).await;
+    let handed = stored_send(&f, "handed");
+    assert_eq!(
+        receipt_of(&f, &handed.delivery_id).unwrap().state,
+        ReceiptState::HandedToHost
+    );
+    f.restart();
+    crate::wire::sweep_in_flight(&f.ledger, &f.runner.held_host_sessions().unwrap()).unwrap();
+    f.runner.recover().await.unwrap();
+    f.observe(&key()).await;
+    f.clock
+        .fetch_add(DELIVERY_RECONCILE_WAIT_MS + 1, Ordering::SeqCst);
+    f.observe(&key()).await;
+    let answer = status(&f, "handed").await;
+    assert_ne!(answer["state"], "not_delivered", "{answer}");
+    assert!(stored_send(&f, "handed").not_delivered.is_none());
+    assert_eq!(stored_send(&f, "handed").delivery_id, handed.delivery_id);
+    assert_eq!(received(&f, "handed before"), 1);
+    holds_through_restarts(&mut f, "handed", "handed before", 1, &answer).await;
+}
+
+/// The store write that ends a send as never delivered retires its delivery in the ledger
+/// in the same transaction: a held (`accepted`) receipt becomes `not_sent`, one handed to
+/// the host is reported so the write can refuse to go on, and a write that rolls back
+/// leaves the receipt as it was.
+#[tokio::test]
+async fn retiring_a_delivery_happens_in_the_sends_own_write() {
+    let f = fixture();
+    call(&f, "session.send", send("landed", "landed")).await;
+    let landed = stored_send(&f, "landed");
+    let request = receipt_of(&f, &landed.delivery_id).unwrap().request;
+    let accept = |id: &str| {
+        let mut held = request.clone();
+        held.delivery_id = DeliveryId(id.into());
+        f.ledger.lock().unwrap().accept(held, Timestamp(1)).unwrap();
+    };
+    accept("llmr:held-then-retired");
+    accept("llmr:held-then-rolled-back");
+    let now = f.runner.now();
+    {
+        let ledger = f.ledger.lock().unwrap();
+        f.runner
+            .store
+            .write(&key(), |tx| {
+                assert!(matches!(
+                    tx.retire_unhanded(&ledger, "llmr:held-then-retired", now)?,
+                    Retired::Retired(_)
+                ));
+                assert!(matches!(
+                    tx.retire_unhanded(&ledger, &landed.delivery_id, now)?,
+                    Retired::Handed
+                ));
+                assert!(matches!(
+                    tx.retire_unhanded(&ledger, "llmr:never-recorded", now)?,
+                    Retired::Nothing
+                ));
+                Ok(())
+            })
+            .unwrap();
+        let rolled_back = f.runner.store.write(&key(), |tx| {
+            tx.retire_unhanded(&ledger, "llmr:held-then-rolled-back", now)?;
+            Err::<(), _>(rusqlite::Error::InvalidQuery)
+        });
+        assert!(rolled_back.is_err());
+    }
+    assert_eq!(
+        receipt_of(&f, "llmr:held-then-retired").unwrap().state,
+        ReceiptState::NotSent {
+            reason: NotSentReason::NoLongerCurrent
+        }
+    );
+    assert_eq!(
+        receipt_of(&f, "llmr:held-then-rolled-back").unwrap().state,
+        ReceiptState::Accepted
+    );
+}

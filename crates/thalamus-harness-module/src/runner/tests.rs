@@ -22,6 +22,8 @@ pub(crate) mod fakes;
 mod held_hosts;
 #[path = "tests_host_start.rs"]
 mod host_start_tests;
+#[path = "tests_not_delivered.rs"]
+mod not_delivered_tests;
 #[path = "fixtures/pi/contract_tests.rs"]
 mod pi_fixtures;
 #[path = "tests_plan_notes.rs"]
@@ -38,6 +40,8 @@ mod retention_tests;
 mod rollback_floor;
 #[path = "tests_send_host_reads.rs"]
 mod send_host_reads;
+#[path = "tests_send_not_delivered_vectors.rs"]
+mod send_not_delivered_vectors;
 #[path = "tests_send_unknown_vectors.rs"]
 mod send_unknown_vectors;
 #[path = "tests_session_change.rs"]

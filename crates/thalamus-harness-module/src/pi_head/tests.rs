@@ -222,6 +222,42 @@ impl PiHeadHost {
     }
 }
 
+/// The ledger records a delivery as handed over before anything of its prompt is written
+/// to Pi: held at the module just before the write, the receipt already reads
+/// `handed_to_host` while Pi has been given nothing; and a delivery refused before it is
+/// recorded leaves no receipt and gives Pi nothing. The runner relies on this order: a
+/// hand-over refused with no receipt provably left nothing outside the module, so it
+/// may hand the prompt over again.
+#[tokio::test]
+async fn the_ledger_records_a_delivery_before_its_prompt_is_written_to_pi() {
+    let f = fixture().await;
+    let refused = f
+        .host
+        .deliver("another-key", request(&f.session, "refused"))
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(f
+        .ledger
+        .lock()
+        .unwrap()
+        .record(&DeliveryId("refused".into()))
+        .unwrap()
+        .is_none());
+    let gate = f.host.hold_handoffs_for_test();
+    let queued = DeliveryRequest {
+        class: DeliveryClass::Queue,
+        ..request(&f.session, "one")
+    };
+    let handed = f.host.deliver(KEY, queued.clone()).await.unwrap();
+    assert_eq!(handed.state, ReceiptState::HandedToHost);
+    assert_eq!(receipt(&f, "one").state, ReceiptState::HandedToHost);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(given(&f).is_empty(), "{:?}", given(&f));
+    gate.close();
+    until_given(&f, 1).await;
+    assert_eq!(given(&f), [("prompt".to_owned(), queued.text.clone())]);
+}
+
 /// A delivery that starts a run goes to an idle Pi as a `prompt` with its exact text,
 /// handed before Pi is asked, and lands once Pi's journal holds it, under the entry's id.
 #[tokio::test]
