@@ -3,7 +3,7 @@
 //! would ("Send now"). The send keeps its id, words and receipt; only its delivery moves.
 //!
 //! The runner promotes the queued sends it holds itself: delivery-list sends still
-//! waiting for a boundary (`delivery_order`), including Pi's legacy queue sends,
+//! waiting for a boundary (`delivery_order`), including OpenCode 2 and Pi legacy queues,
 //! which use the same internal queue. Promotion makes the next observation's choice for
 //! a list led by `steer`: the send joins the active run as an ordered steer, in the same write
 //! that records the answer, and each host's ordered-steer handoff then gives it to the
@@ -241,6 +241,15 @@ mod legacy_queue_tests {
 
     #[tokio::test]
     async fn a_persisted_legacy_pi_queue_keeps_its_delivered_promote_answer() {
+        persisted_legacy_queue_keeps_its_delivered_promote_answer(crate::pi_head::HARNESS).await;
+    }
+
+    #[tokio::test]
+    async fn a_persisted_legacy_opencode2_queue_keeps_its_delivered_promote_answer() {
+        persisted_legacy_queue_keeps_its_delivered_promote_answer(crate::opencode2::HARNESS).await;
+    }
+
+    async fn persisted_legacy_queue_keeps_its_delivered_promote_answer(harness: &str) {
         let f = super::super::stand_in::fixture();
         let binding = super::super::stand_in::owner();
         f.call(
@@ -252,7 +261,7 @@ mod legacy_queue_tests {
         .unwrap();
         let reference = binding.session_ref().unwrap();
         let mut session = f.runner.session(&reference).unwrap().unwrap();
-        session.harness = crate::pi_head::HARNESS.into();
+        session.harness = harness.into();
         let mut old: SendRecord = f
             .runner
             .store
@@ -261,7 +270,7 @@ mod legacy_queue_tests {
             })
             .unwrap()
             .unwrap();
-        // A persisted Pi queue from before legacy queues used OrderedSend has no
+        // A persisted queue from before legacy queues used OrderedSend has no
         // ordered metadata. Its adapter may already have it, so promotion must
         // preserve the old no-resend answer.
         old.delivery = "queue".into();

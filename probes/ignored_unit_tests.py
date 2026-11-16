@@ -76,6 +76,7 @@ LOCAL_HOST_BINARY = {
     # A real OpenCode server exits while its holder stays available: two typed
     # connection refusals must return the send without a later prompt replay.
     "thalamus-harness-module runner::tests_opencode2_real::not_delivered::real_opencode2_unreachable_server_retries_once_then_never_receives_the_prompt",
+    "thalamus-harness-module runner::tests_opencode2_real::promote::real_opencode2_legacy_queue_promoted_send_joins_the_turn",
     # A move script's marker must bound the first real OpenCode turn without replacing
     # the provider's moved view or changing its cached request prefix.
     "thalamus-harness-module runner::tests_opencode2_real::moved_script_marker::real_opencode2_a_moved_head_with_a_script_marker",

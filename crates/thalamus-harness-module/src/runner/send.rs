@@ -2232,6 +2232,23 @@ impl Runner {
             Some(run_id) => self.store.read(session_ref, |tx| tx.run(&run_id))?,
             None => None,
         };
+        let sender = serde_json::from_str::<Vec<String>>(&send_id)
+            .ok()
+            .and_then(|v| v.first().cloned());
+        // An idle legacy queue send already starts a run with its own identity.
+        // Behind an active OpenCode turn, keep it runner-held like [idle_start]
+        // instead: promotion can then join that turn without retiring a public run.
+        let ordered = if ordered.is_none()
+            && session.harness == crate::opencode2::HARNESS
+            && delivery == "queue"
+            && active.is_some()
+        {
+            Some(delivery::idle_start(sender.clone().ok_or_else(|| {
+                Refusal::transient("accepted send has no sender identity")
+            })?))
+        } else {
+            ordered
+        };
         let delivery = if ordered.is_some() {
             String::new()
         } else {
@@ -2301,9 +2318,7 @@ impl Runner {
         let send = SendRecord {
             directives: directives.clone(),
             send_id: send_id.clone(),
-            sender: serde_json::from_str::<Vec<String>>(&send_id)
-                .ok()
-                .and_then(|v| v.first().cloned()),
+            sender,
             lineage: session.lineage.clone(),
             fields,
             delivery: delivery.clone(),

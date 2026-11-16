@@ -28,6 +28,16 @@ fn blocks(messages: &Value) -> Vec<(usize, usize, String, Value)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_promoted_send_joins_the_turn_after_its_tools_result() {
+    promoted_send_joins_the_turn(json!(["idle_start"])).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_legacy_queue_promoted_send_joins_the_turn() {
+    promoted_send_joins_the_turn(json!("queue")).await;
+}
+
+async fn promoted_send_joins_the_turn(delivery: Value) {
     let rig = Rig::start("real-opencode2-promote").await;
     rig.provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
@@ -72,10 +82,15 @@ async fn real_opencode2_promoted_send_joins_the_turn_after_its_tools_result() {
         .call(
             &phone,
             "session.send",
-            json!({"prompt": PROMOTED, "send_id": "queued", "delivery": ["idle_start"]}),
+            json!({"prompt": PROMOTED, "send_id": "queued", "delivery": delivery}),
         )
         .await;
     assert_eq!(queued["state"], "pending", "{queued}");
+    assert!(queued["submission_id"].is_string(), "{queued}");
+    let pending = rig
+        .call(&phone, "session.send_status", json!({"send_id": "queued"}))
+        .await;
+    assert_eq!(pending, queued);
     let promoted = rig
         .call(
             &phone,
@@ -135,5 +150,23 @@ async fn real_opencode2_promoted_send_joins_the_turn_after_its_tools_result() {
         )
         .await;
     assert_eq!(again, promoted);
+    let delivered = rig
+        .call(
+            &phone,
+            "session.promote",
+            json!({"send_id": "queued", "request_id": "after-landing"}),
+        )
+        .await;
+    assert_eq!(delivered, json!({"outcome": "delivered"}));
+    let rows = rig.call(&binding, "session.read", json!({})).await;
+    assert_eq!(rows.to_string().matches(PROMOTED).count(), 1, "{rows}");
+    println!(
+        "SEND_PROMOTE_SAMPLE_OPENCODE2 {}",
+        json!({
+            "delivery": delivery, "session.send": queued,
+            "session.send_status.pending": pending, "session.promote": promoted,
+            "session.send_status.landed": receipt, "session.promote.delivered": delivered,
+        })
+    );
     rig.running.shutdown().await;
 }

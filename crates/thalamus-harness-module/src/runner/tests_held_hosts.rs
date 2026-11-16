@@ -12,17 +12,62 @@ use thalamus_harness::ledger::{Receipt, ReceiptState};
 #[path = "tests_held_hosts/admission.rs"]
 mod admission;
 
-/// A turn running on the held host, then a second send the busy host takes into its inbox
-/// to run after that turn (as OpenCode 2 does): handed to the host, not stored yet, its run
-/// pending. Answers the second send's reply.
+/// A persisted legacy queue from a build that posted busy sends to the host's inbox.
+/// New sends stay runner-held, but an existing handed receipt must still survive a
+/// restart and settle from the host's evidence. Answers the old send's reply.
 async fn queued_behind_a_turn(f: &Fixture) -> Value {
     f.call(&owner(), "session.send", send("first turn", "first"))
         .await
         .unwrap();
     let key = owner().session_ref().unwrap();
     f.observe(&key).await;
+    f.call(&owner(), "session.send", send("queued prompt", "queued"))
+        .await
+        .unwrap();
+    let session = f.runner.session(&key).unwrap().unwrap();
+    let id = json!(["prefrontal-core", "queued"]).to_string();
+    let mut queued: SendRecord = f
+        .runner
+        .store
+        .read(&key, |tx| tx.send(&id))
+        .unwrap()
+        .unwrap();
+    let mut provisional: RunRecord = f
+        .runner
+        .store
+        .read(&key, |tx| {
+            Ok(tx
+                .live_runs::<RunRecord>()?
+                .into_iter()
+                .find(|r| r.state == "active")
+                .unwrap())
+        })
+        .unwrap();
+    queued.delivery = "queue".into();
+    queued.ordered = None;
+    provisional.run_id = queued.run_id.clone();
+    provisional.send_id = queued.send_id.clone();
+    provisional.state = "pending".into();
+    provisional.started_at = None;
+    provisional.start_message = None;
+    provisional.steers.clear();
+    f.runner
+        .store
+        .write(&key, |tx| {
+            tx.put_send(&queued.send_id, &queued)?;
+            tx.put_run(&provisional.run_id, &provisional)
+        })
+        .unwrap();
+    let request = Runner::delivery_request(&session, &queued, "queued prompt").unwrap();
+    host::Host::deliver(&*f.host, &session.key, request)
+        .await
+        .unwrap();
     let queued = f
-        .call(&owner(), "session.send", send("queued prompt", "queued"))
+        .call(
+            &owner(),
+            "session.send_status",
+            json!({"send_id": "queued"}),
+        )
         .await
         .unwrap();
     assert_eq!(

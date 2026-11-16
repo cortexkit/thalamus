@@ -49,6 +49,26 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
+pub(super) fn idle_start(sender: String) -> OrderedSend {
+    OrderedSend {
+        modes: vec![Mode::IdleStart],
+        sender,
+        dedupe_key: None,
+        expires_at_ms: None,
+        template: None,
+        landed_as: None,
+        tool_result: None,
+        staged: false,
+        withdraw_requested: false,
+        tool_result_passed: false,
+        offered: false,
+        proof_error: None,
+        proof_id: String::new(),
+        requeued: 0,
+        turn_note_skipped: None,
+    }
+}
+
 pub(super) fn declared_modes(
     modes: &[Mode],
     describe: &cortexkit_role_llm_runner::describe::RoleDescribe,
@@ -251,23 +271,12 @@ pub(super) fn prepare(
     }) = list
     {
         check_declared(&modes, describe)?;
-        Some(OrderedSend {
-            modes: stored_modes(modes, describe),
-            sender: caller,
-            dedupe_key,
-            expires_at_ms,
-            template: template.map(|template| template.id),
-            landed_as: None,
-            tool_result: None,
-            staged: false,
-            withdraw_requested: false,
-            tool_result_passed: false,
-            offered: false,
-            proof_error: None,
-            proof_id: String::new(),
-            requeued: 0,
-            turn_note_skipped: None,
-        })
+        let mut ordered = idle_start(caller);
+        ordered.modes = stored_modes(modes, describe);
+        ordered.dedupe_key = dedupe_key;
+        ordered.expires_at_ms = expires_at_ms;
+        ordered.template = template.map(|template| template.id);
+        Some(ordered)
     } else {
         None
     };
@@ -527,8 +536,12 @@ mod legacy_queue_tests {
 
     #[test]
     fn pi_legacy_queue_uses_the_idle_start_queue() {
+        legacy_queue_uses_the_idle_start_queue(crate::pi_head::HARNESS);
+    }
+
+    fn legacy_queue_uses_the_idle_start_queue(harness: &str) {
         let mut binding = super::super::stand_in::binding_as("prefrontal-core");
-        binding.identity = BindIdentity::new(crate::pi_head::HARNESS, "s1");
+        binding.identity = BindIdentity::new(harness, "s1");
         for delivery in [None, Some(json!("queue"))] {
             let mut body = json!({"send_id": "queued", "prompt": "same words"});
             if let Some(delivery) = delivery {

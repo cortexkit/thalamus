@@ -199,29 +199,61 @@ async fn a_send_promoted_with_no_run_active_stays_queued_for_the_next_turn() {
     assert_eq!(user_rows_saying(&f, "Later words"), 1);
 }
 
-/// A send handed to the host when it was accepted (the legacy `queue` string, which
-/// OpenCode 2 parks in its inbox) is no longer held by the runner: it is answered
-/// `delivered`, and the parked prompt stays where it is.
+/// Legacy queue and absent delivery mean idle_start too: neither hands words to a busy
+/// host before selection, and both can join the active run through promotion.
 #[tokio::test]
-async fn a_legacy_queued_send_the_host_holds_answers_delivered() {
+async fn legacy_queue_and_absent_delivery_are_pending_and_promotable() {
     let f = fixture();
     f.host.delivered_steers.store(true, Ordering::SeqCst);
     running(&f).await;
-    f.call(&owner(), "session.send", send("Legacy queued", "legacy"))
+    for (id, delivery) in [("legacy", Some(json!("queue"))), ("absent", None)] {
+        let mut params = send("Legacy queued", id);
+        if let Some(delivery) = delivery {
+            params["delivery"] = delivery;
+        }
+        let pending = f
+            .call(&owner(), "session.send", params.clone())
+            .await
+            .unwrap();
+        assert_eq!(pending["state"], "pending", "{pending}");
+        assert!(pending["submission_id"].is_string(), "{pending}");
+        assert_eq!(status(&f, id).await, pending);
+        assert_eq!(
+            f.call(&owner(), "session.send", params).await.unwrap(),
+            pending
+        );
+        assert_eq!(f.host.session(|s| s.inbox.len()), 0);
+        assert_eq!(promote(&f, id, id).await, json!({"outcome": "promoted"}));
+        assert_eq!(stored_send(&f, id).delivery, "steer");
+    }
+    assert_eq!(user_rows_saying(&f, "Legacy queued"), 2);
+}
+
+#[tokio::test]
+async fn a_legacy_queue_can_be_retracted_before_promotion() {
+    let f = fixture();
+    running(&f).await;
+    let pending = f
+        .call(&owner(), "session.send", send("Withdraw", "withdraw"))
         .await
         .unwrap();
-    assert_eq!(f.host.session(|s| s.inbox.len()), 1);
+    assert_eq!(pending["state"], "pending");
+    let reply = f
+        .call(
+            &owner(),
+            "session.retract",
+            json!({
+                "submission_id": pending["submission_id"],
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply, json!("retracted"));
     assert_eq!(
-        promote(&f, "legacy", "p-legacy").await,
-        json!({"outcome": "delivered"})
+        promote(&f, "withdraw", "withdraw").await,
+        json!({"outcome": "not_queued"})
     );
-    assert_eq!(
-        f.host.session(|s| s.inbox.len()),
-        1,
-        "the parked prompt moved"
-    );
-    assert_eq!(stored_send(&f, "legacy").delivery, "queue");
-    assert_eq!(user_rows_saying(&f, "Legacy queued"), 0);
+    assert_eq!(user_rows_saying(&f, "Withdraw"), 0);
 }
 
 /// A send the runner no longer holds as queued is answered by its fate, and nothing
@@ -471,7 +503,12 @@ async fn send_promote_samples_are_pinned() {
     )
     .await;
     assert_eq!(repeated["reply"], promoted["reply"]);
-    f.call(&owner(), "session.send", send("Legacy queued", "legacy-1"))
+    // The published vector describes the same answer for an already selected send.
+    // A newly queued legacy send is now promotable, so use a steer already handed
+    // to the host without changing the published request or reply bytes.
+    let mut selected = send("Legacy queued", "legacy-1");
+    selected["delivery"] = json!("steer");
+    f.call(&owner(), "session.send", selected)
         .await
         .unwrap();
     let delivered = sample(
