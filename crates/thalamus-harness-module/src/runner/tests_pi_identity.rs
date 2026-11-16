@@ -27,6 +27,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "message_senders",
         "send_ids",
         "steer",
+        "send_promote",
         "run_cancel",
         "run_cancel_by_interrupt",
         "delivery_order",

@@ -8406,11 +8406,19 @@ async fn a_pi_routes_retry_after_a_stop_answers_the_same_and_commits_nothing_twi
             body[key] = value.clone();
         }
         runner.stop_before_keeping(&reference);
-        let (status, first) = f.endpoint.exchange(&token, path, body.clone()).await;
+        let (status, mut first) = f.endpoint.exchange(&token, path, body.clone()).await;
         assert_eq!(status, StatusCode::OK, "{path}: {first}");
         assert_ne!(first["accepted"], false, "{path}: {first}");
         let (calls, writes) = (provider_calls(), writes_outside_answers());
-        let (_, retried) = f.endpoint.exchange(&token, path, body).await;
+        let (_, mut retried) = f.endpoint.exchange(&token, path, body).await;
+        // A step's `asks` is read from the session as it is when the step is answered, as
+        // OpenCode 2's are, and is no effect of the step: the first answer's step sent the
+        // provider its Setup (`set_up`), the retry's sent none. Everything else is the same.
+        let asks = (first["asks"].take(), retried["asks"].take());
+        if path == shim_v4::PI_STEP {
+            assert_eq!(asks.0["set_up"], true, "{path}: {first}");
+            assert!(asks.1.get("set_up").is_none(), "{path}: {retried}");
+        }
         assert_eq!(retried, first, "{path}: the retry answered differently");
         assert_eq!(
             provider_calls(),
