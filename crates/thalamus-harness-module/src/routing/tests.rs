@@ -1398,6 +1398,129 @@ fn route_stream(fake: &Fake, advertised: bool) {
     });
 }
 
+#[derive(Default)]
+struct CapturedRouteFacts(Mutex<Vec<crate::session_events::Notice>>);
+
+#[async_trait]
+impl crate::session_events::Bus for CapturedRouteFacts {
+    async fn publish(&self, notice: &crate::session_events::Notice) -> Result<(), &'static str> {
+        self.0.lock().unwrap().push(notice.clone());
+        Ok(())
+    }
+}
+
+async fn assert_filtered_route_fact(sample: &str, headers: Value, expected_headers: Value) {
+    let fake = Fake::new();
+    route_stream(&fake, false);
+    let store = scratch_store(sample);
+    let relay = Relay::open(fake.clone(), store.clone(), None).unwrap();
+    let publisher =
+        crate::fact_events::Publisher::open(store.clone(), crate::session_events::ROUTE_FACT)
+            .unwrap();
+    publisher.set_running_for_test(true);
+    relay.attach_events(&publisher);
+    let event_id = format!("{sample}:1:attempt");
+    let params = json!({
+        "event_id": event_id, "admission_id": sample, "kind": "attempt", "run_id": "run-1",
+        "provider": "anthropic", "upstream_origin": "https://api.anthropic.com",
+        "headers": headers, "attempt_outcome": {"status": "served"}
+    });
+    relay
+        .outbox
+        .push(
+            &Queued {
+                event_id: event_id.clone(),
+                module: "router".into(),
+                kind: "attempt".into(),
+                params: params.clone(),
+            },
+            100,
+            false,
+        )
+        .unwrap();
+    let direct: String = store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT params FROM harness_runner_routing_outbox WHERE event_id=?1",
+                [&event_id],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&direct).unwrap(), params);
+    let bus = CapturedRouteFacts::default();
+    assert!(
+        publisher.flush_batch(&bus).await,
+        "filtered fact must reach the bus"
+    );
+    {
+        let sent = bus.0.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].event_key, event_id);
+        let body: Value = serde_json::from_str(&sent[0].body).unwrap();
+        let mut expected_params = params.clone();
+        expected_params["headers"] = expected_headers;
+        assert_eq!(
+            body,
+            json!({"op": "route.account_observe", "params": expected_params})
+        );
+        assert_eq!(body["params"]["event_id"], params["event_id"]);
+        assert_eq!(body["params"]["upstream_origin"], params["upstream_origin"]);
+        if std::env::var_os("THALAMUS_PRINT_ROUTE_FACT_SAMPLES").is_some() {
+            println!("BUS_ROUTE_FACT_SAMPLE {sample} {}", sent[0].body);
+        }
+    }
+    relay
+        .drain(tokio::time::Instant::now() + DRAIN_BUDGET)
+        .await;
+    let calls = fake.calls.lock().unwrap();
+    let direct = calls
+        .iter()
+        .find(|(_, method, _)| method == "route.account_observe")
+        .unwrap();
+    assert_eq!(
+        direct.2, params,
+        "direct RPC must keep all provider headers"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn route_fact_mixed_headers_filter_only_the_bus_copy() {
+    assert_filtered_route_fact(
+        "mixed-headers",
+        json!({
+            "anthropic-ratelimit-unified-5h-utilization": "0.42",
+            "anthropic-ratelimit-unified-5h-reset": "1794801910",
+            "anthropic-ratelimit-unified-7d-utilization": "0.18",
+            "anthropic-ratelimit-unified-7d-reset": "1794888310",
+            "anthropic-ratelimit-unified-status": "allowed",
+            "anthropic-ratelimit-unified-reset": "2026-05-01T12:00:00Z",
+            "anthropic-ratelimit-remaining-tokens": 100,
+            "anthropic-ratelimit-invalid-decimal": "1.2.3",
+            "anthropic-ratelimit-empty": "",
+            "anthropic-ratelimit-dot": ".",
+            "retry-after": "1.5", "authorization": "synthetic-secret"
+        }),
+        json!({
+            "anthropic-ratelimit-unified-5h-utilization": "0.42",
+            "anthropic-ratelimit-unified-5h-reset": "1794801910",
+            "anthropic-ratelimit-unified-7d-utilization": "0.18",
+            "anthropic-ratelimit-unified-7d-reset": "1794888310"
+        }),
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn route_fact_all_headers_dropped_still_reaches_the_bus() {
+    assert_filtered_route_fact(
+        "all-headers-dropped",
+        json!({"anthropic-ratelimit-unified-status": "allowed", "retry-after": "1.5"}),
+        json!({}),
+    )
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn route_fact_stream_ack_deletes_durable_row_without_a_direct_call() {
     let fake = Fake::new();

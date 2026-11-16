@@ -185,7 +185,7 @@ async fn routing_delivery_reports_acknowledgements_and_failures_for_the_exact_fa
 }
 
 #[tokio::test]
-async fn fact_rollback_publishes_nothing_and_bad_headers_or_large_bodies_stay_call_only() {
+async fn fact_rollback_publishes_nothing_and_header_shape_or_large_bodies_stay_call_only() {
     let store = store("fact-refusals");
     let publisher = Publisher::open(store.clone(), ROUTE_FACT).unwrap();
     let rolled_back = store.with_conn_fenced(|tx| {
@@ -198,22 +198,11 @@ async fn fact_rollback_publishes_nothing_and_bad_headers_or_large_bodies_stay_ca
         Err::<(), _>(rusqlite::Error::InvalidQuery)
     });
     assert!(rolled_back.is_err());
-    for (id, headers) in [
-        ("shape", json!([])),
-        ("name", json!({"authorization":"secret"})),
-        ("retry", json!({"retry-after":"1.5"})),
-        (
-            "value",
-            json!({"anthropic-ratelimit-unified-reset":"2026-05-01T12:00:00Z"}),
-        ),
-        ("type", json!({"anthropic-ratelimit-unified-reset":5})),
-    ] {
-        let mut params = observation(id, "attempt");
-        params["headers"] = headers;
-        store
-            .with_conn_fenced(|tx| route(tx, id, "route.account_observe", &params))
-            .unwrap();
-    }
+    let mut malformed = observation("shape", "attempt");
+    malformed["headers"] = json!([]);
+    store
+        .with_conn_fenced(|tx| route(tx, "shape", "route.account_observe", &malformed))
+        .unwrap();
     let mut large = observation("large", "attempt");
     large["run_id"] = "x".repeat(4096).into();
     store
@@ -224,7 +213,7 @@ async fn fact_rollback_publishes_nothing_and_bad_headers_or_large_bodies_stay_ca
     assert!(bus.sent.lock().unwrap().is_empty());
     assert_eq!(
         publisher.snapshot()["call_only"],
-        json!({"header_shape":1,"header_name":2,"header_value":2,"body_too_large":1})
+        json!({"header_shape":1,"body_too_large":1})
     );
     let safe = json!({"event_id":"safe", "headers":{"anthropic-ratelimit-unified-5h-utilization":"0.42","anthropic-ratelimit-unified-5h-reset":"1794801910"}});
     store
@@ -235,6 +224,41 @@ async fn fact_rollback_publishes_nothing_and_bad_headers_or_large_bodies_stay_ca
         serde_json::from_str::<Value>(&bus.sent.lock().unwrap()[0].body).unwrap(),
         json!({"op":"route.account_observe","params":safe})
     );
+}
+
+#[tokio::test]
+async fn route_preserves_missing_headers_and_future_decimal_anthropic_readings() {
+    let store = store("fact-header-allowlist");
+    let publisher = Publisher::open(store.clone(), ROUTE_FACT).unwrap();
+    let no_headers = observation("no-headers", "attempt");
+    let future_headers = json!({"event_id":"future", "headers": {
+        "anthropic-ratelimit-future-limit":"123.5", "unrelated":"123.5"
+    }});
+    store
+        .with_conn_fenced(|tx| {
+            route(tx, "no-headers", "route.account_observe", &no_headers)?;
+            route(tx, "future", "route.account_observe", &future_headers)
+        })
+        .unwrap();
+    let bus = FakeBus::default();
+    assert!(publisher.flush_batch(&bus).await);
+    let sent = bus.sent.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(
+        serde_json::from_str::<Value>(&sent[0].body).unwrap(),
+        json!({
+            "op":"route.account_observe", "params":no_headers
+        })
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&sent[1].body).unwrap(),
+        json!({
+            "op":"route.account_observe", "params": {
+                "event_id":"future", "headers":{"anthropic-ratelimit-future-limit":"123.5"}
+            }
+        })
+    );
+    assert_eq!(publisher.snapshot()["call_only"], json!({}));
 }
 
 fn payer_row() -> crate::payer::report::Row {
@@ -525,6 +549,74 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
 }
 
 #[test]
+fn skipped_facts_keep_durable_counts_and_warn_once_per_reason_per_hour() {
+    let store = store("fact-skip-warnings");
+    let publisher = Publisher::open(store.clone(), ROUTE_FACT).unwrap();
+    let logs = Logs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(logs.clone())
+        .finish();
+    let large = json!({"event_id":"large", "run_id":"x".repeat(4096)});
+    let warn = |at| warn_skipped(&store, ROUTE_FACT, &publisher.skip_warnings, at).unwrap();
+    let output = || String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    tracing::subscriber::with_default(subscriber, || {
+        let rollback = store.with_conn_fenced(|tx| {
+            route(tx, "rollback", "route.account_observe", &large)?;
+            Err::<(), _>(rusqlite::Error::InvalidQuery)
+        });
+        assert!(rollback.is_err());
+        assert_eq!(warn(HOUR_MS), 0);
+        for (id, at) in [("large-1", HOUR_MS), ("large-2", HOUR_MS + 1)] {
+            store
+                .with_conn_fenced(|tx| route(tx, id, "route.account_observe", &large))
+                .unwrap();
+            warn(at);
+        }
+        assert_eq!(
+            publisher.snapshot()["call_only"],
+            json!({"body_too_large":2})
+        );
+        assert_eq!(publisher.snapshot()["pending"], 0);
+        assert_eq!(
+            output()
+                .matches("routing facts kept on the direct call only")
+                .count(),
+            1
+        );
+        assert!(output().contains("count=1"));
+        assert!(output().contains("reason=\"body_too_large\""));
+        assert_eq!(warn(2 * HOUR_MS - 1), 0);
+        assert_eq!(warn(2 * HOUR_MS), 1);
+        assert!(output().contains("count=2"));
+        assert_eq!(warn(3 * HOUR_MS), 0);
+        store
+            .with_conn_fenced(|tx| {
+                route(tx, "shape", "route.account_observe", &json!({"headers":[]}))
+            })
+            .unwrap();
+        assert_eq!(warn(2 * HOUR_MS + 1), 1, "each reason has its own hour");
+    });
+    assert_eq!(
+        output()
+            .matches("routing facts kept on the direct call only")
+            .count(),
+        3
+    );
+    let reopened = Publisher::open(store.clone(), ROUTE_FACT).unwrap();
+    assert_eq!(
+        reopened.snapshot()["call_only"],
+        json!({"body_too_large":2, "header_shape":1})
+    );
+    assert_eq!(
+        warn_skipped(&store, ROUTE_FACT, &reopened.skip_warnings, HOUR_MS).unwrap(),
+        2
+    );
+}
+
+#[test]
 fn pending_is_capped_per_kind_with_persistent_drop_counts_and_hourly_warnings() {
     let store = store("fact-cap");
     let route_publisher = Publisher::open(store.clone(), ROUTE_FACT).unwrap();
@@ -563,7 +655,7 @@ fn pending_is_capped_per_kind_with_persistent_drop_counts_and_hourly_warnings() 
                     tx,
                     "unsafe",
                     "route.account_observe",
-                    &json!({"headers":{"authorization":"secret"}}),
+                    &json!({"headers":[]}),
                 )
             })
             .unwrap();
@@ -585,7 +677,7 @@ fn pending_is_capped_per_kind_with_persistent_drop_counts_and_hourly_warnings() 
     assert_eq!(route_publisher.snapshot()["dropped"], 3);
     assert_eq!(
         route_publisher.snapshot()["call_only"],
-        json!({"header_name":1})
+        json!({"header_shape":1})
     );
     assert_eq!(payer_publisher.snapshot()["pending"], 1);
     assert_eq!(payer_publisher.snapshot()["dropped"], 0);
@@ -623,7 +715,7 @@ fn pending_is_capped_per_kind_with_persistent_drop_counts_and_hourly_warnings() 
     assert_eq!(metrics["components"][ROUTE_FACT]["dropped"], 3);
     assert_eq!(
         metrics["components"][ROUTE_FACT]["call_only"],
-        json!({"header_name":1})
+        json!({"header_shape":1})
     );
     assert_eq!(metrics["components"][PAYER_ROW]["pending"], 1);
     assert_eq!(metrics["components"][PAYER_ROW]["dropped"], 0);

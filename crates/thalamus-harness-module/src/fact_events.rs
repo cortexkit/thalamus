@@ -3,6 +3,7 @@ use crate::session_events::{Bus, Notice};
 use cortexkit_store::{Migration, SqliteStore};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
@@ -106,33 +107,81 @@ fn skipped(tx: &Transaction<'_>, reason: &str) -> rusqlite::Result<()> {
         ON CONFLICT(event_name,reason) DO UPDATE SET count=count+1",
         [crate::session_events::ROUTE_FACT, reason],
     )?;
-    tracing::warn!(target: "fact_events", reason, "routing fact kept on the direct call only");
     Ok(())
 }
 
-/// Preserve routing's existing RPC parameters exactly, or keep the whole fact off
-/// the bus. HTTP header values are untrusted plugin input; never redact them into
-/// a different routing fact.
+struct SkipWarning {
+    count: u64,
+    at_ms: u64,
+}
+
+type SkipWarnings = Mutex<BTreeMap<String, SkipWarning>>;
+
+fn warn_skipped(
+    store: &SqliteStore,
+    kind: &str,
+    warnings: &SkipWarnings,
+    now_ms: u64,
+) -> Result<usize, crate::Error> {
+    // Read only committed counts: rolled-back source writes must neither warn nor
+    // consume an hour. Counts survive restarts; warning watermarks are process-local.
+    let counts = store.with_read(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT reason,count FROM harness_fact_skipped WHERE event_name=?1 ORDER BY reason",
+        )?;
+        let rows = stmt.query_map([kind], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+    })?;
+    let mut warnings = warnings.lock().unwrap_or_else(|p| p.into_inner());
+    let mut emitted = 0;
+    for (reason, count) in counts {
+        if warnings
+            .get(&reason)
+            .is_some_and(|last| count <= last.count || now_ms.saturating_sub(last.at_ms) < HOUR_MS)
+        {
+            continue;
+        }
+        warnings.insert(
+            reason.clone(),
+            SkipWarning {
+                count,
+                at_ms: now_ms,
+            },
+        );
+        tracing::warn!(target: "fact_events", kind, count, reason, "routing facts kept on the direct call only");
+        emitted += 1;
+    }
+    Ok(emitted)
+}
+
+/// Filter untrusted provider headers on the bus copy only. Routing currently reads
+/// anthropic-ratelimit-unified-{5h,7d}-{utilization,reset} as decimals; the prefix
+/// allowlist also permits future decimal rate-limit readings. The direct call keeps
+/// every header, and all other fact members (including upstream_origin) stay intact.
 pub(crate) fn route(
     tx: &Transaction<'_>,
     event_id: &str,
     op: &str,
     params: &Value,
 ) -> rusqlite::Result<()> {
+    let mut bus_params = params.clone();
     if let Some(headers) = params.get("headers") {
         let Some(headers) = headers.as_object() else {
             return skipped(tx, "header_shape");
         };
-        for (name, value) in headers {
-            if !header_name(name) {
-                return skipped(tx, "header_name");
-            }
-            if !value.as_str().is_some_and(header_value) {
-                return skipped(tx, "header_value");
-            }
-        }
+        bus_params["headers"] = Value::Object(
+            headers
+                .iter()
+                .filter(|(name, value)| {
+                    header_name(name) && value.as_str().is_some_and(header_value)
+                })
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect(),
+        );
     }
-    let body = json!({"op":op,"params":params}).to_string();
+    let body = json!({"op":op,"params":bus_params}).to_string();
     if body.len() > 4096 {
         return skipped(tx, "body_too_large");
     }
@@ -142,9 +191,7 @@ pub(crate) fn route(
     )
 }
 
-/// A header the stream copy may carry: Anthropic's rate-limit readings, the only headers
-/// routing reads from a fact (its quota fences read `anthropic-ratelimit-unified-*` as
-/// decimals). A fact with any other header stays on the direct call only.
+/// Only Anthropic rate-limit names may travel in the stream copy.
 fn header_name(name: &str) -> bool {
     name.starts_with("anthropic-ratelimit-")
 }
@@ -164,6 +211,7 @@ pub(crate) struct Publisher {
     running: Arc<AtomicBool>,
     last_prune_ms: AtomicU64,
     failed_event: Mutex<Option<String>>,
+    skip_warnings: Arc<SkipWarnings>,
     changed: tokio::sync::watch::Sender<()>,
 }
 
@@ -188,6 +236,7 @@ impl Publisher {
             running: Arc::new(AtomicBool::new(false)),
             last_prune_ms: AtomicU64::new(0),
             failed_event: Mutex::new(None),
+            skip_warnings: Arc::new(Mutex::new(BTreeMap::new())),
             changed: tokio::sync::watch::channel(()).0,
         }))
     }
@@ -289,7 +338,13 @@ impl Publisher {
     async fn deliver(&self, bus: &dyn Bus) -> Result<(usize, bool), crate::Error> {
         let store = self.store.clone();
         let kind = self.kind;
-        tokio::task::spawn_blocking(move || warn_dropped(&store, kind, crate::now().0)).await??;
+        let skip_warnings = self.skip_warnings.clone();
+        tokio::task::spawn_blocking(move || {
+            let now_ms = crate::now().0;
+            warn_dropped(&store, kind, now_ms)?;
+            warn_skipped(&store, kind, &skip_warnings, now_ms)
+        })
+        .await??;
         self.prune(crate::now().0).await?;
         let store = self.store.clone();
         let kind = self.kind;
