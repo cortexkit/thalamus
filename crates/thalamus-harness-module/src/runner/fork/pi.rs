@@ -491,6 +491,16 @@ impl Runner {
             .unwrap_or_default()
             .to_owned();
         let mut reply = message_reply(message, &provider, &model);
+        if reply.finish == ReplyFinish::ModelError {
+            let error: String = message["errorMessage"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .take(300)
+                .collect();
+            tracing::warn!(target: "runner", fork = %flight.fork_id, attempt = flight.attempt,
+                stop = %message["stopReason"], %error, "a fork's model request failed");
+        }
         reply.payer = self.pi_fork_payer(&fork, &flight, message, &provider, &model);
         if !flight.answer(reply) {
             tracing::info!(target: "runner", fork = %flight.fork_id, attempt = flight.attempt,
