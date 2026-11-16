@@ -2,7 +2,7 @@
 // fork's question answered from the one as of its preparation.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { answerAfter, createKeptRequests, registerForks } from "../head/forks.ts";
+import { answerAfter, createKeptRequests, declarations, registerForks } from "../head/forks.ts";
 import type { HeadConnection } from "../head/connect.ts";
 import type { AgentMessage } from "../host.ts";
 import type { ForkAnswerBody, ForkTake } from "../wire.ts";
@@ -63,11 +63,6 @@ async function forked({ take, keptAt = 100, systemText }: { take?: Partial<ForkT
   const forks = registerForks(pi, {
     connection: (id) => (id === "ses" ? connection : undefined),
     systemText: () => systemText,
-    // pi-ai's replay, as far as these messages need it: one system message's tools.
-    currentSystemMessage: async () => (messages) => {
-      const system = messages.find((message) => message.role === "system") as unknown as { toolsAdded?: unknown; timestamp?: number } | undefined;
-      return system ? ({ role: "system", content: "", toolsAdded: system.toolsAdded, timestamp: system.timestamp } as unknown as AgentMessage) : undefined;
-    },
     turnNotes: () => [{ after_tool_use_id: "c0", text: "note" }],
     kept: createKeptRequests(),
     convertToLlm: async () => (messages) => messages,
@@ -129,4 +124,14 @@ test("a run's own system text leads the fork's request, as Pi puts it in front o
   assert.deepEqual(head, { role: "system", content: "Frozen plan text", toolsAdded: [{ name: "t" }], timestamp: 5 });
   assert.equal(rest[0], sent[1], "the conversation follows as the same objects");
   assert.ok(!rest.some((message) => message.role === "system"), "no other system message goes out");
+});
+
+test("the declarations in force replay each system message's removals, then its additions", () => {
+  const system = (fields: Record<string, unknown>) => ({ role: "system", content: "", ...fields }) as unknown as AgentMessage;
+  assert.equal(declarations([msg("user", "hi")]), undefined);
+  assert.deepEqual(declarations([
+    system({ toolsAdded: [{ name: "a" }, { name: "b" }], timestamp: 7 }),
+    msg("user", "hi"),
+    system({ toolsRemoved: [{ name: "a" }], toolsAdded: [{ name: "c" }, { name: "b", v: 2 }], timestamp: 9 }),
+  ]), { toolsAdded: [{ name: "b", v: 2 }, { name: "c" }], timestamp: 7 });
 });

@@ -105,8 +105,6 @@ export type ForkDeps = {
   connection: (session: string) => HeadConnection | undefined;
   // The system text of the session's current run (head/tools.ts).
   systemText: (session: string) => string | undefined;
-  // pi-ai's replay of a transcript's system messages into one (head/step.ts).
-  currentSystemMessage: () => Promise<(messages: AgentMessage[]) => AgentMessage | undefined>;
   // The turn notes the module listed for the session's newest request.
   turnNotes: (session: string) => TurnNote[];
   kept: KeptRequests;
@@ -119,7 +117,7 @@ export type ForkDeps = {
 const refused = (code: string, message: string) => ({ refused: { code, message } });
 
 export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
-  const { connection, systemText, currentSystemMessage, turnNotes, kept, convertToLlm, onError = () => {}, now = Date.now } = deps;
+  const { connection, systemText, turnNotes, kept, convertToLlm, onError = () => {}, now = Date.now } = deps;
   // The fork's questions and answers as they went out, by fork, so the next question
   // repeats them byte for byte. Rebuilt from the module's text after a restart.
   const branches = new Map<string, AgentMessage[]>();
@@ -187,8 +185,7 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
   // `_installAgentForcedPromptProjection`). The same is done here.
   async function asSent(base: KeptRequest): Promise<readonly AgentMessage[]> {
     if (base.systemText === undefined) return base.messages;
-    const current = (await currentSystemMessage())(base.messages as AgentMessage[]) as
-      (AgentMessage & { toolsAdded?: unknown; timestamp?: number }) | undefined;
+    const current = declarations(base.messages);
     const head = {
       role: "system", content: base.systemText,
       ...(current?.toolsAdded ? { toolsAdded: current.toolsAdded } : {}),
@@ -247,6 +244,26 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
   });
 
   return { route, forget: (forkId: string) => branches.delete(forkId) };
+}
+
+// The tool declarations a transcript's system messages leave in force, and the first
+// system message's time: the parts of pi-ai's `getCurrentSystemMessage` (Pi 1.5.0) that
+// Pi's leading system message takes. Each later message's removals go before its
+// additions, and a tool declared again keeps its first place unless it was removed in
+// between, as there. Nothing when the transcript has no system message.
+export function declarations(messages: readonly AgentMessage[]): { toolsAdded?: unknown[]; timestamp: number } | undefined {
+  const tools = new Map<string, unknown>();
+  let timestamp: number | undefined;
+  let found = false;
+  for (const message of messages as readonly (AgentMessage & { toolsAdded?: { name: string }[]; toolsRemoved?: { name: string }[]; timestamp?: number })[]) {
+    if (message.role !== "system") continue;
+    found = true;
+    timestamp ??= message.timestamp;
+    for (const tool of message.toolsRemoved ?? []) tools.delete(tool.name);
+    for (const tool of message.toolsAdded ?? []) tools.set(tool.name, tool);
+  }
+  if (!found || (timestamp === undefined && tools.size === 0)) return undefined;
+  return { ...(tools.size > 0 ? { toolsAdded: [...tools.values()] } : {}), timestamp: timestamp ?? 0 };
 }
 
 function userMessage(text: string, timestamp: number): AgentMessage {
