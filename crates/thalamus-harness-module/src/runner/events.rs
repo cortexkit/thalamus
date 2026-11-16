@@ -2945,126 +2945,324 @@ impl Runner {
         )
     }
 
-    /// One pass over every session: refresh the ones with work outstanding, and expire
-    /// or finish deleting the ones past their retention.
+    /// One tick of the watcher: refresh the sessions with work outstanding, and expire or
+    /// finish deleting the ones past their retention.
+    ///
+    /// Nearly every stored session has ended or sits idle, so a tick doesn't visit them
+    /// all ([`super::SweepSets`]). It visits the sessions written since their last visit,
+    /// the ones whose last visit found work outstanding, the ones whose next timed duty
+    /// has come, and a share of the backstop pass, which visits every session once per
+    /// [`SWEEP_PASS`] to catch anything the others missed. The first sweep after a start
+    /// visits every session at once.
     pub async fn sweep(&self) {
-        if let Err(error) = self.publish_billing(None) {
-            tracing::info!(target: "runner", %error, "OpenCode billing roots publication will retry on the next retention sweep");
-        }
         if let Err(error) = self.recover_pending().await {
             tracing::warn!(target: "runner", reason = "recovery_scan_failed", error = %error, "session recovery scan will retry from the watcher");
         }
+        // Every tick: it reads only the fork records, which are few (a fork's go an hour
+        // after it finishes), and it polls what decides a fork's end and its child's
+        // deletion, a fork's own deadline, Astrocyte's read watermark and the backoff
+        // after a failed delete, none of which writes anything a tick could wait for.
         self.fork_retention().await;
+        // Every tick: it checks one in-memory set and reads nothing while it is empty.
         self.delete_changed_lines_later();
-        let Ok(refs) = self.store.session_refs() else {
-            return;
-        };
-        self.settle_media_backfill();
-        self.sweep_skips
+        let started = tokio::time::Instant::now();
+        let starts_pass = self
+            .sweep_sets
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .retain(|session, _| refs.contains(session));
-        for session_ref in refs {
-            let Some(guard) = self.try_lock_quiet(&session_ref) else {
-                let mut skips = self.sweep_skips.lock().unwrap_or_else(|p| p.into_inner());
-                let skipped =
-                    skips
-                        .entry(session_ref.clone())
-                        .or_insert_with(|| super::SweepSkip {
-                            since: tokio::time::Instant::now(),
-                            passes: 0,
-                            warned: false,
-                        });
-                skipped.passes += 1;
-                tracing::debug!(target: "runner", session = %session_ref, skipped = skipped.passes,
-                    "busy session skipped by periodic sweep");
-                if !skipped.warned && skipped.since.elapsed() > std::time::Duration::from_secs(30) {
-                    skipped.warned = true;
-                    tracing::warn!(target: "runner", session = %session_ref, skipped = skipped.passes,
-                        "periodic sweeps have skipped this busy session for over 30 seconds");
-                }
-                continue;
+            .pass_ends
+            .is_none_or(|ends| started >= ends);
+        // Each session to visit, and whether the full list of sessions named it.
+        let mut visits: BTreeMap<String, bool> = BTreeMap::new();
+        if starts_pass {
+            let Ok(refs) = self.store.session_refs() else {
+                return;
             };
+            // Writes that change what billing declares publish at once
+            // (`publish_billing_change`), and so do expiry's cleanup and a fork's
+            // deletion; each pass publishes again for a write site that missed it.
+            if let Err(error) = self.publish_billing(None) {
+                tracing::info!(target: "runner", %error, "OpenCode billing roots publication will retry on the next retention sweep");
+            }
+            self.settle_media_backfill();
+            let listed: BTreeSet<&String> = refs.iter().collect();
             self.sweep_skips
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .remove(&session_ref);
-            let mut _guard = Some(guard);
-            let Ok(Some(session)) = self.session(&session_ref) else {
-                continue;
+                .retain(|session, _| listed.contains(session));
+            let mut sets = self.sweep_sets.lock().unwrap_or_else(|p| p.into_inner());
+            sets.active.retain(|session| listed.contains(session));
+            sets.due.retain(|session, _| listed.contains(session));
+            let first = sets.pass_ends.is_none();
+            sets.pass_ends = Some(started + SWEEP_PASS);
+            // A pass that hadn't finished when the next starts visits what it has left now.
+            let left: Vec<String> = sets.backstop.drain(..).collect();
+            visits.extend(left.into_iter().map(|session| (session, true)));
+            if first {
+                visits.extend(refs.into_iter().map(|session| (session, true)));
+            } else {
+                sets.backstop = refs.into();
+            }
+        }
+        let now = self.now();
+        let written = self.store.written.take();
+        {
+            let mut sets = self.sweep_sets.lock().unwrap_or_else(|p| p.into_inner());
+            // The pass's share for this tick: what it has left, spread over the seconds
+            // it has left, so a pass of every session never lands on one tick.
+            let seconds_left = sets
+                .pass_ends
+                .map_or(1, |ends| ends.saturating_duration_since(started).as_secs())
+                .max(1);
+            let share = sets
+                .backstop
+                .len()
+                .div_ceil(usize::try_from(seconds_left).unwrap_or(usize::MAX));
+            let share: Vec<String> = sets.backstop.drain(..share).collect();
+            visits.extend(share.into_iter().map(|session| (session, true)));
+            let due: Vec<String> = sets
+                .due
+                .iter()
+                .filter(|(_, at)| **at <= now)
+                .map(|(session, _)| session.clone())
+                .collect();
+            for session in written
+                .into_iter()
+                .chain(sets.active.iter().cloned())
+                .chain(due)
+            {
+                visits.entry(session).or_insert(false);
+            }
+        }
+        let mut backfilled = false;
+        for (session_ref, listed) in visits {
+            // A session found other than through the full list is visited only if that
+            // list would name it, as before.
+            let next = if listed || self.swept(&session_ref) {
+                let next = self.sweep_visit(&session_ref).await;
+                backfilled |= next.1;
+                next.0
+            } else {
+                Next::Gone
             };
-            if session.expired_at.is_some() || self.expiry(&session_ref, &session).is_some() {
-                drop(_guard.take());
-                // A send to the session expires it too. Holding the session's send gate
-                // keeps the two from retiring the same lifetime and finishing its cleanup
-                // at once. It is taken without the session's lock, as a send takes it
-                // first, and the session is read again under it: a send that held the
-                // gate meanwhile may have expired it and started a new lifetime.
-                let _gate = self.send_gate(&session_ref).await;
-                _guard = Some(self.lock(&session_ref).await);
-                let Ok(Some(session)) = self.session(&session_ref) else {
-                    continue;
-                };
-                if session.expired_at.is_none() && self.expiry(&session_ref, &session).is_none() {
-                    continue;
+            let mut sets = self.sweep_sets.lock().unwrap_or_else(|p| p.into_inner());
+            match next {
+                Next::Now => {
+                    sets.due.remove(&session_ref);
+                    sets.active.insert(session_ref);
                 }
+                Next::At(at) => {
+                    sets.active.remove(&session_ref);
+                    match at {
+                        Some(at) => sets.due.insert(session_ref, at),
+                        None => sets.due.remove(&session_ref),
+                    };
+                }
+                Next::Gone => {
+                    sets.active.remove(&session_ref);
+                    sets.due.remove(&session_ref);
+                }
+            }
+        }
+        // A media backfill step changed the pass's list: see whether the pass finished.
+        if backfilled {
+            self.settle_media_backfill();
+        }
+    }
+
+    /// Whether [`Store::session_refs`] names `session_ref`: a stored session that has
+    /// expired or holds a window for its lineage. A record that can't be read is named,
+    /// so its own visit reports it.
+    fn swept(&self, session_ref: &str) -> bool {
+        !matches!(
+            self.store
+                .snapshot(session_ref, |tx| tx.window_session_is_legacy()),
+            Ok(true)
+        )
+    }
+
+    /// One session's visit by [`Self::sweep`]: what every sweep did for each session, and
+    /// what the session needs next. Also answers whether a media backfill step ran, which
+    /// may have finished the backfill's pass.
+    async fn sweep_visit(&self, session_ref: &str) -> (Next, bool) {
+        #[cfg(test)]
+        {
+            *self
+                .sweep_sets
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .visits
+                .entry(session_ref.to_owned())
+                .or_default() += 1;
+        }
+        let Some(guard) = self.try_lock_quiet(session_ref) else {
+            let mut skips = self.sweep_skips.lock().unwrap_or_else(|p| p.into_inner());
+            let skipped = skips
+                .entry(session_ref.to_owned())
+                .or_insert_with(|| super::SweepSkip {
+                    since: tokio::time::Instant::now(),
+                    passes: 0,
+                    warned: false,
+                });
+            skipped.passes += 1;
+            tracing::debug!(target: "runner", session = %session_ref, skipped = skipped.passes,
+                "busy session skipped by periodic sweep");
+            if !skipped.warned && skipped.since.elapsed() > std::time::Duration::from_secs(30) {
+                skipped.warned = true;
+                tracing::warn!(target: "runner", session = %session_ref, skipped = skipped.passes,
+                    "periodic sweeps have skipped this busy session for over 30 seconds");
+            }
+            // Whoever holds the session may leave work for the sweep: try again next tick.
+            return (Next::Now, false);
+        };
+        self.sweep_skips
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_ref);
+        let mut _guard = Some(guard);
+        let session = match self.session(session_ref) {
+            Ok(Some(session)) => session,
+            Ok(None) => return (Next::Gone, false),
+            Err(_) => return (Next::At(Some(self.now().saturating_add(UNTIMED_MS))), false),
+        };
+        if session.expired_at.is_some() || self.expiry(session_ref, &session).is_some() {
+            drop(_guard.take());
+            // A send to the session expires it too. Holding the session's send gate
+            // keeps the two from retiring the same lifetime and finishing its cleanup
+            // at once. It is taken without the session's lock, as a send takes it
+            // first, and the session is read again under it: a send that held the
+            // gate meanwhile may have expired it and started a new lifetime.
+            let _gate = self.send_gate(session_ref).await;
+            _guard = Some(self.lock(session_ref).await);
+            let Ok(Some(session)) = self.session(session_ref) else {
+                return (Next::Now, false);
+            };
+            if session.expired_at.is_none() && self.expiry(session_ref, &session).is_none() {
+                // A send started a new lifetime meanwhile; the next tick looks at it.
+                return (Next::Now, false);
+            }
+            let lineage = session.lineage.clone();
+            if self.expire(session_ref, session, &mut _guard).await.is_ok() {
+                let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+                state.pending.remove(session_ref);
+                state.retries.remove(session_ref);
+                drop(state);
+                self.recovery_changed.notify_waiters();
                 if self
-                    .expire(&session_ref, session, &mut _guard)
-                    .await
-                    .is_ok()
+                    .cleanup_complete(session_ref, &lineage)
+                    .unwrap_or(false)
                 {
-                    let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
-                    state.pending.remove(&session_ref);
-                    state.retries.remove(&session_ref);
-                    drop(state);
-                    self.recovery_changed.notify_waiters();
+                    return (Next::At(None), false);
                 }
-                continue;
             }
-            if self.recovery_ready(&session_ref).is_err() {
-                continue;
+            // The cleanup isn't finished: a host stop failed, or the host's copy waits
+            // for Astrocyte (its acknowledgement, or its read watermark, which billing
+            // asks for at most once a minute). It is tried again a minute on, not each
+            // tick: each try publishes billing over every stored session, and a copy
+            // deleted up to a minute after Astrocyte allows it is deleted as surely. A
+            // step that gets further writes the session, which brings the next try sooner.
+            return (Next::At(Some(self.now().saturating_add(UNTIMED_MS))), false);
+        }
+        if self.recovery_ready(session_ref).is_err() {
+            return (Next::Now, false);
+        }
+        // Terminal user commands are deleted a day after they ended. Their time isn't
+        // read here: the backstop pass deletes them at most one pass late. A command
+        // still running keeps its session in `active`, for its pulls.
+        if let Err(error) = self.poll_user_commands(session_ref, &session).await {
+            tracing::warn!(target: "runner", ?error, "user command status pull will retry");
+        }
+        let state = self.store.snapshot(session_ref, |tx| {
+            let runs: Vec<RunRecord> = tx.live_runs()?;
+            let sends: Vec<SendRecord> = tx.live_sends()?;
+            let outstanding = !tx.deferred_interrupts()?.is_empty()
+                || runs
+                    .iter()
+                    .any(|r| r.lineage == session.lineage && !r.terminal())
+                || sends.iter().any(|s| {
+                    s.lineage == session.lineage
+                        && s.state == SendState::Accepted
+                        && (s.delivered.is_none() || s.reconcile_deadline_ms.is_some())
+                });
+            Ok((outstanding, tx.commands_pending()?))
+        });
+        let (outstanding, commands) = state.as_ref().copied().unwrap_or((false, false));
+        let unquiet = session.parked && !self.quiescent(session_ref);
+        if outstanding || unquiet {
+            if session.parked && self.awaken_guarded(session_ref, &mut _guard).await.is_err() {
+                return (Next::Now, false);
             }
-            if let Err(error) = self.poll_user_commands(&session_ref, &session).await {
-                tracing::warn!(target: "runner", ?error, "user command status pull will retry");
-            }
-            let outstanding = self
-                .store
-                .snapshot(&session_ref, |tx| {
-                    let runs: Vec<RunRecord> = tx.live_runs()?;
-                    let sends: Vec<SendRecord> = tx.live_sends()?;
-                    Ok(!tx.deferred_interrupts()?.is_empty()
-                        || runs
-                            .iter()
-                            .any(|r| r.lineage == session.lineage && !r.terminal())
-                        || sends.iter().any(|s| {
-                            s.lineage == session.lineage
-                                && s.state == SendState::Accepted
-                                && (s.delivered.is_none() || s.reconcile_deadline_ms.is_some())
-                        }))
-                })
-                .unwrap_or(false);
-            if outstanding || (session.parked && !self.quiescent(&session_ref)) {
-                if session.parked
-                    && self
-                        .awaken_guarded(&session_ref, &mut _guard)
-                        .await
-                        .is_err()
-                {
-                    continue;
-                }
-                self.observe_locked(&session_ref, &mut _guard).await;
-            }
-            if let Err(error) = self.park_if_idle(&session_ref, &mut _guard).await {
-                tracing::warn!(target: "runner", %error, "idle private host stop will retry");
-            }
-            self.release_held(&session_ref, &session).await;
-            self.reseal_replies(&session_ref, &session).await;
-            self.reseal_found(&session_ref, &session).await;
-            self.backfill_media(&session_ref, &session).await;
-            if self.cut_work_pending(&session_ref).unwrap_or(false) {
-                drop(_guard.take());
-                let _ = self.prepare_window(&session_ref).await;
-            }
+            self.observe_locked(session_ref, &mut _guard).await;
+        }
+        if let Err(error) = self.park_if_idle(session_ref, &mut _guard).await {
+            tracing::warn!(target: "runner", %error, "idle private host stop will retry");
+        }
+        self.release_held(session_ref, &session).await;
+        self.reseal_replies(session_ref, &session).await;
+        // Replies a read found on an earlier form's digest are noted in memory, not
+        // written, so a note waits for the session's next visit: at most one backstop
+        // pass, after which reads go on serving the earlier text meanwhile.
+        self.reseal_found(session_ref, &session).await;
+        let backfill = self.backfill_media(session_ref, &session).await;
+        let cut = self.cut_work_pending(session_ref).unwrap_or(false);
+        if cut {
+            drop(_guard.take());
+            let _ = self.prepare_window(session_ref).await;
+        }
+        let live = session.ended_reason.is_none();
+        let released = session.content.is_none()
+            || self
+                .released
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(session_ref);
+        if state.is_err()
+            || outstanding
+            || unquiet
+            || cut
+            || (live && commands)
+            || session.change.pending.is_some()
+            || session.change.flush_requested
+            || !released
+        {
+            return (Next::Now, backfill == Next::Now);
+        }
+        let now = self.now();
+        let mut next = backfill.and(self.reseal_next(session_ref, now));
+        if let Some(seconds) = session.retention {
+            next = next.and(Next::At(Some(
+                session
+                    .last_activity
+                    .saturating_add(seconds.saturating_mul(1000)),
+            )));
+        }
+        // `park_if_idle` stops an idle private host once the session has been quiet for
+        // the idle wait; a host event since moves that time on, and an early visit only
+        // finds it again. Past it, the host wasn't idle yet: ask again each tick.
+        if !session.parked && !session.head && live && session.host.is_some() {
+            next = next.and(match self.idle_wait_ends(session_ref, &session) {
+                Some(ends) => Next::At(Some(ends)),
+                None => Next::Now,
+            });
+        }
+        (next, backfill == Next::Now)
+    }
+
+    /// When the reseal pass ([`Self::reseal_replies`]) of `session_ref` runs its next
+    /// batch: on the next tick while it is under way, after a failed batch's wait, and
+    /// never once it has finished.
+    fn reseal_next(&self, session_ref: &str, now: u64) -> Next {
+        match self
+            .resealing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session_ref)
+        {
+            None => Next::At(None),
+            Some(crate::runner::Reseal {
+                retry_at: Some(at), ..
+            }) => after_wait(*at, now),
+            Some(_) => Next::Now,
         }
     }
 
@@ -3217,33 +3415,37 @@ impl Runner {
     /// put in place with one history-version raise. One step per sweep, so a long
     /// session is checked a bounded step at a time. A step that can't read OpenCode 2
     /// waits [`MEDIA_BACKFILL_RETRY`] before the session's pass tries again.
-    pub(crate) async fn backfill_media(&self, session_ref: &str, session: &SessionRecord) {
+    ///
+    /// Answers when the session's pass takes its next step: on the next tick after a
+    /// step ran or couldn't read its progress, after a failed step's wait, and never
+    /// once it has none left.
+    pub(crate) async fn backfill_media(&self, session_ref: &str, session: &SessionRecord) -> Next {
         use std::sync::atomic::Ordering;
         use store::media_backfill::Step;
         if session.harness != crate::opencode2::HARNESS
             || self.media_backfill_done.load(Ordering::Relaxed)
         {
-            return;
+            return Next::At(None);
         }
         let now = std::time::Instant::now();
-        if self
+        if let Some(at) = self
             .media_backfill_retry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(session_ref)
-            .is_some_and(|at| *at > now)
+            .filter(|at| **at > now)
         {
-            return;
+            return after_wait(*at, self.now());
         }
         let step = match self
             .store
             .snapshot(session_ref, |tx| tx.media_backfill_step())
         {
             Ok(Some(step)) => step,
-            Ok(None) => return,
+            Ok(None) => return Next::At(None),
             Err(error) => {
                 tracing::warn!(target: "runner", session = session_ref, %error, "the media backfill's progress is unreadable; it will retry");
-                return;
+                return Next::Now;
             }
         };
         let outcome = match step {
@@ -3270,10 +3472,12 @@ impl Runner {
         match outcome {
             Ok(()) => {
                 retry.remove(session_ref);
+                Next::Now
             }
             Err(error) => {
                 tracing::warn!(target: "runner", session = session_ref, %error, "the media backfill will retry in a minute");
                 retry.insert(session_ref.to_owned(), now + MEDIA_BACKFILL_RETRY);
+                after_wait(now + MEDIA_BACKFILL_RETRY, self.now())
             }
         }
     }
@@ -3941,6 +4145,49 @@ const RESEAL_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 const MEDIA_BACKFILL_BATCH: usize = 32;
 /// How long a session's media backfill waits after a step that couldn't read OpenCode 2.
 const MEDIA_BACKFILL_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long the watcher's backstop pass takes to visit every session once
+/// ([`Runner::sweep`]): the longest a duty only that pass finds waits.
+const SWEEP_PASS: std::time::Duration = std::time::Duration::from_secs(60);
+/// When a visit can't tell when a session next has something to do, it is visited again
+/// this many milliseconds on, a backstop pass's length.
+const UNTIMED_MS: u64 = 60_000;
+
+/// What a sweep's visit found a session to need next ([`Runner::sweep`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Next {
+    /// Work is outstanding, or the visit couldn't tell: visit it on the next tick.
+    Now,
+    /// Nothing is outstanding until this time of the runner's clock, in milliseconds,
+    /// or, with `None`, until the session is written or the backstop pass reaches it.
+    At(Option<u64>),
+    /// No session the sweep visits is stored under the reference: forget it.
+    Gone,
+}
+
+impl Next {
+    /// The sooner of two needs of one session.
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Now, _) | (_, Self::Now) => Self::Now,
+            (Self::Gone, other) | (other, Self::Gone) => other,
+            (Self::At(Some(a)), Self::At(Some(b))) => Self::At(Some(a.min(b))),
+            (Self::At(a), Self::At(b)) => Self::At(a.or(b)),
+        }
+    }
+}
+
+/// [`Next`] for a wait that ends at `at` of the monotonic clock, as a time of the runner's
+/// clock, whose time now is `now`.
+fn after_wait(at: std::time::Instant, now: u64) -> Next {
+    let left = at.saturating_duration_since(std::time::Instant::now());
+    if left.is_zero() {
+        return Next::Now;
+    }
+    Next::At(Some(now.saturating_add(
+        u64::try_from(left.as_millis()).unwrap_or(u64::MAX),
+    )))
+}
 
 /// How long the dead-line task waits between two of its writes, so a session writing
 /// meanwhile never waits behind more than one of them.

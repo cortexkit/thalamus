@@ -85,6 +85,8 @@ pub(crate) mod test_providers;
 mod tests;
 #[cfg(test)]
 mod tests_isolation;
+#[cfg(test)]
+mod tests_sweep_sets;
 mod turn_events;
 #[cfg(test)]
 pub(crate) use tests::fakes as test_fakes;
@@ -1684,6 +1686,8 @@ pub struct Runner {
     billing: std::sync::RwLock<Option<Arc<billing::Billing>>>,
     locks: Mutex<BTreeMap<String, Arc<session_lock::SessionMutex>>>,
     sweep_skips: Mutex<BTreeMap<String, SweepSkip>>,
+    /// Which sessions the watcher's sweep visits on a tick ([`SweepSets`]).
+    sweep_sets: Mutex<SweepSets>,
     send_gates: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     observation_errors: Mutex<BTreeMap<String, String>>,
     /// Per session on a host its holder keeps, the open runs that host has gone quiet on
@@ -1839,6 +1843,33 @@ struct SweepSkip {
     since: tokio::time::Instant,
     passes: u64,
     warned: bool,
+}
+
+/// Which sessions the watcher's sweep ([`Runner::sweep`]) visits. Most stored sessions
+/// have ended or sit idle, and visiting every one each second cost the module a third
+/// of a core; a tick instead visits the sessions written since their last visit
+/// ([`store::Written`]), the ones in `active`, the ones whose `due` time has come, and a
+/// share of the backstop pass. Kept in memory only: the first sweep after a start
+/// visits every session, and its visits fill `active` and `due` again.
+#[derive(Default)]
+struct SweepSets {
+    /// Sessions whose last visit found work outstanding, or couldn't tell: visited on
+    /// every tick until a visit finds them settled.
+    active: std::collections::BTreeSet<String>,
+    /// For each settled session with something to do at a time of the runner's clock,
+    /// the earliest such time in milliseconds: visited on the first tick at or after it.
+    due: BTreeMap<String, u64>,
+    /// The sessions the running backstop pass has still to visit, in order. Every
+    /// session is visited once per pass, as every sweep visited it before, so anything
+    /// the sets missed waits at most one pass.
+    backstop: std::collections::VecDeque<String>,
+    /// When the running backstop pass ends and the next starts; `None` until the first
+    /// sweep, which visits every session at once.
+    pass_ends: Option<tokio::time::Instant>,
+    /// How many times each session was visited, for tests that check which sessions a
+    /// tick visits.
+    #[cfg(test)]
+    visits: BTreeMap<String, u64>,
 }
 
 /// How far a session's reseal pass got, and when it may run again after a failure.
@@ -2064,6 +2095,7 @@ impl Runner {
             billing: std::sync::RwLock::new(None),
             locks: Mutex::new(BTreeMap::new()),
             sweep_skips: Default::default(),
+            sweep_sets: Default::default(),
             send_gates: Mutex::new(BTreeMap::new()),
             observation_errors: Mutex::new(BTreeMap::new()),
             held_stalls: Mutex::new(BTreeMap::new()),

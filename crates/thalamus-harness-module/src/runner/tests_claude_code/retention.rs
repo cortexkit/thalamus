@@ -193,7 +193,7 @@ async fn an_expired_sessions_file_waits_for_astrocyte_across_restarts() {
 
 /// Once Astrocyte has acknowledged reading an expired session, its file still waits an
 /// hour from the time the session became done, across a module restart, and is deleted
-/// at the first sweep past that hour.
+/// by the first retry of its cleanup past that hour.
 #[tokio::test]
 async fn an_acknowledged_sessions_file_waits_out_the_hour_across_a_restart() {
     let mut rig = Rig::new(SESSION).await;
@@ -213,7 +213,9 @@ async fn an_acknowledged_sessions_file_waits_out_the_hour_across_a_restart() {
     rig.runner.sweep().await;
     rig.kept(&file, "after a restart, within the hour");
     assert_eq!(rig.cleanup_pending(), [false, false, true]);
-    rig.at(done + DELETE_AFTER_MS);
+    // Past the hour the sweep deletes it: a cleanup waiting on its host is tried again a
+    // minute after its last try (at the hour less a millisecond), not on every sweep.
+    rig.at(done + DELETE_AFTER_MS - 1 + 60_000);
     rig.runner.sweep().await;
     assert!(!rig.session_folder().exists(), "the folder is kept");
     assert_eq!(rig.declared(), None);

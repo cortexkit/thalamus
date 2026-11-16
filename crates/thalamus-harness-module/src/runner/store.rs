@@ -412,6 +412,8 @@ pub(crate) struct Store {
     /// Sessions whose current history line changed, for the task that deletes the lines
     /// they left ([`dead_lines`]).
     pub(crate) lines_changed: Arc<dead_lines::Changed>,
+    /// Sessions written since the watcher's sweep last took them ([`Written`]).
+    pub(crate) written: Arc<Written>,
     #[cfg(test)]
     write_transactions: Arc<AtomicU64>,
     /// Write transactions by the source line that opened each, for tests that find
@@ -1240,6 +1242,7 @@ impl Store {
             )),
             event_reads: Arc::default(),
             lines_changed: Arc::default(),
+            written: Arc::default(),
             #[cfg(test)]
             write_transactions: Arc::default(),
             #[cfg(test)]
@@ -1447,6 +1450,7 @@ impl Store {
         if line_changed.get() {
             self.lines_changed.raise(session_ref);
         }
+        self.written.mark(session_ref);
         // The transaction has committed. Queueing never waits on the bus.
         if let (Some(publisher), Some(hints)) = (publisher, hints) {
             let (hints, missing): (Vec<_>, Vec<_>) = hints
@@ -1558,6 +1562,7 @@ impl Store {
         if line_changed.get() {
             self.lines_changed.raise(session_ref);
         }
+        self.written.mark(session_ref);
         let (value, appended, (answered, finished), native, (mut refusal_index, refusal)) =
             out.expect("a removal that committed ran its erase");
         if let Some((mut index, next)) = native {
@@ -1967,5 +1972,32 @@ impl Store {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(refs)
         })?)
+    }
+}
+
+/// The sessions written since the watcher's sweep last took them. Every committed write
+/// of a session's records ([`Store::write`] and [`Store::remove`]) marks its session, so
+/// the sweep visits a session that something changed on its next tick without having
+/// to visit every session to find it. Kept in memory only: the first sweep after a
+/// start visits every session anyway.
+#[derive(Default)]
+pub(crate) struct Written(Mutex<std::collections::BTreeSet<String>>);
+
+impl Written {
+    /// Note that `session_ref` was written. Writes not of one session (an empty
+    /// reference) have no session for the sweep to visit, and are not noted.
+    pub(crate) fn mark(&self, session_ref: &str) {
+        if session_ref.is_empty() {
+            return;
+        }
+        let mut written = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if !written.contains(session_ref) {
+            written.insert(session_ref.to_owned());
+        }
+    }
+
+    /// Every session written since the last call, leaving none.
+    pub(crate) fn take(&self) -> std::collections::BTreeSet<String> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|p| p.into_inner()))
     }
 }

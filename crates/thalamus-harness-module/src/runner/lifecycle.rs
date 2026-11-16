@@ -631,6 +631,23 @@ impl Runner {
         proven().unwrap_or(false)
     }
 
+    /// When [`Self::park_if_idle`] next asks whether `session`'s private host may stop:
+    /// `None` once its idle wait has passed, else the time of the runner's clock at which
+    /// it passes. A host event since moves that time on, so it is a lower bound.
+    pub(super) fn idle_wait_ends(&self, reference: &str, session: &SessionRecord) -> Option<u64> {
+        let event_at = self
+            .lifecycle
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(reference)
+            .map_or(0, |activity| activity.event_at);
+        let quiet_since = session.last_activity.max(event_at);
+        // The same comparison `park_if_idle` makes.
+        (self.now().saturating_sub(quiet_since) < self.lifecycle.idle_ms)
+            .then(|| quiet_since.saturating_add(self.lifecycle.idle_ms))
+    }
+
     /// Whether a cut's marker is still to be written for the session, which holds its
     /// host up. Compaction writes no markers yet, so none is.
     pub(super) fn cut_work_pending(&self, _reference: &str) -> Result<bool, Error> {
