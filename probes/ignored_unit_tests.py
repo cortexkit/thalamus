@@ -169,6 +169,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_streams_live_after_a_template_send",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_runs_a_run_without_a_variant_at_the_default_level_after_a_restart",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_refuses_a_variant_its_model_cant_run",
+    # The same setup: a steer that reaches Pi only once its turn has ended stays in Pi's
+    # queue; the next send's run still starts and carries it, also after a restart.
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_runs_a_steer_its_turn_ended_without_with_the_next_run",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_runs_a_kept_steer_with_the_next_run_after_a_restart",
     # The same setup with the module's vault relay and a stand-in vault behind it: the
     # head's stand-in auth plugin reads its share through the accessor the extension
     # installs, gets the vault's receipt field for field and not_found outside its share.

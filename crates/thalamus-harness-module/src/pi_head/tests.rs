@@ -1288,3 +1288,101 @@ fn the_extension_waits_longer_for_pre_user_hooks_than_one_hook_may_take() {
         "Pi's pre-user deadline {deadline} ms leaves no room past the module's {cap} ms hook cap"
     );
 }
+
+/// A steer Pi answered for a turn that then ended without it: Pi 1.5.0 holds it queued
+/// while idle and takes it in with its next run. Pi's own state (idle, the steer among
+/// its queued messages) settles it as kept, so the next run-starting delivery goes out
+/// instead of waiting for Pi to store the steer, and the steer lands after that
+/// delivery, as Pi stores them.
+#[tokio::test]
+async fn a_steer_pi_kept_queued_past_its_turn_holds_no_run_up_and_lands_after_the_next_prompt() {
+    let f = fixture().await;
+    f.pi.emit(json!({"type": "agent_start"}));
+    f.pi.until_busy(Some(true)).await;
+    let steer = request(&f.session, "steer");
+    f.host.deliver(KEY, steer.clone()).await.unwrap();
+    until_handed(&f).await;
+    // The turn ends without taking the steer: Pi still holds it queued.
+    f.pi.emit(json!({"type": "agent_settled", "aborted": false}));
+    f.pi.until_busy(Some(false)).await;
+    assert_eq!(f.pi.state.lock().unwrap().queued.len(), 1);
+    let next = DeliveryRequest {
+        class: DeliveryClass::Queue,
+        ..request(&f.session, "next")
+    };
+    let handed = f.host.deliver(KEY, next.clone()).await.unwrap();
+    assert_eq!(
+        handed.state,
+        ReceiptState::HandedToHost,
+        "the next run waited on a steer Pi holds for it"
+    );
+    until_given(&f, 2).await;
+    assert_eq!(given(&f)[1], ("prompt".to_owned(), next.text.clone()));
+    // Pi stores the run's own message first, then takes the steer in: each lands as the
+    // message Pi stored for it.
+    assert!(f.host.land_stored(
+        KEY,
+        &f.session,
+        &[
+            user_entry("entry-next", &next.text),
+            user_entry("entry-steer", &steer.text)
+        ]
+    ));
+    for (id, entry) in [("next", "entry-next"), ("steer", "entry-steer")] {
+        let landed = receipt(&f, id);
+        assert!(
+            matches!(landed.state, ReceiptState::Landed { .. }),
+            "{id}: {landed:?}"
+        );
+        assert_eq!(landed.host_metadata.unwrap().message_id.0, entry);
+    }
+}
+
+/// A steer an idle Pi neither stored nor holds queued can't be shown to have reached Pi:
+/// its receipt goes to `outcome_unknown`, never back to the queue, and the next run's
+/// delivery goes out.
+#[tokio::test]
+async fn a_steer_an_idle_pi_doesnt_hold_is_unknown_and_holds_no_run_up() {
+    let f = fixture().await;
+    f.pi.emit(json!({"type": "agent_start"}));
+    f.pi.until_busy(Some(true)).await;
+    f.host
+        .deliver(KEY, request(&f.session, "steer"))
+        .await
+        .unwrap();
+    until_handed(&f).await;
+    f.pi.state.lock().unwrap().queued.clear();
+    f.pi.emit(json!({"type": "agent_settled", "aborted": false}));
+    f.pi.until_busy(Some(false)).await;
+    let next = DeliveryRequest {
+        class: DeliveryClass::Queue,
+        ..request(&f.session, "next")
+    };
+    let handed = f.host.deliver(KEY, next.clone()).await.unwrap();
+    assert_eq!(handed.state, ReceiptState::HandedToHost);
+    assert_eq!(receipt(&f, "steer").state, ReceiptState::OutcomeUnknown);
+    until_given(&f, 2).await;
+    assert_eq!(given(&f)[1], ("prompt".to_owned(), next.text));
+}
+
+/// While Pi runs a turn, a steer it holds may still be taken into that turn, so nothing
+/// is settled and the next run waits, as before.
+#[tokio::test]
+async fn a_steer_waiting_in_a_running_turn_still_holds_the_next_run() {
+    let f = fixture().await;
+    f.pi.emit(json!({"type": "agent_start"}));
+    f.pi.until_busy(Some(true)).await;
+    f.host
+        .deliver(KEY, request(&f.session, "steer"))
+        .await
+        .unwrap();
+    until_handed(&f).await;
+    let next = DeliveryRequest {
+        class: DeliveryClass::Queue,
+        ..request(&f.session, "next")
+    };
+    let waiting = f.host.deliver(KEY, next).await.unwrap();
+    assert_eq!(waiting.state, ReceiptState::Accepted);
+    assert_eq!(receipt(&f, "steer").state, ReceiptState::HandedToHost);
+    assert_eq!(f.pi.kinds(), ["get_state", "steer"]);
+}

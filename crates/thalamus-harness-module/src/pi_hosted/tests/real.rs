@@ -1538,6 +1538,187 @@ async fn real_hosted_pi_head_clears_a_steer_an_abort_left_in_pis_queue() {
     hosted.shutdown().await;
 }
 
+/// The receipt of the delivery on the rig's session whose text holds `text`.
+fn receipt_holding(
+    rig: &Rig,
+    host: &crate::pi_head::PiHeadHost,
+    text: &str,
+) -> Option<thalamus_harness::ledger::Receipt> {
+    host.ledger()
+        .lock()
+        .unwrap()
+        .session_receipts(&thalamus_harness::contract::SessionId(rig.session.clone()))
+        .unwrap()
+        .into_iter()
+        .find(|receipt| receipt.request.text.contains(text))
+}
+
+/// Pi's own state, asked over its RPC pipe.
+async fn pi_state(rig: &Rig, runner: &crate::runner::Runner) -> Value {
+    rig.pipe(runner).get_state().await.unwrap()
+}
+
+/// A steer handed to Pi while its turn runs reaches Pi only once that turn has ended (its
+/// way to Pi is held until then, as a steer written in the instant the turn ends is late).
+/// Pi 1.5.0 answers it `queued` and starts no turn for it: it stays in Pi's queue, idle,
+/// and its receipt stays `handed_to_host`.
+async fn steer_after_the_turn_ends(
+    rig: &Rig,
+    runner: &crate::runner::Runner,
+    host: &crate::pi_head::PiHeadHost,
+    core: &crate::runner::Binding,
+) {
+    use thalamus_harness::ledger::ReceiptState;
+    let turn = open_tests::went_out(
+        runner,
+        core,
+        &json!({"send_id": "ending", "prompt": "ENDING_TURN HOLD_TURN"}),
+    )
+    .await;
+    rig.requested("ENDING_TURN").await;
+    let gate = host.hold_handoffs_for_test();
+    open_tests::call_as(
+        runner,
+        core,
+        "session.send",
+        json!({"send_id": "late-steer", "prompt": "KEPT_STEER_TEXT", "delivery": "steer"}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("the steer was refused: {refusal:?}"));
+    until("the steer to be handed to Pi", 20, &rig.stderr, || {
+        receipt_holding(rig, host, "KEPT_STEER_TEXT")
+            .is_some_and(|receipt| receipt.state == ReceiptState::HandedToHost)
+    })
+    .await;
+    open_tests::release_held_reply(rig.mock.1);
+    let status = ended(runner, core, &turn["run_id"], 30).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    until("Pi to settle", 20, &rig.stderr, || {
+        rig.pipe(runner).busy() == Some(false)
+    })
+    .await;
+    // Only now does the steer reach Pi.
+    gate.close();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while pi_state(rig, runner).await["pendingMessageCount"] != 1 {
+        assert!(Instant::now() < deadline, "Pi never queued the steer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Pi keeps it queued and starts nothing for it.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let state = pi_state(rig, runner).await;
+    assert_eq!(state["isStreaming"], false, "{state}");
+    assert_eq!(state["pendingMessageCount"], 1, "{state}");
+    assert!(
+        rig.models_asked_for("KEPT_STEER_TEXT").is_empty(),
+        "Pi ran a turn for the steer"
+    );
+    assert_eq!(
+        receipt_holding(rig, host, "KEPT_STEER_TEXT").unwrap().state,
+        ReceiptState::HandedToHost
+    );
+}
+
+/// The next send starts its run although Pi holds the late steer: Pi takes the steer in
+/// with that run, right after the run's own message, so both land, the steer reaches the
+/// model once, in that run, and the run completes with Pi's queue empty again.
+async fn next_run_takes_the_steer_in(
+    rig: &Rig,
+    runner: &crate::runner::Runner,
+    host: &crate::pi_head::PiHeadHost,
+    core: &crate::runner::Binding,
+) {
+    let next = open_tests::went_out(
+        runner,
+        core,
+        &json!({"send_id": "next", "prompt": "NEXT_PROMPT_TEXT"}),
+    )
+    .await;
+    let status = open_tests::run_end(runner, core, &next["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    for text in ["NEXT_PROMPT_TEXT", "KEPT_STEER_TEXT"] {
+        let receipt = receipt_holding(rig, host, text).unwrap();
+        assert!(
+            matches!(
+                receipt.state,
+                thalamus_harness::ledger::ReceiptState::Landed { .. }
+            ),
+            "{text}: {receipt:?}"
+        );
+    }
+    let asked = rig.models_asked_for("KEPT_STEER_TEXT");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    stored(&rig.session_file, "KEPT_STEER_TEXT", &rig.stderr).await;
+    let journal = std::fs::read_to_string(&rig.session_file).unwrap();
+    assert!(
+        journal.find("NEXT_PROMPT_TEXT").unwrap() < journal.find("KEPT_STEER_TEXT").unwrap(),
+        "Pi stored the steer before the run's own message"
+    );
+    let state = pi_state(rig, runner).await;
+    assert_eq!(state["pendingMessageCount"], 0, "{state}");
+    let steer = open_tests::call_as(
+        runner,
+        core,
+        "send.status",
+        json!({"send_id": "late-steer"}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("send.status refused: {refusal:?}"));
+    assert!(steer["delivered"].is_object(), "{steer}");
+    // The head goes on taking sends.
+    let after = open_tests::went_out(
+        runner,
+        core,
+        &json!({"send_id": "after", "prompt": "AFTER_KEPT_STEER"}),
+    )
+    .await;
+    let status = open_tests::run_end(runner, core, &after["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+}
+
+/// A steer Pi's turn ended without, which Pi keeps queued, holds no later run up: the
+/// next send's run starts and carries it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_runs_a_steer_its_turn_ended_without_with_the_next_run() {
+    let rig = rig().await;
+    let hosted = rig.start().await;
+    let (runner, host) = (open_tests::runner(&rig.f), open_tests::host(&rig.f));
+    let core = rig.core();
+    rig.adopt(&runner, false).await;
+    steer_after_the_turn_ends(&rig, &runner, &host, &core).await;
+    next_run_takes_the_steer_in(&rig, &runner, &host, &core).await;
+    hosted.shutdown().await;
+}
+
+/// The same across a module restart that keeps Pi: the new module instance adopts the
+/// steer as still handed, finds it in the queue of an idle Pi, and the next send's run
+/// starts and carries it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_runs_a_kept_steer_with_the_next_run_after_a_restart() {
+    let mut rig = rig().await;
+    let hosted = rig.start().await;
+    let (runner, host) = (open_tests::runner(&rig.f), open_tests::host(&rig.f));
+    let core = rig.core();
+    rig.adopt(&runner, false).await;
+    steer_after_the_turn_ends(&rig, &runner, &host, &core).await;
+    let pi = running_pid(&rig.data).unwrap();
+    drop((runner, host));
+    let hosted = rig.reopen(hosted).await;
+    until(
+        "the extension to attach to the restarted module",
+        60,
+        &rig.stderr,
+        || open_tests::attached(&rig.f, &rig.session),
+    )
+    .await;
+    assert_eq!(running_pid(&rig.data), Some(pi), "the restart replaced Pi");
+    let (runner, host) = (open_tests::runner(&rig.f), open_tests::host(&rig.f));
+    next_run_takes_the_steer_in(&rig, &runner, &host, &core).await;
+    hosted.shutdown().await;
+}
+
 /// A template send is stored as Pi's own extension message, an entry that holds no
 /// message object. The live stream names its lifecycle by that entry and carries on:
 /// the template's run and a later run reach readers live, words and all.

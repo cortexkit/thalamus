@@ -166,7 +166,8 @@ struct Handed {
     /// [`PiRpc::stored`] when it was handed. A stop that leaves that count where it was
     /// means Pi never stored the delivery: it was still in Pi's queue, which the stop
     /// cleared. No delivery is handed while another waits to be stored, so at most one is
-    /// ever in Pi's hands unstored. An adopted handoff has no count from this RPC pipe;
+    /// ever in Pi's hands unstored, apart from steers Pi kept queued ([`Self::kept`]). An
+    /// adopted handoff has no count from this RPC pipe;
     /// only its journal tail or an idle, empty Pi can settle it.
     at: Option<u64>,
     /// [`PiRpc::aborts`] when it was handed: one handed once an aborted turn was seen went
@@ -184,6 +185,11 @@ struct Handed {
     /// Whether Pi has answered the command that gave it the message: until then Pi may
     /// not hold it yet ([`Host::holds_handed`]).
     given: bool,
+    /// A steer Pi's turn ended without taking, which Pi, by its own state, holds in its
+    /// queue while idle ([`PiHeadHost::settle_unstored_steers`]). Pi takes it into its
+    /// next run, right after that run's own message, so it holds no run-starting
+    /// delivery up, and it lands after that delivery ([`next_stored`]).
+    kept: bool,
 }
 
 impl Attached {
@@ -305,6 +311,35 @@ fn user_text(message: &Value) -> Option<String> {
         ),
         _ => None,
     }
+}
+
+/// Which of `handed` a user message Pi stores next, with text `stored`, is. Pi stores the
+/// messages it is given in the order given, so it is the one handed longest ago, with one
+/// exception: a steer Pi kept queued past its turn's end ([`Handed::kept`]) is taken in by
+/// the next run Pi starts, after that run's own message (Pi 1.5.0 `runAgentLoop` stores
+/// the prompt, then `runLoop` takes the queued steers in before the first model request).
+/// So while one is the oldest, the run-starting delivery handed after it comes first. Pi
+/// could also take the steer into a run it started itself before that delivery's; then
+/// the steer is first, which `stored`, the message's text, tells.
+fn next_stored<'a>(
+    handed: &'a BTreeMap<String, Handed>,
+    stored: Option<&str>,
+) -> Option<(&'a String, &'a Handed)> {
+    let oldest = handed.iter().min_by_key(|(_, handed)| handed.order)?;
+    if !oldest.1.kept {
+        return Some(oldest);
+    }
+    let Some(starting) = handed
+        .iter()
+        .filter(|(_, handed)| !handed.steer)
+        .min_by_key(|(_, handed)| handed.order)
+    else {
+        return Some(oldest);
+    };
+    if stored == Some(oldest.1.text.as_str()) && stored != Some(starting.1.text.as_str()) {
+        return Some(oldest);
+    }
+    Some(starting)
 }
 
 fn delivery_error(error: LedgerError) -> DeliverError {
@@ -436,6 +471,7 @@ impl PiHeadHost {
                         text: to_pi(&receipt.request.text).into_owned(),
                         steer: receipt.request.class == DeliveryClass::Steer,
                         given: true,
+                        kept: false,
                     },
                 )
             })
@@ -980,6 +1016,7 @@ impl PiHeadHost {
                     text: text.clone(),
                     steer,
                     given: false,
+                    kept: false,
                 },
             );
         }
@@ -1059,9 +1096,11 @@ impl PiHeadHost {
     /// Pi stored `entries`, entries the module didn't hold before, in Pi's order. Each
     /// user message among them is the delivery handed to this Pi longest ago and not
     /// landed yet: only the module gives a hosted Pi messages, one at a time, and Pi
-    /// stores them in the order given. Its receipt lands under the entry's id, which the
-    /// runner then finds as the message it sent. A user message whose text isn't that
-    /// delivery's lands nothing, and is logged. Answers whether any delivery landed.
+    /// stores them in the order given, but for a steer Pi kept queued past its turn's end,
+    /// which it stores after the next run's own message ([`next_stored`]). Its receipt
+    /// lands under the entry's id, which the runner then finds as the message it sent. A
+    /// user message whose text isn't that delivery's lands nothing, and is logged.
+    /// Answers whether any delivery landed.
     pub fn land_stored(&self, key: &str, session: &SessionId, entries: &[Value]) -> bool {
         let mut landed = Vec::new();
         {
@@ -1079,8 +1118,8 @@ impl PiHeadHost {
                 let Some(entry_id) = entry["id"].as_str() else {
                     continue;
                 };
-                let Some((id, handed)) =
-                    current.handed.iter().min_by_key(|(_, handed)| handed.order)
+                let stored_text = user_text(&entry["message"]);
+                let Some((id, handed)) = next_stored(&current.handed, stored_text.as_deref())
                 else {
                     tracing::warn!(target: "pi_head", session = %current.reference, entry = %entry_id,
                         "Pi stored a user message no delivery was handed for");
@@ -1093,7 +1132,7 @@ impl PiHeadHost {
                 }
                 let adopted = handed.at.is_none();
                 let (id, text) = (id.clone(), handed.text.clone());
-                if user_text(&entry["message"]).as_deref() != Some(text.as_str()) {
+                if stored_text.as_deref() != Some(text.as_str()) {
                     tracing::warn!(target: "pi_head", session = %current.reference, entry = %entry_id, delivery = %id,
                         "Pi stored a user message other than the delivery handed to it; nothing lands");
                     if adopted {
@@ -1123,6 +1162,9 @@ impl PiHeadHost {
     /// Settle handoffs from the earlier module using Pi's own ordered journal tail.
     /// The state answer precedes the read: Pi writes an entry before answering RPC, so
     /// an idle, empty answer and no matching entry prove that Pi never took the message.
+    /// An idle Pi that holds queued messages instead holds the steers left unmatched when
+    /// it holds at least as many, and their outcome is unknown when it holds fewer; an
+    /// unmatched run-starting message waits while Pi holds anything queued.
     /// No session lock or store connection is held while either host read waits.
     pub(crate) async fn recover_handed(
         &self,
@@ -1161,7 +1203,8 @@ impl PiHeadHost {
             return Ok(());
         };
         let state = rpc.get_state().await.map_err(|error| error.to_string())?;
-        let empty = state["isStreaming"] == false && state["pendingMessageCount"] == 0;
+        let idle = state["isStreaming"] == false;
+        let queued = state["pendingMessageCount"].as_u64().unwrap_or(0);
         let native = session.0.clone();
         let rows = tokio::task::spawn_blocking(move || {
             thalamus_harness_pi::content::Journal::new(&file, &native)
@@ -1232,14 +1275,36 @@ impl PiHeadHost {
                 .map_err(|error| error.to_string())?;
             current.handed.remove(&id);
         }
-        if empty {
+        if idle {
             let unmatched: Vec<_> = current
                 .handed
                 .iter()
                 .filter(|(_, handed)| handed.at.is_none())
                 .map(|(id, _)| id.clone())
                 .collect();
-            for id in unmatched {
+            let kept = current.handed.values().filter(|handed| handed.kept).count() as u64;
+            // An idle Pi that holds at least as many queued messages as there are steers
+            // left unmatched holds those steers: its turn ended without them
+            // ([`Self::settle_unstored_steers`]). They go in with its next run, and from
+            // now on count as handed through this pipe. One holding fewer can't be shown
+            // to hold them, so their outcome is unknown. A run-starting message an idle Pi
+            // may still hold queued waits, as it did before.
+            let steers =
+                !unmatched.is_empty() && unmatched.iter().all(|id| current.handed[id].steer);
+            let held = steers && queued >= kept + unmatched.len() as u64;
+            // With nothing queued, an idle Pi holds none of them, and they are recorded
+            // unknown as before.
+            let settles = queued == 0 || steers;
+            for id in unmatched.into_iter().filter(|_| settles) {
+                if held {
+                    let handed = current.handed.get_mut(&id).expect("an unmatched handoff");
+                    handed.at = Some(rpc.stored());
+                    handed.aborts = rpc.aborts();
+                    handed.kept = true;
+                    tracing::info!(target: "pi_head", session = %current.reference, delivery = %id, queued,
+                        "the adopted Pi holds a steer its turn ended without; it goes in with Pi's next run");
+                    continue;
+                }
                 ledger
                     .transition(
                         &DeliveryId(id.clone()),
@@ -1454,7 +1519,8 @@ impl PiHeadHost {
     /// Whether Pi may still hold a message session `key` was given and hasn't stored yet:
     /// one handed since Pi last stored a message. A delivery whose receipt has left
     /// `handed_to_host` since (the runner took it back, or recorded it as not delivered)
-    /// can no longer land, so it is forgotten here and holds nothing up.
+    /// can no longer land, so it is forgotten here and holds nothing up. Nor does a steer
+    /// Pi kept queued past its turn's end ([`Handed::kept`]): only the next run takes it.
     fn unstored(&self, key: &str, rpc: &PiRpc) -> bool {
         let stored = rpc.stored();
         let mut attached = self.attached.lock().unwrap();
@@ -1472,7 +1538,126 @@ impl PiHeadHost {
         current
             .handed
             .values()
-            .any(|handed| handed.at.is_none_or(|at| at == stored))
+            .any(|handed| !handed.kept && handed.at.is_none_or(|at| at == stored))
+    }
+
+    /// Settles each steer that Pi answered, hasn't stored and that holds the next run up
+    /// while Pi is idle, from Pi's own state.
+    ///
+    /// A steer given to Pi as its turn ends can miss that turn: Pi 1.5.0 looks for queued
+    /// steers for the last time just before it settles
+    /// (`AgentSession._runBeforeSettleBoundary`), while `steer` queues a message whatever
+    /// Pi is doing and starts no turn (`AgentSession._queueUserInput`). Pi then holds the
+    /// steer queued, idle, until its next run takes it in. Waiting for Pi to store it
+    /// would hold every later run forever, since that next run is what stores it.
+    ///
+    /// So Pi is asked for its state. Idle, with at least as many messages queued as the
+    /// module has steers waiting there, Pi holds them: each is kept ([`Handed::kept`]),
+    /// stops holding runs up, and lands with Pi's next run. Idle with fewer queued, Pi
+    /// can't be shown to hold them, so their receipts go to `outcome_unknown` and the
+    /// deliveries behind them go out. A steer that may still be on its way into Pi (not
+    /// answered yet), or that waited through an aborted turn ([`Self::after_abort`] clears
+    /// those), is left alone, as is everything when Pi stored a message or began a turn
+    /// while it was asked.
+    async fn settle_unstored_steers(&self, key: &str) {
+        let Some(rpc) = self
+            .attached
+            .lock()
+            .unwrap()
+            .get(key)
+            .and_then(Attached::rpc)
+        else {
+            return;
+        };
+        let (stored, aborts) = (rpc.stored(), rpc.aborts());
+        let waiting = |handed: &Handed| {
+            handed.steer
+                && handed.given
+                && !handed.kept
+                && handed.at == Some(stored)
+                && handed.aborts == aborts
+        };
+        let any = rpc.busy() == Some(false)
+            && self
+                .attached
+                .lock()
+                .unwrap()
+                .get(key)
+                .is_some_and(|current| current.handed.values().any(waiting));
+        if !any {
+            return;
+        }
+        let Ok(state) = rpc.get_state().await else {
+            return;
+        };
+        // Pi's answer comes in order with its events, so a message it stored or a turn
+        // it began before answering has been counted by now.
+        if state["isStreaming"] != false || rpc.stored() != stored || rpc.aborts() != aborts {
+            return;
+        }
+        let queued = state["pendingMessageCount"].as_u64().unwrap_or(0);
+        let (reference, unknown) = {
+            let mut attached = self.attached.lock().unwrap();
+            let Some(current) = attached
+                .get_mut(key)
+                .filter(|current| current.rpc().is_some_and(|bound| Arc::ptr_eq(&bound, &rpc)))
+            else {
+                return;
+            };
+            let kept = current.handed.values().filter(|handed| handed.kept).count() as u64;
+            let ids: Vec<String> = current
+                .handed
+                .iter()
+                .filter(|(_, handed)| waiting(handed))
+                .map(|(id, _)| id.clone())
+                .collect();
+            if ids.is_empty() {
+                return;
+            }
+            if queued >= kept + ids.len() as u64 {
+                for id in &ids {
+                    if let Some(handed) = current.handed.get_mut(id) {
+                        handed.kept = true;
+                    }
+                    tracing::info!(target: "pi_head", session = %current.reference, delivery = %id, queued,
+                        "Pi's turn ended without taking a steer it was given, and Pi holds it queued; it goes in with Pi's next run");
+                }
+                return;
+            }
+            for id in &ids {
+                current.handed.remove(id);
+            }
+            (current.reference.clone(), ids)
+        };
+        self.record_unknown(&reference, &unknown, queued);
+    }
+
+    /// Records each of `unknown`, deliveries handed to an idle Pi that neither stored them
+    /// nor holds enough queued messages (`queued`) to account for them, as
+    /// `outcome_unknown`: whether Pi took them can't be shown, and they hold nothing up.
+    fn record_unknown(&self, reference: &str, unknown: &[String], queued: u64) {
+        if unknown.is_empty() {
+            return;
+        }
+        let mut ledger = self.ledger.lock().unwrap();
+        for id in unknown {
+            match ledger.transition(
+                &DeliveryId(id.clone()),
+                ReceiptState::OutcomeUnknown,
+                crate::now(),
+            ) {
+                Ok(_) => {
+                    tracing::warn!(target: "pi_head", session = %reference, delivery = %id, queued,
+                        "an idle Pi neither stored nor holds enough queued messages for a delivery it was given; its outcome is unknown, and later deliveries go out")
+                }
+                Err(error) => {
+                    tracing::warn!(target: "pi_head", session = %reference, delivery = %id, %error,
+                        "a delivery an idle Pi doesn't account for could not be recorded as unknown")
+                }
+            }
+        }
+        drop(ledger);
+        self.state_changed(reference);
     }
 
     /// Before a run-starting delivery goes out, have Pi run the model its run was
@@ -2000,6 +2185,10 @@ impl Host for PiHeadHost {
             .receipt;
         if receipt.state != ReceiptState::Accepted {
             return Ok(receipt);
+        }
+        if request.class != DeliveryClass::Steer {
+            // A steer Pi's last turn ended without must not hold this run up.
+            self.settle_unstored_steers(key).await;
         }
         if let Some(model) = &request.model {
             match self.run_model(key, &reference, &request, model).await? {
