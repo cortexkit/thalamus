@@ -2895,6 +2895,20 @@ impl Runner {
             self.host_for(&session)?
                 .step_limit_refusals(&session.key, &host.id)
         };
+        // The newest run this pass ends on a model provider's length refusal, with the
+        // request's size the provider stated: once the pass is written, the session's
+        // compaction provider is asked for a smaller view (`Runner::length_refused`).
+        let length_refused = {
+            let ended: BTreeSet<&str> = events
+                .iter()
+                .filter(|event| event["event"] == "run_ended")
+                .filter_map(|event| event["run_id"].as_str())
+                .collect();
+            runs.iter()
+                .filter(|run| run.state == "error" && ended.contains(run.run_id.as_str()))
+                .filter_map(|run| super::compaction::length_refusal_of(run.error.as_ref()))
+                .last()
+        };
         if changed {
             let mut declared_before = Some(billing::declared_part(&original));
             // Held while the write below retires deliveries in the ledger, which keeps its
@@ -2987,6 +3001,9 @@ impl Runner {
             drop(ledger);
             if !written {
                 return Err(runs_changed(session_ref));
+            }
+            if let Some(request_tokens) = length_refused {
+                self.length_refused(session_ref, request_tokens);
             }
             for notice in retired {
                 notice.publish();

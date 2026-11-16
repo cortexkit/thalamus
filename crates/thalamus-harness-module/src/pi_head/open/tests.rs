@@ -7118,12 +7118,10 @@ async fn pi_step_cost_at_1k_and_150k_entries() {
             "pi step cost: entries={size} after handover rss_kib={}",
             resident()
         );
-        // The step that runs Setup renders the whole history. From 150,000 entries on,
-        // that is over the model's window, so the step first asks the provider for a view
-        // (an `over_limit` ride), and the runner never sends such a request unless the
-        // ride brings one. The provider answers with its first view, as Magic Context
-        // does for a session too long to fit. At 1,000 entries the history fits, no ride
-        // is asked, and the first view comes in the handover after the step.
+        // The step that runs Setup renders the whole history. Its size never makes it ride
+        // or keeps it from the model: the runner's estimate decides nothing, so no ride is
+        // asked whatever the size, and the first view comes in the handover after the
+        // step. A scripted ride answer is kept for a ride some other cause would make.
         *mc.ride_view.lock().unwrap() = Some(json!(view_of(size, 1)));
         let (setup_cpu, _) = step(1, Vec::new()).await;
         // Every later view comes in a handover.

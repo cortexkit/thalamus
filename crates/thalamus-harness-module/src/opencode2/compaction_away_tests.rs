@@ -68,13 +68,9 @@ fn no_refusal_or_answer(f: &Fixture, value: &Value) {
     assert_eq!(run[0].state, "active");
 }
 
-async fn away_then_ready(over: bool) {
-    let (f, endpoint, mc, value) = compacting_request(over).await;
-    let method = if over {
-        "compaction.ride"
-    } else {
-        "compaction.setup"
-    };
+async fn away_then_ready() {
+    let (f, endpoint, mc, value) = compacting_request(false).await;
+    let method = "compaction.setup";
     mc.failures
         .lock()
         .unwrap()
@@ -96,12 +92,6 @@ async fn away_then_ready(over: bool) {
         before
     );
     mc.failures.lock().unwrap().clear();
-    if over {
-        *mc.ride_view.lock().unwrap() = Some(
-            serde_json::to_value(cortexkit_role_compaction::view::View::seal(1, Vec::new()))
-                .unwrap(),
-        );
-    }
     let (status, answer) = surface_answer(&endpoint, &value).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert!(answer.get("refused").is_none(), "{answer}");
@@ -130,12 +120,52 @@ async fn away_then_ready(over: bool) {
 
 #[tokio::test]
 async fn a_setup_route_away_step_recovers_and_replans_the_same_request() {
-    away_then_ready(false).await;
+    away_then_ready().await;
 }
 
+/// The runner's size estimate decides nothing (compaction contract RD4): a request it
+/// estimates over the model's window goes out with no ride and no refusal. A ride on a
+/// model provider's length refusal that can't reach the provider refuses nothing either:
+/// the request goes out with the view in force, and the refusal stays owed to the next
+/// request, whose ride reaches the provider with the provider's count.
 #[tokio::test]
-async fn an_over_window_ride_route_away_step_recovers_and_replans_the_same_request() {
-    away_then_ready(true).await;
+async fn an_over_window_request_goes_out_and_an_unreached_refusal_ride_refuses_nothing() {
+    let (f, endpoint, mc, mut value) = compacting_request(true).await;
+    let key = owner().session_ref().unwrap();
+    let (status, answer) = surface_answer(&endpoint, &value).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(answer.get("refused").is_none(), "{answer}");
+    assert!(answer.get("plan").is_some(), "{answer}");
+    assert!(mc.calls_to("compaction.ride").is_empty());
+    assert!(f.runner.step_refusal(&key).is_none());
+
+    let sessions = &f.runner.compaction().unwrap().sessions;
+    sessions
+        .keep_length_refusal(&key, Some(213_456))
+        .await
+        .unwrap();
+    for code in ["module_warming", "unknown_module"] {
+        mc.failures
+            .lock()
+            .unwrap()
+            .insert("compaction.ride".into(), unopened(code));
+        value["request_id"] = json!(uuid::Uuid::new_v4());
+        let (status, answer) = surface_answer(&endpoint, &value).await;
+        assert_eq!(status, StatusCode::OK, "{code}: {answer}");
+        assert!(answer.get("refused").is_none(), "{code}: {answer}");
+        assert!(answer.get("plan").is_some(), "{code}: {answer}");
+        assert!(f.runner.step_refusal(&key).is_none(), "{code}");
+        assert!(sessions.refusal_rides(&key).unwrap(), "{code}");
+    }
+    mc.failures.lock().unwrap().clear();
+    value["request_id"] = json!(uuid::Uuid::new_v4());
+    let (status, answer) = surface_answer(&endpoint, &value).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let rides = mc.calls_to("compaction.ride");
+    assert_eq!(rides.len(), 1);
+    assert_eq!(rides[0]["params"]["causes"], json!(["over_limit"]));
+    assert_eq!(rides[0]["params"]["request_tokens"], 213_456);
+    assert!(!sessions.refusal_rides(&key).unwrap());
 }
 
 async fn ends_compaction_unavailable(f: &Fixture, endpoint: &Endpoint, value: &Value) {
@@ -161,78 +191,53 @@ async fn ends_compaction_unavailable(f: &Fixture, endpoint: &Endpoint, value: &V
 }
 
 #[tokio::test]
-async fn a_gone_setup_or_ride_keeps_the_stored_refusal_and_run_ending() {
-    for over in [false, true] {
-        let (f, endpoint, mc, value) = compacting_request(over).await;
-        mc.failures.lock().unwrap().insert(
-            if over {
-                "compaction.ride"
-            } else {
-                "compaction.setup"
-            }
-            .into(),
-            unopened("unknown_module"),
-        );
-        ends_compaction_unavailable(&f, &endpoint, &value).await;
-    }
+async fn a_gone_setup_keeps_the_stored_refusal_and_run_ending() {
+    let (f, endpoint, mc, value) = compacting_request(false).await;
+    mc.failures
+        .lock()
+        .unwrap()
+        .insert("compaction.setup".into(), unopened("unknown_module"));
+    ends_compaction_unavailable(&f, &endpoint, &value).await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_away_setup_or_ride_past_budget_keeps_the_stored_refusal_and_run_ending() {
-    for over in [false, true] {
-        let (f, endpoint, mc, value) = compacting_request(over).await;
-        mc.failures.lock().unwrap().insert(
-            if over {
-                "compaction.ride"
-            } else {
-                "compaction.setup"
-            }
-            .into(),
-            unopened("module_warming"),
-        );
-        assert_eq!(
-            surface_answer(&endpoint, &value).await.0,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        no_refusal_or_answer(&f, &value);
-        tokio::time::advance(crate::absent::AWAY_BUDGET).await;
-        ends_compaction_unavailable(&f, &endpoint, &value).await;
-    }
+async fn an_away_setup_past_budget_keeps_the_stored_refusal_and_run_ending() {
+    let (f, endpoint, mc, value) = compacting_request(false).await;
+    mc.failures
+        .lock()
+        .unwrap()
+        .insert("compaction.setup".into(), unopened("module_warming"));
+    assert_eq!(
+        surface_answer(&endpoint, &value).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    no_refusal_or_answer(&f, &value);
+    tokio::time::advance(crate::absent::AWAY_BUDGET).await;
+    ends_compaction_unavailable(&f, &endpoint, &value).await;
 }
 
 #[tokio::test]
-async fn a_provider_refused_setup_or_answered_no_view_is_not_an_outage() {
-    for over in [false, true] {
-        let (f, endpoint, mc, value) = compacting_request(over).await;
-        if !over {
-            mc.failures.lock().unwrap().insert(
-                "compaction.setup".into(),
-                CallError::Refused(cortexkit_role_compaction::wire::Refusal::new(
-                    "unknown_preset",
-                    "no",
-                    None,
-                )),
-            );
-        }
-        ends_compaction_unavailable(&f, &endpoint, &value).await;
-    }
+async fn a_provider_refused_setup_is_not_an_outage() {
+    let (f, endpoint, mc, value) = compacting_request(false).await;
+    mc.failures.lock().unwrap().insert(
+        "compaction.setup".into(),
+        CallError::Refused(cortexkit_role_compaction::wire::Refusal::new(
+            "unknown_preset",
+            "no",
+            None,
+        )),
+    );
+    ends_compaction_unavailable(&f, &endpoint, &value).await;
 }
 
 #[tokio::test]
 async fn a_provider_call_failed_after_dispatch_is_not_an_outage() {
-    for over in [false, true] {
-        let (f, endpoint, mc, value) = compacting_request(over).await;
-        mc.failures.lock().unwrap().insert(
-            if over {
-                "compaction.ride"
-            } else {
-                "compaction.setup"
-            }
-            .into(),
-            CallError::Failed("timeout after dispatch".into()),
-        );
-        ends_compaction_unavailable(&f, &endpoint, &value).await;
-    }
+    let (f, endpoint, mc, value) = compacting_request(false).await;
+    mc.failures.lock().unwrap().insert(
+        "compaction.setup".into(),
+        CallError::Failed("timeout after dispatch".into()),
+    );
+    ends_compaction_unavailable(&f, &endpoint, &value).await;
 }
 
 #[tokio::test(start_paused = true)]

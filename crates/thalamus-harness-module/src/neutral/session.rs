@@ -30,7 +30,7 @@ use super::plan::HostPlan;
 use super::provider::{self, Route, SetupOutcome};
 use super::rides::Before;
 use super::setup::Session;
-use super::store::{CompactionStore, Loaded, Stored};
+use super::store::{CompactionStore, KeptRefusal, Loaded, Stored};
 use super::views::{Marker, Rendered, Views};
 use cortexkit_role_compaction::view::AppliedView;
 
@@ -1283,6 +1283,118 @@ impl Compaction {
         Ok(self.read(session_ref)?.views.pending.is_some())
     }
 
+    /// Whether the session's next request rides on a model provider's length refusal
+    /// ([`KeptRefusal::ride_owed`]): one is kept, no view has answered it, and no request
+    /// has ridden on it since the ride sent right after it brought no view.
+    pub fn refusal_rides(&self, session_ref: &str) -> Result<bool, String> {
+        let stored = self.read(session_ref)?;
+        Ok(stored
+            .setup
+            .length_refusal
+            .is_some_and(|kept| kept.ride_owed && !kept.answered_by(&stored.views)))
+    }
+
+    /// Keep a model provider's length refusal of one of the session's requests, which
+    /// replaces any kept before (a new refusal asks again), with the provider's count
+    /// when it stated one. Stored before the ride that follows is sent, so a restart
+    /// meanwhile leaves the session's next request to ride on it. Answers whether the
+    /// provider manages the session, so that ride can be sent now: one that doesn't yet
+    /// is set up by the session's next step, which then rides.
+    pub async fn keep_length_refusal(
+        &self,
+        session_ref: &str,
+        request_tokens: Option<u64>,
+    ) -> Result<bool, String> {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self.load(session_ref)?;
+        stored.setup.length_refusal = Some(KeptRefusal {
+            request_tokens,
+            applied_version: stored.views.applied.as_ref().map(|view| view.version),
+            ride_owed: true,
+        });
+        self.save(session_ref, &mut stored)?;
+        Ok(stored.setup.ready)
+    }
+
+    /// Ride `over_limit` right after a model provider's length refusal ended one of the
+    /// session's runs: `request_tokens` is the provider's count, absent when it stated
+    /// none, never an estimate. `entries` and `window` are the session's history as
+    /// [`Self::before_step`] takes them, for the ride's conditions. Nothing waits on the
+    /// answer, so its deadline is [`super::rides::REFUSAL_DEADLINE_MS`]. A provider that
+    /// says it holds no Setup for the session gets one at the next step. The caller hands
+    /// a view in the answer over as `session.apply_view` takes one.
+    pub async fn ride_after_refusal(
+        &self,
+        session_ref: &str,
+        facts: &Facts,
+        route: &dyn Route,
+        entries: &[Entry],
+        request_tokens: Option<u64>,
+    ) -> Result<provider::RideOutcome, String> {
+        // The provider may read the session's history to answer.
+        self.provider_reads(session_ref);
+        // Read in one locked section with the ride's stamp, as a step's ride reads them.
+        let (reading, order, applied, moved, floor_declared) = {
+            let _guard = self.lock(session_ref).lock_owned().await;
+            let stored = self.load(session_ref)?;
+            let order = self.statement_order(session_ref)?;
+            (
+                self.steps.of(session_ref),
+                order,
+                stored.views.applied_name(),
+                stored.views.moved.clone(),
+                stored.setup.signed_floor,
+            )
+        };
+        let mut conditions = facts.conditions(entries, moved.as_ref(), &reading, floor_declared);
+        if let Some((epoch, seq)) = order {
+            conditions = conditions.with_statement_order(epoch, seq, true)?;
+        }
+        let mut request = RideRequest::new(
+            vec![cortexkit_role_compaction::ride::RideCause::OverLimit],
+            super::rides::REFUSAL_DEADLINE_MS,
+            conditions,
+        );
+        if let Some(applied) = applied {
+            request = request.with_applied_view(applied);
+        }
+        if let Some(tokens) = request_tokens {
+            request = request.with_request_tokens(tokens);
+        }
+        tracing::info!(target: "compaction", session = session_ref, ?request_tokens,
+            "asked the compaction provider for a view after a model provider's length refusal");
+        let started = std::time::Instant::now();
+        let outcome = provider::ride(route, &request).await;
+        if outcome.absence == Some(crate::absent::Absence::Away) {
+            self.away.waits(session_ref, &facts.provider);
+        } else {
+            self.away.answered(session_ref, &facts.provider);
+        }
+        tracing::info!(target: "compaction", session = session_ref,
+            elapsed_ms = crate::logging::elapsed_ms(started),
+            with_view = outcome.view.is_some(), setup_required = outcome.setup_required,
+            "compaction ride after a length refusal round trip");
+        if outcome.setup_required {
+            let _guard = self.lock(session_ref).lock_owned().await;
+            let mut stored = self.load(session_ref)?;
+            stored.setup.ready = false;
+            self.save(session_ref, &mut stored)?;
+        }
+        Ok(outcome)
+    }
+
+    /// The ride sent right after the session's length refusal brought a view the runner
+    /// kept for its next step boundary: no request has to ride on the refusal again. It
+    /// stays kept until that view applies.
+    pub async fn refusal_ride_brought_view(&self, session_ref: &str) -> Result<(), String> {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self.load(session_ref)?;
+        if let Some(kept) = stored.setup.length_refusal.as_mut() {
+            kept.ride_owed = false;
+        }
+        self.save(session_ref, &mut stored)
+    }
+
     /// The id of the last message the applied view's cut leaves out, if it has a cut.
     pub fn applied_cut(&self, session_ref: &str) -> Result<Option<String>, String> {
         Ok(self
@@ -1691,6 +1803,7 @@ impl Compaction {
             moved,
             requests,
             floor_declared,
+            refused,
         ) = {
             let _guard = self.lock(session_ref).lock_owned().await;
             let _span = span("step_state");
@@ -1715,6 +1828,16 @@ impl Compaction {
                 stored.outbox.event(Event::ViewRefused { version, refusal });
             }
             Views::rebase_shared(&mut stored.views, entries, window);
+            clear_answered_refusal(session_ref, &mut stored);
+            // A model provider's length refusal that no view has answered yet, which this
+            // request rides on again when no request has since (`KeptRefusal::ride_owed`).
+            let refused = stored
+                .setup
+                .length_refusal
+                .filter(|kept| kept.ride_owed)
+                .map(|kept| super::rides::Refused {
+                    request_tokens: kept.request_tokens,
+                });
             self.save(session_ref, &mut stored)?;
             (
                 stored.setup.ready,
@@ -1725,6 +1848,7 @@ impl Compaction {
                 stored.views.moved.clone(),
                 stored.requests.clone(),
                 stored.setup.signed_floor,
+                refused,
             )
         };
         // A failed Setup is called again at the next step, never twice in one.
@@ -1783,6 +1907,7 @@ impl Compaction {
                 .unwrap_or(0),
         });
         let mut before = before.clone();
+        before.refused = refused;
         // The measured reply the size is anchored on, found once: the plan the estimate
         // was made under is what a request that didn't ask was rendered under, and a
         // ride below may replace it.
@@ -1884,6 +2009,19 @@ impl Compaction {
         let _guard = self.lock(session_ref).lock_owned().await;
         let state = span("step_state");
         let mut stored = self.load(session_ref)?;
+        // This request rode on the kept length refusal: no later request rides on it
+        // again, whatever the ride brought (one retry; a provider that answered `nothing`
+        // twice has judged the request, and its next length refusal is the next signal).
+        // A ride that never reached the provider (its route wasn't opened) leaves it owed.
+        if refused.is_some()
+            && ridden
+                .as_ref()
+                .is_some_and(|outcome| outcome.absence.is_none())
+        {
+            if let Some(kept) = stored.setup.length_refusal.as_mut() {
+                kept.ride_owed = false;
+            }
+        }
         if let Some(outcome) = ridden {
             if outcome.setup_required {
                 stored.setup.ready = false;
@@ -1946,6 +2084,7 @@ impl Compaction {
             stored.outbox.event(Event::ViewRefused { version, refusal });
         }
         Views::rebase_shared(&mut stored.views, entries, window);
+        clear_answered_refusal(session_ref, &mut stored);
         // A window holds only what follows the applied view's cut. Without an applied
         // view whose cut it holds (a pending first view that didn't apply, a cut before
         // the window), it isn't the history the step renders.
@@ -2030,20 +2169,11 @@ impl Compaction {
                 notes(&plan),
             ))
         };
-        // Some requests never go out, whatever else the step found: one that would send
-        // history a cut already left behind with no view to render it, and one still over
-        // the model's window after its provider was asked for a view and brought none. A
-        // view the provider brought is its judgment of what fits, so its request goes out
-        // even when the runner's estimate still puts it over the window.
-        let over_limit_ride = ride
-            .as_ref()
-            .is_some_and(|ride| ride.request_tokens.is_some());
-        let brought_view = stored.views.applied.is_some() && stored.views.applied_name() != applied;
-        let withheld = withheld(&stored.views, || {
-            over_limit_ride
-                && !brought_view
-                && measured_from(anchor, estimate) > before.usable_tokens
-        });
+        // A request that would send history a cut already left behind, with no view to
+        // render it, never goes out. Its size never withholds it: the runner's estimate
+        // decides nothing (compaction contract RD4), and only the model provider's own
+        // length refusal says a request didn't fit.
+        let withheld = withheld(&stored.views);
         let saving = span("step_state");
         self.save(session_ref, &mut stored)?;
         drop(saving);
@@ -2235,7 +2365,7 @@ impl Compaction {
         if (set_up && !ready) || stored.views.pending.is_some() {
             return Ok(None);
         }
-        Ok(withheld(&stored.views, || false))
+        Ok(withheld(&stored.views))
     }
 
     /// Stop rendering with views that no longer fit the session's history, and tell the
@@ -2499,21 +2629,14 @@ pub fn is_withheld(error: &str) -> bool {
 }
 
 /// Why a step whose views are `views` must not send its request, or `None` when it may.
-/// `over_after_ride` says whether the step asked its provider for a view because the
-/// request was over the model's usable window, no view applied since, and the request is
-/// still over it.
 ///
 /// A session whose history a cut has already left behind has no view-less request to
 /// send: a moved session's history is the old host's whole session, often millions of
 /// tokens, and a host that wrote its compaction marker loads only the messages after it,
 /// so a plan over the whole transcript names messages the host's request doesn't hold.
 /// When such a session's applied view is dropped, or none is applied, its steps are
-/// refused until the provider's next view applies. And a request still over the window
-/// after its provider brought no view is known not to fit, so it isn't sent either.
-fn withheld(
-    views: &super::views::Views,
-    over_after_ride: impl FnOnce() -> bool,
-) -> Option<&'static str> {
+/// refused until the provider's next view applies.
+fn withheld(views: &super::views::Views) -> Option<&'static str> {
     if views.applied.is_none() {
         if views.moved.is_some() {
             return Some(
@@ -2526,9 +2649,22 @@ fn withheld(
             );
         }
     }
-    over_after_ride().then_some(
-        "the request is over the model's usable window, and the compaction provider brought no view",
-    )
+    None
+}
+
+/// Clear the session's kept length refusal once a view newer than the one applied when
+/// it was kept has applied: that view is the provider's answer to it.
+fn clear_answered_refusal(session_ref: &str, stored: &mut super::store::Loaded) {
+    if stored
+        .setup
+        .length_refusal
+        .is_some_and(|kept| kept.answered_by(&stored.views))
+    {
+        stored.setup.length_refusal = None;
+        tracing::info!(target: "compaction", session = session_ref,
+            version = stored.views.applied.as_ref().map(|view| view.version),
+            "a view applied after a model provider's length refusal; the refusal is no longer kept");
+    }
 }
 
 /// Log a view the runner refused after the provider handed it over, with the refusal

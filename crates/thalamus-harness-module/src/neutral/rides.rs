@@ -4,15 +4,23 @@
 //! module's doc says where they are defined.
 //!
 //! Before a model request that rewrites the provider's prompt cache anyway, or that
-//! would not fit the model's usable window, the runner calls `compaction.ride` with every
-//! cause that applies and waits up to a deadline. The causes are decided here from what
-//! the runner knows about its own requests.
+//! follows a model provider's length refusal no view has answered yet, the runner calls
+//! `compaction.ride` with every cause that applies and waits up to a deadline. The causes
+//! are decided here from what the runner knows about its own requests.
+//!
+//! The runner's own estimate of a request's size never decides a ride (compaction
+//! contract RD4): it has no exact count, so `over_limit` is ridden only on the model
+//! provider's own refusal, with the count the provider stated.
 
 use cortexkit_role_compaction::ride::RideCause;
 use cortexkit_role_compaction::setup::ModelRef;
 
 /// How long a step waits for a ride's answer.
 pub const DEADLINE_MS: u64 = 15_000;
+
+/// How long the ride sent right after a model provider's length refusal may take. The
+/// run that was refused has already ended, so nothing waits on it.
+pub const REFUSAL_DEADLINE_MS: u64 = 30_000;
 
 /// The causes our runners can always detect, which every session's compaction Setup
 /// lists. The compaction contract has a runner list only causes it detects, and a provider
@@ -67,9 +75,14 @@ pub struct Before<'a> {
     /// The routing relay answered with a different account than the previous request's.
     pub account_changed: bool,
     /// The runner's estimate of the request, and the model's usable window
-    /// (`context_window - output_reserve`).
+    /// (`context_window - output_reserve`). They only inform (a ride's log line): no
+    /// estimate decides a ride.
     pub request_tokens: u64,
     pub usable_tokens: u64,
+    /// The model provider refused one of the session's requests as too long, no view has
+    /// applied since, and this request is the one that rides on that refusal again
+    /// (`over_limit`), with the provider's own count when it stated one.
+    pub refused: Option<Refused>,
     /// The step is being planned a second time, over the whole transcript: its first
     /// plan, over the window after the applied view's cut, couldn't be used (the view
     /// stopped fitting, or a pending first view didn't apply). Only the log of a ride
@@ -77,13 +90,21 @@ pub struct Before<'a> {
     pub replanned: bool,
 }
 
+/// A model provider's length refusal a request rides on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refused {
+    /// The request's size the provider stated, `None` when it stated none.
+    pub request_tokens: Option<u64>,
+}
+
 /// The ride a step makes, or `None` when the request neither rewrites the cache nor
-/// would exceed the window.
+/// follows a length refusal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ride {
     pub causes: Vec<RideCause>,
     pub deadline_ms: u64,
-    /// Set with `over_limit`: the estimate the provider is told.
+    /// Set with `over_limit` when the model provider stated the refused request's size:
+    /// that count, never the runner's estimate.
     pub request_tokens: Option<u64>,
 }
 
@@ -107,8 +128,7 @@ pub fn ride(before: &Before<'_>) -> Option<Ride> {
     {
         causes.push(RideCause::SurfaceChange);
     }
-    let over = before.request_tokens > before.usable_tokens;
-    if over {
+    if before.refused.is_some() {
         causes.push(RideCause::OverLimit);
     }
     if causes.is_empty() {
@@ -117,7 +137,7 @@ pub fn ride(before: &Before<'_>) -> Option<Ride> {
     Some(Ride {
         causes,
         deadline_ms: DEADLINE_MS,
-        request_tokens: over.then_some(before.request_tokens),
+        request_tokens: before.refused.and_then(|refused| refused.request_tokens),
     })
 }
 

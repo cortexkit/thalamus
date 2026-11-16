@@ -718,7 +718,7 @@ impl Endpoint {
         let waits = self.runner.take_step_waits(reference);
         let set_up = waits.setup_ms.is_some();
         phases.provider(waits);
-        let (mut answer, plan, sized) = match planned? {
+        let (mut answer, plan, rode) = match planned? {
             Ok(answer) => answer,
             Err(refused) => return Ok(refused),
         };
@@ -806,16 +806,15 @@ impl Endpoint {
         // 2's plugin is told (`runner::step_asks`). Pi has no run limits, so no request has
         // to ask for its counters. The extension still asks every time; it only reports
         // what it would have done.
-        let (sized, rode) = sized.map_or((None, Vec::new()), |(sized, rode)| (Some(sized), rode));
-        let asks = crate::runner::step_asks::Asks::of(sized, rode, false).set_up(set_up);
+        let asks =
+            crate::runner::step_asks::Asks::of(rode.unwrap_or_default(), false).set_up(set_up);
         answer["asks"] = serde_json::to_value(asks).map_err(|_| "shim_unavailable")?;
         Ok(answer)
     }
 
-    /// The session's compaction for one model request: `Ok((answer, plan, sized))`, the
+    /// The session's compaction for one model request: `Ok((answer, plan, rode))`, the
     /// answer holding the request's render plan (also given as `plan`), or nothing to
-    /// render, and for a plan, the request's size and the usable window it was held against
-    /// in tokens, with why the step asked the provider for a view; `Err(refusal answer)`
+    /// render, and for a plan, why the step asked the provider for a view; `Err(refusal answer)`
     /// when the step is refused.
     #[allow(clippy::type_complexity)]
     async fn compaction_step(
@@ -827,7 +826,7 @@ impl Endpoint {
             (
                 Value,
                 Option<crate::neutral::plan::HostPlan>,
-                Option<((u64, u64), Vec<String>)>,
+                Option<Vec<String>>,
             ),
             Value,
         >,
@@ -877,7 +876,7 @@ impl Endpoint {
                         "render_epoch": step.render_epoch,
                     }),
                     Some(step.plan),
-                    Some(((step.request_tokens, step.usable_tokens), step.rode)),
+                    Some(step.rode),
                 )))
             }
             Ok(None) => {

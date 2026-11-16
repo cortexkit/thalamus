@@ -10,6 +10,9 @@
 //! - the session's compaction provider handed over a view that isn't applied yet;
 //! - the session's prompt cache is proven expired, which is a cause to ask the provider
 //!   for a view ([`Runner::cache_expired`]);
+//! - the model provider refused one of the session's requests as too long, and the ride
+//!   that followed brought no view: the next request rides on the refusal again
+//!   (`refused`, [`crate::neutral::store::KeptRefusal`]);
 //! - this module instance hasn't had the session's Setup answered (it started while the
 //!   session's run was under way, or the provider refused the last one): the next step
 //!   sends Setup;
@@ -21,8 +24,12 @@
 //!
 //! So each settled tool call's answer says whether one of them holds
 //! ([`Runner::step_asks`]), and each answered step says what the plugin can check alone
-//! until the next one ([`Asks`]): whether every request of the run must ask, and how far
-//! the request may grow before the module must look at its size again.
+//! until the next one ([`Asks`]): whether every request of the run must ask.
+//!
+//! A request's size is never a reason to ask. The runner's estimate of it decides
+//! nothing (compaction contract RD4): the request goes out, and only the model
+//! provider's own length refusal makes the session ask its compaction provider for a
+//! smaller view (`refused`, below).
 //!
 //! The plugin acts on this only when a step's answer says so (`act`, the host's
 //! `unasked_steps` setting). Otherwise it still asks every time, says for each request
@@ -36,13 +43,6 @@ pub(crate) struct Asks {
     /// Every request of this run asks: the run has a step limit or an output limit,
     /// which are counted and enforced where a step is answered.
     pub every_step: bool,
-    /// How many bytes the request's messages may still grow before a request must ask
-    /// again, for a session whose requests are sized against its model's window. A
-    /// token is at least one byte, so a request that grew by fewer bytes than the
-    /// tokens left under the usable window is still under it. Left out for a session
-    /// with no such check.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub room_bytes: Option<u64>,
     /// Why this step asked the session's compaction provider for a view, when it did.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rode: Vec<String>,
@@ -56,13 +56,12 @@ pub(crate) struct Asks {
 }
 
 impl Asks {
-    /// From a step's size check: the request's size and the usable window it was held
-    /// against, both in tokens (`None` for a session with no compaction provider), and
-    /// whether the run has a limit.
-    pub(crate) fn of(sized: Option<(u64, u64)>, rode: Vec<String>, every_step: bool) -> Self {
+    /// From a step: why it asked the compaction provider for a view, and whether the run
+    /// has a limit. No size goes in: the plugins treat an answer without `room_bytes` as
+    /// having no size to check, so a request never asks because of its size.
+    pub(crate) fn of(rode: Vec<String>, every_step: bool) -> Self {
         Self {
             every_step,
-            room_bytes: sized.map(|(request, usable)| usable.saturating_sub(request)),
             rode,
             set_up: false,
             act: false,
@@ -85,7 +84,8 @@ impl Asks {
 impl Runner {
     /// Why the session's next model request must ask the module before it goes out, when
     /// something waits that only a step's answer delivers: `send`, `setup`, `view` or
-    /// `cache`; or `forks`, when the session can be forked and each of its requests is
+    /// `cache`, or `refused` for a length refusal its next request rides on again; or
+    /// `forks`, when the session can be forked and each of its requests is
     /// therefore answered by the module. `unknown` when the store couldn't be read for
     /// one of these, so the request asks and the step finds out.
     pub(crate) fn step_asks(&self, session_ref: &str) -> Option<&'static str> {
@@ -173,6 +173,11 @@ impl Runner {
             }
             match compaction.sessions.view_waits(session_ref) {
                 Ok(true) => return Some("view"),
+                Ok(false) => {}
+                Err(_) => return Some("unknown"),
+            }
+            match compaction.sessions.refusal_rides(session_ref) {
+                Ok(true) => return Some("refused"),
                 Ok(false) => {}
                 Err(_) => return Some("unknown"),
             }
@@ -338,29 +343,24 @@ mod tests {
         assert_eq!(rig.runner.step_asks(&rig.key), None);
     }
 
-    /// The room is what is left under the usable window, counted one byte per token, and
-    /// none once the request is at or over it.
+    /// An answer never names a room to grow in: the plugins read an absent `room_bytes`
+    /// as no size check, so no request asks because of the runner's size estimate.
     #[test]
-    fn the_room_is_the_tokens_left_under_the_usable_window() {
+    fn an_answer_names_no_room_so_size_never_makes_a_request_ask() {
         assert_eq!(
-            Asks::of(Some((600_000, 900_000)), Vec::new(), false).room_bytes,
-            Some(300_000)
-        );
-        assert_eq!(
-            Asks::of(Some((900_001, 900_000)), vec!["OverLimit".into()], false).room_bytes,
-            Some(0)
-        );
-        assert_eq!(Asks::of(None, Vec::new(), true).room_bytes, None);
-        assert_eq!(
-            serde_json::to_value(Asks::of(None, Vec::new(), true)).unwrap(),
+            serde_json::to_value(Asks::of(Vec::new(), true)).unwrap(),
             serde_json::json!({"every_step": true})
         );
         assert_eq!(
-            serde_json::to_value(Asks::of(None, Vec::new(), false).set_up(true)).unwrap(),
+            serde_json::to_value(Asks::of(vec!["OverLimit".into()], false)).unwrap(),
+            serde_json::json!({"every_step": false, "rode": ["OverLimit"]})
+        );
+        assert_eq!(
+            serde_json::to_value(Asks::of(Vec::new(), false).set_up(true)).unwrap(),
             serde_json::json!({"every_step": false, "set_up": true})
         );
         assert_eq!(
-            serde_json::to_value(Asks::of(None, Vec::new(), false).act(true)).unwrap(),
+            serde_json::to_value(Asks::of(Vec::new(), false).act(true)).unwrap(),
             serde_json::json!({"every_step": false, "act": true})
         );
     }

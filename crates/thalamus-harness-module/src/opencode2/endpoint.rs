@@ -74,11 +74,9 @@ pub struct Endpoint {
 }
 
 /// What a model request's compaction step planned: the plan the request renders from,
-/// the size its check gave the request against the model's usable window (both in
-/// tokens), and why it asked the provider for a view first, when it did.
+/// and why it asked the provider for a view first, when it did.
 struct Planned {
     plan: crate::neutral::plan::HostPlan,
-    sized: (u64, u64),
     rode: Vec<String>,
 }
 
@@ -362,7 +360,6 @@ impl Endpoint {
                 surface["render_epoch"] = json!(step.render_epoch);
                 Ok(Ok(Some(Planned {
                     plan: step.plan,
-                    sized: (step.request_tokens, step.usable_tokens),
                     rode: step.rode,
                 })))
             }
@@ -945,7 +942,6 @@ impl Endpoint {
                     }
                     // What the plugin can check by itself until the next answered step.
                     let asks = crate::runner::step_asks::Asks::of(
-                        planned.as_ref().map(|planned| planned.sized),
                         planned.map(|planned| planned.rode).unwrap_or_default(),
                         surface["limits"].is_object(),
                     )

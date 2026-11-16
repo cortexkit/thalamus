@@ -1807,6 +1807,9 @@ impl Runner {
             account_changed: false,
             request_tokens,
             usable_tokens: facts.context_window.saturating_sub(facts.output_reserve),
+            // A length refusal kept for the session is read under its lock in
+            // `before_step`.
+            refused: None,
             replanned: false,
         };
         let mut step = compaction
@@ -2164,6 +2167,106 @@ impl Runner {
         }
     }
 
+    /// A run of the session ended on a model provider's length refusal (`context_overflow`),
+    /// which stated the request's size as `request_tokens` or stated none. When the
+    /// session's plan names a compaction provider, the refusal is kept in the session's
+    /// compaction state and the provider is asked for a smaller view at once
+    /// (`compaction.ride`, `over_limit`, with the provider's count, never an estimate):
+    /// no host sends the refused request again, so the next request is the next run's
+    /// first, and it renders from the view the ride brings. On a task of its own: nothing
+    /// waits on the ride, and no module call is made under the session's lock, which the
+    /// caller holds.
+    pub(crate) fn length_refused(&self, session_ref: &str, request_tokens: Option<u64>) {
+        let Some(runner) = self.self_ref.upgrade() else {
+            return;
+        };
+        let session_ref = session_ref.to_owned();
+        tokio::spawn(async move {
+            if let Err(refusal) = runner
+                .ride_after_length_refusal(&session_ref, request_tokens)
+                .await
+            {
+                tracing::warn!(target: "runner", session = %session_ref, code = %refusal.code,
+                    message = %refusal.message,
+                    "no ride followed a model provider's length refusal; the session's next request rides on it");
+            }
+        });
+    }
+
+    /// [`Self::length_refused`]'s work. A view the ride brings is handled exactly as one
+    /// the provider hands over with `session.apply_view`: checked, kept as the latest, and
+    /// applied at the session's next step boundary. When the ride brings none (no answer,
+    /// a failed call, `setup_required` or `unknown_session`, or `nothing`), the refusal
+    /// stays owed, and the session's next request rides on it again
+    /// ([`crate::neutral::store::KeptRefusal`]).
+    async fn ride_after_length_refusal(
+        &self,
+        session_ref: &str,
+        request_tokens: Option<u64>,
+    ) -> Result<(), Refusal> {
+        let Some(session) = self.session(session_ref)? else {
+            return Ok(());
+        };
+        if !self.implements_compaction_for(&session.harness) || session.compaction.is_none() {
+            return Ok(());
+        }
+        let compaction = self
+            .compaction()
+            .expect("checked by implements_compaction_for");
+        let managed = compaction
+            .sessions
+            .keep_length_refusal(session_ref, request_tokens)
+            .await
+            .map_err(unavailable)?;
+        tracing::info!(target: "runner", session = %session_ref, ?request_tokens, managed,
+            "a model provider refused a request as too long; the refusal is kept for the compaction provider");
+        // A provider that doesn't manage the session yet is set up at its next step, which
+        // rides then; a session whose host isn't running has no history to state.
+        if !managed || session.host.is_none() {
+            return Ok(());
+        }
+        let Some(mut facts) = self.compaction_facts(&session).await? else {
+            return Ok(());
+        };
+        let route = self.compaction_route(&session, &facts)?;
+        let (rows, entries, _) = self.compaction_transcript(session_ref, &session).await?;
+        facts.fills = step_fills(&session.harness, &rows);
+        let outcome = compaction
+            .sessions
+            .ride_after_refusal(session_ref, &facts, route.as_ref(), &entries, request_tokens)
+            .await
+            .map_err(unavailable)?;
+        let Some(view) = outcome.view else {
+            return Ok(());
+        };
+        let version = view.version;
+        let answer = self
+            .compaction_answer_for(
+                &facts.provider,
+                session_ref,
+                cortexkit_role_compaction::ops::SESSION_APPLY_VIEW,
+                json!({ "view": view }),
+            )
+            .await?;
+        // Kept for the next step boundary, or already applied by one meanwhile.
+        let views = compaction.sessions.views(session_ref).map_err(unavailable)?;
+        let kept = views
+            .pending
+            .iter()
+            .chain(views.applied.iter())
+            .any(|view| view.version == version);
+        tracing::info!(target: "runner", session = %session_ref, version, kept, %answer,
+            "the ride after a length refusal brought a view");
+        if kept {
+            compaction
+                .sessions
+                .refusal_ride_brought_view(session_ref)
+                .await
+                .map_err(unavailable)?;
+        }
+        Ok(())
+    }
+
     /// One call of the session's compaction provider on its `compaction-runner/v1` route.
     /// Only the provider the session's applied plan names may call it (W2.5).
     pub(crate) async fn compaction_serve(
@@ -2215,6 +2318,22 @@ impl Runner {
             _ => return Err(not_permitted("provider_mismatch")),
         };
         let session_ref = binding.session_ref()?;
+        self.compaction_answer_for(&caller, &session_ref, method, params)
+            .await
+    }
+
+    /// [`Self::compaction_answer`] for a call module `caller` makes on session
+    /// `session_ref`'s route. A view a ride answered goes through here too, as a
+    /// `session.apply_view` call of the provider that answered it.
+    async fn compaction_answer_for(
+        &self,
+        caller: &str,
+        session_ref: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, Refusal> {
+        let caller = caller.to_owned();
+        let session_ref = session_ref.to_owned();
         let session = self
             .session(&session_ref)?
             .ok_or_else(|| not_permitted("session_not_held"))?;
@@ -2476,6 +2595,21 @@ fn transcript_unreadable(unreadable: crate::neutral::Unreadable) -> Refusal {
 /// isn't how full the window was ([`crate::neutral::session::fill`]): read by that
 /// host's mapping. Pi keeps no step whose usage sums more than one run, so each of its
 /// steps reads its usage.
+/// Whether `error`, a run's stored error, is a model provider's length refusal
+/// (`context_overflow`), and if so the request's size the provider stated in its message,
+/// `None` inside when it stated none (Claude Code keeps only `Prompt is too long`).
+pub(super) fn length_refusal_of(error: Option<&Value>) -> Option<Option<u64>> {
+    let error = error?;
+    (error["provider_code"]
+        == cortexkit_role_llm_runner::errors::provider_codes::CONTEXT_OVERFLOW)
+        .then(|| {
+            error["message"]
+                .as_str()
+                .and_then(crate::neutral::length_refusal::parse)
+                .and_then(|refusal| refusal.request_tokens)
+        })
+}
+
 fn step_fills(harness: &str, rows: &[Row]) -> StepFills {
     match harness {
         crate::opencode2::HARNESS => crate::neutral::opencode2::fills(rows),

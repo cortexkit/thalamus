@@ -334,6 +334,8 @@ pub(super) fn outcome(
 /// An OpenCode 2 session error (`{type, message, status?, retryAfterMs?}`) in the shape
 /// [`host_error`] reads, keeping the HTTP status and the wait the provider asked for.
 /// An interrupted step's `{type: "aborted"}` reads as OpenCode 1's `MessageAbortedError`.
+/// The provider's raw response body (`response.body`) is kept beside the message, where
+/// [`host_error`] looks for a length refusal the message doesn't spell out.
 pub(crate) fn opencode2_error(error: &Value) -> Value {
     let name = match error["type"].as_str() {
         Some("aborted") => "MessageAbortedError",
@@ -347,6 +349,9 @@ pub(crate) fn opencode2_error(error: &Value) -> Value {
     if let Some(wait) = error["retryAfterMs"].as_u64() {
         data["retry_after_ms"] = json!(wait);
     }
+    if let Some(body) = error["response"]["body"].as_str() {
+        data["response_body"] = json!(body);
+    }
     json!({"name": name, "data": data})
 }
 
@@ -355,16 +360,38 @@ pub(crate) fn opencode2_error(error: &Value) -> Value {
 /// runner contract names one, the provider code callers branch on, with OpenCode's own
 /// type kept as the finer diagnostic; any other host error keeps class `provider` and
 /// its name as the code.
+///
+/// A model provider's length refusal, read from the message or the raw response body
+/// ([`crate::neutral::length_refusal`]), is `permanent` / `context_overflow` on every
+/// host (llm-runner §6, §12.2): the provider's own message is kept as it is, and the
+/// host's finer code (OpenCode 2's `provider.invalid-request`, Pi's `ProviderError`)
+/// goes in `provider_detail_code`.
 pub(crate) fn host_error(error: &Value) -> RunError {
     let name = error["name"].as_str().unwrap_or("error");
     let message = error["data"]["message"].as_str().unwrap_or(name).to_owned();
-    let Some((class, code)) = opencode2_error_kind(name) else {
-        return RunError::new("provider", message, name);
-    };
-    let mut run = RunError::new(class, message, code.unwrap_or(name));
-    if code.is_some() {
+    let length_refused = crate::neutral::length_refusal::parse(&message).is_some()
+        || error["data"]["response_body"]
+            .as_str()
+            .and_then(crate::neutral::length_refusal::parse)
+            .is_some();
+    let mut run = if length_refused {
+        let mut run = RunError::new(
+            "permanent",
+            message,
+            cortexkit_role_llm_runner::errors::provider_codes::CONTEXT_OVERFLOW,
+        );
         run.provider_detail_code = Some(name.to_owned());
-    }
+        run
+    } else {
+        let Some((class, code)) = opencode2_error_kind(name) else {
+            return RunError::new("provider", message, name);
+        };
+        let mut run = RunError::new(class, message, code.unwrap_or(name));
+        if code.is_some() {
+            run.provider_detail_code = Some(name.to_owned());
+        }
+        run
+    };
     run.status = error["data"]["status"]
         .as_u64()
         .and_then(|status| u16::try_from(status).ok());
@@ -2656,6 +2683,72 @@ mod loop_tests {
         let newer = failed(json!({"type":"provider.something-new","message":"new"}));
         assert_eq!(newer.class, "provider");
         assert_eq!(newer.provider_code, "provider.something-new");
+    }
+
+    /// A model provider's length refusal ends the run `permanent` / `context_overflow`
+    /// (llm-runner §6, §12.2) with the provider's message as it is and the host's own code
+    /// as the finer one: on OpenCode 2 from its stored error's message or, when the message
+    /// doesn't say, its raw response body; on Pi from its journal's `errorMessage`.
+    #[test]
+    fn a_providers_length_refusal_ends_context_overflow_on_opencode2_and_pi() {
+        use cortexkit_role_llm_runner::errors::provider_codes::CONTEXT_OVERFLOW;
+        let anthropic = r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 213456 tokens > 200000 maximum"}}"#;
+        let openai_message = "This model's maximum context length is 128000 tokens. However, your messages resulted in 140123 tokens. Please reduce the length of the messages.";
+        let openai = format!(
+            r#"{{"error":{{"message":"{openai_message}","type":"invalid_request_error","param":"messages","code":"context_length_exceeded"}}}}"#
+        );
+        let opencode2 = |message: &str, body: &str| {
+            let row = json!({"id":"msg_answer","type":"assistant",
+                "time":{"created":1,"completed":2},"content":[],"finish":"error",
+                "error":{"type":"provider.invalid-request","message":message,"status":400,
+                    "response":{"body":body}}});
+            let rows = parse_rows(vec![RawValue::from_string(row.to_string()).unwrap()]);
+            let (state, error) = outcome(&rows.iter().collect::<Vec<_>>(), false, None).unwrap();
+            assert_eq!(state, "error");
+            error.unwrap()
+        };
+        for (message, body) in [
+            ("prompt is too long: 213456 tokens > 200000 maximum", anthropic),
+            (openai_message, openai.as_str()),
+            // The message alone doesn't say; the body does.
+            ("Bad Request", anthropic),
+        ] {
+            let error = opencode2(message, body);
+            assert_eq!(error.class, "permanent", "{message}");
+            assert_eq!(error.provider_code, CONTEXT_OVERFLOW, "{message}");
+            assert_eq!(error.message, message);
+            assert_eq!(
+                error.provider_detail_code.as_deref(),
+                Some("provider.invalid-request")
+            );
+            assert_eq!(error.status, Some(400));
+        }
+        // Another 400 stays what it was.
+        let other = opencode2(
+            "messages: text content blocks must be non-empty",
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages: text content blocks must be non-empty"}}"#,
+        );
+        assert_eq!(other.provider_code, "provider.invalid-request");
+        assert_eq!(other.provider_detail_code, None);
+
+        // Pi's journal entry, as `pi_row` reads it.
+        for message in [
+            format!("400 {anthropic}"),
+            format!(
+                r#"400: {{"message":"{openai_message}","type":"invalid_request_error","param":"messages","code":"context_length_exceeded"}}"#
+            ),
+        ] {
+            let error =
+                host_error(&json!({"name": "ProviderError", "data": {"message": message}}));
+            assert_eq!(error.class, "permanent", "{message}");
+            assert_eq!(error.provider_code, CONTEXT_OVERFLOW, "{message}");
+            assert_eq!(error.message, message);
+            assert_eq!(error.provider_detail_code.as_deref(), Some("ProviderError"));
+        }
+        let limited = host_error(&json!({"name": "ProviderError",
+            "data": {"message": "429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Number of request tokens has exceeded your per-minute rate limit\"}}"}}));
+        assert_eq!(limited.class, "provider");
+        assert_eq!(limited.provider_code, "ProviderError");
     }
 
     /// An OpenCode 2 row as `parse_rows` reads it, answering user row `parent` (the caller

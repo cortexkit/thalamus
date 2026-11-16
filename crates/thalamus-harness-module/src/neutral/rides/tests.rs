@@ -1,7 +1,7 @@
 use cortexkit_role_compaction::ride::RideCause;
 use cortexkit_role_compaction::setup::ModelRef;
 
-use super::{ride, Before, Ride, DEADLINE_MS};
+use super::{ride, Before, Refused, Ride, DEADLINE_MS};
 
 const MINUTE: u64 = 60_000;
 
@@ -21,6 +21,7 @@ fn warm<'a>(now: &'a ModelRef, previous: &'a ModelRef) -> Before<'a> {
         account_changed: false,
         request_tokens: 100_000,
         usable_tokens: 968_000,
+        refused: None,
         replanned: false,
     }
 }
@@ -49,7 +50,9 @@ fn every_cause_that_applies_is_named_once() {
         now_ms: 20 * MINUTE,
         previous_surface: Some("s0"),
         account_changed: true,
-        request_tokens: 990_000,
+        refused: Some(Refused {
+            request_tokens: Some(213_456),
+        }),
         ..warm(&sonnet, &opus)
     };
     assert_eq!(
@@ -62,7 +65,55 @@ fn every_cause_that_applies_is_named_once() {
                 RideCause::OverLimit,
             ],
             deadline_ms: DEADLINE_MS,
-            request_tokens: Some(990_000),
+            request_tokens: Some(213_456),
+        })
+    );
+}
+
+/// The runner's estimate decides nothing (compaction contract RD4): a request it
+/// estimates over the usable window rides for no cause of its own.
+#[test]
+fn an_estimate_over_the_window_is_no_ride_cause() {
+    let opus = model("claude-opus-5-5");
+    let over = Before {
+        request_tokens: 2_000_000,
+        ..warm(&opus, &opus)
+    };
+    assert_eq!(ride(&over), None);
+}
+
+/// A request that rides on a model provider's length refusal rides `over_limit` with the
+/// provider's count, and with no count when the provider stated none: never the
+/// runner's estimate in its place.
+#[test]
+fn a_length_refusal_rides_over_limit_with_the_providers_count_only() {
+    let opus = model("claude-opus-5-5");
+    let counted = Before {
+        refused: Some(Refused {
+            request_tokens: Some(140_123),
+        }),
+        ..warm(&opus, &opus)
+    };
+    assert_eq!(
+        ride(&counted),
+        Some(Ride {
+            causes: vec![RideCause::OverLimit],
+            deadline_ms: DEADLINE_MS,
+            request_tokens: Some(140_123),
+        })
+    );
+    let uncounted = Before {
+        refused: Some(Refused {
+            request_tokens: None,
+        }),
+        ..warm(&opus, &opus)
+    };
+    assert_eq!(
+        ride(&uncounted),
+        Some(Ride {
+            causes: vec![RideCause::OverLimit],
+            deadline_ms: DEADLINE_MS,
+            request_tokens: None,
         })
     );
 }

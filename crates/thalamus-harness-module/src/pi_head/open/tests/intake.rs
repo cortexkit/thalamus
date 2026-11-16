@@ -4,12 +4,12 @@ use super::*;
 use crate::runner::store::harness_content::ContentLocator;
 
 #[tokio::test]
-async fn a_pi_setup_or_ride_away_replans_the_same_step_and_confirms_it_once() {
+async fn a_pi_setup_away_replans_the_same_step_and_confirms_it_once() {
     use crate::neutral::provider::CallError;
     use crate::runner::test_providers::{attach_to_runner, Mc};
-    for over in [false, true] {
+    {
         let f = fixture();
-        let session = if over { "away-ride" } else { "away-setup" };
+        let session = "away-setup";
         let (key, _) = head(&f, session).await;
         let mc = Arc::new(Mc::default());
         attach_to_runner(&f.endpoint.runner, &f.store, &mc);
@@ -24,17 +24,8 @@ async fn a_pi_setup_or_ride_away_replans_the_same_step_and_confirms_it_once() {
             composition: Default::default(),
         });
         store.write(&key, |tx| tx.put_session(&record, 1)).unwrap();
-        let text = if over {
-            "many tokens ".repeat(2000)
-        } else {
-            "hello".into()
-        };
-        pi_writes(&f, &key, &[user("u1", None, &text)]);
-        let method = if over {
-            "compaction.ride"
-        } else {
-            "compaction.setup"
-        };
+        pi_writes(&f, &key, &[user("u1", None, "hello")]);
+        let method = "compaction.setup";
         mc.failures.lock().unwrap().insert(
             method.into(),
             CallError::Unopened {
@@ -63,12 +54,6 @@ async fn a_pi_setup_or_ride_away_replans_the_same_step_and_confirms_it_once() {
             .is_none());
         let renders = f.endpoint.runner.render_seq_for_test(&key);
         mc.failures.lock().unwrap().clear();
-        if over {
-            *mc.ride_view.lock().unwrap() = Some(
-                serde_json::to_value(cortexkit_role_compaction::view::View::seal(1, Vec::new()))
-                    .unwrap(),
-            );
-        }
         let (status, answer) = f.endpoint.admitted(shim_v4::PI_STEP, value.clone()).await;
         assert_eq!(status, StatusCode::OK, "{answer}");
         assert!(answer.get("plan").is_some(), "{answer}");
@@ -85,6 +70,40 @@ async fn a_pi_setup_or_ride_away_replans_the_same_step_and_confirms_it_once() {
         assert_eq!(mc.calls.lock().unwrap().len(), calls);
         assert_eq!(mc.calls_to(method).len(), 1);
     }
+}
+
+/// The runner's size estimate decides nothing (compaction contract RD4): a Pi request it
+/// estimates far over the model's window goes out with its plan, with no ride and no
+/// refusal.
+#[tokio::test]
+async fn a_pi_request_estimated_over_the_window_goes_out_without_a_ride() {
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+    let f = fixture();
+    let session = "over-window";
+    let (key, _) = head(&f, session).await;
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(&f.endpoint.runner, &f.store, &mc);
+    let store = crate::runner::store::Store::open(f.store.clone())
+        .unwrap()
+        .with_high_water(crate::high_water::test_handle(&f.store));
+    let mut record = f.endpoint.runner.session(&key).unwrap().unwrap();
+    record.compaction = Some(crate::neutral::session::Item {
+        provider: "magic-context".into(),
+        preset: "head".into(),
+        params: Default::default(),
+        composition: Default::default(),
+    });
+    store.write(&key, |tx| tx.put_session(&record, 1)).unwrap();
+    pi_writes(&f, &key, &[user("u1", None, &"many tokens ".repeat(2000))]);
+    let value = json!({"session_id": session, "protocol_version": 4,
+        "request_id": uuid::Uuid::new_v4(), "at_ms": 100, "model": "pi-model"});
+    let (status, answer) = f.endpoint.admitted(shim_v4::PI_STEP, value).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(answer.get("refused").is_none(), "{answer}");
+    assert!(answer.get("plan").is_some(), "{answer}");
+    assert!(answer["asks"].get("room_bytes").is_none(), "{answer}");
+    assert!(mc.calls_to("compaction.ride").is_empty());
+    assert!(f.endpoint.runner.step_refusal(&key).is_none());
 }
 
 /// A head `session` on a journal of its own, adopted by core, and core's binding on it.

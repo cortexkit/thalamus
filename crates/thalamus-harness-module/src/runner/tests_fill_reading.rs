@@ -19,8 +19,8 @@ use crate::neutral::session::fill::tests::{
 };
 
 /// The answering run's prompt size in [`runs`]: 2,000 + 985,000 + 3,000. Past the usable
-/// window of the rig's model, so a request anchored on it rides as over the limit and
-/// tells the provider its size.
+/// window of the rig's model; a request anchored on it is sized from it, though the size
+/// only informs (`StepPlan::request_tokens`): no estimate decides a ride.
 const FILL: u64 = 990_000;
 /// [`runs`] billed: 910,000 for the refused run and [`FILL`] for the fallback run.
 const BILLED: u64 = 1_900_000;
@@ -86,8 +86,7 @@ async fn noticed(rig: &Rig) -> Value {
 }
 
 /// Have the rig's provider answer each ride from now on with view `version`, which has no
-/// edits and so leaves the request as it was. A step whose over-limit ride brings no view
-/// is withheld from the model, and a step must go out for its request to be sized.
+/// edits and so leaves the request as it was.
 fn rides_bring_a_view(rig: &Rig, version: u64) {
     let view = cortexkit_role_compaction::view::View::seal(version, Vec::new());
     *rig.mc.ride_view.lock().unwrap() = Some(serde_json::to_value(view).unwrap());
@@ -98,8 +97,9 @@ fn rides_bring_a_view(rig: &Rig, version: u64) {
 /// what the provider is told at each, by its notices and by the ride a changed system
 /// text makes the next request take. `expected` is the first step's fill reading, and
 /// `passed_over` says whether the later step has none, so that requests are still sized
-/// from the first. Each ride brings the provider a view that changes nothing, so the steps
-/// over the window still go out ([`rides_bring_a_view`]).
+/// from the first. Each ride brings the provider a view that changes nothing
+/// ([`rides_bring_a_view`]). The size each step works out (`request_tokens`) is no longer
+/// told in the ride: an estimate never is.
 async fn told_after_a_summed_step(shape: Shape, expected: u64, passed_over: bool) {
     let mut rig = Rig::new(shape, shape.turns(0, 1, 1, 1_000)).await;
     rig.mc.unrecorded.store(false, Ordering::Relaxed);
@@ -113,8 +113,9 @@ async fn told_after_a_summed_step(shape: Shape, expected: u64, passed_over: bool
     let second = rig.step(&format!("{system} Updated."), &tools).await;
     let ride = newest(&rig, "compaction.ride");
     assert_eq!(ride["conditions"]["last_prompt_tokens"], expected, "{ride}");
+    assert!(ride.get("request_tokens").is_none(), "{ride}");
     assert_eq!(
-        ride["request_tokens"],
+        second.request_tokens,
         expected + (second.estimate - first.estimate),
         "the request is sized from the step's fill reading: {ride}"
     );
@@ -133,7 +134,7 @@ async fn told_after_a_summed_step(shape: Shape, expected: u64, passed_over: bool
     // The request the step with the newest fill reading answered.
     let anchor = if passed_over { &first } else { &second };
     assert_eq!(
-        ride["request_tokens"],
+        third.request_tokens,
         expected + (third.estimate - anchor.estimate),
         "{ride}"
     );
@@ -354,13 +355,8 @@ async fn a_new_plan_note_is_measured_once_from_its_first_request() {
         "the first note-carrying estimate"
     );
     assert_eq!(
-        newest(&noted, "compaction.ride")["request_tokens"]
-            .as_u64()
-            .unwrap(),
-        newest(&plain, "compaction.ride")["request_tokens"]
-            .as_u64()
-            .unwrap()
-            + 32,
+        with.request_tokens,
+        without.request_tokens + 32,
         "the provider's measure is anchored before the note appeared"
     );
     assert!(
@@ -415,13 +411,8 @@ async fn a_new_plan_note_is_measured_once_from_its_first_request() {
         "the second step uses the listed note"
     );
     assert_eq!(
-        newest(&noted, "compaction.ride")["request_tokens"]
-            .as_u64()
-            .unwrap(),
-        newest(&plain, "compaction.ride")["request_tokens"]
-            .as_u64()
-            .unwrap()
-            + 32,
+        with.request_tokens,
+        without.request_tokens + 32,
         "the measured note is not added twice"
     );
 
@@ -439,8 +430,7 @@ async fn a_new_plan_note_is_measured_once_from_its_first_request() {
         "a rebuild removes the note"
     );
     assert_eq!(
-        newest(&noted, "compaction.ride")["request_tokens"],
-        newest(&plain, "compaction.ride")["request_tokens"],
+        with.request_tokens, without.request_tokens,
         "the note leaves the measured anchor on the first request without it"
     );
 }
@@ -633,8 +623,7 @@ async fn turn_notes_are_sized_once_and_clear_at_the_next_user_message() {
                 "the cleared note no longer counts"
             );
             assert_eq!(
-                newest(&live, "compaction.ride")["request_tokens"],
-                newest(&cleared, "compaction.ride")["request_tokens"],
+                with.request_tokens, without.request_tokens,
                 "the cleared note is removed from the measured anchor: {shape:?}/{mode}"
             );
             let after = entries_page(&live).await;

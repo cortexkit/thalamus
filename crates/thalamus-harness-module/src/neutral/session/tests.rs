@@ -113,6 +113,7 @@ fn warm(model: &ModelRef) -> Before<'_> {
         account_changed: false,
         request_tokens: 1_000,
         usable_tokens: 168_000,
+        refused: None,
         replanned: false,
     }
 }
@@ -668,14 +669,15 @@ async fn a_view_a_ride_brings_back_applies_to_the_same_step() {
         );
     let model = opus();
     let mut before = warm(&model);
-    before.request_tokens = 170_000;
+    // The ride's cause: the request's system text or tools changed.
+    before.previous_surface = Some("s0");
     let plan = compaction
         .before_step("s1", &facts(), &provider, &before, &entries(), None)
         .await
         .unwrap();
     let rides = provider.calls("compaction.ride");
     assert_eq!(rides.len(), 1);
-    assert_eq!(rides[0]["causes"], json!(["over_limit"]));
+    assert_eq!(rides[0]["causes"], json!(["surface_change"]));
     assert_eq!(plan.view_version, Some(2));
     assert_eq!(
         mids(&plan),
@@ -1001,7 +1003,8 @@ async fn each_reply_is_attributed_the_view_its_request_was_rendered_under() {
     let model = opus();
     compaction.rendered("s1", 1_000, None, None).await.unwrap();
     let mut before = warm(&model);
-    before.request_tokens = 170_000;
+    // The ride's cause: the request's system text or tools changed.
+    before.previous_surface = Some("s0");
     compaction
         .before_step("s1", &facts(), &provider, &before, &entries(), None)
         .await
@@ -1896,62 +1899,89 @@ async fn a_step_past_a_written_marker_without_a_view_is_withheld() {
     assert_eq!(mids(&plan), ["u1", "a1", "u2"]);
 }
 
-/// A request over the model's usable window is never sent when the ride the step makes
-/// for it brings no view: the provider answers nothing, or a view the runner refuses. A
-/// view the ride brings is the provider's judgment of what fits, so the request goes out
-/// with it even when the runner's estimate still puts it over the window.
+/// The runner's estimate decides nothing (compaction contract RD4): a request it
+/// estimates over the model's usable window goes out, with no ride and no refusal. Only
+/// the model provider's own length refusal says a request didn't fit.
 #[tokio::test]
-async fn a_request_still_over_the_window_after_a_ride_without_a_view_is_withheld() {
+async fn a_request_estimated_over_the_window_goes_out_without_a_ride_or_refusal() {
     let model = opus();
-    for answer in [
-        json!({"answer": "nothing"}),
-        json!({"answer": "view", "view": dropping(2, "unknown")}),
-    ] {
-        let (_dir, compaction) = compaction();
-        let provider = Provider::default()
-            .answer("compaction.setup", vec![json!({"answer": "ready"})])
-            .answer("compaction.ride", vec![answer.clone()]);
-        let error = compaction
-            .before_step(
-                "s1",
-                &facts(),
-                &provider,
-                &over(&model),
-                &long_question(),
-                None,
-            )
-            .await
-            .expect_err("a request over the window went out");
-        assert!(super::is_withheld(&error), "{answer}: {error}");
-        assert!(error.contains("usable window"), "{answer}: {error}");
-        let rides = provider.calls("compaction.ride");
-        assert_eq!(rides.len(), 1, "{answer}");
-        assert_eq!(rides[0]["causes"], json!(["over_limit"]), "{answer}");
-    }
+    let (_dir, compaction) = compaction();
+    let provider = Provider::default()
+        .answer("compaction.setup", vec![json!({"answer": "ready"})])
+        .answer("compaction.ride", vec![json!({"answer": "nothing"})]);
+    let plan = compaction
+        .before_step(
+            "s1",
+            &facts(),
+            &provider,
+            &over(&model),
+            &long_question(),
+            None,
+        )
+        .await
+        .expect("a request the runner estimates over the window is sent");
+    assert!(plan.estimate > 168_000, "{}", plan.estimate);
+    assert!(provider.calls("compaction.ride").is_empty());
+    assert!(plan.rode.is_empty());
+    assert_eq!(mids(&plan), ["u1", "a1", "u2"]);
+}
 
-    // A view that brings the request under the window, and one that leaves it over.
-    for (view, under) in [(drop_first_question(2), true), (summarised(2), false)] {
+/// A model provider's length refusal kept for the session makes its next request ride
+/// `over_limit` with the provider's count, never the runner's estimate, and only once:
+/// after a ride that brought no view, no later request rides on it, though it stays kept
+/// until a view applies. A refusal that stated no count rides without one.
+#[tokio::test]
+async fn a_kept_length_refusal_rides_once_with_the_providers_count() {
+    let model = opus();
+    for count in [Some(213_456), None] {
         let (_dir, compaction) = compaction();
         let provider = Provider::default()
             .answer("compaction.setup", vec![json!({"answer": "ready"})])
-            .answer(
-                "compaction.ride",
-                vec![json!({"answer": "view", "view": view})],
-            );
+            .answer("compaction.ride", vec![json!({"answer": "nothing"})]);
+        compaction.keep_length_refusal("s1", count).await.unwrap();
+        assert!(compaction.refusal_rides("s1").unwrap());
         let plan = compaction
-            .before_step(
-                "s1",
-                &facts(),
-                &provider,
-                &over(&model),
-                &long_question(),
-                None,
-            )
+            .before_step("s1", &facts(), &provider, &warm(&model), &entries(), None)
             .await
             .unwrap();
-        assert_eq!(plan.view_version, Some(2));
-        assert_eq!(plan.estimate < 168_000, under, "{}", plan.estimate);
+        assert_eq!(plan.rode, ["OverLimit"]);
+        let rides = provider.calls("compaction.ride");
+        assert_eq!(rides.len(), 1);
+        assert_eq!(rides[0]["causes"], json!(["over_limit"]));
+        assert_eq!(rides[0].get("request_tokens").and_then(Value::as_u64), count);
+        assert!(!compaction.refusal_rides("s1").unwrap());
+        assert!(compaction.load("s1").unwrap().setup.length_refusal.is_some());
+        compaction
+            .before_step("s1", &facts(), &provider, &warm(&model), &entries(), None)
+            .await
+            .unwrap();
+        assert_eq!(provider.calls("compaction.ride").len(), 1, "rode twice");
     }
+}
+
+/// A view the ride on a kept length refusal brings applies to that step, and the refusal
+/// is no longer kept: the provider has answered it.
+#[tokio::test]
+async fn a_view_applied_after_a_length_refusal_clears_it() {
+    let model = opus();
+    let (_dir, compaction) = compaction();
+    let provider = Provider::default()
+        .answer("compaction.setup", vec![json!({"answer": "ready"})])
+        .answer(
+            "compaction.ride",
+            vec![json!({"answer": "view", "view": drop_first_question(2)})],
+        );
+    compaction
+        .keep_length_refusal("s1", Some(213_456))
+        .await
+        .unwrap();
+    let plan = compaction
+        .before_step("s1", &facts(), &provider, &warm(&model), &entries(), None)
+        .await
+        .unwrap();
+    assert_eq!(plan.view_version, Some(2));
+    assert_eq!(compaction.load("s1").unwrap().setup.length_refusal, None);
+    assert!(!compaction.refusal_rides("s1").unwrap());
 }
 
 /// A view that cuts through message `through`.

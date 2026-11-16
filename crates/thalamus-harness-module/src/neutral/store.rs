@@ -208,6 +208,45 @@ pub struct SetupState {
     /// Setup. False keeps the persistent notes in the notice's system count.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub notes_tokens: bool,
+    /// The model provider's latest length refusal of one of the session's requests, kept
+    /// until a view newer than the one applied then applies ([`KeptRefusal`]). Kept here
+    /// so it survives a restart of this module without a table of its own. Omitted while
+    /// there is none, so a session never refused stores what it stored before, and a
+    /// build that doesn't know the member drops it at its next save, which only loses a
+    /// ride.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_refusal: Option<KeptRefusal>,
+}
+
+/// A model provider's length refusal of one of a session's requests, kept for the
+/// session's compaction provider (Magic Context's condition): the runner rides
+/// `over_limit` with the provider's count right after the refusal, and when that ride
+/// brings no view, the session's next request rides again with the same count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct KeptRefusal {
+    /// The request's size the provider stated, `None` when it stated none. Never an
+    /// estimate of the runner's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_tokens: Option<u64>,
+    /// The version of the view applied when the refusal was kept, `None` when none was:
+    /// a view with a higher version applying since clears the refusal (view versions
+    /// only grow).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_version: Option<u64>,
+    /// A request still owes the provider a ride on this refusal: set when the refusal is
+    /// kept, cleared when the ride sent right after it brought a view the runner kept,
+    /// and cleared once a request has ridden on it. So a provider that answers `nothing`
+    /// twice is not asked a third time; its next length refusal is the next signal.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ride_owed: bool,
+}
+
+impl KeptRefusal {
+    /// Whether a view newer than the one applied when the refusal was kept is applied in
+    /// `views`, which clears it.
+    pub fn answered_by(&self, views: &Views) -> bool {
+        views.applied.as_ref().map(|view| view.version) > self.applied_version
+    }
 }
 
 struct CachedViews {

@@ -143,6 +143,7 @@ fn before(model: &ModelRef, ride: bool) -> Before<'_> {
         account_changed: ride,
         request_tokens: 1_000,
         usable_tokens: 168_000,
+        refused: None,
         replanned: false,
     }
 }

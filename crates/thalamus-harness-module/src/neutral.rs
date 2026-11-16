@@ -21,6 +21,7 @@ use cortexkit_role_compaction::view::AppliedView;
 
 pub mod claude_code;
 pub mod counts;
+pub mod length_refusal;
 pub mod notices;
 pub mod opencode2;
 pub mod pi;

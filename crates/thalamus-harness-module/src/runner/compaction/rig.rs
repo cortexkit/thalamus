@@ -419,10 +419,10 @@ impl Rig {
         self.runner = runner;
     }
 
-    /// Set up the session before handing over its window. The whole history can exceed
-    /// the model's usable window, so if the step asks the provider for a view, answer
-    /// with an edit-less view: without one the request is withheld. Clear the scripted
-    /// answer afterwards, so later steps measure only the window explicitly handed over.
+    /// Set up the session before handing over its window. Should the step ask the
+    /// provider for a view for any cause, answer with an edit-less view. Clear the
+    /// scripted answer afterwards, so later steps measure only the window explicitly
+    /// handed over.
     pub async fn set_up(&mut self, system: &str, tools: &str) -> crate::neutral::session::StepPlan {
         self.version += 1;
         self.summary_since = self.version + 1;
@@ -787,8 +787,11 @@ impl Rig {
     }
 }
 
+/// The runner's size estimate decides nothing (compaction contract RD4): a first step
+/// whose history the runner estimates far over the model's usable window goes out whole,
+/// with no ride and no refusal, and a view handed over later applies at the next step.
 #[tokio::test]
-async fn an_oversize_setup_ride_leaves_later_rides_unscripted() {
+async fn an_oversize_first_step_goes_out_without_a_ride_or_refusal() {
     use cortexkit_compaction_view::render::PlanItem;
 
     let shape = Shape::Opencode2;
@@ -802,7 +805,8 @@ async fn an_oversize_setup_ride_leaves_later_rides_unscripted() {
     rig.mc.unrecorded.store(false, Ordering::Relaxed);
     let (system, tools) = surface();
     let plan = rig.set_up(&system, &tools).await;
-    assert_eq!(plan.view_version, Some(1));
+    assert_eq!(plan.view_version, None);
+    assert!(plan.rode.is_empty(), "{:?}", plan.rode);
     assert!(plan.estimate > LIMITS.0 - LIMITS.1);
     let kept: Vec<_> = plan
         .plan
@@ -816,15 +820,13 @@ async fn an_oversize_setup_ride_leaves_later_rides_unscripted() {
     assert_eq!(kept, expected);
     assert_eq!(plan.plan.items.len(), expected.len());
     assert!(plan.plan.drop.is_empty());
-    let rides = rig.mc.calls_to("compaction.ride");
-    assert_eq!(rides.len(), 1, "{rides:?}");
-    assert_eq!(rides[0]["params"]["causes"], json!(["over_limit"]));
+    assert!(rig.mc.calls_to("compaction.ride").is_empty());
     assert!(rig.mc.ride_view.lock().unwrap().is_none());
 
     rig.hand_over(500).await;
     let window = rig.step(&system, &tools).await;
     assert_eq!(window.view_version, Some(2));
-    assert_eq!(rig.mc.calls_to("compaction.ride").len(), 1);
+    assert!(rig.mc.calls_to("compaction.ride").is_empty());
 }
 
 #[tokio::test(start_paused = true)]
