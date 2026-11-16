@@ -534,7 +534,7 @@ impl Runner {
                         .earlier_view_window(session_ref, session, &anchor)
                         .await
                         .map_err(|why| {
-                            self.view_read_refused(session_ref, &[anchor.clone()], why)
+                            self.view_read_refused(session_ref, std::slice::from_ref(&anchor), why)
                         })?,
                 };
                 let Some((rows, entries, base)) = read else {
