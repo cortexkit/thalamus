@@ -17,6 +17,27 @@ async fn send_status(f: &Fixture, id: &str) -> Value {
         .unwrap()
 }
 
+fn retry_aborted(f: &Fixture, held: &SendRecord) -> SendRecord {
+    let reference = owner().session_ref().unwrap();
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            let mut send: SendRecord = tx.send(&held.send_id)?.unwrap();
+            let mut run: RunRecord = tx.run(&send.run_id)?.unwrap();
+            run.state = "interrupted".into();
+            run.ended_at = Some(f.runner.now());
+            tx.put_run(&run.run_id, &run)?;
+            crate::runner::send::redeliver_aborted(&mut send, &reference, "held prompt".into());
+            run.run_id = send.run_id.clone();
+            run.state = "pending".into();
+            run.ended_at = None;
+            tx.put_run(&run.run_id, &run)?;
+            tx.put_send(&send.send_id, &send)?;
+            Ok(send)
+        })
+        .unwrap()
+}
+
 async fn assert_retired(f: &Fixture, send: &SendRecord) {
     let status = send_status(f, "held").await;
     assert_eq!(status["state"], "not_delivered", "{status}");
@@ -128,6 +149,121 @@ async fn host_unavailable_send_handed_at_minute_four_never_times_out() {
     f.runner.sweep().await;
     assert_ne!(send_status(&f, "held").await["state"], "not_delivered");
     assert_eq!(given_to_host(&f, "held prompt"), 1);
+}
+
+#[tokio::test]
+async fn host_unavailable_never_times_out_a_retry_previously_handed_to_any_host() {
+    use thalamus_harness::ledger::{NotSentReason, Timestamp};
+    for (case, previous_state) in [
+        ReceiptState::HandedToHost,
+        ReceiptState::OutcomeUnknown,
+        ReceiptState::NotSent {
+            reason: NotSentReason::HostExitedBeforeLanding,
+        },
+        ReceiptState::HandedToHost,
+        ReceiptState::HandedToHost,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (f, held, _) = unavailable().await;
+        let reference = owner().session_ref().unwrap();
+        let session = f.runner.session(&reference).unwrap().unwrap();
+        let request = Runner::delivery_request(&session, &held, "held prompt").unwrap();
+        {
+            let mut ledger = f.ledger.lock().unwrap();
+            ledger.accept(request, Timestamp(f.runner.now())).unwrap();
+            ledger
+                .transition(
+                    &DeliveryId(held.delivery_id.clone()),
+                    ReceiptState::HandedToHost,
+                    Timestamp(f.runner.now()),
+                )
+                .unwrap();
+            if previous_state != ReceiptState::HandedToHost {
+                ledger
+                    .transition(
+                        &DeliveryId(held.delivery_id.clone()),
+                        previous_state.clone(),
+                        Timestamp(f.runner.now()),
+                    )
+                    .unwrap();
+            }
+        }
+        let retried = retry_aborted(&f, &held);
+        let request = Runner::delivery_request(&session, &retried, "held prompt").unwrap();
+        f.ledger
+            .lock()
+            .unwrap()
+            .accept(request, Timestamp(f.runner.now()))
+            .unwrap();
+        if case == 3 {
+            f.store
+                .with_conn_fenced(|tx| {
+                    tx.execute(
+                            "UPDATE harness_delivery SET receipt='{}' WHERE id=?1",
+                        [&held.delivery_id],
+                    )
+                })
+                .unwrap();
+        } else if case == 4 {
+            f.store
+                .with_conn_fenced(|tx| {
+                    tx.execute(
+                        "DELETE FROM harness_delivery WHERE id=?1",
+                        [&held.delivery_id],
+                    )
+                })
+                .unwrap();
+        }
+        f.clock.store(held.accepted_at + 600_000, Ordering::SeqCst);
+        f.runner.sweep().await;
+        let after = send_record(&f, "held");
+        assert!(
+            after.not_delivered.is_none(),
+            "an earlier handover was {previous_state:?}: {after:?}"
+        );
+        assert_eq!(run_state(&f, &json!(retried.run_id)), "pending");
+        assert_eq!(
+            f.ledger
+                .lock()
+                .unwrap()
+                .record(&DeliveryId(retried.delivery_id))
+                .unwrap()
+                .unwrap()
+                .state,
+            ReceiptState::Accepted
+        );
+    }
+}
+
+#[tokio::test]
+async fn host_unavailable_retry_with_only_never_forwarded_attempts_can_time_out() {
+    use thalamus_harness::ledger::{NotForwarded, Timestamp};
+    let (f, held, _) = unavailable().await;
+    let reference = owner().session_ref().unwrap();
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    let request = Runner::delivery_request(&session, &held, "held prompt").unwrap();
+    {
+        let mut ledger = f.ledger.lock().unwrap();
+        ledger.accept(request, Timestamp(f.runner.now())).unwrap();
+        ledger
+            .refuse_not_forwarded(
+                &DeliveryId(held.delivery_id.clone()),
+                thalamus_harness::contract::DeliverError::TransportUnavailable,
+                NotForwarded {
+                    cause: "host_unreachable".into(),
+                    blocked_by: None,
+                },
+                Timestamp(f.runner.now()),
+            )
+            .unwrap();
+    }
+    let retried = retry_aborted(&f, &held);
+    f.clock.store(held.accepted_at + 300_000, Ordering::SeqCst);
+    f.runner.sweep().await;
+    assert_eq!(send_status(&f, "held").await["state"], "not_delivered");
+    assert_eq!(run_state(&f, &json!(retried.run_id)), "error");
 }
 
 #[tokio::test]

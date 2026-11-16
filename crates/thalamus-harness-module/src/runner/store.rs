@@ -867,6 +867,28 @@ impl Tx<'_> {
         )
         .map_err(ledger_error)
     }
+
+    /// Every retained delivery under a send's stable id stem, including earlier
+    /// hand-over attempts. Decode failures are not evidence of an unsent prompt.
+    pub fn deliveries_under(
+        &self,
+        stem: &str,
+    ) -> rusqlite::Result<Vec<thalamus_harness::ledger::Receipt>> {
+        let mut query = self
+            .tx
+            .prepare("SELECT id FROM harness_delivery WHERE id >= ?1 AND id < ?2 ORDER BY id")?;
+        let ids = query
+            .query_map(params![format!("{stem}:"), format!("{stem};")], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        ids.into_iter()
+            .map(|id| {
+                self.delivery_receipt(&id)?
+                    .ok_or(rusqlite::Error::InvalidQuery)
+            })
+            .collect()
+    }
     /// Make sure delivery `id` can never reach a host, in this transaction, for a write
     /// that ends its send as never delivered: an `accepted` receipt (held, never handed
     /// over) becomes `not_sent`. A delivery already handed to a host can't be taken back

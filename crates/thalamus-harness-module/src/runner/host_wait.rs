@@ -11,6 +11,65 @@ pub(crate) struct HostWait {
     cause: String,
 }
 
+/// A fresh delivery id does not erase an earlier hand-over. Require retained proof
+/// for every earlier retry generation; a gap or an unreadable receipt is not proof.
+fn earlier_attempts_proven(
+    base: &str,
+    current: &str,
+    receipts: &[thalamus_harness::ledger::Receipt],
+) -> bool {
+    let Some(mut stem) = current
+        .strip_suffix(":start")
+        .or_else(|| current.strip_suffix(":join"))
+        .map(str::to_owned)
+    else {
+        return false;
+    };
+    while stem != base {
+        let Some((prefix, attempt)) = stem.rsplit_once(':') else {
+            return false;
+        };
+        let previous = if attempt == "again" {
+            prefix.to_owned()
+        } else if let Some(number) = attempt
+            .strip_prefix("again")
+            .and_then(|n| n.parse::<u64>().ok())
+        {
+            match number {
+                0 | 1 => return false,
+                2 => format!("{prefix}:again"),
+                n => format!("{prefix}:again{}", n - 1),
+            }
+        } else if let Some(number) = attempt
+            .strip_prefix('r')
+            .and_then(|n| n.parse::<u64>().ok())
+        {
+            match number {
+                0 => return false,
+                1 => prefix.to_owned(),
+                n => format!("{prefix}:r{}", n - 1),
+            }
+        } else {
+            return false;
+        };
+        if !receipts.iter().any(|receipt| {
+            receipt.request.delivery_id.0 == format!("{previous}:start")
+                || receipt.request.delivery_id.0 == format!("{previous}:join")
+        }) {
+            return false;
+        }
+        stem = previous;
+    }
+    receipts
+        .iter()
+        .filter(|receipt| receipt.request.delivery_id.0 != current)
+        .all(|receipt| {
+            receipt.state == ReceiptState::Accepted
+                || (matches!(receipt.state, ReceiptState::NotSent { .. })
+                    && receipt.not_forwarded.is_some())
+        })
+}
+
 impl Runner {
     #[cfg(test)]
     pub(crate) fn hold_host_handover_for_test(&self, reference: &str) {
@@ -109,6 +168,15 @@ impl Runner {
                 if !unhanded {
                     continue;
                 }
+                let base = format!(
+                    "{DELIVERY_PREFIX}{reference}:{}:{}",
+                    session.lineage_no,
+                    super::send::short(&send.send_id)
+                );
+                let attempts = tx.deliveries_under(&base)?;
+                if !earlier_attempts_proven(&base, &send.delivery_id, &attempts) {
+                    continue;
+                }
                 let run = runs.iter().find(|run| run.run_id == send.run_id);
                 let joining = send.delivery == "steer"
                     && run.is_some_and(|run| run.state == "active" && run.send_id != send.send_id);
@@ -139,6 +207,16 @@ impl Runner {
                     continue;
                 }
                 let cause = wait.cause.clone();
+                for earlier in attempts
+                    .iter()
+                    .filter(|receipt| receipt.request.delivery_id.0 != send.delivery_id)
+                {
+                    if let store::Retired::Now(notice) =
+                        tx.retire_unhanded(&ledger, &earlier.request.delivery_id.0, now)?
+                    {
+                        notices.push(notice);
+                    }
+                }
                 let retired = if receipt.is_none() {
                     let Some(request) = send
                         .prompt
