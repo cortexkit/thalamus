@@ -543,9 +543,6 @@ pub(crate) fn open_runner(
     // recorded without their payer.
     match crate::payer::Payer::open(root, Some(routes.management_transport("astrocyte"))) {
         Ok(payer) => {
-            if payer.start_bus(bus, health).is_err() {
-                tracing::warn!(target: "fact_events", reason="payer_publisher_start", "payer event publisher did not start");
-            }
             if let Err(error) = runner.enable_payer(payer) {
                 tracing::error!(target: "payer", %error, "the payer store didn't start; requests go without payer rows");
             }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::session_events::{PAYER_ROW, ROUTE_FACT};
+use crate::session_events::ROUTE_FACT;
 use async_trait::async_trait;
 use sha2::Digest;
 use std::sync::{atomic::AtomicBool, Mutex};
@@ -261,132 +261,10 @@ async fn route_preserves_missing_headers_and_future_decimal_anthropic_readings()
     assert_eq!(publisher.snapshot()["call_only"], json!({}));
 }
 
-fn payer_row() -> crate::payer::report::Row {
-    serde_json::from_value(
-        json!({"attempt_id":"attempt-1","harness":"opencode","session":"session-1",
-        "request_kind":"main","step_ref":"msg-1","provider":"anthropic","model":"claude-sonnet-4-6",
-        "auth_selection":"credential-1","account_ref":"account-1","outcome":"completed",
-        "usage_json":"{\"cache_write_5m_tokens\":8192,\"cache_write_1h_tokens\":16384}"}),
-    )
-    .unwrap()
-}
-
 #[tokio::test]
-async fn payer_rollback_never_leaves_a_bus_event() {
-    let temp = tempfile::tempdir().unwrap();
-    let (store, high_water) = crate::payer::store::open(&temp.path().join("payer.db")).unwrap();
-    store.with_conn_fenced(|tx| tx.execute_batch("CREATE TRIGGER reject_second BEFORE INSERT ON payer_record WHEN NEW.attempt_id='reject' BEGIN SELECT RAISE(ABORT,'rejected'); END;")).unwrap();
-    let first = payer_row();
-    let second = crate::payer::report::Row {
-        attempt_id: "reject".into(),
-        ..first.clone()
-    };
-    let publisher = Publisher::open(store.clone(), PAYER_ROW).unwrap();
-    publisher.set_running_for_test(true);
-    assert!(crate::payer::store::insert(
-        &store,
-        &high_water,
-        &[first, second],
-        100,
-        Some(&publisher)
-    )
-    .is_err());
-    let bus = FakeBus::default();
-    assert!(!publisher.flush_batch(&bus).await);
-    assert!(bus.sent.lock().unwrap().is_empty());
-    let records = store
-        .with_read(|conn| {
-            conn.query_row("SELECT count(*) FROM payer_record", [], |r| {
-                r.get::<_, u64>(0)
-            })
-        })
-        .unwrap();
-    assert_eq!(records, 0);
-}
-
-#[tokio::test]
-async fn payer_event_is_exact_committed_row_and_bus_failure_never_fails_insert() {
-    let temp = tempfile::tempdir().unwrap();
-    let (store, high_water) = crate::payer::store::open(&temp.path().join("payer.db")).unwrap();
-    store.with_conn_fenced(|tx| {
-        tx.execute("UPDATE payer_meta SET value='0123456789abcdef0123456789abcdef' WHERE key='incarnation'", [])?;
-        Ok(())
-    }).unwrap();
-    let publisher = Publisher::open(store.clone(), PAYER_ROW).unwrap();
-    publisher.set_running_for_test(true);
-    let bus = FakeBus::default();
-    bus.down.store(true, Ordering::Relaxed);
-    let row = payer_row();
-    assert_eq!(
-        crate::payer::store::insert(
-            &store,
-            &high_water,
-            std::slice::from_ref(&row),
-            100,
-            Some(&publisher)
-        )
-        .unwrap()
-        .new,
-        1
-    );
-    assert!(!publisher.flush_batch(&bus).await);
-    assert_eq!(
-        crate::payer::store::insert(&store, &high_water, &[row], 101, Some(&publisher))
-            .unwrap()
-            .new,
-        0
-    );
-    drop(publisher);
-    let restarted = Publisher::open(store.clone(), PAYER_ROW).unwrap();
-    bus.down.store(false, Ordering::Relaxed);
-    assert!(restarted.flush_batch(&bus).await);
-    assert!(!restarted.flush_batch(&bus).await);
-    let sent = bus.sent.lock().unwrap();
-    assert_eq!(sent.len(), 1);
-    assert_eq!(
-        sent[0].subject("acct1").unwrap(),
-        "ck.acct1.event.thalamus-harness.payer_row.v1"
-    );
-    assert_eq!(sent[0].headers()["Nats-Msg-Id"], "attempt-1");
-    let body: Value = serde_json::from_str(&sent[0].body).unwrap();
-    let mut expected = store
-        .with_read(|conn| {
-            conn.query_row("SELECT * FROM payer_record", [], |r| {
-                let mut fields = serde_json::Map::new();
-                for (index, name) in r.as_ref().column_names().iter().enumerate() {
-                    let value = match r.get_ref(index)? {
-                        rusqlite::types::ValueRef::Null => Value::Null,
-                        rusqlite::types::ValueRef::Integer(n) => n.into(),
-                        rusqlite::types::ValueRef::Text(text) => {
-                            String::from_utf8(text.to_vec()).unwrap().into()
-                        }
-                        _ => panic!("payer column has unexpected type"),
-                    };
-                    fields.insert((*name).into(), value);
-                }
-                Ok(Value::Object(fields))
-            })
-        })
-        .unwrap();
-    expected["incarnation"] = crate::payer::store::incarnation(&store).unwrap().into();
-    assert_eq!(body, expected);
-    assert_eq!(body["seq"], 1);
-    assert_eq!(body["recorded_at_ms"], 100);
-    assert_eq!(
-        body["incarnation"],
-        crate::payer::store::incarnation(&store).unwrap()
-    );
-    assert_eq!(body["attempt_id"], "attempt-1");
-    assert_eq!(body["provider_request_id"], Value::Null);
-    assert_eq!(body["usage_json"], payer_row().usage_json.unwrap());
-    record_vector("bus-payer-row-v1", "main", &sent[0]);
-}
-
-#[tokio::test]
-async fn route_event_vector_and_independent_kinds() {
+async fn route_event_vector_survives_bus_failure() {
     let store = store("fact-vector");
     let route_publisher = Publisher::open(store.clone(), ROUTE_FACT).unwrap();
-    let payer_publisher = Publisher::open(store.clone(), PAYER_ROW).unwrap();
     let params = json!({"event_id":"admission-1:1:attempt","admission_id":"admission-1","kind":"attempt",
         "run_id":"run-1","served_account_id":"account-1","credential_id":"credential-1","attempt_outcome":{"status":"served"}});
     store
@@ -396,18 +274,16 @@ async fn route_event_vector_and_independent_kinds() {
                 "admission-1:1:attempt",
                 "route.account_observe",
                 &params,
-            )?;
-            queue(tx, &Notice::fact(PAYER_ROW, "payer-1".into(), "{}".into()))
+            )
         })
         .unwrap();
     let down = FakeBus::default();
     down.down.store(true, Ordering::Relaxed);
     assert!(!route_publisher.flush_batch(&down).await);
     let up = FakeBus::default();
-    assert!(payer_publisher.flush_batch(&up).await);
     assert!(route_publisher.flush_batch(&up).await);
     let sent = up.sent.lock().unwrap();
-    record_vector("bus-route-fact-v1", "typed-success", &sent[1]);
+    record_vector("bus-route-fact-v1", "typed-success", &sent[0]);
 }
 
 fn queue_rows(store: &SqliteStore, kind: &str, start: usize, count: usize) {
@@ -620,7 +496,6 @@ fn skipped_facts_keep_durable_counts_and_warn_once_per_reason_per_hour() {
 fn pending_is_capped_per_kind_with_persistent_drop_counts_and_hourly_warnings() {
     let store = store("fact-cap");
     let route_publisher = Publisher::open(store.clone(), ROUTE_FACT).unwrap();
-    let payer_publisher = Publisher::open(store.clone(), PAYER_ROW).unwrap();
     let logs = Logs::default();
     let subscriber = tracing_subscriber::fmt()
         .without_time()
@@ -650,7 +525,6 @@ fn pending_is_capped_per_kind_with_persistent_drop_counts_and_hourly_warnings() 
         store
             .with_conn_fenced(|tx| {
                 queue(tx, &Notice::fact(ROUTE_FACT, "extra-2".into(), "{}".into()))?;
-                queue(tx, &Notice::fact(PAYER_ROW, "payer-1".into(), "{}".into()))?;
                 route(
                     tx,
                     "unsafe",
@@ -679,9 +553,6 @@ fn pending_is_capped_per_kind_with_persistent_drop_counts_and_hourly_warnings() 
         route_publisher.snapshot()["call_only"],
         json!({"header_shape":1})
     );
-    assert_eq!(payer_publisher.snapshot()["pending"], 1);
-    assert_eq!(payer_publisher.snapshot()["dropped"], 0);
-    assert_eq!(payer_publisher.snapshot()["call_only"], json!({}));
     let oldest: String = store
         .with_read(|conn| {
             conn.query_row(
@@ -708,7 +579,6 @@ fn pending_is_capped_per_kind_with_persistent_drop_counts_and_hourly_warnings() 
     health.storage(None);
     health.connected(true);
     health.fact_events(route_publisher);
-    health.fact_events(payer_publisher);
     let (status, _, metrics) = health.report();
     assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
     assert_eq!(metrics["components"][ROUTE_FACT]["pending"], 50_000);
@@ -717,68 +587,6 @@ fn pending_is_capped_per_kind_with_persistent_drop_counts_and_hourly_warnings() 
         metrics["components"][ROUTE_FACT]["call_only"],
         json!({"header_shape":1})
     );
-    assert_eq!(metrics["components"][PAYER_ROW]["pending"], 1);
-    assert_eq!(metrics["components"][PAYER_ROW]["dropped"], 0);
-    assert_eq!(metrics["components"][PAYER_ROW]["call_only"], json!({}));
-}
-
-#[test]
-fn payer_pending_cap_does_not_evict_routing_facts() {
-    let store = store("payer-fact-cap");
-    let payer = Publisher::open(store.clone(), PAYER_ROW).unwrap();
-    let routing = Publisher::open(store.clone(), ROUTE_FACT).unwrap();
-    queue_rows(&store, ROUTE_FACT, 0, 1);
-    queue_rows(&store, PAYER_ROW, 0, PENDING_CAP as usize + 1);
-    assert_eq!(payer.snapshot()["pending"], 50_000);
-    assert_eq!(payer.snapshot()["dropped"], 1);
-    assert_eq!(routing.snapshot()["pending"], 1);
-    assert_eq!(routing.snapshot()["dropped"], 0);
-    let kept:bool=store.with_read(|conn|conn.query_row("SELECT EXISTS(SELECT 1 FROM harness_fact_outbox WHERE event_name=?1 AND event_id='row-0')",[ROUTE_FACT],|r|r.get(0))).unwrap();
-    assert!(kept);
-}
-
-#[test]
-fn payer_rows_queue_only_with_an_attached_running_drainer() {
-    let temp = tempfile::tempdir().unwrap();
-    let (store, high_water) = crate::payer::store::open(&temp.path().join("payer.db")).unwrap();
-    let payer = crate::payer::Payer::with(
-        store.clone(),
-        high_water,
-        None,
-        Box::new(|| 100),
-        Default::default(),
-    );
-    let insert = |id: &str| {
-        payer
-            .insert(&[crate::payer::report::Row {
-                attempt_id: id.into(),
-                ..payer_row()
-            }])
-            .unwrap()
-    };
-    assert_eq!(insert("unattached"), 1);
-    let publisher = Publisher::open(store.clone(), PAYER_ROW).unwrap();
-    payer.attach_events(&publisher);
-    assert_eq!(insert("not-started"), 1);
-    assert_eq!(publisher.snapshot()["pending"], 0);
-    publisher.set_running_for_test(true);
-    assert_eq!(insert("running"), 1);
-    assert_eq!(publisher.snapshot()["pending"], 1);
-    publisher.set_running_for_test(false);
-    assert_eq!(insert("stopped"), 1);
-    assert_eq!(publisher.snapshot()["pending"], 1);
-    drop(publisher);
-    assert_eq!(insert("detached"), 1);
-    let count: u64 = store
-        .with_read(|conn| conn.query_row("SELECT count(*) FROM payer_record", [], |r| r.get(0)))
-        .unwrap();
-    assert_eq!(count, 5);
-    let queued: u64 = store
-        .with_read(|conn| {
-            conn.query_row("SELECT count(*) FROM harness_fact_outbox", [], |r| r.get(0))
-        })
-        .unwrap();
-    assert_eq!(queued, 1);
 }
 
 fn record_vector(folder: &str, case: &str, notice: &Notice) {

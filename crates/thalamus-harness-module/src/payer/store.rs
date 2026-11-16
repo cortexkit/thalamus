@@ -93,6 +93,15 @@ pub(crate) fn open(path: &Path) -> Result<(Arc<SqliteStore>, Arc<HighWater>), cr
         return Err("payer store schema ahead".into());
     }
     crate::fact_events::enable(&store)?;
+    // Payer bus facts have no reader. A rollback build would only publish these
+    // queued copies to a subject with no consumer; Astrocyte reads payer_record directly.
+    store.with_conn_fenced(|tx| {
+        tx.execute(
+            "DELETE FROM harness_fact_outbox WHERE event_name='payer_row'",
+            [],
+        )?;
+        Ok(())
+    })?;
     let handle = thalamus_high_water::check(
         &store,
         &thalamus_high_water::Config::new(crate::MODULE_ID, path, FAMILIES),
@@ -199,7 +208,6 @@ pub(crate) fn insert(
     high_water: &HighWater,
     rows: &[Row],
     now_ms: u64,
-    events: Option<&crate::fact_events::Publisher>,
 ) -> Result<Inserted, crate::Error> {
     let mut failure = None;
     let mut reused = Vec::new();
@@ -231,23 +239,6 @@ pub(crate) fn insert(
                 ],
             )?;
             written += new;
-            // No bus means no attached, running drainer. Credential outages leave
-            // that drainer attached, so its bounded queue still receives rows.
-            if new == 1 && events.is_some_and(|p|p.is_running()) {
-                let seq = tx.last_insert_rowid();
-                let incarnation: String = tx.query_row("SELECT value FROM payer_meta WHERE key='incarnation'", [], |r| r.get(0))?;
-                let body = serde_json::json!({
-                    "incarnation": incarnation, "seq": seq, "attempt_id":row.attempt_id,
-                    "harness":row.harness,"session":row.session,"request_kind":row.request_kind,
-                    "step_ref":row.step_ref,"recorded_at_ms":now_ms as i64,"provider":row.provider,
-                    "model":row.model,"charge_basis":row.charge_basis,"auth_selection":row.auth_selection,
-                    "account_ref":row.account_ref,"outcome":row.outcome,
-                    "provider_request_id":row.provider_request_id,"provider_response_id":row.provider_response_id,
-                    "usage_json":row.usage_json
-                }).to_string();
-                crate::fact_events::queue(tx, &crate::session_events::Notice::fact(
-                    crate::session_events::PAYER_ROW, row.attempt_id.clone(), body))?;
-            }
             if new == 0 {
                 reused.extend(other_request(tx, row)?);
             }

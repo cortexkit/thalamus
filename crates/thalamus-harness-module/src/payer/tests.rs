@@ -596,14 +596,7 @@ fn the_store_is_created_with_the_contracts_tables_and_an_incarnation() {
         .unwrap();
     assert_eq!(version, "1");
     assert_eq!(
-        store::insert(
-            &db,
-            &high_water,
-            &[row("a", "ses_1"), row("a", "ses_1")],
-            7,
-            None
-        )
-        .unwrap(),
+        store::insert(&db, &high_water, &[row("a", "ses_1"), row("a", "ses_1")], 7).unwrap(),
         store::Inserted {
             new: 1,
             reused: Vec::new()
@@ -613,7 +606,7 @@ fn the_store_is_created_with_the_contracts_tables_and_an_incarnation() {
     let mut other_reply = row("a", "ses_1");
     other_reply.provider_response_id = Some("another reply".into());
     let offered = [row("a", "ses_2"), other_reply];
-    let inserted = store::insert(&db, &high_water, &offered, 8, None).unwrap();
+    let inserted = store::insert(&db, &high_water, &offered, 8).unwrap();
     assert_eq!(inserted.new, 0);
     assert_eq!(
         inserted
@@ -645,6 +638,85 @@ fn the_store_is_created_with_the_contracts_tables_and_an_incarnation() {
     );
 }
 
+#[test]
+fn opening_payer_store_discards_retired_bus_rows_only_and_is_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let incarnation = {
+        let (db, high_water) = payer_in(dir.path());
+        store::declare(&db, "opencode", "ses_1", Some("owner"), 1).unwrap();
+        store::insert(&db, &high_water, &[row("a", "ses_1")], 2).unwrap();
+        // Seed the copies an older publisher could have left, including acknowledged
+        // rows. Routing copies in the same table must survive the payer cleanup.
+        db.with_conn_fenced(|tx| {
+            tx.execute_batch(
+                "INSERT INTO harness_fact_outbox(event_name,event_id,body,published,published_at_ms)
+                 VALUES ('payer_row','pending-payer','{}',0,NULL),
+                        ('payer_row','acked-payer','',1,3),
+                        ('route_fact','pending-route','{\"op\":\"route.account_observe\"}',0,NULL),
+                        ('route_fact','acked-route','',1,3);",
+            )
+        })
+        .unwrap();
+        let incarnation = store::incarnation(&db).unwrap();
+        high_water.close().unwrap();
+        incarnation
+    };
+    for _ in 0..2 {
+        let (db, high_water) = payer_in(dir.path());
+        let queued = db
+            .with_read(|conn| {
+                let mut statement = conn.prepare(
+                    "SELECT event_name,event_id,body,published,published_at_ms
+                     FROM harness_fact_outbox ORDER BY seq",
+                )?;
+                let rows = statement
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, u64>(3)?,
+                            r.get::<_, Option<u64>>(4)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>();
+                rows
+            })
+            .unwrap();
+        assert_eq!(
+            queued,
+            vec![
+                (
+                    "route_fact".into(),
+                    "pending-route".into(),
+                    r#"{"op":"route.account_observe"}"#.into(),
+                    0,
+                    None,
+                ),
+                (
+                    "route_fact".into(),
+                    "acked-route".into(),
+                    "".into(),
+                    1,
+                    Some(3)
+                ),
+            ],
+            "only the retired payer bus copies are deleted on open"
+        );
+        assert_eq!(count(&db, "payer_record"), 1);
+        assert_eq!(count(&db, "payer_session"), 1);
+        assert_eq!(store::incarnation(&db).unwrap(), incarnation);
+        assert_eq!(
+            store::insert(&db, &high_water, &[row("a", "ses_1")], 4)
+                .unwrap()
+                .new,
+            0,
+            "cleanup keeps the original payer row"
+        );
+        high_water.close().unwrap();
+    }
+}
+
 /// A restore of an older copy of the payer store gives it a new incarnation, so
 /// Astrocyte reads it again from the lowest `seq`, and numbers past the rows the copy
 /// lost.
@@ -655,7 +727,7 @@ fn a_restored_older_copy_gets_a_new_incarnation() {
     let copy = dir.path().join("copy.db");
     let first = {
         let (db, high_water) = payer_in(dir.path());
-        store::insert(&db, &high_water, &[row("a", "ses_1")], 1, None).unwrap();
+        store::insert(&db, &high_water, &[row("a", "ses_1")], 1).unwrap();
         high_water.close().unwrap();
         let source = rusqlite::Connection::open(&path).unwrap();
         let mut target = rusqlite::Connection::open(&copy).unwrap();
@@ -668,7 +740,7 @@ fn a_restored_older_copy_gets_a_new_incarnation() {
     {
         let (db, high_water) = payer_in(dir.path());
         let rows: Vec<Row> = (0..5).map(|n| row(&format!("b{n}"), "ses_1")).collect();
-        store::insert(&db, &high_water, &rows, 2, None).unwrap();
+        store::insert(&db, &high_water, &rows, 2).unwrap();
         high_water.close().unwrap();
     }
     // Put the older copy back in place, as a restore does.
@@ -680,7 +752,7 @@ fn a_restored_older_copy_gets_a_new_incarnation() {
     assert!(high_water.report().scrubbed, "{:?}", high_water.report());
     let restored = store::incarnation(&db).unwrap();
     assert_ne!(restored, first, "the restored copy has a new incarnation");
-    store::insert(&db, &high_water, &[row("c", "ses_1")], 3, None).unwrap();
+    store::insert(&db, &high_water, &[row("c", "ses_1")], 3).unwrap();
     let seq: i64 = db
         .with_read(|c| {
             c.query_row(
@@ -710,9 +782,9 @@ fn rows_of_done_sessions_go_only_once_the_watermark_passes_them() {
     let (db, high_water) = payer_in(dir.path());
     store::declare(&db, "opencode", "ses_done", Some("astrocyte-test"), 500).unwrap();
     store::declare(&db, "opencode", "ses_live", None, 500).unwrap();
-    store::insert(&db, &high_water, &[row("a", "ses_done")], 1_000, None).unwrap();
-    store::insert(&db, &high_water, &[row("b", "ses_done")], 2_000, None).unwrap();
-    store::insert(&db, &high_water, &[row("c", "ses_live")], 1_000, None).unwrap();
+    store::insert(&db, &high_water, &[row("a", "ses_done")], 1_000).unwrap();
+    store::insert(&db, &high_water, &[row("b", "ses_done")], 2_000).unwrap();
+    store::insert(&db, &high_water, &[row("c", "ses_live")], 1_000).unwrap();
     let done = vec![("opencode".to_owned(), "ses_done".to_owned())];
     assert_eq!(store::delete_read(&db, &done, 1_000 + 59_999).unwrap(), 0);
     assert_eq!(count(&db, "payer_record"), 3);

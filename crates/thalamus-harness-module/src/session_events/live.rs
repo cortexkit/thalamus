@@ -327,7 +327,7 @@ impl Connection for NatsConnection {
     }
 }
 
-/// Content-free step hints and durable routing/payer facts carry their JSON bodies.
+/// Content-free step hints and durable routing facts carry their JSON bodies.
 /// A lifecycle event goes on the bus as a notice: headers and an empty payload. Its body
 /// stays behind `events_get`'s access check, since every subscriber in the account can
 /// read the bus, and consumers refuse a lifecycle notice that carries one. Its headers name the
@@ -354,17 +354,19 @@ mod tests {
     #[test]
     fn durable_fact_wire_carries_exact_body_and_only_id_digest_headers() {
         use sha2::{Digest, Sha256};
-        for name in [super::super::ROUTE_FACT, super::super::PAYER_ROW] {
-            let notice = super::Notice::fact(name, "event-1".into(), r#"{"count":1}"#.into());
-            let (headers, body) = super::wire(&notice);
-            assert_eq!(body.as_ref(), br#"{"count":1}"#);
-            assert_eq!(headers.len(), 2);
-            assert_eq!(headers.get("Nats-Msg-Id").unwrap().as_str(), "event-1");
-            assert_eq!(
-                headers.get("Ck-Content-Digest").unwrap().as_str(),
-                format!("{:x}", Sha256::digest(body))
-            );
-        }
+        let notice = super::Notice::fact(
+            super::super::ROUTE_FACT,
+            "event-1".into(),
+            r#"{"count":1}"#.into(),
+        );
+        let (headers, body) = super::wire(&notice);
+        assert_eq!(body.as_ref(), br#"{"count":1}"#);
+        assert_eq!(headers.len(), 2);
+        assert_eq!(headers.get("Nats-Msg-Id").unwrap().as_str(), "event-1");
+        assert_eq!(
+            headers.get("Ck-Content-Digest").unwrap().as_str(),
+            format!("{:x}", Sha256::digest(body))
+        );
     }
     use super::*;
     use std::sync::{
