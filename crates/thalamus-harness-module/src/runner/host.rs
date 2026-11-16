@@ -225,6 +225,12 @@ pub trait Host: Send + Sync {
     fn opencode2(&self) -> Option<&crate::opencode2::Opencode2Host> {
         None
     }
+    /// What serves fork answers on this host's sessions (`runner::fork`); `None` from a
+    /// host that serves none.
+    #[allow(private_interfaces)]
+    fn fork_host(&self) -> Option<&dyn crate::runner::fork::ForkHost> {
+        None
+    }
     /// How this host takes a steer for its running turn.
     fn steer_handoff(&self) -> SteerHandoff {
         SteerHandoff::Staged

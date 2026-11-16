@@ -373,6 +373,12 @@ impl Tx<'_> {
         self.payer_flush(None)
     }
 
+    /// Queue the payer row of a fork's model request that no transcript or billing report
+    /// covers: its host billed it from the answer itself (`runner::fork`).
+    pub(crate) fn payer_fork_answer(&self, row: &Row) -> rusqlite::Result<()> {
+        self.payer_out(std::slice::from_ref(row))
+    }
+
     fn opencode2_step(&self, payer: &Payer, mid: &str, row: &Value) -> rusqlite::Result<StepCache> {
         let groups = matching::groups(self.payer_queued()?);
         let row = RowCounts::opencode2(row);

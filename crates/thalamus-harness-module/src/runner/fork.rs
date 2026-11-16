@@ -58,13 +58,6 @@ const ANSWERS_KEPT_MS: u64 = 3_600_000;
 /// answered `model_error`.
 const ASK_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// How often an ask looks whether the fork's session finished its turn.
-const ASK_POLL: std::time::Duration = std::time::Duration::from_millis(100);
-
-/// How long an ask waits for the fork's session to start its turn before it takes the
-/// turn as never started.
-const START_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// The step refusal of a second model request in one ask: OpenCode carrying on after a
 /// tool call, which a fork never runs.
 pub(crate) const STEP_LIMIT: &str = "fork_step_limit";
@@ -297,15 +290,96 @@ pub(crate) struct Decided {
     pub reply: ForkAskReply,
     pub kept: Vec<String>,
     pub ends: bool,
+    /// The payer row the fork's model request is billed with, written in the same store
+    /// write as the answer. Only a host whose fork requests no other reader bills sets it.
+    pub payer: Option<crate::payer::report::Row>,
+}
+
+/// How a fork's one model request ended, as its host saw it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReplyFinish {
+    /// The model finished its answer.
+    EndTurn,
+    /// The provider cut the answer at its output limit.
+    MaxTokens,
+    /// The model asked for a tool, which a fork never runs.
+    ToolCall,
+    /// The request failed, or never got an answer.
+    ModelError,
+}
+
+/// What a fork's model request came to, whichever host made it: the answer's text (for
+/// a tool call, the text before the call), how it finished, and its usage. [`decide_reply`]
+/// turns it into the stored answer, so the rules for the branch and the fork's end are
+/// the same on every host.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ForkReply {
+    pub text: String,
+    pub finish: ReplyFinish,
+    pub usage: RunUsage,
+    /// The host's own ids of the answer's messages that join the fork's branch after the
+    /// question when the answer does (OpenCode 2's stored rows); empty where the host keeps
+    /// none.
+    pub messages: Vec<String>,
+    /// The payer row for the request, when the host bills it itself.
+    pub payer: Option<crate::payer::report::Row>,
+}
+
+impl ForkReply {
+    /// A request that came to nothing usable: no text, and the usage it reported.
+    pub(crate) fn failed(usage: RunUsage) -> Self {
+        Self {
+            text: String::new(),
+            finish: ReplyFinish::ModelError,
+            usage,
+            messages: Vec::new(),
+            payer: None,
+        }
+    }
+}
+
+/// Decide an ask from what its model request came to. The question is the branch entry
+/// `question`. A tool call answers with the text before the call, `tool_call_refused`,
+/// and ends the fork; a failed request answers `model_error` with no text, and neither
+/// the question nor a partial answer joins the branch; any other reply answers its text,
+/// `max_tokens` when the provider cut it at its output limit.
+pub(crate) fn decide_reply(question: &str, reply: ForkReply) -> Decided {
+    let kept = || {
+        let mut kept = vec![question.to_owned()];
+        kept.extend(reply.messages.iter().cloned());
+        kept
+    };
+    let (answer, finish, kept, ends) = match reply.finish {
+        ReplyFinish::ToolCall => (
+            reply.text.clone(),
+            ForkFinish::ToolCallRefused,
+            kept(),
+            true,
+        ),
+        ReplyFinish::EndTurn => (reply.text.clone(), ForkFinish::EndTurn, kept(), false),
+        ReplyFinish::MaxTokens => (reply.text.clone(), ForkFinish::MaxTokens, kept(), false),
+        ReplyFinish::ModelError => (String::new(), ForkFinish::ModelError, Vec::new(), false),
+    };
+    Decided {
+        reply: ForkAskReply::new(answer, finish, reply.usage),
+        kept,
+        ends,
+        payer: reply.payer,
+    }
 }
 
 /// Decide an ask from the rows the fork's session stored after its question
-/// (`question_mid`), oldest first. Every finished model step adds its usage. A reply
-/// holding a tool call answers with the text before the call, `tool_call_refused`, and
-/// ends the fork; a failed turn answers `model_error` with no text, and neither the
-/// question nor the partial answer joins the branch; any other reply answers its text,
-/// `max_tokens` when the provider cut it at its output limit.
+/// (`question_mid`), oldest first, by [`rows_reply`] and [`decide_reply`].
+#[cfg(test)]
 pub(crate) fn decide(question_mid: &str, rows: &[Value]) -> Decided {
+    decide_reply(question_mid, rows_reply(rows))
+}
+
+/// What the rows an OpenCode 2 fork's child session stored after its question came to,
+/// oldest first. Every finished model step adds its usage. The first reply holding a
+/// tool call is the answer, up to the call; otherwise the last reply is, when it
+/// completed without an error; anything else failed.
+pub(crate) fn rows_reply(rows: &[Value]) -> ForkReply {
     let assistants: Vec<&Value> = rows
         .iter()
         .filter(|row| row["type"] == "assistant")
@@ -332,12 +406,12 @@ pub(crate) fn decide(question_mid: &str, rows: &[Value]) -> Decided {
         Some((*row, at))
     });
     if let Some((row, at)) = tool {
-        let mut kept = vec![question_mid.to_owned()];
-        kept.extend(row["id"].as_str().map(str::to_owned));
-        return Decided {
-            reply: ForkAskReply::new(row_text(row, Some(at)), ForkFinish::ToolCallRefused, usage),
-            kept,
-            ends: true,
+        return ForkReply {
+            text: row_text(row, Some(at)),
+            finish: ReplyFinish::ToolCall,
+            usage,
+            messages: row["id"].as_str().map(str::to_owned).into_iter().collect(),
+            payer: None,
         };
     }
     match assistants.last() {
@@ -346,36 +420,109 @@ pub(crate) fn decide(question_mid: &str, rows: &[Value]) -> Decided {
                 && row["time"]["completed"].is_number() =>
         {
             let finish = if row["finish"] == "length" {
-                ForkFinish::MaxTokens
+                ReplyFinish::MaxTokens
             } else {
-                ForkFinish::EndTurn
+                ReplyFinish::EndTurn
             };
-            let mut kept = vec![question_mid.to_owned()];
-            kept.extend(
-                assistants
+            ForkReply {
+                text: row_text(row, None),
+                finish,
+                usage,
+                messages: assistants
                     .iter()
-                    .filter_map(|row| row["id"].as_str().map(str::to_owned)),
-            );
-            Decided {
-                reply: ForkAskReply::new(row_text(row, None), finish, usage),
-                kept,
-                ends: false,
+                    .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                    .collect(),
+                payer: None,
             }
         }
-        _ => Decided {
-            reply: ForkAskReply::new("", ForkFinish::ModelError, usage),
-            kept: Vec::new(),
-            ends: false,
-        },
+        _ => ForkReply::failed(usage),
     }
 }
 
+/// What a fork needs of the host serving its head: the OpenCode 2 server, or the Pi the
+/// head runs in. Everything else about a fork (its records, admission, claims, ask records,
+/// idle clock, retention and refusals) is the same on every host.
+#[async_trait::async_trait]
+pub(crate) trait ForkHost: Send + Sync {
+    /// The questions this host's forks are asking now, and the forks' clock.
+    fn forks(&self) -> &Arc<Forks>;
+
+    /// The fork's own session for a new fork whose id ends in `id`: the session its
+    /// model request is made and billed under.
+    fn fork_session(&self, id: &str) -> String;
+
+    /// The branch entry that stands for ask `ask_id`'s question.
+    fn question_entry(&self, ask_id: &str) -> String;
+
+    /// The model the head's newest request went to, as OpenCode names a model
+    /// (`{providerID, id, variant?}`); `None` when the host can't say.
+    async fn session_model(&self, session: &SessionRecord, head: &str) -> Option<Value>;
+
+    /// What the host needs before the fork's first question. `record` is stored by then;
+    /// a refusal drops it again.
+    async fn prepare(
+        &self,
+        runner: &Runner,
+        session: &SessionRecord,
+        record: &ForkRecord,
+    ) -> Result<(), Refusal>;
+
+    /// The flight of the attempt `record` of ask `ask_id`, whose question is `question`.
+    fn flight(
+        &self,
+        runner: &Runner,
+        fork: &ForkRecord,
+        ask_id: &str,
+        question: &str,
+        record: &FlightRecord,
+    ) -> Arc<Flight>;
+
+    /// Make the attempt's one model request and answer what it came to, or why it was
+    /// refused before any model call.
+    async fn turn(
+        &self,
+        runner: &Runner,
+        fork: &ForkRecord,
+        flight: &Arc<Flight>,
+        question: &str,
+    ) -> Result<ForkReply, Refusal>;
+
+    /// Carry on attempt `record` of ask `ask_id`, which was in flight when the last module
+    /// instance stopped, on `claim`: the flight it flies, and what its request came to.
+    /// Refused (the ask staying in flight) while the host can't be reached.
+    async fn resume(
+        &self,
+        runner: &Runner,
+        fork: &ForkRecord,
+        ask_id: &str,
+        ask: &AskRecord,
+        record: &FlightRecord,
+        claim: &mut state::Claim,
+    ) -> Result<(Arc<Flight>, Result<ForkReply, Refusal>), Refusal>;
+
+    /// `session.fork_end` ended the fork: stop a model request it is making now, where the
+    /// host can.
+    async fn interrupt(&self, _runner: &Runner, _fork: &ForkRecord) {}
+
+    /// Remove what the host keeps of `fork`, which is finished and has no question in
+    /// flight. Answers whether it is gone; one that isn't is tried again on a later pass.
+    async fn end(&self, runner: &Runner, fork: &ForkRecord) -> bool;
+}
+
 impl Runner {
-    /// The OpenCode 2 host, which serves forks for its sessions.
-    fn fork_host(&self) -> Option<&crate::opencode2::Opencode2Host> {
-        self.hosts
-            .get(crate::opencode2::HARNESS)
-            .and_then(|host| host.opencode2())
+    /// The host serving forks on sessions of `harness`, if it serves any.
+    fn fork_host(&self, harness: &str) -> Option<&dyn ForkHost> {
+        self.hosts.get(harness).and_then(|host| host.fork_host())
+    }
+
+    /// The host serving `fork`, by the session its records name.
+    fn fork_host_of(&self, fork: &ForkRecord) -> Option<&dyn ForkHost> {
+        let harness = if pi::is_fork_session(&fork.child) {
+            crate::pi_head::HARNESS
+        } else {
+            crate::opencode2::HARNESS
+        };
+        self.fork_host(harness)
     }
 
     /// Serve `session.fork_prepare`, `session.fork_ask` or `session.fork_end` on the
@@ -397,7 +544,9 @@ impl Runner {
     }
 }
 
+mod opencode2;
 mod ops_impl;
+pub(crate) mod pi;
 
 #[cfg(test)]
 mod tests;

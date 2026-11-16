@@ -2870,6 +2870,10 @@ impl Host for Opencode2Host {
     fn opencode2(&self) -> Option<&Opencode2Host> {
         Some(self)
     }
+    #[allow(private_interfaces)]
+    fn fork_host(&self) -> Option<&dyn crate::runner::fork::ForkHost> {
+        Some(self)
+    }
 
     /// OpenCode 2 holds a steer in its inbox and adds it at the next step boundary, so a
     /// steer is posted like any delivery, marked `delivery: steer`.
