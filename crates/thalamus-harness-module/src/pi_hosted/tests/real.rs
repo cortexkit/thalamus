@@ -2198,3 +2198,128 @@ export default function anthropicAuthStandIn(pi) {
     );
     hosted.shutdown().await;
 }
+
+/// Each content block of `messages` with its message's index, its own index and its
+/// message's role. A message whose content is not a list counts as one block.
+fn message_blocks(messages: &Value) -> Vec<(usize, usize, String, Value)> {
+    let mut out = Vec::new();
+    for (at, message) in messages.as_array().into_iter().flatten().enumerate() {
+        let role = message["role"].as_str().unwrap_or_default().to_owned();
+        match message["content"].as_array() {
+            Some(list) => out.extend(
+                list.iter()
+                    .enumerate()
+                    .map(|(index, block)| (at, index, role.clone(), block.clone())),
+            ),
+            None => out.push((at, 0, role, message.clone())),
+        }
+    }
+    out
+}
+
+/// "Send now" (`session.promote`, llm-runner `send_promote`): a message the phone queued
+/// behind a turn whose tool call is still running (`delivery: ["idle_start"]`) is
+/// promoted, reaches Pi as its RPC `steer`, and joins that turn: the model's next request
+/// carries the words as a user message of their own after the tool's result, never inside
+/// it, and the send's receipt lands on the run as a step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_promoted_send_joins_the_turn_after_its_tools_result() {
+    const TURN: &str = "TOOL_TURN before send now";
+    const PROMOTED: &str = "PROMOTED_WHILE_THE_TOOL_RAN";
+    let rig = rig().await;
+    // The plan names `notifier`, which may start runs: the steer grant promotion checks.
+    open_tests::name_senders(&rig.f);
+    let provider = open_tests::provider(&rig.f);
+    provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    *provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    rig.adopt(&runner, true).await;
+    let turn = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "tool-turn", "prompt": TURN}),
+    )
+    .await;
+    until("the tool call to start", 60, &rig.stderr, || {
+        provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(module, body)| module == "aft" && body["name"] == "bash")
+    })
+    .await;
+    let phone = open_tests::head_binding(&rig.session, "notifier");
+    let queued = open_tests::call_as(
+        &runner,
+        &phone,
+        "session.send",
+        json!({"send_id": "queued", "prompt": PROMOTED, "delivery": ["idle_start"]}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("the queued send was refused: {refusal:?}"));
+    assert_eq!(queued["state"], "pending", "{queued}");
+    let request = json!({"send_id": "queued", "request_id": "send-now-1"});
+    let promoted = open_tests::call_as(&runner, &phone, "session.promote", request.clone())
+        .await
+        .unwrap_or_else(|refusal| panic!("session.promote refused: {refusal:?}"));
+    assert_eq!(promoted, json!({"outcome": "promoted"}));
+    // Pi takes the steer into its queue while the tool still runs.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    gate.add_permits(1);
+    let status = open_tests::run_end(&runner, &core, &turn["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+
+    let requests: Vec<Value> = open_tests::captures(rig.mock.1)
+        .iter()
+        .map(|capture| capture["body"]["messages"].clone())
+        .filter(|messages| messages.to_string().contains(TURN))
+        .collect();
+    let first_with_result = requests
+        .iter()
+        .position(|messages| messages.to_string().contains("PROBE_TOOL"))
+        .unwrap_or_else(|| panic!("no request carried the tool's result: {requests:?}"));
+    for messages in &requests[..first_with_result] {
+        assert!(!messages.to_string().contains(PROMOTED), "{messages}");
+    }
+    let next = &requests[first_with_result];
+    let all = message_blocks(next);
+    let result = all
+        .iter()
+        .find(|(_, _, _, block)| block.to_string().contains("PROBE_TOOL"))
+        .unwrap();
+    assert!(
+        !result.3.to_string().contains(PROMOTED),
+        "the promoted message went inside the tool result: {next}"
+    );
+    let words = all
+        .iter()
+        .find(|(_, _, _, block)| block.to_string().contains(PROMOTED))
+        .unwrap_or_else(|| panic!("the next request lacks the promoted message: {next}"));
+    assert_eq!(words.2, "user", "{next}");
+    assert!((words.0, words.1) > (result.0, result.1), "{next}");
+    assert_eq!(next.to_string().matches(PROMOTED).count(), 1, "{next}");
+
+    let receipt = open_tests::call_as(
+        &runner,
+        &phone,
+        "session.send_status",
+        json!({"send_id": "queued"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(receipt["delivered"]["as"], "step", "{receipt}");
+    assert_eq!(receipt["run_id"], turn["run_id"], "{receipt}");
+    let again = open_tests::call_as(&runner, &phone, "session.promote", request)
+        .await
+        .unwrap();
+    assert_eq!(again, promoted);
+    hosted.shutdown().await;
+}

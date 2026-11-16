@@ -54,6 +54,9 @@ CORPUS_REPLAYS: set[str] = set()
 # run by hand on a machine that has the program, and their fake-backed siblings are the
 # CI gate. Kept apart from CORPUS_REPLAYS because what they need is different.
 LOCAL_HOST_BINARY = {
+    # "Send now" (`session.promote`) on real OpenCode 2: a queued message joins the
+    # running turn after the tool's result, never inside it.
+    "thalamus-harness-module runner::tests_opencode2_real::promote::real_opencode2_promoted_send_joins_the_turn_after_its_tools_result",
     # A move script's marker must bound the first real OpenCode turn without replacing
     # the provider's moved view or changing its cached request prefix.
     "thalamus-harness-module runner::tests_opencode2_real::moved_script_marker::real_opencode2_a_moved_head_with_a_script_marker",
@@ -146,6 +149,9 @@ LOCAL_HOST_BINARY = {
     # attach is refused is stopped within seconds.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_heads_busy_and_idle_come_from_rpc",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_stop_cancels_the_turn_and_drops_a_queued_steer",
+    # "Send now" (`session.promote`) on a real Pi head: a queued message reaches Pi as its
+    # RPC steer and joins the turn after the tool's result, never inside it.
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_promoted_send_joins_the_turn_after_its_tools_result",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_restarted_mid_turn_reads_pis_state_back",
     # The same on Pi: a turn in flight finishes under its run id after a start that opens
     # the store again and adopts the held Pi; Pi killed ends a run host_exited, its holder
@@ -558,6 +564,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::turn_end_steers::real_claude_code_list_steer_at_the_last_request_runs_its_pass_in_the_run",
     "thalamus-harness-module runner::tests_claude_code_real::turn_end_steers::real_claude_code_plain_steer_at_the_last_request_runs_its_pass_in_the_run",
     "thalamus-harness-module runner::tests_claude_code_real::turn_end_steers::real_claude_code_steer_during_a_tool_call_joins_after_its_result",
+    # "Send now" (`session.promote`): a queued message promoted while a tool runs joins
+    # the turn after the tool's result, never inside it.
+    "thalamus-harness-module runner::tests_claude_code_real::turn_end_steers::real_claude_code_promoted_send_joins_after_the_running_tools_result",
     # A run stopped before Claude Code took its steer in ends at once and the steer's turn
     # is a run of its own; one stopped after the intake keeps the steer.
     "thalamus-harness-module runner::tests_claude_code_real::turn_end_steers::real_claude_code_stop_before_a_steer_is_taken_in_starts_a_run_for_it",

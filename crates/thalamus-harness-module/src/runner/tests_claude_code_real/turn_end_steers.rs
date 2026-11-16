@@ -646,3 +646,116 @@ async fn real_claude_code_two_steers_waiting_at_a_turns_end_land_on_their_one_ro
         "{requests:?}"
     );
 }
+
+/// "Send now" (`session.promote`): the phone's message, queued behind a run whose tool
+/// call is still running (`delivery: ["idle_start"]`), is promoted and joins that turn
+/// after the tool's result, as Claude Code's own message for a line it was sent while it
+/// worked: the next request carries the words as a message of their own, never inside the
+/// `tool_result` block, and the send's receipt lands on the run as a step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_promoted_send_joins_after_the_running_tools_result() {
+    const PROMOTED: &str = "PROMOTED_WHILE_THE_TOOL_RAN";
+    let rig = Rig::start("cc-promote-during-tool").await;
+    let binding = rig.binding("cc-promote-during-tool");
+    let phone = ready(&rig, &binding).await;
+    let before = rig.requests().len();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let run = rig
+        .start_run(
+            &phone,
+            json!({"prompt": "[[script:cc-echo]] call echo", "send_id": "tool-turn",
+                "delivery": ["steer", "idle_start"]}),
+        )
+        .await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !rig
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(module, body)| module == "prefrontal-core" && body["name"] == "echo")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the held tool never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let queued = rig
+        .call(
+            &phone,
+            "session.send",
+            json!({"prompt": PROMOTED, "send_id": "queued", "delivery": ["idle_start"]}),
+        )
+        .await;
+    assert_eq!(queued["state"], "pending", "{queued}");
+    let promoted = rig
+        .call(
+            &phone,
+            "session.promote",
+            json!({"send_id": "queued", "request_id": "send-now-1"}),
+        )
+        .await;
+    assert_eq!(promoted, json!({"outcome": "promoted"}), "{promoted}");
+    // Claude Code takes the line in while the tool still runs.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    gate.add_permits(1);
+    let status = settle(&rig.runner, &binding, &run, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(status["usage"]["steps"], 2, "{status}");
+    // The captured request bytes, as Claude Code sent them.
+    let bodies: Vec<String> = std::fs::read_to_string(rig.out.join("requests.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| entry["kind"] == "main")
+        .filter_map(|entry| entry["body"].as_str().map(str::to_owned))
+        .skip(before)
+        .collect();
+    assert_eq!(bodies.len(), 2, "one pass, two requests: {bodies:?}");
+    assert!(!bodies[0].contains(PROMOTED), "{}", bodies[0]);
+    let second: Value = serde_json::from_str(&bodies[1]).unwrap();
+    let messages = second["messages"].as_array().unwrap();
+    let result_at = messages
+        .iter()
+        .rposition(|message| {
+            message["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result"))
+        })
+        .unwrap_or_else(|| panic!("no tool result: {}", bodies[1]));
+    for block in messages[result_at]["content"].as_array().unwrap() {
+        assert!(
+            !block.to_string().contains(PROMOTED),
+            "the promoted message went inside the tool result's message: {block}"
+        );
+    }
+    let promoted_at = messages
+        .iter()
+        .position(|message| message.to_string().contains(PROMOTED))
+        .unwrap_or_else(|| panic!("the promoted message never reached the model: {}", bodies[1]));
+    assert!(promoted_at > result_at, "{}", bodies[1]);
+    assert!(
+        matches!(messages[promoted_at]["role"].as_str(), Some("user" | "system")),
+        "{}",
+        messages[promoted_at]
+    );
+    let receipt = rig
+        .call(&phone, "session.send_status", json!({"send_id": "queued"}))
+        .await;
+    assert_eq!(receipt["delivered"]["as"], "step", "{receipt}");
+    assert_eq!(receipt["run_id"], run, "{receipt}");
+    assert_eq!(runs_after_setup(&rig, &binding).len(), 1);
+    // A repeat of the same request answers the first answer.
+    let again = rig
+        .call(
+            &phone,
+            "session.promote",
+            json!({"send_id": "queued", "request_id": "send-now-1"}),
+        )
+        .await;
+    assert_eq!(again, promoted);
+}
