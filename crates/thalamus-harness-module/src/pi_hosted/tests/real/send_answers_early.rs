@@ -34,8 +34,11 @@ async fn real_hosted_pi_first_send_answers_pending_then_runs_the_turn() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // Pi's default queue is internally ordered. An idle steer starts its own run
+    // without joining an existing run or choosing an ordered mode.
     let request = serde_json::to_vec(&json!({"method": "session.send", "params": {
         "send_id": "send-early", "prompt": "HOSTED_SEND_EARLY",
+        "delivery": "steer",
         "model": {"provider": "probe", "model": "probe"}
     }}))
     .unwrap();
