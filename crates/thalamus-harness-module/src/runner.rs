@@ -985,8 +985,11 @@ pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
 }
 
 /// Whether this build declares `send_promote` and serves `session.promote` (llm-runner
-/// §9.24), in both shipping builds and tests.
-const SEND_PROMOTE_DECLARED: bool = true;
+/// §9.24). A shipping build doesn't yet: the runner passes the conformance kit's promotion
+/// cases except one, whose kit check races the queued send's own turn (it compares the
+/// run before that turn has ended); the kit is being fixed. The module's own tests
+/// declare it, so the op stays covered until the fixed kit passes.
+const SEND_PROMOTE_DECLARED: bool = cfg!(test);
 
 /// `list`, a host's ops or capability groups, as this build declares them: without
 /// `send_promote` and `session.promote` unless [`SEND_PROMOTE_DECLARED`]. Anything that
