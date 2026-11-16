@@ -754,16 +754,11 @@ pub fn edit_before_cut(
 
 /// The refusal of a view an edit of which names an entry at or before its own cut
 /// ([`edit_before_cut`]): `edit_before_cut`, with `index`, that edit's zero-based
-/// position in `edits`, and `mid`, the entry it names (compaction contract 0.4.7, W6.5).
-/// The pinned contract crate predates the code, so the body is built as the contract
-/// row gives it; its decoder keeps it as an unrecognised code.
+/// position in `edits`, and `mid`, the entry it names (compaction contract W6.5).
 pub fn edit_before_cut_refusal(index: usize, mid: &str) -> ViewRefusal {
-    let mut fields = serde_json::Map::new();
-    fields.insert("index".into(), serde_json::json!(index));
-    fields.insert("mid".into(), serde_json::json!(mid));
-    ViewRefusal::Unknown {
-        name: "edit_before_cut".into(),
-        fields,
+    ViewRefusal::EditBeforeCut {
+        index: index as u64,
+        mid: mid.to_owned(),
     }
 }
 
