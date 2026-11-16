@@ -317,6 +317,11 @@ struct State {
     /// same status takes the wait from here. A later answer replaces it, and a turn's end
     /// clears it.
     refusal: Option<(u16, Option<f64>)>,
+    /// The provider's own text of its last refusal of one of the session's requests as too
+    /// long, as the gateway read it. Claude Code ends such a turn with only "Prompt is too
+    /// long", so a turn ending on a provider's context overflow takes the provider's words
+    /// (and the size they state) from here. A turn's end clears it.
+    too_long: Option<String>,
     /// Whether this run has sent a main-thread model request through our gateway,
     /// excluding Claude Code's side requests (such as token counting).
     gateway_seen: bool,
@@ -3335,6 +3340,15 @@ fn apply(state: &mut State, generation: u64, event: Event) {
                     error.retry_after_secs = Some(wait);
                 }
             }
+            if let (TurnEnding::Failed(error), Some(message)) = (&mut ending, state.too_long.take())
+            {
+                if error.status == Some(400)
+                    && error.provider_code
+                        == cortexkit_role_llm_runner::errors::provider_codes::CONTEXT_OVERFLOW
+                {
+                    error.message = message;
+                }
+            }
             state.refusal = None;
             state.turns += 1;
             let turn = state.turns;
@@ -4257,6 +4271,23 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .refusal = (!(200..300).contains(&status)).then_some((status, retry_after_secs));
+        }
+    }
+
+    fn provider_refused_as_too_long(&self, session_ref: &str, message: &str) {
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .find(|session| session.reference == session_ref)
+            .cloned();
+        if let Some(session) = session {
+            session
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .too_long = Some(message.to_owned());
         }
     }
 

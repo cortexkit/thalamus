@@ -37,6 +37,7 @@ mod outbound;
 #[cfg(feature = "test-support")]
 mod pass_through;
 mod payer;
+mod refused;
 mod render;
 mod request;
 mod scan;
@@ -374,6 +375,12 @@ pub trait GatewaySessions: Send + Sync {
     /// for `retry_after_secs` before the next try when it said so. Called once for every
     /// request the provider answered, before its response is streamed back.
     fn provider_answered(&self, _session_ref: &str, _status: u16, _retry_after_secs: Option<f64>) {}
+
+    /// The provider refused one of the session's requests as too long (HTTP 400), saying
+    /// so in `message`, its own text, which states the request's size when the provider
+    /// gives it. Called before the refusal is streamed back, so before Claude Code can end
+    /// the turn on it.
+    fn provider_refused_as_too_long(&self, _session_ref: &str, _message: &str) {}
 
     /// The render plan for one main-thread request. Asked before the credential is
     /// chosen, so a refusal costs no account.
@@ -1052,9 +1059,14 @@ async fn serve(
         status.as_u16(),
         response.headers(),
     );
-    let (response, provider_code) =
+    // A 400's body is read for the provider's words on a length refusal; a 401 or 403 from
+    // a company gateway for its code. Every other response streams through unread.
+    let (response, provider_code, too_long) = if status == StatusCode::BAD_REQUEST {
+        let (response, too_long) = refused::length_refusal(response).await?;
+        (response, None, too_long)
+    } else {
         match vault_upstream::auth_response(response, &chosen.lease).await {
-            Ok(response) => response,
+            Ok((response, provider_code)) => (response, provider_code, None),
             Err(error) => {
                 // The HTTP refusal is authoritative even if its body never supplies a
                 // readable provider code. Do not lose that fact when refusing the body.
@@ -1071,7 +1083,8 @@ async fn serve(
                 }
                 return Err(error);
             }
-        };
+        }
+    };
     let now = std::time::SystemTime::now();
     let retry_after_secs = if chosen.lease.upstream.gateway() {
         credential::gateway_retry_wait_secs(status.as_u16(), response.headers(), now)
@@ -1079,6 +1092,11 @@ async fn serve(
         credential::retry_wait_secs(status.as_u16(), response.headers(), now)
     };
     log_answer(hosted, &chosen, status, response.headers());
+    if let Some(message) = &too_long {
+        state
+            .sessions
+            .provider_refused_as_too_long(&hosted.session_ref, message);
+    }
     state
         .sessions
         .provider_answered(&hosted.session_ref, status.as_u16(), retry_after_secs);

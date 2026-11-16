@@ -105,11 +105,11 @@ async fn real_claude_code_length_refusal_control() {
 }
 
 /// End to end on Claude Code: the stand-in model refuses the first request with
-/// Anthropic's exact body; the run ends `error` / `context_overflow` with Claude Code's
-/// own reduced message; the compaction provider gets one ride, `over_limit` with no
-/// count, since Claude Code keeps none and the runner never sends an estimate in its
-/// place; it answers with a smaller view, and the next send's first request is
-/// rendered from that view and is answered.
+/// Anthropic's exact body; the run ends `error` / `context_overflow` with the provider's
+/// own message, which the gateway kept (Claude Code's own result says only "Prompt is too
+/// long"); the compaction provider is called once (`compaction.ride`), `over_limit` with
+/// the count that message states; it answers with a smaller view, and the next send's
+/// first request is rendered from that view and is answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_length_refusal_rides_and_the_next_send_renders_its_view() {
@@ -141,12 +141,16 @@ async fn real_claude_code_length_refusal_rides_and_the_next_send_renders_its_vie
         rig.turn(&binding, send),
         model_standin.release_with_ride_view(&mc, evidence::SUMMARY)
     );
-    evidence::assert_context_overflow(&status, "Prompt is too long", "prompt_too_long");
+    evidence::assert_context_overflow(
+        &status,
+        "prompt is too long: 213456 tokens > 200000 maximum",
+        "prompt_too_long",
+    );
     let ride =
         evidence::ride_after_refusal(&mc, || evidence::ride_view_kept(&rig.runner, &reference))
             .await;
     assert_eq!(ride["causes"], json!(["over_limit"]), "{ride}");
-    assert!(ride.get("request_tokens").is_none(), "{ride}");
+    assert_eq!(ride["request_tokens"], 213_456, "{ride}");
 
     let second = rig
         .turn(

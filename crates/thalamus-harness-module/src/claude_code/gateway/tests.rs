@@ -97,6 +97,8 @@ struct Sessions {
     limits: Mutex<Vec<(String, u64, RateLimited)>>,
     /// Every provider answer the gateway passed on: session, status and wait.
     answered: Mutex<Vec<(String, u16, Option<f64>)>>,
+    /// Every length refusal the gateway read: session and the provider's message.
+    too_long: Mutex<Vec<(String, String)>>,
     /// Whether the session's process was started offering the model no tool.
     offers_none: std::sync::atomic::AtomicBool,
     /// What the session's requests are rendered from; `None` sends them as written.
@@ -229,6 +231,13 @@ impl GatewaySessions for Sessions {
             .lock()
             .unwrap()
             .push((session_ref.to_owned(), status, retry_after_secs));
+    }
+
+    fn provider_refused_as_too_long(&self, session_ref: &str, message: &str) {
+        self.too_long
+            .lock()
+            .unwrap()
+            .push((session_ref.to_owned(), message.to_owned()));
     }
 
     async fn render_plan(&self, _session_ref: &str, _request: &MainRequest<'_>) -> RenderPlan {
@@ -1377,6 +1386,46 @@ async fn a_plain_rate_limit_on_a_routed_account_is_reported_with_its_retry_after
         *rig.sessions.answered.lock().unwrap(),
         [(SESSION_REF.to_owned(), 429, Some(30.0))]
     );
+}
+
+/// A provider's 400 refusing the request as too long reaches Claude Code byte for byte,
+/// and the session hears the provider's own words, which state the request's size: Claude
+/// Code keeps only "Prompt is too long" of it.
+#[tokio::test]
+async fn a_length_refusal_passes_through_and_the_session_hears_the_providers_words() {
+    let rig = rig().await;
+    let body = br#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 213456 tokens > 200000 maximum"}}"#;
+    rig.provider.replies.lock().unwrap().push_back(Reply {
+        status: 400,
+        headers: vec![("content-type", "application/json".to_owned())],
+        body: body.to_vec(),
+    });
+    let answer = rig.send_captured(&main_requests()[0], |_| {}).await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(answer.body, body.to_vec());
+    assert_eq!(
+        *rig.sessions.too_long.lock().unwrap(),
+        [(
+            SESSION_REF.to_owned(),
+            "prompt is too long: 213456 tokens > 200000 maximum".to_owned()
+        )]
+    );
+}
+
+/// Any other 400 passes through the same, and the session hears no length refusal.
+#[tokio::test]
+async fn another_400_is_not_taken_for_a_length_refusal() {
+    let rig = rig().await;
+    let body = br#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content: tool_use ids must be unique"}}"#;
+    rig.provider.replies.lock().unwrap().push_back(Reply {
+        status: 400,
+        headers: vec![("content-type", "application/json".to_owned())],
+        body: body.to_vec(),
+    });
+    let answer = rig.send_captured(&main_requests()[0], |_| {}).await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(answer.body, body.to_vec());
+    assert!(rig.sessions.too_long.lock().unwrap().is_empty());
 }
 
 /// The account the gateway chose itself (no router, or no run to admit for) was never
