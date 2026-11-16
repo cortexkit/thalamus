@@ -856,6 +856,11 @@ impl Runner {
         #[cfg(test)]
         self.transcript_reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        if after.is_none() {
+            self.transcript_reads_from_start
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         match host.transcript_after(&session.key, &handle.id, after).await {
             Ok(rows) => Ok(rows),
             Err(thalamus_harness::read_surface::ReadError::Unsupported) => {

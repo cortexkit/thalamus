@@ -253,6 +253,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_plan_without_edit_runs_its_apply_patch",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_renders_its_compaction_view",
     "thalamus-harness-module runner::tests_opencode2_real::view_window::real_opencode2_undo_view_reopens_an_earlier_cut_without_a_whole_read",
+    # OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN: an undo behind the applied view's cut
+    # refuses the view by name, the next view applies, and no read starts at the
+    # session's start.
+    "thalamus-harness-module runner::tests_opencode2_real::view_window::real_opencode2_an_undo_behind_the_cut_refuses_the_view_and_the_next_view_applies",
     # OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN and python3: a view edits real
     # image-bearing tool results, including kept rows restored below a marker.
     "thalamus-harness-module runner::tests_opencode2_real::tool_result_views::real_opencode2_tool_result_view_replaces_output_then_removes_attachments",

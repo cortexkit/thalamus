@@ -1797,6 +1797,10 @@ pub struct Runner {
     /// that check a path doesn't read it.
     #[cfg(test)]
     pub(crate) transcript_reads: std::sync::atomic::AtomicU64,
+    /// How many of those listed the session from its start, for tests that check a
+    /// session with a cut is never read so.
+    #[cfg(test)]
+    pub(crate) transcript_reads_from_start: std::sync::atomic::AtomicU64,
 }
 
 /// A moved head's first history intake: the first report of its host's changes after its
@@ -2164,6 +2168,8 @@ impl Runner {
             read_retries: Default::default(),
             #[cfg(test)]
             transcript_reads: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            transcript_reads_from_start: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
