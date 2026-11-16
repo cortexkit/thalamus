@@ -734,8 +734,8 @@ session are refused `expired`.
 
 ## Forks (`fork_answer`)
 
-On OpenCode 2 a fork answers side questions against a head's newest model request,
-without touching the head. Its request reaches the head's prompt cache, so the head's
+On OpenCode 2 and Claude Code a fork answers side questions against a head's newest
+model request, without touching the head. Its request reaches the head's prompt cache, so the head's
 part of it costs only a cache read.
 
 - **Callers.** A plan's `fork_callers` lists the modules, each by its bare module id as
@@ -791,6 +791,17 @@ part of it costs only a cache read.
   its last answered question; after that a new question is `unknown_fork`, and an ended
   fork's is `fork_ended`. An ask in flight at a module restart is stored as
   `model_error` when the fork is next used.
+- **On Claude Code.** Every request of a Claude Code head passes through the module's
+  gateway, which keeps each session's last eight main-thread requests in memory, as they
+  went out and with the time they did, and the reply to each. The gateway sends a fork's
+  request itself, on the fork's account: the kept request as it went out, then the
+  head's answer to it when that answer had ended a turn by the prepare without asking
+  for a tool, the fork's earlier questions and answers, and the question. No Claude Code
+  process is involved, and nothing is written to the head's session file. A head with no
+  kept request as of the prepare (it has run nothing since the module started) is refused
+  `fork_base_unavailable`: Claude Code builds its requests from its own session file in
+  ways the module can't rebuild. Each fork request is billed as one `fork_answer` payer
+  row under the fork's own session, which no billing roots file lists.
 - **The head never sees it.** A fork writes nothing of the head's transcript, events,
   notices, conditions or usage, never reaches its compaction provider, and takes no
   head lock. Its spend is returned in the ask's `usage` and kept on the fork's own ask
@@ -798,7 +809,12 @@ part of it costs only a cache read.
 - **Accounts.** When routing admitted the head's account, each attempt asks routing for
   that account itself (`requested_account`, `hold_wait_max_s: 0`, a `fork:` conversation
   key and admission id, without a `warm_credential` hint) when the plugin asks for its model request, before any model
-  call. Another account, credential or tier, or a hold, is refused `fork_account_held`;
+  call. When routing declares `account_fork_of`, the request names the head's newest
+  admission the module holds in memory for the same routing module, provider and model
+  (`fork_of`) instead of `requested_account`, and routing admits on that exact account;
+  any routing refusal of such a request is `fork_account_held`, with routing's detail. With
+  no such admission (after a module restart, before the head runs) the request is as
+  above. Another account, credential or tier, or a hold, is refused `fork_account_held`;
   any other routing refusal `fork_account_blocked`. Every admission is released with
   `run_finished`.
 - **Billing and cleanup.** A fork's child session is declared to Astrocyte in the billing

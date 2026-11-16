@@ -893,6 +893,9 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // `session.promote`, as a stdin line Claude Code takes in after the current tool
     // result (`runner::promote`).
     groups::SEND_PROMOTE,
+    // Forks are answered by the gateway from the head's kept requests, never by Claude
+    // Code itself (`runner::fork::claude_code`).
+    groups::FORK_ANSWER,
     // A send's uploads go into its stdin prompt after its text, each as an image or
     // document block holding the upload's bytes (`claude_code::stream::media_block`); a
     // type outside those blocks is refused by name when the send is accepted. A send may
@@ -945,6 +948,9 @@ pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::SESSION_FLUSH_PREFIX,
     ops::SESSION_STOP_ALL,
     ops::SESSION_PROMOTE,
+    ops::SESSION_FORK_PREPARE,
+    ops::SESSION_FORK_ASK,
+    ops::SESSION_FORK_END,
     ops::SESSION_UPLOAD_BEGIN,
     ops::SESSION_UPLOAD_APPEND,
     ops::SESSION_UPLOAD_STATUS,
@@ -1096,6 +1102,7 @@ fn describe_claude_code_contract() -> cortexkit_role_llm_runner::describe::RoleD
             .collect(),
     )
     .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
+    .with_fork_idle_s(fork::FORK_IDLE_S)
     .with_extensions(vec![HOST_START_EXTENSION.to_owned()])
     .with_step_events(step_events::policy())
 }

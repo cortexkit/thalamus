@@ -663,7 +663,6 @@ impl Runner {
         send.send_id.clone()
     }
 
-
     /// The reply to a send, from the records as they stand now: the state of its run,
     /// and its delivery receipt, which only moves forward.
     pub(super) fn reply_for(

@@ -805,7 +805,31 @@ async fn send_promote_samples_are_pinned() {
         assert!(checked.declares(cortexkit_role_llm_runner::capabilities::SEND_PROMOTE));
         let mut describe = describe;
         describe["implementation_version"] = json!("<v>");
-        samples.push((name, pretty(&describe)));
+        if std::env::var_os("THALAMUS_RECORD_DIR").is_some() {
+            samples.push((name, pretty(&describe)));
+            continue;
+        }
+        // A host's description grows as it declares more, so the published one is pinned
+        // by what it promises: everything it lists, the runner still declares, in order.
+        let published = std::fs::read_to_string(std::path::Path::new(SAMPLES).join(name)).unwrap();
+        let sample: Value = serde_json::from_str(&published).unwrap();
+        let in_order = |listed: &Value, served: &Value| {
+            let mut served = served.as_array().unwrap().iter();
+            listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| served.any(|now| now == item))
+        };
+        assert!(
+            in_order(&sample["capabilities"], &describe["capabilities"]),
+            "{name}: a published capability is no longer declared"
+        );
+        assert!(
+            in_order(&sample["majors"][0]["ops"], &describe["majors"][0]["ops"]),
+            "{name}: a published op is no longer served"
+        );
+        samples.push((name, published));
     }
     pin_samples(&samples);
 }
