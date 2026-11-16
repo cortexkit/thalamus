@@ -2233,7 +2233,13 @@ impl Runner {
         facts.fills = step_fills(&session.harness, &rows);
         let outcome = compaction
             .sessions
-            .ride_after_refusal(session_ref, &facts, route.as_ref(), &entries, request_tokens)
+            .ride_after_refusal(
+                session_ref,
+                &facts,
+                route.as_ref(),
+                &entries,
+                request_tokens,
+            )
             .await
             .map_err(unavailable)?;
         let Some(view) = outcome.view else {
@@ -2249,7 +2255,10 @@ impl Runner {
             )
             .await?;
         // Kept for the next step boundary, or already applied by one meanwhile.
-        let views = compaction.sessions.views(session_ref).map_err(unavailable)?;
+        let views = compaction
+            .sessions
+            .views(session_ref)
+            .map_err(unavailable)?;
         let kept = views
             .pending
             .iter()
@@ -2600,8 +2609,7 @@ fn transcript_unreadable(unreadable: crate::neutral::Unreadable) -> Refusal {
 /// `None` inside when it stated none (Claude Code keeps only `Prompt is too long`).
 pub(super) fn length_refusal_of(error: Option<&Value>) -> Option<Option<u64>> {
     let error = error?;
-    (error["provider_code"]
-        == cortexkit_role_llm_runner::errors::provider_codes::CONTEXT_OVERFLOW)
+    (error["provider_code"] == cortexkit_role_llm_runner::errors::provider_codes::CONTEXT_OVERFLOW)
         .then(|| {
             error["message"]
                 .as_str()

@@ -2905,9 +2905,9 @@ impl Runner {
                 .filter_map(|event| event["run_id"].as_str())
                 .collect();
             runs.iter()
+                .rev()
                 .filter(|run| run.state == "error" && ended.contains(run.run_id.as_str()))
-                .filter_map(|run| super::compaction::length_refusal_of(run.error.as_ref()))
-                .last()
+                .find_map(|run| super::compaction::length_refusal_of(run.error.as_ref()))
         };
         if changed {
             let mut declared_before = Some(billing::declared_part(&original));

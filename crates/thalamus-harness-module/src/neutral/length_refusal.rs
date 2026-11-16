@@ -47,7 +47,9 @@ fn anthropic(lower: &str) -> Option<LengthRefusal> {
         let rest = rest.trim_start().strip_prefix("tokens")?.trim_start();
         let rest = rest.strip_prefix('>')?.trim_start();
         let (limit, rest) = number(rest)?;
-        rest.trim_start().starts_with("maximum").then_some((request, limit))
+        rest.trim_start()
+            .starts_with("maximum")
+            .then_some((request, limit))
     };
     Some(match counted() {
         Some((request, limit)) => LengthRefusal {
@@ -64,17 +66,21 @@ fn openai(lower: &str) -> Option<LengthRefusal> {
     const MAXIMUM: &str = "maximum context length is ";
     let limit = lower.find(MAXIMUM).and_then(|at| {
         let (limit, rest) = number(&lower[at + MAXIMUM.len()..])?;
-        rest.trim_start().starts_with("tokens").then_some((limit, rest))
+        rest.trim_start()
+            .starts_with("tokens")
+            .then_some((limit, rest))
     });
     if limit.is_none() && !lower.contains("context_length_exceeded") {
         return None;
     }
     let request = limit.and_then(|(_, rest)| {
-        ["resulted in ", "you requested "].iter().find_map(|phrase| {
-            let at = rest.find(phrase)?;
-            let (request, after) = number(&rest[at + phrase.len()..])?;
-            after.trim_start().starts_with("tokens").then_some(request)
-        })
+        ["resulted in ", "you requested "]
+            .iter()
+            .find_map(|phrase| {
+                let at = rest.find(phrase)?;
+                let (request, after) = number(&rest[at + phrase.len()..])?;
+                after.trim_start().starts_with("tokens").then_some(request)
+            })
     });
     Some(LengthRefusal {
         request_tokens: request,

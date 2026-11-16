@@ -14,7 +14,10 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-const VECTORS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/test-vectors/length-refusal-v1");
+const VECTORS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/test-vectors/length-refusal-v1"
+);
 
 /// The Anthropic Messages refusal body the real-host observations sent, and its message.
 const ANTHROPIC_BODY: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 213456 tokens > 200000 maximum"}}"#;
@@ -71,7 +74,8 @@ async fn send(f: &Fixture, send_id: &str) -> String {
 /// One model request of the session's active run, rendered at `at_ms`.
 async fn step(f: &Fixture, key: &str, at_ms: u64) -> crate::neutral::session::StepPlan {
     let tools = json!([]);
-    let surface = crate::runner::store::transcript::digest(&json!({"system": SYSTEM, "tools": tools}));
+    let surface =
+        crate::runner::store::transcript::digest(&json!({"system": SYSTEM, "tools": tools}));
     f.runner
         .compaction_step(key, &surface, Some((SYSTEM, &tools)), Some(at_ms), None)
         .await
@@ -141,7 +145,10 @@ async fn a_length_refusal_ends_context_overflow_and_rides_once_with_the_provider
         let status = run_status(&f, &run_id).await;
         assert_eq!(status["state"], "error", "{status}");
         assert_eq!(status["error"]["class"], "permanent", "{status}");
-        assert_eq!(status["error"]["provider_code"], "context_overflow", "{status}");
+        assert_eq!(
+            status["error"]["provider_code"], "context_overflow",
+            "{status}"
+        );
         assert_eq!(status["error"]["message"], message, "{status}");
         assert_eq!(
             status["error"]["provider_detail_code"], "provider.invalid-request",
@@ -160,7 +167,11 @@ async fn a_length_refusal_ends_context_overflow_and_rides_once_with_the_provider
         let ride = &rides[0]["params"];
         assert_eq!(ride["causes"], json!(["over_limit"]), "{ride}");
         assert_eq!(ride["deadline_ms"], 30_000, "{ride}");
-        assert_eq!(ride.get("request_tokens").and_then(Value::as_u64), count, "{ride}");
+        assert_eq!(
+            ride.get("request_tokens").and_then(Value::as_u64),
+            count,
+            "{ride}"
+        );
         assert_eq!(
             kept(&f, &key),
             Some(KeptRefusal {

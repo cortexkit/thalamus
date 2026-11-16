@@ -136,6 +136,15 @@ impl Model {
         if self.refusal == "none" {
             return mc.calls.lock().unwrap().len();
         }
+        self.first_request().await;
+        let before = mc.calls.lock().unwrap().len();
+        self.release();
+        before
+    }
+
+    /// Wait until the real host's first model request reached the stand-in, which holds
+    /// its refusal until [`Self::release`].
+    async fn first_request(&self) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
         loop {
             if !self.captures()["captures"].as_array().unwrap().is_empty() {
@@ -147,7 +156,10 @@ impl Model {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let before = mc.calls.lock().unwrap().len();
+    }
+
+    /// Let the held refusal go out.
+    fn release(&self) {
         let status = Command::new("curl")
             .args([
                 "--fail",
@@ -159,7 +171,31 @@ impl Model {
             .status()
             .unwrap();
         assert!(status.success(), "could not release the refusal");
-        before
+    }
+
+    /// Once the first model request is held, have `mc` answer every ride with a smaller
+    /// view: a summary (`summary`) in place of everything through the session's first
+    /// prompt, the newest entry the session's Setup named. Then release the refusal.
+    pub(crate) async fn release_with_ride_view(&self, mc: &Mc, summary: &str) {
+        use cortexkit_role_compaction::read::Role;
+        use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+        self.first_request().await;
+        let through = first_prompt_mid(mc).await;
+        let view = View::seal(
+            1,
+            vec![
+                Edit::new(
+                    1,
+                    EditOp::Insert {
+                        at: InsertAt::Start,
+                        message: InsertedMessage::new("head", Role::User, vec![summary.into()]),
+                    },
+                ),
+                Edit::new(1, EditOp::Cut { through }),
+            ],
+        );
+        *mc.ride_view.lock().unwrap() = Some(serde_json::to_value(view).unwrap());
+        self.release();
     }
 
     pub(crate) fn evidence(&self) -> Value {
@@ -182,6 +218,124 @@ impl Model {
         })).collect();
         evidence["subsequent_requests"] = json!(retries);
         evidence
+    }
+}
+
+/// The id of the entry holding [`FIRST_PROMPT`], as the session's compaction provider
+/// was told of it before the first request was answered: an entry a notice carried
+/// (Claude Code's step notices the prompt), else the newest entry the session's Setup
+/// named (OpenCode 2 and Pi set up at the prompt's own step).
+async fn first_prompt_mid(mc: &Mc) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let calls = mc.calls.lock().unwrap().clone();
+        let noticed = calls.iter().find_map(|call| {
+            call["params"]["entries"]
+                .as_array()?
+                .iter()
+                .find(|entry| entry["parts"].to_string().contains(FIRST_PROMPT))?["mid"]
+                .as_str()
+                .map(str::to_owned)
+        });
+        if let Some(mid) = noticed {
+            return mid;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let setup = calls
+                .iter()
+                .rfind(|call| call["method"] == "compaction.setup")
+                .expect("the step that sent the request set the session up");
+            return setup["params"]["newest"]["mid"]
+                .as_str()
+                .unwrap_or_else(|| panic!("Setup named no newest entry: {setup}"))
+                .to_owned();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The summary the ride's view puts in place of the refused history.
+pub(crate) const SUMMARY: &str = "SUMMARY_AFTER_LENGTH_REFUSAL of the first turn.";
+/// The first turn's prompt, which the view cuts away.
+pub(crate) const FIRST_PROMPT: &str = "Observe one plain answer.";
+/// The second turn's prompt.
+pub(crate) const SECOND_PROMPT: &str = "Second turn after the refusal.";
+
+impl Model {
+    /// The bodies of the model requests the stand-in received after the refused one.
+    pub(crate) fn later_bodies(&self) -> Vec<String> {
+        self.captures()["captures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .skip(1)
+            .map(|request| request["body"].to_string())
+            .collect()
+    }
+}
+
+/// The run ended `error` / `context_overflow` (llm-runner §6, §12.2) with the provider's
+/// message, which holds `message`, and the host's own code `detail`; never
+/// `context_ceiling`.
+pub(crate) fn assert_context_overflow(status: &Value, message: &str, detail: &str) {
+    assert_eq!(status["state"], "error", "{status}");
+    let error = &status["error"];
+    assert_eq!(error["class"], "permanent", "{status}");
+    assert_eq!(error["provider_code"], "context_overflow", "{status}");
+    assert_eq!(error["provider_detail_code"], detail, "{status}");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|text| text.contains(message)),
+        "{status}"
+    );
+    assert!(status.get("reason").is_none(), "{status}");
+    assert!(status.get("context_ceiling").is_none(), "{status}");
+}
+
+/// The params of the ride the session's compaction provider got after the refusal,
+/// once the view it answered is kept for the session's next step (`kept` reads that).
+/// Exactly one ride is asserted.
+pub(crate) async fn ride_after_refusal(mc: &Mc, kept: impl Fn() -> bool) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    while mc.calls_to("compaction.ride").is_empty() || !kept() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no ride, or its view wasn't kept: {:?}",
+            mc.calls_to("compaction.ride")
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let rides = mc.calls_to("compaction.ride");
+    assert_eq!(rides.len(), 1, "{rides:?}");
+    rides[0]["params"].clone()
+}
+
+/// Whether session `reference`'s compaction state holds view 1, the ride's, waiting or
+/// applied.
+pub(crate) fn ride_view_kept(runner: &super::Runner, reference: &str) -> bool {
+    runner
+        .compaction()
+        .and_then(|compaction| compaction.sessions.views(reference).ok())
+        .is_some_and(|views| {
+            views
+                .pending
+                .iter()
+                .chain(views.applied.iter())
+                .any(|view| view.version == 1)
+        })
+}
+
+/// The second turn's first model request was rendered from the ride's view: it carries
+/// the summary and the new prompt, and, when `refused_prompt_cut`, not the refused first
+/// prompt.
+pub(crate) fn assert_rendered_from_the_view(model: &Model, refused_prompt_cut: bool) {
+    let bodies = model.later_bodies();
+    assert!(!bodies.is_empty(), "the second turn sent no model request");
+    assert!(bodies[0].contains(SUMMARY), "{}", bodies[0]);
+    assert!(bodies[0].contains(SECOND_PROMPT), "{}", bodies[0]);
+    if refused_prompt_cut {
+        assert!(!bodies[0].contains(FIRST_PROMPT), "{}", bodies[0]);
     }
 }
 

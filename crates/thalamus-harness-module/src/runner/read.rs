@@ -2708,7 +2708,10 @@ mod loop_tests {
             error.unwrap()
         };
         for (message, body) in [
-            ("prompt is too long: 213456 tokens > 200000 maximum", anthropic),
+            (
+                "prompt is too long: 213456 tokens > 200000 maximum",
+                anthropic,
+            ),
             (openai_message, openai.as_str()),
             // The message alone doesn't say; the body does.
             ("Bad Request", anthropic),
@@ -2738,8 +2741,7 @@ mod loop_tests {
                 r#"400: {{"message":"{openai_message}","type":"invalid_request_error","param":"messages","code":"context_length_exceeded"}}"#
             ),
         ] {
-            let error =
-                host_error(&json!({"name": "ProviderError", "data": {"message": message}}));
+            let error = host_error(&json!({"name": "ProviderError", "data": {"message": message}}));
             assert_eq!(error.class, "permanent", "{message}");
             assert_eq!(error.provider_code, CONTEXT_OVERFLOW, "{message}");
             assert_eq!(error.message, message);

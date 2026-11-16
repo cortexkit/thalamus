@@ -1948,9 +1948,17 @@ async fn a_kept_length_refusal_rides_once_with_the_providers_count() {
         let rides = provider.calls("compaction.ride");
         assert_eq!(rides.len(), 1);
         assert_eq!(rides[0]["causes"], json!(["over_limit"]));
-        assert_eq!(rides[0].get("request_tokens").and_then(Value::as_u64), count);
+        assert_eq!(
+            rides[0].get("request_tokens").and_then(Value::as_u64),
+            count
+        );
         assert!(!compaction.refusal_rides("s1").unwrap());
-        assert!(compaction.load("s1").unwrap().setup.length_refusal.is_some());
+        assert!(compaction
+            .load("s1")
+            .unwrap()
+            .setup
+            .length_refusal
+            .is_some());
         compaction
             .before_step("s1", &facts(), &provider, &warm(&model), &entries(), None)
             .await

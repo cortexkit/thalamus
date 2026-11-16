@@ -37,7 +37,9 @@ fn openais_refusal_is_read_with_both_counts_from_its_body_and_its_message() {
     );
     // Pi's `errorMessage`: the status, then the inner error object.
     assert_eq!(
-        parse(r#"400: {"message":"This model's maximum context length is 128000 tokens. However, your messages resulted in 140123 tokens. Please reduce the length of the messages.","type":"invalid_request_error","param":"messages","code":"context_length_exceeded"}"#),
+        parse(
+            r#"400: {"message":"This model's maximum context length is 128000 tokens. However, your messages resulted in 140123 tokens. Please reduce the length of the messages.","type":"invalid_request_error","param":"messages","code":"context_length_exceeded"}"#
+        ),
         counted(140_123, 128_000)
     );
     assert_eq!(
@@ -49,7 +51,9 @@ fn openais_refusal_is_read_with_both_counts_from_its_body_and_its_message() {
 #[test]
 fn openais_code_alone_is_a_refusal_without_counts() {
     assert_eq!(
-        parse(r#"{"error":{"message":"Input is too long for requested model.","type":"invalid_request_error","code":"context_length_exceeded"}}"#),
+        parse(
+            r#"{"error":{"message":"Input is too long for requested model.","type":"invalid_request_error","code":"context_length_exceeded"}}"#
+        ),
         Some(LengthRefusal::default())
     );
 }
@@ -57,7 +61,9 @@ fn openais_code_alone_is_a_refusal_without_counts() {
 #[test]
 fn geminis_refusal_is_read_with_both_counts() {
     assert_eq!(
-        parse(r#"{"error":{"code":400,"message":"The input token count (1250000) exceeds the maximum number of tokens allowed (1048576).","status":"INVALID_ARGUMENT"}}"#),
+        parse(
+            r#"{"error":{"code":400,"message":"The input token count (1250000) exceeds the maximum number of tokens allowed (1048576).","status":"INVALID_ARGUMENT"}}"#
+        ),
         counted(1_250_000, 1_048_576)
     );
 }

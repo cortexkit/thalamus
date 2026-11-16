@@ -103,3 +103,63 @@ async fn real_claude_code_length_refusal_anthropic() {
 async fn real_claude_code_length_refusal_control() {
     observe("none").await;
 }
+
+/// End to end on Claude Code: the stand-in model refuses the first request with
+/// Anthropic's exact body; the run ends `error` / `context_overflow` with Claude Code's
+/// own reduced message; the compaction provider gets one ride, `over_limit` with no
+/// count, since Claude Code keeps none and the runner never sends an estimate in its
+/// place; it answers with a smaller view, and the next send's first request is
+/// rendered from that view and is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_length_refusal_rides_and_the_next_send_renders_its_view() {
+    let label = "length-refusal-e2e-claude-code";
+    let root = crate::tests::scratch::scratch(label);
+    std::fs::create_dir_all(&root).unwrap();
+    let executable = PathBuf::from(std::env::var_os("THALAMUS_CLAUDE_CODE_BIN").unwrap());
+    let rig = Rig::start_running(root, None, &json!({}), executable).await;
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(&rig.runner, &rig.store, &mc);
+    let model_standin = Model::start(0, rig.port, "anthropic");
+    use crate::claude_code::gateway::{self, tests as stand_in};
+    let gateway = gateway::Gateway::start(gateway::GatewayConfig {
+        upstream: gateway::Upstream::plain_http(&format!("127.0.0.1:{}", model_standin.port))
+            .unwrap(),
+        sessions: rig.host.clone(),
+        vault: gateway::Vault::new(Arc::new(stand_in::FakeVault::new())),
+    })
+    .await
+    .unwrap();
+    rig.host.set_gateway(gateway.base_url());
+    let binding = rig.binding("cc-length-refusal-e2e");
+    let reference = binding.session_ref().unwrap();
+    let mut managed = plan();
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    let send = json!({"prompt": format!("[[script:plain]] {}", evidence::FIRST_PROMPT),
+        "send_id": "length-refusal", "model": model(), "plan": managed});
+    let (status, ()) = tokio::join!(
+        rig.turn(&binding, send),
+        model_standin.release_with_ride_view(&mc, evidence::SUMMARY)
+    );
+    evidence::assert_context_overflow(&status, "Prompt is too long", "prompt_too_long");
+    let ride =
+        evidence::ride_after_refusal(&mc, || evidence::ride_view_kept(&rig.runner, &reference))
+            .await;
+    assert_eq!(ride["causes"], json!(["over_limit"]), "{ride}");
+    assert!(ride.get("request_tokens").is_none(), "{ride}");
+
+    let second = rig
+        .turn(
+            &binding,
+            json!({"prompt": format!("[[script:plain]] {}", evidence::SECOND_PROMPT),
+                "send_id": "after-refusal"}),
+        )
+        .await;
+    assert_eq!(second["state"], "completed", "{second}");
+    // Claude Code drops its own "Prompt is too long" turn and merges the refused prompt
+    // into the next user message, so the request still carries that prompt's text
+    // beside the new one, after the view's summary; the view's cut can't remove it there.
+    evidence::assert_rendered_from_the_view(&model_standin, false);
+    assert_eq!(mc.calls_to("compaction.ride").len(), 1);
+    rig.host.shutdown().await;
+}
