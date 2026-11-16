@@ -20,7 +20,7 @@ use std::{
     collections::VecDeque,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, RwLock, Weak,
     },
 };
 
@@ -117,6 +117,7 @@ pub(super) struct Outbox {
     /// Wakes the sending task when a row is stored or the outbox is closed.
     stored: tokio::sync::Notify,
     parked_sink: Option<ParkedSink>,
+    events: RwLock<Weak<crate::fact_events::Publisher>>,
 }
 
 impl Outbox {
@@ -157,6 +158,7 @@ impl Outbox {
             parked: AtomicU64::new(parked as u64),
             stored: tokio::sync::Notify::new(),
             parked_sink,
+            events: RwLock::new(Weak::new()),
         };
         outbox.report_parked();
         Ok(outbox)
@@ -166,11 +168,20 @@ impl Outbox {
         self.pending.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    pub(super) fn attach_events(&self, publisher: &Arc<crate::fact_events::Publisher>) {
+        *self.events.write().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(publisher);
+    }
+
     /// Store `observation` behind every row stored before it, in one short transaction
     /// of its own, and wake the sending task. The memory queue takes it only while it
     /// has room and no older row waits in the store alone.
     pub(super) fn push(&self, observation: &Queued, now_ms: u64) -> Result<Pushed, Error> {
         let mut pending = self.lock();
+        let events = self
+            .events
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .upgrade();
         let seq = self.store.with_conn_fenced(|tx| {
             let inserted = tx.execute(
                 "INSERT OR IGNORE INTO harness_runner_routing_outbox(event_id,module,kind,params,stored_at_ms) VALUES (?1,?2,?3,?4,?5)",
@@ -183,7 +194,9 @@ impl Outbox {
                 ],
             )?;
             let seq = tx.last_insert_rowid();
-            if inserted == 1 {
+            // No attached, running drainer means no bus stream copy. Temporary
+            // credential failures do not detach a drainer or disable queueing.
+            if inserted == 1 && events.as_ref().is_some_and(|p|p.is_running()) {
                 crate::fact_events::route(tx, &observation.event_id, "route.account_observe", &observation.params)?;
             }
             Ok((inserted == 1).then_some(seq))
@@ -408,9 +421,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn routing_facts_queue_only_with_an_attached_running_drainer() {
+        let store = crate::routing::tests::scratch_store("route-bus-attached");
+        let outbox = Outbox::open(store.clone(), None).unwrap();
+        let push = |id: &str| {
+            outbox
+                .push(
+                    &Queued {
+                        module: "routing".into(),
+                        event_id: id.into(),
+                        kind: "attempt".into(),
+                        params: serde_json::json!({"event_id":id,"kind":"attempt"}),
+                    },
+                    100,
+                )
+                .unwrap()
+        };
+        assert_eq!(push("unattached"), Pushed::Stored);
+        let publisher =
+            crate::fact_events::Publisher::open(store.clone(), crate::session_events::ROUTE_FACT)
+                .unwrap();
+        outbox.attach_events(&publisher);
+        assert_eq!(push("not-started"), Pushed::Stored);
+        assert_eq!(publisher.snapshot()["pending"], 0);
+        publisher.set_running_for_test(true);
+        assert_eq!(push("running"), Pushed::Stored);
+        assert_eq!(publisher.snapshot()["pending"], 1);
+        publisher.set_running_for_test(false);
+        assert_eq!(push("stopped"), Pushed::Stored);
+        assert_eq!(publisher.snapshot()["pending"], 1);
+        drop(publisher);
+        assert_eq!(push("detached"), Pushed::Stored);
+        assert_eq!(outbox.held(), 5);
+        let queued: u64 = store
+            .with_read(|conn| {
+                conn.query_row("SELECT count(*) FROM harness_fact_outbox", [], |r| r.get(0))
+            })
+            .unwrap();
+        assert_eq!(queued, 1);
+    }
+
+    #[test]
     fn routing_fact_and_direct_outbox_commit_together_without_duplicate_events() {
         let store = crate::routing::tests::scratch_store("route-bus-commit");
         let outbox = Outbox::open(store.clone(), None).unwrap();
+        let publisher =
+            crate::fact_events::Publisher::open(store.clone(), crate::session_events::ROUTE_FACT)
+                .unwrap();
+        publisher.set_running_for_test(true);
+        outbox.attach_events(&publisher);
         let observation = Queued {
             module: "routing".into(),
             event_id: "admission:1:attempt".into(),

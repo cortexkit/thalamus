@@ -1,27 +1,37 @@
-//! Durable, independently drained fact queues. Unacknowledged rows have no age or size
-//! eviction; acknowledgement is the only operation that removes a queued body.
+//! Independently drained, bounded stream copies beside the authoritative direct paths.
 use crate::session_events::{Bus, Notice};
 use cortexkit_store::{Migration, SqliteStore};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use std::time::Duration;
 
 pub(crate) const NAMESPACE: &str = "harness_fact_events";
 pub(crate) const VERSION: u32 = 1;
+const PENDING_CAP: u64 = 50_000;
+const BATCH_SIZE: usize = 64;
+const HOUR_MS: u64 = 60 * 60 * 1_000;
+const PUBLISHED_RETENTION_MS: u64 = 24 * HOUR_MS;
 pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
     version: VERSION,
     statements: "CREATE TABLE harness_fact_outbox (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         event_name TEXT NOT NULL, event_id TEXT NOT NULL, body TEXT NOT NULL,
         published INTEGER NOT NULL DEFAULT 0,
+        published_at_ms INTEGER,
         UNIQUE(event_name,event_id));
     CREATE INDEX harness_fact_pending ON harness_fact_outbox(event_name,seq) WHERE published=0;
+    CREATE INDEX harness_fact_published ON harness_fact_outbox(event_name,published_at_ms) WHERE published=1;
     CREATE TABLE harness_fact_skipped (
-        reason TEXT PRIMARY KEY, count INTEGER NOT NULL);",
+        event_name TEXT NOT NULL, reason TEXT NOT NULL, count INTEGER NOT NULL,
+        PRIMARY KEY(event_name,reason));
+    CREATE TABLE harness_fact_metrics (
+        event_name TEXT PRIMARY KEY, pending INTEGER NOT NULL DEFAULT 0,
+        dropped INTEGER NOT NULL DEFAULT 0, warned_dropped INTEGER NOT NULL DEFAULT 0,
+        last_warn_ms INTEGER);",
 }];
 
 pub(crate) fn enable(store: &SqliteStore) -> Result<(), crate::Error> {
@@ -32,18 +42,69 @@ pub(crate) fn enable(store: &SqliteStore) -> Result<(), crate::Error> {
 }
 
 pub(crate) fn queue(tx: &Transaction<'_>, notice: &Notice) -> rusqlite::Result<()> {
-    tx.execute(
+    let inserted = tx.execute(
         "INSERT OR IGNORE INTO harness_fact_outbox(event_name,event_id,body) VALUES (?1,?2,?3)",
         params![notice.event_name, notice.event_key, notice.body],
     )?;
+    if inserted == 0 {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO harness_fact_metrics(event_name,pending) VALUES (?1,1)
+        ON CONFLICT(event_name) DO UPDATE SET pending=pending+1",
+        [&notice.event_name],
+    )?;
+    let pending: u64 = tx.query_row(
+        "SELECT pending FROM harness_fact_metrics WHERE event_name=?1",
+        [&notice.event_name],
+        |r| r.get(0),
+    )?;
+    if pending > PENDING_CAP {
+        // The direct routing call or payer-store read remains authoritative today;
+        // dropping the oldest stream copy at the cap loses no authoritative fact.
+        tx.execute("DELETE FROM harness_fact_outbox WHERE seq IN
+            (SELECT seq FROM harness_fact_outbox WHERE event_name=?1 AND published=0 ORDER BY seq LIMIT ?2)",
+            params![notice.event_name,pending-PENDING_CAP])?;
+        tx.execute(
+            "UPDATE harness_fact_metrics SET pending=?2,dropped=dropped+?3 WHERE event_name=?1",
+            params![notice.event_name, PENDING_CAP, pending - PENDING_CAP],
+        )?;
+    }
     Ok(())
+}
+
+fn warn_dropped(store: &SqliteStore, kind: &str, now_ms: u64) -> Result<bool, crate::Error> {
+    let due = store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT dropped>warned_dropped AND (last_warn_ms IS NULL OR ?2-last_warn_ms>=?3)
+         FROM harness_fact_metrics WHERE event_name=?1",
+                params![kind, now_ms, HOUR_MS],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()
+        })?
+        .unwrap_or(false);
+    if !due {
+        return Ok(false);
+    }
+    // Record the warning's watermark before logging, outside the enqueue transaction:
+    // a rolled-back source write must not emit a drop warning or consume its hour.
+    let dropped = store.with_conn_fenced(|tx|tx.query_row(
+        "UPDATE harness_fact_metrics SET last_warn_ms=?2,warned_dropped=dropped
+         WHERE event_name=?1 AND dropped>warned_dropped AND (last_warn_ms IS NULL OR ?2-last_warn_ms>=?3)
+         RETURNING dropped",params![kind,now_ms,HOUR_MS],|r|r.get::<_,u64>(0)).optional())?;
+    if let Some(dropped) = dropped {
+        tracing::warn!(target: "fact_events", kind, dropped, reason="pending_cap", "oldest stream copies dropped; direct path remains authoritative");
+    }
+    Ok(dropped.is_some())
 }
 
 fn skipped(tx: &Transaction<'_>, reason: &str) -> rusqlite::Result<()> {
     tx.execute(
-        "INSERT INTO harness_fact_skipped(reason,count) VALUES (?1,1)
-        ON CONFLICT(reason) DO UPDATE SET count=count+1",
-        [reason],
+        "INSERT INTO harness_fact_skipped(event_name,reason,count) VALUES (?1,?2,1)
+        ON CONFLICT(event_name,reason) DO UPDATE SET count=count+1",
+        [crate::session_events::ROUTE_FACT, reason],
     )?;
     tracing::warn!(target: "fact_events", reason, "routing fact kept on the direct call only");
     Ok(())
@@ -111,6 +172,8 @@ pub(crate) struct Publisher {
     kind: &'static str,
     failures: AtomicU64,
     published: AtomicU64,
+    running: Arc<AtomicBool>,
+    last_prune_ms: AtomicU64,
 }
 
 impl Publisher {
@@ -124,19 +187,33 @@ impl Publisher {
             kind,
             failures: AtomicU64::new(0),
             published: AtomicU64::new(0),
+            running: Arc::new(AtomicBool::new(false)),
+            last_prune_ms: AtomicU64::new(0),
         }))
     }
 
     pub(crate) fn start(self: &Arc<Self>, bus: Arc<crate::session_events::live::LiveBus>) {
+        if self.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let weak = Arc::downgrade(self);
+        let running = self.running.clone();
+        struct Running(Arc<AtomicBool>);
+        impl Drop for Running {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let running = Running(running);
         // Each kind has its own task and timeout. A failed head never prevents another
         // kind (or session notices) from attempting its own head on the shared bus.
         tokio::spawn(async move {
+            let _running = running;
             loop {
                 let Some(publisher) = weak.upgrade() else {
                     break;
                 };
-                let sent = publisher.flush_one(bus.as_ref()).await;
+                let sent = publisher.flush_batch(bus.as_ref()).await;
                 drop(publisher);
                 tokio::time::sleep(if sent {
                     Duration::from_millis(1)
@@ -148,65 +225,118 @@ impl Publisher {
         });
     }
 
-    async fn deliver(&self, bus: &dyn Bus) -> Result<bool, crate::Error> {
-        let store = self.store.clone();
-        let kind = self.kind;
-        let next = tokio::task::spawn_blocking(move || store.with_read(|conn| {
-            conn.query_row("SELECT event_id,body FROM harness_fact_outbox WHERE event_name=?1 AND published=0 ORDER BY seq LIMIT 1", [kind],
-                |r| Ok(Notice::fact(kind, r.get(0)?, r.get(1)?))).optional()
-        })).await??;
-        let Some(notice) = next else {
-            return Ok(false);
-        };
-        tokio::time::timeout(Duration::from_secs(3), bus.publish(&notice))
-            .await
-            .map_err(|_| "fact publish timeout")?
-            .map_err(|_| "fact publish failed")?;
-        let store = self.store.clone();
-        tokio::task::spawn_blocking(move || store.with_conn_fenced(|tx| {
-            // Keep a compact tombstone so reoffering an already published fact cannot
-            // enqueue it again after its source outbox forgets it. Only acknowledged
-            // bodies are discarded.
-            tx.execute("UPDATE harness_fact_outbox SET published=1,body='' WHERE event_name=?1 AND event_id=?2", params![kind,notice.event_key])?;
-            Ok(())
-        })).await??;
-        self.published.fetch_add(1, Ordering::Relaxed);
-        Ok(true)
+    /// "No bus" means no running drainer is attached, not a credential outage.
+    pub(crate) fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
     }
 
-    pub(crate) async fn flush_one(&self, bus: &dyn Bus) -> bool {
+    #[cfg(test)]
+    pub(crate) fn set_running_for_test(&self, running: bool) {
+        self.running.store(running, Ordering::SeqCst);
+    }
+
+    async fn prune(&self, now_ms: u64) -> Result<(), crate::Error> {
+        if now_ms.saturating_sub(self.last_prune_ms.load(Ordering::Relaxed)) < HOUR_MS {
+            return Ok(());
+        }
+        let store = self.store.clone();
+        let kind = self.kind;
+        tokio::task::spawn_blocking(move || store.with_conn_fenced(|tx| {
+            // Twenty-four hours exceeds the server's duplicate window. A source that
+            // reoffers an older id is deduplicated by the reader's event id instead.
+            tx.execute("DELETE FROM harness_fact_outbox WHERE event_name=?1 AND published=1 AND published_at_ms<?2",
+                params![kind,now_ms.saturating_sub(PUBLISHED_RETENTION_MS)])?;
+            Ok(())
+        })).await??;
+        self.last_prune_ms.store(now_ms, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn deliver(&self, bus: &dyn Bus) -> Result<(usize, bool), crate::Error> {
+        let store = self.store.clone();
+        let kind = self.kind;
+        tokio::task::spawn_blocking(move || warn_dropped(&store, kind, crate::now().0)).await??;
+        self.prune(crate::now().0).await?;
+        let store = self.store.clone();
+        let kind = self.kind;
+        let batch = tokio::task::spawn_blocking(move || store.with_read(|conn| {
+            let mut stmt = conn.prepare("SELECT event_id,body FROM harness_fact_outbox WHERE event_name=?1 AND published=0 ORDER BY seq LIMIT ?2")?;
+            let rows = stmt.query_map(params![kind,BATCH_SIZE], |r| Ok(Notice::fact(kind,r.get(0)?,r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })).await??;
+        let mut acked = Vec::new();
+        let mut failed = false;
+        for notice in batch {
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(3), bus.publish(&notice)).await,
+                Ok(Ok(()))
+            ) {
+                failed = true;
+                break;
+            }
+            acked.push(notice.event_key);
+        }
+        if acked.is_empty() {
+            return Ok((0, failed));
+        }
+        let store = self.store.clone();
+        let count = tokio::task::spawn_blocking(move || store.with_conn_fenced(|tx| {
+            let mut count = 0;
+            for id in &acked {
+                count += tx.execute("UPDATE harness_fact_outbox SET published=1,published_at_ms=?3,body='' WHERE event_name=?1 AND event_id=?2 AND published=0",
+                    params![kind,id,crate::now().0])?;
+            }
+            tx.execute("UPDATE harness_fact_metrics SET pending=pending-?2 WHERE event_name=?1",params![kind,count])?;
+            Ok(count)
+        })).await??;
+        self.published.fetch_add(count as u64, Ordering::Relaxed);
+        Ok((count, failed))
+    }
+
+    pub(crate) async fn flush_batch(&self, bus: &dyn Bus) -> bool {
         match self.deliver(bus).await {
-            Ok(sent) => sent,
+            Ok((sent, failed)) => {
+                if failed {
+                    self.failure();
+                }
+                sent > 0
+            }
             Err(_) => {
-                self.failures.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(target: "fact_events", kind=self.kind, reason="publish_failed", "fact remains queued");
+                self.failure();
                 false
             }
         }
     }
 
+    fn failure(&self) {
+        self.failures.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(target: "fact_events", kind=self.kind, reason="publish_failed", "unacknowledged facts remain queued");
+    }
+
     pub(crate) fn snapshot(&self) -> Value {
-        let pending = self
+        let counts = self
             .store
             .with_read(|conn| {
                 conn.query_row(
-                    "SELECT count(*) FROM harness_fact_outbox WHERE event_name=?1 AND published=0",
+                    "SELECT pending,dropped FROM harness_fact_metrics WHERE event_name=?1",
                     [self.kind],
-                    |r| r.get::<_, u64>(0),
+                    |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?)),
                 )
+                .optional()
+                .map(|counts| counts.unwrap_or((0, 0)))
             })
             .ok();
         let skipped = self
             .store
             .with_read(|conn| {
                 let mut stmt =
-                    conn.prepare("SELECT reason,count FROM harness_fact_skipped ORDER BY reason")?;
+                    conn.prepare("SELECT reason,count FROM harness_fact_skipped WHERE event_name=?1 ORDER BY reason")?;
                 let rows =
-                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?;
+                    stmt.query_map([self.kind], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?;
                 rows.collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()
             })
             .ok();
-        json!({"pending":pending,"published":self.published.load(Ordering::Relaxed),
+        json!({"pending":counts.map(|c|c.0),"dropped":counts.map(|c|c.1),"published":self.published.load(Ordering::Relaxed),
             "failures":self.failures.load(Ordering::Relaxed),"call_only":skipped})
     }
 

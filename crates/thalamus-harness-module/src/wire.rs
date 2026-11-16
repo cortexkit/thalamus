@@ -456,7 +456,6 @@ pub(crate) fn open_runner(
     let route_events =
         crate::fact_events::Publisher::open(store.clone(), crate::session_events::ROUTE_FACT)?;
     route_events.start(bus.clone());
-    health.fact_events(route_events);
     // The shared OpenCode 2 server, when the module's configuration names one. It
     // starts when its first session needs it.
     let opencode2 = crate::opencode2::configured(root)?.map(|config| {
@@ -527,6 +526,8 @@ pub(crate) fn open_runner(
         store.clone(),
         Arc::new(move |reason: Option<String>| parked_health.routing_outbox(reason)),
     )?;
+    routing.attach_events(&route_events);
+    health.fact_events(route_events);
     runner.set_routing(routing.clone());
     let routes = crate::compaction::client::SubcRoutes::new(
         connection_file_path.to_path_buf(),

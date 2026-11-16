@@ -797,6 +797,10 @@ pub(crate) struct Relay {
 }
 
 impl Relay {
+    pub(crate) fn attach_events(&self, publisher: &Arc<crate::fact_events::Publisher>) {
+        self.outbox.attach_events(publisher);
+    }
+
     /// The relay as `module_id`, the identity the running module attests: each runner
     /// asks routing for its own sessions under its own name. Its observations go through
     /// the outbox in `store`, and `parked` hears when observations are parked there.

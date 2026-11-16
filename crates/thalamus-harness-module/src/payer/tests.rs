@@ -596,7 +596,14 @@ fn the_store_is_created_with_the_contracts_tables_and_an_incarnation() {
         .unwrap();
     assert_eq!(version, "1");
     assert_eq!(
-        store::insert(&db, &high_water, &[row("a", "ses_1"), row("a", "ses_1")], 7).unwrap(),
+        store::insert(
+            &db,
+            &high_water,
+            &[row("a", "ses_1"), row("a", "ses_1")],
+            7,
+            None
+        )
+        .unwrap(),
         store::Inserted {
             new: 1,
             reused: Vec::new()
@@ -606,7 +613,7 @@ fn the_store_is_created_with_the_contracts_tables_and_an_incarnation() {
     let mut other_reply = row("a", "ses_1");
     other_reply.provider_response_id = Some("another reply".into());
     let offered = [row("a", "ses_2"), other_reply];
-    let inserted = store::insert(&db, &high_water, &offered, 8).unwrap();
+    let inserted = store::insert(&db, &high_water, &offered, 8, None).unwrap();
     assert_eq!(inserted.new, 0);
     assert_eq!(
         inserted
@@ -648,7 +655,7 @@ fn a_restored_older_copy_gets_a_new_incarnation() {
     let copy = dir.path().join("copy.db");
     let first = {
         let (db, high_water) = payer_in(dir.path());
-        store::insert(&db, &high_water, &[row("a", "ses_1")], 1).unwrap();
+        store::insert(&db, &high_water, &[row("a", "ses_1")], 1, None).unwrap();
         high_water.close().unwrap();
         let source = rusqlite::Connection::open(&path).unwrap();
         let mut target = rusqlite::Connection::open(&copy).unwrap();
@@ -661,7 +668,7 @@ fn a_restored_older_copy_gets_a_new_incarnation() {
     {
         let (db, high_water) = payer_in(dir.path());
         let rows: Vec<Row> = (0..5).map(|n| row(&format!("b{n}"), "ses_1")).collect();
-        store::insert(&db, &high_water, &rows, 2).unwrap();
+        store::insert(&db, &high_water, &rows, 2, None).unwrap();
         high_water.close().unwrap();
     }
     // Put the older copy back in place, as a restore does.
@@ -673,7 +680,7 @@ fn a_restored_older_copy_gets_a_new_incarnation() {
     assert!(high_water.report().scrubbed, "{:?}", high_water.report());
     let restored = store::incarnation(&db).unwrap();
     assert_ne!(restored, first, "the restored copy has a new incarnation");
-    store::insert(&db, &high_water, &[row("c", "ses_1")], 3).unwrap();
+    store::insert(&db, &high_water, &[row("c", "ses_1")], 3, None).unwrap();
     let seq: i64 = db
         .with_read(|c| {
             c.query_row(
@@ -703,9 +710,9 @@ fn rows_of_done_sessions_go_only_once_the_watermark_passes_them() {
     let (db, high_water) = payer_in(dir.path());
     store::declare(&db, "opencode", "ses_done", Some("astrocyte-test"), 500).unwrap();
     store::declare(&db, "opencode", "ses_live", None, 500).unwrap();
-    store::insert(&db, &high_water, &[row("a", "ses_done")], 1_000).unwrap();
-    store::insert(&db, &high_water, &[row("b", "ses_done")], 2_000).unwrap();
-    store::insert(&db, &high_water, &[row("c", "ses_live")], 1_000).unwrap();
+    store::insert(&db, &high_water, &[row("a", "ses_done")], 1_000, None).unwrap();
+    store::insert(&db, &high_water, &[row("b", "ses_done")], 2_000, None).unwrap();
+    store::insert(&db, &high_water, &[row("c", "ses_live")], 1_000, None).unwrap();
     let done = vec![("opencode".to_owned(), "ses_done".to_owned())];
     assert_eq!(store::delete_read(&db, &done, 1_000 + 59_999).unwrap(), 0);
     assert_eq!(count(&db, "payer_record"), 3);

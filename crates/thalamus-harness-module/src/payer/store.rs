@@ -199,6 +199,7 @@ pub(crate) fn insert(
     high_water: &HighWater,
     rows: &[Row],
     now_ms: u64,
+    events: Option<&crate::fact_events::Publisher>,
 ) -> Result<Inserted, crate::Error> {
     let mut failure = None;
     let mut reused = Vec::new();
@@ -230,7 +231,9 @@ pub(crate) fn insert(
                 ],
             )?;
             written += new;
-            if new == 1 {
+            // No bus means no attached, running drainer. Credential outages leave
+            // that drainer attached, so its bounded queue still receives rows.
+            if new == 1 && events.is_some_and(|p|p.is_running()) {
                 let seq = tx.last_insert_rowid();
                 let incarnation: String = tx.query_row("SELECT value FROM payer_meta WHERE key='incarnation'", [], |r| r.get(0))?;
                 let body = serde_json::json!({

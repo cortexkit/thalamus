@@ -188,6 +188,7 @@ pub(crate) struct Payer {
     steps_without_cache: Mutex<(u64, u64)>,
     /// The hosts whose sessions are declared ([`Settings::declare`]).
     declare: std::collections::BTreeSet<&'static str>,
+    events: Mutex<std::sync::Weak<crate::fact_events::Publisher>>,
 }
 
 /// Why a step event of a harness the payer matches went out without cache facts.
@@ -219,8 +220,12 @@ impl Payer {
             crate::session_events::PAYER_ROW,
         )?;
         publisher.start(bus);
+        self.attach_events(&publisher);
         health.fact_events(publisher);
         Ok(())
+    }
+    pub(crate) fn attach_events(&self, publisher: &Arc<crate::fact_events::Publisher>) {
+        *self.events.lock().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(publisher);
     }
     /// Open the payer store under `module_root`, declaring the hosts the module's
     /// configuration names ([`Settings`]). `astrocyte` serves `watermark.get`; without it
@@ -269,6 +274,7 @@ impl Payer {
             attempt_ids_reused: Mutex::new((0, None)),
             steps_without_cache: Mutex::new((0, 0)),
             declare,
+            events: Mutex::new(std::sync::Weak::new()),
         }
     }
 
@@ -478,7 +484,12 @@ impl Payer {
     /// nothing else would show it.
     pub(crate) fn insert(&self, rows: &[report::Row]) -> Result<usize, crate::Error> {
         let now = self.now();
-        let inserted = store::insert(&self.store, &self.high_water, rows, now)?;
+        let events = self
+            .events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .upgrade();
+        let inserted = store::insert(&self.store, &self.high_water, rows, now, events.as_deref())?;
         if !inserted.reused.is_empty() {
             let mut reused = self
                 .attempt_ids_reused
