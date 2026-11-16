@@ -36,6 +36,7 @@ mod media;
 mod not_delivered;
 mod notices;
 pub(super) mod pages;
+mod queue_controls;
 mod rendering;
 mod retention;
 mod selection;

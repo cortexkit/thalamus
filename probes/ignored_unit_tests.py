@@ -580,6 +580,13 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_stops_a_running_turn",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_resumes_after_a_module_restart",
     "thalamus-harness-module runner::tests_claude_code_real::not_delivered::real_claude_code_no_stdin_twice_reads_not_delivered_and_never_writes_the_prompt",
+    # Raw stream-json queue controls, with private loopback model and gated MCP tool.
+    "thalamus-harness-module runner::tests_claude_code_real::queue_controls::real_claude_code_queue_later_and_capabilities",
+    "thalamus-harness-module runner::tests_claude_code_real::queue_controls::real_claude_code_queue_cancel_pending_and_taken",
+    "thalamus-harness-module runner::tests_claude_code_real::queue_controls::real_claude_code_queue_send_now_during_tool",
+    "thalamus-harness-module runner::tests_claude_code_real::queue_controls::real_claude_code_queue_send_now_during_stream",
+    "thalamus-harness-module runner::tests_claude_code_real::queue_controls::real_claude_code_queue_cancel_then_resend_steers",
+    "thalamus-harness-module runner::tests_claude_code_real::queue_controls::real_claude_code_queue_restart_waiting",
     # The same rig: after a restart, the next --resume waits until the Claude Code launched
     # before it is proven gone, held with health Degraded past the barrier's bound.
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_resume_waits_for_the_earlier_process_and_launches_once",
