@@ -96,6 +96,7 @@ hyper-rustls = { workspace = true }
 # The vault supplies subscriptions and explicitly routed gateway credentials. The
 # shared Anthropic policy supplies OAuth headers and distinguishes quota from throttle.
 cortexkit-anthropic-policy = { workspace = true }
+cortexkit-length-refusal = { workspace = true }
 cortexkit-claustrum-client = { workspace = true }
 # The manifest and gateway share routing's auth spelling; declaration tests use its parser.
 cortexkit-role-routing = "=0.7.35"

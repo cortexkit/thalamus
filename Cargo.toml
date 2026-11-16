@@ -98,6 +98,7 @@ cortexkit-usage-steps = "=0.2.7"
 broca-ck = { git = "https://github.com/cortexkit/broca.git", rev = "75959eec1d6bb3c07f22c91cb09a1244f919fda2" }
 broca-provider = { git = "https://github.com/cortexkit/broca.git", rev = "75959eec1d6bb3c07f22c91cb09a1244f919fda2" }
 cortexkit-anthropic-policy = "=0.1.0"
+cortexkit-length-refusal = "=0.1.0"
 cortexkit-claustrum-client = "=0.10.0"
 
 # The mode-3 compaction contract (Magic Context's spec 1, revision 5): its wire types and
