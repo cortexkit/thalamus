@@ -193,7 +193,7 @@ impl Live {
         {
             cached.connection = None;
             cached.provider = None;
-            cached.advertisement.reset();
+            cached.advertisement.disconnect();
         }
     }
 
@@ -206,7 +206,7 @@ impl Live {
             && cached.provider.as_deref() == Some(module)
         {
             cached.provider = None;
-            cached.advertisement.reset();
+            cached.advertisement.disconnect();
         }
     }
 }

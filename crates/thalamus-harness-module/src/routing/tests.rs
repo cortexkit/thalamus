@@ -1377,6 +1377,270 @@ fn stored(store: &cortexkit_store::SqliteStore) -> Vec<(String, Option<String>)>
         .unwrap()
 }
 
+struct RouteFactBus(bool);
+
+#[async_trait]
+impl crate::session_events::Bus for RouteFactBus {
+    async fn publish(&self, _: &crate::session_events::Notice) -> Result<(), &'static str> {
+        if self.0 {
+            Ok(())
+        } else {
+            Err("bus_ack")
+        }
+    }
+}
+
+fn route_stream(fake: &Fake, advertised: bool) {
+    *fake.capabilities.lock().unwrap() = Some(if advertised {
+        ["route_fact_stream".into()].into()
+    } else {
+        BTreeSet::new()
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn route_fact_stream_ack_deletes_durable_row_without_a_direct_call() {
+    let fake = Fake::new();
+    route_stream(&fake, true);
+    let store = scratch_store("route-stream-ack");
+    let relay = Relay::open(fake.clone(), store.clone(), None).unwrap();
+    let publisher =
+        crate::fact_events::Publisher::open(store.clone(), crate::session_events::ROUTE_FACT)
+            .unwrap();
+    publisher.set_running_for_test(true);
+    relay.attach_events(&publisher);
+    relay.fork_release("router", "admission", "run");
+    assert_eq!(stored(&store).len(), 1);
+    assert_eq!(publisher.snapshot()["pending"], 1);
+    assert!(publisher.flush_batch(&RouteFactBus(true)).await);
+    relay
+        .drain(tokio::time::Instant::now() + DRAIN_BUDGET)
+        .await;
+    assert_eq!(sent_event_ids(&fake), Vec::<String>::new());
+    assert!(stored(&store).is_empty());
+    assert_eq!(publisher.snapshot()["pending"], 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn route_fact_stream_acknowledged_spilled_rows_do_not_go_direct() {
+    let fake = Fake::new();
+    route_stream(&fake, true);
+    let store = scratch_store("route-stream-spilled");
+    let relay = Relay::open(fake.clone(), store.clone(), None).unwrap();
+    let publisher =
+        crate::fact_events::Publisher::open(store.clone(), crate::session_events::ROUTE_FACT)
+            .unwrap();
+    publisher.set_running_for_test(true);
+    relay.attach_events(&publisher);
+    relay.fork_release("router", "admission-0", "run");
+    tokio::task::yield_now().await;
+    for n in 1..1025 {
+        relay.fork_release("router", &format!("admission-{n}"), "run");
+    }
+    assert_eq!(relay.outbox.held(), 1025);
+    assert_eq!(relay.outbox.in_memory(), QUEUE_CAPACITY);
+    while publisher.snapshot()["pending"] != 0 {
+        assert!(publisher.flush_batch(&RouteFactBus(true)).await);
+    }
+    relay
+        .drain(tokio::time::Instant::now() + DRAIN_BUDGET)
+        .await;
+    assert_eq!(sent_event_ids(&fake), Vec::<String>::new());
+    assert!(stored(&store).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn route_fact_stream_unacknowledged_for_thirty_seconds_falls_back_once() {
+    let fake = Fake::new();
+    route_stream(&fake, true);
+    let store = scratch_store("route-stream-timeout");
+    let relay = Relay::open(fake.clone(), store.clone(), None).unwrap();
+    let publisher =
+        crate::fact_events::Publisher::open(store.clone(), crate::session_events::ROUTE_FACT)
+            .unwrap();
+    publisher.set_running_for_test(true);
+    relay.attach_events(&publisher);
+    let started = tokio::time::Instant::now();
+    relay.fork_release("router", "admission", "run");
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(29_900)).await;
+    tokio::task::yield_now().await;
+    assert!(sent_event_ids(&fake).is_empty());
+    assert_eq!(stored(&store).len(), 1);
+    tokio::time::advance(Duration::from_millis(100)).await;
+    fake.observations(1).await;
+    assert_eq!(started.elapsed(), Duration::from_secs(30));
+    relay
+        .drain(tokio::time::Instant::now() + DRAIN_BUDGET)
+        .await;
+    assert_eq!(sent_event_ids(&fake), ["admission:end:run_finished"]);
+    assert!(stored(&store).is_empty());
+    assert_eq!(publisher.snapshot()["pending"], 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn route_fact_stream_without_a_running_publisher_always_goes_direct() {
+    for attached in [false, true] {
+        let fake = Fake::new();
+        route_stream(&fake, true);
+        let store = scratch_store("route-stream-no-publisher");
+        let relay = Relay::open(fake.clone(), store.clone(), None).unwrap();
+        let publisher =
+            crate::fact_events::Publisher::open(store.clone(), crate::session_events::ROUTE_FACT)
+                .unwrap();
+        if attached {
+            relay.attach_events(&publisher);
+        }
+        relay.fork_release("router", "admission", "run");
+        assert_eq!(stored(&store).len(), 1);
+        assert_eq!(publisher.snapshot()["pending"], 0);
+        relay
+            .drain(tokio::time::Instant::now() + DRAIN_BUDGET)
+            .await;
+        assert_eq!(sent_event_ids(&fake), ["admission:end:run_finished"]);
+        assert!(stored(&store).is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn route_fact_stream_absent_or_unknown_keeps_both_paths() {
+    for capabilities in [None, Some(BTreeSet::new())] {
+        let fake = Fake::new();
+        *fake.capabilities.lock().unwrap() = capabilities;
+        let store = scratch_store("route-stream-absent");
+        let relay = Relay::open(fake.clone(), store.clone(), None).unwrap();
+        let publisher =
+            crate::fact_events::Publisher::open(store.clone(), crate::session_events::ROUTE_FACT)
+                .unwrap();
+        publisher.set_running_for_test(true);
+        relay.attach_events(&publisher);
+        relay.fork_release("router", "admission", "run");
+        assert_eq!(stored(&store).len(), 1);
+        assert_eq!(publisher.snapshot()["pending"], 1);
+        relay
+            .drain(tokio::time::Instant::now() + DRAIN_BUDGET)
+            .await;
+        assert_eq!(sent_event_ids(&fake), ["admission:end:run_finished"]);
+        assert_eq!(publisher.snapshot()["pending"], 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn route_fact_stream_failed_publish_falls_back_without_waiting_thirty_seconds() {
+    let fake = Fake::new();
+    route_stream(&fake, true);
+    let store = scratch_store("route-stream-publish-failure");
+    let relay = Relay::open(fake.clone(), store.clone(), None).unwrap();
+    let publisher =
+        crate::fact_events::Publisher::open(store.clone(), crate::session_events::ROUTE_FACT)
+            .unwrap();
+    publisher.set_running_for_test(true);
+    relay.attach_events(&publisher);
+    relay.fork_release("router", "admission", "run");
+    assert!(!publisher.flush_batch(&RouteFactBus(false)).await);
+    let started = tokio::time::Instant::now();
+    relay.drain(started + DRAIN_BUDGET).await;
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(sent_event_ids(&fake), ["admission:end:run_finished"]);
+    assert!(stored(&store).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn route_fact_stream_skipped_fact_or_stopped_publisher_still_goes_direct() {
+    for stopped in [false, true] {
+        let fake = Fake::new();
+        route_stream(&fake, true);
+        let store = scratch_store("route-stream-skipped");
+        let relay = Relay::open(fake.clone(), store.clone(), None).unwrap();
+        let publisher =
+            crate::fact_events::Publisher::open(store.clone(), crate::session_events::ROUTE_FACT)
+                .unwrap();
+        publisher.set_running_for_test(true);
+        relay.attach_events(&publisher);
+        let run = if stopped {
+            "run".into()
+        } else {
+            "r".repeat(4096)
+        };
+        relay.fork_release("router", "admission", &run);
+        assert_eq!(publisher.snapshot()["pending"], u64::from(stopped));
+        publisher.set_running_for_test(false);
+        let started = tokio::time::Instant::now();
+        relay.drain(started + DRAIN_BUDGET).await;
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(sent_event_ids(&fake), ["admission:end:run_finished"]);
+        assert!(stored(&store).is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn route_fact_stream_withdrawal_switches_new_observations_back_to_direct() {
+    let log = RoutingLog::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    let fake = Fake::new();
+    route_stream(&fake, true);
+    let store = scratch_store("route-stream-withdrawn");
+    let relay = Relay::open(fake.clone(), store.clone(), None).unwrap();
+    let publisher =
+        crate::fact_events::Publisher::open(store.clone(), crate::session_events::ROUTE_FACT)
+            .unwrap();
+    publisher.set_running_for_test(true);
+    relay.attach_events(&publisher);
+    relay.fork_release("router", "first", "run");
+    relay.fork_release("router", "second", "run");
+    assert!(publisher.flush_batch(&RouteFactBus(true)).await);
+    holding(&relay, 0).await;
+    assert!(sent_event_ids(&fake).is_empty());
+    route_stream(&fake, false);
+    relay.fork_release("router", "third", "run");
+    relay.fork_release("router", "fourth", "run");
+    relay
+        .drain(tokio::time::Instant::now() + DRAIN_BUDGET)
+        .await;
+    assert_eq!(
+        sent_event_ids(&fake),
+        ["third:end:run_finished", "fourth:end:run_finished"]
+    );
+    let modes: Vec<_> = log
+        .at(tracing::Level::INFO)
+        .into_iter()
+        .filter(|line| line["message"] == "routing observation delivery mode changed")
+        .collect();
+    assert_eq!(modes.len(), 2, "{modes:?}");
+    assert_eq!(modes[0]["mode"], "stream_only");
+    assert_eq!(modes[1]["mode"], "direct");
+    assert!(modes.iter().all(|line| !line["reason"].is_empty()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn route_fact_stream_never_converts_rows_stored_before_the_switch_or_restart() {
+    for restart in [false, true] {
+        let fake = Fake::new();
+        route_stream(&fake, false);
+        let store = scratch_store("route-stream-old-row");
+        let mut relay = Relay::open(fake.clone(), store.clone(), None).unwrap();
+        relay.fork_release("router", "old", "run");
+        assert_eq!(stored(&store).len(), 1);
+        route_stream(&fake, true);
+        if restart {
+            drop(relay);
+            relay = Relay::open(fake.clone(), store.clone(), None).unwrap();
+        }
+        let publisher =
+            crate::fact_events::Publisher::open(store.clone(), crate::session_events::ROUTE_FACT)
+                .unwrap();
+        publisher.set_running_for_test(true);
+        relay.attach_events(&publisher);
+        relay.fork_release("router", "new", "run");
+        assert!(publisher.flush_batch(&RouteFactBus(true)).await);
+        relay
+            .drain(tokio::time::Instant::now() + DRAIN_BUDGET)
+            .await;
+        assert_eq!(sent_event_ids(&fake), ["old:end:run_finished"]);
+        assert!(stored(&store).is_empty());
+    }
+}
+
 fn exhausted() -> Value {
     json!({"account_id":"a","outcome":"exhausted","window":"5h","resets_at":9000})
 }
@@ -1897,6 +2161,7 @@ async fn routing_away_mid_queue_keeps_every_observation_in_order_until_it_answer
         .into_iter()
         .map(|fields| fields["message"].clone())
         .filter(|message| message.starts_with("routing "))
+        .filter(|message| message != "routing observation delivery mode changed")
         .collect();
     assert_eq!(
         told,
@@ -2378,7 +2643,10 @@ fn outbox_write_cost_per_observation() {
         .iter()
         .map(|observation| {
             let started = std::time::Instant::now();
-            assert_eq!(outbox.push(observation, 0).unwrap(), outbox::Pushed::Stored);
+            assert_eq!(
+                outbox.push(observation, 0, false).unwrap(),
+                outbox::Pushed::Stored
+            );
             started.elapsed()
         })
         .collect();

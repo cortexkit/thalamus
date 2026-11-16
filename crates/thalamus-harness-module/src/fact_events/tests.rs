@@ -151,6 +151,40 @@ async fn fact_outbox_survives_restart_until_ack_and_replays_once() {
 }
 
 #[tokio::test]
+async fn routing_delivery_reports_acknowledgements_and_failures_for_the_exact_fact() {
+    let store = store("fact-delivery");
+    let publisher = Publisher::open(store.clone(), ROUTE_FACT).unwrap();
+    publisher.set_running_for_test(true);
+    for id in ["first", "second"] {
+        store
+            .with_conn_fenced(|tx| {
+                route(tx, id, "route.account_observe", &observation(id, "attempt"))
+            })
+            .unwrap();
+    }
+    assert_eq!(
+        publisher.delivery("missing").unwrap(),
+        Delivery::Unavailable
+    );
+    assert_eq!(publisher.delivery("first").unwrap(), Delivery::Pending);
+    assert_eq!(publisher.delivery("second").unwrap(), Delivery::Pending);
+    let bus = FakeBus::default();
+    *bus.refuse_id.lock().unwrap() = Some("second".into());
+    assert!(publisher.flush_batch(&bus).await);
+    assert_eq!(publisher.delivery("first").unwrap(), Delivery::Acknowledged);
+    assert_eq!(publisher.delivery("second").unwrap(), Delivery::Unavailable);
+    *bus.refuse_id.lock().unwrap() = None;
+    assert!(publisher.flush_batch(&bus).await);
+    publisher.set_running_for_test(false);
+    assert_eq!(
+        publisher.delivery("second").unwrap(),
+        Delivery::Acknowledged
+    );
+    let reopened = Publisher::open(store, ROUTE_FACT).unwrap();
+    assert_eq!(reopened.delivery("first").unwrap(), Delivery::Acknowledged);
+}
+
+#[tokio::test]
 async fn fact_rollback_publishes_nothing_and_bad_headers_or_large_bodies_stay_call_only() {
     let store = store("fact-refusals");
     let publisher = Publisher::open(store.clone(), ROUTE_FACT).unwrap();

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 /// questions when a read finishes or its routing identity becomes obsolete.
 pub(super) struct Advertisement {
     pub(super) known: Option<BTreeSet<String>>,
+    module: Option<String>,
     pub(super) attempted: Option<Instant>,
     pub(super) fetching: Option<tokio::task::AbortHandle>,
     warned: BTreeSet<String>,
@@ -17,6 +18,7 @@ impl Default for Advertisement {
     fn default() -> Self {
         Self {
             known: None,
+            module: None,
             attempted: None,
             fetching: None,
             warned: BTreeSet::new(),
@@ -26,9 +28,9 @@ impl Default for Advertisement {
 }
 
 impl Advertisement {
-    pub(super) fn reset(&mut self) {
-        self.known = None;
-        self.attempted = None;
+    pub(super) fn disconnect(&mut self) {
+        // A transport outage is not a withdrawn capability. Keep the last answer
+        // until this router answers again or discovery finds another identity.
         if let Some(task) = self.fetching.take() {
             task.abort();
         }
@@ -47,15 +49,22 @@ impl Drop for Advertisement {
 pub(super) fn read(live: &Live, module: &str, now: Instant) -> Option<BTreeSet<String>> {
     let mut cached = live.cached.lock().unwrap_or_else(|p| p.into_inner());
     if cached.provider.as_deref() != Some(module) {
-        return None;
+        return (cached.advertisement.module.as_deref() == Some(module))
+            .then(|| cached.advertisement.known.clone())
+            .flatten();
+    }
+    if cached.advertisement.module.as_deref() != Some(module) {
+        cached.advertisement.disconnect();
+        cached.advertisement.known = None;
+        cached.advertisement.attempted = None;
+        cached.advertisement.module = Some(module.to_owned());
     }
     let snapshot = cached.advertisement.known.clone();
-    if snapshot.is_some()
-        || cached.advertisement.fetching.is_some()
+    if cached.advertisement.fetching.is_some()
         || cached
             .advertisement
             .attempted
-            .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(30))
+            .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(60))
     {
         return snapshot;
     }
@@ -104,7 +113,7 @@ pub(super) fn read(live: &Live, module: &str, now: Instant) -> Option<BTreeSet<S
             tracing::info!(target: "routing", module, capabilities = ?names, "routing capabilities learned");
             advertisement.known = Some(names);
         } else if advertisement.warned.insert(module.clone()) {
-            tracing::warn!(target: "routing", module, "routing capabilities could not be read; optional groups remain unknown");
+            tracing::warn!(target: "routing", module, "routing capabilities could not be read; keeping the last answer, if any");
         }
         advertisement.changed.send_replace(());
     });

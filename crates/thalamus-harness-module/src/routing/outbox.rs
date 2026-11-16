@@ -18,6 +18,7 @@ use rusqlite::{params, types::ValueRef, OptionalExtension};
 use serde_json::Value;
 use std::{
     collections::VecDeque,
+    ops::RangeInclusive,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, MutexGuard, RwLock, Weak,
@@ -63,6 +64,7 @@ pub(super) struct Row {
     /// Whether the row couldn't be read back as the relay stored it: its parameters
     /// aren't JSON, or a text column isn't text. Such a row is never sent.
     pub unreadable: bool,
+    pub stored_at_ms: u64,
 }
 
 /// What storing an observation did.
@@ -100,6 +102,11 @@ struct Pending {
     spilled: bool,
     /// Whether a stop has closed the outbox.
     closed: bool,
+    /// Only rows stored during this run's stream-capable intervals may wait for
+    /// an ack. Restored rows retain the direct-delivery contract they were stored under.
+    stream_ranges: Vec<RangeInclusive<i64>>,
+    stream_range_open: bool,
+    stream_mode: Option<bool>,
 }
 
 pub(super) struct Outbox {
@@ -118,6 +125,7 @@ pub(super) struct Outbox {
     stored: tokio::sync::Notify,
     parked_sink: Option<ParkedSink>,
     events: RwLock<Weak<crate::fact_events::Publisher>>,
+    clock: (u64, tokio::time::Instant),
 }
 
 impl Outbox {
@@ -153,12 +161,16 @@ impl Outbox {
                 last_seq: 0,
                 spilled: true,
                 closed: false,
+                stream_ranges: Vec::new(),
+                stream_range_open: false,
+                stream_mode: None,
             }),
             held: AtomicU64::new(held),
             parked: AtomicU64::new(parked as u64),
             stored: tokio::sync::Notify::new(),
             parked_sink,
             events: RwLock::new(Weak::new()),
+            clock: (crate::now().0, tokio::time::Instant::now()),
         };
         outbox.report_parked();
         Ok(outbox)
@@ -175,13 +187,34 @@ impl Outbox {
     /// Store `observation` behind every row stored before it, in one short transaction
     /// of its own, and wake the sending task. The memory queue takes it only while it
     /// has room and no older row waits in the store alone.
-    pub(super) fn push(&self, observation: &Queued, now_ms: u64) -> Result<Pushed, Error> {
+    pub(super) fn push(
+        &self,
+        observation: &Queued,
+        now_ms: u64,
+        advertised: bool,
+    ) -> Result<Pushed, Error> {
         let mut pending = self.lock();
         let events = self
             .events
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .upgrade();
+        let running = events.as_ref().is_some_and(|p| p.is_running());
+        let stream = advertised && running;
+        if !advertised {
+            pending.stream_range_open = false;
+        }
+        if pending.stream_mode != Some(stream) {
+            pending.stream_mode = Some(stream);
+            let reason = if !advertised {
+                "route_fact_stream absent or unknown"
+            } else if !running {
+                "bus publisher not attached or not running"
+            } else {
+                "routing reads route_fact_stream; direct twins are duplicates"
+            };
+            tracing::info!(target: "routing", mode = if stream { "stream_only" } else { "direct" }, reason, "routing observation delivery mode changed");
+        }
         let seq = self.store.with_conn_fenced(|tx| {
             let inserted = tx.execute(
                 "INSERT OR IGNORE INTO harness_runner_routing_outbox(event_id,module,kind,params,stored_at_ms) VALUES (?1,?2,?3,?4,?5)",
@@ -196,7 +229,7 @@ impl Outbox {
             let seq = tx.last_insert_rowid();
             // No attached, running drainer means no bus stream copy. Temporary
             // credential failures do not detach a drainer or disable queueing.
-            if inserted == 1 && events.as_ref().is_some_and(|p|p.is_running()) {
+            if inserted == 1 && running {
                 crate::fact_events::route(tx, &observation.event_id, "route.account_observe", &observation.params)?;
             }
             Ok((inserted == 1).then_some(seq))
@@ -204,6 +237,17 @@ impl Outbox {
         let Some(seq) = seq else {
             return Ok(Pushed::Repeat);
         };
+        if advertised {
+            // Ignored duplicate inserts can consume sequence numbers. Only a mode
+            // change closes a range; gaps with no stored row do not need metadata.
+            let extend = pending.stream_range_open;
+            if let Some(range) = pending.stream_ranges.last_mut().filter(|_| extend) {
+                *range = *range.start()..=seq;
+            } else {
+                pending.stream_ranges.push(seq..=seq);
+            }
+            pending.stream_range_open = true;
+        }
         let held = self.held.fetch_add(1, Ordering::Relaxed) + 1;
         if held > WARN_ROWS && held % WARN_ROWS == 1 {
             tracing::warn!(target: "routing", held, "the routing observation outbox holds more than 10,000 observations");
@@ -214,6 +258,7 @@ impl Outbox {
                 observation: observation.clone(),
                 parked: None,
                 unreadable: false,
+                stored_at_ms: now_ms,
             });
             pending.last_seq = seq;
         } else {
@@ -238,7 +283,7 @@ impl Outbox {
             let rows: Vec<Row> = self.store.with_read(|connection| {
                 connection
                     .prepare(
-                        "SELECT seq,event_id,module,kind,params,parked FROM harness_runner_routing_outbox \
+                        "SELECT seq,event_id,module,kind,params,parked,stored_at_ms FROM harness_runner_routing_outbox \
                          WHERE seq>?1 ORDER BY seq LIMIT ?2",
                     )?
                     .query_map(params![after, QUEUE_CAPACITY as i64], |row| {
@@ -266,6 +311,7 @@ impl Outbox {
                             },
                             parked: text(row, 5)?,
                             unreadable,
+                            stored_at_ms: row.get::<_, i64>(6).unwrap_or(0).max(0) as u64,
                         })
                     })?
                     .collect()
@@ -337,6 +383,7 @@ impl Outbox {
 
     fn pop(&self, row: &Row) {
         let mut pending = self.lock();
+        pending.stream_ranges.retain(|range| *range.end() > row.seq);
         if pending
             .rows
             .front()
@@ -362,6 +409,48 @@ impl Outbox {
     /// How many rows the store holds, parked ones included.
     pub(super) fn held(&self) -> u64 {
         self.held.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn delivery(&self, row: &Row) -> Result<crate::fact_events::Delivery, Error> {
+        let publisher = self
+            .events
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .upgrade();
+        publisher.map_or(Ok(crate::fact_events::Delivery::Unavailable), |publisher| {
+            publisher.delivery(&row.observation.event_id)
+        })
+    }
+
+    pub(super) fn delivery_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.events
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .upgrade()
+            .map(|publisher| publisher.delivery_changes())
+    }
+
+    pub(super) fn now_ms(&self) -> u64 {
+        // Anchor stored wall-clock timestamps to a monotonic clock so wall-clock
+        // corrections cannot extend the unacknowledged-publish wait beyond 30 seconds.
+        self.clock
+            .0
+            .saturating_add(self.clock.1.elapsed().as_millis() as u64)
+    }
+
+    pub(super) fn stream_deadline(&self, row: &Row) -> Option<tokio::time::Instant> {
+        self.lock()
+            .stream_ranges
+            .iter()
+            .any(|range| range.contains(&row.seq))
+            .then(|| {
+                self.clock.1
+                    + std::time::Duration::from_millis(
+                        row.stored_at_ms
+                            .saturating_sub(self.clock.0)
+                            .saturating_add(30_000),
+                    )
+            })
     }
 
     /// How many rows the memory queue holds.
@@ -421,6 +510,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stream_sequence_ranges_grow_with_mode_changes_not_duplicate_sequence_gaps() {
+        let store = crate::routing::tests::scratch_store("route-stream-sequence-ranges");
+        let outbox = Outbox::open(store, None).unwrap();
+        let observation = Queued {
+            event_id: "first".into(),
+            module: "router".into(),
+            kind: "attempt".into(),
+            params: serde_json::json!({}),
+        };
+        let now = outbox.now_ms();
+        assert_eq!(
+            outbox.push(&observation, now, true).unwrap(),
+            Pushed::Stored
+        );
+        for _ in 0..1025 {
+            assert_eq!(
+                outbox.push(&observation, now, true).unwrap(),
+                Pushed::Repeat
+            );
+        }
+        for (id, advertised) in [("second", true), ("direct", false), ("fourth", true)] {
+            let next = Queued {
+                event_id: id.into(),
+                ..observation.clone()
+            };
+            assert_eq!(outbox.push(&next, now, advertised).unwrap(), Pushed::Stored);
+        }
+        assert_eq!(outbox.lock().stream_ranges.len(), 2);
+        for eligible in [true, true, false, true] {
+            let Next::Send(row) = outbox.next().unwrap() else {
+                panic!("missing row")
+            };
+            assert_eq!(outbox.stream_deadline(&row).is_some(), eligible);
+            outbox.remove(&row).unwrap();
+        }
+        assert!(outbox.lock().stream_ranges.is_empty());
+    }
+
+    #[test]
     fn routing_facts_queue_only_with_an_attached_running_drainer() {
         let store = crate::routing::tests::scratch_store("route-bus-attached");
         let outbox = Outbox::open(store.clone(), None).unwrap();
@@ -434,6 +562,7 @@ mod tests {
                         params: serde_json::json!({"event_id":id,"kind":"attempt"}),
                     },
                     100,
+                    false,
                 )
                 .unwrap()
         };
@@ -476,8 +605,14 @@ mod tests {
             kind: "attempt".into(),
             params: serde_json::json!({"event_id":"admission:1:attempt","kind":"attempt","admission_id":"admission"}),
         };
-        assert_eq!(outbox.push(&observation, 100).unwrap(), Pushed::Stored);
-        assert_eq!(outbox.push(&observation, 101).unwrap(), Pushed::Repeat);
+        assert_eq!(
+            outbox.push(&observation, 100, false).unwrap(),
+            Pushed::Stored
+        );
+        assert_eq!(
+            outbox.push(&observation, 101, false).unwrap(),
+            Pushed::Repeat
+        );
         let body: String = store
             .with_read(|conn| {
                 conn.query_row("SELECT body FROM harness_fact_outbox", [], |r| r.get(0))
@@ -494,13 +629,13 @@ mod tests {
             event_id: "reject".into(),
             ..observation.clone()
         };
-        assert!(outbox.push(&rejected, 102).is_err());
+        assert!(outbox.push(&rejected, 102, false).is_err());
         let counts: (u64,u64) = store.with_read(|conn| conn.query_row("SELECT (SELECT count(*) FROM harness_runner_routing_outbox),(SELECT count(*) FROM harness_fact_outbox)", [], |r| Ok((r.get(0)?,r.get(1)?)))).unwrap();
         assert_eq!(counts, (1, 1));
         let mut large = observation.clone();
         large.event_id = "large".into();
         large.params["run_id"] = serde_json::json!("x".repeat(4096));
-        assert_eq!(outbox.push(&large, 103).unwrap(), Pushed::Stored);
+        assert_eq!(outbox.push(&large, 103, false).unwrap(), Pushed::Stored);
         assert_eq!(outbox.held(), 2);
         assert_eq!(
             store
@@ -534,6 +669,7 @@ mod tests {
                         params: serde_json::json!({}),
                     },
                     100,
+                    false,
                 )
                 .unwrap();
             let Next::Send(row) = outbox.next().unwrap() else {

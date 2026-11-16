@@ -1,11 +1,11 @@
-//! Independently drained, bounded stream copies beside the authoritative direct paths.
+//! Independently drained, bounded fact streams with durable direct-path fallback.
 use crate::session_events::{Bus, Notice};
 use cortexkit_store::{Migration, SqliteStore};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use std::time::Duration;
 
@@ -60,8 +60,8 @@ pub(crate) fn queue(tx: &Transaction<'_>, notice: &Notice) -> rusqlite::Result<(
         |r| r.get(0),
     )?;
     if pending > PENDING_CAP {
-        // The direct routing call or payer-store read remains authoritative today;
-        // dropping the oldest stream copy at the cap loses no authoritative fact.
+        // Routing retains its direct outbox row until this stream copy is acknowledged;
+        // a missing copy falls back to RPC. Payer facts remain in the payer store.
         tx.execute("DELETE FROM harness_fact_outbox WHERE seq IN
             (SELECT seq FROM harness_fact_outbox WHERE event_name=?1 AND published=0 ORDER BY seq LIMIT ?2)",
             params![notice.event_name,pending-PENDING_CAP])?;
@@ -95,7 +95,7 @@ fn warn_dropped(store: &SqliteStore, kind: &str, now_ms: u64) -> Result<bool, cr
          WHERE event_name=?1 AND dropped>warned_dropped AND (last_warn_ms IS NULL OR ?2-last_warn_ms>=?3)
          RETURNING dropped",params![kind,now_ms,HOUR_MS],|r|r.get::<_,u64>(0)).optional())?;
     if let Some(dropped) = dropped {
-        tracing::warn!(target: "fact_events", kind, dropped, reason="pending_cap", "oldest stream copies dropped; direct path remains authoritative");
+        tracing::warn!(target: "fact_events", kind, dropped, reason="pending_cap", "oldest stream copies dropped; durable source retains the facts");
     }
     Ok(dropped.is_some())
 }
@@ -163,6 +163,15 @@ pub(crate) struct Publisher {
     published: AtomicU64,
     running: Arc<AtomicBool>,
     last_prune_ms: AtomicU64,
+    failed_event: Mutex<Option<String>>,
+    changed: tokio::sync::watch::Sender<()>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    Acknowledged,
+    Pending,
+    Unavailable,
 }
 
 impl Publisher {
@@ -178,6 +187,8 @@ impl Publisher {
             published: AtomicU64::new(0),
             running: Arc::new(AtomicBool::new(false)),
             last_prune_ms: AtomicU64::new(0),
+            failed_event: Mutex::new(None),
+            changed: tokio::sync::watch::channel(()).0,
         }))
     }
 
@@ -187,13 +198,14 @@ impl Publisher {
         }
         let weak = Arc::downgrade(self);
         let running = self.running.clone();
-        struct Running(Arc<AtomicBool>);
+        struct Running(Arc<AtomicBool>, tokio::sync::watch::Sender<()>);
         impl Drop for Running {
             fn drop(&mut self) {
                 self.0.store(false, Ordering::SeqCst);
+                self.1.send_replace(());
             }
         }
-        let running = Running(running);
+        let running = Running(running, self.changed.clone());
         // Each kind has its own task and timeout. A failed head never prevents another
         // kind (or session notices) from attempting its own head on the shared bus.
         tokio::spawn(async move {
@@ -219,9 +231,42 @@ impl Publisher {
         self.running.load(Ordering::SeqCst)
     }
 
+    /// Only a persisted bus acknowledgement permits routing to discard its durable
+    /// direct row. Missing, rejected or stopped stream copies must use RPC instead.
+    pub(crate) fn delivery(&self, event_id: &str) -> Result<Delivery, crate::Error> {
+        let published = self.store.with_read(|conn| {
+            conn.query_row(
+                "SELECT published FROM harness_fact_outbox WHERE event_name=?1 AND event_id=?2",
+                params![self.kind, event_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()
+        })?;
+        Ok(match published {
+            Some(true) => Delivery::Acknowledged,
+            Some(false)
+                if self.is_running()
+                    && self
+                        .failed_event
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_deref()
+                        != Some(event_id) =>
+            {
+                Delivery::Pending
+            }
+            _ => Delivery::Unavailable,
+        })
+    }
+
+    pub(crate) fn delivery_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
     #[cfg(test)]
     pub(crate) fn set_running_for_test(&self, running: bool) {
         self.running.store(running, Ordering::SeqCst);
+        self.changed.send_replace(());
     }
 
     async fn prune(&self, now_ms: u64) -> Result<(), crate::Error> {
@@ -260,6 +305,9 @@ impl Publisher {
                 tokio::time::timeout(Duration::from_secs(3), bus.publish(&notice)).await,
                 Ok(Ok(()))
             ) {
+                *self.failed_event.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(notice.event_key.clone());
+                self.changed.send_replace(());
                 failed = true;
                 break;
             }
@@ -268,6 +316,7 @@ impl Publisher {
         if acked.is_empty() {
             return Ok((0, failed));
         }
+        let acknowledged = acked.clone();
         let store = self.store.clone();
         let count = tokio::task::spawn_blocking(move || store.with_conn_fenced(|tx| {
             let mut count = 0;
@@ -279,6 +328,14 @@ impl Publisher {
             Ok(count)
         })).await??;
         self.published.fetch_add(count as u64, Ordering::Relaxed);
+        let mut failed_event = self.failed_event.lock().unwrap_or_else(|p| p.into_inner());
+        if failed_event
+            .as_ref()
+            .is_some_and(|id| acknowledged.contains(id))
+        {
+            *failed_event = None;
+        }
+        self.changed.send_replace(());
         Ok((count, failed))
     }
 

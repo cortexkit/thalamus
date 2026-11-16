@@ -336,7 +336,7 @@ async fn warm_start_prefetches_capabilities_without_an_account_question() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn warm_describe_failure_retries_only_on_work_after_thirty_seconds_and_warns_once() {
+async fn warm_describe_failure_retries_only_on_work_after_sixty_seconds_and_warns_once() {
     let log = super::super::tests::RoutingLog::default();
     let _capture = crate::test_tracing::enter(log.clone());
     let fake = Fake::new("warm-router-failure");
@@ -360,13 +360,13 @@ async fn warm_describe_failure_retries_only_on_work_after_thirty_seconds_and_war
     assert!(advertisement::read(
         &live,
         "warm-router-failure",
-        first + Duration::from_secs(31)
+        first + Duration::from_secs(61)
     )
     .is_none());
     describe_finished(&live).await;
     assert_eq!(fake.describes.load(Ordering::SeqCst), 2);
     live.cached.lock().unwrap().advertisement.attempted =
-        Some(std::time::Instant::now() - Duration::from_secs(31));
+        Some(std::time::Instant::now() - Duration::from_secs(61));
     live.discover().await.unwrap();
     assert_eq!(
         fake.describes.load(Ordering::SeqCst),
@@ -392,7 +392,7 @@ async fn warm_describe_failure_retries_only_on_work_after_thirty_seconds_and_war
         .is_err());
     live.discover().await.unwrap();
     describe_finished(&live).await;
-    assert_eq!(fake.describes.load(Ordering::SeqCst), 4);
+    assert_eq!(fake.describes.load(Ordering::SeqCst), 3);
     assert_eq!(
         log.at(tracing::Level::WARN)
             .into_iter()
@@ -426,6 +426,62 @@ async fn warm_describe_identity_change_resets_known_groups_and_fetches_again() {
     assert!(names.is_none());
     describe_finished(&live).await;
     assert_eq!(fake.describes.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn route_fact_stream_refreshes_at_sixty_seconds_and_retains_the_last_answer_on_failure() {
+    let fake = Fake::new("stream-router");
+    fake.describe_answer.lock().unwrap().as_mut().unwrap()["capabilities"] =
+        json!(["route_fact_stream"]);
+    let (live, _) = live(vec![Ok(fake.clone()), Ok(fake.clone())]);
+    live.discover().await.unwrap();
+    describe_finished(&live).await;
+    let first = live.cached.lock().unwrap().advertisement.attempted.unwrap();
+    *fake.describe_answer.lock().unwrap() = None;
+    for seconds in [1, 30, 59] {
+        assert!(
+            advertisement::read(&live, "stream-router", first + Duration::from_secs(seconds))
+                .unwrap()
+                .contains("route_fact_stream")
+        );
+    }
+    assert_eq!(fake.describes.load(Ordering::SeqCst), 1);
+    assert!(
+        advertisement::read(&live, "stream-router", first + Duration::from_secs(60))
+            .unwrap()
+            .contains("route_fact_stream")
+    );
+    describe_finished(&live).await;
+    assert_eq!(fake.describes.load(Ordering::SeqCst), 2);
+    assert!(live
+        .capabilities("stream-router")
+        .unwrap()
+        .contains("route_fact_stream"));
+    let connection = live.cached.lock().unwrap().connection.clone().unwrap();
+    live.evict(&connection);
+    assert!(live
+        .capabilities("stream-router")
+        .unwrap()
+        .contains("route_fact_stream"));
+    assert!(live
+        .target()
+        .await
+        .unwrap()
+        .1
+        .unwrap()
+        .contains("route_fact_stream"));
+    *fake.describe_answer.lock().unwrap() = Some(json!({
+        "role":"routing", "version":1, "ops":[], "consumers":[],
+        "requirement_fields":[], "detail_supported":false
+    }));
+    assert!(
+        advertisement::read(&live, "stream-router", first + Duration::from_secs(120))
+            .unwrap()
+            .contains("route_fact_stream")
+    );
+    describe_finished(&live).await;
+    assert_eq!(fake.describes.load(Ordering::SeqCst), 3);
+    assert!(live.capabilities("stream-router").unwrap().is_empty());
 }
 
 #[tokio::test(start_paused = true)]

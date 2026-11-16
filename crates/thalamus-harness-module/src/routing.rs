@@ -1448,10 +1448,14 @@ impl Relay {
             kind: kind.to_owned(),
             params: fields,
         };
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.as_millis() as u64);
-        let stored = self.outbox.push(&observation, now_ms);
+        let now_ms = self.outbox.now_ms();
+        let advertised = self
+            .provider
+            .capabilities(&observation.module)
+            .is_some_and(|names| {
+                names.contains(cortexkit_role_routing::capabilities::ROUTE_FACT_STREAM)
+            });
+        let stored = self.outbox.push(&observation, now_ms, advertised);
         if matches!(stored, Ok(Pushed::Repeat)) {
             counters.repeated.fetch_add(1, Ordering::Relaxed);
         }
@@ -2101,6 +2105,38 @@ async fn send_observations(
                 tracing::warn!(target: "routing", seq = row.seq, %error, "could not park an unreadable account observation; the next start reads it again");
             }
             continue;
+        }
+        if let Some(until) = outbox.stream_deadline(&row) {
+            // Routing reads the stream itself and treats a direct twin as a duplicate.
+            // Keep the durable row until the bus acknowledges it; an unavailable bus
+            // or a bounded wait must still fall back to the existing direct sender.
+            // Subscribe before reading the persisted result so an acknowledgement
+            // between the read and the wait cannot be missed.
+            let mut changed = outbox.delivery_changes();
+            match outbox.delivery(&row) {
+                Ok(crate::fact_events::Delivery::Acknowledged) => {
+                    if let Err(error) = outbox.remove(&row) {
+                        tracing::warn!(target: "routing", event_id = %observation.event_id, %error, "could not remove a bus-acknowledged observation; the next start sends it directly");
+                    }
+                    continue;
+                }
+                Ok(crate::fact_events::Delivery::Pending)
+                    if tokio::time::Instant::now() < until =>
+                {
+                    tokio::select! {
+                        () = async {
+                            if let Some(changed) = changed.as_mut() {
+                                let _ = changed.changed().await;
+                            }
+                        } => continue,
+                        () = tokio::time::sleep_until(until) => continue,
+                        () = drain_deadline(&mut stopping) => return,
+                    }
+                }
+                _ => {
+                    tracing::info!(target: "routing", event_id = %observation.event_id, reason = "bus publish unacknowledged or unavailable", "routing observation falls back to direct delivery");
+                }
+            }
         }
         if rediscover {
             let found = tokio::select! {
