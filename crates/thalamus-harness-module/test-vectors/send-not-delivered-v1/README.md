@@ -33,7 +33,7 @@ and the send ends `not_delivered`.
 
 | File | Operation | What it is |
 | --- | --- | --- |
-| `01-send-reply-pending.json` | `session.send` | The first reply, before hand-over: `pending` with a `submission_id` and the run id committed with the send. |
+| `01-send-reply-pending.json` | `session.send` | The first reply: the first hand-over was refused, and the send waits for the runner's second one. `pending` with a `submission_id`; no `run_id`. |
 | `02-send-status-not-delivered-handover-failed.json` | `session.send_status` | After the second refused hand-over: `state: "not_delivered"`, `reason: "handover_failed"`, the `run_id` the send was given. |
 | `03-send-resend-same-id-not-delivered.json` | `session.send` | The identical request again: the same answer, and no hand-over. |
 | `04-run-status-handover-failed.json` | `run.status` | The send's run: `error`. |

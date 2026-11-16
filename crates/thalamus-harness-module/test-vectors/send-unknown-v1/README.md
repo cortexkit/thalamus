@@ -7,9 +7,9 @@ The run's state and the message's delivery outcome are separate facts: read both
 `state` and `delivered.as`, rather than interpreting the run state alone as proof
 that a message landed.
 
-The original recording used runner commit
-`a7feefc5ff50ac4bb2d7bd95ccde379aa71202ba`. The first reply now records durable
-acceptance before host hand-over: `pending` with its recorded run id. The unit test
+The runner implementation recorded here is commit
+`a7feefc5ff50ac4bb2d7bd95ccde379aa71202ba`. The recording adds only test code and
+samples; it does not change the implementation. The unit test
 `send_unknown_reply_bodies_are_pinned` dispatches real runner operations through
 an in-memory stand-in host. Each response is parsed only for assertions; its
 returned text is saved exactly, without reformatting or an added newline.
@@ -39,7 +39,7 @@ but not itself.
 
 | Files | `state` | Delivery member | Other identifying member |
 | --- | --- | --- | --- |
-| 01 | `pending` | `delivered` absent: not yet handed over | `run_id` and `submission_id` |
+| 01 | `active` | `delivered` absent: not yet confirmed | `run_id` |
 | 02, 03 | `finished` | `delivered.as: "unknown"`; no `delivered.ref` | Same `run_id` as 01 |
 | 04 | `active` | `delivered` absent: not yet confirmed | Running head's `run_id` |
 | 05, 06 | `active` | `delivered.as: "unknown"`; no `delivered.ref` | Same `run_id` as 04 |
@@ -67,9 +67,8 @@ observes its confirmed landing; file 08 is that send's status. It then submits
 original request parameters exactly.
 
 For each unknown outcome the stand-in's `park_next_delivery` seam accepts the
-message without storing or confirming it. File 01 is recorded before hand-over;
-file 04 is a joining steer whose hand-over has returned. Neither proves delivery.
-Observation starts reconciliation; the
+message without storing or confirming it. File 01 or 04 is recorded before the
+runner gives up waiting for evidence. Observation starts reconciliation; the
 test advances its synthetic clock past `DELIVERY_RECONCILE_WAIT_MS` and observes
 again. Files 02 and 05 are then read through `session.send_status`. The replay
 checks assert that the host's counter and parked messages do not change.

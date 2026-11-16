@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{path::Path, sync::atomic::Ordering};
 use thalamus_harness::{contract::DeliveryId, ledger::ReceiptState};
 
-const VECTORS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/test-vectors/send-unknown-v1");
+const VECTORS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/test-vectors/send-unknown-v2");
 
 async fn dispatch(f: &Fixture, method: &str, params: Value) -> String {
     let request = json!({"method": method, "params": params}).to_string();
