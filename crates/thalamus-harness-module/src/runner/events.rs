@@ -2067,21 +2067,9 @@ impl Runner {
                     })
                 {
                     if proof.cause == thalamus_harness::ledger::not_forwarded_causes::BLOCKED
-                        && proof.blocked_by.is_none()
+                        && (proof.blocked_by.is_none() || !receipt.blocker_resolved)
                     {
                         continue;
-                    }
-                    if let Some(blocker) = &proof.blocked_by {
-                        let resolved = receipt.blocker_resolved
-                            || self.receipts.record(blocker)?.is_some_and(|receipt| {
-                                matches!(
-                                    receipt.state,
-                                    ReceiptState::Landed { .. } | ReceiptState::NotSent { .. }
-                                )
-                            });
-                        if !resolved {
-                            continue;
-                        }
                     }
                     if !send.redelivered {
                         let earlier =

@@ -275,6 +275,45 @@ async fn a_blocked_not_forwarded_proof_without_an_exact_blocker_keeps_waiting() 
 }
 
 #[tokio::test]
+async fn a_landing_alone_does_not_release_a_blocked_not_forwarded_proof() {
+    use thalamus_harness::{
+        contract::{LandedVia, MessageId},
+        ledger::{not_forwarded_causes as causes, LandedEvidence, NotForwarded},
+    };
+    let f = fixture();
+    f.host.held.store(true, Ordering::SeqCst);
+    *f.host.park_next_delivery.lock().unwrap() = true;
+    call(&f, "session.send", send("earlier", "earlier")).await;
+    let earlier = stored_send(&f, "earlier");
+    *f.host.not_forwarded.lock().unwrap() = Some(NotForwarded {
+        cause: causes::BLOCKED.into(),
+        blocked_by: Some(DeliveryId(earlier.delivery_id.clone())),
+    });
+    call(&f, "session.send", send("still blocked", "blocked")).await;
+    f.ledger
+        .lock()
+        .unwrap()
+        .transition(
+            &DeliveryId(earlier.delivery_id),
+            ReceiptState::Landed {
+                via: LandedVia::Native,
+                evidence: LandedEvidence::HostHistory {
+                    message_id: MessageId("earlier-found".into()),
+                },
+            },
+            Timestamp(1),
+        )
+        .unwrap();
+    f.observe(&key()).await;
+    assert!(
+        !stored_send(&f, "blocked").redelivered,
+        "a landing is not the holder's acknowledgement"
+    );
+    assert_eq!(status(&f, "blocked").await["state"], "pending");
+    assert_eq!(received(&f, "still blocked"), 0);
+}
+
+#[tokio::test]
 async fn a_permanent_not_sent_refusal_ends_error_with_its_own_code_and_receipt() {
     use thalamus_harness::ledger::NotForwarded;
     let mut f = fixture();
