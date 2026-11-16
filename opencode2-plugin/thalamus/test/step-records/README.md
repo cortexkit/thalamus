@@ -26,9 +26,12 @@ then pack it:
 ```sh
 THALAMUS_STEP_RECORDS_DIR=<folder> THALAMUS_OPENCODE2_BIN=<opencode> \
   cargo nextest run --locked -p thalamus-harness-module --features test-support --lib \
-  --run-ignored only -E 'test(/tests_opencode2_real/) and not test(/long_session_cost/)'
+  --run-ignored only -E 'test(/tests_opencode2_real/) and not test(/long_session_cost/) and not test(/goes_out_joined|without_asking|on_a_joined_request/)'
 python3 pack.py <folder> .
 ```
+
+A recorded session renders every request in full (`../../record.ts`), so the run leaves
+out the tests that require requests to go out joined or without asking the module.
 
 `pack.py` leaves out a test whose records are larger than 6 MB together and names it:
 the tests that measure a request's cost on sessions of a thousand messages and more

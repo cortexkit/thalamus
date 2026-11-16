@@ -87,9 +87,9 @@ export type Replayed = {
 };
 
 // How the stand-in module answers a request that says what its plugin holds (`held`):
-// not at all (as a module built before short answers), with what the short answer would
-// be beside the full one, or with the short answer itself.
-export type ShortAnswers = "off" | "beside" | "on";
+// not at all, so every request is rendered in full as the record's own answer says, or
+// with the short answer the module gives.
+export type ShortAnswers = "off" | "on";
 
 // The module's answer to a request's `held`, from the full answer it recorded: the
 // module's own rule (`opencode2::short_answer` in the module), written again here for
@@ -197,7 +197,7 @@ export async function replay(session: RecordedSession, make: Make, short: ShortA
         : recorded;
       if (short === "off" || body.step !== true || body.held == null || surface.fork) return surface;
       const held = heldAnswer(body.held as Record<string, unknown>, surface);
-      if (!held.same || short === "beside") return { ...surface, held };
+      if (!held.same) return { ...surface, held };
       const { system_text: _text, tools: _tools, plan: _plan, ...rest } = surface;
       found.renders.at(-1)!.short = true;
       return { ...rest, held };

@@ -12,8 +12,8 @@
 //! decides that, and takes those items out of the plan the step built.
 //!
 //! The answer is `held: {same: true, tail: [...]}`, the plan items of the appended
-//! messages, or `held: {same: false, why}`. With short answers on
-//! (`opencode2.short_answers`) an answer that is the same leaves out the system text,
+//! messages, or `held: {same: false, why}`. With short answers on (always for OpenCode
+//! 2; Pi's `pi.short_answers`) an answer that is the same leaves out the system text,
 //! the tools and the plan, which the plugin holds; otherwise it carries everything as
 //! before and the plugin only compares.
 use cortexkit_compaction_view::render::PlanItem;

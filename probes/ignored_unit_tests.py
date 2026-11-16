@@ -482,9 +482,8 @@ LOCAL_HOST_BINARY = {
     # session.read and raw session.history, and its bytes by that ref's digest.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_stored_photo_reads_as_a_media_ref_whose_bytes_media_read_serves",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reply_references_resolve_to_shown_outputs",
-    # The same server, twice: three turns on a module that answers each model request in
-    # full and on one that answers short. The model must receive the same bytes.
-    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_short_answers_request_is_the_full_answers_request",
+    # The same server: three turns, whose later requests go out joined from the last one.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_later_turns_request_goes_out_joined",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_turn_note_on_a_joined_request_is_not_appended_to_its_tool_result",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_request_after_a_tool_result_goes_out_without_asking",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_send_rides_the_result_of_a_request_that_goes_out_without_asking",

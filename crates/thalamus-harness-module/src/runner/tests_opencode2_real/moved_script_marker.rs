@@ -635,13 +635,9 @@ async fn moved_turn(with_marker: bool, size: usize, reports: &Reports) -> Option
         .collect();
     eprintln!("MOVED_NUMBER_REPORTS {}", json!(compared));
     // The module compares the plugin's count with its own on every request that asks it.
-    // With unasked requests on, the turn's second request goes out without asking, so
-    // only the first is compared.
-    let asked_requests = if std::env::var_os("THALAMUS_UNASKED_STEPS").is_some() {
-        1
-    } else {
-        2
-    };
+    // The session is recorded, and a recorded session's requests all ask (the plugin's
+    // `record.ts`), so both of the turn's requests are compared.
+    let asked_requests = 2;
     assert!(
         compared
             .iter()

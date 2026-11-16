@@ -218,53 +218,6 @@ impl Rig {
         claude: bool,
         vault: Option<bool>,
     ) -> Self {
-        Self::start_answering(label, mc, hosts, claude, vault, None).await
-    }
-
-    /// A rig whose module answers short and lets a request with nothing to ask for go out
-    /// without asking (`opencode2.unasked_steps`), whatever the environment says.
-    async fn start_unasked(label: &str, mc: Option<Arc<super::test_providers::Mc>>) -> Self {
-        Self::start_answering(
-            label,
-            mc,
-            Default::default(),
-            false,
-            None,
-            Some((true, true)),
-        )
-        .await
-    }
-
-    /// A rig whose module answers a model request short or in full
-    /// (`opencode2.short_answers`), whatever `THALAMUS_SHORT_ANSWERS` says.
-    async fn start_short(
-        label: &str,
-        mc: Option<Arc<super::test_providers::Mc>>,
-        short: bool,
-    ) -> Self {
-        Self::start_answering(
-            label,
-            mc,
-            Default::default(),
-            false,
-            None,
-            Some((short, false)),
-        )
-        .await
-    }
-
-    /// `answers`: whether the module answers short (`opencode2.short_answers`), and
-    /// whether a request with nothing to ask for goes out without asking
-    /// (`opencode2.unasked_steps`). `None` takes them from `THALAMUS_SHORT_ANSWERS` and
-    /// `THALAMUS_UNASKED_STEPS` (which turns both on), so the whole suite can run each way.
-    async fn start_answering(
-        label: &str,
-        mc: Option<Arc<super::test_providers::Mc>>,
-        hosts: crate::opencode2::Hosts,
-        claude: bool,
-        vault: Option<bool>,
-        answers: Option<(bool, bool)>,
-    ) -> Self {
         // The module's warnings, such as a failed read of the session, print with the
         // test output; `THALAMUS_TEST_LOG_LEVEL` (for example `info`) prints more.
         let level = std::env::var("THALAMUS_TEST_LOG_LEVEL")
@@ -317,20 +270,11 @@ impl Rig {
                 },
             });
         }
-        let (short_answers, unasked_steps) = answers.unwrap_or_else(|| {
-            let unasked = std::env::var_os("THALAMUS_UNASKED_STEPS").is_some();
-            (
-                unasked || std::env::var_os("THALAMUS_SHORT_ANSWERS").is_some(),
-                unasked,
-            )
-        });
         let config = crate::opencode2::Config {
             executable,
             plugin: repo.join("opencode2-plugin/thalamus"),
             providers,
             hosts,
-            short_answers,
-            unasked_steps,
         };
         let provider = FakeProvider::with_modules(&["aft", "prefrontal-core"]);
         provider
@@ -3273,332 +3217,237 @@ async fn real_opencode2_a_model_change_applies_a_waiting_plan_change() {
     assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
     rig.running.shutdown().await;
 }
-/// With short answers on, a model request whose plugin still holds the session's last
-/// request goes out joined from it: the module answers without system text, tools or
-/// plan, and the plugin sends what it sent before plus the new messages, numbered by its
-/// own count. The same three turns (the first with a tool call) run on a module that
-/// answers in full and on one that answers short. Every message of every request the
-/// model received must be the same bytes on both, and on the second, each turn's first
-/// request after the first turn must have gone out joined, as its render reported.
+/// A model request whose plugin still holds the session's last request goes out joined
+/// from it: the module answers without system text, tools or plan (or isn't asked at
+/// all), and the plugin sends what it sent before plus the new messages, numbered by its
+/// own count. Three turns run, the first with a tool call. The session's first request
+/// has nothing to join from; each later turn's request goes out joined, as its render
+/// reports, and the tool's result shows in the request after it. That a joined request is
+/// the same bytes as a full render is `test/same-bytes.test.ts`, over the step records
+/// these real-host tests write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
-async fn real_opencode2_a_short_answers_request_is_the_full_answers_request() {
+async fn real_opencode2_a_later_turns_request_goes_out_joined() {
     let recording = crate::opencode2::retry_observation::start().await;
-    // What the stand-in model received, without each request's system message (its text
-    // names the rig's own folders), and what each request's render reported about joining.
-    let mut received: Vec<Vec<Vec<String>>> = Vec::new();
-    let mut joined: Vec<Vec<Value>> = Vec::new();
-    // What each request's render reported about asking the module.
-    let mut asked: Vec<Vec<Value>> = Vec::new();
-    for short in [false, true] {
-        let mc = Arc::new(super::test_providers::Mc::default());
-        let label = format!("real-opencode2-short-answers-{short}");
-        let rig = Rig::start_short(&label, Some(mc.clone()), short).await;
-        rig.provider.tool_replies.lock().unwrap().insert(
-            ("aft".into(), "bash".into()),
-            json!({"content": [{"type": "text", "text": "SHORT_ANSWER_OUTPUT"}]}),
-        );
-        // Its own session on each rig: the reports are kept by session id.
-        let binding = rig.binding(if short {
-            "ses_shortanswers002"
-        } else {
-            "ses_shortanswers001"
-        });
-        let mut managed = plan(&["aft", "prefrontal-core"]);
-        managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
-        for (n, prompt) in [
-            "TOOL_TURN, then answer.",
-            "A second turn, with no tool.",
-            "A third turn, with no tool.",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let mut send = json!({"prompt": prompt, "send_id": format!("short-{n}")});
-            if n == 0 {
-                send["model"] = model();
-                send["plan"] = managed.clone();
-            }
-            let status = rig.turn(&binding, send).await;
-            assert_eq!(status["state"], "completed", "{status}");
-        }
-        let requests: Vec<Vec<String>> = rig
-            .captured_messages()
-            .into_iter()
-            .map(|messages| {
-                messages
-                    .into_iter()
-                    .filter(|message| {
-                        serde_json::from_str::<Value>(message).unwrap()["role"] != "system"
-                    })
-                    .collect()
-            })
-            .collect();
-        assert_eq!(
-            requests.len(),
-            4,
-            "a tool call and its answer, then one request a turn: {requests:?}"
-        );
-        // A render's report is sent after its request has gone out.
-        let native = native_of(&rig, &binding);
-        let reported = |member: &str| -> Vec<Value> {
-            recording
-                .rows(&native)
-                .into_iter()
-                .filter(|row| row["kind"] == "step_report")
-                .map(|row| row[member].clone())
-                .collect()
-        };
-        let reports = || reported("joined");
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
-        while reports().len() < requests.len() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "a render went unreported: {:?}",
-                reports()
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        received.push(requests);
-        joined.push(reports());
-        asked.push(reported("asked"));
-        rig.running.shutdown().await;
-    }
-    assert_eq!(
-        received[0], received[1],
-        "a request built from a short answer differs from the fully rendered one"
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_with("real-opencode2-joined-turns", Some(mc.clone())).await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "SHORT_ANSWER_OUTPUT"}]}),
     );
+    let binding = rig.binding("ses_shortanswers001");
+    let mut managed = plan(&["aft", "prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    for (n, prompt) in [
+        "TOOL_TURN, then answer.",
+        "A second turn, with no tool.",
+        "A third turn, with no tool.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut send = json!({"prompt": prompt, "send_id": format!("short-{n}")});
+        if n == 0 {
+            send["model"] = model();
+            send["plan"] = managed.clone();
+        }
+        let status = rig.turn(&binding, send).await;
+        assert_eq!(status["state"], "completed", "{status}");
+    }
+    let requests: Vec<Vec<String>> = rig
+        .captured_messages()
+        .into_iter()
+        .map(|messages| {
+            messages
+                .into_iter()
+                .filter(|message| {
+                    serde_json::from_str::<Value>(message).unwrap()["role"] != "system"
+                })
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        requests.len(),
+        4,
+        "a tool call and its answer, then one request a turn: {requests:?}"
+    );
+    // A render's report is sent after its request has gone out.
+    let native = native_of(&rig, &binding);
+    let reported = |member: &str| -> Vec<Value> {
+        recording
+            .rows(&native)
+            .into_iter()
+            .filter(|row| row["kind"] == "step_report")
+            .map(|row| row[member].clone())
+            .collect()
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while reported("joined").len() < requests.len() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a render went unreported: {:?}",
+            reported("joined")
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let joined = reported("joined");
+    let asked = reported("asked");
     // The numbers are in the requests: the tool's result shows its call's number.
     assert!(
-        received[1][3]
+        requests[3]
             .iter()
             .any(|message| message.contains("SHORT_ANSWER_OUTPUT")),
         "{:?}",
-        received[1][3]
+        requests[3]
     );
-    // Answered in full, no request goes out joined; each one from the second on is
-    // compared with its join, which is the same bytes.
-    assert!(
-        joined[0].iter().all(|report| report["short"] != true),
-        "{:?}",
-        joined[0]
-    );
-    for (n, report) in joined[0].iter().enumerate().skip(2) {
-        assert!(
-            report["tail"].is_u64() && report.get("differ").is_none(),
-            "request {} wasn't joined to the same bytes: {report}",
+    // The first request has nothing to join from, and each later turn's request goes out
+    // joined. (The request after the tool call does too, unless it came before the first
+    // one's render had been kept.)
+    assert!(joined[0]["short"] != true, "{joined:?}");
+    for n in [2, 3] {
+        assert_eq!(
+            joined[n],
+            json!({"tail": 2, "short": true}),
+            "request {} didn't go out joined: {joined:?}",
             n + 1
         );
     }
-    // Answered short, the first request has nothing to join from, and each later turn's
-    // request goes out joined. (The request after the tool call does too, unless it
-    // came before the first one's render had been kept.)
-    assert!(joined[1][0]["short"] != true, "{:?}", joined[1]);
-    for n in [2, 3] {
-        assert_eq!(
-            joined[1][n],
-            json!({"tail": 2, "short": true}),
-            "request {} didn't go out joined: {:?}",
-            n + 1,
-            joined[1]
-        );
-    }
-    // Either way, each request says whether it had anything to ask the module for. A
-    // session's first request knows nothing yet. The request that follows the tool's
-    // result has nothing to ask for and misses nothing, and neither has a later turn's
-    // first request: its prompt's admission said nothing waits at the run's start.
-    for asked in &asked {
-        let must: Vec<&Value> = asked.iter().map(|asked| &asked["must"]).collect();
-        assert_eq!(
-            must,
-            [&json!("no_facts"), &Value::Null, &Value::Null, &Value::Null],
-            "{asked:?}"
-        );
-        assert!(
-            asked.iter().all(|asked| asked.get("missed").is_none()),
-            "{asked:?}"
-        );
-        assert!(
-            asked[1]["bytes"].as_u64().is_some_and(|bytes| bytes > 0),
-            "{asked:?}"
-        );
-    }
-    println!(
-        "joined, answered in full: {:?}; answered short: {:?}",
-        joined[0], joined[1]
+    // Each request says whether it had anything to ask the module for. A session's first
+    // request knows nothing yet. The request that follows the tool's result has nothing
+    // to ask for, and neither has a later turn's first request: its prompt's admission
+    // said nothing waits at the run's start.
+    let must: Vec<&Value> = asked.iter().map(|asked| &asked["must"]).collect();
+    assert_eq!(
+        must,
+        [&json!("no_facts"), &Value::Null, &Value::Null, &Value::Null],
+        "{asked:?}"
     );
+    assert!(
+        asked[1]["bytes"].as_u64().is_some_and(|bytes| bytes > 0),
+        "{asked:?}"
+    );
+    rig.running.shutdown().await;
 }
 
-/// With `unasked_steps` on, a model request goes out without asking the module when the
-/// module said ahead that nothing waits for it: one that follows a tool result (the tool
-/// call's answer says so), and a run's first (the prompt's admission says so). The same
-/// three turns (the second and third each with a tool call) run on a module that
-/// answers every request short and on one that lets such requests go. Every message of
-/// every request the model received must be the same bytes on both; on the second, every
-/// request after the session's first must report that it went out unasked, and the
-/// module must have been asked for a surface by that first request only. The session's
-/// compaction provider is told the same prompt size and view for the last reply on both.
+/// A model request goes out without asking the module when the module said ahead that
+/// nothing waits for it: one that follows a tool result (the tool call's answer says so),
+/// and a run's first (the prompt's admission says so). Three turns run, the second and
+/// third each with a tool call. Every request after the session's first must report that
+/// it went out unasked, and the module must have been asked for a surface by that first
+/// request only. The session's compaction provider still hears each reply's prompt size,
+/// under the view its request went out with.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_request_after_a_tool_result_goes_out_without_asking() {
     let recording = crate::opencode2::retry_observation::start().await;
-    let mut received: Vec<Vec<Vec<String>>> = Vec::new();
-    // What each request's render reported about asking, and how many surfaces the module
-    // was asked for.
-    let mut asked: Vec<Vec<Value>> = Vec::new();
-    let mut surfaces: Vec<usize> = Vec::new();
-    let mut readings: Vec<Value> = Vec::new();
-    for unasked in [false, true] {
-        let mc = Arc::new(super::test_providers::Mc::default());
-        let label = format!("real-opencode2-unasked-steps-{unasked}");
-        let rig = if unasked {
-            Rig::start_unasked(&label, Some(mc.clone())).await
-        } else {
-            Rig::start_short(&label, Some(mc.clone()), true).await
-        };
-        rig.provider.tool_replies.lock().unwrap().insert(
-            ("aft".into(), "bash".into()),
-            json!({"content": [{"type": "text", "text": "UNASKED_STEP_OUTPUT"}]}),
-        );
-        let binding = rig.binding(if unasked {
-            "ses_unaskedsteps002"
-        } else {
-            "ses_unaskedsteps001"
-        });
-        let mut managed = plan(&["aft", "prefrontal-core"]);
-        managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
-        for (n, prompt) in [
-            "A first turn, with no tool.",
-            "EACH_TOOL, then answer.",
-            "EACH_TOOL once more, then answer.",
-        ]
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_with("real-opencode2-unasked-steps", Some(mc.clone())).await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "UNASKED_STEP_OUTPUT"}]}),
+    );
+    let binding = rig.binding("ses_unaskedsteps001");
+    let mut managed = plan(&["aft", "prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    for (n, prompt) in [
+        "A first turn, with no tool.",
+        "EACH_TOOL, then answer.",
+        "EACH_TOOL once more, then answer.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut send = json!({"prompt": prompt, "send_id": format!("unasked-{n}")});
+        if n == 0 {
+            send["model"] = model();
+            send["plan"] = managed.clone();
+        }
+        let status = rig.turn(&binding, send).await;
+        assert_eq!(status["state"], "completed", "{status}");
+    }
+    let requests: Vec<Vec<String>> = rig
+        .captured_messages()
         .into_iter()
-        .enumerate()
-        {
-            let mut send = json!({"prompt": prompt, "send_id": format!("unasked-{n}")});
-            if n == 0 {
-                send["model"] = model();
-                send["plan"] = managed.clone();
-            }
-            let status = rig.turn(&binding, send).await;
-            assert_eq!(status["state"], "completed", "{status}");
-        }
-        let requests: Vec<Vec<String>> = rig
-            .captured_messages()
-            .into_iter()
-            .map(|messages| {
-                messages
-                    .into_iter()
-                    .filter(|message| {
-                        serde_json::from_str::<Value>(message).unwrap()["role"] != "system"
-                    })
-                    .collect()
-            })
-            .collect();
-        assert_eq!(
-            requests.len(),
-            5,
-            "one request, then a tool call and its answer in each of two turns: {requests:?}"
-        );
-        // A render's report is sent after its request has gone out.
-        let native = native_of(&rig, &binding);
-        let rows = |kind: &str| -> Vec<Value> {
-            recording
-                .rows(&native)
+        .map(|messages| {
+            messages
                 .into_iter()
-                .filter(|row| row["kind"] == kind)
+                .filter(|message| {
+                    serde_json::from_str::<Value>(message).unwrap()["role"] != "system"
+                })
                 .collect()
-        };
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
-        while rows("step_report").len() < requests.len() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "a render went unreported: {:?}",
-                rows("step_report")
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        received.push(requests);
-        asked.push(
-            rows("step_report")
-                .into_iter()
-                .map(|row| row["asked"].clone())
-                .collect(),
-        );
-        // A request asked again while the module is busy counts once.
-        let asking: std::collections::BTreeSet<String> = rows("step_surface")
-            .into_iter()
-            .map(|row| row["newest"].to_string())
-            .collect();
-        surfaces.push(asking.len());
-        // What the session's compaction provider is told of the last reply, whose
-        // request went out without asking on the second rig: the newest notice's prompt
-        // size and the view it names.
-        let reference = binding.session_ref().unwrap();
-        rig.runner.compaction_notify(&reference).await.unwrap();
-        let newest = mc
-            .calls_to("compaction.notice")
-            .iter()
-            .filter_map(|call| call["params"]["newest"]["ordinal"].as_u64())
-            .max()
-            .expect("the provider heard of the session");
-        let notice = notice_where(&rig.runner, &mc, &reference, &|params| {
-            params["newest"]["ordinal"].as_u64() == Some(newest)
         })
-        .await;
-        readings.push(notice["conditions"].clone());
-        rig.running.shutdown().await;
-    }
+        .collect();
     assert_eq!(
-        received[0], received[1],
-        "a request that went out without asking differs from the one the module answered"
+        requests.len(),
+        5,
+        "one request, then a tool call and its answer in each of two turns: {requests:?}"
     );
-    // The provider measures the window by each reply's prompt size and the view its
-    // request was rendered under. A request that didn't ask leaves the same reading.
-    for conditions in &readings {
+    // A render's report is sent after its request has gone out.
+    let native = native_of(&rig, &binding);
+    let rows = |kind: &str| -> Vec<Value> {
+        recording
+            .rows(&native)
+            .into_iter()
+            .filter(|row| row["kind"] == kind)
+            .collect()
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while rows("step_report").len() < requests.len() {
         assert!(
-            conditions["last_prompt_tokens"].as_u64() > Some(0),
-            "{conditions}"
+            tokio::time::Instant::now() < deadline,
+            "a render went unreported: {:?}",
+            rows("step_report")
         );
-        assert_eq!(conditions["last_prompt_view"], 0, "{conditions}");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    assert_eq!(
-        readings[0]["last_prompt_tokens"], readings[1]["last_prompt_tokens"],
-        "{readings:?}"
-    );
+    let asked: Vec<Value> = rows("step_report")
+        .into_iter()
+        .map(|row| row["asked"].clone())
+        .collect();
+    // A request asked again while the module is busy counts once.
+    let surfaces: std::collections::BTreeSet<String> = rows("step_surface")
+        .into_iter()
+        .map(|row| row["newest"].to_string())
+        .collect();
+    // What the session's compaction provider is told of the last reply, whose request
+    // went out without asking: the newest notice's prompt size and the view it names.
+    let reference = binding.session_ref().unwrap();
+    rig.runner.compaction_notify(&reference).await.unwrap();
+    let newest = mc
+        .calls_to("compaction.notice")
+        .iter()
+        .filter_map(|call| call["params"]["newest"]["ordinal"].as_u64())
+        .max()
+        .expect("the provider heard of the session");
+    let notice = notice_where(&rig.runner, &mc, &reference, &|params| {
+        params["newest"]["ordinal"].as_u64() == Some(newest)
+    })
+    .await;
+    let conditions = &notice["conditions"];
     assert!(
-        received[1][4]
+        conditions["last_prompt_tokens"].as_u64() > Some(0),
+        "{conditions}"
+    );
+    assert_eq!(conditions["last_prompt_view"], 0, "{conditions}");
+    assert!(
+        requests[4]
             .iter()
             .any(|message| message.contains("UNASKED_STEP_OUTPUT")),
         "{:?}",
-        received[1][4]
+        requests[4]
     );
-    // Asked every time, no request says it went out unasked; every one after the
-    // session's first had nothing to ask for.
-    let went_unasked = |asked: &[Value]| -> Vec<bool> {
-        asked
-            .iter()
-            .map(|asked| asked["unasked_at_ms"].is_u64())
-            .collect()
-    };
-    assert_eq!(went_unasked(&asked[0]), [false; 5], "{:?}", asked[0]);
-    for n in 1..5 {
-        assert!(asked[0][n].get("must").is_none(), "{:?}", asked[0]);
-        assert!(asked[0][n].get("missed").is_none(), "{:?}", asked[0]);
-    }
-    assert_eq!(asked[0][0]["must"], "no_facts", "{:?}", asked[0]);
+    let went_unasked: Vec<bool> = asked
+        .iter()
+        .map(|asked| asked["unasked_at_ms"].is_u64())
+        .collect();
+    assert_eq!(went_unasked, [false, true, true, true, true], "{asked:?}");
+    assert_eq!(asked[0]["must"], "no_facts", "{asked:?}");
     assert_eq!(
-        went_unasked(&asked[1]),
-        [false, true, true, true, true],
-        "{:?}",
-        asked[1]
+        surfaces.len(),
+        1,
+        "only the session's first request asked the module for a surface: {surfaces:?}"
     );
-    assert_eq!(
-        surfaces,
-        [5, 1],
-        "requests that asked the module for a surface: all five with every request asking, \
-         and with unasked steps the session's first only"
-    );
+    rig.running.shutdown().await;
 }
 
 /// A reply's output reference resolves to the tool output its own request showed the
@@ -4495,10 +4344,9 @@ async fn real_opencode2_tool_result_send_rides_the_next_tool_result() {
             "the reminder went out apart from the tool result: {messages}"
         );
     }
-    // The tool call's answer told the plugin a send waits, so the request carrying the
-    // result had to ask the module, and said so. With `unasked_steps` on, the send lands
-    // when the call is answered, so nothing waits; the request still asks, because this
-    // session shows no numbers and so has no kept request to join to.
+    // The send lands when the call is answered, so nothing waits; the request carrying
+    // the result still asks, because this session shows no numbers and so has no kept
+    // request to join to.
     let native = native_of(&rig, &binding);
     let asked = || -> Vec<Value> {
         recording
@@ -4517,12 +4365,7 @@ async fn real_opencode2_tool_result_send_rides_the_next_tool_result() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    let waits = if std::env::var_os("THALAMUS_UNASKED_STEPS").is_some() {
-        "nothing_to_join"
-    } else {
-        "waits:send"
-    };
-    assert_eq!(asked()[1], waits, "{:?}", asked());
+    assert_eq!(asked()[1], "nothing_to_join", "{:?}", asked());
     // The send reads back delivered, and the session holds it as an entry of its own,
     // delivered with the call it rode.
     let again = rig.call(&provider, "session.send", reminder).await;
@@ -4554,140 +4397,118 @@ async fn real_opencode2_tool_result_send_rides_the_next_tool_result() {
     rig.running.shutdown().await;
 }
 
-/// With `unasked_steps` on, a `tool_result` send accepted while a tool call runs lands on
-/// that call when the module answers it, and the call's answer carries its text: the
-/// request that follows goes out without asking the module, with the text right after the
-/// result. The same two turns run on a module that answers every request short, where
-/// that request must ask because a send waits. Every message of every request the model
-/// received must be the same bytes on both, and on both the send reads back delivered
-/// with the call it rode.
+/// A `tool_result` send accepted while a tool call runs lands on that call when the
+/// module answers it, and the call's answer carries its text: the request that follows
+/// goes out without asking the module, with the text right after the result, and the
+/// send reads back delivered with the call it rode.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_send_rides_the_result_of_a_request_that_goes_out_without_asking() {
     let recording = crate::opencode2::retry_observation::start().await;
-    let mut received: Vec<Vec<Vec<String>>> = Vec::new();
-    let mut asked: Vec<Vec<Value>> = Vec::new();
-    for unasked in [false, true] {
-        let mc = Arc::new(super::test_providers::Mc::default());
-        let label = format!("real-opencode2-answered-ride-{unasked}");
-        let rig = if unasked {
-            Rig::start_unasked(&label, Some(mc.clone())).await
-        } else {
-            Rig::start_short(&label, Some(mc.clone()), true).await
-        };
-        rig.provider.tool_replies.lock().unwrap().insert(
-            ("aft".into(), "bash".into()),
-            json!({"content": [{"type": "text", "text": "ANSWERED_RIDE_OUTPUT"}]}),
-        );
-        let binding = rig.binding(if unasked {
-            "ses_answeredride0002"
-        } else {
-            "ses_answeredride0001"
-        });
-        let mut managed = plan(&["aft", "prefrontal-core"]);
-        managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
-        managed["senders"] = json!([{"module": "magic-context"}]);
-        // A first turn, so the plugin holds a request to append to.
-        let status = rig
-            .turn(
-                &binding,
-                json!({"prompt": "A first turn, with no tool.", "send_id": "ride-turn-0",
-                    "model": model(), "plan": managed}),
-            )
-            .await;
-        assert_eq!(status["state"], "completed", "{status}");
-        // The second turn's tool call is held in the tool provider while the send arrives.
-        let gate = Arc::new(tokio::sync::Semaphore::new(0));
-        *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
-        let started = rig
-            .call(
-                &binding,
-                "session.send",
-                json!({"prompt": "EACH_TOOL, then answer.", "send_id": "ride-turn-1"}),
-            )
-            .await;
-        let run_id = started["run_id"].clone();
-        assert!(!run_id.is_null(), "{started}");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while !rig
-            .provider
-            .requests
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(module, body)| module == "aft" && body["name"] == "bash")
-        {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the tool call never started"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        let mut provider = binding.clone();
-        provider.principal = Some(subc_protocol::Principal::Reserved {
-            module_id: "magic-context".into(),
-        });
-        let reminder = json!({"prompt": "ANSWERED_RIDE_TEXT", "send_id": "answered-ride-1",
-            "delivery": ["tool_result"]});
-        let accepted = rig.call(&provider, "session.send", reminder.clone()).await;
-        assert!(accepted.get("code").is_none(), "{accepted}");
-        gate.add_permits(1);
-        let status = settle(&rig.runner, &binding, &run_id, 120).await;
-        assert_eq!(status["state"], "completed", "{status}");
-
-        let requests: Vec<Vec<String>> = rig
-            .captured_messages()
-            .into_iter()
-            .map(|messages| {
-                messages
-                    .into_iter()
-                    .filter(|message| {
-                        serde_json::from_str::<Value>(message).unwrap()["role"] != "system"
-                    })
-                    .collect()
-            })
-            .collect();
-        assert_eq!(
-            requests.len(),
-            3,
-            "one request, then a tool call and its answer: {requests:?}"
-        );
-        let native = native_of(&rig, &binding);
-        let reports = || -> Vec<Value> {
-            recording
-                .rows(&native)
-                .into_iter()
-                .filter(|row| row["kind"] == "step_report")
-                .map(|row| row["asked"].clone())
-                .collect()
-        };
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
-        while reports().len() < requests.len() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "a render went unreported: {:?}",
-                reports()
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        // The send reads back delivered with the call it rode.
-        let again = rig.call(&provider, "session.send", reminder).await;
-        assert_eq!(again["delivered"]["as"], "step", "{again}");
-        assert!(
-            again["delivered"]["ref"]
-                .as_str()
-                .is_some_and(|call_key| call_key.contains('/')),
-            "{again}"
-        );
-        received.push(requests);
-        asked.push(reports());
-        rig.running.shutdown().await;
-    }
-    assert_eq!(
-        received[0], received[1],
-        "a request that carried a send without asking differs from the one the module answered"
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_with("real-opencode2-answered-ride", Some(mc.clone())).await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "ANSWERED_RIDE_OUTPUT"}]}),
     );
-    let carrying = received[1][2].join("\n");
+    let binding = rig.binding("ses_answeredride0001");
+    let mut managed = plan(&["aft", "prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    managed["senders"] = json!([{"module": "magic-context"}]);
+    // A first turn, so the plugin holds a request to append to.
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "A first turn, with no tool.", "send_id": "ride-turn-0",
+                "model": model(), "plan": managed}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    // The second turn's tool call is held in the tool provider while the send arrives.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let started = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "EACH_TOOL, then answer.", "send_id": "ride-turn-1"}),
+        )
+        .await;
+    let run_id = started["run_id"].clone();
+    assert!(!run_id.is_null(), "{started}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !rig
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(module, body)| module == "aft" && body["name"] == "bash")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the tool call never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let mut provider = binding.clone();
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let reminder = json!({"prompt": "ANSWERED_RIDE_TEXT", "send_id": "answered-ride-1",
+        "delivery": ["tool_result"]});
+    let accepted = rig.call(&provider, "session.send", reminder.clone()).await;
+    assert!(accepted.get("code").is_none(), "{accepted}");
+    gate.add_permits(1);
+    let status = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+
+    let requests: Vec<Vec<String>> = rig
+        .captured_messages()
+        .into_iter()
+        .map(|messages| {
+            messages
+                .into_iter()
+                .filter(|message| {
+                    serde_json::from_str::<Value>(message).unwrap()["role"] != "system"
+                })
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        requests.len(),
+        3,
+        "one request, then a tool call and its answer: {requests:?}"
+    );
+    let native = native_of(&rig, &binding);
+    let reports = || -> Vec<Value> {
+        recording
+            .rows(&native)
+            .into_iter()
+            .filter(|row| row["kind"] == "step_report")
+            .map(|row| row["asked"].clone())
+            .collect()
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while reports().len() < requests.len() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a render went unreported: {:?}",
+            reports()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // The send reads back delivered with the call it rode.
+    let again = rig.call(&provider, "session.send", reminder).await;
+    assert_eq!(again["delivered"]["as"], "step", "{again}");
+    assert!(
+        again["delivered"]["ref"]
+            .as_str()
+            .is_some_and(|call_key| call_key.contains('/')),
+        "{again}"
+    );
+    let asked = reports();
+    let carrying = requests[2].join("\n");
     assert!(
         carrying.contains("ANSWERED_RIDE_OUTPUT\\n\\nANSWERED_RIDE_TEXT"),
         "the request sent the tool result without the send after it: {carrying}"
@@ -4697,14 +4518,13 @@ async fn real_opencode2_a_send_rides_the_result_of_a_request_that_goes_out_witho
         1,
         "the send went out apart from the tool result: {carrying}"
     );
-    // Answered short, the request that carries the result asks because a send waits.
-    // Left to go, it has nothing to ask for: the tool call's answer brought the send.
-    assert_eq!(asked[0][2]["must"], "waits:send", "{:?}", asked[0]);
+    // The request that carries the result has nothing to ask for: the tool call's
+    // answer brought the send.
     assert!(
-        asked[1][2]["must"].is_null() && asked[1][2]["unasked_at_ms"].is_u64(),
-        "the request that carried the send asked the module: {:?}",
-        asked[1]
+        asked[2]["must"].is_null() && asked[2]["unasked_at_ms"].is_u64(),
+        "the request that carried the send asked the module: {asked:?}"
     );
+    rig.running.shutdown().await;
 }
 
 /// A send whose list names `tool_result` first and then `steer` and `idle_start`,
@@ -10322,13 +10142,9 @@ async fn opencode2_step_compaction_cost_by_window_size() {
         })
         .unwrap_or_else(|_| vec![100, 500, 1_000]);
     let mc = Arc::new(super::test_providers::Mc::default());
-    // Every request here must ask the module, since a step's time is read from the line
-    // the module logs when it answers one: so never a rig that lets requests go out
-    // unasked, whatever the environment says. Short answers follow the environment.
-    let short = ["THALAMUS_SHORT_ANSWERS", "THALAMUS_UNASKED_STEPS"]
-        .iter()
-        .any(|name| std::env::var_os(name).is_some());
-    let rig = Rig::start_short("opencode2-step-phases", Some(mc.clone()), short).await;
+    // A step's time is read from the line the module logs when it answers one, so only
+    // the requests that ask it are measured: each turn's first.
+    let rig = Rig::start_with("opencode2-step-phases", Some(mc.clone())).await;
     let (mut prompt, mut reply) = cost_shapes(&rig).await;
     let prose: String = (0..3_000)
         .map(|n| ["alpha ", "beta ", "gamma ", "delta "][n % 4])
@@ -10635,7 +10451,7 @@ async fn opencode2_unasked_step_cost_by_window_size() {
         })
         .unwrap_or_else(|_| vec![100, 500, 1_000]);
     let mc = Arc::new(super::test_providers::Mc::default());
-    let rig = Rig::start_unasked("opencode2-unasked-step-cost", Some(mc.clone())).await;
+    let rig = Rig::start_with("opencode2-unasked-step-cost", Some(mc.clone())).await;
     rig.provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
         json!({"content": [{"type": "text", "text": "UNASKED_COST_TOOL_RESULT"}]}),
@@ -13165,14 +12981,12 @@ async fn real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request(
 
 /// A turn note that lands on a tool result of a request the plugin joins from its last
 /// one is placed by the auth plugin only, as on a fully rendered request: its text is
-/// never also appended to the tool result. The same two turns run on a module that
-/// answers in full and on one that answers short, on a session that renders from a
-/// compaction plan (only such a session is answered short), with the stand-in auth
+/// never also appended to the tool result. Two turns run on a session that renders from
+/// a compaction plan (only such a session is answered short), with the stand-in auth
 /// plugin of [`real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request`]
 /// reporting from the start that the model takes notes. A template reminder is sent
 /// while the first turn's tool call is held, so it lands on that call's result, in the
-/// request that follows it. Every message the model received must be the same bytes on
-/// both, and on the second the request the note landed in must have gone out joined.
+/// request that follows it, and that request must have gone out joined.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_turn_note_on_a_joined_request_is_not_appended_to_its_tool_result() {
@@ -13183,177 +12997,143 @@ async fn real_opencode2_a_turn_note_on_a_joined_request_is_not_appended_to_its_t
             "slots": {"n": {"type": "integer", "min": 1, "max": 9}}}))
         .unwrap();
     let digest = cortexkit_role_llm_runner::delivery_order::template_digest(&template);
-    // What the stand-in model received, without each request's first system message (its
-    // text names the rig's own folders), and what each request's render reported about
-    // joining.
-    let mut received: Vec<Vec<Vec<String>>> = Vec::new();
-    let mut joined: Vec<Vec<Value>> = Vec::new();
-    for short in [false, true] {
-        let label = format!("real-opencode2-joined-turn-note-{short}");
-        let folder = crate::tests::scratch::scratch(&label);
-        std::fs::write(folder.join("supported.json"), r#"{"probe": true}"#).unwrap();
-        let hosts = crate::opencode2::Hosts {
-            plugins: vec![repo.join("tests/fixtures/turn-notes-auth-opencode2")],
-            env: std::collections::BTreeMap::from([(
-                "THALAMUS_TEST_TURN_NOTES".to_owned(),
-                folder.to_string_lossy().into_owned(),
-            )]),
-            ..Default::default()
-        };
-        let provider = Arc::new(super::test_providers::Mc::default());
-        let rig = Rig::start_answering(
-            &label,
-            Some(provider),
-            hosts,
-            false,
-            None,
-            Some((short, false)),
+    let label = "real-opencode2-joined-turn-note".to_owned();
+    let folder = crate::tests::scratch::scratch(&label);
+    std::fs::write(folder.join("supported.json"), r#"{"probe": true}"#).unwrap();
+    let hosts = crate::opencode2::Hosts {
+        plugins: vec![repo.join("tests/fixtures/turn-notes-auth-opencode2")],
+        env: std::collections::BTreeMap::from([(
+            "THALAMUS_TEST_TURN_NOTES".to_owned(),
+            folder.to_string_lossy().into_owned(),
+        )]),
+        ..Default::default()
+    };
+    let provider = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_full(&label, Some(provider), hosts, false, None).await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let binding = rig.binding("ses_joinedturnnote01");
+    let reference = binding.session_ref().unwrap();
+    let mut managed = plan(&["aft", "prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    managed["senders"] = json!([{"module": "magic-context", "templates": [template.clone()]}]);
+    let mut mc = binding.clone();
+    mc.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let started = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "TOOL_TURN with a turn note.", "send_id": "turn-1",
+                "model": model(), "plan": managed}),
         )
         .await;
-        rig.provider.tool_replies.lock().unwrap().insert(
-            ("aft".into(), "bash".into()),
-            json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
-        );
-        let gate = Arc::new(tokio::sync::Semaphore::new(0));
-        *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
-        // Its own session on each rig: the reports are kept by session id.
-        let binding = rig.binding(if short {
-            "ses_joinedturnnote02"
-        } else {
-            "ses_joinedturnnote01"
-        });
-        let reference = binding.session_ref().unwrap();
-        let mut managed = plan(&["aft", "prefrontal-core"]);
-        managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
-        managed["senders"] = json!([{"module": "magic-context", "templates": [template.clone()]}]);
-        let mut mc = binding.clone();
-        mc.principal = Some(subc_protocol::Principal::Reserved {
-            module_id: "magic-context".into(),
-        });
-        let started = rig
-            .call(
-                &binding,
-                "session.send",
-                json!({"prompt": "TOOL_TURN with a turn note.", "send_id": "turn-1",
-                    "model": model(), "plan": managed}),
-            )
-            .await;
-        let run_id = started["run_id"].clone();
-        assert!(!run_id.is_null(), "{started}");
-        // The tool call is held, and the stand-in has reported that the model takes notes.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        loop {
-            let calls = rig
-                .provider
-                .requests
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(module, body)| module == "aft" && body["name"] == "bash")
-                .count();
-            let supported = rig
-                .runner
-                .session(&reference)
-                .unwrap()
-                .and_then(|session| session.turn_notes.models.get("probe").copied());
-            if calls >= 1 && supported == Some(true) {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the tool call never started, or the stand-in never reported: calls={calls} supported={supported:?}"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let run_id = started["run_id"].clone();
+    assert!(!run_id.is_null(), "{started}");
+    // The tool call is held, and the stand-in has reported that the model takes notes.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let calls = rig
+            .provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(module, body)| module == "aft" && body["name"] == "bash")
+            .count();
+        let supported = rig
+            .runner
+            .session(&reference)
+            .unwrap()
+            .and_then(|session| session.turn_notes.models.get("probe").copied());
+        if calls >= 1 && supported == Some(true) {
+            break;
         }
-        let note = json!({"send_id": "note-1", "delivery": ["turn_system_cleared", "tool_result"],
-            "template": {"id": "note", "digest": digest, "slots": {"n": 1}}});
-        let accepted = rig.call(&mc, "session.send", note.clone()).await;
-        assert!(accepted.get("code").is_none(), "{accepted}");
-        gate.add_permits(1);
-        let status = settle(&rig.runner, &binding, &run_id, 120).await;
-        assert_eq!(status["state"], "completed", "{status}");
-        // A later turn sends the note's history again.
-        let later = rig
-            .turn(
-                &binding,
-                json!({"prompt": "A later question.", "send_id": "turn-2"}),
-            )
-            .await;
-        assert_eq!(later["state"], "completed", "{later}");
-        let receipt = rig.call(&mc, "session.send", note).await;
-        assert_eq!(receipt["delivered"]["as"], "step", "{receipt}");
-        let sends: Vec<super::SendRecord> =
-            rig.runner.store.read(&reference, |tx| tx.sends()).unwrap();
         assert!(
-            sends
-                .iter()
-                .any(|send| send.send_id.ends_with("\"note-1\"]")
-                    && send.delivery == "turn_system_cleared"),
-            "the reminder did not go out as a turn note: {:?}",
-            sends
-                .iter()
-                .map(|send| (&send.send_id, &send.delivery))
-                .collect::<Vec<_>>()
+            std::time::Instant::now() < deadline,
+            "the tool call never started, or the stand-in never reported: calls={calls} supported={supported:?}"
         );
-        let requests: Vec<Vec<String>> = rig
-            .captured_messages()
-            .into_iter()
-            .map(|messages| messages.into_iter().skip(1).collect())
-            .collect();
-        assert_eq!(
-            requests.len(),
-            3,
-            "a tool call, its answer, and the later turn: {requests:?}"
-        );
-        // From the request it landed in, the model receives the note once: as the system
-        // message the auth plugin placed, never inside the tool result.
-        for request in &requests[1..] {
-            let text = request.join("\n");
-            assert_eq!(text.matches("NOTE 1").count(), 1, "short={short}: {text}");
-            assert!(
-                text.contains("PROBE_TOOL") && !text.contains("PROBE_TOOL\\n\\nNOTE 1"),
-                "short={short}: the note is in its tool result: {text}"
-            );
-        }
-        // A render's report is sent after its request has gone out.
-        let native = native_of(&rig, &binding);
-        let reports = || -> Vec<Value> {
-            recording
-                .rows(&native)
-                .into_iter()
-                .filter(|row| row["kind"] == "step_report")
-                .map(|row| row["joined"].clone())
-                .collect()
-        };
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
-        while reports().len() < requests.len() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "a render went unreported: {:?}",
-                reports()
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        received.push(requests);
-        joined.push(reports());
-        rig.running.shutdown().await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    assert_eq!(
-        received[0], received[1],
-        "a request built from a short answer differs from the fully rendered one"
-    );
-    // Answered in full, the request the note landed in is compared with its join, which
-    // is the same bytes; answered short, it goes out joined.
+    let note = json!({"send_id": "note-1", "delivery": ["turn_system_cleared", "tool_result"],
+        "template": {"id": "note", "digest": digest, "slots": {"n": 1}}});
+    let accepted = rig.call(&mc, "session.send", note.clone()).await;
+    assert!(accepted.get("code").is_none(), "{accepted}");
+    gate.add_permits(1);
+    let status = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    // A later turn sends the note's history again.
+    let later = rig
+        .turn(
+            &binding,
+            json!({"prompt": "A later question.", "send_id": "turn-2"}),
+        )
+        .await;
+    assert_eq!(later["state"], "completed", "{later}");
+    let receipt = rig.call(&mc, "session.send", note).await;
+    assert_eq!(receipt["delivered"]["as"], "step", "{receipt}");
+    let sends: Vec<super::SendRecord> = rig.runner.store.read(&reference, |tx| tx.sends()).unwrap();
     assert!(
-        joined[0][1]["tail"].is_u64() && joined[0][1].get("differ").is_none(),
-        "the request the note landed in wasn't joined to the same bytes: {:?}",
-        joined[0]
+        sends
+            .iter()
+            .any(|send| send.send_id.ends_with("\"note-1\"]")
+                && send.delivery == "turn_system_cleared"),
+        "the reminder did not go out as a turn note: {:?}",
+        sends
+            .iter()
+            .map(|send| (&send.send_id, &send.delivery))
+            .collect::<Vec<_>>()
     );
+    let requests: Vec<Vec<String>> = rig
+        .captured_messages()
+        .into_iter()
+        .map(|messages| messages.into_iter().skip(1).collect())
+        .collect();
     assert_eq!(
-        joined[1][1]["short"], true,
-        "the request the note landed in didn't go out joined: {:?}",
-        joined[1]
+        requests.len(),
+        3,
+        "a tool call, its answer, and the later turn: {requests:?}"
     );
+    // From the request it landed in, the model receives the note once: as the system
+    // message the auth plugin placed, never inside the tool result.
+    for request in &requests[1..] {
+        let text = request.join("\n");
+        assert_eq!(text.matches("NOTE 1").count(), 1, "{text}");
+        assert!(
+            text.contains("PROBE_TOOL") && !text.contains("PROBE_TOOL\\n\\nNOTE 1"),
+            "the note is in its tool result: {text}"
+        );
+    }
+    // A render's report is sent after its request has gone out.
+    let native = native_of(&rig, &binding);
+    let reports = || -> Vec<Value> {
+        recording
+            .rows(&native)
+            .into_iter()
+            .filter(|row| row["kind"] == "step_report")
+            .map(|row| row["joined"].clone())
+            .collect()
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while reports().len() < requests.len() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a render went unreported: {:?}",
+            reports()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let joined = reports();
+    assert_eq!(
+        joined[1]["short"], true,
+        "the request the note landed in didn't go out joined: {joined:?}"
+    );
+    rig.running.shutdown().await;
 }
 
 /// A stand-in for an auth plugin that applies the session cache policy, written into the
@@ -14380,7 +14160,7 @@ fn request_messages(body: &str) -> Vec<Value> {
 async fn real_opencode2_fork_is_based_on_the_request_the_plugin_kept() {
     let recording = crate::opencode2::retry_observation::start().await;
     let mc = Arc::new(super::test_providers::Mc::default());
-    let rig = Rig::start_unasked("real-opencode2-fork-kept-base", Some(mc)).await;
+    let rig = Rig::start_with("real-opencode2-fork-kept-base", Some(mc)).await;
     rig.provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
         json!({"content": [{"type": "text", "text": "FORK_TOOL_OUTPUT"}]}),
@@ -14771,7 +14551,7 @@ async fn real_opencode2_an_idle_head_is_forked_after_a_module_restart() {
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_an_idle_head_is_forked_after_the_server_is_replaced() {
     let mc = Arc::new(super::test_providers::Mc::default());
-    let mut rig = Rig::start_unasked("real-opencode2-fork-rebuilt-base", Some(mc)).await;
+    let mut rig = Rig::start_with("real-opencode2-fork-rebuilt-base", Some(mc)).await;
     rig.provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
         json!({"content": [{"type": "text", "text": "FORK_TOOL_OUTPUT"}]}),
@@ -15094,9 +14874,9 @@ async fn fork_marker_proof(with_tools: bool, server_replaced: bool) {
     use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
     let mc = Arc::new(super::test_providers::Mc::default());
     let mut rig = if server_replaced {
-        Rig::start_unasked("real-opencode2-fork-marker-replaced", Some(mc.clone())).await
+        Rig::start_with("real-opencode2-fork-marker-replaced", Some(mc.clone())).await
     } else if with_tools {
-        Rig::start_unasked("real-opencode2-fork-marker-tools", Some(mc.clone())).await
+        Rig::start_with("real-opencode2-fork-marker-tools", Some(mc.clone())).await
     } else {
         Rig::start_with("real-opencode2-fork-marker", Some(mc.clone())).await
     };

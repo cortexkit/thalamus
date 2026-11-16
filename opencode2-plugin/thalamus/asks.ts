@@ -8,10 +8,8 @@
 // says when something waits that only a step's answer delivers (`step_asks`).
 //
 // This keeps, per session, what the module said, and decides for a request whether it
-// has to ask. The plugin acts on the decision only when the module's last answer said so
-// (`act`, the host's `unasked_steps` setting): a request with nothing to ask for then
-// goes out without asking. Otherwise it asks every time, and reports for each request
-// what it would have done and what the answer held that it would have missed.
+// has to ask. A request with nothing to ask for goes out without asking once the module
+// has answered the session at least once (`act`).
 import type { Message } from "./render.ts";
 
 // What an answered step said about the requests after it (`Surface.asks`).
@@ -25,28 +23,9 @@ export type MustAsk =
   | "no_facts" | "nothing_to_join" | "run_start" | "model" | "limit" | "room"
   | `waits:${string}`;
 
-// What an answered step holds that the plugin would use again for the requests after it
-// that do not ask: each member as JSON text, by name.
-export type Facts = Record<string, string>;
-
-// The members of a step's answer that say something about the run or the session
-// rather than about this one request: a request that does not ask keeps the last ones.
-export function factsOf(surface: {
-  generation?: unknown; view_version?: unknown; render_epoch?: unknown; ride_plan?: unknown; limits?: unknown;
-  turn_notes?: unknown; plan_notes?: unknown; cache?: unknown; store_epoch?: unknown; report?: { run_id?: unknown };
-}): Facts {
-  const members = {
-    generation: surface.generation, view_version: surface.view_version, render_epoch: surface.render_epoch,
-    ride_plan: surface.ride_plan, limits: surface.limits, turn_notes: surface.turn_notes,
-    plan_notes: surface.plan_notes, cache: surface.cache, store_epoch: surface.store_epoch, run: surface.report?.run_id,
-  };
-  return Object.fromEntries(Object.entries(members).map(([name, value]) => [name, JSON.stringify(value) ?? "-"]));
-}
-
 type Session = {
   // The model the last asked request went to.
   model: string;
-  facts: Facts;
   everyStep: boolean;
   // Bytes the request may grow before it must ask again, when its size is checked.
   room: number | undefined;
@@ -91,20 +70,10 @@ export function createAsks() {
     acts(session: string) {
       return sessions.get(session)?.act === true;
     },
-    // The names of the members of `facts`, a step's answer to a request that had nothing
-    // to ask for, that differ from the ones the session keeps. Each difference is named
-    // once: the kept ones then follow the answer.
-    changed(session: string, facts: Facts): string[] {
-      const state = sessions.get(session);
-      if (!state) return [];
-      const names = Object.keys(facts).filter((name) => facts[name] !== state.facts[name]);
-      state.facts = facts;
-      return names;
-    },
     // A request went out to `model`. One that had to ask starts again from the module's
-    // answer and its `facts`; one that did not keeps what it had, and has grown. An answer
-    // that says nothing about asking leaves the session asking every time.
-    sent(session: string, decided: { must: MustAsk | undefined; bytes: number }, answer: AsksAnswer | undefined, model: string, facts: Facts) {
+    // answer; one that did not keeps what it had, and has grown. An answer that says
+    // nothing about asking leaves the session asking every time.
+    sent(session: string, decided: { must: MustAsk | undefined; bytes: number }, answer: AsksAnswer | undefined, model: string) {
       const state = sessions.get(session);
       if (decided.must === undefined && state) {
         state.grown += decided.bytes;
@@ -117,7 +86,6 @@ export function createAsks() {
       }
       sessions.set(session, {
         model,
-        facts,
         everyStep: answer.every_step === true,
         room: Number.isSafeInteger(answer.room_bytes) ? answer.room_bytes : undefined,
         grown: 0,

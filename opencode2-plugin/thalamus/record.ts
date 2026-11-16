@@ -12,6 +12,11 @@
 // stops by itself. A record holds whole requests, the conversation included, so `dir`
 // belongs somewhere only its owner reads.
 //
+// A recorded session's requests are always rendered in full: never joined from the last
+// one, never sent without asking the module. The same-bytes test joins the requests
+// itself from the full answers its records hold and compares them with the recorded
+// full renders; a record of a joined request would have nothing to compare with.
+//
 // Recording costs a serialization of the whole request before and after the render, so
 // the render timings of a recorded step are not those of an unrecorded one.
 import { mkdir, rename, writeFile } from "node:fs/promises";

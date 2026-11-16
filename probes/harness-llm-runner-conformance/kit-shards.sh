@@ -17,11 +17,6 @@ shards="${2-6}"
 # smaller statement lets more shards run at once. A shard has peaked at 8.8 GiB at most,
 # and the server lets a job use half as much again as it states.
 memory="${KIT_SHARD_MEMORY_GIB:-10}"
-# KIT_SHORT_ANSWERS, when set, runs every case on a module that answers model requests
-# short (`opencode2.short_answers`); the pass line then says so. KIT_UNASKED_STEPS, when
-# set, also lets a request with nothing to ask the module for go out without asking
-# (`opencode2.unasked_steps`, which needs short answers and turns them on here).
-short_answers="${KIT_SHORT_ANSWERS:+ KIT_SHORT_ANSWERS=1}${KIT_UNASKED_STEPS:+ KIT_UNASKED_STEPS=1}"
 shard_root="${KIT_SHARD_ROOT:-$HOME/Work/Projects/CortexKit-scratch}"
 subconscious="${KIT_SUBCONSCIOUS_CHECKOUT:-$HOME/Work/Projects/CortexKit/subconscious}"
 here="$(cd "$(dirname "$0")" && pwd -P)"
@@ -89,7 +84,7 @@ for ((index=1; index<=shards; index++)); do
         "KIT_SUBCONSCIOUS_SOURCE=\"\$(cd $sibling && pwd -P)\"; export KIT_SUBCONSCIOUS_SOURCE" \
         'export TMPDIR="${TMPDIR:-/tmp}"' \
         'LINUX_FILTERED_EVIDENCE="$(mktemp -d "$TMPDIR/thalamus-kitshard.XXXXXX")"; export LINUX_FILTERED_EVIDENCE' \
-        "export KIT_CASES=$selected KIT_CASES_MAX=$case_count$short_answers" \
+        "export KIT_CASES=$selected KIT_CASES_MAX=$case_count" \
         'echo "Remote evidence: $LINUX_FILTERED_EVIDENCE"' \
         'cargo fetch --locked --manifest-path probes/harness-llm-runner-conformance/Cargo.toml' \
         'set +e' \
@@ -115,6 +110,4 @@ for ((index=1; index<=shards; index++)); do
     printf '%s\n' "$status" >"$logs/shard-$index.exit"
 done
 python3 "$helper" summarize "$logs" "$sha" "$logs/known-adapter-gaps.txt"
-answers="${KIT_SHORT_ANSWERS:+ short_answers=on}"
-if [[ -n ${KIT_UNASKED_STEPS:-} ]]; then answers=" short_answers=on unasked_steps=on"; fi
-printf 'KIT_SHARDS_OK %s%s\n' "$sha" "$answers"
+printf 'KIT_SHARDS_OK %s\n' "$sha"

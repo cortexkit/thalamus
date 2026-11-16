@@ -31,9 +31,9 @@
 //! provider's own length refusal makes the session ask its compaction provider for a
 //! smaller view (`refused`, below).
 //!
-//! The plugin acts on this only when a step's answer says so (`act`, the host's
-//! `unasked_steps` setting). Otherwise it still asks every time, says for each request
-//! whether it would have asked, and what the answer held that it would have missed.
+//! The plugin acts on this only when a step's answer says so (`act`). OpenCode 2's always
+//! does; Pi's does when the host's `pi.unasked_steps` setting is on, and otherwise asks
+//! every time, saying for each request whether it would have asked.
 use super::*;
 use serde::Serialize;
 

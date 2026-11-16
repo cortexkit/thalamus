@@ -129,10 +129,10 @@ export type Surface = {
   run_start?: { asks?: string | null };
   // The answer to the request's `held` (the module's `opencode2::short_answer`). `same`
   // says the plugin's kept request is still what this one starts with and its counted
-  // numbers are the plan's: `tail` is then the plan's items for the appended messages.
-  // With short answers on, such an answer has no `system_text`, `tools` or `plan`: the
-  // plugin sends the request joined from what it holds. Otherwise `why` says what
-  // differs, and the answer is the full one.
+  // numbers are the plan's: `tail` is then the plan's items for the appended messages,
+  // and the answer has no `system_text`, `tools` or `plan`: the plugin sends the request
+  // joined from what it holds. Otherwise `why` says what differs, and the answer is the
+  // full one.
   held?: { same: true; tail: PlanItem[] } | { same: false; why: string };
   view_version?: number;
   // The lowering rules the plan's view renders by (`StepPlan::render_epoch`): the ones
@@ -245,36 +245,19 @@ export type StepRenderedBody = {
   parts_us?: Record<string, number>;
   // The request's numbers as counting on gives them (number.ts), compared with the
   // numbers of the plan it was rendered from: how many parts were compared and, when the
-  // two differ, where. Counting is not used to render yet; this says whether it could be.
-  // A difference is reported once per message, not at each request that still carries it.
+  // two differ, where. A joined request carries the counted numbers, so a full render
+  // checks the count against the plan. A difference is reported once per message, not at
+  // each request that still carries it.
   numbers?: import("./number.ts").NumbersCompared;
-  // Whether the request could have been joined from the session's last one (stitch.ts):
-  // the messages sent then, with this request's appended messages rendered after them.
-  // `not` says why it couldn't (`failed` with `error` when the attempt itself threw).
-  // Otherwise `tail` is how many messages it appended, and `differ` says where the joined
-  // request's bytes differ from the fully rendered one's, when they do: the position of
-  // the first differing message, and whether it lies in the part already sent or in the
-  // appended part. `earlier_changed` is set when a message of the last request changed
-  // although its first and last message stayed. Requests are not built this way yet.
   // Whether the request had anything to ask the module for (asks.ts): `must` says why it
-  // had to ask, and is left out for a request that had nothing to ask for. For such a
-  // request `missed` says what the module's answer held that it would not have had.
+  // had to ask, and is left out for a request that had nothing to ask for.
   // `unasked_at_ms`: the request went out without asking, rendered at this time by the
   // server's clock, under plan generation `generation`.
-  asked?: { must?: string; missed?: string; bytes: number; unasked_at_ms?: number; generation?: number };
-  joined?: {
-    not?: import("./stitch.ts").NotJoined | "failed";
-    error?: string;
-    tail?: number;
-    // Set when the request that went out was the joined one, from a short answer: there
-    // was then no full render to compare it with.
-    short?: true;
-    // Set when the system text or the tools kept from the session's last request are not
-    // the ones this request was rendered with, although the plan generation is the same.
-    head_changed?: true;
-    differ?: { at: number; in: "sent" | "appended" };
-    earlier_changed?: true;
-  };
+  asked?: { must?: string; bytes: number; unasked_at_ms?: number; generation?: number };
+  // Whether the request went out joined from the session's last one (`tail` messages
+  // appended, `short`), or why it was rendered in full (`not`: nothing kept to join to,
+  // or what the module's answer said changed).
+  joined?: { not: string } | { tail: number; short: true };
   // The `after` of each plan note whose anchor message the request no longer carried.
   plan_notes_missing?: string[];
 };

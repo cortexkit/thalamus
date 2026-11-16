@@ -29,7 +29,7 @@ import { FORK_BASE_UNAVAILABLE, branchMessages, createBaseFiles, rebuildFromMark
 import type { BaseFiles, ForkBase } from "./fork.ts";
 import { rememberHostMedia } from "./host-media.ts";
 import { createRecorder, requestText } from "./record.ts";
-import { createAsks, factsOf, followsToolResult } from "./asks.ts";
+import { createAsks, followsToolResult } from "./asks.ts";
 import { createStitcher } from "./stitch.ts";
 import type { Appended, Head, Held, Prepared, RenderedUnder } from "./stitch.ts";
 import type { Gathered, Recorder } from "./record.ts";
@@ -153,12 +153,12 @@ type Timing = {
   record?: Gathered;
   // The request's numbers by counting on, compared with its plan's (`StepRenderedBody.numbers`).
   numbers?: NumbersCompared;
-  // Set by a render that can be compared with a request joined from the session's last
-  // one: makes the comparison (`joinedFromLast`). It is run after the hook has returned.
-  join?: () => Promise<StepRenderedBody["joined"]>;
-  // Whether the request had anything to ask the module for, and what the answer held
-  // that a request with nothing to ask would have missed.
+  // Set by a full render: keeps the request it sent, so the session's next request can be
+  // joined to it (`keepRendered`). It is run after the hook has returned.
+  keep?: () => void;
+  // Whether the request had anything to ask the module for.
   asked?: StepRenderedBody["asked"];
+  // Whether the request went out joined from the session's last one, or why not.
   joined?: StepRenderedBody["joined"];
 };
 
@@ -527,15 +527,6 @@ function inputSchema(tool: PlanTool) {
   return tool.input_schema ?? { type: "object", properties: {} };
 }
 
-// The position of the first message at which two requests' messages differ, or undefined
-// when they are the same bytes.
-function firstDifference(a: readonly Message[], b: readonly Message[]) {
-  if (JSON.stringify(a) === JSON.stringify(b)) return undefined;
-  let at = 0;
-  while (at < a.length && at < b.length && JSON.stringify(a[at]) === JSON.stringify(b[at])) at++;
-  return at;
-}
-
 // The view library's `clean_reply`, which removes from a reply the numbers the model
 // wrote into it itself.
 type Clean = (text: string) => string;
@@ -857,13 +848,9 @@ export function createThalamus({
     if (timing.missing.length) report.plan_notes_missing = timing.missing;
     setTimeout(() => {
       Promise.resolve().then(async () => {
-        // The comparison with a joined request is made here, once the request is on its
-        // way, so it adds nothing to the time the hook holds the request.
-        if (timing.join) {
-          const began = performance.now();
-          report.joined = await timing.join();
-          (report.parts_us ??= {}).joined = Math.round((performance.now() - began) * 1000);
-        }
+        // A fully rendered request is kept here, once it is on its way, so keeping it adds
+        // nothing to the time the hook holds the request.
+        timing.keep?.();
         if (timing.joined) report.joined = timing.joined;
         return call("/oc2/step/rendered", report, ROUTE_MS);
       }).catch(() => {});
@@ -878,9 +865,11 @@ export function createThalamus({
     // What this request appends to the session's last one, and the numbers counting gives
     // it, worked out from the request alone before the module is asked.
     const prepared = stitcher.prepare(event.sessionID, undefined, handed);
-    // Whether this request has anything to ask the module for. It asks either way; what
-    // it would have missed by not asking is reported.
-    const joinable = !("not" in prepared) && prepared.held !== undefined;
+    // A recorded request is rendered in full (record.ts): it tells the module nothing it
+    // holds, so the answer is never short, and it always asks.
+    const recorded = timing.record !== undefined;
+    // Whether this request has anything to ask the module for.
+    const joinable = !recorded && !("not" in prepared) && prepared.held !== undefined;
     const route = `${event.model?.providerID ?? ""}/${event.model?.id ?? ""}`;
     const appended = joinable ? handed.slice(handed.length - (prepared as Prepared).tail) : [];
     const decided = asks.decide(event.sessionID, appended, joinable, route);
@@ -894,25 +883,16 @@ export function createThalamus({
       const held = prepared as Prepared;
       reported.unasked_at_ms = Date.now();
       if (held.under.generation !== null) reported.generation = held.under.generation;
-      asks.sent(event.sessionID, decided, undefined, route, {});
+      asks.sent(event.sessionID, decided, undefined, route);
       return renderShort(ctx, event, handed, kept, { tail: [] }, held, newest, timing, answeredRides.get(event.sessionID));
     }
     // A request that follows a tool result says so: it is never its run's first, even when
     // the run's first one went out without asking.
-    const surface = await surfaceOf(event.sessionID, true, event.model, newest, timing, "not" in prepared ? undefined : prepared.held,
+    const surface = await surfaceOf(event.sessionID, true, event.model, newest, timing, recorded || "not" in prepared ? undefined : prepared.held,
       followsToolResult(appended), joinable ? appended.some((message) => message.role === "tool") : undefined);
     timing.wait_ms = now() - asked;
-    if (decided.must === undefined) {
-      // What the answer held that the request would not have had, and which of the
-      // members it would have used again from the last asked step are no longer the same.
-      // A run's first request belongs to a new run, which is no difference to report.
-      const afterTool = followsToolResult(appended);
-      const changed = asks.changed(event.sessionID, factsOf(surface)).filter((name) => afterTool || name !== "run");
-      const missed = [missedByNotAsking(surface), changed.length ? `changed:${changed.join("+")}` : undefined].filter((part) => part !== undefined);
-      if (missed.length) reported.missed = missed.join(",");
-    }
     // A fork's request is rebuilt from its head's and never joined: it keeps nothing.
-    asks.sent(event.sessionID, decided, surface.fork ? undefined : surface.asks, route, factsOf(surface));
+    asks.sent(event.sessionID, decided, surface.fork ? undefined : surface.asks, route);
     if (surface.fork) lastAsked.delete(event.sessionID);
     else keepAsked(event.sessionID, surface);
     // A short answer: the module found the kept request still leads this one, and left
@@ -1039,20 +1019,10 @@ export function createThalamus({
     if (surface.install === true) await confirm(event.sessionID, surface.generation, true);
     const sent: readonly Message[] = event.messages;
     const head = { system: event.system, tools: event.tools };
-    timing.join = () => joinedFromLast(event.sessionID, handed, sent, head, prepared, surface, rows, marker, epoch);
-  }
-
-  // What the module's answer to a step holds that a request with nothing to ask would
-  // not have had: the answer was not "the same as you hold" (a view applied, the plan
-  // changed, the numbers differ), a send landed on a tool result, the step asked the
-  // compaction provider for a view, or a plan change is offered.
-  function missedByNotAsking(surface: Surface): string | undefined {
-    if (surface.install === true) return "install";
-    if (surface.asks?.set_up === true) return "setup";
-    if (surface.asks?.rode?.length) return `rode:${surface.asks.rode.join("+")}`;
-    if (surface.held?.same !== true) return `held:${surface.held ? (surface.held as { why?: string }).why ?? "unknown" : "unanswered"}`;
-    const rides = surface.held.tail.some((item) => item.item === "entry" && item.parts.some((part) => Array.isArray(part.rides) && part.rides.length > 0));
-    return rides ? "ride" : undefined;
+    // Why the request went out in full rather than joined: nothing kept to join to, or
+    // the module's answer saying what changed since the kept request.
+    timing.joined = { not: recorded ? "recorded" : "not" in prepared ? prepared.not : surface.held?.same === false ? surface.held.why : "unanswered" };
+    timing.keep = () => keepRendered(event.sessionID, handed, sent, head, surface, marker, epoch);
   }
 
   // The request built from a short answer: the system text, the tools and the messages
@@ -1134,28 +1104,18 @@ export function createThalamus({
     };
   }
 
-  // Whether this request could have been built from the session's last one: the messages
-  // that went out then, as they were, with the messages this request appends rendered
-  // after them (stitch.ts). The request has already been rendered in full, and that is
-  // what goes out; this joins it a second way and compares the two, to find out on real
-  // requests whether joining gives the same bytes before any request is built that way.
-  // It reports why a request couldn't be joined, or where the joined one differs: in the
-  // part already sent or in the appended part, and at which message. No content.
-  //
-  // Comparing costs a pass over the whole request, which joining itself is meant to
-  // avoid, so it is made after the hook has returned (`context`), and only while the
-  // question is open. It never throws: a failure is one of its answers.
+  // The requests sent for each session, kept so the next one can be joined to them
+  // (stitch.ts).
   const stitcher = createStitcher();
-  //
-  // The appended messages are finished from the module's answer to `held`, when the
-  // module was told what the plugin holds (`prepared`): the way a short answer's request
-  // is built. A session the module wasn't told about (one that shows no numbers) is
-  // finished from its stored rows instead.
-  async function joinedFromLast(sessionID: string, handed: readonly Message[], sent: readonly Message[],
-    head: { system: unknown; tools: unknown }, prepared: Prepared | { not: string }, surface: Surface,
-    rows: StoredRow[] | undefined, marker: string | null, epoch: number): Promise<StepRenderedBody["joined"]> {
+
+  // Keep the request a full render sent, under what it was rendered from, so the
+  // session's next request can be joined to it. The plan gave numbers through its newest
+  // message; when that is the request's newest stored message, the next free number is
+  // known. Never throws: a request it can't keep leaves the session with nothing kept,
+  // and the next request is rendered in full.
+  function keepRendered(sessionID: string, handed: readonly Message[], sent: readonly Message[],
+    head: { system: unknown; tools: unknown }, surface: Surface, marker: string | null, epoch: number) {
     try {
-      const cleaner = await clean();
       const plan = surface.plan;
       const under: RenderedUnder = {
         numbered: plan !== undefined && plan !== null,
@@ -1164,46 +1124,11 @@ export function createThalamus({
         marker,
         epoch,
       };
-      const items = plan?.items ?? surface.ride_plan?.items;
-      const drop = plan ? undefined : surface.ride_plan?.drop;
-      let joined: { messages: Message[]; tail: number } | { not: string };
-      if (surface.held && !("not" in prepared)) {
-        joined = surface.held.same
-          ? { messages: prepared.render(cleaner, appendedFrom(surface.held.tail, surface.plan_notes, epoch)), tail: prepared.tail }
-          : { not: surface.held.why };
-      } else {
-        const again = stitcher.prepare(sessionID, under, handed);
-        joined = "not" in again ? again : {
-          tail: again.tail,
-          messages: again.render(cleaner, {
-            finish(messages) {
-              let finished = messages;
-              if (rows && drop && Object.keys(drop).length > 0) finished = withoutParts(finished, rows, drop);
-              if (rows && carriesRides(items)) finished = withRides(finished, rows, items, epoch);
-              return placePlanNotes(finished, surface.plan_notes).messages;
-            },
-          }),
-        };
-      }
-      const before = stitcher.handed(sessionID);
-      // The plan gave numbers through its newest message. When that is the request's
-      // newest stored message, the next free number is known.
       const newest = handed.findLast((message) => typeof message.id === "string" && message.id !== marker)?.id;
       const next = plan && plan.through === newest ? plan.last_tag + 1 : undefined;
       stitcher.keep(sessionID, under, handed, sent, next, head, keptTurnNotes(sessionID));
-      if ("not" in joined) return { not: joined.not };
-      const report: NonNullable<StepRenderedBody["joined"]> = { tail: joined.tail };
-      // The kept request's messages must still lead this one unchanged, which joining
-      // takes from its first and last message alone.
-      if (before && JSON.stringify(handed.slice(0, before.length)) !== JSON.stringify(before)) report.earlier_changed = true;
-      // A short answer's request goes out with the kept system text and tools.
-      if (surface.held?.same === true && !("not" in prepared) && JSON.stringify(prepared.head) !== JSON.stringify(head)) report.head_changed = true;
-      const at = firstDifference(joined.messages, sent);
-      if (at !== undefined) report.differ = { at, in: at < joined.messages.length - joined.tail ? "sent" : "appended" };
-      return report;
-    } catch (error) {
+    } catch {
       stitcher.forget(sessionID);
-      return { not: "failed", error: (error as { code?: string } | null)?.code ?? (error as Error | null)?.name ?? "unknown" };
     }
   }
 
@@ -1365,11 +1290,11 @@ export function createThalamus({
   }
 
   // Number the request's messages by counting on (number.ts) and compare with the numbers
-  // of `plan`, which the request is rendered from. The request is still rendered from the
-  // plan: this only finds out, on real requests, whether counting gives the same numbers,
-  // before anything is rendered from it. The comparison covers the request from its
-  // compaction marker on, where it holds every stored message in order; the messages a
-  // view keeps from below the marker are not consecutive, and are never counted. A
+  // of `plan`, which a full render takes them from. A joined request takes its numbers
+  // from counting, so each full render checks that counting still gives the plan's
+  // numbers before a joined request carries them. The comparison covers the request from
+  // its compaction marker on, where it holds every stored message in order; the messages
+  // a view keeps from below the marker are not consecutive, and are never counted. A
   // message that differs stays in the request for many steps, so a session's difference
   // is reported when it is first seen and again only when it moves to another message.
   const differing = new Map<string, string>();

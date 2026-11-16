@@ -750,23 +750,6 @@ impl Subject {
             );
         }
         let mut opencode2 = json!({"executable":self.executable,"plugin":self.repo.join("opencode2-plugin/thalamus"),"providers":{"enabled_providers":["conformance",ANTHROPIC_PROVIDER],"provider":{"conformance":{"npm":"@ai-sdk/openai-compatible","name":"Conformance loopback","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models},ANTHROPIC_PROVIDER:{"npm":"@ai-sdk/anthropic","name":"Conformance loopback (Anthropic protocol)","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":anthropic_models}}}});
-        // A run opted into short answers (`KIT_SHORT_ANSWERS`, which `kit-shards.sh` passes
-        // on) starts the module with `opencode2.short_answers` on. The module then leaves
-        // the system text, the tools and the plan out of its answer to a model request
-        // whose plugin still holds the session's previous request, and the plugin builds
-        // the request from that kept request plus the new messages. Only a session that
-        // renders from a compaction plan is answered that way, so the opt-in changes the
-        // cases whose plan names a compaction provider and no others.
-        // `KIT_UNASKED_STEPS` also turns on `opencode2.unasked_steps`: a model request
-        // that follows a tool result then goes out without asking the module, when the
-        // module said nothing waits for it. It builds on short answers, so both go on.
-        let unasked = std::env::var_os("KIT_UNASKED_STEPS").is_some();
-        if unasked {
-            opencode2["unasked_steps"] = json!(true);
-        }
-        if unasked || std::env::var_os("KIT_SHORT_ANSWERS").is_some() {
-            opencode2["short_answers"] = json!(true);
-        }
         // A run opted into the cleared-ride cases loads the cleared-note auth stand-in
         // into the server, reading its routes from the rig's folder.
         if let Some(folder) = &self.cleared_routes {
