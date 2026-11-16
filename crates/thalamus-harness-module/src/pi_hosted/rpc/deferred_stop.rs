@@ -1,5 +1,6 @@
 //! A deferred Stop has two boundaries: the holder's keyed stdin write proves it
-//! was sent; a later ordered get_state proves Pi is idle with no queued messages.
+//! was sent; a later get_state proves Pi is idle. Untaken steers remain queued for
+//! the runner to assign to their successor run.
 //! A lost abort reply never authorizes sending another abort for the same intent.
 
 use super::*;
@@ -23,8 +24,6 @@ async fn finish(
                 "the deferred Stop's native session changed".into(),
             ));
         }
-        link.write_once(&format!("{key}-clear"), "clear_queue")
-            .await?;
         link.write_once(&format!("{key}-abort"), "abort").await?;
         loop {
             let state = link.state().await?;
@@ -37,7 +36,7 @@ async fn finish(
                 state["isStreaming"].as_bool(),
                 state["pendingMessageCount"].as_u64(),
             ) {
-                (Some(false), Some(0)) => return Ok(()),
+                (Some(false), Some(_)) => return Ok(()),
                 (None, _) | (_, None) => return Err(RpcError::Unreadable),
                 _ => tokio::time::sleep(Duration::from_millis(100)).await,
             }

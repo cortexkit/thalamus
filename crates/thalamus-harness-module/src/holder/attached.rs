@@ -246,6 +246,29 @@ impl Attached {
         }
     }
 
+    /// Read an op's record only; never write to the host.
+    pub(crate) async fn op(&self, op_id: &str) -> Result<Option<OpRecord>, String> {
+        let id = self
+            .writer
+            .lock()
+            .await
+            .op(op_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        match self
+            .answer_or_refusal(id, std::time::Duration::from_secs(10))
+            .await?
+        {
+            Ok(answer) => serde_json::from_value(answer)
+                .map(Some)
+                .map_err(|error| error.to_string()),
+            Err(ClientError::Refused { code, .. }) if code == super::protocol::code::NO_SUCH_OP => {
+                Ok(None)
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     /// Settle op `op_id`, whose outcome the holder couldn't confirm, with `outcome`, what
     /// this instance read of it from the host, at this attachment's generation: the op is
     /// done, and work the holder held back behind it may run. Answers the op's record as

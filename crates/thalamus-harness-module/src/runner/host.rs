@@ -376,6 +376,16 @@ pub trait Host: Send + Sync {
     ) -> Vec<UntakenSteers> {
         Vec::new()
     }
+    /// Start the successor turn only after the runner has durably assigned its
+    /// untaken steers to their new run. Hosts that start that turn themselves do nothing.
+    async fn resume_untaken_steers(&self, _key: &str, _session: &SessionId) {}
+
+    fn needs_steer_replay(&self) -> bool {
+        false
+    }
+
+    /// Prevent successor turns from being started while the module drains.
+    fn close_steer_replays(&self) {}
     /// [`Host::turn_ending`]'s answer, from a host whose [`Host::turn_endings_local`] is
     /// true. It must not block: the session's lock is held while it runs.
     fn local_turn_ending(

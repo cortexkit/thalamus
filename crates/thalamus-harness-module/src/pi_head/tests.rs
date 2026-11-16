@@ -588,11 +588,9 @@ async fn state_comes_from_pis_rpc_pipe_and_limits_from_the_attach_or_pi() {
     );
 }
 
-/// A stop clears Pi's queue, then aborts the turn, and answers once Pi is idle. Of the
-/// deliveries handed to Pi, one Pi stored stays handed (it lands once Pi's entry is
-/// handed over); one Pi never stored was still queued, and is recorded as not delivered.
+/// Stop aborts the turn but preserves untaken steers for the runner's successor run.
 #[tokio::test]
-async fn a_stop_clears_pis_queue_aborts_and_records_what_pi_never_stored() {
+async fn a_stop_preserves_what_pi_never_took_into_the_cancelled_turn() {
     let f = fixture().await;
     f.pi.emit(json!({"type": "agent_start"}));
     f.pi.until_busy(Some(true)).await;
@@ -613,22 +611,14 @@ async fn a_stop_clears_pis_queue_aborts_and_records_what_pi_never_stored() {
         .unwrap();
     until_handed(&f).await;
     f.host.interrupt(KEY, &f.session).await.unwrap();
-    assert_eq!(
-        f.pi.kinds(),
-        ["get_state", "steer", "steer", "clear_queue", "abort"]
-    );
+    assert_eq!(f.pi.kinds(), ["get_state", "steer", "steer", "abort"]);
     assert_eq!(
         f.host.state(KEY, &f.session).await.unwrap().0,
         HostState::Idle
     );
     assert_eq!(receipt(&f, "stored").state, ReceiptState::HandedToHost);
-    assert_eq!(
-        receipt(&f, "queued").state,
-        ReceiptState::NotSent {
-            reason: NotSentReason::WithdrawnByInterrupt
-        }
-    );
-    // The stored one lands as usual; a second stop finds nothing left to clear.
+    assert_eq!(receipt(&f, "queued").state, ReceiptState::HandedToHost);
+    // The stored one lands as usual; a second stop still preserves the untaken steer.
     assert!(f
         .host
         .land_stored(KEY, &f.session, &[user_entry("entry-1", &stored.text)]));
@@ -641,10 +631,10 @@ async fn a_stop_clears_pis_queue_aborts_and_records_what_pi_never_stored() {
 
 /// Pi answers `abort` only once the turn it stops has settled, and that answer can come
 /// well after Pi is idle again. A run-starting delivery offered in between waits while a
-/// steer handed before the stop may still be in Pi's queue, so it can never be among
-/// what the stop clears; once the stop recorded that steer as not delivered, it goes out.
+/// steer handed before the stop may still be in Pi's queue. Once the stop is recorded,
+/// the steer remains reserved for its successor run, ahead of ordinary prompts.
 #[tokio::test]
-async fn a_late_abort_answer_holds_the_next_run_until_the_clear_is_recorded() {
+async fn a_late_abort_answer_holds_the_next_run_until_the_stop_is_recorded() {
     let f = fixture().await;
     f.pi.emit(json!({"type": "agent_start"}));
     f.pi.until_busy(Some(true)).await;
@@ -668,13 +658,11 @@ async fn a_late_abort_answer_holds_the_next_run_until_the_clear_is_recorded() {
     };
     let (stopped, ()) = tokio::join!(stop, meanwhile);
     stopped.unwrap();
-    assert_eq!(f.pi.kinds(), ["get_state", "steer", "clear_queue", "abort"]);
-    assert_eq!(receipt(&f, "queued").state, WITHDRAWN);
-    // Offered again once Pi is idle, as the runner does, it goes out.
+    assert_eq!(f.pi.kinds(), ["get_state", "steer", "abort"]);
+    assert_eq!(receipt(&f, "queued").state, ReceiptState::HandedToHost);
+    // Another prompt must wait for the runner to give the held steer its own run.
     let handed = f.host.deliver(KEY, next.clone()).await.unwrap();
-    assert_eq!(handed.state, ReceiptState::HandedToHost);
-    until_given(&f, 2).await;
-    assert_eq!(given(&f)[1], ("prompt".to_owned(), next.text));
+    assert_eq!(handed.state, ReceiptState::Accepted);
 }
 
 /// Waits until `id`'s receipt is `state`.
@@ -747,11 +735,10 @@ async fn an_aborted_turn_clears_only_a_steer_pi_lists() {
     assert_eq!(receipt(&f, "unlisted").state, ReceiptState::HandedToHost);
 }
 
-/// A steer given to Pi after Pi answered a stop's clear, while the turn is still
-/// stopping, waits in Pi's queue through the abort: the stop clears it once Pi has
-/// settled.
+/// A steer given to Pi while Stop is aborting the turn stays in Pi's queue for a
+/// successor run, just like a steer already queued before Stop.
 #[tokio::test]
-async fn a_steer_queued_while_a_stop_aborts_the_turn_is_cleared_after_it() {
+async fn a_steer_queued_while_a_stop_aborts_the_turn_is_preserved_after_it() {
     let f = fixture().await;
     f.pi.emit(json!({"type": "agent_start"}));
     f.pi.until_busy(Some(true)).await;
@@ -777,11 +764,8 @@ async fn a_steer_queued_while_a_stop_aborts_the_turn_is_cleared_after_it() {
     };
     let (stopped, ()) = tokio::join!(stop, meanwhile);
     stopped.unwrap();
-    until_receipt(&f, "late", WITHDRAWN).await;
-    assert_eq!(
-        f.pi.kinds(),
-        ["get_state", "clear_queue", "abort", "steer", "clear_queue"]
-    );
+    assert_eq!(receipt(&f, "late").state, ReceiptState::HandedToHost);
+    assert_eq!(f.pi.kinds(), ["get_state", "abort", "steer"]);
 }
 
 /// A delivery handed to a Pi that exits or is stopped before it lands can't be judged
@@ -1325,13 +1309,10 @@ fn the_extension_waits_longer_for_pre_user_hooks_than_one_hook_may_take() {
     );
 }
 
-/// A steer Pi answered for a turn that then ended without it: Pi 1.5.0 holds it queued
-/// while idle and takes it in with its next run. Pi's own state (idle, the steer among
-/// its queued messages) settles it as kept, so the next run-starting delivery goes out
-/// instead of waiting for Pi to store the steer, and the steer lands after that
-/// delivery, as Pi stores them.
+/// Pi's own queue evidence releases the steer to a successor run, not to a later
+/// ordinary prompt which would otherwise overtake it.
 #[tokio::test]
-async fn a_steer_pi_kept_queued_past_its_turn_holds_no_run_up_and_lands_after_the_next_prompt() {
+async fn a_held_steer_reserves_its_successor_before_a_later_prompt() {
     let f = fixture().await;
     f.pi.emit(json!({"type": "agent_start"}));
     f.pi.until_busy(Some(true)).await;
@@ -1349,29 +1330,16 @@ async fn a_steer_pi_kept_queued_past_its_turn_holds_no_run_up_and_lands_after_th
     let handed = f.host.deliver(KEY, next.clone()).await.unwrap();
     assert_eq!(
         handed.state,
-        ReceiptState::HandedToHost,
-        "the next run waited on a steer Pi holds for it"
+        ReceiptState::Accepted,
+        "a later prompt overtook the held steer's successor"
     );
-    until_given(&f, 2).await;
-    assert_eq!(given(&f)[1], ("prompt".to_owned(), next.text.clone()));
-    // Pi stores the run's own message first, then takes the steer in: each lands as the
-    // message Pi stored for it.
-    assert!(f.host.land_stored(
-        KEY,
-        &f.session,
-        &[
-            user_entry("entry-next", &next.text),
-            user_entry("entry-steer", &steer.text)
-        ]
-    ));
-    for (id, entry) in [("next", "entry-next"), ("steer", "entry-steer")] {
-        let landed = receipt(&f, id);
-        assert!(
-            matches!(landed.state, ReceiptState::Landed { .. }),
-            "{id}: {landed:?}"
-        );
-        assert_eq!(landed.host_metadata.unwrap().message_id.0, entry);
-    }
+    assert_eq!(given(&f).len(), 1);
+    assert_eq!(
+        f.host
+            .held_steer_group(KEY, &f.session, std::slice::from_ref(&steer.delivery_id))[0]
+            .steers,
+        vec![steer.delivery_id]
+    );
 }
 
 /// A steer an idle Pi neither stored nor holds queued can't be shown to have reached Pi:

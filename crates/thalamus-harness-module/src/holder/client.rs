@@ -787,6 +787,21 @@ impl AttachmentWriter {
         Ok(protocol::send(&mut self.writer, &message).await?)
     }
 
+    /// Read an op's record only; never write to the host.
+    pub async fn op(&mut self, op_id: &str) -> Result<u64, ClientError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        protocol::send(
+            &mut self.writer,
+            &ToHolder::Op {
+                id,
+                op_id: op_id.into(),
+            },
+        )
+        .await?;
+        Ok(id)
+    }
+
     /// Settle `unknown` op `op_id` with what the host shows it did, at this attachment's
     /// generation; answers the request's id, which the op's record comes back under.
     pub async fn resolve(

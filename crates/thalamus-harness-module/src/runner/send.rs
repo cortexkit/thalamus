@@ -2322,6 +2322,7 @@ impl Runner {
             notice_maps: marks.notice,
             marks,
             redelivered: false,
+            pi_replay: None,
             not_delivered: None,
         };
         let interrupting = delivery == "interrupt" && active.is_some();

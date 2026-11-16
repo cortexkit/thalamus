@@ -3285,22 +3285,19 @@ async fn a_steer_after_pi_settled_waits_for_the_next_turn_and_joins_it() {
     assert_eq!(ended["state"], "completed", "{ended}");
 }
 
-/// A steer handed to Pi for core's turn that Pi answers but doesn't take in before the
-/// turn ends: Pi holds it queued. Core's next turn still goes to Pi, which takes the steer
-/// in right after that turn's own message; the steer joins that run, Pi's reply after it
-/// is that run's, and the run completes.
+/// A steer Pi holds after the ending turn starts its own run, without another send.
 #[tokio::test]
-async fn a_steer_pi_kept_queued_past_its_turn_joins_the_next_run() {
+async fn a_steer_pi_kept_queued_past_its_turn_starts_its_own_run() {
     kept_steer_joins_the_next_run(json!("steer")).await;
 }
 
 /// The same for an ordered steer, which chose to join core's running turn.
 #[tokio::test]
-async fn an_ordered_steer_pi_kept_queued_past_its_turn_joins_the_next_run() {
+async fn an_ordered_steer_pi_kept_queued_past_its_turn_starts_its_own_run() {
     kept_steer_joins_the_next_run(json!(["steer"])).await;
 }
 
-/// [`a_steer_pi_kept_queued_past_its_turn_joins_the_next_run`], for a steer sent with
+/// [`a_steer_pi_kept_queued_past_its_turn_starts_its_own_run`], for a steer sent with
 /// `delivery`.
 async fn kept_steer_joins_the_next_run(delivery: Value) {
     let f = fixture();
@@ -3332,10 +3329,6 @@ async fn kept_steer_joins_the_next_run(delivery: Value) {
     let ended = run_end(&runner, &core, &json!(handed.run)).await;
     assert_eq!(ended["state"], "completed", "{ended}");
 
-    let next = json!({"send_id": "core-next", "prompt": "next"});
-    call_as(&runner, &core, "session.send", next.clone())
-        .await
-        .unwrap_or_else(|refusal| panic!("the next send was refused: {refusal:?}"));
     for _ in 0..10 {
         if given_to_pi(&f, 2).await.len() >= 3 {
             break;
@@ -3344,23 +3337,25 @@ async fn kept_steer_joins_the_next_run(delivery: Value) {
     }
     assert_eq!(
         given_to_pi(&f, 3).await[2],
-        ("prompt".to_owned(), "next".to_owned()),
-        "the next turn waited on the steer Pi holds"
+        ("prompt".to_owned(), "late steer".to_owned()),
+        "the held steer did not start its own turn"
     );
-    // Pi runs the next turn: its message, then the steer it held, then its reply.
+    // Pi runs the successor turn with the steer as its first user message.
     f.pi.emit(json!({"type": "agent_start"}));
     f.pi.until_busy(Some(true)).await;
     f.pi.state.lock().unwrap().queued.clear();
-    store_entries(
-        &f,
-        &key,
-        &[
-            pi_user("entry-next", 30, "next"),
-            pi_user("entry-late", 40, "late steer"),
-        ],
+    store_entries(&f, &key, &[pi_user("entry-late", 40, "late steer")]).await;
+    let status = call_as(
+        &runner,
+        &core,
+        "session.send_status",
+        json!({"send_id":"late-steer"}),
     )
-    .await;
-    let next_run = went_out(&runner, &core, &next).await["run_id"].clone();
+    .await
+    .unwrap();
+    let next_run = status["run_id"].clone();
+    assert_ne!(next_run, json!(handed.run), "{status}");
+    assert_eq!(status["delivered"]["as"], "turn", "{status}");
     store_entries(&f, &key, &[pi_reply("entry-next-reply", 50)]).await;
     f.pi.emit(json!({"type": "agent_settled"}));
     f.pi.until_busy(Some(false)).await;
@@ -3369,8 +3364,8 @@ async fn kept_steer_joins_the_next_run(delivery: Value) {
     assert_eq!(ended["state"], "completed", "{ended}");
     let run = next_run.as_str().unwrap().to_owned();
     assert_eq!(
-        runs_of(&f, &key, &["entry-next", "entry-late", "entry-next-reply"]),
-        [Some(run.clone()), Some(run.clone()), Some(run)]
+        runs_of(&f, &key, &["entry-late", "entry-next-reply"]),
+        [Some(run.clone()), Some(run)]
     );
     let status = call_as(
         &runner,

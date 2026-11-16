@@ -196,6 +196,7 @@ impl Endpoint {
     /// `interrupted`/`runner_shutdown`; it is stopped once the seal is done. A request
     /// already inside the endpoint finishes as it would have.
     pub fn close(&self) {
+        self.host.close_steer_replays();
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 

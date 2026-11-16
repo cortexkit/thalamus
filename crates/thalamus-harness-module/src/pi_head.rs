@@ -88,6 +88,7 @@ impl OpenRequest {
 pub mod core_plan;
 mod export;
 pub mod open;
+pub(crate) mod turn_end;
 
 /// How far the extension inside a Pi the module started has got with attaching it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,9 +187,8 @@ struct Handed {
     /// not hold it yet ([`Host::holds_handed`]).
     given: bool,
     /// A steer Pi's turn ended without taking, which Pi, by its own state, holds in its
-    /// queue while idle ([`PiHeadHost::settle_unstored_steers`]). Pi takes it into its
-    /// next run, right after that run's own message, so it holds no run-starting
-    /// delivery up, and it lands after that delivery ([`next_stored`]).
+    /// queue while idle ([`PiHeadHost::settle_unstored_steers`]). The runner assigns
+    /// it a successor run before the host clears and replays it as that run's prompt.
     kept: bool,
 }
 
@@ -243,10 +243,13 @@ pub struct PiHeadHost {
     /// The models the Pi of a head in each folder last listed, by folder: a send's model
     /// is checked against them while that Pi is starting again.
     models: Arc<Mutex<BTreeMap<String, Vec<Value>>>>,
+    replays_closed: Arc<std::sync::atomic::AtomicBool>,
     /// While set, each delivery's message waits before it goes to Pi until this gate is
     /// closed, its receipt already handed ([`Self::hold_handoffs_for_test`]).
     #[cfg(test)]
     handoff_hold: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    #[cfg(test)]
+    replay_hold: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
 /// The character in front of a message the module gives Pi that Pi would otherwise take
@@ -374,8 +377,11 @@ impl PiHeadHost {
             liveness: std::sync::RwLock::new(None),
             listener: std::sync::RwLock::new(None),
             models: Arc::new(Mutex::new(BTreeMap::new())),
+            replays_closed: Arc::default(),
             #[cfg(test)]
             handoff_hold: Mutex::new(None),
+            #[cfg(test)]
+            replay_hold: Mutex::new(None),
         })
     }
 
@@ -1215,6 +1221,16 @@ impl PiHeadHost {
         .await
         .map_err(|error| error.to_string())??;
         unchanged()?;
+        let reference = self
+            .attached
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|current| current.reference.clone());
+        let replay_members = reference
+            .as_deref()
+            .map(|reference| self.replay_members(reference))
+            .unwrap_or_default();
         let mut attached = self.attached.lock().unwrap();
         let current = attached
             .get_mut(key)
@@ -1276,6 +1292,13 @@ impl PiHeadHost {
             current.handed.remove(&id);
         }
         if idle {
+            for id in &replay_members {
+                if let Some(handed) = current.handed.get_mut(id) {
+                    handed.at = Some(rpc.stored());
+                    handed.given = false;
+                    handed.steer = false;
+                }
+            }
             let unmatched: Vec<_> = current
                 .handed
                 .iter()
@@ -1338,43 +1361,6 @@ impl PiHeadHost {
             .get(key)
             .filter(|current| &current.session == session)
             .map(|current| (current.reference.clone(), current.rpc()))
-    }
-
-    /// The deliveries of attached session `key` handed to Pi and not yet landed.
-    fn handed_now(&self, key: &str) -> std::collections::BTreeSet<String> {
-        self.attached
-            .lock()
-            .unwrap()
-            .get(key)
-            .map(|current| current.handed.keys().cloned().collect())
-            .unwrap_or_default()
-    }
-
-    /// After a stop: each delivery handed to Pi that Pi never stored was still in its
-    /// queue, which the stop cleared, so it is recorded as not delivered. One Pi stored
-    /// stays handed: it lands once the extension hands over Pi's entry. `before` holds
-    /// the deliveries handed when Pi answered the clear, the only ones the queue it
-    /// cleared can have held; one handed later, for example to a Pi that had settled
-    /// while the answer to `abort` was still on its way, is one Pi runs.
-    fn record_cleared(&self, key: &str, rpc: &PiRpc, before: &std::collections::BTreeSet<String>) {
-        let stored = rpc.stored();
-        let (cleared, reference) = {
-            let mut attached = self.attached.lock().unwrap();
-            let Some(current) = attached.get_mut(key) else {
-                return;
-            };
-            let cleared: Vec<String> = current
-                .handed
-                .iter()
-                .filter(|(id, handed)| before.contains(*id) && handed.at == Some(stored))
-                .map(|(id, _)| id.clone())
-                .collect();
-            for id in &cleared {
-                current.handed.remove(id);
-            }
-            (cleared, current.reference.clone())
-        };
-        self.withdraw_cleared(&reference, &cleared);
     }
 
     /// Records each of `cleared`, deliveries handed to Pi that a clear removed from Pi's
@@ -1519,8 +1505,8 @@ impl PiHeadHost {
     /// Whether Pi may still hold a message session `key` was given and hasn't stored yet:
     /// one handed since Pi last stored a message. A delivery whose receipt has left
     /// `handed_to_host` since (the runner took it back, or recorded it as not delivered)
-    /// can no longer land, so it is forgotten here and holds nothing up. Nor does a steer
-    /// Pi kept queued past its turn's end ([`Handed::kept`]): only the next run takes it.
+    /// can no longer land, so it is forgotten here and holds nothing up. A kept steer
+    /// reserves the next start until its own successor run is durably assigned.
     fn unstored(&self, key: &str, rpc: &PiRpc) -> bool {
         let stored = rpc.stored();
         let mut attached = self.attached.lock().unwrap();
@@ -1538,7 +1524,7 @@ impl PiHeadHost {
         current
             .handed
             .values()
-            .any(|handed| !handed.kept && handed.at.is_none_or(|at| at == stored))
+            .any(|handed| handed.kept || handed.at.is_none_or(|at| at == stored))
     }
 
     /// Settles each steer that Pi answered, hasn't stored and that holds the next run up
@@ -1552,8 +1538,8 @@ impl PiHeadHost {
     /// would hold every later run forever, since that next run is what stores it.
     ///
     /// So Pi is asked for its state. Idle, with at least as many messages queued as the
-    /// module has steers waiting there, Pi holds them: each is kept ([`Handed::kept`]),
-    /// stops holding runs up, and lands with Pi's next run. Idle with fewer queued, Pi
+    /// module has steers waiting there, Pi holds them: each is kept ([`Handed::kept`])
+    /// for the runner to assign to a successor run. Idle with fewer queued, Pi
     /// can't be shown to hold them, so their receipts go to `outcome_unknown` and the
     /// deliveries behind them go out. A steer that may still be on its way into Pi (not
     /// answered yet), or that waited through an aborted turn ([`Self::after_abort`] clears
@@ -1569,13 +1555,19 @@ impl PiHeadHost {
         else {
             return;
         };
+        let Some(stops) = self.stops_of(key, &rpc) else {
+            return;
+        };
+        let Ok(handled) = stops.try_lock() else {
+            return;
+        };
         let (stored, aborts) = (rpc.stored(), rpc.aborts());
         let waiting = |handed: &Handed| {
             handed.steer
                 && handed.given
                 && !handed.kept
                 && handed.at == Some(stored)
-                && handed.aborts == aborts
+                && (handed.aborts == aborts || *handled == aborts)
         };
         let any = rpc.busy() == Some(false)
             && self
@@ -1620,7 +1612,7 @@ impl PiHeadHost {
                         handed.kept = true;
                     }
                     tracing::info!(target: "pi_head", session = %current.reference, delivery = %id, queued,
-                        "Pi's turn ended without taking a steer it was given, and Pi holds it queued; it goes in with Pi's next run");
+                        "Pi's turn ended without taking a steer it was given; its queued message needs a successor run");
                 }
                 return;
             }
@@ -1814,8 +1806,8 @@ impl PiHeadHost {
 }
 
 impl PiHeadHost {
-    /// Clear this fixed pipe's queue, then abort its turn. Deliveries handed after
-    /// the clear are reconciled again after the abort, never charged to another Pi.
+    /// Abort this fixed pipe's turn without discarding its queued steers. Once idle,
+    /// Pi's state identifies the messages that need successor runs.
     async fn interrupt_bound(
         &self,
         key: &str,
@@ -1826,16 +1818,22 @@ impl PiHeadHost {
             .stops_of(key, &rpc)
             .ok_or(InterruptError::TransportUnavailable)?;
         let mut handled = stops.lock().await;
-        let before = match rpc.stop_turn(|| self.handed_now(key)).await {
-            Ok(before) => before,
+        match rpc
+            .call(
+                json!({"type": "abort"}),
+                crate::pi_hosted::rpc::ABORT_DEADLINE,
+            )
+            .await
+        {
+            Ok(_) => {}
             Err(error) => {
                 tracing::warn!(target:"pi_head",session=%reference,%error,"Pi's turn could not be stopped");
                 return Err(InterruptError::TransportUnavailable);
             }
-        };
-        self.record_cleared(key, &rpc, &before);
+        }
         *handled = rpc.aborts();
-        self.clear_after_abort(key, &rpc, *handled).await;
+        drop(handled);
+        self.state_changed(&reference);
         Ok(())
     }
 }
@@ -1953,11 +1951,24 @@ impl Host for PiHeadHost {
         {
             return Err(InterruptError::TransportUnavailable);
         }
-        let before = self.handed_now(key);
+        let stops = self
+            .stops_of(key, &rpc)
+            .ok_or(InterruptError::TransportUnavailable)?;
+        let mut handled = stops.lock().await;
         rpc.stop_turn_keyed(op_id, &session.0)
             .await
             .map_err(|_| InterruptError::TransportUnavailable)?;
-        self.record_cleared(key, &rpc, &before);
+        *handled = rpc.aborts();
+        drop(handled);
+        self.state_changed(
+            &self
+                .attached
+                .lock()
+                .unwrap()
+                .get(key)
+                .map(|current| current.reference.clone())
+                .unwrap_or_default(),
+        );
         Ok(())
     }
     /// A session whose entries live in the session file of a Pi this module hosts, adopted
@@ -2142,6 +2153,28 @@ impl Host for PiHeadHost {
         true
     }
 
+    fn untaken_steers(
+        &self,
+        key: &str,
+        session: &SessionId,
+        steers: &[DeliveryId],
+    ) -> Vec<crate::runner::host::UntakenSteers> {
+        self.held_steer_group(key, session, steers)
+    }
+
+    fn needs_steer_replay(&self) -> bool {
+        true
+    }
+
+    async fn resume_untaken_steers(&self, key: &str, session: &SessionId) {
+        self.resume_held_steers(key, session).await;
+    }
+
+    fn close_steer_replays(&self) {
+        self.replays_closed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// A delivery is given to Pi on a task of its own after its receipt moved past
     /// acceptance; Pi holds it once it answered that command.
     fn holds_handed(&self, key: &str, delivery: &str) -> bool {
@@ -2313,6 +2346,7 @@ impl Host for PiHeadHost {
         key: &str,
         session: &SessionId,
     ) -> Result<(HostState, Option<Usage>), ReadError> {
+        self.settle_unstored_steers(key).await;
         let attached = self.attached.lock().unwrap();
         let current = attached
             .get(key)

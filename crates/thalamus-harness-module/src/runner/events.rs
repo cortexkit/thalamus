@@ -403,6 +403,12 @@ impl Runner {
         self.observe(session_ref).await;
     }
 
+    pub(crate) fn close_steer_replays(&self) {
+        for host in self.hosts.values() {
+            host.close_steer_replays();
+        }
+    }
+
     /// Revisit outstanding work as soon as the host can serve its stored messages.
     /// Queue a wake-up even if the watcher has not started yet, as during startup.
     pub(crate) fn host_ready(&self) {
@@ -3011,6 +3017,15 @@ impl Runner {
             self.publish_billing_change(declared_before, &session)?;
         }
         let stop_host = idle_abandoned && !session.head;
+        if state == host::HostState::Idle && !runs.iter().any(|run| run.state == "active") {
+            self.session_io(
+                session_ref,
+                guard,
+                self.host_for(&session)?
+                    .resume_untaken_steers(&session.key, &host.id),
+            )
+            .await?;
+        }
         if stop_host {
             self.session_io(
                 session_ref,
@@ -4083,6 +4098,25 @@ impl Runner {
                     json!({"event": "send_requeued", "send_id": send.send_id, "run_id": left}),
                 );
             }
+            if self.host_for(session)?.needs_steer_replay()
+                && sends[first]
+                    .pi_replay
+                    .as_ref()
+                    .is_none_or(|replay| replay.run != target)
+            {
+                let replay = crate::pi_head::turn_end::Replay {
+                    run: target,
+                    members: members
+                        .iter()
+                        .map(|&index| sends[index].delivery_id.clone())
+                        .collect(),
+                    cleared: false,
+                };
+                for &index in &members {
+                    sends[index].pi_replay = Some(replay.clone());
+                    changed_sends.push(index);
+                }
+            }
         }
         if changed_sends.is_empty() {
             return Ok(());
@@ -4096,6 +4130,12 @@ impl Runner {
             }
             for (run_id, send_id) in &left_runs {
                 tx.leave_run(run_id, send_id)?;
+                if !runs.iter().any(|run| run.run_id == *run_id) {
+                    if let Some(mut run) = tx.run_state::<RunRecord>(run_id)? {
+                        run.steers.retain(|steer| steer != send_id);
+                        tx.put_run_state(run_id, &run)?;
+                    }
+                }
             }
             for run in runs.iter().filter(|run| changed_runs.contains(&run.run_id)) {
                 tx.put_run_state(&run.run_id, run)?;

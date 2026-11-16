@@ -1726,6 +1726,9 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                     // The daemon is about to stop this module; what the stop does to the
                     // hosts and runs is decided from this notice once the connection ends.
                     if let Some(notice) = crate::drain::decode(&frame.body) {
+                        if let Serving::Ready { runner, .. } = &*serving.borrow() {
+                            runner.close_steer_replays();
+                        }
                         drain.on_draining(notice.reason, notice.deadline).await;
                         continue;
                     }

@@ -282,6 +282,72 @@ impl PiRpc {
             .await
     }
 
+    pub(crate) async fn replay_op(
+        &self,
+        key: &str,
+    ) -> Result<Option<crate::holder::protocol::OpRecord>, RpcError> {
+        match self.held.get() {
+            Some(holder) => holder.op(key).await.map_err(|_| RpcError::Closed),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn has_holder(&self) -> bool {
+        self.held.get().is_some()
+    }
+
+    /// Keep only the keyed write's outcome in the holder, not the command body.
+    pub(crate) async fn replay_call(
+        &self,
+        key: &str,
+        mut command: Value,
+    ) -> Result<Value, RpcError> {
+        use crate::holder::{client::Mutation, protocol::OpState};
+        let Some(holder) = self.held.get() else {
+            return self.call(command, HANDOFF_DEADLINE).await;
+        };
+        command["id"] = json!(key);
+        let (sender, answer) = oneshot::channel();
+        self.calls
+            .lock()
+            .unwrap()
+            .waiting
+            .insert(key.into(), sender);
+        let result = holder
+            .mutate(
+                Mutation {
+                    op_id: key.into(),
+                    fingerprint: crate::pi_head::launch_hash(&command.to_string()),
+                    conflict: Some("stdin".into()),
+                    method: "LINE".into(),
+                    path: String::new(),
+                    body: Some(command),
+                    once: false,
+                    subject: None,
+                },
+                COMMAND_DEADLINE,
+            )
+            .await;
+        let written = result.is_ok_and(|op| {
+            op.state == OpState::Done
+                && op
+                    .result
+                    .as_ref()
+                    .is_some_and(|result| result["written"] == true)
+        });
+        let result = if written {
+            match tokio::time::timeout(HANDOFF_DEADLINE, answer).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Err(RpcError::Closed),
+                Err(_) => Err(RpcError::Timeout),
+            }
+        } else {
+            Err(RpcError::Unreadable)
+        };
+        self.calls.lock().unwrap().waiting.remove(key);
+        result
+    }
+
     /// Give Pi a user message that starts a turn (`prompt`). Pi answers once its input
     /// handling accepted the message, so messages given one after another are stored in
     /// that order. Should Pi be running a turn after all, it keeps the message for when

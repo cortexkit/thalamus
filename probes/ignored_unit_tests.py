@@ -159,12 +159,12 @@ LOCAL_HOST_BINARY = {
     # attached again, and `pi-head remove` stops it with no Pi left.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_runs_restarts_and_stops",
     # The same setup, with the module controlling the hosted Pi over Pi's RPC mode: a turn's
-    # busy and idle come from Pi's own events, Stop ends the turn cancelled and clears a
-    # queued steer as not delivered, a module restart mid-turn reads the new Pi's state
+    # busy and idle come from Pi's own events, Stop ends the turn cancelled and preserves
+    # an untaken steer for its own run, a module restart mid-turn reads the new Pi's state
     # with get_state, a send's own model is switched to before its prompt, and a Pi whose
     # attach is refused is stopped within seconds.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_heads_busy_and_idle_come_from_rpc",
-    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_stop_cancels_the_turn_and_drops_a_queued_steer",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_stop_cancels_the_turn_and_runs_an_untaken_steer",
     # "Send now" (`session.promote`) on a real Pi head: a queued message reaches Pi as its
     # RPC steer and joins the turn after the tool's result, never inside it.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_promoted_send_joins_the_turn_after_its_tools_result",
@@ -195,10 +195,14 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_streams_live_after_a_template_send",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_runs_a_run_without_a_variant_at_the_default_level_after_a_restart",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_refuses_a_variant_its_model_cant_run",
-    # The same setup: a steer that reaches Pi only once its turn has ended stays in Pi's
-    # queue; the next send's run still starts and carries it, also after a restart.
-    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_runs_a_steer_its_turn_ended_without_with_the_next_run",
-    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_runs_a_kept_steer_with_the_next_run_after_a_restart",
+    # Held turn-end steers start their own run, including after a restart between the
+    # verified clear and prompt; taken steers and ordinary queued sends keep their rules.
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_runs_a_steer_its_turn_ended_without_at_once",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_runs_a_kept_steer_once_after_a_restart",
+    "thalamus-harness-module pi_hosted::tests::real::turn_end::real_hosted_pi_head_a_turn_end_steer_starts_its_own_run_without_another_send",
+    "thalamus-harness-module pi_hosted::tests::real::turn_end::real_hosted_pi_head_two_untaken_steers_at_stop_start_one_ordered_run",
+    "thalamus-harness-module pi_hosted::tests::real::turn_end::real_hosted_pi_head_a_taken_steer_stays_with_the_ending_run",
+    "thalamus-harness-module pi_hosted::tests::real::turn_end::real_hosted_pi_head_a_queued_send_still_waits_for_the_ending_run",
     # The same setup with the module's vault relay and a stand-in vault behind it: the
     # head's stand-in auth plugin reads its share through the accessor the extension
     # installs, gets the vault's receipt field for field and not_found outside its share.

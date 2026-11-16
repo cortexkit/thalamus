@@ -353,9 +353,9 @@ pub const GROUPS_PI: &[&str] = &[
     // A person's message queued behind the running turn joins that turn on
     // `session.promote`, as Pi's RPC `steer` (`runner::promote`).
     groups::SEND_PROMOTE,
-    // A run is cancelled by stopping Pi's turn over Pi's RPC pipe (`clear_queue`, then
-    // `abort`), by its owner or by a sender the plan names with `interrupt` (an app's
-    // Stop).
+    // A run is cancelled over Pi's RPC `abort`, by its owner or by a sender the plan
+    // names with `interrupt` (an app's Stop). Untaken steers get their own successor
+    // run before the host clears and replays them.
     groups::RUN_CANCEL,
     groups::RUN_CANCEL_BY_INTERRUPT,
     // Plan-named senders, plan templates and ordered delivery lists, narrowed to
@@ -1629,6 +1629,9 @@ pub(crate) struct SendRecord {
     /// again only once: a run it starts that is stopped the same way ends there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub redelivered: bool,
+    /// Pi's durable successor-turn intent; older builds ignore this optional member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pi_replay: Option<crate::pi_head::turn_end::Replay>,
     /// The send's words provably never reached a host and can no longer reach one: it is
     /// answered `not_delivered` with this reason, so its sender may send the words again as
     /// a new send. Written in the same store write that ends the send, which also clears
