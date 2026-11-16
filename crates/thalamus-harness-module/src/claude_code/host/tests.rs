@@ -691,6 +691,76 @@ fn registered(session: &Session, server: &crate::claude_code::mcp::Server) -> Re
     register_launch(session, server, Arc::new(NoTools))
 }
 
+#[cfg(unix)]
+impl ClaudeCodeHost {
+    /// Supply the launch services without starting a process, for prerequisite tests.
+    pub(crate) fn wire_start_checks(&self, runner: &Arc<Runner>) {
+        self.set_gateway("http://127.0.0.1:9");
+        self.set_tools(Tools {
+            server: crate::claude_code::mcp::Server::new(),
+            url: "http://127.0.0.1:9".into(),
+            lane: crate::claude_code::mcp::ModuleLane::new(runner.clone(), self.ledger.clone()),
+        });
+    }
+
+    /// Install a stand-in child that records each stdin line it receives. The record
+    /// survives child and module replacement, so tests can count actual hand-overs.
+    pub(crate) async fn counting_process(&self, key: &str, record: &std::path::Path) {
+        use crate::claude_code::process::tests::{script, script_spec, start_script};
+        let session = self.session(key).expect("the session is hosted");
+        Self::stop_process(&session).await;
+        let executable = script(
+            &session.folder,
+            "counter",
+            &format!(
+                "while IFS= read -r line; do printf '%s\\n' \"$line\" >> {}; done\nexec sleep 600",
+                record.display()
+            ),
+        );
+        let started = start_script(&script_spec(&session.folder, executable)).await;
+        let server = crate::claude_code::mcp::Server::new();
+        let registration = registered(&session, &server);
+        install(&session, started, server, registration, Weak::new());
+    }
+
+    /// Remove the parent end of stdin without writing any prompt bytes.
+    pub(crate) async fn close_stdin(&self, key: &str) {
+        let session = self.session(key).expect("the session is hosted");
+        let live = session.running().expect("a process runs");
+        live.stdin.lock().await.take();
+    }
+
+    pub(crate) async fn stop_input_process(&self, key: &str) {
+        let session = self.session(key).expect("the session is hosted");
+        Self::stop_process(&session).await;
+    }
+
+    pub(crate) async fn broken_pipe_process(&self, key: &str) {
+        use crate::claude_code::process::tests::{script, script_spec, start_script};
+        let session = self.session(key).expect("the session is hosted");
+        let closed = session.folder.join("reader-closed");
+        let executable = script(
+            &session.folder,
+            "closed-reader",
+            &format!(
+                "exec 0<&-\nprintf closed > {}\nexec sleep 600",
+                closed.display()
+            ),
+        );
+        let started = start_script(&script_spec(&session.folder, executable)).await;
+        let server = crate::claude_code::mcp::Server::new();
+        let registration = registered(&session, &server);
+        install(&session, started, server, registration, Weak::new());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !closed.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the stand-in closed its read end");
+    }
+}
+
 /// A session's process started again (a relaunch on new tools, or after its process
 /// exited) registers its launch secret and MCP token before it starts, while the start
 /// count still names the process before it. That process's exit, however late it is torn
