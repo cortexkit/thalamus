@@ -246,3 +246,75 @@ async fn sweep_cost_with_1300_idle_and_5_busy_sessions() {
         ticks[ticks.len() - 1]
     );
 }
+
+/// Session `reference` with a plan change pending since `since_ms` under
+/// `notes_until_rebuild`, not due before six hours pass.
+fn with_pending_change(rig: &stand_in::Fixture, reference: &str, since_ms: u64) {
+    let mut session = rig.runner.session(reference).unwrap().unwrap();
+    session.change.pending = Some(
+        serde_json::from_value(serde_json::json!({
+            "generation": 2, "policy": "notes_until_rebuild",
+            "plan_identity": "p2", "accepted_lineage": "l1",
+            "selections": [], "tools": [], "tools_changed": false,
+            "baseline": {"items": [], "tool_names": [], "accepted_generation": 2,
+                "applied_generation": 0, "rungs": {"tools": [], "system_text": []}},
+            "system_changed": false, "removed": [],
+        }))
+        .unwrap(),
+    );
+    session.change.pending_since_ms = Some(since_ms);
+    rig.runner
+        .store
+        .write(reference, |tx| tx.put_session(&session, since_ms))
+        .unwrap();
+}
+
+/// A pending plan change that waits for a run's start needs no visit on a host that takes
+/// it at its next run's start: the session settles as any other.
+#[tokio::test(start_paused = true)]
+async fn a_pending_change_on_a_host_that_installs_at_a_runs_start_is_not_visited() {
+    let rig = stand_in::fixture();
+    rig.host
+        .in_place
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let a = settled(&rig, 1).await;
+    let now = rig.clock.load(std::sync::atomic::Ordering::SeqCst);
+    with_pending_change(&rig, &a, now);
+    sweep_until_settled(&rig, &[&a]).await;
+    let settled_at = visits(&rig, &[&a]);
+    for _ in 0..30 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        rig.runner.sweep().await;
+    }
+    assert_eq!(
+        visits(&rig, &[&a]),
+        settled_at,
+        "a change the next run's start installs is no work for the sweep"
+    );
+}
+
+/// On a host that is restarted on a change, a pending change that isn't due yet waits for
+/// the time six hours pending make it due, and is visited then.
+#[tokio::test(start_paused = true)]
+async fn a_pending_change_on_a_restarted_host_is_visited_when_it_is_due() {
+    let rig = stand_in::fixture();
+    let a = settled(&rig, 1).await;
+    let now = rig.clock.load(std::sync::atomic::Ordering::SeqCst);
+    with_pending_change(&rig, &a, now);
+    sweep_until_settled(&rig, &[&a]).await;
+    let settled_at = visits(&rig, &[&a]);
+    for _ in 0..30 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        rig.runner.sweep().await;
+    }
+    assert_eq!(visits(&rig, &[&a]), settled_at, "not due: not visited");
+    rig.clock.store(
+        now + super::plan_notes::PENDING_CEILING_MS,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    rig.runner.sweep().await;
+    assert!(
+        visits(&rig, &[&a])[0] > settled_at[0],
+        "due after six hours: visited, so its idle check can apply it"
+    );
+}

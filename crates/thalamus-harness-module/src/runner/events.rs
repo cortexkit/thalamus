@@ -3399,19 +3399,13 @@ impl Runner {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .contains(session_ref);
-        if state.is_err()
-            || outstanding
-            || unquiet
-            || cut
-            || (live && commands)
-            || session.change.pending.is_some()
-            || session.change.flush_requested
-            || !released
-        {
+        if state.is_err() || outstanding || unquiet || cut || (live && commands) || !released {
             return (Next::Now, backfill == Next::Now);
         }
         let now = self.now();
-        let mut next = backfill.and(self.reseal_next(session_ref, now));
+        let mut next = backfill
+            .and(self.reseal_next(session_ref, now))
+            .and(self.change_visit(&session, now));
         if let Some(seconds) = session.retention {
             next = next.and(Next::At(Some(
                 session
@@ -3429,6 +3423,38 @@ impl Runner {
             });
         }
         (next, backfill == Next::Now)
+    }
+
+    /// What a pending plan change, or a flush, needs from the sweep. A visit applies one at
+    /// its idle check (`park_if_idle`, then `apply_change`) only on a host that takes
+    /// changes outside a run's start: there a flush, or a change that is due, is visited on
+    /// each tick until it applies, and a change not yet due is visited when six hours
+    /// pending make it due. A host that installs a change only at its next run's start
+    /// (`run_start_surface`) takes it there, so a visit can do nothing for it and none is
+    /// asked for.
+    fn change_visit(&self, session: &SessionRecord, now: u64) -> Next {
+        let Some(pending) = &session.change.pending else {
+            return if session.change.flush_requested {
+                Next::Now
+            } else {
+                Next::At(None)
+            };
+        };
+        let Ok(host) = self.host_for(session) else {
+            return Next::Now;
+        };
+        if host.reinstalls_in_place() && !host.applies_between_runs() {
+            return Next::At(None);
+        }
+        if session.change.flush_requested || super::session_change::ready(session, pending, now) {
+            return Next::Now;
+        }
+        Next::At(
+            session
+                .change
+                .pending_since_ms
+                .map(|since| since.saturating_add(super::plan_notes::PENDING_CEILING_MS)),
+        )
     }
 
     /// Have the next sweep visit `session_ref` whatever its due time, for tests on the

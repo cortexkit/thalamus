@@ -387,7 +387,7 @@ pub(super) fn required_relaunch_failure(session: &SessionRecord, now: u64) -> Op
 /// first message, it goes to another model or route, or its route has no form for a
 /// system-text note). A history rewrite (an undo, a restore) is not one by itself: only
 /// what the next request renders decides.
-fn ready(session: &SessionRecord, pending: &PendingPlan, now: u64) -> bool {
+pub(super) fn ready(session: &SessionRecord, pending: &PendingPlan, now: u64) -> bool {
     session.change.flush_requested
         || pending.policy == rungs::IMMEDIATELY
         || session.change.reconcile.is_some()
