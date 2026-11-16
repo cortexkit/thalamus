@@ -12,6 +12,7 @@ use subc_protocol::BindIdentity;
 mod account_wait;
 mod aft_notices;
 mod agent_streams;
+mod length_refusal;
 mod long_session_cost;
 mod moved_rows;
 mod moved_script_marker;

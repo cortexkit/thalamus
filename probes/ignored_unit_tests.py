@@ -54,6 +54,15 @@ CORPUS_REPLAYS: set[str] = set()
 # run by hand on a machine that has the program, and their fake-backed siblings are the
 # CI gate. Kept apart from CORPUS_REPLAYS because what they need is different.
 LOCAL_HOST_BINARY = {
+    # Exact first-request HTTP 400 length refusals, then normal replies, with a compaction provider.
+    "thalamus-harness-module runner::tests_opencode2_real::length_refusal::real_opencode2_length_refusal_anthropic",
+    "thalamus-harness-module runner::tests_opencode2_real::length_refusal::real_opencode2_length_refusal_openai",
+    "thalamus-harness-module runner::tests_opencode2_real::length_refusal::real_opencode2_length_refusal_control",
+    "thalamus-harness-module pi_head::open::tests::length_refusal::real_pi_length_refusal_anthropic",
+    "thalamus-harness-module pi_head::open::tests::length_refusal::real_pi_length_refusal_openai",
+    "thalamus-harness-module pi_head::open::tests::length_refusal::real_pi_length_refusal_control",
+    "thalamus-harness-module runner::tests_claude_code_real::length_refusal::real_claude_code_length_refusal_anthropic",
+    "thalamus-harness-module runner::tests_claude_code_real::length_refusal::real_claude_code_length_refusal_control",
     # "Send now" (`session.promote`) on real OpenCode 2: a queued message joins the
     # running turn after the tool's result, never inside it.
     "thalamus-harness-module runner::tests_opencode2_real::promote::real_opencode2_promoted_send_joins_the_turn_after_its_tools_result",

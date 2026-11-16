@@ -77,6 +77,8 @@ pub(crate) mod store;
 mod tag_read;
 pub use store::session_parts::Shared;
 #[cfg(test)]
+pub(crate) mod length_refusal_support;
+#[cfg(test)]
 pub(crate) mod stand_in;
 mod structured;
 pub(crate) mod subscribe;
